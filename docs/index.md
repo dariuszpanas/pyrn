@@ -17,7 +17,7 @@ execution engine with container-aware worker sizing and SQLite template cloning.
 
 <p class="pyrn-facts">Pure safe Rust (<code>#![forbid(unsafe_code)]</code>) · Zero-dependency Python wheel · Python 3.11+ · Apache-2.0</p>
 
-## New to pyrn?
+## New to `pyrn`?
 
 Evaluating `pyrn` for an existing repository or CI pipeline? [Assess and adopt in CI](ci-adoption.md)
 maps common pytest bottlenecks to concrete rollout stages, container safety bounds, and migration

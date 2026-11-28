@@ -32,10 +32,41 @@
   --md-footer-bg-color--dark: #0b1113;
 }
 
+body {
+  --md-text-font-family: var(--md-text-font, "IBM Plex Sans"), system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --md-code-font-family: var(--md-code-font, "JetBrains Mono"), "Cascadia Mono", "SFMono-Regular", Consolas, Menlo, ui-monospace, monospace;
+}
+
+.md-header__title {
+  letter-spacing: 0;
+}
+
+/* Set the `pyrn` brand wordmark and repo slug in monospace so `r` and `n` never visually merge into `m`. */
+.md-header__topic:first-child,
+.md-nav__title[for="__drawer"] {
+  font-family: var(--md-code-font-family);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  font-feature-settings: "kern" 1, "liga" 0;
+}
+
+.md-source__repository {
+  font-family: var(--md-code-font-family);
+  letter-spacing: 0.01em;
+}
+
+.md-typeset {
+  letter-spacing: 0;
+}
+
 .md-typeset h1 {
   font-weight: 700;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.02em;
   color: var(--md-default-fg-color);
+}
+
+.md-typeset h2 {
+  letter-spacing: -0.01em;
 }
 
 .md-typeset .md-button {
@@ -56,8 +87,8 @@
 /* Looping PyRn -> PyRust -> PyRun -> PyRn (delete u) forward-flip wordmark (pure CSS, zero JS). */
 .pyrn-wordmark {
   display: inline-block;
-  font-weight: 800;
-  letter-spacing: -0.03em;
+  font-weight: 700;
+  letter-spacing: -0.02em;
 }
 
 .pyrn-track {

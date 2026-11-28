@@ -50,7 +50,9 @@ features = [
   "content.code.copy",
   "toc.follow",
 ]
-font = false
+[project.theme.font]
+text = "IBM Plex Sans"
+code = "JetBrains Mono"
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme)"
