@@ -9,6 +9,16 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Auto-detect `pytest.ini`, `.pytest.ini`, `tox.ini`, and `setup.cfg` (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
+  - Extended `PyrnConfig` (`from_tree` and `load_from_dir`) with a zero-dependency INI parser following
+    pytest's standard config discovery precedence (`pytest.ini`, `.pytest.ini`, `pyproject.toml`
+    `[tool.pytest.ini_options]`, `tox.ini` `[pytest]`, `setup.cfg` `[tool:pytest]`), parsing
+    `testpaths`, `python_files`, `python_classes`, `python_functions`, and `norecursedirs` while
+    preserving `.pyrn.toml` overrides.
+  - Auto-selected the active pytest config file for worker `-c` invocation in both cold and
+    `--daemon` runs, added `tox.ini` / `setup.cfg` / `.pytest.ini` to `core_epoch` / TIA global
+    invalidation triggers, surfaced the active pytest config source in `pyrn config show` and
+    `pyrn doctor`, and bounded worker pytest traversal with `--confcutdir` at `project_root`.
 - **Branch coverage, post-merge coverage reports/thresholds, and `--cache` + coverage safeguard (`crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
   - Added `--cov-branch`, repeatable `--cov-report <SPEC>` (`term`, `term-missing`, `xml[:PATH]`,
     `json[:PATH]`, `html[:DIR]`, plus `:skip-covered`), and `--cov-fail-under <PCT>` on `pyrn run`

@@ -324,6 +324,12 @@ impl DependencyGraph {
         if config.project.testpaths == PyrnConfig::default().testpaths {
             config.project.testpaths = detected_proj.testpaths;
         }
+        if config.project.norecursedirs.is_empty() {
+            config.project.norecursedirs = detected_proj.norecursedirs;
+        }
+        if config.project.pytest_config_source.is_none() {
+            config.project.pytest_config_source = detected_proj.pytest_config_source;
+        }
 
         // 1. Parallel raw hashing + Python 3.12 AST parsing + per-symbol AST table
         let parse_start = Instant::now();
@@ -623,6 +629,7 @@ impl DependencyGraph {
                 });
             let is_test_file = in_testpaths
                 && !config.project.is_ignored(rel)
+                && !config.project.has_norecursedir_ancestor(rel)
                 && (!parsed.tests.is_empty() || config.project.matches_test_filename(rel));
             if !is_test_file {
                 continue;
@@ -963,6 +970,8 @@ impl DependencyGraph {
             "pyproject.toml",
             "uv.lock",
             "pytest.ini",
+            ".pytest.ini",
+            "tox.ini",
             "setup.cfg",
             "setup.py",
             ".python-version",
@@ -1835,6 +1844,9 @@ fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, S
         "pyproject.toml",
         ".python-version",
         "pytest.ini",
+        ".pytest.ini",
+        "tox.ini",
+        "setup.cfg",
         ".pyrn.toml",
         "pyrn.toml",
         "tests/conftest.py",
@@ -1860,8 +1872,19 @@ fn compute_project_fingerprint(
         hasher.update(r.as_bytes());
         hasher.update(b";");
     }
-    if let Some(h) = raw_hashes.get("pyproject.toml") {
-        hasher.update(h.as_bytes());
+    for cfg_file in [
+        "pyproject.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+    ] {
+        if let Some(h) = raw_hashes.get(cfg_file) {
+            hasher.update(cfg_file.as_bytes());
+            hasher.update(b"=");
+            hasher.update(h.as_bytes());
+            hasher.update(b"\n");
+        }
     }
     hasher.finalize().to_hex().to_string()
 }

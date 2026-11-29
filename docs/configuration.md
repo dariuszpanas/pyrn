@@ -1,16 +1,21 @@
 # Configuration
 
-`pyrn` reads test discovery settings directly from your existing `pyproject.toml` (`[tool.pytest.ini_options]`, `[tool.hatch.build.targets.wheel]`, and `[tool.pyrn]`) and supports optional repository overrides in `.pyrn.toml` or `pyrn.toml`. Configuration loading operates purely over repository bytes (`PyrnConfig::from_tree`), so local CLI runs and embedded zero-checkout planners evaluate identical rules.
+`pyrn` auto-detects existing pytest configuration files following pytest's documented precedence (`pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest.ini_options]`, `tox.ini` `[pytest]`, and `setup.cfg` `[tool:pytest]`), reads `pyproject.toml` (`[tool.hatch.build.targets.wheel]` and `[tool.pyrn]`), and supports optional repository overrides in `.pyrn.toml` or `pyrn.toml`. Configuration loading operates purely over repository bytes (`PyrnConfig::from_tree`), so local CLI runs and embedded zero-checkout planners evaluate identical rules.
 
 ## Precedence order
 
 Settings merge from lowest to highest precedence:
 
 1. **Built-in defaults** (`PyrnConfig::default()`).
-2. **`pyproject.toml` — `[tool.pytest.ini_options]`**: loads `testpaths`, `python_files`, `python_classes`, and `python_functions` (accepting either a TOML array of strings or a whitespace-delimited string).
+2. **Active pytest configuration file** — `pyrn` selects the first matching file in pytest's official precedence order and loads `testpaths`, `python_files`, `python_classes`, `python_functions`, and `norecursedirs` (and passes it as `-c` to workers when `-c` is omitted on the CLI):
+   1. `pytest.ini` (`[pytest]`)
+   2. `.pytest.ini` (`[pytest]`)
+   3. `pyproject.toml` (only when `[tool.pytest.ini_options]` is present)
+   4. `tox.ini` (only when `[pytest]` is present)
+   5. `setup.cfg` (only when `[tool:pytest]` is present)
 3. **`pyproject.toml` — `[tool.hatch.build.targets.wheel].packages`**: extracts parent source roots before the final `/` (for example, `"src/myapp"` adds `"src"` to `source_roots`).
 4. **`pyproject.toml` — `[tool.pyrn]`**: applies top-level keys, then nested `[tool.pyrn.runner]` and `[tool.pyrn.tia]` sections.
-5. **`.pyrn.toml`**: overrides values from `pyproject.toml`; nested `[runner]` and `[tia]` override top-level keys within the same file.
+5. **`.pyrn.toml`**: overrides values from pytest configs and `pyproject.toml`; nested `[runner]` and `[tia]` override top-level keys within the same file.
 6. **`pyrn.toml`**: overrides `.pyrn.toml` if both files exist in the repository root.
 7. **Environment variables and CLI flags**: runtime flags (`--workers`, `--tier`, `--role`, `--python`, `--cache-dir`, `--metrics-prefix`) and environment variables (`PYRN_MAX_WORKERS`, `PYRN_WORKER_MEM_MB`, `PYRN_PYTHON`, `PYRN_CACHE_DIR`, `PYRN_METRICS_PREFIX`) apply at invocation time.
 
@@ -29,7 +34,8 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `testpaths` | `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in `ini_options`) | `["tests"]` | Root directories walked for test discovery and zero-static test registration. |
 | `python_files` | `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in `ini_options`) | `["test_*.py", "*_test.py"]` | Wildcard (`*`, `?`) patterns matched against test basenames. |
 | `python_classes` | `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in `ini_options`) | `["Test*"]` | Wildcard (`*`, `?`) patterns matched against Python test class names. |
-| `python_functions` | `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in `ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
+| `python_functions` | pytest config / `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
+| `norecursedirs` | pytest config / `[tool.pytest.ini_options]`, top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `[]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (applied alongside built-in VCS/build directory exclusions). |
 | `source_roots` | `[tool.hatch.build.targets.wheel].packages` (auto-extracted) | `list[str]` | `[]` (+ auto `"src"` if `src/*/__init__.py` exists, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Not parsed from `.pyrn.toml`; detected from `pyproject.toml` or repository layout (or set via `PyrnConfig` in Rust). |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
 | `ignore` | top-level, `[runner]` | `list[str]` | `[]` | Repository-relative test file or directory paths excluded from discovery, `pyrn plan`, and TIA. |

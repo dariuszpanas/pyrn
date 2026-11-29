@@ -457,12 +457,13 @@ pub fn discover_test_files_with_targets(
             for entry in WalkDir::new(&full)
                 .into_iter()
                 .filter_entry(|e| {
-                    if is_ignored_dir(e.file_name().to_str().unwrap_or("")) {
+                    let name = e.file_name().to_str().unwrap_or("");
+                    if is_ignored_dir(name) {
                         return false;
                     }
                     if e.depth() > 0 && e.file_type().is_dir() {
                         let rel = to_rel_posix(&root_canon, e.path());
-                        if config.is_ignored(&rel) {
+                        if config.is_ignored(&rel) || config.is_norecursedir(name, Some(&rel)) {
                             return false;
                         }
                     }
@@ -472,7 +473,10 @@ pub fn discover_test_files_with_targets(
             {
                 if entry.file_type().is_file() {
                     let rel = to_rel_posix(&root_canon, entry.path());
-                    if config.matches_test_filename(&rel) && !config.is_ignored(&rel) {
+                    if config.matches_test_filename(&rel)
+                        && !config.is_ignored(&rel)
+                        && !config.has_norecursedir_ancestor(&rel)
+                    {
                         seen.insert(rel, entry.path().to_path_buf());
                     }
                 }
@@ -592,6 +596,10 @@ pub fn compute_migrations_hash(project_root: &Path, python_exe: &str) -> String 
             || rel.ends_with("/models.py")
             || rel.ends_with("conftest.py")
             || rel.ends_with("pyproject.toml")
+            || rel == "pytest.ini"
+            || rel == ".pytest.ini"
+            || rel == "tox.ini"
+            || rel == "setup.cfg"
             || rel.ends_with(".pyrn.toml")
             || rel.ends_with("settings.py");
         if relevant {
@@ -654,6 +662,9 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
             || rel == ".pyrn.toml"
             || rel == "pyrn.toml"
             || rel == "pytest.ini"
+            || rel == ".pytest.ini"
+            || rel == "tox.ini"
+            || rel == "setup.cfg"
             || rel == "uv.lock";
         if !is_py && !is_cfg {
             continue;

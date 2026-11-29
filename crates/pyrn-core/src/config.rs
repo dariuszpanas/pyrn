@@ -1,7 +1,10 @@
-//! Pure configuration loader for `.pyrn.toml` / `pyrn.toml` and `pyproject.toml`.
+//! Pure configuration loader for `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`,
+//! `setup.cfg`, and `.pyrn.toml` / `pyrn.toml`.
 //!
-//! Operates purely over `TreeSource` in the default pure in-memory build (zero filesystem I/O),
-//! with an optional `#[cfg(feature = "fs")]` directory helper.
+//! Operates purely over `TreeSource` in the default pure in-memory build (zero filesystem I/O
+//! and zero external INI dependencies), with an optional `#[cfg(feature = "fs")]` directory helper.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,8 +34,9 @@ pub enum UnknownPathPolicy {
     MappedOnly,
 }
 
-/// Unified project configuration merged from `pyproject.toml` (`[tool.pytest.ini_options]`,
-/// `[tool.pyrn]`, `[tool.hatch.build.targets.wheel]`) and `.pyrn.toml`.
+/// Unified project configuration merged from pytest configuration (`pytest.ini`, `.pytest.ini`,
+/// `pyproject.toml` `[tool.pytest.ini_options]`, `tox.ini` `[pytest]`, `setup.cfg` `[tool:pytest]`),
+/// `pyproject.toml` (`[tool.pyrn]`, `[tool.hatch.build.targets.wheel]`), and `.pyrn.toml` / `pyrn.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PyrnConfig {
     /// Test root directories (default: `["tests"]` if present, else repo root).
@@ -43,6 +47,13 @@ pub struct PyrnConfig {
     pub python_classes: Vec<String>,
     /// Glob patterns matching test function/method names (default: `["test_*"]`).
     pub python_functions: Vec<String>,
+    /// Directory name/path glob patterns skipped during test discovery (`norecursedirs`).
+    #[serde(default)]
+    pub norecursedirs: Vec<String>,
+    /// Active pytest configuration filename detected via pytest's standard precedence order
+    /// (`pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pytest_config_source: Option<String>,
     /// Python package source roots (e.g., `["src"]`, detected from hatch/setuptools or auto-detected).
     pub source_roots: Vec<String>,
     /// Opt-in project autouse fixtures verified to be pure/DB-conditional guards (zero hardcoding in engine!).
@@ -74,6 +85,8 @@ impl Default for PyrnConfig {
             python_files: vec!["test_*.py".to_string(), "*_test.py".to_string()],
             python_classes: vec!["Test*".to_string()],
             python_functions: vec!["test_*".to_string()],
+            norecursedirs: Vec::new(),
+            pytest_config_source: None,
             source_roots: Vec::new(),
             pure_autouse_guards: Vec::new(),
             ignore: Vec::new(),
@@ -99,6 +112,8 @@ struct PyrnTomlFile {
     python_classes: Option<Vec<String>>,
     #[serde(default)]
     python_functions: Option<Vec<String>>,
+    #[serde(default)]
+    norecursedirs: Option<Vec<String>>,
     #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
     #[serde(default)]
@@ -128,6 +143,8 @@ struct PyrnTomlFile {
 #[derive(Debug, Default, Deserialize)]
 struct PyrnRunnerSection {
     #[serde(default)]
+    norecursedirs: Option<Vec<String>>,
+    #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
     #[serde(default)]
     ignore: Option<Vec<String>>,
@@ -154,50 +171,166 @@ struct PyrnTiaSection {
 }
 
 impl PyrnConfig {
-    /// Load and merge configuration purely from a `TreeSource` (`pyproject.toml` + `.pyrn.toml` / `pyrn.toml`).
+    /// Load and merge configuration purely from a `TreeSource` following pytest's documented
+    /// config precedence (`pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest.ini_options]`,
+    /// `tox.ini` `[pytest]`, `setup.cfg` `[tool:pytest]`), plus `pyproject.toml` `[tool.hatch]` /
+    /// `[tool.pyrn]` and `.pyrn.toml` / `pyrn.toml` overrides.
     #[must_use]
     pub fn from_tree(tree: &dyn TreeSource) -> Self {
-        let mut cfg = Self::default();
-
-        // 1. Parse `pyproject.toml` ([tool.pytest.ini_options], [tool.hatch], [tool.pyrn])
-        if let Some(bytes) = tree.get("pyproject.toml")
-            && let Ok(text) = std::str::from_utf8(bytes)
-        {
-            cfg.apply_pyproject_toml(text);
-        }
-
-        // 2. Parse `.pyrn.toml` or `pyrn.toml` (overrides pyproject defaults)
-        for candidate in [".pyrn.toml", "pyrn.toml"] {
-            if let Some(bytes) = tree.get(candidate)
-                && let Ok(text) = std::str::from_utf8(bytes)
-            {
-                cfg.apply_pyrn_toml(text);
-            }
-        }
-
-        cfg
+        Self::load_with_reader(|rel| {
+            tree.get(rel)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(ToOwned::to_owned)
+        })
     }
 
     /// Convenience helper when loading from a directory on disk (`fs` feature).
     #[cfg(feature = "fs")]
     #[must_use]
     pub fn load_from_dir(root: &std::path::Path) -> Self {
-        let mut cfg = Self::default();
-        let pyproj = root.join("pyproject.toml");
-        if let Ok(text) = std::fs::read_to_string(pyproj) {
-            cfg.apply_pyproject_toml(&text);
+        Self::load_with_reader(|rel| std::fs::read_to_string(root.join(rel)).ok())
+    }
+
+    /// Detect the active pytest configuration file in `root` following pytest's official precedence:
+    /// `pytest.ini` > `.pytest.ini` > `pyproject.toml` (`[tool.pytest.ini_options]`) >
+    /// `tox.ini` (`[pytest]`) > `setup.cfg` (`[tool:pytest]`).
+    #[cfg(feature = "fs")]
+    #[must_use]
+    pub fn detect_pytest_config_in_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
+        let name = Self::detect_pytest_config_with_reader(|rel| {
+            std::fs::read_to_string(root.join(rel)).ok()
+        })?;
+        Some(root.join(name))
+    }
+
+    /// Detect the active pytest configuration filename in a `TreeSource`.
+    #[must_use]
+    pub fn detect_pytest_config_in_tree(tree: &dyn TreeSource) -> Option<&'static str> {
+        Self::detect_pytest_config_with_reader(|rel| {
+            tree.get(rel)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(ToOwned::to_owned)
+        })
+    }
+
+    fn detect_pytest_config_with_reader<F>(mut read: F) -> Option<&'static str>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        if read("pytest.ini").is_some() {
+            return Some("pytest.ini");
         }
+        if read(".pytest.ini").is_some() {
+            return Some(".pytest.ini");
+        }
+        if let Some(pyproj) = read("pyproject.toml")
+            && pyproject_has_pytest_ini_options(&pyproj)
+        {
+            return Some("pyproject.toml");
+        }
+        if let Some(tox) = read("tox.ini")
+            && parse_ini_section(&tox, "pytest").is_some()
+        {
+            return Some("tox.ini");
+        }
+        if let Some(setup_cfg) = read("setup.cfg")
+            && parse_ini_section(&setup_cfg, "tool:pytest").is_some()
+        {
+            return Some("setup.cfg");
+        }
+        None
+    }
+
+    fn load_with_reader<F>(mut read: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+
+        let pytest_ini = read("pytest.ini");
+        let dot_pytest_ini = read(".pytest.ini");
+        let pyproject_toml = read("pyproject.toml");
+        let tox_ini = read("tox.ini");
+        let setup_cfg = read("setup.cfg");
+
+        // 1. Apply the single winning pytest configuration file in pytest's official precedence order.
+        if let Some(ref text) = pytest_ini {
+            cfg.pytest_config_source = Some("pytest.ini".to_string());
+            cfg.apply_pytest_ini(text, "pytest");
+        } else if let Some(ref text) = dot_pytest_ini {
+            cfg.pytest_config_source = Some(".pytest.ini".to_string());
+            cfg.apply_pytest_ini(text, "pytest");
+        } else if let Some(ref text) = pyproject_toml
+            && pyproject_has_pytest_ini_options(text)
+        {
+            cfg.pytest_config_source = Some("pyproject.toml".to_string());
+            cfg.apply_pyproject_pytest_options(text);
+        } else if let Some(ref text) = tox_ini
+            && cfg.apply_pytest_ini(text, "pytest")
+        {
+            cfg.pytest_config_source = Some("tox.ini".to_string());
+        } else if let Some(ref text) = setup_cfg
+            && cfg.apply_pytest_ini(text, "tool:pytest")
+        {
+            cfg.pytest_config_source = Some("setup.cfg".to_string());
+        }
+
+        // 2. Always apply `[tool.hatch.build.targets.wheel]` and `[tool.pyrn]` from `pyproject.toml`
+        //    without clobbering pytest options loaded from a higher-precedence `pytest.ini`/`.pytest.ini`.
+        if let Some(ref text) = pyproject_toml {
+            cfg.apply_pyproject_non_pytest(text);
+        }
+
+        // 3. Parse `.pyrn.toml` or `pyrn.toml` (overrides all pytest and pyproject defaults).
         for candidate in [".pyrn.toml", "pyrn.toml"] {
-            let p = root.join(candidate);
-            if let Ok(text) = std::fs::read_to_string(p) {
+            if let Some(text) = read(candidate) {
                 cfg.apply_pyrn_toml(&text);
             }
         }
+
         cfg
     }
 
-    /// Parse relevant sections from a `pyproject.toml` string.
-    pub fn apply_pyproject_toml(&mut self, text: &str) {
+    /// Parse `[pytest]` (for `pytest.ini` / `.pytest.ini` / `tox.ini`) or `[tool:pytest]`
+    /// (for `setup.cfg`) from an INI string. Returns `true` if `section` was present.
+    pub fn apply_pytest_ini(&mut self, text: &str, section: &str) -> bool {
+        let Some(entries) = parse_ini_section(text, section) else {
+            return false;
+        };
+        if let Some(raw) = entries.get("testpaths") {
+            let v = split_ini_list(raw);
+            if !v.is_empty() {
+                self.testpaths = v;
+            }
+        }
+        if let Some(raw) = entries.get("python_files") {
+            let v = split_ini_list(raw);
+            if !v.is_empty() {
+                self.python_files = v;
+            }
+        }
+        if let Some(raw) = entries.get("python_classes") {
+            let v = split_ini_list(raw);
+            if !v.is_empty() {
+                self.python_classes = v;
+            }
+        }
+        if let Some(raw) = entries.get("python_functions") {
+            let v = split_ini_list(raw);
+            if !v.is_empty() {
+                self.python_functions = v;
+            }
+        }
+        if let Some(raw) = entries.get("norecursedirs") {
+            let v = split_ini_list(raw);
+            if !v.is_empty() {
+                self.norecursedirs = v;
+            }
+        }
+        true
+    }
+
+    fn apply_pyproject_pytest_options(&mut self, text: &str) {
         let Ok(val) = toml::from_str::<toml::Value>(text) else {
             return;
         };
@@ -218,7 +351,16 @@ impl PyrnConfig {
             if let Some(v) = extract_str_list(ini.get("python_functions")) {
                 self.python_functions = v;
             }
+            if let Some(v) = extract_str_list(ini.get("norecursedirs")) {
+                self.norecursedirs = v;
+            }
         }
+    }
+
+    fn apply_pyproject_non_pytest(&mut self, text: &str) {
+        let Ok(val) = toml::from_str::<toml::Value>(text) else {
+            return;
+        };
         if let Some(pkgs) = val
             .get("tool")
             .and_then(|t| t.get("hatch"))
@@ -244,6 +386,12 @@ impl PyrnConfig {
         }
     }
 
+    /// Parse relevant sections from a `pyproject.toml` string.
+    pub fn apply_pyproject_toml(&mut self, text: &str) {
+        self.apply_pyproject_pytest_options(text);
+        self.apply_pyproject_non_pytest(text);
+    }
+
     /// Parse a standalone `.pyrn.toml` / `pyrn.toml` string.
     pub fn apply_pyrn_toml(&mut self, text: &str) {
         if let Ok(parsed) = toml::from_str::<PyrnTomlFile>(text) {
@@ -263,6 +411,9 @@ impl PyrnConfig {
         }
         if let Some(v) = parsed.python_functions {
             self.python_functions = v;
+        }
+        if let Some(v) = parsed.norecursedirs {
+            self.norecursedirs = v;
         }
         if let Some(v) = parsed.pure_autouse_guards {
             self.pure_autouse_guards = v;
@@ -295,6 +446,9 @@ impl PyrnConfig {
             self.symbol_level_tia = v;
         }
         if let Some(runner) = parsed.runner {
+            if let Some(v) = runner.norecursedirs {
+                self.norecursedirs = v;
+            }
             if let Some(v) = runner.pure_autouse_guards {
                 self.pure_autouse_guards = v;
             }
@@ -413,6 +567,153 @@ impl PyrnConfig {
         }
         false
     }
+
+    /// Return `true` if a directory name or relative directory path matches configured `norecursedirs`.
+    #[must_use]
+    pub fn is_norecursedir(&self, dir_name: &str, rel_dir: Option<&str>) -> bool {
+        if self.norecursedirs.is_empty() {
+            return false;
+        }
+        let norm_rel = rel_dir.map(normalize_ignore_path);
+        for raw in &self.norecursedirs {
+            let pat = normalize_ignore_path(raw);
+            if pat.is_empty() {
+                continue;
+            }
+            if pat.contains('/') {
+                if let Some(ref rel) = norm_rel
+                    && simple_glob_match(&pat, rel)
+                {
+                    return true;
+                }
+            } else if simple_glob_match(&pat, dir_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return `true` if any parent directory of `rel_path` matches configured `norecursedirs`.
+    #[must_use]
+    pub fn has_norecursedir_ancestor(&self, rel_path: &str) -> bool {
+        if self.norecursedirs.is_empty() {
+            return false;
+        }
+        let norm = normalize_ignore_path(rel_path);
+        let segments: Vec<&str> = norm.split('/').collect();
+        if segments.len() <= 1 {
+            return false;
+        }
+        let mut prefix = String::new();
+        for seg in &segments[..segments.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if self.is_norecursedir(seg, Some(&prefix)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn pyproject_has_pytest_ini_options(text: &str) -> bool {
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    val.get("tool")
+        .and_then(|t| t.get("pytest"))
+        .and_then(|p| p.get("ini_options"))
+        .is_some()
+}
+
+/// Zero-dependency INI section parser matching pytest/`iniconfig` conventions:
+/// - Matches `[section]` headers (exact trimmed name).
+/// - Supports `key = value` and `key: value` delimiters.
+/// - Supports indented multiline continuations and `#` / `;` comments.
+fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String, String>> {
+    let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut found_section = false;
+    let mut in_target = false;
+    let mut active_key: Option<String> = None;
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if !is_indented && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let name = trimmed[1..trimmed.len() - 1].trim();
+            in_target = name == target_section;
+            if in_target {
+                found_section = true;
+            }
+            active_key = None;
+            continue;
+        }
+
+        if !in_target {
+            continue;
+        }
+
+        if is_indented {
+            if let Some(ref key) = active_key
+                && let Some(val) = entries.get_mut(key)
+            {
+                if !val.is_empty() {
+                    val.push('\n');
+                }
+                val.push_str(trimmed);
+            }
+            continue;
+        }
+
+        let split_idx = line
+            .find(['=', ':'])
+            .filter(|&i| !line[..i].trim().is_empty());
+        if let Some(idx) = split_idx {
+            let key = line[..idx].trim().to_ascii_lowercase();
+            let val = line[idx + 1..].trim().to_owned();
+            entries.insert(key.clone(), val);
+            active_key = Some(key);
+        } else {
+            active_key = None;
+        }
+    }
+
+    found_section.then_some(entries)
+}
+
+fn split_ini_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn normalize_ignore_path(raw: &str) -> String {

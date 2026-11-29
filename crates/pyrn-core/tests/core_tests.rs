@@ -1279,3 +1279,119 @@ fn ignore_paths_and_globs_filter_dependency_graph_and_plan() {
     assert!(cfg.is_ignored("tests/sub/test_api_slow.py"));
     assert!(!cfg.is_ignored("tests/test_fast.py"));
 }
+
+#[test]
+fn pytest_ini_tox_ini_setup_cfg_discovery_precedence_and_norecursedirs() {
+    // 1. `setup.cfg` `[tool:pytest]` works even when a non-pytest `pyproject.toml` exists.
+    let mut t_setup = InMemoryTree::default();
+    t_setup.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"legacy-app\"\n[tool.hatch.build.targets.wheel]\npackages = [\"src/legacy\"]\n".to_vec(),
+    );
+    t_setup.insert(
+        "setup.cfg",
+        concat!(
+            "[metadata]\nname = legacy-app\n\n",
+            "[tool:pytest]\n",
+            "testpaths =\n    specs\n",
+            "python_files: spec_*.py\n",
+            "python_classes = Spec*\n",
+            "python_functions = check_*\n",
+            "norecursedirs = .git skipped_dir *_fixtures\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    t_setup.insert(
+        "specs/spec_ok.py",
+        b"def check_ok():\n    assert True\n".to_vec(),
+    );
+    t_setup.insert(
+        "specs/skipped_dir/spec_skip.py",
+        b"def check_skip():\n    assert True\n".to_vec(),
+    );
+    t_setup.insert(
+        "specs/old_fixtures/spec_fix.py",
+        b"def check_fix():\n    assert True\n".to_vec(),
+    );
+    let cfg_setup = PyrnConfig::from_tree(&t_setup);
+    assert_eq!(cfg_setup.pytest_config_source.as_deref(), Some("setup.cfg"));
+    assert_eq!(cfg_setup.testpaths, vec!["specs".to_owned()]);
+    assert_eq!(cfg_setup.python_files, vec!["spec_*.py".to_owned()]);
+    assert_eq!(cfg_setup.python_classes, vec!["Spec*".to_owned()]);
+    assert_eq!(cfg_setup.python_functions, vec!["check_*".to_owned()]);
+    assert_eq!(
+        cfg_setup.norecursedirs,
+        vec![
+            ".git".to_owned(),
+            "skipped_dir".to_owned(),
+            "*_fixtures".to_owned()
+        ]
+    );
+    assert_eq!(cfg_setup.source_roots, vec!["src".to_owned()]);
+
+    let g_setup = DependencyGraph::build(&t_setup, None, GraphConfig::default());
+    let files: Vec<&String> = g_setup.tests_by_file.keys().collect();
+    assert_eq!(files, vec!["specs/spec_ok.py"]);
+
+    // 2. `tox.ini` `[pytest]` takes precedence over `setup.cfg`.
+    let mut t_tox = t_setup.clone();
+    t_tox.insert(
+        "tox.ini",
+        b"[tox]\nenvlist = py312\n\n[pytest]\ntestpaths = tox_tests\npython_files = tox_*.py\n"
+            .to_vec(),
+    );
+    let cfg_tox = PyrnConfig::from_tree(&t_tox);
+    assert_eq!(cfg_tox.pytest_config_source.as_deref(), Some("tox.ini"));
+    assert_eq!(cfg_tox.testpaths, vec!["tox_tests".to_owned()]);
+    assert_eq!(cfg_tox.python_files, vec!["tox_*.py".to_owned()]);
+
+    // 3. `pyproject.toml` `[tool.pytest.ini_options]` takes precedence over `tox.ini` & `setup.cfg`.
+    let mut t_pyproj = t_tox.clone();
+    t_pyproj.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"modern\"\n[tool.pytest.ini_options]\ntestpaths = [\"pyproj_tests\"]\n"
+            .to_vec(),
+    );
+    let cfg_pyproj = PyrnConfig::from_tree(&t_pyproj);
+    assert_eq!(
+        cfg_pyproj.pytest_config_source.as_deref(),
+        Some("pyproject.toml")
+    );
+    assert_eq!(cfg_pyproj.testpaths, vec!["pyproj_tests".to_owned()]);
+
+    // 4. `.pytest.ini` beats `pyproject.toml`, and `pytest.ini` beats `.pytest.ini`.
+    let mut t_dot_ini = t_pyproj.clone();
+    t_dot_ini.insert(
+        ".pytest.ini",
+        b"[pytest]\ntestpaths = dot_ini_tests\n".to_vec(),
+    );
+    let cfg_dot_ini = PyrnConfig::from_tree(&t_dot_ini);
+    assert_eq!(
+        cfg_dot_ini.pytest_config_source.as_deref(),
+        Some(".pytest.ini")
+    );
+    assert_eq!(cfg_dot_ini.testpaths, vec!["dot_ini_tests".to_owned()]);
+
+    let mut t_ini = t_dot_ini.clone();
+    t_ini.insert(
+        "pytest.ini",
+        b"[pytest]\n# comment\ntestpaths =\n    ini_unit\n    ini_int\n".to_vec(),
+    );
+    let cfg_ini = PyrnConfig::from_tree(&t_ini);
+    assert_eq!(cfg_ini.pytest_config_source.as_deref(), Some("pytest.ini"));
+    assert_eq!(
+        cfg_ini.testpaths,
+        vec!["ini_unit".to_owned(), "ini_int".to_owned()]
+    );
+
+    // 5. `.pyrn.toml` overrides all pytest config sources cleanly.
+    let mut t_override = t_ini.clone();
+    t_override.insert(".pyrn.toml", b"testpaths = [\"override_tests\"]\n".to_vec());
+    let cfg_override = PyrnConfig::from_tree(&t_override);
+    assert_eq!(
+        cfg_override.pytest_config_source.as_deref(),
+        Some("pytest.ini")
+    );
+    assert_eq!(cfg_override.testpaths, vec!["override_tests".to_owned()]);
+}

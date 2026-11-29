@@ -664,10 +664,10 @@ pub async fn execute_cold_run_with_exclusions(
     let auth_token = generate_auth_token();
 
     let conftest_seed_dir = find_conftest_seed_dir(&cfg.project_root, &files);
-    let config_file = cfg.config_file.clone().or_else(|| {
-        let p = cfg.project_root.join("pyproject.toml");
-        p.is_file().then_some(p)
-    });
+    let config_file = cfg
+        .config_file
+        .clone()
+        .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
 
     let cov_shard_dir = if effective_cov_sysmon {
         let d = short_sandbox_root().join(format!(
