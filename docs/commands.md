@@ -39,7 +39,7 @@ Every subcommand follows one deterministic exit code contract:
 | --- | --- |
 | `0` | All selected tests passed (`pass`), every failing test passed on rerun (`flaky`), or an informational/management command succeeded (`plan`, `daemon start`, running `daemon status`, `daemon stop`, `cache status`, `cache prune`, `doctor`, `replay-git`). |
 | `1` | Deterministic test failure, setup/teardown/collection error, worker crash, or timeout (`failed` / `timed_out`), or `pyrn daemon status` when no active daemon is running. |
-| `2` | Invalid CLI arguments, invalid `--role` / `--tier` / `--workers` value, missing repository path, missing daemon on `daemon stop`, missing native executable in the Python launcher, or any other configuration/operational error. |
+| `2` | Invalid CLI arguments, invalid `--role` / `--tier` / `--workers` value, missing repository or target path, malformed `file::nodeid` selector, missing daemon on `daemon stop`, missing native executable in the Python launcher, or any other configuration/operational error. |
 
 Stream conventions:
 
@@ -75,10 +75,10 @@ pyrn run [OPTIONS] [TARGETS_AND_EXTRA]...
 
 ### Target and pass-through argument parsing
 
-Trailing positional arguments before `--` that do not begin with `-` are treated as target test files or directories. Arguments starting with `-`, and all arguments after `--`, are forwarded as extra pytest arguments:
+Trailing positional arguments before `--` that do not begin with `-` are treated as target test files, directories, or pytest-style `file::nodeid` selectors (functions, classes, methods, and parametrized items). Any explicitly supplied target path that does not exist on disk exits with code `2`. Arguments starting with `-`, and all arguments after `--`, are forwarded as extra pytest arguments:
 
 ```sh
-pyrn run --repo . tests/unit/test_billing.py -- -vv --maxfail=3
+pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv --maxfail=3
 ```
 
 ### Options

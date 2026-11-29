@@ -1475,12 +1475,15 @@ def main() -> int:
 
             if explicit_nodeids is not None:
                 wanted = set(explicit_nodeids)
+                wanted_prefixes = tuple(f"{w}::" for w in wanted)
 
                 def _matches_wanted(nid: str) -> bool:
                     if nid in wanted:
                         return True
                     bracket = nid.find("[")
-                    return bracket != -1 and nid[:bracket] in wanted
+                    if bracket != -1 and nid[:bracket] in wanted:
+                        return True
+                    return nid.startswith(wanted_prefixes)
 
                 items = [it for it in items if _matches_wanted(it.nodeid)]
             elif shard_total > 1:

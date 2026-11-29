@@ -1,10 +1,12 @@
 //! Fast Rust test discovery, static resource-affinity classification,
 //! BLAKE3 schema/code epoch fingerprinting, and content-hash + deletion invalidation.
 
+use crate::isolation::clean_canonical_path;
 use crate::protocol::ResourceLane;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use pyrn_core::config::PyrnConfig;
-use std::collections::BTreeMap;
+use pyrn_core::tree::normalize_rel_path;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -67,23 +69,318 @@ pub fn to_rel_posix(project_root: &Path, abs_path: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-/// Discover test files under `targets` (files or directories) honoring `PyrnConfig`
-/// (`testpaths` and `python_files`, e.g. `test_*.py` AND `*_test.py`), and classify each statically.
-pub fn discover_test_files(
+/// Resolved representation of CLI/runner target specifications (`file`, `dir`, or `file::nodeid`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedTargets {
+    /// Filesystem targets (files or directories) to discover tests from.
+    pub file_targets: Vec<String>,
+    /// Per-file nodeid filters derived from `file::nodeid` targets.
+    ///
+    /// Only files targeted exclusively via `file::nodeid` appear here. If a file is also
+    /// targeted directly as a whole file or lies inside a targeted directory, the union selects
+    /// the whole file and no restriction is recorded here.
+    pub explicit_nodeids_by_file: BTreeMap<String, Vec<String>>,
+    /// Files explicitly targeted as whole files (repo-relative POSIX paths).
+    pub whole_files: BTreeSet<String>,
+    /// Directories explicitly targeted (repo-relative POSIX paths; `""` means repository root).
+    pub whole_dirs: BTreeSet<String>,
+}
+
+impl ResolvedTargets {
+    /// Returns `true` if no explicit targets were supplied (default `testpaths` apply).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.file_targets.is_empty()
+    }
+
+    /// Returns `true` if `rel_file` matches the resolved explicit targets (or if no explicit
+    /// targets were supplied).
+    #[must_use]
+    pub fn matches_file(&self, rel_file: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let norm = normalize_rel_path(rel_file);
+        if self.whole_files.contains(&norm) || self.explicit_nodeids_by_file.contains_key(&norm) {
+            return true;
+        }
+        self.whole_dirs.iter().any(|dir| {
+            let trimmed = dir.trim_end_matches('/');
+            trimmed.is_empty()
+                || trimmed == "."
+                || norm == trimmed
+                || norm.starts_with(&format!("{trimmed}/"))
+        })
+    }
+
+    /// Returns `true` if a static AST base `nodeid` in `file_path` is covered by the resolved
+    /// targets for CAS lookup/seeding.
+    ///
+    /// Parametrized-slice selectors (containing `[`) intentionally return `false` unless another
+    /// non-parametrized selector in the same file covers the full family, ensuring partial
+    /// parametrized runs never poison or misreport full-family CAS cache entries.
+    #[must_use]
+    pub fn allows_static_nodeid(&self, file_path: &str, static_nodeid: &str) -> bool {
+        let norm = normalize_rel_path(file_path);
+        let Some(selectors) = self.explicit_nodeids_by_file.get(&norm) else {
+            return true;
+        };
+        selectors
+            .iter()
+            .any(|sel| !sel.contains('[') && nodeid_matches_selector(static_nodeid, sel))
+    }
+
+    /// Returns `true` if a dynamically observed base nodeid in `file_path` overlaps the resolved
+    /// targets for that file.
+    #[must_use]
+    pub fn matches_dynamic_base(&self, file_path: &str, dynamic_base: &str) -> bool {
+        let norm = normalize_rel_path(file_path);
+        let Some(selectors) = self.explicit_nodeids_by_file.get(&norm) else {
+            return true;
+        };
+        selectors.iter().any(|sel| {
+            nodeid_matches_selector(dynamic_base, sel) || nodeid_matches_selector(sel, dynamic_base)
+        })
+    }
+
+    /// Combine discovered files, resolved target `::nodeid` filters, and an optional caller-supplied
+    /// `explicit_nodeids_by_file` allowlist into `(selected_files, per_file_nodeid_filters)`.
+    ///
+    /// Files present in `selected_files` without an entry in `per_file_nodeid_filters` run as whole
+    /// files; files with an entry run only those nodeid selectors.
+    #[must_use]
+    pub fn filter_discovered_files(
+        &self,
+        files: Vec<DiscoveredFile>,
+        caller_explicit: Option<&BTreeMap<String, Vec<String>>>,
+    ) -> (Vec<DiscoveredFile>, BTreeMap<String, Vec<String>>) {
+        let mut selected = Vec::with_capacity(files.len());
+        let mut filters = BTreeMap::new();
+
+        for f in files {
+            let target_sels = self.explicit_nodeids_by_file.get(&f.rel_path);
+            let caller_sels = match caller_explicit {
+                Some(map) => match map.get(&f.rel_path) {
+                    Some(v) if !v.is_empty() => Some(v),
+                    _ => continue,
+                },
+                None => None,
+            };
+
+            match (target_sels, caller_sels) {
+                (None, None) => selected.push(f),
+                (Some(t), None) => {
+                    if !t.is_empty() {
+                        filters.insert(f.rel_path.clone(), t.clone());
+                        selected.push(f);
+                    }
+                }
+                (None, Some(c)) => {
+                    filters.insert(f.rel_path.clone(), c.clone());
+                    selected.push(f);
+                }
+                (Some(t), Some(c)) => {
+                    let merged = intersect_nodeid_selectors(t, c);
+                    if !merged.is_empty() {
+                        filters.insert(f.rel_path.clone(), merged);
+                        selected.push(f);
+                    }
+                }
+            }
+        }
+
+        (selected, filters)
+    }
+}
+
+/// Return `true` if a pytest `nodeid` (or static base nodeid) is selected by `selector`.
+///
+/// Matches:
+/// - Exact match: `tests/test_a.py::test_one` matches `tests/test_a.py::test_one`
+/// - Parametrized item against base selector: `tests/test_a.py::test_one[p1]` matches `tests/test_a.py::test_one`
+/// - Class/collector prefix: `tests/test_a.py::TestCls::test_m[p1]` matches `tests/test_a.py::TestCls`
+#[must_use]
+pub fn nodeid_matches_selector(nodeid: &str, selector: &str) -> bool {
+    if nodeid == selector {
+        return true;
+    }
+    if let Some((base, _)) = nodeid.split_once('[')
+        && base == selector
+    {
+        return true;
+    }
+    nodeid
+        .strip_prefix(selector)
+        .is_some_and(|rest| rest.starts_with("::"))
+}
+
+/// Intersect two sets of hierarchical pytest nodeid selectors for the same file, keeping the
+/// narrower matching selector(s) in deterministic deduplicated order.
+#[must_use]
+pub fn intersect_nodeid_selectors(target_sels: &[String], caller_sels: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for c in caller_sels {
+        if target_sels.iter().any(|t| nodeid_matches_selector(c, t)) && seen.insert(c.clone()) {
+            out.push(c.clone());
+        }
+    }
+    for t in target_sels {
+        if caller_sels.iter().any(|c| nodeid_matches_selector(t, c)) && seen.insert(t.clone()) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+/// Parse and validate explicit target arguments (`file`, `dir`, or `file::nodeid`) against
+/// `project_root`.
+///
+/// Empty `targets` returns an empty [`ResolvedTargets`] (signaling default `config.testpaths`).
+/// Non-empty `targets` fail fast with an error if any target path does not exist on disk or uses
+/// a malformed `::nodeid` selector.
+pub fn resolve_targets(project_root: &Path, targets: &[String]) -> Result<ResolvedTargets> {
+    if targets.is_empty() {
+        return Ok(ResolvedTargets::default());
+    }
+
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+
+    let mut file_targets = Vec::new();
+    let mut seen_file_targets = BTreeSet::new();
+    let mut raw_nodeids_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut whole_files = BTreeSet::new();
+    let mut whole_dirs = BTreeSet::new();
+
+    for raw in targets {
+        if raw.trim().is_empty() {
+            bail!("invalid empty test target");
+        }
+        let (raw_path, selector_opt) = match raw.split_once("::") {
+            Some((path_part, sel_part)) => (path_part, Some(sel_part)),
+            None => (raw.as_str(), None),
+        };
+        if raw_path.trim().is_empty() {
+            bail!("invalid target '{raw}': missing test file path before '::'");
+        }
+        if let Some(selector) = selector_opt {
+            let base_sel = selector.split('[').next().unwrap_or(selector);
+            if selector.trim().is_empty()
+                || base_sel.is_empty()
+                || base_sel.split("::").any(|seg| seg.trim().is_empty())
+            {
+                bail!("invalid target '{raw}': empty nodeid selector after '::'");
+            }
+        }
+
+        let p = PathBuf::from(raw_path);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            project_root.join(&p)
+        };
+        if !full.exists() {
+            bail!("target path does not exist: '{raw_path}'");
+        }
+
+        let canon = clean_canonical_path(
+            fs::canonicalize(&full).with_context(|| format!("resolve target path '{raw_path}'"))?,
+        );
+        let is_inside_root = canon.strip_prefix(&root_canon).is_ok();
+        let rel = to_rel_posix(&root_canon, &canon);
+
+        if canon.is_dir() {
+            if selector_opt.is_some() {
+                bail!(
+                    "invalid nodeid target '{raw}': '{raw_path}' is a directory, expected a Python test file"
+                );
+            }
+            whole_dirs.insert(rel.clone());
+            let target_str = if rel.is_empty() {
+                ".".to_owned()
+            } else {
+                rel.clone()
+            };
+            if seen_file_targets.insert(target_str.clone()) {
+                file_targets.push(target_str);
+            }
+        } else if canon.is_file() {
+            if let Some(selector) = selector_opt {
+                if canon.extension().and_then(|e| e.to_str()) != Some("py") {
+                    bail!("invalid nodeid target '{raw}': '{raw_path}' is not a Python (.py) file");
+                }
+                if !is_inside_root {
+                    bail!(
+                        "invalid nodeid target '{raw}': target file must be inside the repository root"
+                    );
+                }
+                let canonical_nodeid = format!("{rel}::{selector}");
+                let entry = raw_nodeids_by_file.entry(rel.clone()).or_default();
+                if !entry.contains(&canonical_nodeid) {
+                    entry.push(canonical_nodeid);
+                }
+                if seen_file_targets.insert(rel.clone()) {
+                    file_targets.push(rel);
+                }
+            } else {
+                whole_files.insert(rel.clone());
+                if seen_file_targets.insert(rel.clone()) {
+                    file_targets.push(rel);
+                }
+            }
+        } else {
+            bail!("target path is neither a file nor a directory: '{raw_path}'");
+        }
+    }
+
+    let mut explicit_nodeids_by_file = BTreeMap::new();
+    for (file_rel, nodeids) in raw_nodeids_by_file {
+        let covered_by_whole = whole_files.contains(&file_rel)
+            || whole_dirs.iter().any(|dir| {
+                let trimmed = dir.trim_end_matches('/');
+                trimmed.is_empty()
+                    || trimmed == "."
+                    || file_rel == trimmed
+                    || file_rel.starts_with(&format!("{trimmed}/"))
+            });
+        if !covered_by_whole {
+            explicit_nodeids_by_file.insert(file_rel, nodeids);
+        }
+    }
+
+    Ok(ResolvedTargets {
+        file_targets,
+        explicit_nodeids_by_file,
+        whole_files,
+        whole_dirs,
+    })
+}
+
+/// Discover test files under `targets` (files, directories, or `file::nodeid` targets) honoring
+/// `PyrnConfig` (`testpaths` and `python_files`, e.g. `test_*.py` AND `*_test.py`), returning both
+/// discovered files and the resolved target restrictions.
+pub fn discover_test_files_with_targets(
     project_root: &Path,
     targets: &[String],
     exclude_markers: Option<&str>,
     config: &PyrnConfig,
-) -> Result<Vec<DiscoveredFile>> {
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let resolved = resolve_targets(&root_canon, targets)?;
+
     let mut seen = BTreeMap::<String, PathBuf>::new();
-    let effective_targets: Vec<String> = if targets.is_empty() {
+    let effective_targets: Vec<String> = if resolved.is_empty() {
         if config.testpaths.is_empty() {
             vec!["tests".to_owned()]
         } else {
             config.testpaths.clone()
         }
     } else {
-        targets.to_vec()
+        resolved.file_targets.clone()
     };
 
     for raw in &effective_targets {
@@ -91,12 +388,13 @@ pub fn discover_test_files(
         let full = if p.is_absolute() {
             p
         } else {
-            project_root.join(&p)
+            root_canon.join(&p)
         };
         if full.is_file() {
-            let rel = to_rel_posix(project_root, &full);
-            if full.extension().and_then(|e| e.to_str()) == Some("py") {
-                seen.insert(rel, full);
+            let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
+            let rel = to_rel_posix(&root_canon, &canon);
+            if canon.extension().and_then(|e| e.to_str()) == Some("py") {
+                seen.insert(rel, canon);
             }
             continue;
         }
@@ -107,7 +405,7 @@ pub fn discover_test_files(
                 .flatten()
             {
                 if entry.file_type().is_file() {
-                    let rel = to_rel_posix(project_root, entry.path());
+                    let rel = to_rel_posix(&root_canon, entry.path());
                     if config.matches_test_filename(&rel) {
                         seen.insert(rel, entry.path().to_path_buf());
                     }
@@ -155,7 +453,20 @@ pub fn discover_test_files(
         });
     }
 
-    Ok(out)
+    Ok((out, resolved))
+}
+
+/// Discover test files under `targets` (files, directories, or `file::nodeid` targets) honoring
+/// `PyrnConfig` (`testpaths` and `python_files`, e.g. `test_*.py` AND `*_test.py`), and classify
+/// each statically.
+pub fn discover_test_files(
+    project_root: &Path,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+) -> Result<Vec<DiscoveredFile>> {
+    discover_test_files_with_targets(project_root, targets, exclude_markers, config)
+        .map(|(files, _)| files)
 }
 
 fn is_ignored_dir(name: &str) -> bool {
@@ -411,6 +722,160 @@ mod tests {
                 "tests/deleted_test.py".to_owned(),
                 "tests/test_edit.py".to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_targets_parses_nodeids_classes_params_and_mixed_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("tests/unit")).unwrap();
+        fs::write(
+            dir.path().join("tests/unit/test_alpha.py"),
+            "def test_one(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("tests/unit/test_beta.py"),
+            "def test_two(): pass\n",
+        )
+        .unwrap();
+
+        // Single function, class, parametrized with `::` inside brackets, `./` and absolute paths.
+        let abs_alpha = dir.path().join("tests/unit/test_alpha.py");
+        let resolved = resolve_targets(
+            dir.path(),
+            &[
+                "./tests/unit/test_alpha.py::test_one".to_owned(),
+                format!("{}::TestCls::test_m[a::b]", abs_alpha.display()),
+                "tests/unit/test_beta.py".to_owned(),
+            ],
+        )
+        .expect("resolve mixed targets");
+
+        assert_eq!(
+            resolved.file_targets,
+            vec![
+                "tests/unit/test_alpha.py".to_owned(),
+                "tests/unit/test_beta.py".to_owned()
+            ]
+        );
+        assert_eq!(
+            resolved
+                .explicit_nodeids_by_file
+                .get("tests/unit/test_alpha.py"),
+            Some(&vec![
+                "tests/unit/test_alpha.py::test_one".to_owned(),
+                "tests/unit/test_alpha.py::TestCls::test_m[a::b]".to_owned(),
+            ])
+        );
+        // Whole sibling file is NOT restricted.
+        assert!(
+            !resolved
+                .explicit_nodeids_by_file
+                .contains_key("tests/unit/test_beta.py")
+        );
+        assert!(resolved.whole_files.contains("tests/unit/test_beta.py"));
+
+        // Whole file or enclosing directory collapses nodeid restrictions for that file.
+        let collapsed_file = resolve_targets(
+            dir.path(),
+            &[
+                "tests/unit/test_alpha.py::test_one".to_owned(),
+                "tests/unit/test_alpha.py".to_owned(),
+            ],
+        )
+        .expect("collapse same file");
+        assert!(collapsed_file.explicit_nodeids_by_file.is_empty());
+
+        let collapsed_dir = resolve_targets(
+            dir.path(),
+            &[
+                "tests/unit/test_alpha.py::test_one".to_owned(),
+                "tests/unit".to_owned(),
+            ],
+        )
+        .expect("collapse enclosing dir");
+        assert!(collapsed_dir.explicit_nodeids_by_file.is_empty());
+    }
+
+    #[test]
+    fn resolve_targets_rejects_missing_and_malformed_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("tests")).unwrap();
+        fs::write(dir.path().join("tests/test_ok.py"), "def test_a(): pass\n").unwrap();
+        fs::write(dir.path().join("README.md"), "# docs\n").unwrap();
+
+        let outside = tempfile::tempdir().expect("outside dir");
+        let outside_file = outside.path().join("test_ext.py");
+        fs::write(&outside_file, "def test_ext(): pass\n").unwrap();
+
+        let bad_cases = vec![
+            vec!["".to_owned()],
+            vec!["tests/does_not_exist.py".to_owned()],
+            vec!["tests/does_not_exist.py::test_one".to_owned()],
+            vec!["::test_one".to_owned()],
+            vec!["tests/test_ok.py::".to_owned()],
+            vec!["tests/test_ok.py::TestCls::".to_owned()],
+            vec!["tests/test_ok.py::::test_a".to_owned()],
+            vec!["tests/test_ok.py::[p1]".to_owned()],
+            vec!["tests::test_a".to_owned()],
+            vec!["README.md::test_a".to_owned()],
+            vec![format!("{}::test_ext", outside_file.display())],
+        ];
+        for case in bad_cases {
+            assert!(
+                resolve_targets(dir.path(), &case).is_err(),
+                "expected error for invalid target {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nodeid_selector_matching_and_intersection_respect_boundaries() {
+        assert!(nodeid_matches_selector(
+            "tests/test_a.py::test_one",
+            "tests/test_a.py::test_one"
+        ));
+        assert!(nodeid_matches_selector(
+            "tests/test_a.py::test_one[a::b]",
+            "tests/test_a.py::test_one"
+        ));
+        assert!(nodeid_matches_selector(
+            "tests/test_a.py::TestCls::test_m[p1]",
+            "tests/test_a.py::TestCls"
+        ));
+        assert!(!nodeid_matches_selector(
+            "tests/test_a.py::TestClsExtra::test_m",
+            "tests/test_a.py::TestCls"
+        ));
+        assert!(!nodeid_matches_selector(
+            "tests/test_a.py::test_one_more",
+            "tests/test_a.py::test_one"
+        ));
+        assert!(!nodeid_matches_selector(
+            "tests/test_a.py::test_one[p2]",
+            "tests/test_a.py::test_one[p1]"
+        ));
+
+        let inter = intersect_nodeid_selectors(
+            &["tests/test_a.py::TestCls".to_owned()],
+            &[
+                "tests/test_a.py::TestCls::test_m[p1]".to_owned(),
+                "tests/test_a.py::test_other".to_owned(),
+            ],
+        );
+        assert_eq!(
+            inter,
+            vec!["tests/test_a.py::TestCls::test_m[p1]".to_owned()]
+        );
+
+        let reverse_inter = intersect_nodeid_selectors(
+            &["tests/test_a.py::TestCls::test_m[p1]".to_owned()],
+            &["tests/test_a.py::TestCls".to_owned()],
+        );
+        assert_eq!(
+            reverse_inter,
+            vec!["tests/test_a.py::TestCls::test_m[p1]".to_owned()]
         );
     }
 }

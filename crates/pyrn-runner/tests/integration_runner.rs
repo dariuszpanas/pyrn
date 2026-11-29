@@ -1346,3 +1346,356 @@ async fn cov_sysmon_daemon_switches_per_module_filters_without_restart() {
     assert!(matches!(stop, DaemonResponse::Stopped));
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn nodeid_targets_work_across_cold_daemon_and_tia_cache_and_reject_missing_paths() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon,
+        serve_daemon,
+    };
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    fs::create_dir_all(repo.path().join("pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.path().join("pkg/calc.py"),
+        "def inc(x):\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_targets.py"),
+        concat!(
+            "import pytest\n",
+            "from pkg.calc import inc\n\n",
+            "def test_one():\n",
+            "    assert inc(1) == 2\n\n",
+            "def test_two():\n",
+            "    assert inc(2) == 3\n\n",
+            "@pytest.mark.parametrize('val', ['a::b', 'other'])\n",
+            "def test_colon_param(val):\n",
+            "    assert isinstance(val, str)\n\n",
+            "@pytest.mark.parametrize('k', ['pass_case', 'fail_case'])\n",
+            "def test_partial_param(k):\n",
+            "    assert k == 'pass_case'\n\n",
+            "class TestCls:\n",
+            "    def test_first(self):\n",
+            "        assert True\n\n",
+            "    @pytest.mark.parametrize('p', ['p1', 'p2'])\n",
+            "    def test_m(self, p):\n",
+            "        assert p in ('p1', 'p2')\n\n",
+            "class TestClsExtra:\n",
+            "    def test_should_not_run(self):\n",
+            "        assert True\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_sibling.py"),
+        "def test_sib():\n    assert True\n",
+    )
+    .unwrap();
+
+    let nodeids_of = |rep: &pyrn_runner::RunReport| -> Vec<String> {
+        let mut ids: Vec<String> = rep.results.iter().map(|r| r.nodeid.clone()).collect();
+        ids.sort();
+        ids
+    };
+
+    // 1. Cold mode: function nodeid, parametrized method nodeid, and `::` inside param id.
+    let cold_fn = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/test_targets.py::test_one".to_owned(),
+            "tests/test_targets.py::TestCls::test_m[p1]".to_owned(),
+            "tests/test_targets.py::test_colon_param[a::b]".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold nodeid run");
+    assert_eq!(cold_fn.exit_code, 0, "{cold_fn:?}");
+    assert_eq!(
+        nodeids_of(&cold_fn),
+        vec![
+            "tests/test_targets.py::TestCls::test_m[p1]".to_owned(),
+            "tests/test_targets.py::test_colon_param[a::b]".to_owned(),
+            "tests/test_targets.py::test_one".to_owned(),
+        ]
+    );
+
+    // 2. Cold mode: class target runs all methods inside TestCls (and NOT TestClsExtra).
+    let cold_cls = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_targets.py::TestCls".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold class run");
+    assert_eq!(cold_cls.exit_code, 0, "{cold_cls:?}");
+    assert_eq!(
+        nodeids_of(&cold_cls),
+        vec![
+            "tests/test_targets.py::TestCls::test_first".to_owned(),
+            "tests/test_targets.py::TestCls::test_m[p1]".to_owned(),
+            "tests/test_targets.py::TestCls::test_m[p2]".to_owned(),
+        ]
+    );
+
+    // 3. Cold mode: mixed `file::nodeid` + sibling whole file runs nodeid in first and all in sibling.
+    let cold_mixed = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/test_targets.py::test_one".to_owned(),
+            "tests/test_sibling.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold mixed run");
+    assert_eq!(cold_mixed.exit_code, 0, "{cold_mixed:?}");
+    assert_eq!(
+        nodeids_of(&cold_mixed),
+        vec![
+            "tests/test_sibling.py::test_sib".to_owned(),
+            "tests/test_targets.py::test_one".to_owned(),
+        ]
+    );
+
+    // 4. Missing explicit target path fails fast with an error.
+    let missing_err = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/does_not_exist.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect_err("missing target should error");
+    assert!(
+        missing_err.to_string().contains("does not exist"),
+        "unexpected error: {missing_err:#}"
+    );
+
+    // 5. Unified `--tia --cache` with nodeid targets:
+    //    - caches `test_one` and serves it as a 0-worker CAS hit on Run 2 without including `test_two`.
+    let unified_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_targets.py::test_one".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: false,
+        tia: true,
+        cache: true,
+        changed_files: vec!["pkg/calc.py".to_owned()],
+        ..UnifiedRunOptions::default()
+    };
+    let u1 = execute_unified_run(&unified_opts)
+        .await
+        .expect("unified run 1");
+    assert_eq!(u1.report.exit_code, 0, "{:?}", u1.report);
+    assert_eq!(
+        nodeids_of(&u1.report),
+        vec!["tests/test_targets.py::test_one".to_owned()]
+    );
+    assert_eq!(u1.cache_seeded, 1);
+
+    let u2 = execute_unified_run(&unified_opts)
+        .await
+        .expect("unified run 2");
+    assert_eq!(u2.report.exit_code, 0, "{:?}", u2.report);
+    assert_eq!(u2.report.tests_cached, 1);
+    assert_eq!(u2.report.workers_requested, 0);
+    assert!(u2.report.worker_stats.is_empty());
+    assert_eq!(
+        nodeids_of(&u2.report),
+        vec!["tests/test_targets.py::test_one".to_owned()]
+    );
+    assert_eq!(u2.report.results[0].outcome, TestOutcome::Cached);
+
+    // 6. CAS soundness: passing parametrized slice `[pass_case]` must NOT seed the whole family,
+    //    so running the unparametrized `test_partial_param` still executes `[fail_case]` and fails.
+    let partial_slice = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_targets.py::test_partial_param[pass_case]".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("partial param slice");
+    assert_eq!(
+        partial_slice.report.exit_code, 0,
+        "{:?}",
+        partial_slice.report
+    );
+    assert_eq!(partial_slice.cache_seeded, 0);
+    assert_eq!(
+        nodeids_of(&partial_slice.report),
+        vec!["tests/test_targets.py::test_partial_param[pass_case]".to_owned()]
+    );
+
+    let full_param = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_targets.py::test_partial_param".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("full param family");
+    assert_eq!(
+        full_param.report.exit_code, 1,
+        "failing param must not be masked by CAS"
+    );
+
+    // 7. Warm `--daemon` mode: nodeid, class, parametrized method, and missing target error
+    //    must NOT crash the daemon.
+    let daemon_cache = tempfile::tempdir().expect("daemon cache dir");
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+
+    let mut ready = false;
+    for _ in 0..60 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) = daemon_status(
+            repo.path(),
+            &python,
+            SlotRole::Agent,
+            Some(daemon_cache.path()),
+        )
+        .await
+            && workers_total == 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    let d1 = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_targets.py::TestCls::test_m[p2]".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon parametrized nodeid run");
+    assert_eq!(d1.exit_code, 0, "{d1:?}");
+    assert_eq!(
+        nodeids_of(&d1),
+        vec!["tests/test_targets.py::TestCls::test_m[p2]".to_owned()]
+    );
+
+    // Nonexistent target errors cleanly without stopping the warm daemon.
+    let d_missing = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/missing_file.py::test_x".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await;
+    assert!(d_missing.is_err());
+
+    // Subsequent class target on the SAME warm daemon still succeeds!
+    let d2 = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_targets.py::TestCls".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon class run after missing target error");
+    assert_eq!(d2.exit_code, 0, "{d2:?}");
+    assert_eq!(
+        nodeids_of(&d2),
+        vec![
+            "tests/test_targets.py::TestCls::test_first".to_owned(),
+            "tests/test_targets.py::TestCls::test_m[p1]".to_owned(),
+            "tests/test_targets.py::TestCls::test_m[p2]".to_owned(),
+        ]
+    );
+
+    let stop = daemon_stop(
+        repo.path(),
+        &python,
+        SlotRole::Agent,
+        Some(daemon_cache.path()),
+    )
+    .await
+    .expect("daemon stop");
+    assert!(matches!(stop, DaemonResponse::Stopped));
+    let _ = server_handle.await;
+}

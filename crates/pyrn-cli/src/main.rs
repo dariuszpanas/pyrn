@@ -230,7 +230,7 @@ struct RunArgs {
     #[arg(long, default_value_t = 20)]
     show_failures: usize,
 
-    /// Optional target test files/directories (plus extra pytest args after `--`).
+    /// Optional target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`), plus extra pytest args after `--`.
     #[arg(trailing_var_arg = true)]
     targets_and_extra: Vec<String>,
 }
