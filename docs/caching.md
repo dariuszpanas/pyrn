@@ -84,8 +84,8 @@ Every discovered test node is classified into one of three `CacheSafety` states:
 
 A test is marked `tainted_always_run` if **any** of the following apply:
 
-- **Markers (`marker:<name>`)**: `real_ray`, `live_cluster`, `postgresql`, `compiled_graph_opt_in`.
-- **Fixtures (`fixture:<name>`)**: `ray_cluster`, `live_ray_cluster`, `live_server`.
+- **Configured markers (`marker:<name>`)**: any marker listed in `tainted_markers` in `.pyrn.toml` or `[tool.pyrn]` (default `[]`).
+- **Configured fixtures (`fixture:<name>`)**: any fixture listed in `tainted_fixtures` in `.pyrn.toml` or `[tool.pyrn]` (default `["live_server"]`).
 - **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.check_output`, `subprocess.check_call`, `ray.init`, `init_local_ray`.
 - **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`.
 - **Parse fallback (`parse_fallback`)**: AST parsing failed for the test file.

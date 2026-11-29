@@ -122,6 +122,8 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         cov_omit: Vec::new(),
         cov_config: None,
         pure_autouse_guards: pyrn_cfg.pure_autouse_guards.clone(),
+        tainted_markers: pyrn_cfg.tainted_markers.clone(),
+        tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
         host: "127.0.0.1".to_owned(),
         port: worker_port,
@@ -334,6 +336,8 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     let t_rec = Instant::now();
                     shutdown_pool_parallel(&mut pool).await;
                     spawn_spec.pure_autouse_guards = pyrn_cfg.pure_autouse_guards.clone();
+                    spawn_spec.tainted_markers = pyrn_cfg.tainted_markers.clone();
+                    spawn_spec.tainted_fixtures = pyrn_cfg.tainted_fixtures.clone();
                     spawn_spec.config_file = cfg
                         .config_file
                         .clone()

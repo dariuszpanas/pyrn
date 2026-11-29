@@ -1145,6 +1145,18 @@ impl RichOutput {
                 Text::from(format!("{:?}", cfg.pure_autouse_guards)),
             ),
             (
+                "serial_markers",
+                Text::from(format!("{:?}", cfg.serial_markers)),
+            ),
+            (
+                "tainted_markers",
+                Text::from(format!("{:?}", cfg.tainted_markers)),
+            ),
+            (
+                "tainted_fixtures",
+                Text::from(format!("{:?}", cfg.tainted_fixtures)),
+            ),
+            (
                 "max_workers",
                 Text::from(
                     cfg.max_workers

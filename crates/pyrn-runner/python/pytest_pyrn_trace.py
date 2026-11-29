@@ -19,10 +19,8 @@ from typing import Any
 
 import pytest
 
-_TAINTED_MARKERS = frozenset(
-    {"real_ray", "live_cluster", "postgresql", "compiled_graph_opt_in"}
-)
-_TAINTED_FIXTURES = frozenset({"ray_cluster", "live_ray_cluster", "live_server"})
+_DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
+_DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
 _AUDIT_EVENTS = frozenset(
     {"open", "os.listdir", "os.scandir", "subprocess.Popen", "socket.connect"}
 )
@@ -164,6 +162,8 @@ class _PyrnTracer:
         granularity: str = "file",
         capture_symbols: bool = False,
         enable_audit: bool = True,
+        tainted_markers: frozenset[str] = _DEFAULT_TAINTED_MARKERS,
+        tainted_fixtures: frozenset[str] = _DEFAULT_TAINTED_FIXTURES,
     ) -> None:
         self.root = root.resolve()
         root_s = str(self.root)
@@ -175,6 +175,8 @@ class _PyrnTracer:
         self.granularity = granularity
         self.capture_symbols = capture_symbols
         self.enable_audit = enable_audit
+        self.tainted_markers = tainted_markers
+        self.tainted_fixtures = tainted_fixtures
         self.active: _ActiveTestCapture | None = None
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
@@ -261,10 +263,10 @@ class _PyrnTracer:
         fixtures = sorted(set(getattr(item, "fixturenames", ())))
         taints: set[str] = set()
         for m in markers:
-            if m in _TAINTED_MARKERS:
+            if m in self.tainted_markers:
                 taints.add(f"marker:{m}")
         for f in fixtures:
-            if f in _TAINTED_FIXTURES:
+            if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
 
         should_restart = self.granularity == "test" or rel_file != self.last_file_path
@@ -363,18 +365,42 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Disable PEP 578 sys.addaudithook",
     )
+    group.addoption(
+        "--pyrn-tainted-markers",
+        default=None,
+        help="Comma-separated pytest marker names treated as non-cacheable taints",
+    )
+    group.addoption(
+        "--pyrn-tainted-fixtures",
+        default=None,
+        help="Comma-separated pytest fixture names treated as non-cacheable taints (default: live_server)",
+    )
+
+
+def _parse_csv_option(raw: str | None, default: frozenset[str]) -> frozenset[str]:
+    if raw is None:
+        return default
+    return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
 def pytest_configure(config: pytest.Config) -> None:
     out = config.getoption("pyrn_trace_out")
     if not out:
         return
+    tainted_markers = _parse_csv_option(
+        config.getoption("pyrn_tainted_markers"), _DEFAULT_TAINTED_MARKERS
+    )
+    tainted_fixtures = _parse_csv_option(
+        config.getoption("pyrn_tainted_fixtures"), _DEFAULT_TAINTED_FIXTURES
+    )
     tracer = _PyrnTracer(
         root=Path(str(config.rootpath)),
         out_path=Path(out),
         granularity=str(config.getoption("pyrn_granularity")),
         capture_symbols=bool(config.getoption("pyrn_trace_symbols")),
         enable_audit=not bool(config.getoption("pyrn_no_audit")),
+        tainted_markers=tainted_markers,
+        tainted_fixtures=tainted_fixtures,
     )
     tracer.install()
     config.stash[_TRACER_KEY] = tracer

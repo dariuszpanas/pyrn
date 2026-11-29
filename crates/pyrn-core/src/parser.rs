@@ -279,15 +279,6 @@ const DB_FIXTURES: &[&str] = &[
     "live_server",
 ];
 
-const TAINTED_MARKERS: &[&str] = &[
-    "real_ray",
-    "live_cluster",
-    "postgresql",
-    "compiled_graph_opt_in",
-];
-
-const TAINTED_FIXTURES: &[&str] = &["ray_cluster", "live_ray_cluster", "live_server"];
-
 /// Standard-library top-level modules guaranteed free of first-party import-time side effects.
 /// Adding `import secrets` or `from pathlib import Path` binds a symbol without changing
 /// the module preamble for unrelated functions in the same file.
@@ -430,7 +421,7 @@ pub fn parse_python_file(
             t.uses_django_db = true;
         }
         for m in &t.markers {
-            if TAINTED_MARKERS.contains(&m.as_str()) {
+            if config.tainted_markers.iter().any(|tm| tm == m) {
                 let tag = format!("marker:{m}");
                 if !t.taint_reasons.contains(&tag) {
                     t.taint_reasons.push(tag);
@@ -438,7 +429,7 @@ pub fn parse_python_file(
             }
         }
         for fx in &t.fixture_params {
-            if TAINTED_FIXTURES.contains(&fx.as_str()) {
+            if config.tainted_fixtures.iter().any(|tf| tf == fx) {
                 let tag = format!("fixture:{fx}");
                 if !t.taint_reasons.contains(&tag) {
                     t.taint_reasons.push(tag);
