@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::env;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const INSTALL_SH_URL: &str = "https://dariuszpanas.github.io/pyrn/install.sh";
@@ -17,6 +18,15 @@ pub struct SelfStatus {
     pub target: String,
     pub install_owner: String,
     pub update_hint: String,
+}
+
+/// Concrete command and environment plan for `pyrn self update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub display: String,
 }
 
 #[must_use]
@@ -87,13 +97,264 @@ pub fn detect_install_owner(exe: &Path) -> (&'static str, String) {
     }
 }
 
+/// Normalize an optional user-supplied version string, stripping at most one leading `v`/`V`.
+pub fn normalize_version(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if stripped.is_empty()
+        || !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        bail!("invalid --version '{raw}'");
+    }
+    Ok(stripped.to_owned())
+}
+
+fn is_final_release_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    [major, minor, patch].into_iter().all(|seg| {
+        !seg.is_empty()
+            && seg.bytes().all(|b| b.is_ascii_digit())
+            && (seg == "0" || !seg.starts_with('0'))
+    })
+}
+
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.len() >= 2
+        && rest.as_bytes()[1] == b':'
+    {
+        return rest.to_owned();
+    }
+    raw.to_owned()
+}
+
+fn standalone_install_dir(exe: &Path, is_windows: bool) -> Option<String> {
+    if is_windows {
+        let cleaned = strip_windows_verbatim_prefix(&exe.to_string_lossy());
+        let idx = cleaned.rfind(['\\', '/'])?;
+        let dir = &cleaned[..idx];
+        if dir.is_empty() {
+            return None;
+        }
+        if dir.len() == 2 && dir.as_bytes()[1] == b':' {
+            return Some(format!(r"{dir}\"));
+        }
+        Some(dir.to_owned())
+    } else {
+        let parent = exe.parent()?;
+        let s = parent.to_string_lossy();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.into_owned())
+        }
+    }
+}
+
+fn is_stale_install_backup_dir_name(name: &str) -> bool {
+    let Some(guid) = name.strip_prefix(".pyrn-install.") else {
+        return false;
+    };
+    let bytes = guid.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if *b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Opportunistically remove unlocked `.pyrn-install.<guid>` staging directories left behind when
+/// a running Windows `pyrn.exe` replaced itself. Refuses to follow symlinks/reparse points or
+/// delete directories containing unexpected files.
+pub fn prune_stale_install_backups(install_dir: &Path) -> usize {
+    if install_dir.join(".pyrn-native-lock").exists() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(install_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !is_stale_install_backup_dir_name(name_str) {
+            continue;
+        }
+        let dir_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let prev_exe = dir_path.join("previous.exe");
+        // Only prune directories containing a deferred `previous.exe` so a fresh empty staging dir
+        // created by a concurrent installer is never removed.
+        let Ok(prev_meta) = fs::symlink_metadata(&prev_exe) else {
+            continue;
+        };
+        let pft = prev_meta.file_type();
+        if pft.is_symlink() || !pft.is_file() {
+            continue;
+        }
+        if fs::remove_file(&prev_exe).is_err() {
+            continue;
+        }
+        if fs::remove_dir(&dir_path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Build the concrete update execution plan for the given installation owner and platform.
+pub fn build_update_plan(
+    exe: &Path,
+    owner: &str,
+    version: Option<&str>,
+    is_windows: bool,
+) -> Result<UpdatePlan> {
+    let clean_version = match version {
+        Some(v) => Some(normalize_version(v)?),
+        None => None,
+    };
+
+    match owner {
+        "cargo-build" => {
+            bail!(
+                "cannot self-update a local Cargo target build ({}); rebuild from your checkout or install a standalone release",
+                exe.display()
+            );
+        }
+        "cargo" => {
+            let mut args = vec![
+                "install".to_owned(),
+                "--locked".to_owned(),
+                "--force".to_owned(),
+                "pyrn-cli".to_owned(),
+            ];
+            if let Some(ver) = clean_version {
+                args.push("--version".to_owned());
+                args.push(ver);
+            }
+            let display = format!("cargo {}", args.join(" "));
+            Ok(UpdatePlan {
+                program: "cargo".to_owned(),
+                args,
+                env: Vec::new(),
+                display,
+            })
+        }
+        "uv-tool" => {
+            let args = match clean_version {
+                Some(ver) => vec![
+                    "tool".to_owned(),
+                    "install".to_owned(),
+                    "--force".to_owned(),
+                    format!("pyrn=={ver}"),
+                ],
+                None => vec!["tool".to_owned(), "upgrade".to_owned(), "pyrn".to_owned()],
+            };
+            let display = format!("uv {}", args.join(" "));
+            Ok(UpdatePlan {
+                program: "uv".to_owned(),
+                args,
+                env: Vec::new(),
+                display,
+            })
+        }
+        _ => {
+            if let Some(ref ver) = clean_version
+                && !is_final_release_version(ver)
+            {
+                bail!("standalone --version must be a final X.Y.Z release (got '{ver}')");
+            }
+            let mut env_pairs = Vec::new();
+            if let Some(install_dir) = standalone_install_dir(exe, is_windows) {
+                env_pairs.push(("PYRN_INSTALL_DIR".to_owned(), install_dir));
+            }
+            if let Some(ver) = clean_version {
+                env_pairs.push(("PYRN_VERSION".to_owned(), ver));
+            }
+            let env_prefix = env_pairs
+                .iter()
+                .map(|(k, v)| format!("{k}={v} "))
+                .collect::<String>();
+            if is_windows {
+                let ps_cmd = format!("irm {INSTALL_PS1_URL} | iex");
+                Ok(UpdatePlan {
+                    program: "powershell".to_owned(),
+                    args: vec![
+                        "-NoProfile".to_owned(),
+                        "-ExecutionPolicy".to_owned(),
+                        "Bypass".to_owned(),
+                        "-Command".to_owned(),
+                        ps_cmd.clone(),
+                    ],
+                    env: env_pairs,
+                    display: format!("{env_prefix}{ps_cmd}"),
+                })
+            } else {
+                let sh_cmd = format!("curl -fsSL {INSTALL_SH_URL} | sh");
+                Ok(UpdatePlan {
+                    program: "sh".to_owned(),
+                    args: vec!["-c".to_owned(), sh_cmd.clone()],
+                    env: env_pairs,
+                    display: format!("{env_prefix}{sh_cmd}"),
+                })
+            }
+        }
+    }
+}
+
 /// Collect current installation diagnostics.
 pub fn inspect_self_status() -> Result<SelfStatus> {
     let exe = env::current_exe().context("resolve current pyrn executable path")?;
     let (owner, hint) = detect_install_owner(&exe);
+    if owner == "standalone"
+        && let Some(parent) = exe.parent()
+    {
+        let _ = prune_stale_install_backups(parent);
+    }
+    let clean_exe = if cfg!(windows) {
+        PathBuf::from(strip_windows_verbatim_prefix(&exe.to_string_lossy()))
+    } else {
+        exe
+    };
     Ok(SelfStatus {
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        executable: exe.display().to_string(),
+        executable: clean_exe.display().to_string(),
         target: current_target_triple().to_owned(),
         install_owner: owner.to_owned(),
         update_hint: hint,
@@ -103,136 +364,193 @@ pub fn inspect_self_status() -> Result<SelfStatus> {
 /// Perform (or preview with `dry_run`) a self-update through the owning installation channel.
 pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
     let status = inspect_self_status()?;
-    if let Some(v) = version {
-        let trimmed = v.trim().trim_start_matches('v');
-        if trimmed.is_empty()
-            || !trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-        {
-            bail!("invalid --version '{v}'");
-        }
+    let exe_path = PathBuf::from(&status.executable);
+    let plan = build_update_plan(&exe_path, &status.install_owner, version, cfg!(windows))?;
+
+    if dry_run {
+        return Ok(format!("[dry-run] would run: {}", plan.display));
     }
 
-    match status.install_owner.as_str() {
-        "cargo-build" => {
-            bail!(
-                "cannot self-update a local Cargo target build ({}); rebuild from your checkout or install a standalone release",
-                status.executable
-            );
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args);
+    if plan.program == "powershell" {
+        // Avoid inheriting PowerShell 7 (`pwsh`) module paths into Windows PowerShell 5.1,
+        // which breaks `Microsoft.PowerShell.Utility` cmdlets such as `irm`.
+        cmd.env_remove("PSModulePath");
+    }
+    for (key, val) in &plan.env {
+        cmd.env(key, val);
+    }
+    let st = cmd
+        .status()
+        .with_context(|| format!("invoke {}", plan.program))?;
+    if !st.success() {
+        bail!("`{}` exited with status {st}", plan.display);
+    }
+
+    if status.install_owner == "standalone" {
+        if let Some(parent) = exe_path.parent() {
+            let _ = prune_stale_install_backups(parent);
         }
-        "cargo" => {
-            let mut args = vec!["install", "--locked", "--force", "pyrn-cli"];
-            let ver_owned;
-            if let Some(v) = version {
-                ver_owned = v.trim().trim_start_matches('v').to_owned();
-                args.push("--version");
-                args.push(&ver_owned);
-            }
-            let cmd_line = format!("cargo {}", args.join(" "));
-            if dry_run {
-                return Ok(format!("[dry-run] would run: {cmd_line}"));
-            }
-            let st = Command::new("cargo")
-                .args(&args)
-                .status()
-                .context("invoke cargo install")?;
-            if !st.success() {
-                bail!("`{cmd_line}` exited with status {st}");
-            }
-            Ok(format!("Updated pyrn via `{cmd_line}`."))
-        }
-        "uv-tool" => {
-            let cmd_line = match version {
-                Some(v) => format!(
-                    "uv tool install --force pyrn=={}",
-                    v.trim().trim_start_matches('v')
+        Ok("Updated standalone pyrn installation via verified release installer.".to_owned())
+    } else {
+        Ok(format!("Updated pyrn via `{}`.", plan.display))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_version_strips_single_v_prefix_and_rejects_invalid_values() {
+        assert_eq!(normalize_version("0.2.3").unwrap(), "0.2.3");
+        assert_eq!(normalize_version("v0.2.3").unwrap(), "0.2.3");
+        assert_eq!(normalize_version(" V1.0.0 ").unwrap(), "1.0.0");
+        assert!(normalize_version("").is_err());
+        assert!(normalize_version("v").is_err());
+        assert!(normalize_version("0.2.3; rm -rf /").is_err());
+    }
+
+    #[test]
+    fn standalone_windows_update_plan_sets_bare_version_and_install_dir_env() {
+        let exe = Path::new(r"\\?\C:\tools\pyrn-bin\pyrn.exe");
+        let plan = build_update_plan(exe, "standalone", Some("v0.2.3"), true)
+            .expect("build windows standalone plan");
+        assert_eq!(plan.program, "powershell");
+        assert_eq!(
+            plan.args,
+            vec![
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "irm https://dariuszpanas.github.io/pyrn/install.ps1 | iex",
+            ]
+        );
+        assert_eq!(
+            plan.env,
+            vec![
+                (
+                    "PYRN_INSTALL_DIR".to_owned(),
+                    r"C:\tools\pyrn-bin".to_owned()
                 ),
-                None => "uv tool upgrade pyrn".to_owned(),
-            };
-            if dry_run {
-                return Ok(format!("[dry-run] would run: {cmd_line}"));
-            }
-            let st = if let Some(v) = version {
-                Command::new("uv")
-                    .args([
-                        "tool",
-                        "install",
-                        "--force",
-                        &format!("pyrn=={}", v.trim().trim_start_matches('v')),
-                    ])
-                    .status()
-                    .context("invoke uv tool install")?
-            } else {
-                Command::new("uv")
-                    .args(["tool", "upgrade", "pyrn"])
-                    .status()
-                    .context("invoke uv tool upgrade")?
-            };
-            if !st.success() {
-                bail!("`{cmd_line}` exited with status {st}");
-            }
-            Ok(format!("Updated pyrn via `{cmd_line}`."))
-        }
-        _ => {
-            let ver_tag = version.map(|v| {
-                let clean = v.trim().trim_start_matches('v');
-                format!("v{clean}")
-            });
-            if cfg!(windows) {
-                let ps_cmd = match ver_tag {
-                    Some(ref tag) => {
-                        format!("$env:PYRN_VERSION='{tag}'; irm {INSTALL_PS1_URL} | iex")
-                    }
-                    None => format!("irm {INSTALL_PS1_URL} | iex"),
-                };
-                if dry_run {
-                    return Ok(format!(
-                        "[dry-run] would run PowerShell installer: {ps_cmd}"
-                    ));
-                }
-                let mut cmd = Command::new("powershell");
-                cmd.args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    &ps_cmd,
-                ]);
-                let st = cmd
-                    .status()
-                    .context("invoke PowerShell standalone installer")?;
-                if !st.success() {
-                    bail!("PowerShell standalone installer exited with status {st}");
-                }
-                Ok(
-                    "Updated standalone pyrn installation via verified release installer."
-                        .to_owned(),
-                )
-            } else {
-                let sh_cmd = format!("curl -fsSL {INSTALL_SH_URL} | sh");
-                if dry_run {
-                    return Ok(format!(
-                        "[dry-run] would run standalone installer: {}{sh_cmd}",
-                        ver_tag
-                            .as_ref()
-                            .map_or_else(String::new, |t| format!("PYRN_VERSION={t} "))
-                    ));
-                }
-                let mut cmd = Command::new("sh");
-                cmd.args(["-c", &sh_cmd]);
-                if let Some(ref tag) = ver_tag {
-                    cmd.env("PYRN_VERSION", tag);
-                }
-                let st = cmd.status().context("invoke standalone shell installer")?;
-                if !st.success() {
-                    bail!("standalone installer exited with status {st}");
-                }
-                Ok(
-                    "Updated standalone pyrn installation via verified release installer."
-                        .to_owned(),
-                )
-            }
-        }
+                ("PYRN_VERSION".to_owned(), "0.2.3".to_owned()),
+            ]
+        );
+        assert!(!plan.display.contains("PYRN_VERSION=v"));
+    }
+
+    #[test]
+    fn standalone_unix_update_plan_sets_bare_version_and_install_dir_env() {
+        let exe = Path::new("/opt/custom/bin/pyrn");
+        let plan = build_update_plan(exe, "standalone", Some("v0.2.3"), false)
+            .expect("build unix standalone plan");
+        assert_eq!(plan.program, "sh");
+        assert_eq!(
+            plan.args,
+            vec![
+                "-c",
+                "curl -fsSL https://dariuszpanas.github.io/pyrn/install.sh | sh"
+            ]
+        );
+        assert_eq!(
+            plan.env,
+            vec![
+                ("PYRN_INSTALL_DIR".to_owned(), "/opt/custom/bin".to_owned()),
+                ("PYRN_VERSION".to_owned(), "0.2.3".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn standalone_update_plan_rejects_non_final_release_version() {
+        let exe = Path::new("/usr/local/bin/pyrn");
+        assert!(build_update_plan(exe, "standalone", Some("v0.2"), false).is_err());
+        assert!(build_update_plan(exe, "standalone", Some("vv0.2.3"), false).is_err());
+        assert!(build_update_plan(exe, "standalone", Some("01.2.3"), false).is_err());
+    }
+
+    #[test]
+    fn cargo_and_uv_update_plans_preserve_owner_commands() {
+        let cargo_plan = build_update_plan(
+            Path::new("/home/u/.cargo/bin/pyrn"),
+            "cargo",
+            Some("v0.2.3"),
+            false,
+        )
+        .expect("cargo plan");
+        assert_eq!(cargo_plan.program, "cargo");
+        assert_eq!(
+            cargo_plan.args,
+            vec![
+                "install",
+                "--locked",
+                "--force",
+                "pyrn-cli",
+                "--version",
+                "0.2.3"
+            ]
+        );
+
+        let uv_plan = build_update_plan(
+            Path::new("/home/u/.local/share/uv/tools/pyrn/bin/pyrn"),
+            "uv-tool",
+            Some("v0.2.3"),
+            false,
+        )
+        .expect("uv plan");
+        assert_eq!(uv_plan.program, "uv");
+        assert_eq!(
+            uv_plan.args,
+            vec!["tool", "install", "--force", "pyrn==0.2.3"]
+        );
+    }
+
+    #[test]
+    fn prune_stale_install_backups_removes_only_guid_dirs_with_previous_exe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid = dir
+            .path()
+            .join(".pyrn-install.806c5ccd-14bc-4182-a7c9-19c3529ced88");
+        fs::create_dir_all(&valid).unwrap();
+        fs::write(valid.join("previous.exe"), b"old binary").unwrap();
+
+        // Unexpected extra file inside a guid dir must NOT be deleted.
+        let non_empty = dir
+            .path()
+            .join(".pyrn-install.11111111-2222-3333-4444-555555555555");
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::write(non_empty.join("previous.exe"), b"old binary").unwrap();
+        fs::write(non_empty.join("keep.txt"), b"user data").unwrap();
+
+        // Non-GUID directory name must be ignored completely.
+        let unrelated = dir.path().join(".pyrn-install.not-a-guid");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(unrelated.join("previous.exe"), b"untouched").unwrap();
+
+        // Empty GUID directory (e.g., concurrent installer staging) must NOT be deleted.
+        let empty_staging = dir
+            .path()
+            .join(".pyrn-install.22222222-3333-4444-5555-666666666666");
+        fs::create_dir_all(&empty_staging).unwrap();
+
+        let removed = prune_stale_install_backups(dir.path());
+        assert_eq!(removed, 1);
+        assert!(!valid.exists());
+        assert!(non_empty.exists());
+        assert!(non_empty.join("keep.txt").is_file());
+        assert!(unrelated.join("previous.exe").is_file());
+        assert!(empty_staging.is_dir());
+
+        // Active install lock suppresses pruning completely.
+        let locked_valid = dir
+            .path()
+            .join(".pyrn-install.33333333-4444-5555-6666-777777777777");
+        fs::create_dir_all(&locked_valid).unwrap();
+        fs::write(locked_valid.join("previous.exe"), b"old binary").unwrap();
+        fs::create_dir_all(dir.path().join(".pyrn-native-lock")).unwrap();
+        assert_eq!(prune_stale_install_backups(dir.path()), 0);
+        assert!(locked_valid.join("previous.exe").is_file());
     }
 }

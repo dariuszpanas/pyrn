@@ -97,6 +97,39 @@
         }
     }
 
+    function Get-Sha256Hex([string]$path) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $stream = [IO.File]::OpenRead($path)
+            try {
+                return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+            } finally { $stream.Dispose() }
+        } finally { $sha.Dispose() }
+    }
+
+    function Remove-StaleInstallDirs([string]$installDir, [string]$currentTmp) {
+        $guidDirPattern = '\A\.pyrn-install\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z'
+        foreach ($entry in [IO.Directory]::EnumerateDirectories($installDir, '.pyrn-install.*')) {
+            if ([IO.Path]::GetFullPath($entry) -ieq [IO.Path]::GetFullPath($currentTmp)) { continue }
+            $name = [IO.Path]::GetFileName($entry)
+            if ($name -cnotmatch $guidDirPattern) { continue }
+            try {
+                $dirAttrs = [IO.File]::GetAttributes($entry)
+                if (($dirAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $staleExe = Join-Path $entry 'previous.exe'
+                # Only prune directories that contain a locked-upgrade previous.exe so an empty
+                # staging directory created by a concurrent installer is never removed.
+                if (![IO.File]::Exists($staleExe)) { continue }
+                $exeAttrs = [IO.File]::GetAttributes($staleExe)
+                if (($exeAttrs -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0) { continue }
+                [IO.File]::Delete($staleExe)
+                [IO.Directory]::Delete($entry)
+            } catch [UnauthorizedAccessException], [IO.IOException] {
+                # Previous executable is still locked by an active process or dir is non-empty.
+            }
+        }
+    }
+
     $method = $env:PYRN_INSTALL_METHOD
     if (!$method) { $method = 'auto' }
     $version = $env:PYRN_VERSION
@@ -146,6 +179,7 @@
     $receipt = Join-Path $dir '.pyrn-native-receipt'
     $stagedReceipt = Join-Path $tmp 'receipt'
     $backup = Join-Path $tmp 'previous-receipt'
+    $previousExe = Join-Path $tmp 'previous.exe'
     $manifest = Join-Path $tmp 'manifest'
     $lock = Join-Path $dir '.pyrn-native-lock'
     $pendingLock = Join-Path $tmp 'lock'
@@ -183,7 +217,7 @@
         if (!$expected) { throw "Release checksum manifest missing entry for $asset" }
 
         if (!(Get-ReleaseFile "$base/download/v$release/$asset" $archive 134217728)) { throw "Native archive download failed ($asset)" }
-        $actualArchive = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actualArchive = Get-Sha256Hex $archive
         if ($actualArchive -cne $expected) { throw 'Native archive checksum mismatch' }
 
         $zip = [IO.Compression.ZipFile]::OpenRead($archive)
@@ -201,7 +235,7 @@
 
         $identity = & $stage --version
         if ($LASTEXITCODE -ne 0 -or @($identity).Count -ne 1 -or $identity -cne "pyrn $release") { throw 'Native executable version mismatch' }
-        $actualBin = (Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actualBin = Get-Sha256Hex $stage
 
         [void][IO.Directory]::CreateDirectory($pendingLock)
         [IO.Directory]::Move($pendingLock, $lock)
@@ -215,20 +249,22 @@
             if ((Get-Item -LiteralPath $receipt).Length -gt 256) { throw 'Invalid install receipt' }
             $record = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($receipt))
             if ($record -cnotmatch "\Apyrn-native-install-v1 $versionPattern\n([0-9a-f]{64})  pyrn\.exe\n\z") { throw 'Invalid install receipt' }
-            if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Matches[4]) { throw 'Installed executable or receipt has changed' }
+            if ((Get-Sha256Hex $dest) -cne $Matches[4]) { throw 'Installed executable or receipt has changed' }
         }
 
         [IO.File]::WriteAllText($stagedReceipt, "pyrn-native-install-v1 $release`n$actualBin  pyrn.exe`n", [Text.Encoding]::ASCII)
         if ($exists) { [IO.File]::Replace($stagedReceipt, $receipt, $backup) }
         else { [IO.File]::Move($stagedReceipt, $receipt) }
         try {
-            if ($exists) { [IO.File]::Replace($stage, $dest, (Join-Path $tmp 'previous.exe')) }
+            if ($exists) { [IO.File]::Replace($stage, $dest, $previousExe) }
             else { [IO.File]::Move($stage, $dest) }
         } catch {
             [IO.File]::Delete($receipt)
             if ($exists) { [IO.File]::Move($backup, $receipt) }
             throw
         }
+
+        Remove-StaleInstallDirs $dir $tmp
 
         Write-Output "Installed pyrn $release at $dest"
         if ($env:PYRN_NO_MODIFY_PATH -ne '1') {
@@ -247,9 +283,18 @@
     } finally {
         try {
             if ($client) { $client.Dispose() }
-            foreach ($file in $manifest, $archive, $stage, $stagedReceipt, $backup, (Join-Path $tmp 'previous.exe')) { [IO.File]::Delete($file) }
+            foreach ($file in $manifest, $archive, $stage, $stagedReceipt, $backup) {
+                if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
+            }
             if ([IO.Directory]::Exists($pendingLock)) { [IO.Directory]::Delete($pendingLock) }
-            [IO.Directory]::Delete($tmp)
+            if ([IO.File]::Exists($previousExe)) {
+                try { [IO.File]::Delete($previousExe) }
+                catch [UnauthorizedAccessException], [IO.IOException] { }
+            }
+            if ([IO.Directory]::Exists($tmp)) {
+                try { [IO.Directory]::Delete($tmp) }
+                catch [UnauthorizedAccessException], [IO.IOException] { }
+            }
         } finally {
             if ($locked) { [IO.Directory]::Delete($lock) }
         }
