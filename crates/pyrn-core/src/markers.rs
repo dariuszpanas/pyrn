@@ -270,11 +270,41 @@ fn minimize_clauses(mut clauses: Vec<BTreeSet<String>>) -> Vec<BTreeSet<String>>
     kept
 }
 
+/// Environment and runtime plugin context supplied by the runner when pre-filtering `-m <expr>`.
+#[derive(Debug, Clone, Default)]
+pub struct MarkerPrefilterEnv {
+    /// Raw `PYTEST_PLUGINS` environment variable (comma-separated module names), if set.
+    pub pytest_plugins_env: Option<String>,
+    /// Raw `PYTEST_ADDOPTS` environment variable, if set.
+    pub pytest_addopts_env: Option<String>,
+    /// Additional markers discovered from autoloaded `pytest11` plugins in the worker environment.
+    pub env_dynamic_markers: BTreeSet<String>,
+    /// True when installed `pytest11` plugins cannot be safely inspected or contain unbounded
+    /// dynamic marker mutation -> fail closed and bypass pre-filtering completely.
+    pub env_plugins_fail_closed: bool,
+}
+
 #[derive(Default)]
 struct MarkerConfigGuards {
     fail_closed_all: bool,
     extra_plugin_modules: BTreeSet<String>,
+    disabled_plugins: BTreeSet<String>,
     dynamic_markers: BTreeSet<String>,
+}
+
+/// Extract plugin names disabled via `-p no:<name>` across pytest config `addopts`,
+/// `PYTEST_ADDOPTS`, and CLI `extra_pytest_args`.
+#[must_use]
+pub fn disabled_pytest_plugins_from_config(
+    tree: &dyn TreeSource,
+    extra_pytest_args: &[String],
+    pytest_addopts_env: Option<&str>,
+) -> BTreeSet<String> {
+    let mut guards = inspect_marker_config_guards(tree, extra_pytest_args);
+    if let Some(addopts) = pytest_addopts_env {
+        scan_pytest_arg_tokens(&split_shell_like(addopts), &mut guards);
+    }
+    guards.disabled_plugins
 }
 
 fn inspect_marker_config_guards(
@@ -451,7 +481,14 @@ fn scan_pytest_arg_tokens(tokens: &[String], guards: &mut MarkerConfigGuards) {
 
 fn record_plugin_flag_value(val: &str, guards: &mut MarkerConfigGuards) {
     let trimmed = val.trim();
-    if trimmed.is_empty() || trimmed.starts_with("no:") {
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(disabled) = trimmed.strip_prefix("no:") {
+        let name = disabled.trim();
+        if !name.is_empty() {
+            guards.disabled_plugins.insert(name.to_owned());
+        }
         return;
     }
     guards.extra_plugin_modules.insert(trimmed.to_owned());
@@ -546,17 +583,53 @@ impl DependencyGraph {
         marker_expr: &str,
         extra_pytest_args: &[String],
     ) -> Option<BTreeSet<String>> {
+        self.prefilter_files_for_marker_expr_with_env(
+            tree,
+            candidate_files,
+            marker_expr,
+            extra_pytest_args,
+            &MarkerPrefilterEnv::default(),
+        )
+    }
+
+    /// Fail-closed static pre-filter for positive pytest `-m <expr>` expressions incorporating
+    /// worker environment plugin context (`PYTEST_PLUGINS`, `PYTEST_ADDOPTS`, and installed
+    /// `pytest11` entry points).
+    #[must_use]
+    pub fn prefilter_files_for_marker_expr_with_env(
+        &self,
+        tree: &dyn TreeSource,
+        candidate_files: &[String],
+        marker_expr: &str,
+        extra_pytest_args: &[String],
+        env: &MarkerPrefilterEnv,
+    ) -> Option<BTreeSet<String>> {
+        if env.env_plugins_fail_closed {
+            return None;
+        }
         let mut clauses = parse_required_positive_marker_clauses(marker_expr)?;
         if clauses.is_empty() {
             return None;
         }
 
-        let guards = inspect_marker_config_guards(tree, extra_pytest_args);
+        let mut guards = inspect_marker_config_guards(tree, extra_pytest_args);
+        if let Some(ref addopts_env) = env.pytest_addopts_env {
+            scan_pytest_arg_tokens(&split_shell_like(addopts_env), &mut guards);
+        }
+        if let Some(ref plugs_env) = env.pytest_plugins_env {
+            for entry in plugs_env.split(',') {
+                let mod_name = entry.trim();
+                if !mod_name.is_empty() {
+                    guards.extra_plugin_modules.insert(mod_name.to_owned());
+                }
+            }
+        }
         if guards.fail_closed_all {
             return None;
         }
 
         let mut globally_dynamic_markers = guards.dynamic_markers;
+        globally_dynamic_markers.extend(env.env_dynamic_markers.iter().cloned());
 
         // Collect all hook/plugin root modules: `conftest.py` files, `pytest_plugins` targets,
         // and any in-repo `-p <module>` plugins. Any unresolved external `-p` plugin fails closed.

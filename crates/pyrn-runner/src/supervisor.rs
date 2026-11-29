@@ -30,7 +30,8 @@ use crate::scheduler::{
 use anyhow::{Context, Result, anyhow};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::{
-    DependencyGraph, GraphConfig, InMemoryTree, normalize_rel_path,
+    DependencyGraph, GraphConfig, InMemoryTree, MarkerPrefilterEnv,
+    disabled_pytest_plugins_from_config, normalize_rel_path, parse_python_file,
     parse_required_positive_marker_clauses,
 };
 use serde_json::json;
@@ -552,12 +553,155 @@ pub async fn kill_process_tree(pid: u32, child: &mut Child) {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct InspectedPytest11Entry {
+    name: String,
+    value: String,
+    files: Option<Vec<String>>,
+}
+
+const PYTEST11_INSPECT_SCRIPT: &str = r#"import importlib.metadata, importlib.util, json, pathlib
+out = []
+for ep in importlib.metadata.entry_points(group="pytest11"):
+    mod_name = ep.value.split(":")[0]
+    try:
+        spec = importlib.util.find_spec(mod_name)
+    except Exception:
+        spec = None
+    origin = getattr(spec, "origin", None) if spec else None
+    files = None
+    if origin and origin.endswith(".py"):
+        p = pathlib.Path(origin)
+        if p.is_file():
+            root_pkg = mod_name.split(".")[0]
+            try:
+                root_spec = importlib.util.find_spec(root_pkg)
+            except Exception:
+                root_spec = None
+            root_origin = getattr(root_spec, "origin", None) if root_spec else None
+            if root_origin and pathlib.Path(root_origin).name == "__init__.py":
+                pkg_dir = pathlib.Path(root_origin).parent
+                py_files = sorted(str(f) for f in pkg_dir.rglob("*.py") if "__pycache__" not in f.parts)
+                if len(py_files) <= 64:
+                    files = py_files
+            else:
+                files = [str(p)]
+    out.append({"name": ep.name, "value": ep.value, "files": files})
+print(json.dumps(out))
+"#;
+
+/// Inspect worker environment plugin sources (`PYTEST_PLUGINS`, `PYTEST_ADDOPTS`,
+/// `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, and installed `pytest11` entry points) so static `-m`
+/// pre-filtering fails closed whenever an environment-loaded plugin could attach markers.
+pub(crate) fn inspect_worker_marker_env(
+    project_root: &Path,
+    python_exe: &str,
+    tree: &InMemoryTree,
+    extra_pytest_args: &[String],
+    env_override: Option<&BTreeMap<String, String>>,
+) -> MarkerPrefilterEnv {
+    let lookup_env = |key: &str| -> Option<String> {
+        if let Some(map) = env_override {
+            map.get(key)
+                .or_else(|| map.get(&key.to_ascii_uppercase()))
+                .cloned()
+        } else {
+            std::env::var(key).ok()
+        }
+    };
+
+    let pytest_plugins_env = lookup_env("PYTEST_PLUGINS").filter(|s| !s.trim().is_empty());
+    let pytest_addopts_env = lookup_env("PYTEST_ADDOPTS").filter(|s| !s.trim().is_empty());
+    let disable_autoload =
+        lookup_env("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty());
+
+    let mut env_ctx = MarkerPrefilterEnv {
+        pytest_plugins_env,
+        pytest_addopts_env: pytest_addopts_env.clone(),
+        env_dynamic_markers: std::collections::BTreeSet::new(),
+        env_plugins_fail_closed: false,
+    };
+
+    if disable_autoload {
+        return env_ctx;
+    }
+
+    let disabled =
+        disabled_pytest_plugins_from_config(tree, extra_pytest_args, pytest_addopts_env.as_deref());
+
+    let mut cmd = std::process::Command::new(python_exe);
+    cmd.args(["-c", PYTEST11_INSPECT_SCRIPT])
+        .current_dir(project_root);
+    if let Some(map) = env_override {
+        for (k, v) in map {
+            cmd.env(k, v);
+        }
+    }
+    let Ok(output) = cmd.output() else {
+        env_ctx.env_plugins_fail_closed = true;
+        return env_ctx;
+    };
+    if !output.status.success() {
+        env_ctx.env_plugins_fail_closed = true;
+        return env_ctx;
+    }
+    let Ok(entries) = serde_json::from_slice::<Vec<InspectedPytest11Entry>>(&output.stdout) else {
+        env_ctx.env_plugins_fail_closed = true;
+        return env_ctx;
+    };
+
+    let default_cfg = PyrnConfig::default();
+    for entry in entries {
+        if disabled.contains(&entry.name) {
+            continue;
+        }
+        // `pytest-django` translates Django `@tag` / `.tags` to markers, which `pyrn-core`
+        // tracks statically on test files and helpers.
+        if entry.name == "django" && entry.value.starts_with("pytest_django.") {
+            continue;
+        }
+        if entry.name == "asyncio" && entry.value.starts_with("pytest_asyncio.") {
+            env_ctx.env_dynamic_markers.insert("asyncio".to_owned());
+            continue;
+        }
+        let Some(files) = entry.files else {
+            env_ctx.env_plugins_fail_closed = true;
+            return env_ctx;
+        };
+        if files.is_empty() {
+            env_ctx.env_plugins_fail_closed = true;
+            return env_ctx;
+        }
+        for file_path in files {
+            let Ok(bytes) = std::fs::read(&file_path) else {
+                env_ctx.env_plugins_fail_closed = true;
+                return env_ctx;
+            };
+            let parsed = parse_python_file(&file_path, &bytes, "", &default_cfg);
+            if parsed.parse_fallback
+                || parsed.uses_dynamic_markers
+                || !parsed.pytest_plugins.is_empty()
+            {
+                env_ctx.env_plugins_fail_closed = true;
+                return env_ctx;
+            }
+            env_ctx
+                .env_dynamic_markers
+                .extend(parsed.dynamic_added_markers);
+            env_ctx.env_dynamic_markers.extend(parsed.static_markers);
+        }
+    }
+
+    env_ctx
+}
+
 /// Fail-closed static marker pre-filter for cold and warm-daemon runs.
 ///
 /// Only loads/parses the repository graph when `markers` requires at least one unconditional
 /// positive marker clause (e.g. `-m postgresql` or `-m "real_ray and not live_cluster"`).
 pub(crate) fn prefilter_discovered_files_for_markers(
     project_root: &Path,
+    python_exe: &str,
     pyrn_cfg: &PyrnConfig,
     markers: Option<&str>,
     extra_pytest_args: &[String],
@@ -575,11 +719,20 @@ pub(crate) fn prefilter_discovered_files_for_markers(
     let Ok(tree) = InMemoryTree::load_from_fs(project_root) else {
         return;
     };
+    let env_ctx =
+        inspect_worker_marker_env(project_root, python_exe, &tree, extra_pytest_args, None);
+    if env_ctx.env_plugins_fail_closed {
+        return;
+    }
     let graph = DependencyGraph::build(&tree, None, GraphConfig::from_project(pyrn_cfg.clone()));
     let candidates: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
-    if let Some(kept) =
-        graph.prefilter_files_for_marker_expr(&tree, &candidates, expr, extra_pytest_args)
-    {
+    if let Some(kept) = graph.prefilter_files_for_marker_expr_with_env(
+        &tree,
+        &candidates,
+        expr,
+        extra_pytest_args,
+        &env_ctx,
+    ) {
         files.retain(|f| kept.contains(&normalize_rel_path(&f.rel_path)));
     }
 }
@@ -664,6 +817,7 @@ pub(crate) async fn execute_cold_run_with_options(
     if !skip_marker_prefilter {
         prefilter_discovered_files_for_markers(
             &cfg.project_root,
+            &cfg.python_exe,
             &pyrn_cfg,
             cfg.markers.as_deref(),
             &cfg.extra_pytest_args,

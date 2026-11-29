@@ -424,9 +424,11 @@ pub fn parse_python_file(
         uses_dynamic_file_exec: false,
         uses_dynamic_markers: false,
         imports_pytest: false,
+        imports_django_test: false,
         has_pytest_hook: false,
         pytest_aliases,
         pytest_mark_aliases: BTreeSet::new(),
+        pytest_mark_ctor_aliases: BTreeSet::new(),
     };
 
     for stmt in &suite {
@@ -1296,9 +1298,11 @@ struct ExtractCtx<'a> {
     uses_dynamic_file_exec: bool,
     uses_dynamic_markers: bool,
     imports_pytest: bool,
+    imports_django_test: bool,
     has_pytest_hook: bool,
     pytest_aliases: BTreeSet<String>,
     pytest_mark_aliases: BTreeSet<String>,
+    pytest_mark_ctor_aliases: BTreeSet<String>,
 }
 
 impl ExtractCtx<'_> {
@@ -1306,31 +1310,54 @@ impl ExtractCtx<'_> {
         match stmt {
             Stmt::Import(imp) => {
                 for alias in &imp.names {
-                    if alias.name.as_str() == "pytest" {
+                    let mod_name = alias.name.as_str();
+                    if mod_name == "pytest" || mod_name == "_pytest.mark" {
                         self.imports_pytest = true;
                         let bound = alias
                             .asname
                             .as_ref()
                             .map(|s| s.to_string())
-                            .unwrap_or_else(|| "pytest".to_owned());
+                            .unwrap_or_else(|| mod_name.to_owned());
                         self.pytest_aliases.insert(bound);
+                    } else if mod_name == "django.test" || mod_name.starts_with("django.test.") {
+                        self.imports_django_test = true;
                     }
                 }
             }
             Stmt::ImportFrom(imp) => {
                 let level = imp.level.map(|i| i.to_usize()).unwrap_or(0);
-                if level == 0 && imp.module.as_deref() == Some("pytest") {
+                if level != 0 {
+                    return;
+                }
+                let Some(mod_name) = imp.module.as_deref() else {
+                    return;
+                };
+                if mod_name == "django.test" || mod_name.starts_with("django.test.") {
+                    self.imports_django_test = true;
+                }
+                if matches!(
+                    mod_name,
+                    "pytest" | "_pytest.mark" | "_pytest.mark.structures"
+                ) {
                     self.imports_pytest = true;
                     for alias in &imp.names {
-                        if alias.name.as_str() == "*" {
-                            self.uses_dynamic_markers = true;
-                        } else if alias.name.as_str() == "mark" {
-                            let bound = alias
-                                .asname
-                                .as_ref()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| "mark".to_owned());
-                            self.pytest_mark_aliases.insert(bound);
+                        let name = alias.name.as_str();
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| name.to_owned());
+                        match name {
+                            "*" => {
+                                self.uses_dynamic_markers = true;
+                            }
+                            "mark" | "MARK_GEN" => {
+                                self.pytest_mark_aliases.insert(bound);
+                            }
+                            "Mark" | "MarkDecorator" => {
+                                self.pytest_mark_ctor_aliases.insert(bound);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1766,6 +1793,11 @@ impl ExtractCtx<'_> {
                     if target_mutates_markers(t, pytest_ctx) {
                         self.uses_dynamic_markers = true;
                     }
+                    if self.imports_django_test
+                        && matches!(t, Expr::Name(n) if n.id.as_str() == "tags")
+                    {
+                        self.record_django_tags_expr(&a.value);
+                    }
                     self.visit_expr(t, taints);
                 }
                 self.visit_expr(&a.value, taints);
@@ -1782,6 +1814,12 @@ impl ExtractCtx<'_> {
                 let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
                 if target_mutates_markers(&a.target, pytest_ctx) {
                     self.uses_dynamic_markers = true;
+                }
+                if self.imports_django_test
+                    && matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == "tags")
+                    && let Some(v) = &a.value
+                {
+                    self.record_django_tags_expr(v);
                 }
                 self.visit_expr(&a.target, taints);
                 if let Some(v) = &a.value {
@@ -2212,6 +2250,8 @@ impl ExtractCtx<'_> {
                             arg,
                             &self.pytest_aliases,
                             &self.pytest_mark_aliases,
+                            &self.pytest_mark_ctor_aliases,
+                            self.imports_pytest,
                         )
                     {
                         self.dynamic_added_markers.insert(m.clone());
@@ -2230,24 +2270,50 @@ impl ExtractCtx<'_> {
                 {
                     self.uses_dynamic_markers = true;
                 }
-                if self.imports_pytest
-                    && (callee == "Mark"
-                        || callee.ends_with(".Mark")
-                        || callee == "MarkDecorator"
-                        || callee.ends_with(".MarkDecorator"))
-                {
-                    let name_arg = call.args.first().or_else(|| {
+                let is_mark_ctor_call = self.pytest_mark_ctor_aliases.contains(callee.as_str())
+                    || (self.imports_pytest
+                        && (callee == "Mark"
+                            || callee.ends_with(".Mark")
+                            || callee == "MarkDecorator"
+                            || callee.ends_with(".MarkDecorator")));
+                if is_mark_ctor_call {
+                    let has_splat = call.args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                        || call.keywords.iter().any(|k| k.arg.is_none());
+                    let ctor_arg = call.args.first().or_else(|| {
                         call.keywords
                             .iter()
-                            .find(|k| k.arg.as_deref() == Some("name"))
+                            .find(|k| matches!(k.arg.as_deref(), Some("name" | "mark")))
                             .map(|k| &k.value)
                     });
-                    if let Some(Expr::Constant(c)) = name_arg
-                        && let Constant::Str(ref m) = c.value
-                        && !m.is_empty()
+                    if has_splat {
+                        self.uses_dynamic_markers = true;
+                    } else if let Some(arg) = ctor_arg
+                        && let Some(m) = extract_static_marker_arg(
+                            arg,
+                            &self.pytest_aliases,
+                            &self.pytest_mark_aliases,
+                            &self.pytest_mark_ctor_aliases,
+                            self.imports_pytest,
+                        )
                     {
-                        self.static_markers.insert(m.clone());
+                        self.static_markers.insert(m);
                     } else {
+                        self.uses_dynamic_markers = true;
+                    }
+                }
+                if callee == "tag" || callee.ends_with(".tag") {
+                    let mut all_literal_strs = !call.args.is_empty() && call.keywords.is_empty();
+                    for arg in &call.args {
+                        if let Expr::Constant(c) = arg
+                            && let Constant::Str(ref s) = c.value
+                            && !s.is_empty()
+                        {
+                            self.static_markers.insert(s.clone());
+                        } else {
+                            all_literal_strs = false;
+                        }
+                    }
+                    if !all_literal_strs && self.imports_django_test {
                         self.uses_dynamic_markers = true;
                     }
                 }
@@ -2258,6 +2324,8 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".get_logger");
                 if is_add_marker_call && let Expr::Attribute(a) = call.func.as_ref() {
                     self.visit_expr(&a.value, taints);
+                } else if is_mark_ctor_call && matches!(call.func.as_ref(), Expr::Name(_)) {
+                    // Direct call to an imported `Mark` / `MarkDecorator` alias (handled above).
                 } else {
                     self.visit_expr(&call.func, taints);
                 }
@@ -2441,10 +2509,25 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Name(n) => {
-                if self.pytest_mark_aliases.contains(n.id.as_str()) {
+                if self.pytest_mark_aliases.contains(n.id.as_str())
+                    || self.pytest_mark_ctor_aliases.contains(n.id.as_str())
+                {
                     self.uses_dynamic_markers = true;
                 }
             }
+        }
+    }
+
+    fn record_django_tags_expr(&mut self, expr: &Expr) {
+        let mut literals = Vec::new();
+        if collect_literal_string_collection(expr, &mut literals) {
+            for s in literals {
+                if !s.is_empty() {
+                    self.static_markers.insert(s);
+                }
+            }
+        } else {
+            self.uses_dynamic_markers = true;
         }
     }
 
@@ -3459,10 +3542,37 @@ fn is_pytest_mark_root(
     }
 }
 
+fn collect_literal_string_collection(expr: &Expr, out: &mut Vec<String>) -> bool {
+    match expr {
+        Expr::Constant(c) => match &c.value {
+            Constant::Str(s) => {
+                out.push(s.clone());
+                true
+            }
+            _ => false,
+        },
+        Expr::Set(s) => s
+            .elts
+            .iter()
+            .all(|e| collect_literal_string_collection(e, out)),
+        Expr::List(l) => l
+            .elts
+            .iter()
+            .all(|e| collect_literal_string_collection(e, out)),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .all(|e| collect_literal_string_collection(e, out)),
+        _ => false,
+    }
+}
+
 fn extract_static_marker_arg(
     expr: &Expr,
     pytest_aliases: &BTreeSet<String>,
     pytest_mark_aliases: &BTreeSet<String>,
+    pytest_mark_ctor_aliases: &BTreeSet<String>,
+    imports_pytest: bool,
 ) -> Option<String> {
     match expr {
         Expr::Constant(c) => match &c.value {
@@ -3475,7 +3585,38 @@ fn extract_static_marker_arg(
             Some(a.attr.to_string())
         }
         Expr::Call(call) => {
-            extract_static_marker_arg(&call.func, pytest_aliases, pytest_mark_aliases)
+            if let Some(m) = extract_static_marker_arg(
+                &call.func,
+                pytest_aliases,
+                pytest_mark_aliases,
+                pytest_mark_ctor_aliases,
+                imports_pytest,
+            ) {
+                return Some(m);
+            }
+            let callee = dotted_expr_name(&call.func).unwrap_or_default();
+            let is_ctor = pytest_mark_ctor_aliases.contains(callee.as_str())
+                || (imports_pytest
+                    && (callee == "Mark"
+                        || callee.ends_with(".Mark")
+                        || callee == "MarkDecorator"
+                        || callee.ends_with(".MarkDecorator")));
+            if is_ctor {
+                let first = call.args.first().or_else(|| {
+                    call.keywords
+                        .iter()
+                        .find(|k| matches!(k.arg.as_deref(), Some("name" | "mark")))
+                        .map(|k| &k.value)
+                })?;
+                return extract_static_marker_arg(
+                    first,
+                    pytest_aliases,
+                    pytest_mark_aliases,
+                    pytest_mark_ctor_aliases,
+                    imports_pytest,
+                );
+            }
+            None
         }
         _ => None,
     }

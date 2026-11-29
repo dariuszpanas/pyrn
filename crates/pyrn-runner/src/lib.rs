@@ -382,12 +382,20 @@ pub async fn execute_unified_run_with_env(
         && !selected_files.is_empty()
         && parse_required_positive_marker_clauses(marker_expr).is_some_and(|c| !c.is_empty())
     {
+        let marker_env = supervisor::inspect_worker_marker_env(
+            &project_root,
+            &run_cfg.python_exe,
+            &tree,
+            &run_cfg.extra_pytest_args,
+            env_override,
+        );
         let candidates: Vec<String> = selected_files.iter().cloned().collect();
-        if let Some(kept) = graph.prefilter_files_for_marker_expr(
+        if let Some(kept) = graph.prefilter_files_for_marker_expr_with_env(
             &tree,
             &candidates,
             marker_expr,
             &run_cfg.extra_pytest_args,
+            &marker_env,
         ) {
             selected_files.retain(|f| kept.contains(f));
         }

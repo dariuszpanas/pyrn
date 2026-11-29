@@ -2048,4 +2048,98 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
         None,
         "escaping `item.add_marker` method reference must fail closed"
     );
+
+    // 7. Aliased `Mark` / `MarkDecorator` constructors and Django `@tag(...)` are tracked!
+    let mut alias_tree = tree.clone();
+    alias_tree.insert(
+        "tests/test_mark_ctor_alias.py",
+        b"from pytest import Mark as M\n\npytestmark = M('selected', (), {})\n\ndef test_m():\n    assert True\n"
+            .to_vec(),
+    );
+    alias_tree.insert(
+        "tests/test_mark_ctor_escaped.py",
+        b"from pytest import Mark as M\n\nctor = M\npytestmark = ctor('sel' + 'ected', (), {})\n\ndef test_esc():\n    assert True\n"
+            .to_vec(),
+    );
+    alias_tree.insert(
+        "tests/test_django_tag.py",
+        b"from django.test import SimpleTestCase, tag\n\n@tag('selected')\nclass TestTagged(SimpleTestCase):\n    def test_t(self):\n        assert True\n"
+            .to_vec(),
+    );
+    let alias_cands = vec![
+        "tests/test_mark_ctor_alias.py".to_owned(),
+        "tests/test_mark_ctor_escaped.py".to_owned(),
+        "tests/test_django_tag.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let alias_graph = DependencyGraph::build(&alias_tree, None, GraphConfig::default());
+    assert_eq!(
+        alias_graph
+            .prefilter_files_for_marker_expr(&alias_tree, &alias_cands, "selected", &[])
+            .expect("selected should pre-filter cleanly"),
+        BTreeSet::from([
+            "tests/test_mark_ctor_alias.py".to_owned(),
+            "tests/test_mark_ctor_escaped.py".to_owned(),
+            "tests/test_django_tag.py".to_owned(),
+        ])
+    );
+
+    // 8. Environment-loaded plugins (`PYTEST_PLUGINS`, `PYTEST_ADDOPTS`, `pytest11`) fail closed!
+    use pyrn_core::MarkerPrefilterEnv;
+    assert_eq!(
+        alias_graph.prefilter_files_for_marker_expr_with_env(
+            &alias_tree,
+            &alias_cands,
+            "selected",
+            &[],
+            &MarkerPrefilterEnv {
+                pytest_plugins_env: Some("external_env_plugin".to_owned()),
+                ..MarkerPrefilterEnv::default()
+            }
+        ),
+        None,
+        "external PYTEST_PLUGINS must fail closed"
+    );
+    assert_eq!(
+        alias_graph.prefilter_files_for_marker_expr_with_env(
+            &alias_tree,
+            &alias_cands,
+            "selected",
+            &[],
+            &MarkerPrefilterEnv {
+                pytest_addopts_env: Some("-p external_addopts_plugin".to_owned()),
+                ..MarkerPrefilterEnv::default()
+            }
+        ),
+        None,
+        "external -p in PYTEST_ADDOPTS must fail closed"
+    );
+    assert_eq!(
+        alias_graph.prefilter_files_for_marker_expr_with_env(
+            &alias_tree,
+            &alias_cands,
+            "selected",
+            &[],
+            &MarkerPrefilterEnv {
+                env_dynamic_markers: BTreeSet::from(["selected".to_owned()]),
+                ..MarkerPrefilterEnv::default()
+            }
+        ),
+        None,
+        "env_dynamic_markers containing selected must fail closed for -m selected"
+    );
+    assert_eq!(
+        alias_graph.prefilter_files_for_marker_expr_with_env(
+            &alias_tree,
+            &alias_cands,
+            "selected",
+            &[],
+            &MarkerPrefilterEnv {
+                env_plugins_fail_closed: true,
+                ..MarkerPrefilterEnv::default()
+            }
+        ),
+        None,
+        "env_plugins_fail_closed must bypass filtering"
+    );
 }

@@ -39,7 +39,9 @@ pub use graph::{
     ImpactResult, ImpactedTestFile, SymbolFilter,
 };
 pub use key::TestCacheKeyRecord;
-pub use markers::parse_required_positive_marker_clauses;
+pub use markers::{
+    MarkerPrefilterEnv, disabled_pytest_plugins_from_config, parse_required_positive_marker_clauses,
+};
 pub use parser::{
     ChangedSymbols, FixtureDef, ImportRef, ParsedPyFile, SymbolDef, SymbolKind, TestNode,
     diff_python_symbols, parse_python_file,

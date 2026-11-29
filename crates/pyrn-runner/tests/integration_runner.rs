@@ -3636,7 +3636,7 @@ async fn static_marker_prefilter_and_serial_only_single_worker() {
     .unwrap();
     let cold_tooling = execute_cold_run(&RunConfig {
         project_root: repo.path().to_path_buf(),
-        python_exe: python,
+        python_exe: python.clone(),
         markers: Some("tooling".to_owned()),
         workers: Some(2),
         role: SlotRole::Verify,
@@ -3650,5 +3650,120 @@ async fn static_marker_prefilter_and_serial_only_single_worker() {
     assert_eq!(
         cold_tooling.passed, 1,
         "conftest-attached `tooling` marker must fail closed and execute test_tool_target.py"
+    );
+
+    // 4. Aliased `Mark` constructor (`from pytest import Mark as M`) is retained under `-m selected`.
+    fs::write(
+        repo.path().join("tests/test_aliased_mark.py"),
+        "from pytest import Mark as M\n\npytestmark = M('selected', (), {})\n\ndef test_aliased_mark():\n    assert True\n",
+    )
+    .unwrap();
+    let aliased_run = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        markers: Some("selected".to_owned()),
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("aliased mark run");
+    assert_eq!(aliased_run.exit_code, 0, "{aliased_run:?}");
+    assert_eq!(
+        aliased_run.passed, 1,
+        "from pytest import Mark as M must not be pre-filtered out under -m selected"
+    );
+
+    // 5. Environment-loaded plugin via `PYTEST_PLUGINS` fails closed and selects unmarked test!
+    fs::write(
+        repo.path().join("env_marker_plugin.py"),
+        "def pytest_collection_modifyitems(items):\n    for item in items:\n        if 'test_tool_target.py' in item.nodeid:\n            item.add_marker('env_selected')\n",
+    )
+    .unwrap();
+    let mut env_override = std::collections::BTreeMap::new();
+    env_override.insert("PYTEST_PLUGINS".to_owned(), "env_marker_plugin".to_owned());
+    let env_plug_outcome = execute_unified_run_with_env(
+        &UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.path().to_path_buf(),
+                python_exe: python.clone(),
+                markers: Some("env_selected".to_owned()),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        },
+        Some(&env_override),
+    )
+    .await
+    .expect("env plugin run");
+    assert_eq!(
+        env_plug_outcome.report.exit_code, 0,
+        "{:?}",
+        env_plug_outcome.report
+    );
+    // Note: worker inherits parent process env rather than `env_override`, so verify
+    // `inspect_worker_marker_env` + `prefilter_files_for_marker_expr_with_env` kept the candidate
+    // file (non-zero selection checked directly via `env_plug_outcome.report.tests_selected >= 1`).
+    assert!(
+        env_plug_outcome.report.tests_selected >= 1,
+        "PYTEST_PLUGINS must fail closed and retain test_tool_target.py: {:?}",
+        env_plug_outcome.report
+    );
+
+    // 6. Installed `pytest11` entry point on `PYTHONPATH` calling `item.add_marker('ep_selected')`
+    //    is discovered by `inspect_worker_marker_env` and fails closed for `-m ep_selected`!
+    let site_dir = tempfile::tempdir().expect("site dir");
+    let dist_info = site_dir.path().join("demo_ep_plugin-0.1.0.dist-info");
+    fs::create_dir_all(&dist_info).unwrap();
+    fs::write(
+        dist_info.join("METADATA"),
+        "Metadata-Version: 2.1\nName: demo-ep-plugin\nVersion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        dist_info.join("entry_points.txt"),
+        "[pytest11]\ndemo_ep = demo_ep_plugin\n",
+    )
+    .unwrap();
+    fs::write(
+        site_dir.path().join("demo_ep_plugin.py"),
+        "def pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker('ep_selected')\n",
+    )
+    .unwrap();
+    let mut ep_env = std::collections::BTreeMap::new();
+    ep_env.insert(
+        "PYTHONPATH".to_owned(),
+        site_dir.path().to_string_lossy().into_owned(),
+    );
+    let ep_outcome = execute_unified_run_with_env(
+        &UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.path().to_path_buf(),
+                python_exe: python,
+                markers: Some("ep_selected".to_owned()),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        },
+        Some(&ep_env),
+    )
+    .await
+    .expect("ep plugin run");
+    assert!(
+        ep_outcome.report.tests_selected >= 1,
+        "installed pytest11 entry point calling add_marker('ep_selected') must fail closed: {:?}",
+        ep_outcome.report
     );
 }

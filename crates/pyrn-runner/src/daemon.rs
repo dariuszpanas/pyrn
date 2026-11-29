@@ -440,6 +440,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
                 prefilter_discovered_files_for_markers(
                     &cfg.project_root,
+                    &cfg.python_exe,
                     &effective_pyrn_cfg,
                     markers.as_deref(),
                     &cfg.extra_pytest_args,

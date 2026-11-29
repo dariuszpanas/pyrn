@@ -891,3 +891,116 @@ fn cli_interspersed_flags_quiet_durations_warnings_override_ini_and_live_stdout(
         .expect("-o filterwarnings");
     assert_eq!(warn_o.status.code(), Some(1), "{warn_o:?}");
 }
+
+#[test]
+fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping CLI env-plugin marker prefilter test: no Python with pytest found");
+        return;
+    };
+
+    let repo = tempfile::tempdir().expect("repo");
+    let cache = tempfile::tempdir().expect("cache");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    // Unmarked failing test that must NOT be pre-filtered out when an env plugin attaches a marker!
+    fs::write(
+        tests_dir.join("test_unmarked.py"),
+        "def test_must_run_and_fail():\n    assert False, 'selected by external plugin'\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+
+    // 1. External plugin loaded via `PYTEST_PLUGINS` + `PYTHONPATH`
+    let ext_plug_dir = tempfile::tempdir().expect("ext plugin dir");
+    fs::write(
+        ext_plug_dir.path().join("ext_marker_plug.py"),
+        "def pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker('selected')\n",
+    )
+    .unwrap();
+    let out_env_plug = Command::new(bin)
+        .env("PYTHONPATH", ext_plug_dir.path())
+        .env("PYTEST_PLUGINS", "ext_marker_plug")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with PYTEST_PLUGINS");
+    assert_eq!(
+        out_env_plug.status.code(),
+        Some(1),
+        "PYTEST_PLUGINS plugin adding 'selected' must fail closed and run the failing test: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_env_plug.stdout),
+        String::from_utf8_lossy(&out_env_plug.stderr),
+    );
+    let j1: serde_json::Value = serde_json::from_slice(&out_env_plug.stdout).expect("json");
+    assert_eq!(j1["receipt"]["tests_failed"], 1, "{j1}");
+
+    // 2. Installed `pytest11` entry point on `PYTHONPATH`
+    let site_dir = tempfile::tempdir().expect("site dir");
+    let dist_info = site_dir.path().join("ep_marker_plug-0.1.0.dist-info");
+    fs::create_dir_all(&dist_info).unwrap();
+    fs::write(
+        dist_info.join("METADATA"),
+        "Metadata-Version: 2.1\nName: ep-marker-plug\nVersion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        dist_info.join("entry_points.txt"),
+        "[pytest11]\nep_marker = ep_marker_plug\n",
+    )
+    .unwrap();
+    fs::write(
+        site_dir.path().join("ep_marker_plug.py"),
+        "def pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker('ep_selected')\n",
+    )
+    .unwrap();
+    let out_ep = Command::new(bin)
+        .env("PYTHONPATH", site_dir.path())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "ep_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with pytest11 entry point");
+    assert_eq!(
+        out_ep.status.code(),
+        Some(1),
+        "installed pytest11 entry point adding 'ep_selected' must fail closed and run the failing test: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ep.stdout),
+        String::from_utf8_lossy(&out_ep.stderr),
+    );
+    let j2: serde_json::Value = serde_json::from_slice(&out_ep.stdout).expect("json");
+    assert_eq!(j2["receipt"]["tests_failed"], 1, "{j2}");
+}
