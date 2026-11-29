@@ -568,6 +568,17 @@ fn edge_is_only_implicit_context(detail: &EdgeDetail) -> bool {
         })
 }
 
+fn is_known_non_marker_external_carrier(module: &str, symbol: Option<&str>) -> bool {
+    let _ = symbol;
+    module == "django"
+        || module.starts_with("django.")
+        || module == "ray"
+        || module.starts_with("ray.")
+        || module == "typing_extensions"
+        || module == "ctypes"
+        || module.starts_with("ctypes.")
+}
+
 impl DependencyGraph {
     /// Fail-closed static pre-filter for positive pytest `-m <expr>` expressions.
     ///
@@ -683,6 +694,17 @@ impl DependencyGraph {
                     return None;
                 }
             }
+            if parsed
+                .imported_pytest_hook_modules
+                .iter()
+                .any(|m| !self.module_to_path.contains_key(m))
+                || parsed
+                    .wildcard_import_modules
+                    .iter()
+                    .any(|m| !self.module_to_path.contains_key(m))
+            {
+                return None;
+            }
             globally_dynamic_markers.extend(parsed.dynamic_added_markers.iter().cloned());
             globally_dynamic_markers.extend(parsed.static_markers.iter().cloned());
 
@@ -750,6 +772,57 @@ impl DependencyGraph {
                         if self.py_files.contains_key(next) && visited.insert(next.clone()) {
                             queue.push_back(next.clone());
                         }
+                    }
+                }
+            }
+
+            // Carrier BFS: inspect imports specifically used as test decorators, test-class bases,
+            // or `pytestmark` expressions (and transitively through in-repo helper modules used as
+            // decorators/bases). If any carrier originates from an unresolved external package
+            // outside known non-marker frameworks, conservatively retain `candidate`!
+            if !must_keep {
+                let mut carrier_visited: BTreeSet<String> = BTreeSet::new();
+                let mut carrier_queue: VecDeque<(String, bool)> = VecDeque::new();
+                carrier_visited.insert(candidate.clone());
+                carrier_queue.push_back((candidate.clone(), true));
+
+                while let Some((curr, is_root)) = carrier_queue.pop_front() {
+                    let Some(parsed) = self.py_files.get(&curr) else {
+                        must_keep = true;
+                        break;
+                    };
+                    if parsed
+                        .wildcard_import_modules
+                        .iter()
+                        .any(|m| !self.module_to_path.contains_key(m))
+                    {
+                        must_keep = true;
+                        break;
+                    }
+                    let refs = if is_root {
+                        &parsed.test_carrier_refs
+                    } else {
+                        &parsed.marker_carrier_external_refs
+                    };
+                    for (mod_name, sym_opt) in refs {
+                        let resolved_target = sym_opt
+                            .as_ref()
+                            .and_then(|s| self.module_to_path.get(&format!("{mod_name}.{s}")))
+                            .or_else(|| self.module_to_path.get(mod_name));
+                        if let Some(target_path) = resolved_target {
+                            if carrier_visited.insert(target_path.clone()) {
+                                carrier_queue.push_back((target_path.clone(), false));
+                            }
+                        } else if !is_known_non_marker_external_carrier(
+                            mod_name,
+                            sym_opt.as_deref(),
+                        ) {
+                            must_keep = true;
+                            break;
+                        }
+                    }
+                    if must_keep {
+                        break;
                     }
                 }
             }

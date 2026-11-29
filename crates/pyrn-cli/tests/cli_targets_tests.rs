@@ -1003,4 +1003,51 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j2: serde_json::Value = serde_json::from_slice(&out_ep.stdout).expect("json");
     assert_eq!(j2["receipt"]["tests_failed"], 1, "{j2}");
+
+    // 3. External imported decorator (`from shared_test_support import selected`) + inline `exec()`
+    let ext_support_dir = tempfile::tempdir().expect("ext support");
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import pytest\nselected = pytest.mark.selected\n",
+    )
+    .unwrap();
+    fs::remove_file(tests_dir.join("test_unmarked.py")).unwrap();
+    fs::write(
+        tests_dir.join("test_ext_dec.py"),
+        "from shared_test_support import selected\n\n@selected\ndef test_from_ext():\n    assert False, 'external decorator must run'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_exec_mark.py"),
+        "exec('import pytest\\npytestmark = pytest.mark.selected')\n\ndef test_from_exec():\n    assert False, 'exec marker must run'\n",
+    )
+    .unwrap();
+    let out_ext = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with external decorator and exec");
+    assert_eq!(
+        out_ext.status.code(),
+        Some(1),
+        "external decorator and exec() markers must fail closed and execute both tests: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ext.stdout),
+        String::from_utf8_lossy(&out_ext.stderr),
+    );
+    let j3: serde_json::Value = serde_json::from_slice(&out_ext.stdout).expect("json");
+    assert_eq!(j3["receipt"]["tests_failed"], 2, "{j3}");
 }

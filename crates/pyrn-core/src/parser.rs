@@ -139,9 +139,26 @@ pub struct ParsedPyFile {
     pub dynamic_added_markers: BTreeSet<String>,
     /// True when this file may construct or attach pytest markers dynamically (e.g. non-literal
     /// `add_marker(var)`, escaped `pytest.mark` / `getattr(pytest.mark, ...)`, `own_markers` /
-    /// `keywords` mutation, dynamic `pytest_plugins`, `from pytest import *`, or `parse_fallback`).
+    /// `keywords` mutation, dynamic `pytest_plugins`, `from pytest import *`, `exec`/`eval`,
+    /// or `parse_fallback`).
     #[serde(default)]
     pub uses_dynamic_markers: bool,
+    /// `(module_name, optional_symbol)` for absolute (`level == 0`) imports whose bound identifier
+    /// is used as a test decorator, test-class base, or `pytestmark` expression (excluding
+    /// `pytest`/`_pytest` and pure stdlib modules).
+    #[serde(default)]
+    pub test_carrier_refs: Vec<(String, Option<String>)>,
+    /// `(module_name, optional_symbol)` for absolute (`level == 0`) imports whose bound identifier
+    /// is used as any decorator, class base, or `pytestmark` expression in this file (consulted
+    /// when a test file imports a decorator/base from this helper module).
+    #[serde(default)]
+    pub marker_carrier_external_refs: Vec<(String, Option<String>)>,
+    /// Non-stdlib absolute (`level == 0`) wildcard import module names (`from mod import *`).
+    #[serde(default)]
+    pub wildcard_import_modules: Vec<String>,
+    /// Absolute (`level == 0`) modules from which a `pytest_*` hook symbol was imported.
+    #[serde(default)]
+    pub imported_pytest_hook_modules: Vec<String>,
     pub module_taint_reasons: Vec<String>,
 }
 
@@ -429,6 +446,11 @@ pub fn parse_python_file(
         pytest_aliases,
         pytest_mark_aliases: BTreeSet::new(),
         pytest_mark_ctor_aliases: BTreeSet::new(),
+        imported_bindings: BTreeMap::new(),
+        test_carrier_roots: BTreeSet::new(),
+        decorator_or_base_roots: BTreeSet::new(),
+        wildcard_import_modules: BTreeSet::new(),
+        imported_pytest_hook_modules: BTreeSet::new(),
     };
 
     for stmt in &suite {
@@ -474,6 +496,27 @@ pub fn parse_python_file(
         t.taint_reasons.sort();
     }
 
+    let mut test_carrier_refs_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for root in &ctx.test_carrier_roots {
+        if let Some((mod_name, sym_opt)) = ctx.imported_bindings.get(root)
+            && !is_pure_stdlib_module(mod_name)
+            && mod_name != "pytest"
+            && !mod_name.starts_with("_pytest")
+        {
+            test_carrier_refs_set.insert((mod_name.clone(), sym_opt.clone()));
+        }
+    }
+    let mut marker_carrier_refs_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for root in &ctx.decorator_or_base_roots {
+        if let Some((mod_name, sym_opt)) = ctx.imported_bindings.get(root)
+            && !is_pure_stdlib_module(mod_name)
+            && mod_name != "pytest"
+            && !mod_name.starts_with("_pytest")
+        {
+            marker_carrier_refs_set.insert((mod_name.clone(), sym_opt.clone()));
+        }
+    }
+
     ParsedPyFile {
         rel_path: rel_path.to_string(),
         raw_hash: raw_hash.to_string(),
@@ -501,6 +544,10 @@ pub fn parse_python_file(
         static_markers: ctx.static_markers,
         dynamic_added_markers: ctx.dynamic_added_markers,
         uses_dynamic_markers: ctx.uses_dynamic_markers,
+        test_carrier_refs: test_carrier_refs_set.into_iter().collect(),
+        marker_carrier_external_refs: marker_carrier_refs_set.into_iter().collect(),
+        wildcard_import_modules: ctx.wildcard_import_modules.into_iter().collect(),
+        imported_pytest_hook_modules: ctx.imported_pytest_hook_modules.into_iter().collect(),
         module_taint_reasons: mod_taints,
     }
 }
@@ -1268,6 +1315,10 @@ fn fallback_parsed(
         static_markers: BTreeSet::new(),
         dynamic_added_markers: BTreeSet::new(),
         uses_dynamic_markers: true,
+        test_carrier_refs: Vec::new(),
+        marker_carrier_external_refs: Vec::new(),
+        wildcard_import_modules: Vec::new(),
+        imported_pytest_hook_modules: Vec::new(),
         module_taint_reasons: vec!["parse_fallback".to_string()],
     }
 }
@@ -1303,6 +1354,11 @@ struct ExtractCtx<'a> {
     pytest_aliases: BTreeSet<String>,
     pytest_mark_aliases: BTreeSet<String>,
     pytest_mark_ctor_aliases: BTreeSet<String>,
+    imported_bindings: BTreeMap<String, (String, Option<String>)>,
+    test_carrier_roots: BTreeSet<String>,
+    decorator_or_base_roots: BTreeSet<String>,
+    wildcard_import_modules: BTreeSet<String>,
+    imported_pytest_hook_modules: BTreeSet<String>,
 }
 
 impl ExtractCtx<'_> {
@@ -1311,14 +1367,23 @@ impl ExtractCtx<'_> {
             Stmt::Import(imp) => {
                 for alias in &imp.names {
                     let mod_name = alias.name.as_str();
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| {
+                            mod_name.split('.').next().unwrap_or(mod_name).to_owned()
+                        });
+                    self.imported_bindings
+                        .insert(bound.clone(), (mod_name.to_owned(), None));
                     if mod_name == "pytest" || mod_name == "_pytest.mark" {
                         self.imports_pytest = true;
-                        let bound = alias
+                        let alias_name = alias
                             .asname
                             .as_ref()
                             .map(|s| s.to_string())
                             .unwrap_or_else(|| mod_name.to_owned());
-                        self.pytest_aliases.insert(bound);
+                        self.pytest_aliases.insert(alias_name);
                     } else if mod_name == "django.test" || mod_name.starts_with("django.test.") {
                         self.imports_django_test = true;
                     }
@@ -1334,6 +1399,29 @@ impl ExtractCtx<'_> {
                 };
                 if mod_name == "django.test" || mod_name.starts_with("django.test.") {
                     self.imports_django_test = true;
+                }
+                for alias in &imp.names {
+                    let name = alias.name.as_str();
+                    if name == "*" {
+                        if !is_pure_stdlib_module(mod_name)
+                            && mod_name != "pytest"
+                            && !mod_name.starts_with("_pytest")
+                        {
+                            self.wildcard_import_modules.insert(mod_name.to_owned());
+                        }
+                    } else {
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| name.to_owned());
+                        self.imported_bindings
+                            .insert(bound, (mod_name.to_owned(), Some(name.to_owned())));
+                        if name.starts_with("pytest_") {
+                            self.imported_pytest_hook_modules
+                                .insert(mod_name.to_owned());
+                        }
+                    }
                 }
                 if matches!(
                     mod_name,
@@ -1390,6 +1478,8 @@ impl ExtractCtx<'_> {
                                 extract_markers_from_expr(&a.value, &mut marks);
                                 self.static_markers.extend(marks.iter().cloned());
                                 self.module_markers.extend(marks);
+                                collect_expr_name_refs(&a.value, &mut self.test_carrier_roots);
+                                collect_expr_name_refs(&a.value, &mut self.decorator_or_base_roots);
                             }
                             _ => {}
                         }
@@ -1412,6 +1502,8 @@ impl ExtractCtx<'_> {
                             extract_markers_from_expr(val, &mut marks);
                             self.static_markers.extend(marks.iter().cloned());
                             self.module_markers.extend(marks);
+                            collect_expr_name_refs(val, &mut self.test_carrier_roots);
+                            collect_expr_name_refs(val, &mut self.decorator_or_base_roots);
                         }
                         _ => {}
                     }
@@ -1493,12 +1585,14 @@ impl ExtractCtx<'_> {
         let mut class_markers = Vec::new();
         for dec in &c.decorator_list {
             extract_markers_from_expr(dec, &mut class_markers);
+            record_carrier_root_expr(dec, &mut self.decorator_or_base_roots);
             self.visit_expr(dec, &mut Vec::new());
         }
 
         let mut is_unittest_subclass = false;
         let mut is_django_testcase = false;
         for base in &c.bases {
+            record_carrier_root_expr(base, &mut self.decorator_or_base_roots);
             self.visit_expr(base, &mut Vec::new());
             let base_name = dotted_expr_name(base).unwrap_or_default();
             if base_name.ends_with("TestCase")
@@ -1517,6 +1611,14 @@ impl ExtractCtx<'_> {
         }
 
         let is_test_class = self.config.matches_test_class(c.name.as_str()) || is_unittest_subclass;
+        if is_test_class {
+            for dec in &c.decorator_list {
+                record_carrier_root_expr(dec, &mut self.test_carrier_roots);
+            }
+            for base in &c.bases {
+                record_carrier_root_expr(base, &mut self.test_carrier_roots);
+            }
+        }
 
         for body_stmt in &c.body {
             match body_stmt {
@@ -1576,6 +1678,7 @@ impl ExtractCtx<'_> {
 
         for dec in decorators {
             extract_markers_from_expr(dec, &mut markers);
+            record_carrier_root_expr(dec, &mut self.decorator_or_base_roots);
             if let Some(meta) = extract_fixture_decorator(dec) {
                 fixture_meta = Some(meta);
             }
@@ -1637,6 +1740,11 @@ impl ExtractCtx<'_> {
         }
 
         let is_test_name = self.config.matches_test_function(name.as_str());
+        if is_test_name {
+            for dec in decorators {
+                record_carrier_root_expr(dec, &mut self.test_carrier_roots);
+            }
+        }
         let is_in_test_file = self.config.matches_test_filename(&self.rel_path)
             || self.config.testpaths.iter().any(|tp| {
                 self.rel_path
@@ -1731,6 +1839,7 @@ impl ExtractCtx<'_> {
             }
             Stmt::FunctionDef(f) => {
                 for d in &f.decorator_list {
+                    record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
                     self.visit_expr(d, taints);
                 }
                 for s in &f.body {
@@ -1746,6 +1855,7 @@ impl ExtractCtx<'_> {
             }
             Stmt::AsyncFunctionDef(f) => {
                 for d in &f.decorator_list {
+                    record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
                     self.visit_expr(d, taints);
                 }
                 for s in &f.body {
@@ -1761,9 +1871,11 @@ impl ExtractCtx<'_> {
             }
             Stmt::ClassDef(c) => {
                 for d in &c.decorator_list {
+                    record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
                     self.visit_expr(d, taints);
                 }
                 for b in &c.bases {
+                    record_carrier_root_expr(b, &mut self.decorator_or_base_roots);
                     self.visit_expr(b, taints);
                 }
                 for s in &c.body {
@@ -2188,12 +2300,26 @@ impl ExtractCtx<'_> {
                     || callee == "exec"
                     || callee == "eval"
                     || callee == "compile"
+                    || callee == "builtins.exec"
+                    || callee == "builtins.eval"
+                    || callee == "builtins.compile"
                     || callee == "create_subprocess_exec"
                     || callee.ends_with(".create_subprocess_exec")
                     || callee == "create_subprocess_shell"
                     || callee.ends_with(".create_subprocess_shell")
                 {
                     self.uses_dynamic_file_exec = true;
+                }
+                if matches!(
+                    callee.as_str(),
+                    "exec"
+                        | "eval"
+                        | "compile"
+                        | "builtins.exec"
+                        | "builtins.eval"
+                        | "builtins.compile"
+                ) {
+                    self.uses_dynamic_markers = true;
                 }
                 if callee == "ray.init" || callee == "init_local_ray" {
                     let tag = format!("call:{callee}");
@@ -3504,6 +3630,35 @@ fn is_literal_string_or_seq(expr: &Expr) -> bool {
         Expr::List(l) => l.elts.iter().all(is_literal_string_or_seq),
         Expr::Tuple(t) => t.elts.iter().all(is_literal_string_or_seq),
         _ => false,
+    }
+}
+
+fn record_carrier_root_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    let target = match expr {
+        Expr::Call(call) => &call.func,
+        other => other,
+    };
+    let mut cur = target;
+    loop {
+        match cur {
+            Expr::Name(n) => {
+                out.insert(n.id.to_string());
+                break;
+            }
+            Expr::Attribute(a) => {
+                cur = &a.value;
+            }
+            Expr::Subscript(s) => {
+                cur = &s.value;
+            }
+            Expr::Call(c) => {
+                cur = &c.func;
+            }
+            _ => {
+                collect_expr_name_refs(target, out);
+                break;
+            }
+        }
     }
 }
 

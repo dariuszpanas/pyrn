@@ -2142,4 +2142,57 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
         None,
         "env_plugins_fail_closed must bypass filtering"
     );
+
+    // 9. External package decorator/base/`pytestmark` and inline `exec`/`eval` fail closed!
+    let mut ext_tree = tree.clone();
+    ext_tree.insert(
+        "tests/test_ext_decorator.py",
+        b"from shared_test_support import selected\n\n@selected\ndef test_ext_dec():\n    assert True\n"
+            .to_vec(),
+    );
+    ext_tree.insert(
+        "tests/test_ext_base.py",
+        b"from shared_test_support import MarkedBase\n\nclass TestExt(MarkedBase):\n    def test_ext_base(self):\n        assert True\n"
+            .to_vec(),
+    );
+    ext_tree.insert(
+        "tests/test_exec_marker.py",
+        b"exec('import pytest\\npytestmark = pytest.mark.selected')\n\ndef test_exec():\n    assert True\n"
+            .to_vec(),
+    );
+    ext_tree.insert(
+        "tests/test_stdlib_decorator.py",
+        b"from unittest.mock import patch\n\n@patch('os.getcwd')\ndef test_std(mock_cwd):\n    assert mock_cwd is not None\n"
+            .to_vec(),
+    );
+    let ext_cands = vec![
+        "tests/test_ext_decorator.py".to_owned(),
+        "tests/test_ext_base.py".to_owned(),
+        "tests/test_exec_marker.py".to_owned(),
+        "tests/test_stdlib_decorator.py".to_owned(),
+    ];
+    let ext_graph = DependencyGraph::build(&ext_tree, None, GraphConfig::default());
+    assert_eq!(
+        ext_graph
+            .prefilter_files_for_marker_expr(&ext_tree, &ext_cands, "selected", &[])
+            .expect("selected should retain external carriers and exec while dropping stdlib mock"),
+        BTreeSet::from([
+            "tests/test_ext_decorator.py".to_owned(),
+            "tests/test_ext_base.py".to_owned(),
+            "tests/test_exec_marker.py".to_owned(),
+        ])
+    );
+
+    // `exec(...)` inside `conftest.py` fails closed for the entire suite.
+    let mut exec_conftest = ext_tree.clone();
+    exec_conftest.insert(
+        "tests/conftest.py",
+        b"exec('def pytest_collection_modifyitems(items): pass')\n".to_vec(),
+    );
+    let exec_cf_graph = DependencyGraph::build(&exec_conftest, None, GraphConfig::default());
+    assert_eq!(
+        exec_cf_graph.prefilter_files_for_marker_expr(&exec_conftest, &ext_cands, "selected", &[]),
+        None,
+        "exec() inside conftest.py must fail closed globally"
+    );
 }
