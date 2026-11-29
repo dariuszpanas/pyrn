@@ -7,6 +7,15 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Fixed
+
+- **Clean Windows standalone `pyrn self update` and installer arguments (`docs/install.ps1`, `crates/pyrn-cli`):**
+  - Handle Windows executable image locks (`UnauthorizedAccessException` / `IOException`) when
+    cleaning up `previous.exe` after atomically replacing a running `pyrn.exe`, and safely prune
+    unlocked stale `.pyrn-install.<guid>` directories on subsequent installs or `pyrn self` commands.
+  - Pass bare `X.Y.Z` (without a leading `v`) in `PYRN_VERSION` and forward the running standalone
+    executable's directory via `PYRN_INSTALL_DIR`.
+
 ## [0.2.3] - 2026-11-27
 
 ### Fixed
