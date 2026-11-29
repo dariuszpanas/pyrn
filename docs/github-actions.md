@@ -84,12 +84,13 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `targets` | `""` | Space- or newline-separated test files or directories for `run`. |
 | `cov-sysmon` | `"false"` | Enable built-in Python 3.12+ `COVERAGE_CORE=sysmon` capture and shard merge. |
 | `cov-branch` | `"false"` | Enable branch coverage measurement (`--cov-branch`; implies `--cov-sysmon`). |
-| `cov-out` | `""` | Destination path for merged `--cov-sysmon` `.coverage` file (implies `--cov-sysmon`). |
+| `cov-append` | `"false"` | Append measured shards into an existing coverage data file (`--cov-append`; implies `--cov-sysmon`). |
+| `cov-out` | `""` | Destination path for merged `--cov-sysmon` `.coverage` file (implies `--cov-sysmon`; falls back to `COVERAGE_FILE` when coverage is active). |
 | `cov-source` | `""` | Comma- or newline-separated module/package names or paths to measure (`--cov-source`; implies `--cov-sysmon`). |
 | `cov-include` | `""` | Comma- or newline-separated filename glob patterns to include (`--cov-include`; implies `--cov-sysmon`). |
 | `cov-omit` | `""` | Comma- or newline-separated filename glob patterns to omit (`--cov-omit`; implies `--cov-sysmon`). |
 | `cov-config` | `""` | Explicit `coverage.py` configuration file path (`--cov-config`; implies `--cov-sysmon`). |
-| `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
+| `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `none`, `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
 | `cov-fail-under` | `""` | Minimum coverage percentage required to pass (`--cov-fail-under`; exits `1` when below threshold; implies `--cov-sysmon`). |
 | `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` with coverage capture (`--allow-partial-cov`). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |

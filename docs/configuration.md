@@ -114,6 +114,8 @@ worker_mem_mb = 300
 | `PYRN_METRICS_PREFIX` | `run`, `plan` | `PYRN_METRIC` | Default value for `--metrics-prefix`. Empty or whitespace-only values fall back to `PYRN_METRIC`. |
 | `DJANGO_SETTINGS_MODULE` | `run`, `plan` | `"default"` in `GraphConfig` | Included in `env_fingerprint` (`pyrn.env-fp.v1`) and allowlisted via `DJANGO_` prefix in `pyrn.test-key.v1` cache keys. |
 | `VIRTUAL_ENV` | `pyrn-cli` interpreter resolution | unset | Checked after project `.venv`/`venv` when `--python` / `PYRN_PYTHON` is omitted. |
+| `COVERAGE_FILE` | `pyrn run` (only when coverage is enabled via CLI flags) | `<cache>/.../coverage/.coverage` | Default destination for `--cov-out` when coverage is enabled via CLI flags and `--cov-out` is omitted. Ignored when no coverage flag is active. |
+| `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` (line mode) or `coverage.py` default (branch mode) | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |
 
 ### Launcher and wheel build variables
 

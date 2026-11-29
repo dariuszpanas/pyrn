@@ -207,6 +207,22 @@ impl WorkerSandbox {
 
     /// Apply isolated environment variables to a Tokio child command.
     pub fn apply_env(&self, cmd: &mut tokio::process::Command, cov_sysmon: bool) {
+        self.apply_env_with_cov_branch(cmd, cov_sysmon, false);
+    }
+
+    /// Apply isolated environment variables to a Tokio child command, selecting an appropriate
+    /// `COVERAGE_CORE` when coverage capture is active (respecting explicit caller `COVERAGE_CORE`
+    /// and letting `coverage.py` choose its branch-capable default core under `--cov-branch`).
+    pub fn apply_env_with_cov_branch(
+        &self,
+        cmd: &mut tokio::process::Command,
+        cov_sysmon: bool,
+        cov_branch: bool,
+    ) {
+        let explicit_cov_core = std::env::var("COVERAGE_CORE")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
         for key in STRIPPED_ENV_KEYS {
             cmd.env_remove(key);
         }
@@ -225,7 +241,11 @@ impl WorkerSandbox {
             format!("127.0.0.1:{}-{}", self.port_start, self.port_end),
         );
         if cov_sysmon {
-            cmd.env("COVERAGE_CORE", "sysmon");
+            if let Some(core) = explicit_cov_core {
+                cmd.env("COVERAGE_CORE", core);
+            } else if !cov_branch {
+                cmd.env("COVERAGE_CORE", "sysmon");
+            }
             if let Some(ref cov_file) = self.cov_data_file {
                 cmd.env("COVERAGE_FILE", cov_file);
             }
@@ -310,6 +330,27 @@ pub async fn merge_coverage_shards_with_config(
     target_cov_file: &Path,
     cov_config: Option<&Path>,
 ) -> Result<Option<PathBuf>> {
+    merge_coverage_shards_with_options(
+        python_exe,
+        project_root,
+        shard_dir,
+        target_cov_file,
+        cov_config,
+        false,
+    )
+    .await
+}
+
+/// Merge per-worker `.coverage.*` shards into `target_cov_file`, optionally forwarding
+/// `--rcfile <cov_config>` and appending into an existing coverage data file (`cov_append`).
+pub async fn merge_coverage_shards_with_options(
+    python_exe: &str,
+    project_root: &Path,
+    shard_dir: &Path,
+    target_cov_file: &Path,
+    cov_config: Option<&Path>,
+    cov_append: bool,
+) -> Result<Option<PathBuf>> {
     let mut shards = Vec::new();
     if let Ok(entries) = fs::read_dir(shard_dir) {
         for entry in entries.flatten() {
@@ -323,9 +364,6 @@ pub async fn merge_coverage_shards_with_config(
             }
         }
     }
-    if shards.is_empty() {
-        return Ok(None);
-    }
 
     let resolved_target = if target_cov_file.is_absolute() {
         target_cov_file.to_path_buf()
@@ -333,15 +371,29 @@ pub async fn merge_coverage_shards_with_config(
         project_root.join(target_cov_file)
     };
 
+    if shards.is_empty() {
+        let _ = fs::remove_dir_all(shard_dir);
+        if cov_append && resolved_target.is_file() {
+            return Ok(Some(resolved_target));
+        }
+        return Ok(None);
+    }
+
     if let Some(parent) = resolved_target.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let _ = fs::remove_file(&resolved_target);
+    let appending_existing = cov_append && resolved_target.is_file();
+    if !cov_append {
+        let _ = fs::remove_file(&resolved_target);
+    }
 
     let mut cmd = tokio::process::Command::new(python_exe);
     cmd.arg("-m").arg("coverage").arg("combine");
+    if appending_existing {
+        cmd.arg("--append");
+    }
     if let Some(rcfile) = cov_config {
         let resolved_rc = if rcfile.is_absolute() {
             rcfile.to_path_buf()
@@ -355,7 +407,6 @@ pub async fn merge_coverage_shards_with_config(
         cmd.arg(s);
     }
     cmd.current_dir(project_root)
-        .env("COVERAGE_CORE", "sysmon")
         .env("COVERAGE_FILE", &resolved_target)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -363,21 +414,24 @@ pub async fn merge_coverage_shards_with_config(
     let output = cmd
         .output()
         .await
-        .with_context(|| format!("invoke `{python_exe} -m coverage combine`"))?;
+        .with_context(|| format!("invoke `{python_exe} -m coverage combine`"));
+    // Always clean up ephemeral shard directory after combine finishes.
+    let _ = fs::remove_dir_all(shard_dir);
+    let output = output?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         let out = String::from_utf8_lossy(&output.stdout);
-        bail!("coverage combine failed: {err} {out}");
+        bail!("coverage combine failed: {} {}", err.trim(), out.trim());
     }
 
-    // Clean up ephemeral shard directory after successful merge.
-    let _ = fs::remove_dir_all(shard_dir);
     Ok(Some(resolved_target))
 }
 
 /// Parsed `--cov-report` output specification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoverageReportKind {
+    /// Suppress default terminal coverage table (`--cov-report=` or `--cov-report=none`).
+    None,
     Term {
         show_missing: bool,
         skip_covered: bool,
@@ -401,14 +455,12 @@ pub struct CoverageReportOutcome {
     pub threshold_error: Option<String>,
 }
 
-/// Parse a single `--cov-report <SPEC>` argument (`term`, `term-missing`, `xml[:PATH]`,
-/// `json[:PATH]`, `html[:DIR]`, plus optional `:skip-covered` on terminal reports).
+/// Parse a single `--cov-report <SPEC>` argument (`""`/`none`, `term`, `term-missing`,
+/// `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`, plus optional `:skip-covered` on terminal reports).
 pub fn parse_cov_report_spec(raw: &str) -> Result<CoverageReportKind> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!(
-            "empty --cov-report specification; expected one of term, term-missing, xml[:PATH], json[:PATH], or html[:DIR]"
-        );
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(CoverageReportKind::None);
     }
     let (head, tail) = match trimmed.split_once(':') {
         Some((k, rest)) => (k.trim().to_ascii_lowercase(), Some(rest.trim())),
@@ -524,19 +576,26 @@ pub async fn generate_coverage_reports(
     specs: &[CoverageReportKind],
     fail_under: Option<f64>,
 ) -> Result<CoverageReportOutcome> {
-    if specs.is_empty() && fail_under.is_none() {
+    let suppress_default_term = specs.iter().any(|s| matches!(s, CoverageReportKind::None));
+    let concrete_specs: Vec<&CoverageReportKind> = specs
+        .iter()
+        .filter(|s| !matches!(s, CoverageReportKind::None))
+        .collect();
+    if concrete_specs.is_empty() && fail_under.is_none() {
         return Ok(CoverageReportOutcome::default());
     }
 
-    let fallback_term = [CoverageReportKind::Term {
+    let fallback_term = CoverageReportKind::Term {
         show_missing: false,
         skip_covered: false,
-    }];
-    let effective_specs: &[CoverageReportKind] = if specs.is_empty() {
-        &fallback_term
-    } else {
-        specs
     };
+    let effective_specs: Vec<&CoverageReportKind> = if concrete_specs.is_empty() {
+        vec![&fallback_term]
+    } else {
+        concrete_specs
+    };
+    let store_term_report =
+        !(specs.iter().all(|s| matches!(s, CoverageReportKind::None)) && suppress_default_term);
 
     let resolved_rc = cov_config.map(|rc| {
         if rc.is_absolute() {
@@ -572,6 +631,7 @@ pub async fn generate_coverage_reports(
         cmd.arg("-m").arg("coverage");
 
         let (subcmd, artifact_label) = match spec {
+            CoverageReportKind::None => continue,
             CoverageReportKind::Term {
                 show_missing,
                 skip_covered,
@@ -701,7 +761,7 @@ pub async fn generate_coverage_reports(
             }
         }
 
-        if matches!(spec, CoverageReportKind::Term { .. }) {
+        if matches!(spec, CoverageReportKind::Term { .. }) && store_term_report {
             let cleaned = strip_cov_failure_lines(&stdout);
             if !cleaned.is_empty() {
                 outcome.term_report = Some(cleaned);
@@ -790,7 +850,15 @@ mod tests {
             }
         );
 
-        assert!(parse_cov_report_spec("").is_err());
+        assert_eq!(parse_cov_report_spec("").unwrap(), CoverageReportKind::None);
+        assert_eq!(
+            parse_cov_report_spec("none").unwrap(),
+            CoverageReportKind::None
+        );
+        assert_eq!(
+            parse_cov_report_spec("NONE").unwrap(),
+            CoverageReportKind::None
+        );
         assert!(parse_cov_report_spec("xml:").is_err());
         assert!(parse_cov_report_spec("lcov:out.info").is_err());
         assert!(parse_cov_report_spec("term:bogus").is_err());

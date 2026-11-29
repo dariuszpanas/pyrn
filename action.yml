@@ -71,6 +71,10 @@ inputs:
     description: Enable branch coverage measurement (--cov-branch; implies --cov-sysmon)
     required: false
     default: "false"
+  cov-append:
+    description: Append measured coverage shards into an existing coverage data file (--cov-append; implies --cov-sysmon)
+    required: false
+    default: "false"
   cov-out:
     description: Output path for merged --cov-sysmon .coverage file (implies --cov-sysmon)
     required: false
@@ -360,6 +364,7 @@ runs:
         PYRN_INPUT_TARGETS: ${{ inputs.targets }}
         PYRN_INPUT_COV_SYSMON: ${{ inputs.cov-sysmon }}
         PYRN_INPUT_COV_BRANCH: ${{ inputs.cov-branch }}
+        PYRN_INPUT_COV_APPEND: ${{ inputs.cov-append }}
         PYRN_INPUT_COV_OUT: ${{ inputs.cov-out }}
         PYRN_INPUT_COV_SOURCE: ${{ inputs.cov-source }}
         PYRN_INPUT_COV_INCLUDE: ${{ inputs.cov-include }}
@@ -432,6 +437,7 @@ runs:
             if [[ -n "$PYRN_INPUT_NO_TESTS_EXIT_CODE" ]]; then CMD+=(--no-tests-exit-code "$PYRN_INPUT_NO_TESTS_EXIT_CODE"); fi
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
             if [[ "$PYRN_INPUT_COV_BRANCH" == "true" ]]; then CMD+=(--cov-branch); fi
+            if [[ "$PYRN_INPUT_COV_APPEND" == "true" ]]; then CMD+=(--cov-append); fi
             if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then CMD+=(--cov-out "$PYRN_INPUT_COV_OUT"); fi
             if [[ -n "$PYRN_INPUT_COV_SOURCE" ]]; then
               while IFS= read -r line; do

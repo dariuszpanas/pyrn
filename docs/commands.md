@@ -96,14 +96,16 @@ pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv -
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role: `agent` or `verify`. |
 | `--tier <TIER>` | — | — | `strict` | TIA/cache confidence tier: `strict` (`strict_impacted`), `transitive` (`transitive_impacted`), or `full` (`full_verified`). |
 | `--workers <WORKERS>` | `-w` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Worker count: `auto` (physical cores + cgroup CPU/memory budget) or positive integer `>= 1`. |
-| `--cov-sysmon` | — | — | `false` | Capture Python 3.12+ `COVERAGE_CORE=sysmon` coverage into per-worker shards and merge at run end. |
-| `--cov-branch` | — | — | `false` | Enable branch coverage measurement (`branch=True`). Implies `--cov-sysmon`. |
-| `--cov-out <COV_OUT>` | — | — | `<cache>/<role>/<proj>/<rt>/coverage/.coverage` | Destination path for merged `--cov-sysmon` coverage file (implies `--cov-sysmon`). |
-| `--cov-source <MODULE_OR_PATH>` | — | — | unset | Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated; overrides `source`/`source_pkgs` in config and implies `--cov-sysmon`). |
+| `--cov-sysmon` | — | `COVERAGE_CORE` (optional override) | `false` | Capture Python 3.12+ `COVERAGE_CORE=sysmon` coverage into per-worker shards and merge at run end. Authoritative coverage gates should run in cold mode (without `--daemon`) so module import-time lines are measured cleanly. |
+| `--cov-branch` | — | `COVERAGE_CORE` (auto-selected when unset) | `false` | Enable branch coverage measurement (`branch=True`). Implies `--cov-sysmon` and lets `coverage.py` choose its branch-capable core when `COVERAGE_CORE` is unset (avoiding `no-sysmon` warnings on Python 3.12/3.13). |
+| `--cov-append` | — | — | `false` | Preserve and append newly measured shards into an existing `.coverage` data file (`coverage combine --append`). Implies `--cov-sysmon`. |
+| `--no-cov` | — | — | `false` | Disable coverage collection even if `--cov` / `--cov-*` flags are also passed. |
+| `--cov-out <COV_OUT>` | — | `COVERAGE_FILE` (when coverage is active) | `<cache>/<role>/<proj>/<rt>/coverage/.coverage` | Destination path for merged `--cov-sysmon` coverage file (implies `--cov-sysmon`; falls back to `COVERAGE_FILE` only when coverage is enabled via CLI flags). |
+| `--cov-source <MODULE_OR_PATH>` | `--cov` | — | unset | Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated; overrides `source`/`source_pkgs` in config and implies `--cov-sysmon`). |
 | `--cov-include <PATTERN>` | — | — | unset | Filename glob patterns to include under `--cov-sysmon` (repeatable or comma-separated; mutually exclusive with `--cov-source` and implies `--cov-sysmon`). |
 | `--cov-omit <PATTERN>` | — | — | unset | Filename glob patterns to omit under `--cov-sysmon` (repeatable or comma-separated; implies `--cov-sysmon`). |
 | `--cov-config <PATH>` | — | — | auto-discovered | Explicit `coverage.py` configuration file (`.coveragerc` / `pyproject.toml`) forwarded to worker capture and `coverage combine --rcfile` (resolved relative to `--repo`; implies `--cov-sysmon`). |
-| `--cov-report <SPEC>` | — | — | empty | Generate post-merge coverage reports (`term`, `term-missing`, `term[:skip-covered]`, `term-missing:skip-covered`, `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`; repeatable; implies `--cov-sysmon`). |
+| `--cov-report <SPEC>` | — | — | empty | Generate post-merge coverage reports (`""`/`none` to suppress terminal table while preserving `--cov-fail-under`, `term`, `term-missing`, `term[:skip-covered]`, `term-missing:skip-covered`, `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`; repeatable; implies `--cov-sysmon`). |
 | `--cov-fail-under <PCT>` | — | — | unset | Fail with exit code `1` when total coverage percentage is below `PCT` (`0..=100`; implies `--cov-sysmon`). |
 | `--allow-partial-cov` | — | — | `false` | Explicitly allow combining `--cache` with coverage capture even though cached tests skip Python execution (by default `--cache` + any `--cov-*` flag fails fast with exit code `2`). |
 | `--metrics-kv` | — | — | `false` | Emit `<PREFIX> key=<i64> ...` telemetry line to `stdout`. |

@@ -14,7 +14,7 @@ use crate::discovery::{
 };
 use crate::isolation::{
     CacheLayout, CoverageReportKind, WorkerSandbox, generate_auth_token, generate_coverage_reports,
-    has_non_empty_cov_filters, merge_coverage_shards_with_config, resolve_cov_config,
+    has_non_empty_cov_filters, merge_coverage_shards_with_options, resolve_cov_config,
     short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
 use crate::progress::LiveProgress;
@@ -86,6 +86,7 @@ pub struct RunConfig {
     pub trace_symbols: bool,
     pub cov_sysmon: bool,
     pub cov_branch: bool,
+    pub cov_append: bool,
     pub cov_out: Option<PathBuf>,
     pub cov_source: Vec<String>,
     pub cov_include: Vec<String>,
@@ -104,6 +105,7 @@ impl RunConfig {
     pub fn coverage_enabled(&self) -> bool {
         self.cov_sysmon
             || self.cov_branch
+            || self.cov_append
             || self.cov_out.is_some()
             || has_non_empty_cov_filters(&self.cov_source, &self.cov_include, &self.cov_omit)
             || self.cov_config.is_some()
@@ -144,6 +146,7 @@ impl Default for RunConfig {
             trace_symbols: false,
             cov_sysmon: false,
             cov_branch: false,
+            cov_append: false,
             cov_out: None,
             cov_source: Vec::new(),
             cov_include: Vec::new(),
@@ -271,7 +274,7 @@ pub async fn spawn_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    sandbox.apply_env(&mut cmd, spec.cov_sysmon);
+    sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
 
     let mut child = cmd
         .spawn()
@@ -394,7 +397,7 @@ pub async fn spawn_worker_pool(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        sandbox.apply_env(&mut cmd, spec.cov_sysmon);
+        sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
 
         let mut child = cmd
             .spawn()
@@ -607,7 +610,7 @@ pub async fn execute_cold_run_with_exclusions(
     let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
     if files.is_empty() {
-        return Ok(empty_report(
+        let mut report = empty_report(
             "cold",
             cfg.role,
             cfg.tier,
@@ -615,7 +618,30 @@ pub async fn execute_cold_run_with_exclusions(
             &initial_budget.limiting_factor,
             t_start.elapsed().as_millis() as u64,
             discovery_ms,
-        ));
+        );
+        if cfg.cov_append {
+            let target_cov = cfg
+                .cov_out
+                .clone()
+                .unwrap_or_else(|| cache.default_cov_out_path.clone());
+            let resolved_target = if target_cov.is_absolute() {
+                target_cov
+            } else {
+                cfg.project_root.join(target_cov)
+            };
+            if resolved_target.is_file() {
+                report.coverage_file = Some(resolved_target.to_string_lossy().into_owned());
+                apply_coverage_reports(
+                    cfg,
+                    &mut report,
+                    resolved_cov_config.as_deref(),
+                    &parsed_cov_reports,
+                    validated_fail_under,
+                )
+                .await?;
+            }
+        }
+        return Ok(report);
     }
 
     let (queue, herm_units, sqlite_units) =
@@ -632,7 +658,7 @@ pub async fn execute_cold_run_with_exclusions(
     let total_units = queue.remaining();
 
     if total_units == 0 {
-        return Ok(empty_report(
+        let mut report = empty_report(
             "cold",
             cfg.role,
             cfg.tier,
@@ -640,7 +666,30 @@ pub async fn execute_cold_run_with_exclusions(
             &initial_budget.limiting_factor,
             t_start.elapsed().as_millis() as u64,
             discovery_ms,
-        ));
+        );
+        if cfg.cov_append {
+            let target_cov = cfg
+                .cov_out
+                .clone()
+                .unwrap_or_else(|| cache.default_cov_out_path.clone());
+            let resolved_target = if target_cov.is_absolute() {
+                target_cov
+            } else {
+                cfg.project_root.join(target_cov)
+            };
+            if resolved_target.is_file() {
+                report.coverage_file = Some(resolved_target.to_string_lossy().into_owned());
+                apply_coverage_reports(
+                    cfg,
+                    &mut report,
+                    resolved_cov_config.as_deref(),
+                    &parsed_cov_reports,
+                    validated_fail_under,
+                )
+                .await?;
+            }
+        }
+        return Ok(report);
     }
 
     // Re-resolve budget with exact scheduled unit cap so we never spawn idle interpreters.
@@ -766,18 +815,17 @@ pub async fn execute_cold_run_with_exclusions(
             .cov_out
             .clone()
             .unwrap_or_else(|| cache.default_cov_out_path.clone());
-        if let Ok(Some(merged)) = merge_coverage_shards_with_config(
+        if let Some(merged) = merge_coverage_shards_with_options(
             &cfg.python_exe,
             &cfg.project_root,
             shard_dir,
             &target_cov,
             resolved_cov_config.as_deref(),
+            cfg.cov_append,
         )
-        .await
+        .await?
         {
             report.coverage_file = Some(merged.to_string_lossy().into_owned());
-        } else {
-            let _ = std::fs::remove_dir_all(shard_dir);
         }
     }
 
@@ -916,6 +964,7 @@ pub async fn execute_on_pool(
             cov_omit: cfg.cov_omit.clone(),
             cov_config: resolved_unit_cov_cfg,
             cov_branch: cfg.cov_branch,
+            cov_append: cfg.cov_append,
         };
 
         handles.push(tokio::spawn(async move {
