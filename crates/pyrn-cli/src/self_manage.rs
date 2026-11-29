@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,7 +26,7 @@ pub struct SelfStatus {
 pub struct UpdatePlan {
     pub program: String,
     pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
+    pub env: Vec<(String, OsString)>,
     pub display: String,
 }
 
@@ -148,25 +149,32 @@ fn strip_windows_verbatim_prefix(raw: &str) -> String {
     raw.to_owned()
 }
 
-fn standalone_install_dir(exe: &Path, is_windows: bool) -> Option<String> {
+fn standalone_install_dir(exe: &Path, is_windows: bool) -> Option<OsString> {
     if is_windows {
-        let cleaned = strip_windows_verbatim_prefix(&exe.to_string_lossy());
-        let idx = cleaned.rfind(['\\', '/'])?;
-        let dir = &cleaned[..idx];
-        if dir.is_empty() {
-            return None;
+        if let Some(raw) = exe.to_str() {
+            let cleaned = strip_windows_verbatim_prefix(raw);
+            let idx = cleaned.rfind(['\\', '/'])?;
+            let dir = &cleaned[..idx];
+            if dir.is_empty() {
+                return None;
+            }
+            if dir.len() == 2 && dir.as_bytes()[1] == b':' {
+                return Some(OsString::from(format!(r"{dir}\")));
+            }
+            return Some(OsString::from(dir));
         }
-        if dir.len() == 2 && dir.as_bytes()[1] == b':' {
-            return Some(format!(r"{dir}\"));
-        }
-        Some(dir.to_owned())
-    } else {
         let parent = exe.parent()?;
-        let s = parent.to_string_lossy();
-        if s.is_empty() {
+        if parent.as_os_str().is_empty() {
             None
         } else {
-            Some(s.into_owned())
+            Some(parent.as_os_str().to_os_string())
+        }
+    } else {
+        let parent = exe.parent()?;
+        if parent.as_os_str().is_empty() {
+            None
+        } else {
+            Some(parent.as_os_str().to_os_string())
         }
     }
 }
@@ -300,16 +308,16 @@ pub fn build_update_plan(
             {
                 bail!("standalone --version must be a final X.Y.Z release (got '{ver}')");
             }
-            let mut env_pairs = Vec::new();
+            let mut env_pairs: Vec<(String, OsString)> = Vec::new();
             if let Some(install_dir) = standalone_install_dir(exe, is_windows) {
                 env_pairs.push(("PYRN_INSTALL_DIR".to_owned(), install_dir));
             }
             if let Some(ver) = clean_version {
-                env_pairs.push(("PYRN_VERSION".to_owned(), ver));
+                env_pairs.push(("PYRN_VERSION".to_owned(), OsString::from(ver)));
             }
             let env_prefix = env_pairs
                 .iter()
-                .map(|(k, v)| format!("{k}={v} "))
+                .map(|(k, v)| format!("{k}={} ", v.to_string_lossy()))
                 .collect::<String>();
             if is_windows {
                 let ps_cmd = format!("irm {INSTALL_PS1_URL} | iex");
@@ -363,9 +371,14 @@ pub fn inspect_self_status() -> Result<SelfStatus> {
 
 /// Perform (or preview with `dry_run`) a self-update through the owning installation channel.
 pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
-    let status = inspect_self_status()?;
-    let exe_path = PathBuf::from(&status.executable);
-    let plan = build_update_plan(&exe_path, &status.install_owner, version, cfg!(windows))?;
+    let exe_path = env::current_exe().context("resolve current pyrn executable path")?;
+    let (owner, _) = detect_install_owner(&exe_path);
+    if owner == "standalone"
+        && let Some(parent) = exe_path.parent()
+    {
+        let _ = prune_stale_install_backups(parent);
+    }
+    let plan = build_update_plan(&exe_path, owner, version, cfg!(windows))?;
 
     if dry_run {
         return Ok(format!("[dry-run] would run: {}", plan.display));
@@ -388,7 +401,7 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
         bail!("`{}` exited with status {st}", plan.display);
     }
 
-    if status.install_owner == "standalone" {
+    if owner == "standalone" {
         if let Some(parent) = exe_path.parent() {
             let _ = prune_stale_install_backups(parent);
         }
@@ -433,9 +446,9 @@ mod tests {
             vec![
                 (
                     "PYRN_INSTALL_DIR".to_owned(),
-                    r"C:\tools\pyrn-bin".to_owned()
+                    OsString::from(r"C:\tools\pyrn-bin")
                 ),
-                ("PYRN_VERSION".to_owned(), "0.2.3".to_owned()),
+                ("PYRN_VERSION".to_owned(), OsString::from("0.2.3")),
             ]
         );
         assert!(!plan.display.contains("PYRN_VERSION=v"));
@@ -457,9 +470,30 @@ mod tests {
         assert_eq!(
             plan.env,
             vec![
-                ("PYRN_INSTALL_DIR".to_owned(), "/opt/custom/bin".to_owned()),
-                ("PYRN_VERSION".to_owned(), "0.2.3".to_owned()),
+                (
+                    "PYRN_INSTALL_DIR".to_owned(),
+                    OsString::from("/opt/custom/bin")
+                ),
+                ("PYRN_VERSION".to_owned(), OsString::from("0.2.3")),
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_unix_update_plan_preserves_non_utf8_install_dir_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw_exe = OsStr::from_bytes(b"/opt/pyrn-\xff/bin/pyrn");
+        let plan = build_update_plan(Path::new(raw_exe), "standalone", Some("0.2.3"), false)
+            .expect("build non-utf8 unix plan");
+        assert_eq!(
+            plan.env[0],
+            (
+                "PYRN_INSTALL_DIR".to_owned(),
+                OsStr::from_bytes(b"/opt/pyrn-\xff/bin").to_os_string(),
+            )
         );
     }
 
