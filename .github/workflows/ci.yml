@@ -1,9 +1,15 @@
 name: CI
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+  format('pyrn CI {0} for #{1} at base {2}', github.event.action,
+  github.event.pull_request.number, github.event.pull_request.base.sha) ||
+  format('CI {0} on {1}', github.event_name, github.ref_name) }}
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -16,15 +22,73 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  yaga-checks:
+    name: YAGA Checks (branch, change, policy, repo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned Typos CLI
+        run: |
+          curl --fail --silent --show-error --location \
+            https://github.com/crate-ci/typos/releases/download/v1.50.2/typos-v1.50.2-x86_64-unknown-linux-musl.tar.gz \
+            --output "$RUNNER_TEMP/typos.tar.gz"
+          echo "abcb3e257c7c2abeff4d903f7fe68071357637605bdb283ce2251f44bc70dc09  $RUNNER_TEMP/typos.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/typos-bin"
+          tar -xzf "$RUNNER_TEMP/typos.tar.gz" -C "$RUNNER_TEMP/typos-bin" ./typos
+          echo "$RUNNER_TEMP/typos-bin" >> "$GITHUB_PATH"
+      - name: Check pull-request branch name
+        if: github.event_name == 'pull_request'
+        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        with:
+          check: branch
+          policy: .yaga/branch-policy.toml
+          branch: ${{ github.head_ref }}
+      - name: Check pushed branch name
+        if: >-
+          github.event_name == 'push' &&
+          github.ref_type == 'branch' &&
+          github.event.deleted == false
+        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        with:
+          check: branch
+          policy: .yaga/branch-policy.toml
+          branch: ${{ github.ref_name }}
+      - name: Run changed-path policy
+        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        with:
+          check: change
+          policy: .yaga/change-policy.toml
+          range: ${{ github.event_name == 'pull_request' && format('{0}...{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || format('{0}..{1}', github.event.before, github.sha) }}
+      - name: Audit YAGA policy schemas
+        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        with:
+          check: policy
+      - name: Run aggregate repository checks
+        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        with:
+          check: repo
+          plan: .yaga/checks/ci.toml
+          commit: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          revision: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
   lint-and-pure-core:
     name: Format, Clippy & Pure Core (no-default-features)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -41,9 +105,13 @@ jobs:
   docs:
     name: Docs Build & Link Check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - name: Build documentation and check links
@@ -52,15 +120,19 @@ jobs:
   test-and-wheel:
     name: Test & Wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
 
@@ -91,7 +163,28 @@ jobs:
           fi
           uv build --wheel
           ls -la dist/
-          WHEEL=$(ls dist/*.whl | head -n 1)
+          wheels=(dist/*.whl)
+          WHEEL="${wheels[0]}"
           uv run --no-project --with "$WHEEL" pyrn --version
           uv run --no-project --with "$WHEEL" python -m pyrn --version
           uv run --no-project --with "$WHEEL" pyrn doctor --repo .
+
+  gate:
+    name: CI Prerequisites
+    if: always()
+    needs: [yaga-checks, lint-and-pure-core, docs, test-and-wheel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require the complete blocking matrix
+        env:
+          YAGA_CHECKS_RESULT: ${{ needs.yaga-checks.result }}
+          LINT_AND_PURE_CORE_RESULT: ${{ needs.lint-and-pure-core.result }}
+          DOCS_RESULT: ${{ needs.docs.result }}
+          TEST_AND_WHEEL_RESULT: ${{ needs.test-and-wheel.result }}
+        run: |
+          set -euo pipefail
+          [[ "$YAGA_CHECKS_RESULT" == success ]]
+          [[ "$LINT_AND_PURE_CORE_RESULT" == success ]]
+          [[ "$DOCS_RESULT" == success ]]
+          [[ "$TEST_AND_WHEEL_RESULT" == success ]]

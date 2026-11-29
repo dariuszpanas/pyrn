@@ -11,11 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
 
@@ -23,7 +24,7 @@ jobs:
         run: uv sync --frozen --group dev
 
       - name: Restore pyrn CAS cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/pyrn-cache
           key: pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-${{ github.sha }}
@@ -31,7 +32,7 @@ jobs:
             pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-
 
       - name: Preview impacted tests (pure in-memory TIA)
-        uses: dariuszpanas/pyrn@v0.2.3
+        uses: dariuszpanas/pyrn@2fcaa3619972e5da254a66ce2aaf8f3e880e5ec5 # v0.2.3
         with:
           command: plan
           base: origin/${{ github.base_ref }}
@@ -39,7 +40,7 @@ jobs:
           tier: strict
 
       - name: Run impacted tests with SQLite WAL CAS cache
-        uses: dariuszpanas/pyrn@v0.2.3
+        uses: dariuszpanas/pyrn@2fcaa3619972e5da254a66ce2aaf8f3e880e5ec5 # v0.2.3
         with:
           command: run
           tia: "true"
