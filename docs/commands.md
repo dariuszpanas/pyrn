@@ -106,6 +106,8 @@ pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv -
 | `--metrics-prefix <PREFIX>` | — | `PYRN_METRICS_PREFIX` | `PYRN_METRIC` | Prefix for `--metrics-kv` output. |
 | `--receipt-out <PATH>` | — | — | unset | Write bounded `<= 2,048 B` `CompactReceipt` JSON (`pyrn.receipt.v1`) to `PATH`. |
 | `--json-out <PATH>` | — | — | unset | Write full pretty-printed `RunReport` JSON to `PATH`. |
+| `--junitxml <PATH>` | — | — | unset | Write standard XML 1.0 JUnit report (`<testsuites>` / `<testsuite>` / `<testcase>`) to `PATH`, including cached and flaky test metadata. |
+| `--junit-suite-name <NAME>` | — | — | `pyrn` | Suite name recorded in `--junitxml` output. |
 | `--json` | — | — | `false` | Print structured `pyrn.v1` JSON envelope (receipt, budget, metrics, impact) to `stdout`. |
 | `--ndjson` | — | — | `false` | Stream `StreamEvent` NDJSON lines to `stdout`. |
 | `--reruns <N>` | — | — | `0` | Auto-rerun non-`TimedOut` failing tests up to `N` times to classify flakes (`ExecVerdict::Flaky`). |

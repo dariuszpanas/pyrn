@@ -483,6 +483,275 @@ fn pct(part: f64, whole: f64) -> f64 {
     }
 }
 
+fn xml_escape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if (c as u32) < 0x20 || c == '\u{7F}' || c == '\u{FFFE}' || c == '\u{FFFF}' => {
+                out.push('\u{FFFD}');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn xml_escape_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(' '),
+            c if (c as u32) < 0x20 || c == '\u{7F}' || c == '\u{FFFE}' || c == '\u{FFFF}' => {
+                out.push('\u{FFFD}');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn split_nodeid_classname_name(nodeid: &str) -> (String, String) {
+    let Some((file_part, rest)) = nodeid.split_once("::") else {
+        return ("pyrn".to_owned(), nodeid.to_owned());
+    };
+    let norm_file = file_part.replace('\\', "/");
+    let mod_name = norm_file
+        .strip_suffix(".py")
+        .unwrap_or(&norm_file)
+        .trim_start_matches("./")
+        .replace('/', ".");
+
+    let (before_bracket, bracket_suffix) = match rest.find('[') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let mut segs: Vec<&str> = before_bracket.split("::").collect();
+    let fn_base = segs.pop().unwrap_or(before_bracket);
+    let name = format!("{fn_base}{bracket_suffix}");
+    let classname = if segs.is_empty() {
+        mod_name
+    } else if mod_name.is_empty() {
+        segs.join(".")
+    } else {
+        format!("{mod_name}.{}", segs.join("."))
+    };
+    (classname, name)
+}
+
+fn junit_short_message(longrepr: Option<&str>, fallback: &str) -> String {
+    let Some(raw) = longrepr else {
+        return fallback.to_owned();
+    };
+    let tb_part = raw.split("\n--- Captured ").next().unwrap_or(raw);
+    let best = tb_part
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("E "))
+        .map(|l| l.trim_start_matches('E').trim())
+        .filter(|l| !l.is_empty())
+        .or_else(|| tb_part.lines().rev().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or(fallback);
+    if best.len() > 240 {
+        best.chars().take(240).collect()
+    } else {
+        best.to_owned()
+    }
+}
+
+/// Format a [`RunReport`] as a standard XML 1.0 JUnit report (`<testsuites>` / `<testsuite>`).
+///
+/// Includes passed, failed, errored, timed-out, crashed, skipped, xfailed, xpassed, flaky,
+/// cached results, and collection errors with full XML escaping and control-character sanitization.
+#[must_use]
+pub fn format_junit_xml(report: &RunReport, suite_name: &str) -> String {
+    use std::fmt::Write as _;
+
+    let effective_suite = if suite_name.trim().is_empty() {
+        "pyrn"
+    } else {
+        suite_name.trim()
+    };
+
+    let mut results: Vec<&TestRecord> = report.results.iter().collect();
+    results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
+
+    let total_tests = results.len() + report.collection_errors.len();
+    let mut failures = 0usize;
+    let mut errors = report.collection_errors.len();
+    let mut skipped = 0usize;
+
+    for r in &results {
+        match r.outcome {
+            TestOutcome::Failed => failures += 1,
+            TestOutcome::Error | TestOutcome::TimedOut | TestOutcome::Crashed => errors += 1,
+            TestOutcome::Skipped | TestOutcome::Xfailed => skipped += 1,
+            TestOutcome::Passed
+            | TestOutcome::Xpassed
+            | TestOutcome::Flaky
+            | TestOutcome::Cached => {}
+        }
+    }
+
+    let wall_secs = format!("{:.3}", report.wall_ms as f64 / 1000.0);
+    let suite_attr = xml_escape_attr(effective_suite);
+
+    let mut xml = String::with_capacity(256 + results.len() * 192);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    let _ = writeln!(
+        xml,
+        "<testsuites name=\"{suite_attr}\" tests=\"{total_tests}\" failures=\"{failures}\" errors=\"{errors}\" skipped=\"{skipped}\" time=\"{wall_secs}\">"
+    );
+    let _ = writeln!(
+        xml,
+        "  <testsuite name=\"{suite_attr}\" tests=\"{total_tests}\" failures=\"{failures}\" errors=\"{errors}\" skipped=\"{skipped}\" time=\"{wall_secs}\">"
+    );
+
+    for rec in results {
+        let (classname, name) = split_nodeid_classname_name(&rec.nodeid);
+        let cls_attr = xml_escape_attr(&classname);
+        let name_attr = xml_escape_attr(&name);
+        let dur = format!("{:.6}", rec.total_ms / 1000.0);
+
+        match rec.outcome {
+            TestOutcome::Passed => {
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"{cls_attr}\" name=\"{name_attr}\" time=\"{dur}\" />"
+                );
+            }
+            TestOutcome::Cached => {
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"{cls_attr}\" name=\"{name_attr}\" time=\"{dur}\">"
+                );
+                xml.push_str("      <properties>\n");
+                xml.push_str("        <property name=\"pyrn.outcome\" value=\"cached\" />\n");
+                xml.push_str("      </properties>\n");
+                xml.push_str("    </testcase>\n");
+            }
+            TestOutcome::Flaky => {
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"{cls_attr}\" name=\"{name_attr}\" time=\"{dur}\">"
+                );
+                xml.push_str("      <properties>\n");
+                xml.push_str("        <property name=\"pyrn.outcome\" value=\"flaky\" />\n");
+                let _ = writeln!(
+                    xml,
+                    "        <property name=\"pyrn.attempts\" value=\"{}\" />",
+                    rec.attempts
+                );
+                xml.push_str("      </properties>\n");
+                xml.push_str("    </testcase>\n");
+            }
+            TestOutcome::Xpassed => {
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"{cls_attr}\" name=\"{name_attr}\" time=\"{dur}\">"
+                );
+                xml.push_str("      <properties>\n");
+                xml.push_str("        <property name=\"pyrn.outcome\" value=\"xpassed\" />\n");
+                xml.push_str("      </properties>\n");
+                xml.push_str("    </testcase>\n");
+            }
+            TestOutcome::Skipped | TestOutcome::Xfailed => {
+                let kind = if rec.outcome == TestOutcome::Xfailed {
+                    "pytest.xfail"
+                } else {
+                    "pytest.skip"
+                };
+                let msg = xml_escape_attr(&junit_short_message(rec.longrepr.as_deref(), kind));
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"{cls_attr}\" name=\"{name_attr}\" time=\"{dur}\">"
+                );
+                if let Some(ref detail) = rec.longrepr
+                    && !detail.is_empty()
+                {
+                    let body = xml_escape_text(detail);
+                    let _ = writeln!(
+                        xml,
+                        "      <skipped type=\"{kind}\" message=\"{msg}\">{body}</skipped>"
+                    );
+                } else {
+                    let _ = writeln!(xml, "      <skipped type=\"{kind}\" message=\"{msg}\" />");
+                }
+                xml.push_str("    </testcase>\n");
+            }
+            TestOutcome::Failed => {
+                let msg =
+                    xml_escape_attr(&junit_short_message(rec.longrepr.as_deref(), "test failed"));
+                let body = xml_escape_text(rec.longrepr.as_deref().unwrap_or("test failed"));
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"{cls_attr}\" name=\"{name_attr}\" time=\"{dur}\">"
+                );
+                let _ = writeln!(xml, "      <failure message=\"{msg}\">{body}</failure>");
+                xml.push_str("    </testcase>\n");
+            }
+            TestOutcome::Error | TestOutcome::TimedOut | TestOutcome::Crashed => {
+                let kind = match rec.outcome {
+                    TestOutcome::TimedOut => "timeout",
+                    TestOutcome::Crashed => "crash",
+                    _ => "error",
+                };
+                let msg = xml_escape_attr(&junit_short_message(rec.longrepr.as_deref(), kind));
+                let body = xml_escape_text(rec.longrepr.as_deref().unwrap_or(kind));
+                let _ = writeln!(
+                    xml,
+                    "    <testcase classname=\"{cls_attr}\" name=\"{name_attr}\" time=\"{dur}\">"
+                );
+                let _ = writeln!(
+                    xml,
+                    "      <error type=\"{kind}\" message=\"{msg}\">{body}</error>"
+                );
+                xml.push_str("    </testcase>\n");
+            }
+        }
+    }
+
+    for (idx, err) in report.collection_errors.iter().enumerate() {
+        let msg = xml_escape_attr(&junit_short_message(Some(err), "collection error"));
+        let body = xml_escape_text(err);
+        let _ = writeln!(
+            xml,
+            "    <testcase classname=\"pyrn.collection\" name=\"collection_error_{}\" time=\"0.000000\">",
+            idx + 1
+        );
+        let _ = writeln!(
+            xml,
+            "      <error type=\"collection\" message=\"{msg}\">{body}</error>"
+        );
+        xml.push_str("    </testcase>\n");
+    }
+
+    xml.push_str("  </testsuite>\n");
+    xml.push_str("</testsuites>\n");
+    xml
+}
+
+/// Write a standard JUnit XML report to `path`, creating parent directories automatically.
+pub fn write_junit_xml(path: &Path, report: &RunReport, suite_name: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let xml = format_junit_xml(report, suite_name);
+    std::fs::write(path, xml.as_bytes())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +805,115 @@ mod tests {
         let custom_line = format_metrics_kv(&rep, "CUSTOM_METRIC");
         assert!(custom_line.starts_with("CUSTOM_METRIC "));
         assert!(custom_line.contains("workers_selected=16"));
+    }
+
+    #[test]
+    fn format_junit_xml_handles_all_outcomes_and_escapes_special_chars() {
+        let mut rep = empty_report(
+            "cold+cas",
+            SlotRole::Verify,
+            ConfidenceTier::StrictImpacted,
+            2,
+            "test",
+            1500,
+            10,
+        );
+        let mk = |nodeid: &str, outcome: TestOutcome, longrepr: Option<&str>, attempts: u32| {
+            TestRecord {
+                nodeid: nodeid.to_owned(),
+                outcome,
+                setup_ms: 0.5,
+                call_ms: 2.0,
+                teardown_ms: 0.5,
+                total_ms: 3.0,
+                worker_id: "w0".to_owned(),
+                lane: ResourceLane::Hermetic,
+                fast_path: false,
+                attempts,
+                longrepr: longrepr.map(str::to_owned),
+            }
+        };
+        rep.results = vec![
+            mk(
+                "tests/unit/test_a.py::test_pass",
+                TestOutcome::Passed,
+                None,
+                1,
+            ),
+            mk(
+                "tests/unit/test_a.py::TestCls::test_fail[a<b&\"c\"]",
+                TestOutcome::Failed,
+                Some("E   assert 'x<y' == \"a&b\"\x00\x1b[31m"),
+                1,
+            ),
+            mk(
+                "tests/unit/test_a.py::test_err",
+                TestOutcome::Error,
+                Some("fixture setup failed"),
+                1,
+            ),
+            mk(
+                "tests/unit/test_a.py::test_timeout",
+                TestOutcome::TimedOut,
+                Some("exceeded 10s"),
+                1,
+            ),
+            mk(
+                "tests/unit/test_a.py::test_crash",
+                TestOutcome::Crashed,
+                Some("SIGSEGV"),
+                1,
+            ),
+            mk(
+                "tests/unit/test_a.py::test_skip",
+                TestOutcome::Skipped,
+                Some("not supported"),
+                1,
+            ),
+            mk(
+                "tests/unit/test_a.py::test_xfail",
+                TestOutcome::Xfailed,
+                Some("known bug"),
+                1,
+            ),
+            mk(
+                "tests/unit/test_a.py::test_xpass",
+                TestOutcome::Xpassed,
+                None,
+                1,
+            ),
+            mk(
+                "tests/unit/test_a.py::test_flaky",
+                TestOutcome::Flaky,
+                None,
+                2,
+            ),
+            mk(
+                "tests/unit/test_a.py::test_cached",
+                TestOutcome::Cached,
+                Some("CAS hit"),
+                0,
+            ),
+        ];
+        rep.collection_errors
+            .push("tests/test_bad.py: SyntaxError <bad>".to_owned());
+
+        let xml = format_junit_xml(&rep, "ci & <suite>");
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
+        assert!(xml.contains("name=\"ci &amp; &lt;suite&gt;\""));
+        assert!(xml.contains("tests=\"11\" failures=\"1\" errors=\"4\" skipped=\"2\""));
+        assert!(xml.contains("classname=\"tests.unit.test_a.TestCls\""));
+        assert!(xml.contains("name=\"test_fail[a&lt;b&amp;&quot;c&quot;]\""));
+        assert!(xml.contains("<failure message="));
+        assert!(xml.contains("<error type=\"timeout\""));
+        assert!(xml.contains("<error type=\"crash\""));
+        assert!(xml.contains("<error type=\"collection\""));
+        assert!(xml.contains("<skipped type=\"pytest.skip\""));
+        assert!(xml.contains("<skipped type=\"pytest.xfail\""));
+        assert!(xml.contains("name=\"pyrn.outcome\" value=\"flaky\""));
+        assert!(xml.contains("name=\"pyrn.attempts\" value=\"2\""));
+        assert!(xml.contains("name=\"pyrn.outcome\" value=\"cached\""));
+        assert!(!xml.contains('\x00'));
+        assert!(!xml.contains('\x1b'));
     }
 }

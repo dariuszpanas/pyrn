@@ -139,6 +139,14 @@ inputs:
     description: Path to write the full RunReport JSON for run
     required: false
     default: ""
+  junitxml:
+    description: Path to write a standard JUnit XML report for run (--junitxml)
+    required: false
+    default: ""
+  junit-suite-name:
+    description: Custom suite name recorded in --junitxml output (default pyrn)
+    required: false
+    default: ""
   plain:
     description: Disable ANSI colors and Unicode box borders in output (true/false)
     required: false
@@ -195,6 +203,9 @@ outputs:
   coverage-path:
     description: Path to the merged --cov-sysmon coverage file (when configured)
     value: ${{ steps.execute.outputs.coverage-path }}
+  junitxml-path:
+    description: Path to the written JUnit XML report (when configured)
+    value: ${{ steps.execute.outputs.junitxml-path }}
 
 runs:
   using: composite
@@ -350,6 +361,8 @@ runs:
         PYRN_INPUT_METRICS_PREFIX: ${{ inputs.metrics-prefix }}
         PYRN_INPUT_RECEIPT_OUT: ${{ inputs.receipt-out }}
         PYRN_INPUT_JSON_OUT: ${{ inputs.json-out }}
+        PYRN_INPUT_JUNITXML: ${{ inputs.junitxml }}
+        PYRN_INPUT_JUNIT_SUITE_NAME: ${{ inputs.junit-suite-name }}
         PYRN_INPUT_PLAIN: ${{ inputs.plain }}
         PYRN_INPUT_TB: ${{ inputs.tb }}
         PYRN_INPUT_VERBOSE: ${{ inputs.verbose }}
@@ -430,6 +443,8 @@ runs:
             if [[ "$PYRN_INPUT_METRICS_KV" == "true" ]]; then CMD+=(--metrics-kv); fi
             if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$PYRN_INPUT_METRICS_PREFIX"); fi
             if [[ -n "$PYRN_INPUT_JSON_OUT" ]]; then CMD+=(--json-out "$PYRN_INPUT_JSON_OUT"); fi
+            if [[ -n "$PYRN_INPUT_JUNITXML" ]]; then CMD+=(--junitxml "$(to_native_path "$PYRN_INPUT_JUNITXML")"); fi
+            if [[ -n "$PYRN_INPUT_JUNIT_SUITE_NAME" ]]; then CMD+=(--junit-suite-name "$PYRN_INPUT_JUNIT_SUITE_NAME"); fi
             if [[ -n "$PYRN_INPUT_TB" ]]; then CMD+=(--tb "$PYRN_INPUT_TB"); fi
             case "${PYRN_INPUT_VERBOSE:-}" in
               ""|"0"|"false") ;;
@@ -521,6 +536,11 @@ runs:
 
         printf 'exit-code=%s\n' "$STATUS" >> "$GITHUB_OUTPUT"
         printf 'coverage-path=%s\n' "$PYRN_INPUT_COV_OUT" >> "$GITHUB_OUTPUT"
+        if [[ -n "$PYRN_INPUT_JUNITXML" && -f "$PYRN_INPUT_JUNITXML" ]]; then
+          printf 'junitxml-path=%s\n' "$PYRN_INPUT_JUNITXML" >> "$GITHUB_OUTPUT"
+        else
+          printf 'junitxml-path=\n' >> "$GITHUB_OUTPUT"
+        fi
         if [[ -n "$PYRN_INPUT_RECEIPT_OUT" && -f "$RECEIPT_PATH" ]]; then
           printf 'receipt-path=%s\n' "$RECEIPT_PATH" >> "$GITHUB_OUTPUT"
         else
