@@ -377,15 +377,18 @@ impl DependencyGraph {
         // 2. Discover Python source roots (`src/` layout via pyproject.toml + auto-detect)
         let source_roots = detect_source_roots(&config.project, &py_files);
 
-        // 3. Build module <-> path index
+        // 3. Build module <-> path index across all configured source roots plus repo root.
         let mut module_to_path = BTreeMap::new();
         let mut path_to_module = BTreeMap::new();
         for rel in py_files.keys() {
-            if let Some(mod_name) = rel_path_to_module(rel, &source_roots) {
+            let candidates = rel_path_to_module_candidates(rel, &source_roots, &py_files);
+            if let Some(primary) = candidates.first() {
+                path_to_module.insert(rel.clone(), primary.clone());
+            }
+            for mod_name in candidates {
                 module_to_path
-                    .entry(mod_name.clone())
+                    .entry(mod_name)
                     .or_insert_with(|| rel.clone());
-                path_to_module.insert(rel.clone(), mod_name);
             }
         }
 
@@ -1630,21 +1633,7 @@ fn detect_source_roots(
     roots
 }
 
-fn rel_path_to_module(rel: &str, source_roots: &[String]) -> Option<String> {
-    if !rel.ends_with(".py") {
-        return None;
-    }
-    let stripped = source_roots
-        .iter()
-        .find_map(|root| {
-            if root.is_empty() {
-                Some(rel)
-            } else {
-                rel.strip_prefix(&format!("{root}/"))
-            }
-        })
-        .unwrap_or(rel);
-
+fn stripped_path_to_module(stripped: &str) -> Option<String> {
     let without_ext = stripped.strip_suffix(".py")?;
     let mod_path = if let Some(pkg) = without_ext.strip_suffix("/__init__") {
         pkg
@@ -1654,6 +1643,59 @@ fn rel_path_to_module(rel: &str, source_roots: &[String]) -> Option<String> {
         without_ext
     };
     Some(mod_path.replace('/', "."))
+}
+
+/// Return all candidate dotted Python module names for `rel` across `source_roots`
+/// (primary module name first for relative-import resolution, followed by aliases).
+fn rel_path_to_module_candidates(
+    rel: &str,
+    source_roots: &[String],
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> Vec<String> {
+    if !rel.ends_with(".py") {
+        return Vec::new();
+    }
+    let mut container_mods = Vec::new();
+    let mut package_root_stripped = Vec::new();
+    let mut repo_root_mod = None;
+
+    for root in source_roots {
+        if root.is_empty() {
+            if repo_root_mod.is_none() {
+                repo_root_mod = stripped_path_to_module(rel);
+            }
+            continue;
+        }
+        let Some(stripped) = rel.strip_prefix(&format!("{root}/")) else {
+            continue;
+        };
+        let Some(mod_name) = stripped_path_to_module(stripped) else {
+            continue;
+        };
+        let root_is_package = py_files.contains_key(&format!("{root}/__init__.py"));
+        if root_is_package {
+            if !package_root_stripped.contains(&mod_name) {
+                package_root_stripped.push(mod_name);
+            }
+        } else if !container_mods.contains(&mod_name) {
+            container_mods.push(mod_name);
+        }
+    }
+
+    // Prefer pure container-root stripped names (e.g. `src/pkg/mod.py` -> `pkg.mod`) as primary,
+    // then repo-root names (preserving relative imports when a configured source root itself has
+    // `__init__.py`), then stripped aliases under package source roots.
+    let mut out = Vec::new();
+    for m in container_mods
+        .into_iter()
+        .chain(repo_root_mod)
+        .chain(package_root_stripped)
+    {
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
 }
 
 /// Resolve an import into `(target_file, SymbolFilter)` pairs.

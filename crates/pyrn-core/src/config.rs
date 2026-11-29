@@ -54,7 +54,8 @@ pub struct PyrnConfig {
     /// (`pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pytest_config_source: Option<String>,
-    /// Python package source roots (e.g., `["src"]`, detected from hatch/setuptools or auto-detected).
+    /// Python package source roots (e.g., `["src"]`, configured via `.pyrn.toml` / `[tool.pyrn]`,
+    /// extracted from hatch, or auto-detected).
     pub source_roots: Vec<String>,
     /// Opt-in project autouse fixtures verified to be pure/DB-conditional guards (zero hardcoding in engine!).
     pub pure_autouse_guards: Vec<String>,
@@ -129,6 +130,8 @@ struct PyrnTomlFile {
     #[serde(default)]
     norecursedirs: Option<Vec<String>>,
     #[serde(default)]
+    source_roots: Option<Vec<String>>,
+    #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
     #[serde(default)]
     serial_markers: Option<Vec<String>>,
@@ -198,6 +201,8 @@ struct PyrnTiaSection {
     tainted_markers: Option<Vec<String>>,
     #[serde(default)]
     tainted_fixtures: Option<Vec<String>>,
+    #[serde(default)]
+    source_roots: Option<Vec<String>>,
 }
 
 impl PyrnConfig {
@@ -445,6 +450,9 @@ impl PyrnConfig {
         if let Some(v) = parsed.norecursedirs {
             self.norecursedirs = v;
         }
+        if let Some(v) = parsed.source_roots {
+            self.source_roots = normalize_source_roots(v);
+        }
         if let Some(v) = parsed.pure_autouse_guards {
             self.pure_autouse_guards = v;
         }
@@ -534,6 +542,9 @@ impl PyrnConfig {
             }
             if let Some(v) = tia.tainted_fixtures {
                 self.tainted_fixtures = v;
+            }
+            if let Some(v) = tia.source_roots {
+                self.source_roots = normalize_source_roots(v);
             }
         }
     }
@@ -766,6 +777,18 @@ fn split_ini_list(raw: &str) -> Vec<String> {
     }
     if !cur.is_empty() {
         out.push(cur);
+    }
+    out
+}
+
+fn normalize_source_roots(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let norm = normalize_ignore_path(&item);
+        let trimmed = norm.trim_matches('/');
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
     }
     out
 }

@@ -1477,3 +1477,140 @@ tainted_fixtures = ["ext_bus"]
     assert!(!safety_of(&keys_cfg, "test_with_live_server").is_tainted());
     assert!(!safety_of(&keys_cfg, "test_pure").is_tainted());
 }
+
+#[test]
+fn pyrn_toml_source_roots_are_honored_and_preserve_package_and_repo_root_imports() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        br#"
+[tool.hatch.build.targets.wheel]
+packages = ["src/corepkg"]
+
+[tool.pyrn.tia]
+source_roots = ["src", "libs/extra"]
+"#
+        .to_vec(),
+    );
+    // 1. `[tool.pyrn.tia]` overrides Hatch-extracted roots cleanly.
+    let from_pyproject = PyrnConfig::from_tree(&tree);
+    assert_eq!(
+        from_pyproject.source_roots,
+        vec!["src".to_owned(), "libs/extra".to_owned()]
+    );
+
+    // 2. `.pyrn.toml` overrides `[tool.pyrn]`, normalizing slashes/leading `./` and deduplicating.
+    tree.insert(
+        ".pyrn.toml",
+        br#"
+testpaths = ["tests"]
+source_roots = ["./src/", "libs\\extra", "sample_app", "tools", "src"]
+"#
+        .to_vec(),
+    );
+    let from_pyrn_toml = PyrnConfig::from_tree(&tree);
+    assert_eq!(
+        from_pyrn_toml.source_roots,
+        vec![
+            "src".to_owned(),
+            "libs/extra".to_owned(),
+            "sample_app".to_owned(),
+            "tools".to_owned(),
+        ]
+    );
+
+    // 3. Verify TIA resolves imports across pure container roots (`libs/extra`),
+    //    package roots with `__init__.py` (`sample_app` + relative imports),
+    //    and dual repo-root/source-root directories (`tools`).
+    tree.insert(
+        "libs/extra/math_ops.py",
+        b"def double(x):\n    return x * 2\n".to_vec(),
+    );
+    tree.insert("sample_app/__init__.py", b"".to_vec());
+    tree.insert(
+        "sample_app/helpers.py",
+        b"def clamp(x):\n    return max(0, x)\n".to_vec(),
+    );
+    tree.insert(
+        "sample_app/api.py",
+        b"from . import helpers\ndef handle(x):\n    return helpers.clamp(x)\n".to_vec(),
+    );
+    tree.insert(
+        "tools/report.py",
+        b"def render():\n    return 'ok'\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_extra_root.py",
+        b"from math_ops import double\ndef test_double():\n    assert double(2) == 4\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_sample_pkg.py",
+        b"from sample_app.api import handle\ndef test_handle():\n    assert handle(1) == 1\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_sample_short.py",
+        b"import api\ndef test_short():\n    assert api.handle(1) == 1\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_tools_pkg.py",
+        b"from tools import report\ndef test_tools_pkg():\n    assert report.render() == 'ok'\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_tools_short.py",
+        b"import report\ndef test_tools_short():\n    assert report.render() == 'ok'\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_unrelated.py",
+        b"def test_ok():\n    assert True\n".to_vec(),
+    );
+
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+
+    let impacted_files = |res: &pyrn_core::ImpactResult| -> BTreeSet<String> {
+        res.impacted.iter().map(|f| f.test_file.clone()).collect()
+    };
+
+    let extra_impact = graph.compute_impact(
+        &["libs/extra/math_ops.py".to_owned()],
+        &BTreeSet::new(),
+        ConfidenceTier::StrictImpacted,
+    );
+    assert!(extra_impact.full_fallback_reasons.is_empty());
+    assert_eq!(
+        impacted_files(&extra_impact),
+        BTreeSet::from(["tests/test_extra_root.py".to_owned()])
+    );
+
+    // Changing `sample_app/helpers.py` flows through `sample_app/api.py`'s relative import
+    // (`from . import helpers`) to both package-qualified and stripped-root callers.
+    let sample_impact = graph.compute_impact(
+        &["sample_app/helpers.py".to_owned()],
+        &BTreeSet::new(),
+        ConfidenceTier::StrictImpacted,
+    );
+    assert!(sample_impact.full_fallback_reasons.is_empty());
+    assert_eq!(
+        impacted_files(&sample_impact),
+        BTreeSet::from([
+            "tests/test_sample_pkg.py".to_owned(),
+            "tests/test_sample_short.py".to_owned(),
+        ])
+    );
+
+    // Changing `tools/report.py` impacts both `from tools import report` and `import report`.
+    let tools_impact = graph.compute_impact(
+        &["tools/report.py".to_owned()],
+        &BTreeSet::new(),
+        ConfidenceTier::StrictImpacted,
+    );
+    assert!(tools_impact.full_fallback_reasons.is_empty());
+    assert_eq!(
+        impacted_files(&tools_impact),
+        BTreeSet::from([
+            "tests/test_tools_pkg.py".to_owned(),
+            "tests/test_tools_short.py".to_owned(),
+        ])
+    );
+}
