@@ -666,6 +666,7 @@ pub async fn execute_unified_run_with_env(
         // If new traces discovered `env_vars_read` or `read_assets`, recompute keys using the
         // EXACT same `base_graph_cfg` (preserving `django_settings_module`!) so lookup and seed
         // `env_fingerprint`s always match 100%!
+        let mut updated_graph_opt: Option<DependencyGraph> = None;
         if !report.traces.is_empty() {
             let new_trace_bundle = DynamicTraceFile {
                 schema_version: 1,
@@ -688,6 +689,7 @@ pub async fn execute_unified_run_with_env(
                     key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
                 }
             }
+            updated_graph_opt = Some(updated_graph);
         }
 
         // Aggregate executed outcomes per base nodeid (handling parametrized families soundly).
@@ -706,41 +708,124 @@ pub async fn execute_unified_run_with_env(
             entry.2 += r.total_ms;
         }
 
-        let commit_sha = opts
-            .commit_sha
-            .clone()
-            .unwrap_or_else(|| "working-tree".to_owned());
-        let mut to_seed = Vec::new();
-        for (base_nid, (passed_n, non_passed_n, dur_ms)) in family_outcomes {
-            if passed_n == 0 || non_passed_n > 0 {
-                continue;
+        let eligible_families: Vec<(String, f64)> = family_outcomes
+            .into_iter()
+            .filter_map(|(base_nid, (passed_n, non_passed_n, dur_ms))| {
+                if passed_n == 0
+                    || non_passed_n > 0
+                    || dynamic_taint_by_base.contains(&base_nid)
+                    || !key_by_base_nodeid.contains_key(&base_nid)
+                {
+                    None
+                } else {
+                    Some((base_nid, dur_ms))
+                }
+            })
+            .collect();
+
+        if !eligible_families.is_empty() {
+            let commit_sha = opts
+                .commit_sha
+                .clone()
+                .unwrap_or_else(|| "working-tree".to_owned());
+            let mut to_seed = Vec::new();
+            let mut seeded_nodeids: BTreeSet<String> = BTreeSet::new();
+
+            for (base_nid, dur_ms) in &eligible_families {
+                let Some(key_rec) = key_by_base_nodeid.get(base_nid) else {
+                    continue;
+                };
+                if key_rec.safety.is_tainted() {
+                    continue;
+                }
+                seeded_nodeids.insert(base_nid.clone());
+                to_seed.push(CachedTestEntry {
+                    cache_key: key_rec.cache_key.clone(),
+                    role: run_cfg.role,
+                    project_fp: graph.project_fingerprint.clone(),
+                    env_fingerprint: cas_env_fp.clone(),
+                    nodeid: base_nid.clone(),
+                    outcome: "passed".to_owned(),
+                    duration_ms: *dur_ms,
+                    commit_sha: commit_sha.clone(),
+                    witness_128b: "pass".to_owned(),
+                    confidence_tier: effective_tier.as_str().to_owned(),
+                    created_at_epoch_s: 0,
+                    hit_count: 0,
+                });
             }
-            if dynamic_taint_by_base.contains(&base_nid) {
-                continue;
+
+            // Monotonic cross-tier dual-seeding: a verified passing run at a stronger confidence
+            // tier (`FullVerified` > `TransitiveImpacted` > `StrictImpacted`) also seeds keys for
+            // strictly weaker tiers so PR runs (`--tier strict --tia --cache`) get hits from
+            // `main`-seeded `--tier full --cache` databases, while weaker runs never satisfy
+            // stronger tiers.
+            let lower_tiers = lower_tiers_to_dual_seed(effective_tier);
+            if !lower_tiers.is_empty() {
+                let eligible_set: BTreeSet<&str> = eligible_families
+                    .iter()
+                    .map(|(nid, _)| nid.as_str())
+                    .collect();
+                let current_graph = updated_graph_opt.as_ref().unwrap_or(&graph);
+                let dynamic_ref = (!dynamic_idx.is_empty()).then_some(&dynamic_idx);
+
+                for &lower_tier in lower_tiers {
+                    let owned_graph;
+                    let tier_graph: &DependencyGraph = if effective_tier
+                        == ConfidenceTier::FullVerified
+                        && lower_tier == ConfidenceTier::TransitiveImpacted
+                    {
+                        // Both `FullVerified` and `TransitiveImpacted` share the exact same
+                        // `effective_for_tier` graph configuration (`StrictAllImports`, raw hash).
+                        current_graph
+                    } else {
+                        let (lower_cfg, _) = base_graph_cfg.clone().effective_for_tier(lower_tier);
+                        owned_graph = DependencyGraph::build(&tree, dynamic_ref, lower_cfg);
+                        &owned_graph
+                    };
+
+                    let tier_cas_env_fp = compute_cas_env_fingerprint(
+                        &tier_graph.env_fingerprint,
+                        run_cfg.markers.as_deref(),
+                        run_cfg.keyword.as_deref(),
+                    );
+                    let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_graph
+                        .compute_all_cache_keys(&env_map, lower_tier)
+                        .into_iter()
+                        .filter(|rec| eligible_set.contains(rec.nodeid.as_str()))
+                        .map(|rec| (rec.nodeid.clone(), rec))
+                        .collect();
+
+                    for (base_nid, dur_ms) in &eligible_families {
+                        let Some(key_rec) = tier_keys.get(base_nid) else {
+                            continue;
+                        };
+                        if key_rec.safety.is_tainted() {
+                            continue;
+                        }
+                        seeded_nodeids.insert(base_nid.clone());
+                        to_seed.push(CachedTestEntry {
+                            cache_key: key_rec.cache_key.clone(),
+                            role: run_cfg.role,
+                            project_fp: tier_graph.project_fingerprint.clone(),
+                            env_fingerprint: tier_cas_env_fp.clone(),
+                            nodeid: base_nid.clone(),
+                            outcome: "passed".to_owned(),
+                            duration_ms: *dur_ms,
+                            commit_sha: commit_sha.clone(),
+                            witness_128b: "pass".to_owned(),
+                            confidence_tier: lower_tier.as_str().to_owned(),
+                            created_at_epoch_s: 0,
+                            hit_count: 0,
+                        });
+                    }
+                }
             }
-            let Some(key_rec) = key_by_base_nodeid.get(&base_nid) else {
-                continue;
-            };
-            if key_rec.safety.is_tainted() {
-                continue;
+
+            if !to_seed.is_empty() {
+                cas.put_passing_batch(&to_seed)?;
+                cache_seeded = seeded_nodeids.len();
             }
-            to_seed.push(CachedTestEntry {
-                cache_key: key_rec.cache_key.clone(),
-                role: run_cfg.role,
-                project_fp: graph.project_fingerprint.clone(),
-                env_fingerprint: cas_env_fp.clone(),
-                nodeid: base_nid,
-                outcome: "passed".to_owned(),
-                duration_ms: dur_ms,
-                commit_sha: commit_sha.clone(),
-                witness_128b: "pass".to_owned(),
-                confidence_tier: effective_tier.as_str().to_owned(),
-                created_at_epoch_s: 0,
-                hit_count: 0,
-            });
-        }
-        if !to_seed.is_empty() {
-            cache_seeded = cas.put_passing_batch(&to_seed)?;
         }
     }
 
@@ -759,6 +844,17 @@ pub async fn execute_unified_run_with_env(
         cache_seeded,
         resource_budget,
     })
+}
+
+fn lower_tiers_to_dual_seed(effective_tier: ConfidenceTier) -> &'static [ConfidenceTier] {
+    match effective_tier {
+        ConfidenceTier::FullVerified => &[
+            ConfidenceTier::TransitiveImpacted,
+            ConfidenceTier::StrictImpacted,
+        ],
+        ConfidenceTier::TransitiveImpacted => &[ConfidenceTier::StrictImpacted],
+        ConfidenceTier::StrictImpacted => &[],
+    }
 }
 
 fn reverse_reachable_from_changes(
