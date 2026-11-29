@@ -131,8 +131,16 @@ pub fn build_compact_receipt(
                 .map(|e| CrashCapsule::from_failure("pyrn-collect", "collection", e))
         });
 
+    let empty_suffix = if report.total_collected == 0
+        && report.tests_cached == 0
+        && report.collection_errors.is_empty()
+    {
+        " no_tests_collected=true"
+    } else {
+        ""
+    };
     let summary = format!(
-        "{} mode={} tier={} workers={}({}) passed={} cached={} failed={} skipped={} flaky={} wall={}ms",
+        "{} mode={} tier={} workers={}({}) passed={} cached={} failed={} skipped={} flaky={} wall={}ms{}",
         report.verdict.as_str(),
         report.mode,
         report.tier.as_str(),
@@ -144,6 +152,7 @@ pub fn build_compact_receipt(
         report.skipped,
         report.flaky,
         report.wall_ms,
+        empty_suffix,
     );
 
     let receipt = CompactReceipt {

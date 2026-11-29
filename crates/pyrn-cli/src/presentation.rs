@@ -403,6 +403,7 @@ impl RichOutput {
     }
 
     /// Render a Rich summary + diagnostics report for `pyrn run`.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_run_report(
         &mut self,
         report: &RunReport,
@@ -411,6 +412,7 @@ impl RichOutput {
         show_failures: usize,
         verbose: u8,
         tb: TracebackStyle,
+        tia_zero_impact: bool,
     ) {
         if verbose >= 1 && !report.results.is_empty() {
             let mut sorted: Vec<&TestRecord> = report.results.iter().collect();
@@ -426,12 +428,23 @@ impl RichOutput {
             self.buffer.push('\n');
         }
 
-        let (verdict_label, border_style) = match report.verdict {
-            ExecVerdict::Pass => ("PASSED", Style::new().foreground(Color::Green).bold()),
-            ExecVerdict::Flaky => ("FLAKY", Style::new().foreground(Color::Yellow).bold()),
-            ExecVerdict::Failed => ("FAILED", Style::new().foreground(Color::Red).bold()),
-            ExecVerdict::TimedOut => ("TIMED OUT", Style::new().foreground(Color::Red).bold()),
-            ExecVerdict::ConfigError => ("ERROR", Style::new().foreground(Color::Red).bold()),
+        let is_empty_non_tia = !tia_zero_impact
+            && report.total_collected == 0
+            && report.tests_cached == 0
+            && report.collection_errors.is_empty();
+        let (verdict_label, border_style) = if is_empty_non_tia && report.exit_code != 0 {
+            (
+                "NO TESTS COLLECTED",
+                Style::new().foreground(Color::Yellow).bold(),
+            )
+        } else {
+            match report.verdict {
+                ExecVerdict::Pass => ("PASSED", Style::new().foreground(Color::Green).bold()),
+                ExecVerdict::Flaky => ("FLAKY", Style::new().foreground(Color::Yellow).bold()),
+                ExecVerdict::Failed => ("FAILED", Style::new().foreground(Color::Red).bold()),
+                ExecVerdict::TimedOut => ("TIMED OUT", Style::new().foreground(Color::Red).bold()),
+                ExecVerdict::ConfigError => ("ERROR", Style::new().foreground(Color::Red).bold()),
+            }
         };
 
         let fp_pct = if report.total_collected > 0 {
@@ -541,6 +554,30 @@ impl RichOutput {
                 Text::from_spans([Span::styled(
                     format!("seeded {cache_seeded} passing entries"),
                     Style::new().foreground(Color::Cyan),
+                )]),
+            ));
+        }
+        if is_empty_non_tia {
+            rows.push((
+                "Warning",
+                Text::from_spans([Span::styled(
+                    format!(
+                        "no tests collected (deselected={}; exit={})",
+                        report.deselected, report.exit_code
+                    ),
+                    Style::new().foreground(Color::Yellow).bold(),
+                )]),
+            ));
+        } else if tia_zero_impact
+            && report.total_collected == 0
+            && report.tests_cached == 0
+            && report.collection_errors.is_empty()
+        {
+            rows.push((
+                "TIA",
+                Text::from_spans([Span::styled(
+                    "0 impacted tests (nothing to run)",
+                    Style::new().foreground(Color::Green),
                 )]),
             ));
         }
@@ -969,7 +1006,7 @@ impl RichOutput {
     }
 
     /// Render `--collect-only` / `--co` output listing exact collected pytest nodeids.
-    pub fn render_collect_only(&mut self, report: &RunReport) {
+    pub fn render_collect_only(&mut self, report: &RunReport, tia_zero_impact: bool) {
         for nid in &report.collected_nodeids {
             self.buffer.push_str(nid);
             self.buffer.push('\n');
@@ -977,12 +1014,17 @@ impl RichOutput {
         if !report.collected_nodeids.is_empty() {
             self.buffer.push('\n');
         }
-        let border_style = if report.collection_errors.is_empty() {
-            Style::new().foreground(Color::Cyan).bold()
-        } else {
+        let is_empty_non_tia = !tia_zero_impact
+            && report.collected_nodeids.is_empty()
+            && report.collection_errors.is_empty();
+        let border_style = if !report.collection_errors.is_empty() {
             Style::new().foreground(Color::Red).bold()
+        } else if is_empty_non_tia && report.exit_code != 0 {
+            Style::new().foreground(Color::Yellow).bold()
+        } else {
+            Style::new().foreground(Color::Cyan).bold()
         };
-        let rows = vec![
+        let mut rows = vec![
             (
                 "Collected",
                 Text::from(format!(
@@ -1002,6 +1044,18 @@ impl RichOutput {
                 )),
             ),
         ];
+        if is_empty_non_tia {
+            rows.push((
+                "Warning",
+                Text::from_spans([Span::styled(
+                    format!(
+                        "no tests collected (deselected={}; exit={})",
+                        report.deselected, report.exit_code
+                    ),
+                    Style::new().foreground(Color::Yellow).bold(),
+                )]),
+            ));
+        }
         self.append(&self.panel(
             "pyrn run --collect-only",
             Self::kv_table(rows),

@@ -9,6 +9,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Empty-selection guard and pytest exit code 5 parity (`crates/pyrn-cli`, `crates/pyrn-runner`, `action.yml`):**
+  - Added `--fail-on-empty` and `--no-tests-exit-code <CODE>` on `pyrn run` (plus `fail-on-empty` and
+    `no-tests-exit-code` inputs on `action.yml`) to exit with pytest code `5` (or a custom code)
+    when a non-TIA run collects 0 tests and serves 0 cache hits while preserving exit `0` for
+    legitimate 0-impact `--tia` runs.
+  - Surfaced a clear empty-selection diagnostic warning in human output, `empty_selection` in
+    `--json`, and `no_tests_collected=true` in `CompactReceipt.summary`.
 - **Ignore filters (`--ignore`, `--ignore-glob`) and `--collect-only` / `--co` (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
   - Added repeatable `--ignore <PATH>` and `--ignore-glob <PATTERN>` flags to `pyrn run` and `pyrn plan`,
     plus `ignore` and `ignore_globs` in `.pyrn.toml` / `[tool.pyrn]` (shown in `pyrn config show` and
