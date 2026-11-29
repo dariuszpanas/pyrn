@@ -527,7 +527,7 @@ impl DependencyGraph {
                             &init_path,
                             EdgeKind::PackageInit,
                             SymbolFilter::PreambleOnly,
-                            None,
+                            imp.enclosing_symbol.as_deref(),
                         );
                     }
                 }

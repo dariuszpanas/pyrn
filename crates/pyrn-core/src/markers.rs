@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use crate::graph::{DependencyGraph, EdgeDetail, EdgeKind};
+use crate::graph::{DependencyGraph, EdgeDetail, EdgeKind, SymbolFilter};
 use crate::tree::{TreeSource, normalize_rel_path};
 
 const MAX_CNF_CLAUSES: usize = 32;
@@ -568,18 +568,264 @@ fn edge_is_only_implicit_context(detail: &EdgeDetail) -> bool {
         })
 }
 
+/// Python standard library top-level module names that never attach pytest markers.
+const STDLIB_NON_MARKER_ROOTS: &[&str] = &[
+    "__future__",
+    "abc",
+    "aifc",
+    "argparse",
+    "array",
+    "ast",
+    "asyncio",
+    "atexit",
+    "audioop",
+    "base64",
+    "bdb",
+    "binascii",
+    "bisect",
+    "builtins",
+    "bz2",
+    "cProfile",
+    "calendar",
+    "chunk",
+    "cmath",
+    "cmd",
+    "code",
+    "codecs",
+    "codeop",
+    "collections",
+    "colorsys",
+    "compileall",
+    "concurrent",
+    "configparser",
+    "contextlib",
+    "contextvars",
+    "copy",
+    "crypt",
+    "csv",
+    "ctypes",
+    "curses",
+    "dataclasses",
+    "datetime",
+    "dbm",
+    "decimal",
+    "difflib",
+    "dis",
+    "doctest",
+    "email",
+    "encodings",
+    "ensurepip",
+    "enum",
+    "errno",
+    "faulthandler",
+    "fcntl",
+    "filecmp",
+    "fileinput",
+    "fnmatch",
+    "fractions",
+    "ftplib",
+    "functools",
+    "gc",
+    "getopt",
+    "getpass",
+    "gettext",
+    "glob",
+    "graphlib",
+    "grp",
+    "gzip",
+    "hashlib",
+    "heapq",
+    "hmac",
+    "html",
+    "http",
+    "imaplib",
+    "imghdr",
+    "inspect",
+    "io",
+    "ipaddress",
+    "itertools",
+    "json",
+    "keyword",
+    "linecache",
+    "locale",
+    "logging",
+    "lzma",
+    "mailbox",
+    "math",
+    "mimetypes",
+    "mmap",
+    "modulefinder",
+    "msvcrt",
+    "multiprocessing",
+    "netrc",
+    "nis",
+    "nt",
+    "numbers",
+    "operator",
+    "optparse",
+    "os",
+    "ossaudiodev",
+    "pathlib",
+    "pdb",
+    "pickle",
+    "pipes",
+    "pkgutil",
+    "platform",
+    "plistlib",
+    "poplib",
+    "posix",
+    "pprint",
+    "profile",
+    "pstats",
+    "pty",
+    "pwd",
+    "py_compile",
+    "queue",
+    "quopri",
+    "random",
+    "re",
+    "readline",
+    "reprlib",
+    "resource",
+    "rlcompleter",
+    "sched",
+    "secrets",
+    "select",
+    "selectors",
+    "shelve",
+    "shlex",
+    "shutil",
+    "signal",
+    "site",
+    "smtplib",
+    "sndhdr",
+    "socket",
+    "socketserver",
+    "spwd",
+    "sqlite3",
+    "ssl",
+    "stat",
+    "statistics",
+    "string",
+    "stringprep",
+    "struct",
+    "subprocess",
+    "sunau",
+    "symtable",
+    "sys",
+    "sysconfig",
+    "syslog",
+    "tarfile",
+    "telnetlib",
+    "tempfile",
+    "termios",
+    "textwrap",
+    "threading",
+    "time",
+    "timeit",
+    "token",
+    "tokenize",
+    "tomllib",
+    "trace",
+    "traceback",
+    "tracemalloc",
+    "tty",
+    "types",
+    "typing",
+    "unicodedata",
+    "unittest",
+    "urllib",
+    "uu",
+    "uuid",
+    "venv",
+    "warnings",
+    "wave",
+    "weakref",
+    "webbrowser",
+    "winreg",
+    "wsgiref",
+    "xml",
+    "xmlrpc",
+    "zipfile",
+    "zipimport",
+    "zlib",
+    "zoneinfo",
+];
+
 fn is_known_non_marker_external_carrier(module: &str, symbol: Option<&str>) -> bool {
     let _ = symbol;
-    module == "django"
-        || module.starts_with("django.")
-        || module == "ray"
-        || module.starts_with("ray.")
-        || module == "typing_extensions"
-        || module == "ctypes"
-        || module.starts_with("ctypes.")
+    if module.starts_with('.') {
+        return false;
+    }
+    let root = module.split('.').next().unwrap_or(module);
+    matches!(root, "django" | "ray" | "typing_extensions")
+        || STDLIB_NON_MARKER_ROOTS.binary_search(&root).is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HookVisitMode {
+    /// `conftest.py`, `pytest_plugins` target, or `-p <module>` plugin root:
+    /// inspect `hook_external_refs` and follow only edges reachable from module preamble
+    /// or `hook_active_symbols` (skipping runtime-only fixture lazy imports).
+    RootHook,
+    /// In-repo helper module reached from a hook/plugin: inspect `all_external_imports`
+    /// and follow all non-implicit, non-asset edges.
+    HookHelper,
+    /// Ancestor `__init__.py` visited only for its module preamble (`PackageInit` edge).
+    PreambleOnly,
 }
 
 impl DependencyGraph {
+    /// Resolve an absolute or leading-dot relative `(module_name, optional_symbol)` import
+    /// reference from `curr_path` to an in-repo Python file path when present.
+    fn resolve_carrier_ref(
+        &self,
+        curr_path: &str,
+        mod_name: &str,
+        sym_opt: Option<&str>,
+    ) -> Option<String> {
+        if let Some(rest_after_dots) = mod_name.strip_prefix('.') {
+            let level = mod_name.bytes().take_while(|&b| b == b'.').count();
+            let remainder = &mod_name[level..];
+            let _ = rest_after_dots;
+            let mut base_parts: Vec<&str> = curr_path.split('/').collect();
+            // Drop current file name (`mod.py` or `__init__.py`) to get current package dir.
+            base_parts.pop()?;
+            for _ in 1..level {
+                base_parts.pop()?;
+            }
+            if !remainder.is_empty() {
+                base_parts.extend(remainder.split('.'));
+            }
+            let try_path = |parts: &[&str]| -> Option<String> {
+                if parts.is_empty() {
+                    return None;
+                }
+                let joined = parts.join("/");
+                let py = format!("{joined}.py");
+                if self.py_files.contains_key(&py) {
+                    return Some(py);
+                }
+                let init = format!("{joined}/__init__.py");
+                if self.py_files.contains_key(&init) {
+                    return Some(init);
+                }
+                None
+            };
+            if let Some(sym) = sym_opt {
+                let mut with_sym = base_parts.clone();
+                with_sym.push(sym);
+                if let Some(found) = try_path(&with_sym) {
+                    return Some(found);
+                }
+            }
+            return try_path(&base_parts);
+        }
+        sym_opt
+            .and_then(|s| self.module_to_path.get(&format!("{mod_name}.{s}")))
+            .or_else(|| self.module_to_path.get(mod_name))
+            .cloned()
+    }
     /// Fail-closed static pre-filter for positive pytest `-m <expr>` expressions.
     ///
     /// Returns `Some(kept_files)` when pre-filtering is proven safe for at least one positive
@@ -675,16 +921,18 @@ impl DependencyGraph {
             }
         }
 
-        // Traverse all hook/plugin files and their real imports (excluding non-exec asset literals).
-        let mut hook_visited: BTreeSet<String> = BTreeSet::new();
-        let mut hook_queue: VecDeque<String> = VecDeque::new();
-        for root in hook_roots {
-            if hook_visited.insert(root.clone()) {
-                hook_queue.push_back(root);
+        // Traverse all hook/plugin files and their real imports (excluding non-exec asset literals,
+        // lazy `__getattr__` targets behind `PreambleOnly` `PackageInit` edges, and runtime-only
+        // fixture body lazy imports inside root hook/conftest files).
+        let mut hook_visited: BTreeSet<(String, HookVisitMode)> = BTreeSet::new();
+        let mut hook_queue: VecDeque<(String, HookVisitMode)> = VecDeque::new();
+        for root in &hook_roots {
+            if hook_visited.insert((root.clone(), HookVisitMode::RootHook)) {
+                hook_queue.push_back((root.clone(), HookVisitMode::RootHook));
             }
         }
 
-        while let Some(curr) = hook_queue.pop_front() {
+        while let Some((curr, mode)) = hook_queue.pop_front() {
             let parsed = self.py_files.get(&curr)?;
             if parsed.parse_fallback || parsed.uses_dynamic_markers {
                 return None;
@@ -705,10 +953,43 @@ impl DependencyGraph {
             {
                 return None;
             }
+            // Fail closed if a hook/plugin module (or an in-repo helper reachable from hooks)
+            // delegates to an unresolved external package outside known non-marker frameworks.
+            let external_refs = match mode {
+                HookVisitMode::RootHook | HookVisitMode::PreambleOnly => &parsed.hook_external_refs,
+                HookVisitMode::HookHelper => &parsed.all_external_imports,
+            };
+            for (m, sym) in external_refs {
+                if let Some(target_path) = self.resolve_carrier_ref(&curr, m, sym.as_deref()) {
+                    let next_mode = if hook_roots.contains(&target_path) {
+                        HookVisitMode::RootHook
+                    } else {
+                        HookVisitMode::HookHelper
+                    };
+                    if hook_visited.insert((target_path.clone(), next_mode)) {
+                        hook_queue.push_back((target_path, next_mode));
+                    }
+                } else if !is_known_non_marker_external_carrier(m, sym.as_deref()) {
+                    return None;
+                }
+            }
             globally_dynamic_markers.extend(parsed.dynamic_added_markers.iter().cloned());
             globally_dynamic_markers.extend(parsed.static_markers.iter().cloned());
 
             let curr_can_exec = parsed.uses_dynamic_file_exec;
+            let active_caller_syms: Option<BTreeSet<String>> = match mode {
+                HookVisitMode::RootHook => Some(parsed.hook_active_symbols.clone()),
+                HookVisitMode::HookHelper => None,
+                HookVisitMode::PreambleOnly => {
+                    let seeds: BTreeSet<String> = parsed
+                        .preamble_referenced_names
+                        .iter()
+                        .filter(|pref| parsed.symbols.contains_key(*pref))
+                        .cloned()
+                        .collect();
+                    Some(parsed.intra_symbol_deps(&seeds))
+                }
+            };
             if let Some(neighbors) = self.forward_deps.get(&curr) {
                 for (next, detail) in neighbors {
                     if edge_is_only_implicit_context(detail) {
@@ -717,8 +998,27 @@ impl DependencyGraph {
                     if edge_is_only_repo_asset(detail) && !curr_can_exec {
                         continue;
                     }
-                    if self.py_files.contains_key(next) && hook_visited.insert(next.clone()) {
-                        hook_queue.push_back(next.clone());
+                    if let (Some(active), Some(caller_syms)) =
+                        (&active_caller_syms, &detail.caller_symbols)
+                        && !caller_syms.is_empty()
+                        && caller_syms.is_disjoint(active)
+                    {
+                        continue;
+                    }
+                    let next_mode = if detail.symbols == SymbolFilter::PreambleOnly
+                        && detail.kinds.len() == 1
+                        && detail.kinds.contains(&EdgeKind::PackageInit)
+                    {
+                        HookVisitMode::PreambleOnly
+                    } else if hook_roots.contains(next) {
+                        HookVisitMode::RootHook
+                    } else {
+                        HookVisitMode::HookHelper
+                    };
+                    if self.py_files.contains_key(next)
+                        && hook_visited.insert((next.clone(), next_mode))
+                    {
+                        hook_queue.push_back((next.clone(), next_mode));
                     }
                 }
             }
@@ -802,16 +1102,14 @@ impl DependencyGraph {
                     let refs = if is_root {
                         &parsed.test_carrier_refs
                     } else {
-                        &parsed.marker_carrier_external_refs
+                        &parsed.all_external_imports
                     };
                     for (mod_name, sym_opt) in refs {
-                        let resolved_target = sym_opt
-                            .as_ref()
-                            .and_then(|s| self.module_to_path.get(&format!("{mod_name}.{s}")))
-                            .or_else(|| self.module_to_path.get(mod_name));
-                        if let Some(target_path) = resolved_target {
+                        if let Some(target_path) =
+                            self.resolve_carrier_ref(&curr, mod_name, sym_opt.as_deref())
+                        {
                             if carrier_visited.insert(target_path.clone()) {
-                                carrier_queue.push_back((target_path.clone(), false));
+                                carrier_queue.push_back((target_path, false));
                             }
                         } else if !is_known_non_marker_external_carrier(
                             mod_name,
@@ -833,5 +1131,22 @@ impl DependencyGraph {
         }
 
         Some(kept)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::STDLIB_NON_MARKER_ROOTS;
+
+    #[test]
+    fn stdlib_non_marker_roots_is_strictly_sorted() {
+        for pair in STDLIB_NON_MARKER_ROOTS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "STDLIB_NON_MARKER_ROOTS out of ASCII order: {} >= {}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }

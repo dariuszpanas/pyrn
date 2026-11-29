@@ -2195,4 +2195,119 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
         None,
         "exec() inside conftest.py must fail closed globally"
     );
+
+    // 10. Class-level `pytestmark = selected` (plain and annotated) retains the file, and
+    //     `conftest.py` delegating to an external helper (`mark_items(items)`) fails closed!
+    let mut cls_pm_tree = tree.clone();
+    cls_pm_tree.insert(
+        "tests/test_class_pytestmark.py",
+        b"from shared_test_support import selected\n\nclass TestGroup:\n    pytestmark = selected\n\n    def test_one(self):\n        assert True\n"
+            .to_vec(),
+    );
+    cls_pm_tree.insert(
+        "tests/test_class_pytestmark_ann.py",
+        b"from shared_test_support import selected\n\nclass TestAnnGroup:\n    pytestmark: object = selected\n\n    def test_two(self):\n        assert True\n"
+            .to_vec(),
+    );
+    let cls_cands = vec![
+        "tests/test_class_pytestmark.py".to_owned(),
+        "tests/test_class_pytestmark_ann.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let cls_graph = DependencyGraph::build(&cls_pm_tree, None, GraphConfig::default());
+    assert_eq!(
+        cls_graph
+            .prefilter_files_for_marker_expr(&cls_pm_tree, &cls_cands, "selected", &[])
+            .expect("class-level pytestmark should be retained while plain unit is dropped"),
+        BTreeSet::from([
+            "tests/test_class_pytestmark.py".to_owned(),
+            "tests/test_class_pytestmark_ann.py".to_owned(),
+        ])
+    );
+
+    let mut ext_hook_tree = tree.clone();
+    ext_hook_tree.insert(
+        "tests/conftest.py",
+        b"from shared_test_support import mark_items\n\ndef pytest_collection_modifyitems(items):\n    mark_items(items)\n"
+            .to_vec(),
+    );
+    let ext_hook_graph = DependencyGraph::build(&ext_hook_tree, None, GraphConfig::default());
+    assert_eq!(
+        ext_hook_graph.prefilter_files_for_marker_expr(
+            &ext_hook_tree,
+            &candidates,
+            "selected",
+            &[]
+        ),
+        None,
+        "conftest.py delegating collection hook to external helper must fail closed"
+    );
+
+    // Relative-imported in-repo hook helper delegating to external package must also fail closed.
+    let mut rel_hook_tree = tree.clone();
+    rel_hook_tree.insert("tests/__init__.py", b"".to_vec());
+    rel_hook_tree.insert(
+        "tests/hook_helper.py",
+        b"from shared_test_support import mark_items\n".to_vec(),
+    );
+    rel_hook_tree.insert(
+        "tests/conftest.py",
+        b"def pytest_collection_modifyitems(items):\n    from .hook_helper import mark_items\n    mark_items(items)\n"
+            .to_vec(),
+    );
+    let rel_hook_graph = DependencyGraph::build(&rel_hook_tree, None, GraphConfig::default());
+    assert_eq!(
+        rel_hook_graph.prefilter_files_for_marker_expr(
+            &rel_hook_tree,
+            &candidates,
+            "selected",
+            &[]
+        ),
+        None,
+        "conftest.py delegating hook via relative helper to external package must fail closed"
+    );
+
+    // Runtime-only fixture body importing an external library must NOT force global fail-closed.
+    let mut runtime_fx_tree = tree.clone();
+    runtime_fx_tree.insert(
+        "tests/conftest.py",
+        b"import pytest\n\n@pytest.fixture\ndef runtime_client():\n    import third_party_client\n    return third_party_client.Client()\n"
+            .to_vec(),
+    );
+    let runtime_fx_graph = DependencyGraph::build(&runtime_fx_tree, None, GraphConfig::default());
+    assert_eq!(
+        runtime_fx_graph
+            .prefilter_files_for_marker_expr(&runtime_fx_tree, &candidates, "postgresql", &[])
+            .expect("runtime-only fixture import must not fail closed"),
+        BTreeSet::from([
+            "tests/test_dynamic_getattr.py".to_owned(),
+            "tests/test_pg_alias.py".to_owned(),
+            "tests/test_pg_direct.py".to_owned(),
+            "tests/test_pg_inherited.py".to_owned(),
+        ])
+    );
+
+    // Relative-imported marker carrier used in class-level `pytestmark = selected` must be retained.
+    let mut rel_cls_tree = tree.clone();
+    rel_cls_tree.insert("tests/__init__.py", b"".to_vec());
+    rel_cls_tree.insert(
+        "tests/local_marks.py",
+        b"from shared_test_support import selected\n".to_vec(),
+    );
+    rel_cls_tree.insert(
+        "tests/test_rel_class_pm.py",
+        b"from .local_marks import selected\n\nclass TestRelGroup:\n    pytestmark = selected\n\n    def test_one(self):\n        assert True\n"
+            .to_vec(),
+    );
+    let rel_cls_cands = vec![
+        "tests/test_rel_class_pm.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let rel_cls_graph = DependencyGraph::build(&rel_cls_tree, None, GraphConfig::default());
+    assert_eq!(
+        rel_cls_graph
+            .prefilter_files_for_marker_expr(&rel_cls_tree, &rel_cls_cands, "selected", &[])
+            .expect("relative class-level pytestmark carrier should be retained"),
+        BTreeSet::from(["tests/test_rel_class_pm.py".to_owned()])
+    );
 }

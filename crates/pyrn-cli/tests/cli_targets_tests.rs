@@ -1050,4 +1050,71 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j3: serde_json::Value = serde_json::from_slice(&out_ext.stdout).expect("json");
     assert_eq!(j3["receipt"]["tests_failed"], 2, "{j3}");
+
+    // 4. Class-level `pytestmark = selected` AND `conftest.py` delegating to external helper
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import pytest\nselected = pytest.mark.selected\n\ndef mark_items(items):\n    for item in items:\n        if 'test_hook_target.py' in item.nodeid:\n            item.add_marker('hook_selected')\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_class_pm.py"),
+        "from shared_test_support import selected\n\nclass TestGroup:\n    pytestmark = selected\n\n    def test_cls_pm(self):\n        assert False, 'class-level pytestmark must run'\n",
+    )
+    .unwrap();
+    let out_cls = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with class-level pytestmark");
+    assert_eq!(out_cls.status.code(), Some(1), "{out_cls:?}");
+    let j4: serde_json::Value = serde_json::from_slice(&out_cls.stdout).expect("json");
+    assert_eq!(j4["receipt"]["tests_failed"], 3, "{j4}");
+
+    fs::write(
+        tests_dir.join("conftest.py"),
+        "from shared_test_support import mark_items\n\ndef pytest_collection_modifyitems(items):\n    mark_items(items)\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_hook_target.py"),
+        "def test_marked_by_ext_helper():\n    assert False, 'external conftest helper must run'\n",
+    )
+    .unwrap();
+    let out_hook = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "hook_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with external conftest helper");
+    assert_eq!(out_hook.status.code(), Some(1), "{out_hook:?}");
+    let j5: serde_json::Value = serde_json::from_slice(&out_hook.stdout).expect("json");
+    assert_eq!(j5["receipt"]["tests_failed"], 1, "{j5}");
 }
