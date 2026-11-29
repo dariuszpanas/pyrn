@@ -36,13 +36,15 @@ pub use discovery::{
 };
 pub use isolation::{
     CacheLayout, EMBEDDED_TRACE_PLUGIN_PY, EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path,
-    generate_auth_token, merge_coverage_shards, short_sandbox_root,
+    generate_auth_token, has_non_empty_cov_filters, merge_coverage_shards,
+    merge_coverage_shards_with_config, resolve_cov_config, short_sandbox_root,
+    validate_cov_filters,
 };
 pub use protocol::{
-    CompactReceipt, ConfidenceTier, CrashCapsule, DEFAULT_METRICS_PREFIX, DaemonRequest,
-    DaemonResponse, DynamicTestTrace, DynamicTraceFile, ExecVerdict, MAX_CRASH_CAPSULE_BYTES,
-    MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome,
-    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
+    DaemonRequest, DaemonResponse, DynamicTestTrace, DynamicTraceFile, ExecVerdict,
+    MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, SlotRole,
+    StreamEvent, TestOutcome, TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
@@ -131,6 +133,8 @@ pub async fn execute_unified_run_with_env(
 
     let mut run_cfg = opts.run.clone();
     run_cfg.project_root = project_root.clone();
+    validate_cov_filters(&run_cfg.cov_source, &run_cfg.cov_include)?;
+    let _ = resolve_cov_config(&project_root, run_cfg.cov_config.as_deref())?;
 
     let migrations_hash = compute_migrations_hash(&project_root, &run_cfg.python_exe);
     let layout = CacheLayout::prepare(

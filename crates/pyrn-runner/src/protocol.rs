@@ -13,6 +13,29 @@ pub use pyrn_core::receipt::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Optional per-run coverage filter overrides serialized flat onto wire commands.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageFilterOptions {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cov_source: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cov_include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cov_omit: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cov_config: Option<String>,
+}
+
+impl CoverageFilterOptions {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cov_source.is_empty()
+            && self.cov_include.is_empty()
+            && self.cov_omit.is_empty()
+            && self.cov_config.is_none()
+    }
+}
+
 /// Commands sent from Rust supervisor -> Python worker over loopback NDJSON.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -37,6 +60,8 @@ pub enum WorkerCommand {
         trace_symbols: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cov_data_file: Option<String>,
+        #[serde(default, flatten)]
+        cov_filters: Box<CoverageFilterOptions>,
     },
     Invalidate {
         changed_paths: Vec<String>,
@@ -210,6 +235,8 @@ pub enum DaemonRequest {
         cov_sysmon: bool,
         #[serde(default)]
         cov_out: Option<String>,
+        #[serde(default, flatten)]
+        cov_filters: Box<CoverageFilterOptions>,
         #[serde(default)]
         explicit_nodeids_by_file: Option<Box<std::collections::BTreeMap<String, Vec<String>>>>,
         #[serde(default)]

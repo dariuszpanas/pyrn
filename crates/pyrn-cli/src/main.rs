@@ -122,6 +122,22 @@ struct RunArgs {
     #[arg(long)]
     cov_out: Option<PathBuf>,
 
+    /// Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated). Implies `--cov-sysmon`.
+    #[arg(long = "cov-source", value_delimiter = ',')]
+    cov_source: Vec<String>,
+
+    /// Filename glob patterns to include under `--cov-sysmon` (repeatable or comma-separated). Implies `--cov-sysmon`.
+    #[arg(long = "cov-include", value_delimiter = ',')]
+    cov_include: Vec<String>,
+
+    /// Filename glob patterns to omit under `--cov-sysmon` (repeatable or comma-separated). Implies `--cov-sysmon`.
+    #[arg(long = "cov-omit", value_delimiter = ',')]
+    cov_omit: Vec<String>,
+
+    /// Explicit `coverage.py` configuration file (`.coveragerc` / `pyproject.toml`) for `--cov-sysmon`. Implies `--cov-sysmon`.
+    #[arg(long = "cov-config")]
+    cov_config: Option<PathBuf>,
+
     /// Emit `<PREFIX> key=<i64>` metrics line to stdout for CI telemetry parsers.
     #[arg(long)]
     metrics_kv: bool,
@@ -614,6 +630,29 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     let workers = parse_workers(&args.workers)?;
     let (targets, extra_pytest_args) = split_targets_and_extra(&args.targets_and_extra);
     let tia_enabled = args.tia || args.base.is_some() || !args.changed.is_empty();
+    let cov_source: Vec<String> = args
+        .cov_source
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cov_include: Vec<String> = args
+        .cov_include
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cov_omit: Vec<String> = args
+        .cov_omit
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cov_sysmon = args.cov_sysmon
+        || !cov_source.is_empty()
+        || !cov_include.is_empty()
+        || !cov_omit.is_empty()
+        || args.cov_config.is_some();
 
     let opts = UnifiedRunOptions {
         run: RunConfig {
@@ -636,8 +675,12 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             trace: args.trace,
             trace_granularity: args.trace_granularity,
             trace_symbols: args.trace_symbols,
-            cov_sysmon: args.cov_sysmon,
+            cov_sysmon,
             cov_out: args.cov_out,
+            cov_source,
+            cov_include,
+            cov_omit,
+            cov_config: args.cov_config,
             extra_pytest_args,
             explicit_nodeids_by_file: None,
         },
@@ -1363,6 +1406,12 @@ mod tests {
             "-w",
             "auto",
             "--cov-sysmon",
+            "--cov-source",
+            "pkg.mod_a,pkg.mod_b",
+            "--cov-omit",
+            "*/migrations/*",
+            "--cov-config",
+            ".coveragerc",
             "--metrics-kv",
             "--metrics-prefix",
             "CUSTOM_METRIC",
@@ -1391,6 +1440,9 @@ mod tests {
                 assert_eq!(r.tier, "strict");
                 assert_eq!(parse_workers(&r.workers).unwrap(), None);
                 assert!(r.cov_sysmon);
+                assert_eq!(r.cov_source, vec!["pkg.mod_a", "pkg.mod_b"]);
+                assert_eq!(r.cov_omit, vec!["*/migrations/*"]);
+                assert_eq!(r.cov_config, Some(PathBuf::from(".coveragerc")));
                 assert!(r.metrics_kv);
                 assert_eq!(r.metrics_prefix, "CUSTOM_METRIC");
                 assert!(r.ndjson);

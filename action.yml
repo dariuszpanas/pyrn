@@ -51,6 +51,22 @@ inputs:
     description: Output path for merged --cov-sysmon .coverage file
     required: false
     default: ""
+  cov-source:
+    description: Optional comma- or newline-separated module/package names or paths to measure (--cov-source; implies --cov-sysmon)
+    required: false
+    default: ""
+  cov-include:
+    description: Optional comma- or newline-separated filename glob patterns to include (--cov-include; implies --cov-sysmon)
+    required: false
+    default: ""
+  cov-omit:
+    description: Optional comma- or newline-separated filename glob patterns to omit (--cov-omit; implies --cov-sysmon)
+    required: false
+    default: ""
+  cov-config:
+    description: Optional explicit coverage.py config file path (--cov-config; implies --cov-sysmon)
+    required: false
+    default: ""
   tia:
     description: Enable symbol-level Test Impact Analysis for run (true/false)
     required: false
@@ -276,6 +292,10 @@ runs:
         PYRN_INPUT_TARGETS: ${{ inputs.targets }}
         PYRN_INPUT_COV_SYSMON: ${{ inputs.cov-sysmon }}
         PYRN_INPUT_COV_OUT: ${{ inputs.cov-out }}
+        PYRN_INPUT_COV_SOURCE: ${{ inputs.cov-source }}
+        PYRN_INPUT_COV_INCLUDE: ${{ inputs.cov-include }}
+        PYRN_INPUT_COV_OMIT: ${{ inputs.cov-omit }}
+        PYRN_INPUT_COV_CONFIG: ${{ inputs.cov-config }}
         PYRN_INPUT_TIA: ${{ inputs.tia }}
         PYRN_INPUT_BASE: ${{ inputs.base }}
         PYRN_INPUT_CHANGED: ${{ inputs.changed }}
@@ -319,6 +339,25 @@ runs:
             if [[ -n "$PYRN_INPUT_CONFIG_FILE" ]]; then CMD+=(-c "$PYRN_INPUT_CONFIG_FILE"); fi
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
             if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then CMD+=(--cov-out "$PYRN_INPUT_COV_OUT"); fi
+            if [[ -n "$PYRN_INPUT_COV_SOURCE" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(--cov-source "$line")
+              done <<< "$PYRN_INPUT_COV_SOURCE"
+            fi
+            if [[ -n "$PYRN_INPUT_COV_INCLUDE" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(--cov-include "$line")
+              done <<< "$PYRN_INPUT_COV_INCLUDE"
+            fi
+            if [[ -n "$PYRN_INPUT_COV_OMIT" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(--cov-omit "$line")
+              done <<< "$PYRN_INPUT_COV_OMIT"
+            fi
+            if [[ -n "$PYRN_INPUT_COV_CONFIG" ]]; then CMD+=(--cov-config "$PYRN_INPUT_COV_CONFIG"); fi
             if [[ "$PYRN_INPUT_TIA" == "true" ]]; then CMD+=(--tia); fi
             if [[ -n "$PYRN_INPUT_BASE" ]]; then CMD+=(--base "$PYRN_INPUT_BASE"); fi
             if [[ -n "$PYRN_INPUT_CHANGED" ]]; then CMD+=(--changed "$PYRN_INPUT_CHANGED"); fi

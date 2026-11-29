@@ -14,11 +14,12 @@ use crate::discovery::{
     scan_repo_fingerprint,
 };
 use crate::isolation::{
-    CacheLayout, generate_auth_token, merge_coverage_shards, short_sandbox_root,
+    CacheLayout, generate_auth_token, has_non_empty_cov_filters, merge_coverage_shards_with_config,
+    resolve_cov_config, short_sandbox_root, validate_cov_filters,
 };
 use crate::protocol::{
-    ConfidenceTier, DaemonRequest, DaemonResponse, ResourceLane, RunReport, SlotRole,
-    WorkerCommand, WorkerEvent,
+    ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, ResourceLane, RunReport,
+    SlotRole, WorkerCommand, WorkerEvent,
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{AffinityWorkQueue, TimingHistory};
@@ -113,6 +114,10 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         sandbox_parent: short_sandbox_root(),
         cov_shard_dir: None,
         cov_sysmon: true, // Always expose COVERAGE_CORE=sysmon so per-run cov requests work zero-restart!
+        cov_source: Vec::new(),
+        cov_include: Vec::new(),
+        cov_omit: Vec::new(),
+        cov_config: None,
         pure_autouse_guards: pyrn_cfg.pure_autouse_guards.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
         host: "127.0.0.1".to_owned(),
@@ -249,6 +254,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 trace_symbols,
                 cov_sysmon,
                 cov_out,
+                cov_filters,
                 explicit_nodeids_by_file,
                 exclude_nodeids_by_file,
             } => {
@@ -262,6 +268,43 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     .await;
                     continue;
                 }
+
+                let CoverageFilterOptions {
+                    cov_source,
+                    cov_include,
+                    cov_omit,
+                    cov_config,
+                } = *cov_filters;
+
+                if let Err(err) = validate_cov_filters(&cov_source, &cov_include) {
+                    let _ = write_daemon_resp(
+                        &mut w_half,
+                        &DaemonResponse::Error {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let resolved_cov_config = match resolve_cov_config(
+                    &cfg.project_root,
+                    cov_config.as_deref().map(Path::new),
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = write_daemon_resp(
+                            &mut w_half,
+                            &DaemonResponse::Error {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                let effective_cov_sysmon = cov_sysmon
+                    || has_non_empty_cov_filters(&cov_source, &cov_include, &cov_omit)
+                    || resolved_cov_config.is_some();
 
                 let t_run = Instant::now();
                 let t_disc = Instant::now();
@@ -360,7 +403,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     continue;
                 }
 
-                let cov_shard_dir = if cov_sysmon {
+                let cov_shard_dir = if effective_cov_sysmon {
                     let d = short_sandbox_root().join(format!(
                         "dcov-{}-{}",
                         std::process::id(),
@@ -392,8 +435,12 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     trace,
                     trace_granularity,
                     trace_symbols,
-                    cov_sysmon,
+                    cov_sysmon: effective_cov_sysmon,
                     cov_out: cov_out.map(PathBuf::from),
+                    cov_source,
+                    cov_include,
+                    cov_omit,
+                    cov_config: resolved_cov_config.clone(),
                     extra_pytest_args: cfg.extra_pytest_args.clone(),
                     explicit_nodeids_by_file: explicit_nodeids_by_file.map(|b| *b),
                 };
@@ -426,11 +473,12 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                         .cov_out
                         .clone()
                         .unwrap_or_else(|| cache.default_cov_out_path.clone());
-                    if let Ok(Some(merged)) = merge_coverage_shards(
+                    if let Ok(Some(merged)) = merge_coverage_shards_with_config(
                         &cfg.python_exe,
                         &cfg.project_root,
                         shard_dir,
                         &target_cov,
+                        resolved_cov_config.as_deref(),
                     )
                     .await
                     {
@@ -591,6 +639,12 @@ pub async fn execute_via_daemon_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&std::collections::BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
+    validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
+    let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
+    let effective_cov_sysmon = cfg.cov_sysmon
+        || has_non_empty_cov_filters(&cfg.cov_source, &cfg.cov_include, &cfg.cov_omit)
+        || resolved_cov_config.is_some();
+
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
@@ -612,11 +666,19 @@ pub async fn execute_via_daemon_with_exclusions(
         trace: cfg.trace,
         trace_granularity: cfg.trace_granularity.clone(),
         trace_symbols: cfg.trace_symbols,
-        cov_sysmon: cfg.cov_sysmon,
+        cov_sysmon: effective_cov_sysmon,
         cov_out: cfg
             .cov_out
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
+        cov_filters: Box::new(CoverageFilterOptions {
+            cov_source: cfg.cov_source.clone(),
+            cov_include: cfg.cov_include.clone(),
+            cov_omit: cfg.cov_omit.clone(),
+            cov_config: resolved_cov_config
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        }),
         explicit_nodeids_by_file: cfg.explicit_nodeids_by_file.clone().map(Box::new),
         exclude_nodeids_by_file: exclude_nodeids_by_file.cloned().map(Box::new),
     })

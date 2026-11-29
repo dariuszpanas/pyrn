@@ -965,3 +965,384 @@ async fn cache_and_tia_respect_testpaths_and_ignore_scripts_test_files() {
     assert_eq!(outcome.report.passed, 1);
     assert_eq!(outcome.report.failed, 0);
 }
+
+fn read_coverage_filenames(
+    python: &str,
+    repo_root: &Path,
+    cov_file: &Path,
+    rcfile: Option<&Path>,
+) -> (Vec<String>, f64) {
+    let json_out = cov_file.with_extension("json");
+    let mut cmd = std::process::Command::new(python);
+    cmd.args(["-m", "coverage", "json"]);
+    if let Some(rc) = rcfile {
+        cmd.arg("--rcfile").arg(rc);
+    }
+    cmd.args(["-o", json_out.to_str().unwrap()])
+        .current_dir(repo_root)
+        .env("COVERAGE_FILE", cov_file);
+    let out = cmd.output().expect("coverage json");
+    assert!(
+        out.status.success(),
+        "coverage json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_out).unwrap()).unwrap();
+    let mut files: Vec<String> = parsed["files"]
+        .as_object()
+        .expect("files map")
+        .keys()
+        .map(|k| k.replace('\\', "/"))
+        .collect();
+    files.sort();
+    let pct = parsed["totals"]["percent_covered"]
+        .as_f64()
+        .expect("percent_covered");
+    (files, pct)
+}
+
+#[tokio::test]
+async fn cov_sysmon_supports_per_module_source_include_omit_and_cov_config() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let has_cov = std::process::Command::new(&python)
+        .args(["-c", "import coverage"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_cov {
+        return;
+    }
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+
+    // Deliberately use `source_pkgs` in pyproject.toml to verify CLI overrides clear `source_pkgs`.
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n\n[tool.coverage.run]\nsource_pkgs = [\"pkg\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.path().join("pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::create_dir_all(repo.path().join("sub")).unwrap();
+    fs::write(repo.path().join("pkg/__init__.py"), "PKG_VER = '1.0'\n").unwrap();
+    fs::write(
+        repo.path().join("pkg/mod_a.py"),
+        "OFFSET = 1\n\ndef fn_a(x: int) -> int:\n    return x + OFFSET\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("pkg/mod_b.py"),
+        "FACTOR = 2\n\ndef fn_b(x: int) -> int:\n    return x * FACTOR\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("pkg/mod_c.py"),
+        "BIAS = 3\n\ndef fn_c(x: int) -> int:\n    return x - BIAS\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_mods.py"),
+        concat!(
+            "from pkg.mod_a import fn_a\n",
+            "from pkg.mod_b import fn_b\n",
+            "from pkg.mod_c import fn_c\n\n",
+            "def test_all_mods():\n",
+            "    assert fn_a(1) == 2\n",
+            "    assert fn_b(3) == 6\n",
+            "    assert fn_c(5) == 2\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("sub/custom.coveragerc"),
+        "[run]\nsource = pkg.mod_c\n",
+    )
+    .unwrap();
+
+    // 1. `--cov-source pkg.mod_a` (implying `--cov-sysmon`) measures ONLY mod_a.py with import parity.
+    let cov_a = cache_dir.path().join("cov_a.coverage");
+    let rep_a = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_mods.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_out: Some(cov_a.clone()),
+        cov_source: vec!["pkg.mod_a".to_owned()],
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cov-source run");
+    assert_eq!(rep_a.exit_code, 0, "{rep_a:?}");
+    let (files_a, pct_a) = read_coverage_filenames(&python, repo.path(), &cov_a, None);
+    assert_eq!(files_a, vec!["pkg/mod_a.py".to_owned()]);
+    assert!(
+        pct_a >= 99.9,
+        "expected import-time coverage parity, got {pct_a}%"
+    );
+
+    // 2. `--cov-include "*/mod_b.py"` overrides pyproject `source_pkgs` and measures ONLY mod_b.py.
+    let cov_b = cache_dir.path().join("cov_b.coverage");
+    let rep_b = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_mods.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_out: Some(cov_b.clone()),
+        cov_include: vec!["*/mod_b.py".to_owned()],
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cov-include run");
+    assert_eq!(rep_b.exit_code, 0, "{rep_b:?}");
+    let (files_b, _) = read_coverage_filenames(&python, repo.path(), &cov_b, None);
+    assert_eq!(files_b, vec!["pkg/mod_b.py".to_owned()]);
+
+    // 3. `--cov-omit "*/mod_c.py"` preserves pyproject `source_pkgs` while excluding mod_c.py.
+    let cov_omit = cache_dir.path().join("cov_omit.coverage");
+    let rep_omit = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_mods.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_out: Some(cov_omit.clone()),
+        cov_omit: vec!["*/mod_c.py".to_owned()],
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cov-omit run");
+    assert_eq!(rep_omit.exit_code, 0, "{rep_omit:?}");
+    let (files_omit, _) = read_coverage_filenames(&python, repo.path(), &cov_omit, None);
+    assert!(files_omit.contains(&"pkg/mod_a.py".to_owned()));
+    assert!(files_omit.contains(&"pkg/mod_b.py".to_owned()));
+    assert!(
+        !files_omit.contains(&"pkg/mod_c.py".to_owned()),
+        "mod_c.py should be omitted: {files_omit:?}"
+    );
+
+    // 4. Relative `--cov-config sub/custom.coveragerc` resolves against repo root and scopes to mod_c.py.
+    let cov_cfg = cache_dir.path().join("cov_cfg.coverage");
+    let rep_cfg = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_mods.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_out: Some(cov_cfg.clone()),
+        cov_config: Some(PathBuf::from("sub/custom.coveragerc")),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cov-config run");
+    assert_eq!(rep_cfg.exit_code, 0, "{rep_cfg:?}");
+    let rc_abs = repo.path().join("sub/custom.coveragerc");
+    let (files_cfg, _) = read_coverage_filenames(&python, repo.path(), &cov_cfg, Some(&rc_abs));
+    assert_eq!(files_cfg, vec!["pkg/mod_c.py".to_owned()]);
+
+    // 5. Validation rejects mutually exclusive `--cov-source` + `--cov-include` and missing `--cov-config`.
+    assert!(
+        execute_cold_run(&RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            cov_source: vec!["pkg.mod_a".to_owned()],
+            cov_include: vec!["*/mod_b.py".to_owned()],
+            ..RunConfig::default()
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        execute_cold_run(&RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python,
+            cov_config: Some(PathBuf::from("does-not-exist.coveragerc")),
+            ..RunConfig::default()
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn cov_sysmon_daemon_switches_per_module_filters_without_restart() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon,
+        serve_daemon,
+    };
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let has_cov = std::process::Command::new(&python)
+        .args(["-c", "import coverage"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_cov {
+        return;
+    }
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n\n[tool.coverage.run]\nsource = [\"pkg\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.path().join("pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(repo.path().join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.path().join("pkg/mod_a.py"),
+        "def fn_a(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("pkg/mod_b.py"),
+        "def fn_b(x: int) -> int:\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_mods.py"),
+        concat!(
+            "from pkg.mod_a import fn_a\n",
+            "from pkg.mod_b import fn_b\n\n",
+            "def test_both():\n",
+            "    assert fn_a(1) == 2\n",
+            "    assert fn_b(2) == 4\n",
+        ),
+    )
+    .unwrap();
+
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+
+    let mut ready = false;
+    for _ in 0..60 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) = daemon_status(
+            repo.path(),
+            &python,
+            SlotRole::Agent,
+            Some(cache_dir.path()),
+        )
+        .await
+            && workers_total == 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    // Run 1: `--cov-source pkg.mod_a` -> measures ONLY mod_a.py.
+    let cov1 = cache_dir.path().join("daemon_cov_a.coverage");
+    let r1 = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_mods.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_out: Some(cov1.clone()),
+        cov_source: vec!["pkg.mod_a".to_owned()],
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run 1");
+    assert_eq!(r1.exit_code, 0, "{r1:?}");
+    let (files1, _) = read_coverage_filenames(&python, repo.path(), &cov1, None);
+    assert_eq!(files1, vec!["pkg/mod_a.py".to_owned()]);
+
+    // Run 2: switch to `--cov-source pkg.mod_b` on the SAME warm daemon without leaking mod_a.
+    let cov2 = cache_dir.path().join("daemon_cov_b.coverage");
+    let r2 = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_mods.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_out: Some(cov2.clone()),
+        cov_source: vec!["pkg.mod_b".to_owned()],
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run 2");
+    assert_eq!(r2.exit_code, 0, "{r2:?}");
+    let (files2, _) = read_coverage_filenames(&python, repo.path(), &cov2, None);
+    assert_eq!(files2, vec!["pkg/mod_b.py".to_owned()]);
+
+    // Run 3: no CLI filters -> reverts cleanly to pyproject.toml (`source = ["pkg"]`).
+    let cov3 = cache_dir.path().join("daemon_cov_all.coverage");
+    let r3 = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_mods.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_sysmon: true,
+        cov_out: Some(cov3.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run 3");
+    assert_eq!(r3.exit_code, 0, "{r3:?}");
+    let (files3, _) = read_coverage_filenames(&python, repo.path(), &cov3, None);
+    assert!(files3.contains(&"pkg/mod_a.py".to_owned()));
+    assert!(files3.contains(&"pkg/mod_b.py".to_owned()));
+
+    if let Ok(DaemonResponse::Status { runs_served, .. }) = daemon_status(
+        repo.path(),
+        &python,
+        SlotRole::Agent,
+        Some(cache_dir.path()),
+    )
+    .await
+    {
+        assert_eq!(runs_served, 3);
+    } else {
+        panic!("expected daemon status");
+    }
+
+    let stop = daemon_stop(
+        repo.path(),
+        &python,
+        SlotRole::Agent,
+        Some(cache_dir.path()),
+    )
+    .await
+    .expect("daemon stop");
+    assert!(matches!(stop, DaemonResponse::Stopped));
+    let _ = server_handle.await;
+}

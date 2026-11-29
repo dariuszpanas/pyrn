@@ -7,6 +7,15 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Added
+
+- **Per-module coverage filters and config overrides (`crates/pyrn-cli`, `crates/pyrn-runner`, `action.yml`):**
+  - Added `--cov-source`, `--cov-include`, `--cov-omit`, and `--cov-config` to `pyrn run` (and
+    matching `action.yml` inputs), automatically implying `--cov-sysmon`.
+  - Supported per-invocation coverage filter overrides in both cold runs (preserving import-time
+    coverage parity) and warm `--daemon` runs without restarting workers or leaking filters across
+    runs, while forwarding `--rcfile` to `python -m coverage combine` when `--cov-config` is set.
+
 ### Fixed
 
 - **Clean Windows standalone `pyrn self update` and installer arguments (`docs/install.ps1`, `crates/pyrn-cli`):**
