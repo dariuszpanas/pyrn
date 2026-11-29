@@ -9,6 +9,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Pytest-style `file::nodeid` target selection and missing-target validation (`crates/pyrn-runner`, `crates/pyrn-cli`):**
+  - Added support for `file.py::test_fn`, `file.py::TestClass`, `file.py::TestClass::test_method`,
+    and parametrized `file.py::test_fn[param]` targets (including `::` inside parameter IDs and
+    mixed whole-file + nodeid targets) across cold runs, warm `--daemon` pools, and `--tia`/`--cache`.
+  - Fail fast with exit code `2` and an actionable error when an explicitly supplied target path
+    does not exist on disk or uses a malformed `::nodeid` selector.
 - **Per-module coverage filters and config overrides (`crates/pyrn-cli`, `crates/pyrn-runner`, `action.yml`):**
   - Added `--cov-source`, `--cov-include`, `--cov-omit`, and `--cov-config` to `pyrn run` (and
     matching `action.yml` inputs), automatically implying `--cov-sysmon`.

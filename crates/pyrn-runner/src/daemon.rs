@@ -10,8 +10,8 @@
 //! - Supports `--trace`, `--cov-sysmon`, and unified `--tia --cache` explicit nodeid subsets.
 
 use crate::discovery::{
-    RepoFingerprint, compute_migrations_hash, diff_changed_test_files, discover_test_files,
-    scan_repo_fingerprint,
+    RepoFingerprint, compute_migrations_hash, diff_changed_test_files,
+    discover_test_files_with_targets, resolve_targets, scan_repo_fingerprint,
 };
 use crate::isolation::{
     CacheLayout, generate_auth_token, has_non_empty_cov_filters, merge_coverage_shards_with_config,
@@ -350,8 +350,26 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     }
                 }
 
-                let files =
-                    discover_test_files(&cfg.project_root, &paths, markers.as_deref(), &pyrn_cfg)?;
+                let (discovered_files, resolved_targets) = match discover_test_files_with_targets(
+                    &cfg.project_root,
+                    &paths,
+                    markers.as_deref(),
+                    &pyrn_cfg,
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = write_daemon_resp(
+                            &mut w_half,
+                            &DaemonResponse::Error {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                let (files, nodeid_filters_by_file) = resolved_targets
+                    .filter_discovered_files(discovered_files, explicit_nodeids_by_file.as_deref());
                 let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
                 if files.is_empty() {
@@ -374,12 +392,12 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     continue;
                 }
 
-                let (queue, _, _) = AffinityWorkQueue::build(
+                let (queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters(
                     &files,
                     &history,
                     pool.len(),
                     shard_heavy,
-                    explicit_nodeids_by_file.as_deref(),
+                    &nodeid_filters_by_file,
                     exclude_nodeids_by_file.as_deref(),
                 );
 
@@ -641,6 +659,7 @@ pub async fn execute_via_daemon_with_exclusions(
 ) -> Result<RunReport> {
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
     let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
+    let _ = resolve_targets(&cfg.project_root, &cfg.targets)?;
     let effective_cov_sysmon = cfg.cov_sysmon
         || has_non_empty_cov_filters(&cfg.cov_source, &cfg.cov_include, &cfg.cov_omit)
         || resolved_cov_config.is_some();

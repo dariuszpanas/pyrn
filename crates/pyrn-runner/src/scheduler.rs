@@ -102,6 +102,42 @@ impl AffinityWorkQueue {
         explicit_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
         exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     ) -> (Self, usize, usize) {
+        if let Some(explicit_map) = explicit_nodeids_by_file {
+            let filtered: Vec<DiscoveredFile> = files
+                .iter()
+                .filter(|f| explicit_map.get(&f.rel_path).is_some_and(|v| !v.is_empty()))
+                .cloned()
+                .collect();
+            return Self::build_with_nodeid_filters(
+                &filtered,
+                history,
+                workers,
+                shard_heavy,
+                explicit_map,
+                exclude_nodeids_by_file,
+            );
+        }
+        let empty = BTreeMap::new();
+        Self::build_with_nodeid_filters(
+            files,
+            history,
+            workers,
+            shard_heavy,
+            &empty,
+            exclude_nodeids_by_file,
+        )
+    }
+
+    /// Build LPT-ordered work units where every file in `files` is scheduled, and files present in
+    /// `nodeid_filters_by_file` are restricted to those nodeids while all other files run whole.
+    pub fn build_with_nodeid_filters(
+        files: &[DiscoveredFile],
+        history: &TimingHistory,
+        workers: usize,
+        shard_heavy: bool,
+        nodeid_filters_by_file: &BTreeMap<String, Vec<String>>,
+        exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    ) -> (Self, usize, usize) {
         let mut hermetic_units = Vec::new();
         let mut sqlite_units = Vec::new();
         let mut serial_units = Vec::new();
@@ -116,17 +152,9 @@ impl AffinityWorkQueue {
             .sum();
 
         for f in files {
-            let explicit = explicit_nodeids_by_file.and_then(|m| m.get(&f.rel_path));
-            if let Some(explicit_map) = explicit_nodeids_by_file
-                && !explicit_map.contains_key(&f.rel_path)
-            {
-                continue;
-            }
-            if let Some(nids) = explicit
-                && nids.is_empty()
-            {
-                continue;
-            }
+            let explicit = nodeid_filters_by_file
+                .get(&f.rel_path)
+                .filter(|v| !v.is_empty());
 
             let excluded = exclude_nodeids_by_file
                 .and_then(|m| m.get(&f.rel_path))
@@ -562,5 +590,60 @@ mod tests {
             db_units, 1,
             "medium file in saturated 4-worker suite should not over-shard"
         );
+    }
+
+    #[test]
+    fn mixed_nodeid_filter_and_whole_file_schedules_both() {
+        let files = vec![
+            DiscoveredFile {
+                rel_path: "tests/test_a.py".to_owned(),
+                abs_path: PathBuf::from("tests/test_a.py"),
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 4,
+                line_count: 40,
+                has_module_fixture: false,
+            },
+            DiscoveredFile {
+                rel_path: "tests/test_b.py".to_owned(),
+                abs_path: PathBuf::from("tests/test_b.py"),
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 4,
+                line_count: 40,
+                has_module_fixture: false,
+            },
+        ];
+        let mut filters = BTreeMap::new();
+        filters.insert(
+            "tests/test_a.py".to_owned(),
+            vec!["tests/test_a.py::test_one".to_owned()],
+        );
+
+        let (mut q, h_units, _) = AffinityWorkQueue::build_with_nodeid_filters(
+            &files,
+            &TimingHistory::default(),
+            2,
+            false,
+            &filters,
+            None,
+        );
+        assert_eq!(h_units, 2);
+
+        let mut units = Vec::new();
+        while let Some(u) = q.pop_for_sticky(ResourceLane::Hermetic, &HashSet::new()) {
+            units.push(u);
+        }
+        let unit_a = units
+            .iter()
+            .find(|u| u.paths == vec!["tests/test_a.py".to_owned()])
+            .expect("unit for test_a.py");
+        assert_eq!(
+            unit_a.explicit_nodeids,
+            Some(vec!["tests/test_a.py::test_one".to_owned()])
+        );
+        let unit_b = units
+            .iter()
+            .find(|u| u.paths == vec!["tests/test_b.py".to_owned()])
+            .expect("unit for test_b.py");
+        assert_eq!(unit_b.explicit_nodeids, None);
     }
 }

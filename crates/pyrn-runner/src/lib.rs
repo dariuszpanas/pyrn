@@ -31,8 +31,10 @@ pub use diagnostics::{
     emit_ndjson_from_report, format_metrics_kv, print_human_summary,
 };
 pub use discovery::{
-    DiscoveredFile, FileContentSig, RepoFingerprint, compute_migrations_hash,
-    diff_changed_test_files, discover_test_files, scan_repo_fingerprint, to_rel_posix,
+    DiscoveredFile, FileContentSig, RepoFingerprint, ResolvedTargets, compute_migrations_hash,
+    diff_changed_test_files, discover_test_files, discover_test_files_with_targets,
+    intersect_nodeid_selectors, nodeid_matches_selector, resolve_targets, scan_repo_fingerprint,
+    to_rel_posix,
 };
 pub use isolation::{
     CacheLayout, EMBEDDED_TRACE_PLUGIN_PY, EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path,
@@ -135,6 +137,7 @@ pub async fn execute_unified_run_with_env(
     run_cfg.project_root = project_root.clone();
     validate_cov_filters(&run_cfg.cov_source, &run_cfg.cov_include)?;
     let _ = resolve_cov_config(&project_root, run_cfg.cov_config.as_deref())?;
+    let resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
 
     let migrations_hash = compute_migrations_hash(&project_root, &run_cfg.python_exe);
     let layout = CacheLayout::prepare(
@@ -264,7 +267,7 @@ pub async fn execute_unified_run_with_env(
         // or they are reachable in `graph.reverse_deps` from any changed file!
         if let Ok(discovered) = discover_test_files(
             &project_root,
-            &run_cfg.targets,
+            &resolved_targets.file_targets,
             run_cfg.markers.as_deref(),
             &pyrn_cfg,
         ) {
@@ -286,15 +289,18 @@ pub async fn execute_unified_run_with_env(
                 }
             }
         }
-        if !run_cfg.targets.is_empty() {
-            files.retain(|f| matches_targets(&project_root, f, &run_cfg.targets));
+        if !resolved_targets.is_empty() {
+            files.retain(|f| resolved_targets.matches_file(f));
+        }
+        if let Some(ref caller_map) = run_cfg.explicit_nodeids_by_file {
+            files.retain(|f| caller_map.get(f).is_some_and(|v| !v.is_empty()));
         }
         (Some(imp), files)
     } else {
         let mut files: BTreeSet<String> = graph.tests_by_file.keys().cloned().collect();
         if let Ok(discovered) = discover_test_files(
             &project_root,
-            &run_cfg.targets,
+            &resolved_targets.file_targets,
             run_cfg.markers.as_deref(),
             &pyrn_cfg,
         ) {
@@ -302,8 +308,11 @@ pub async fn execute_unified_run_with_env(
                 files.insert(normalize_rel_path(&df.rel_path));
             }
         }
-        if !run_cfg.targets.is_empty() {
-            files.retain(|f| matches_targets(&project_root, f, &run_cfg.targets));
+        if !resolved_targets.is_empty() {
+            files.retain(|f| resolved_targets.matches_file(f));
+        }
+        if let Some(ref caller_map) = run_cfg.explicit_nodeids_by_file {
+            files.retain(|f| caller_map.get(f).is_some_and(|v| !v.is_empty()));
         }
         (None, files)
     };
@@ -317,6 +326,19 @@ pub async fn execute_unified_run_with_env(
     let selected_key_records: Vec<TestCacheKeyRecord> = all_key_records
         .into_iter()
         .filter(|r| selected_files.contains(&r.file_path))
+        .filter(|r| resolved_targets.allows_static_nodeid(&r.file_path, &r.nodeid))
+        .filter(|r| {
+            run_cfg
+                .explicit_nodeids_by_file
+                .as_ref()
+                .is_none_or(|caller_map| {
+                    caller_map.get(&r.file_path).is_some_and(|sels| {
+                        sels.iter().any(|sel| {
+                            !sel.contains('[') && nodeid_matches_selector(&r.nodeid, sel)
+                        })
+                    })
+                })
+        })
         .collect();
 
     let tests_selected = selected_key_records.len();
@@ -438,16 +460,47 @@ pub async fn execute_unified_run_with_env(
         let static_cached = static_cached_by_file.get(file).copied().unwrap_or(0);
         let all_static_cached = opts.cache && static_total > 0 && static_cached == static_total;
 
+        let all_target_selectors_cached = resolved_targets
+            .explicit_nodeids_by_file
+            .get(file)
+            .is_none_or(|sels| {
+                sels.iter().all(|sel| {
+                    !sel.contains('[')
+                        && cached_base_nodeids
+                            .iter()
+                            .any(|nid| nodeid_matches_selector(nid, sel))
+                })
+            });
+        let all_caller_selectors_cached = run_cfg
+            .explicit_nodeids_by_file
+            .as_ref()
+            .and_then(|m| m.get(file))
+            .is_none_or(|sels| {
+                sels.iter().all(|sel| {
+                    !sel.contains('[')
+                        && cached_base_nodeids
+                            .iter()
+                            .any(|nid| nodeid_matches_selector(nid, sel))
+                })
+            });
+
         let may_have_non_static = tree
             .get(file)
             .and_then(|b| std::str::from_utf8(b).ok())
             .is_none_or(file_may_have_non_static_tests);
 
-        let has_uncached_dynamic = dynamic_bases_by_file
-            .get(file)
-            .is_some_and(|bases| bases.iter().any(|b| !cached_base_nodeids.contains(b)));
+        let has_uncached_dynamic = dynamic_bases_by_file.get(file).is_some_and(|bases| {
+            bases.iter().any(|b| {
+                resolved_targets.matches_dynamic_base(file, b) && !cached_base_nodeids.contains(b)
+            })
+        });
 
-        if all_static_cached && !may_have_non_static && !has_uncached_dynamic {
+        if all_static_cached
+            && all_target_selectors_cached
+            && all_caller_selectors_cached
+            && !may_have_non_static
+            && !has_uncached_dynamic
+        {
             continue;
         }
         files_to_run.push(file.clone());
@@ -485,9 +538,23 @@ pub async fn execute_unified_run_with_env(
         rep
     } else {
         let mut exec_cfg = run_cfg.clone();
-        exec_cfg.targets = files_to_run;
+        exec_cfg.targets = files_to_run
+            .iter()
+            .flat_map(
+                |file| match resolved_targets.explicit_nodeids_by_file.get(file) {
+                    Some(sels) if !sels.is_empty() => sels.clone(),
+                    _ => vec![file.clone()],
+                },
+            )
+            .collect();
         exec_cfg.tier = effective_tier;
-        exec_cfg.explicit_nodeids_by_file = None;
+        exec_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.as_ref().map(|map| {
+            let run_set: BTreeSet<&str> = files_to_run.iter().map(String::as_str).collect();
+            map.iter()
+                .filter(|(k, _)| run_set.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        });
         // Automatically enable PEP 669 + PEP 578 + os.environ tracing when caching is active so
         // dynamic taints (subprocess.Popen/socket.connect), non-static nodeids, & env reads guard cache seeding!
         if opts.cache {
@@ -750,26 +817,6 @@ fn compute_cas_env_fingerprint(
         h.update(k.as_bytes());
     }
     h.finalize().to_hex().to_string()
-}
-
-fn matches_targets(project_root: &Path, rel_file: &str, targets: &[String]) -> bool {
-    let norm_file = normalize_rel_path(rel_file);
-    for raw in targets {
-        let p = PathBuf::from(raw);
-        let rel_target = if p.is_absolute() {
-            to_rel_posix(project_root, &p)
-        } else {
-            normalize_rel_path(raw)
-        };
-        let trimmed = rel_target.trim_end_matches('/');
-        if trimmed.is_empty() || trimmed == "." {
-            return true;
-        }
-        if norm_file == trimmed || norm_file.starts_with(&format!("{trimmed}/")) {
-            return true;
-        }
-    }
-    false
 }
 
 fn write_trace_file(path: &Path, traces: &[DynamicTestTrace], total_wall_ms: f64) -> Result<()> {

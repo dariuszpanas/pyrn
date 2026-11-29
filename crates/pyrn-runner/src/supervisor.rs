@@ -8,7 +8,7 @@
 //! - Optional built-in `--cov-sysmon` isolated coverage capture + clean combine
 //! - Optional live NDJSON event streaming
 
-use crate::discovery::{DiscoveredFile, compute_migrations_hash, discover_test_files};
+use crate::discovery::{DiscoveredFile, compute_migrations_hash, discover_test_files_with_targets};
 use crate::isolation::{
     CacheLayout, WorkerSandbox, generate_auth_token, has_non_empty_cov_filters,
     merge_coverage_shards_with_config, resolve_cov_config, short_sandbox_root,
@@ -497,12 +497,14 @@ pub async fn execute_cold_run_with_exclusions(
 
     let t_disc = Instant::now();
     let pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
-    let files = discover_test_files(
+    let (discovered_files, resolved_targets) = discover_test_files_with_targets(
         &cfg.project_root,
         &cfg.targets,
         cfg.markers.as_deref(),
         &pyrn_cfg,
     )?;
+    let (files, nodeid_filters_by_file) = resolved_targets
+        .filter_discovered_files(discovered_files, cfg.explicit_nodeids_by_file.as_ref());
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
@@ -528,12 +530,12 @@ pub async fn execute_cold_run_with_exclusions(
         ));
     }
 
-    let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build(
+    let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_nodeid_filters(
         &files,
         &history,
         initial_budget.selected_workers,
         cfg.shard_heavy,
-        cfg.explicit_nodeids_by_file.as_ref(),
+        &nodeid_filters_by_file,
         exclude_nodeids_by_file,
     );
     let has_serial = queue.has_serial_external();
