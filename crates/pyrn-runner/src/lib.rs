@@ -28,7 +28,8 @@ pub use daemon::{
 };
 pub use diagnostics::{
     DoctorReport, build_compact_receipt, build_run_metrics, collect_doctor_report, emit_metrics_kv,
-    emit_ndjson_from_report, format_metrics_kv, print_human_summary,
+    emit_ndjson_from_report, format_junit_xml, format_metrics_kv, print_human_summary,
+    write_junit_xml,
 };
 pub use discovery::{
     DiscoveredFile, FileContentSig, RepoFingerprint, ResolvedTargets, compute_migrations_hash,

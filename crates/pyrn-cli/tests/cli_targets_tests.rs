@@ -201,3 +201,118 @@ fn cli_empty_selection_guard_exits_5_on_non_tia_and_0_on_tia_zero_impact() {
         "expected TIA 0-impact notice, got: {tia_stdout}"
     );
 }
+
+#[test]
+fn cli_junitxml_emits_valid_parseable_xml_including_cached_runs() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache = tempfile::tempdir().expect("temp cache");
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_xml_suite.py"),
+        concat!(
+            "import pytest\n\n",
+            "def test_pass_cached():\n",
+            "    assert 2 + 2 == 4\n\n",
+            "@pytest.mark.skip(reason='skip <reason> & quote \"')\n",
+            "def test_skipped_case():\n",
+            "    assert False\n\n",
+            "@pytest.mark.xfail(reason='expected <fail>')\n",
+            "def test_xfail_case():\n",
+            "    assert False\n\n",
+            "class TestDemo:\n",
+            "    @pytest.mark.parametrize('expr', ['a<b&c'])\n",
+            "    def test_fail_special(self, expr):\n",
+            "        assert expr == 'other'\n",
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+    let junit_run1 = cache.path().join("out/run1/junit.xml");
+    let junit_run2 = cache.path().join("out/run2/junit.xml");
+
+    // Run 1 with `--cache`: seeds passing test_pass_cached and writes JUnit XML.
+    let out1 = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--cache",
+            "-w",
+            "1",
+            "--junitxml",
+            junit_run1.to_str().unwrap(),
+            "--junit-suite-name",
+            "pyrn-ci",
+        ])
+        .output()
+        .expect("run 1 with junitxml");
+    assert_eq!(out1.status.code(), Some(1), "{out1:?}");
+    assert!(junit_run1.is_file());
+
+    // Run 2 with `--cache`: test_pass_cached is served from CAS and STILL appears in JUnit XML!
+    let out2 = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--cache",
+            "-w",
+            "1",
+            "--junitxml",
+            junit_run2.to_str().unwrap(),
+            "--junit-suite-name",
+            "pyrn-ci",
+        ])
+        .output()
+        .expect("run 2 with junitxml");
+    assert_eq!(out2.status.code(), Some(1), "{out2:?}");
+    assert!(junit_run2.is_file());
+
+    // Parse BOTH XML files with Python's strict stdlib `xml.etree.ElementTree` to verify schema & counts!
+    let verify = Command::new(&python)
+        .args([
+            "-c",
+            concat!(
+                "import sys, xml.etree.ElementTree as ET; ",
+                "t1 = ET.parse(sys.argv[1]).getroot().find('testsuite'); ",
+                "assert t1.attrib['name'] == 'pyrn-ci'; ",
+                "assert (t1.attrib['tests'], t1.attrib['failures'], t1.attrib['errors'], t1.attrib['skipped']) == ('4', '1', '0', '2'), t1.attrib; ",
+                "t2 = ET.parse(sys.argv[2]).getroot().find('testsuite'); ",
+                "assert (t2.attrib['tests'], t2.attrib['failures'], t2.attrib['errors'], t2.attrib['skipped']) == ('4', '1', '0', '2'), t2.attrib; ",
+                "props = [p.attrib for p in t2.findall('.//property')]; ",
+                "assert {'name': 'pyrn.outcome', 'value': 'cached'} in props, props; ",
+                "print('JUNIT_OK')"
+            ),
+            junit_run1.to_str().unwrap(),
+            junit_run2.to_str().unwrap(),
+        ])
+        .output()
+        .expect("parse junit xml with Python ElementTree");
+    assert!(
+        verify.status.success(),
+        "Python XML parse verification failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}

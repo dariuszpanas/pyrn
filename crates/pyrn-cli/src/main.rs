@@ -24,7 +24,7 @@ use pyrn_runner::{
     CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, TimingHistory,
     UnifiedRunOptions, build_compact_receipt, clean_canonical_path, collect_doctor_report,
     compute_migrations_hash, daemon_status, daemon_stop, emit_metrics_kv, execute_unified_run,
-    format_metrics_kv, normalize_ignore_entries, serve_daemon,
+    format_metrics_kv, normalize_ignore_entries, serve_daemon, write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -169,6 +169,14 @@ struct RunArgs {
     /// Write full `RunReport` JSON to this path.
     #[arg(long)]
     json_out: Option<PathBuf>,
+
+    /// Write standard JUnit XML test report to this path (creates parent directories).
+    #[arg(long = "junitxml")]
+    junitxml: Option<PathBuf>,
+
+    /// Suite name recorded in `--junitxml` output.
+    #[arg(long = "junit-suite-name", default_value = "pyrn")]
+    junit_suite_name: String,
 
     /// Print structured JSON summary (receipt + budget + metrics) to stdout instead of human output.
     #[arg(long)]
@@ -809,6 +817,10 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     if let Some(ref json_path) = args.json_out {
         let full = serde_json::to_vec_pretty(&outcome.report)?;
         write_bytes_creating_parents(json_path, &full)?;
+    }
+    if let Some(ref junit_path) = args.junitxml {
+        write_junit_xml(junit_path, &outcome.report, &args.junit_suite_name)
+            .with_context(|| format!("write JUnit XML '{}'", junit_path.display()))?;
     }
 
     if args.json {
@@ -1981,6 +1993,23 @@ mod tests {
             Commands::Run(r) => {
                 assert!(!r.fail_on_empty);
                 assert_eq!(r.no_tests_exit_code, Some(5));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_junit = Cli::try_parse_from([
+            "pyrn",
+            "run",
+            "--junitxml",
+            "reports/junit.xml",
+            "--junit-suite-name",
+            "backend",
+        ])
+        .expect("parse --junitxml");
+        match cli_junit.command {
+            Commands::Run(r) => {
+                assert_eq!(r.junitxml, Some(PathBuf::from("reports/junit.xml")));
+                assert_eq!(r.junit_suite_name, "backend");
             }
             other => panic!("unexpected command: {other:?}"),
         }

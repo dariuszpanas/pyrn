@@ -9,6 +9,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Standard JUnit XML output (`crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
+  - Added `--junitxml <PATH>` and `--junit-suite-name <NAME>` on `pyrn run` (plus `junitxml`,
+    `junit-suite-name`, and `junitxml-path` on `action.yml`) emitting XML 1.0 compliant reports
+    covering passed, failed, errored, timed-out, crashed, skipped, xfailed, flaky, cached, and
+    collection-error outcomes with full escaping and control-character sanitization.
 - **Empty-selection guard and pytest exit code 5 parity (`crates/pyrn-cli`, `crates/pyrn-runner`, `action.yml`):**
   - Added `--fail-on-empty` and `--no-tests-exit-code <CODE>` on `pyrn run` (plus `fail-on-empty` and
     `no-tests-exit-code` inputs on `action.yml`) to exit with pytest code `5` (or a custom code)

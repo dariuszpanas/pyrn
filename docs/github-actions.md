@@ -101,6 +101,8 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `metrics-prefix` | `""` | Custom prefix for `--metrics-kv` output. |
 | `receipt-out` | `""` | Path to persist the bounded `<= 2,048 B` `CompactReceipt` JSON. |
 | `json-out` | `""` | Path to persist the full `RunReport` JSON. |
+| `junitxml` | `""` | Path to write a standard JUnit XML report (`--junitxml`). |
+| `junit-suite-name` | `""` | Custom suite name recorded in `--junitxml` output (default `pyrn`). |
 | `plain` | `"false"` | Disable ANSI colors and Unicode box borders (`--plain`). |
 | `tb` | `""` | Failure traceback format for `run`: `auto`, `short`, `long`, `full`, `line`, or `no`. |
 | `verbose` | `""` | Output verbosity for `run`: `0`/`false` (default), `1`/`true` (`-v`), or `2` (`-vv`). |
@@ -122,6 +124,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `fast-path-pct` | Percentage of executed tests handled by the direct fast-path. |
 | `receipt-path` | Persisted `CompactReceipt` path when `receipt-out` is set. |
 | `coverage-path` | Merged coverage path when `cov-out` is set. |
+| `junitxml-path` | Written JUnit XML report path when `junitxml` is set. |
 
 ## Related guides
 
