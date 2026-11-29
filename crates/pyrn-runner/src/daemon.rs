@@ -15,9 +15,9 @@ use crate::discovery::{
     resolve_targets, scan_repo_fingerprint,
 };
 use crate::isolation::{
-    CacheLayout, generate_auth_token, has_non_empty_cov_filters, merge_coverage_shards_with_config,
-    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
-    validate_cov_report_specs,
+    CacheLayout, generate_auth_token, has_non_empty_cov_filters,
+    merge_coverage_shards_with_options, resolve_cov_config, short_sandbox_root,
+    validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
 use crate::progress::DaemonProgressGuard;
 use crate::protocol::{
@@ -287,6 +287,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     cov_omit,
                     cov_config,
                     cov_branch,
+                    cov_append,
                 } = *cov_filters;
                 let IgnoreFilterOptions {
                     ignore,
@@ -321,6 +322,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 };
                 let effective_cov_sysmon = cov_sysmon
                     || cov_branch
+                    || cov_append
                     || cov_out.is_some()
                     || has_non_empty_cov_filters(&cov_source, &cov_include, &cov_omit)
                     || resolved_cov_config.is_some();
@@ -437,7 +439,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
                 if files.is_empty() {
-                    let rep = empty_report(
+                    let mut rep = empty_report(
                         "warm-daemon",
                         cfg.role,
                         ConfidenceTier::StrictImpacted,
@@ -446,6 +448,21 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                         t_run.elapsed().as_millis() as u64,
                         discovery_ms,
                     );
+                    if cov_append {
+                        let target_cov = cov_out
+                            .as_deref()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| cache.default_cov_out_path.clone());
+                        let resolved_target = if target_cov.is_absolute() {
+                            target_cov
+                        } else {
+                            cfg.project_root.join(target_cov)
+                        };
+                        if resolved_target.is_file() {
+                            rep.coverage_file =
+                                Some(resolved_target.to_string_lossy().into_owned());
+                        }
+                    }
                     let _ = write_daemon_resp(
                         &mut w_half,
                         &DaemonResponse::RunResult {
@@ -467,7 +484,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 );
 
                 if queue.remaining() == 0 {
-                    let rep = empty_report(
+                    let mut rep = empty_report(
                         "warm-daemon",
                         cfg.role,
                         ConfidenceTier::StrictImpacted,
@@ -476,6 +493,21 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                         t_run.elapsed().as_millis() as u64,
                         discovery_ms,
                     );
+                    if cov_append {
+                        let target_cov = cov_out
+                            .as_deref()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| cache.default_cov_out_path.clone());
+                        let resolved_target = if target_cov.is_absolute() {
+                            target_cov
+                        } else {
+                            cfg.project_root.join(target_cov)
+                        };
+                        if resolved_target.is_file() {
+                            rep.coverage_file =
+                                Some(resolved_target.to_string_lossy().into_owned());
+                        }
+                    }
                     let _ = write_daemon_resp(
                         &mut w_half,
                         &DaemonResponse::RunResult {
@@ -528,6 +560,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     trace_symbols,
                     cov_sysmon: effective_cov_sysmon,
                     cov_branch,
+                    cov_append,
                     cov_out: cov_out.map(PathBuf::from),
                     cov_source,
                     cov_include,
@@ -567,18 +600,30 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                         .cov_out
                         .clone()
                         .unwrap_or_else(|| cache.default_cov_out_path.clone());
-                    if let Ok(Some(merged)) = merge_coverage_shards_with_config(
+                    match merge_coverage_shards_with_options(
                         &cfg.python_exe,
                         &cfg.project_root,
                         shard_dir,
                         &target_cov,
                         resolved_cov_config.as_deref(),
+                        run_cfg.cov_append,
                     )
                     .await
                     {
-                        report.coverage_file = Some(merged.to_string_lossy().into_owned());
-                    } else {
-                        let _ = fs::remove_dir_all(shard_dir);
+                        Ok(Some(merged)) => {
+                            report.coverage_file = Some(merged.to_string_lossy().into_owned());
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = write_daemon_resp(
+                                &mut w_half,
+                                &DaemonResponse::Error {
+                                    message: err.to_string(),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
                     }
                 }
 
@@ -789,6 +834,7 @@ pub async fn execute_via_daemon_with_exclusions(
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
             cov_branch: cfg.cov_branch,
+            cov_append: cfg.cov_append,
         }),
         explicit_nodeids_by_file: cfg.explicit_nodeids_by_file.clone().map(Box::new),
         exclude_nodeids_by_file: exclude_nodeids_by_file.cloned().map(Box::new),

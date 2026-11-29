@@ -46,6 +46,8 @@ pub struct CoverageFilterOptions {
     pub cov_config: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cov_branch: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cov_append: bool,
 }
 
 impl CoverageFilterOptions {
@@ -56,6 +58,7 @@ impl CoverageFilterOptions {
             && self.cov_omit.is_empty()
             && self.cov_config.is_none()
             && !self.cov_branch
+            && !self.cov_append
     }
 }
 

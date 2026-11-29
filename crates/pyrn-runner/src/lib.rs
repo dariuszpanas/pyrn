@@ -42,8 +42,9 @@ pub use isolation::{
     CacheLayout, CoverageReportKind, CoverageReportOutcome, EMBEDDED_TRACE_PLUGIN_PY,
     EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path, generate_auth_token,
     generate_coverage_reports, has_non_empty_cov_filters, merge_coverage_shards,
-    merge_coverage_shards_with_config, parse_cov_report_spec, resolve_cov_config,
-    short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
+    merge_coverage_shards_with_config, merge_coverage_shards_with_options, parse_cov_report_spec,
+    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
+    validate_cov_report_specs,
 };
 pub use progress::{
     DaemonProgressGuard, LiveProgress, ProgressDecisionInputs, ProgressSnapshot,

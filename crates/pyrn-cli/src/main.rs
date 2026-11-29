@@ -139,12 +139,20 @@ struct RunArgs {
     #[arg(long = "cov-branch")]
     cov_branch: bool,
 
-    /// Output path for merged `--cov-sysmon` `.coverage` file. Implies `--cov-sysmon`.
+    /// Append newly measured coverage shards into an existing `.coverage` file (`coverage combine --append`). Implies `--cov-sysmon`.
+    #[arg(long = "cov-append")]
+    cov_append: bool,
+
+    /// Disable coverage collection even if `--cov` / `--cov-*` flags are also present.
+    #[arg(long = "no-cov")]
+    no_cov: bool,
+
+    /// Output path for merged `--cov-sysmon` `.coverage` file (falls back to `COVERAGE_FILE` when coverage is active). Implies `--cov-sysmon`.
     #[arg(long)]
     cov_out: Option<PathBuf>,
 
-    /// Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated). Implies `--cov-sysmon`.
-    #[arg(long = "cov-source", value_delimiter = ',')]
+    /// Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated; alias `--cov`). Implies `--cov-sysmon`.
+    #[arg(long = "cov-source", alias = "cov", value_delimiter = ',')]
     cov_source: Vec<String>,
 
     /// Filename glob patterns to include under `--cov-sysmon` (repeatable or comma-separated). Implies `--cov-sysmon`.
@@ -159,7 +167,7 @@ struct RunArgs {
     #[arg(long = "cov-config")]
     cov_config: Option<PathBuf>,
 
-    /// Post-merge coverage report format (`term`, `term-missing`, `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`; repeatable). Implies `--cov-sysmon`.
+    /// Post-merge coverage report format (`""`/`none`, `term`, `term-missing`, `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`; repeatable). Implies `--cov-sysmon`.
     #[arg(long = "cov-report")]
     cov_report: Vec<String>,
 
@@ -727,39 +735,87 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     let workers = parse_workers(&args.workers)?;
     let (targets, extra_pytest_args) = split_targets_and_extra(&args.targets_and_extra);
     let tia_enabled = args.tia || args.base.is_some() || !args.changed.is_empty();
-    let cov_source: Vec<String> = args
-        .cov_source
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let cov_include: Vec<String> = args
-        .cov_include
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let cov_omit: Vec<String> = args
-        .cov_omit
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let cov_report: Vec<String> = args
-        .cov_report
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let cov_sysmon = args.cov_sysmon
-        || args.cov_branch
-        || args.cov_out.is_some()
-        || !cov_source.is_empty()
-        || !cov_include.is_empty()
-        || !cov_omit.is_empty()
-        || args.cov_config.is_some()
-        || !cov_report.is_empty()
-        || args.cov_fail_under.is_some();
+    let (
+        cov_sysmon,
+        cov_branch,
+        cov_append,
+        cov_out,
+        cov_source,
+        cov_include,
+        cov_omit,
+        cov_config,
+        cov_report,
+        cov_fail_under,
+    ) = if args.no_cov {
+        (
+            false,
+            false,
+            false,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+    } else {
+        let cov_source: Vec<String> = args
+            .cov_source
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let cov_include: Vec<String> = args
+            .cov_include
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let cov_omit: Vec<String> = args
+            .cov_omit
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        // Preserve empty strings (`--cov-report=`) so `parse_cov_report_spec` maps them
+        // to `CoverageReportKind::None` (suppressing the default terminal table).
+        let cov_report: Vec<String> = args
+            .cov_report
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .collect();
+        let cov_sysmon = args.cov_sysmon
+            || args.cov_branch
+            || args.cov_append
+            || args.cov_out.is_some()
+            || !cov_source.is_empty()
+            || !cov_include.is_empty()
+            || !cov_omit.is_empty()
+            || args.cov_config.is_some()
+            || !cov_report.is_empty()
+            || args.cov_fail_under.is_some();
+        let cov_out = args.cov_out.or_else(|| {
+            if !cov_sysmon {
+                return None;
+            }
+            std::env::var_os("COVERAGE_FILE")
+                .map(PathBuf::from)
+                .filter(|p| !p.to_string_lossy().trim().is_empty())
+        });
+        (
+            cov_sysmon,
+            args.cov_branch,
+            args.cov_append,
+            cov_out,
+            cov_source,
+            cov_include,
+            cov_omit,
+            args.cov_config,
+            cov_report,
+            args.cov_fail_under,
+        )
+    };
     let maxfail = if args.exitfirst {
         Some(1)
     } else {
@@ -796,14 +852,15 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             trace_granularity: args.trace_granularity,
             trace_symbols: args.trace_symbols,
             cov_sysmon,
-            cov_branch: args.cov_branch,
-            cov_out: args.cov_out,
+            cov_branch,
+            cov_append,
+            cov_out,
             cov_source,
             cov_include,
             cov_omit,
-            cov_config: args.cov_config,
+            cov_config,
             cov_report,
-            cov_fail_under: args.cov_fail_under,
+            cov_fail_under,
             extra_pytest_args,
             explicit_nodeids_by_file: None,
         },

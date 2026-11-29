@@ -3150,3 +3150,136 @@ async fn custom_serial_markers_and_tainted_markers_fixtures_work_end_to_end() {
         ]
     );
 }
+
+#[tokio::test]
+async fn cov_append_combines_multiphase_runs_and_suppresses_term_report_on_none() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping --cov-append test: no Python with pytest found");
+        return;
+    };
+    let has_cov = std::process::Command::new(&python)
+        .args(["-c", "import coverage"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_cov {
+        eprintln!("skipping --cov-append test: coverage not installed");
+        return;
+    }
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    fs::create_dir_all(repo.path().join("pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n\n[tool.coverage.run]\nsource = [\"pkg\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.path().join("pkg/mod_a.py"),
+        "def alpha(x):\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("pkg/mod_b.py"),
+        "def beta(x):\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_a.py"),
+        "from pkg.mod_a import alpha\ndef test_alpha():\n    assert alpha(1) == 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_b.py"),
+        "from pkg.mod_b import beta\ndef test_beta():\n    assert beta(3) == 6\n",
+    )
+    .unwrap();
+
+    let combined = cache_dir.path().join("combined.coverage");
+
+    // Phase 1: measure only `tests/test_a.py`; `--cov-report=` suppresses term report while failing 95%.
+    let p1 = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_a.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_out: Some(combined.clone()),
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec![String::new()],
+        cov_fail_under: Some(95.0),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("phase 1");
+    assert_eq!(
+        p1.exit_code, 1,
+        "phase 1 alone should fail 95% gate: {p1:?}"
+    );
+    assert!(
+        p1.coverage_term_report.is_none(),
+        "empty --cov-report= must suppress terminal table, got: {:?}",
+        p1.coverage_term_report
+    );
+    assert!(
+        p1.coverage_threshold_error.is_some(),
+        "empty --cov-report= must still enforce --cov-fail-under: {p1:?}"
+    );
+
+    // Phase 2: append `tests/test_b.py` into `combined.coverage` -> combined coverage reaches 100%!
+    let p2 = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_b.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_append: true,
+        cov_out: Some(combined.clone()),
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec!["term".to_owned()],
+        cov_fail_under: Some(95.0),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("phase 2");
+    assert_eq!(
+        p2.exit_code, 0,
+        "phase 2 with --cov-append should reach 100% combined coverage: {p2:?}"
+    );
+    let term2 = p2.coverage_term_report.as_deref().unwrap_or("");
+    assert!(
+        term2.contains("mod_a.py") && term2.contains("mod_b.py"),
+        "{term2}"
+    );
+    let (files, _) = read_coverage_filenames(&python, repo.path(), &combined, None);
+    assert!(files.contains(&"pkg/mod_a.py".to_owned()), "{files:?}");
+    assert!(files.contains(&"pkg/mod_b.py".to_owned()), "{files:?}");
+
+    // Phase 3: 0-test append (`-m nonexistent`) preserves existing combined coverage and evaluates `--cov-report=none`.
+    let p3 = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        markers: Some("nonexistent_marker".to_owned()),
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_append: true,
+        cov_out: Some(combined.clone()),
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec!["none".to_owned()],
+        cov_fail_under: Some(95.0),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("phase 3");
+    assert_eq!(p3.exit_code, 0, "{p3:?}");
+    assert!(p3.coverage_file.is_some());
+    assert!(p3.coverage_term_report.is_none());
+}

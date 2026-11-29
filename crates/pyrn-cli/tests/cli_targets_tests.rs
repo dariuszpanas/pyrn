@@ -538,3 +538,153 @@ fn cli_non_tty_plain_json_ndjson_emit_zero_progress_escapes() {
         }
     }
 }
+
+#[test]
+fn cli_cov_alias_no_cov_append_report_none_and_coverage_file_env() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping CLI coverage parity test: no Python with pytest found");
+        return;
+    };
+    let check = Command::new(&python)
+        .args(["-c", "import coverage"])
+        .status();
+    if !check.is_ok_and(|s| s.success()) {
+        eprintln!("skipping CLI coverage parity test: coverage unavailable");
+        return;
+    }
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let pkg = repo.path().join("pkg");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+    fs::write(pkg.join("a.py"), "def fa():\n    return 1\n").unwrap();
+    fs::write(pkg.join("b.py"), "def fb():\n    return 2\n").unwrap();
+    fs::write(
+        tests_dir.join("test_a.py"),
+        "from pkg.a import fa\ndef test_fa():\n    assert fa() == 1\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_b.py"),
+        "from pkg.b import fb\ndef test_fb():\n    assert fb() == 2\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+    let cov_env_path = cache.path().join("env.coverage");
+
+    // 1. Ambient `COVERAGE_FILE` MUST NOT enable coverage on a plain non-coverage run.
+    let plain_run = Command::new(bin)
+        .env("COVERAGE_FILE", &cov_env_path)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "tests/test_a.py",
+        ])
+        .output()
+        .expect("plain run");
+    assert_eq!(plain_run.status.code(), Some(0), "{plain_run:?}");
+    assert!(
+        !cov_env_path.exists(),
+        "COVERAGE_FILE must not trigger coverage when no --cov* flag is passed"
+    );
+
+    // 2. `--cov=pkg --cov-report= --cov-fail-under=0` honors `COVERAGE_FILE` and suppresses term output.
+    let phase1 = Command::new(bin)
+        .env("COVERAGE_FILE", &cov_env_path)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--cov=pkg",
+            "--cov-report=",
+            "--cov-fail-under=0",
+            "tests/test_a.py",
+        ])
+        .output()
+        .expect("phase1");
+    assert_eq!(phase1.status.code(), Some(0), "{phase1:?}");
+    assert!(
+        cov_env_path.is_file(),
+        "expected merged coverage data at COVERAGE_FILE"
+    );
+    let p1_out = String::from_utf8_lossy(&phase1.stdout);
+    assert!(
+        !p1_out.contains("Coverage Report"),
+        "expected --cov-report= to suppress Coverage Report heading:\n{p1_out}"
+    );
+
+    // 3. Phase 2 with `--cov=pkg --cov-append --cov-report=term --cov-fail-under=95` combines into COVERAGE_FILE and passes.
+    let phase2 = Command::new(bin)
+        .env("COVERAGE_FILE", &cov_env_path)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--cov=pkg",
+            "--cov-append",
+            "--cov-report=term",
+            "--cov-fail-under=95",
+            "tests/test_b.py",
+        ])
+        .output()
+        .expect("phase2");
+    assert_eq!(phase2.status.code(), Some(0), "{phase2:?}");
+    let p2_out = String::from_utf8_lossy(&phase2.stdout);
+    assert!(
+        p2_out.contains("a.py") && p2_out.contains("b.py"),
+        "{p2_out}"
+    );
+
+    // 4. `--no-cov` overrides `--cov=pkg` and writes no coverage output.
+    let nocov_path = cache.path().join("nocov.coverage");
+    let nocov = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--cov=pkg",
+            "--cov-out",
+            nocov_path.to_str().unwrap(),
+            "--no-cov",
+            "tests/test_a.py",
+        ])
+        .output()
+        .expect("nocov");
+    assert_eq!(nocov.status.code(), Some(0), "{nocov:?}");
+    assert!(!nocov_path.exists());
+}
