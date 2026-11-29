@@ -126,6 +126,10 @@ pub struct ParsedPyFile {
     pub uses_django_settings: bool,
     pub uses_django_tasks: bool,
     pub uses_source_introspection: bool,
+    /// True when the file may execute other files dynamically (subprocess, runpy, exec, etc.),
+    /// keeping `RepoAssetLiteral`/`RepoAssetDirPrefix` edges transitively expanded.
+    #[serde(default)]
+    pub uses_dynamic_file_exec: bool,
     pub module_taint_reasons: Vec<String>,
 }
 
@@ -400,6 +404,7 @@ pub fn parse_python_file(
         uses_django_settings: false,
         uses_django_tasks: false,
         uses_source_introspection: false,
+        uses_dynamic_file_exec: false,
     };
 
     for stmt in &suite {
@@ -468,6 +473,7 @@ pub fn parse_python_file(
         uses_django_settings: ctx.uses_django_settings,
         uses_django_tasks: ctx.uses_django_tasks,
         uses_source_introspection: ctx.uses_source_introspection,
+        uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
         module_taint_reasons: mod_taints,
     }
 }
@@ -1231,6 +1237,7 @@ fn fallback_parsed(
             || source.contains("django.conf"),
         uses_django_tasks: source.contains("django.tasks") || source.contains("task_backends"),
         uses_source_introspection: true,
+        uses_dynamic_file_exec: true,
         module_taint_reasons: vec!["parse_fallback".to_string()],
     }
 }
@@ -1256,6 +1263,7 @@ struct ExtractCtx<'a> {
     uses_django_settings: bool,
     uses_django_tasks: bool,
     uses_source_introspection: bool,
+    uses_dynamic_file_exec: bool,
 }
 
 impl ExtractCtx<'_> {
@@ -1743,15 +1751,27 @@ impl ExtractCtx<'_> {
             }
             Stmt::If(i) => {
                 self.visit_expr(&i.test, taints);
-                for s in &i.body {
-                    self.visit_stmt_deep(
-                        s,
-                        is_local,
-                        is_cache_reset_only,
-                        in_fixture_scope_filtered,
-                        enclosing_symbol,
-                        taints,
-                    );
+                // `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` never executes at runtime;
+                // skipping its `body` avoids spurious static import edges (e.g. package
+                // `__init__.py` type-only re-exports) while still visiting any runtime `else`.
+                let is_type_checking = matches!(
+                    i.test.as_ref(),
+                    Expr::Name(n) if n.id.as_str() == "TYPE_CHECKING"
+                ) || matches!(
+                    i.test.as_ref(),
+                    Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING"
+                );
+                if !is_type_checking {
+                    for s in &i.body {
+                        self.visit_stmt_deep(
+                            s,
+                            is_local,
+                            is_cache_reset_only,
+                            in_fixture_scope_filtered,
+                            enclosing_symbol,
+                            taints,
+                        );
+                    }
                 }
                 for s in &i.orelse {
                     self.visit_stmt_deep(
@@ -1992,10 +2012,42 @@ impl ExtractCtx<'_> {
                     || callee == "subprocess.check_output"
                     || callee == "subprocess.check_call"
                 {
+                    self.uses_dynamic_file_exec = true;
                     let tag = format!("call:{callee}");
                     if !taints.contains(&tag) {
                         taints.push(tag);
                     }
+                }
+                if callee == "subprocess.call"
+                    || callee == "Popen"
+                    || callee.ends_with(".Popen")
+                    || callee == "os.system"
+                    || callee == "os.popen"
+                    || callee.starts_with("os.exec")
+                    || callee.starts_with("os.spawn")
+                    || callee == "pty.spawn"
+                    || callee == "run_path"
+                    || callee.ends_with(".run_path")
+                    || callee == "run_module"
+                    || callee.ends_with(".run_module")
+                    || callee == "spec_from_file_location"
+                    || callee.ends_with(".spec_from_file_location")
+                    || callee == "SourceFileLoader"
+                    || callee.ends_with(".SourceFileLoader")
+                    || callee == "pytest.main"
+                    || callee.ends_with(".runpytest")
+                    || callee.ends_with(".runpytest_subprocess")
+                    || callee.ends_with(".runpytest_inprocess")
+                    || callee.ends_with(".runpython")
+                    || callee == "exec"
+                    || callee == "eval"
+                    || callee == "compile"
+                    || callee == "create_subprocess_exec"
+                    || callee.ends_with(".create_subprocess_exec")
+                    || callee == "create_subprocess_shell"
+                    || callee.ends_with(".create_subprocess_shell")
+                {
+                    self.uses_dynamic_file_exec = true;
                 }
                 if callee == "ray.init" || callee == "init_local_ray" {
                     let tag = format!("call:{callee}");
@@ -2035,11 +2087,27 @@ impl ExtractCtx<'_> {
                     }
                 }
 
+                let is_logger_name_call = callee == "getLogger"
+                    || callee.ends_with(".getLogger")
+                    || callee == "get_logger"
+                    || callee.ends_with(".get_logger");
                 self.visit_expr(&call.func, taints);
-                for arg in &call.args {
+                for (idx, arg) in call.args.iter().enumerate() {
+                    if is_logger_name_call
+                        && idx == 0
+                        && matches!(arg, Expr::Constant(c) if matches!(c.value, Constant::Str(_)))
+                    {
+                        continue;
+                    }
                     self.visit_expr(arg, taints);
                 }
                 for kw in &call.keywords {
+                    if is_logger_name_call
+                        && kw.arg.as_deref() == Some("name")
+                        && matches!(&kw.value, Expr::Constant(c) if matches!(c.value, Constant::Str(_)))
+                    {
+                        continue;
+                    }
                     self.visit_expr(&kw.value, taints);
                 }
             }
@@ -2222,6 +2290,13 @@ impl ExtractCtx<'_> {
             if m.starts_with("django.db.migrations") {
                 self.uses_migration_executor = true;
                 self.uses_django_db_module = true;
+            }
+            if m == "subprocess"
+                || m.starts_with("subprocess.")
+                || m == "runpy"
+                || m.starts_with("runpy.")
+            {
+                self.uses_dynamic_file_exec = true;
             }
         };
         if let Some(m) = module {

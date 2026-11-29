@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pyrn_core::{
-    CacheSafety, ChangedSymbols, CompactReceipt, ConfidenceTier, CrashCapsule,
+    CacheSafety, ChangedFileSpec, ChangedSymbols, CompactReceipt, ConfidenceTier, CrashCapsule,
     DEFAULT_METRICS_PREFIX, DependencyGraph, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex,
     ExecVerdict, GraphConfig, InMemoryTree, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES,
     PlanOptions, PyrnConfig, SlotRole, diff_python_symbols, parse_python_file, plan_python_tests,
@@ -1612,5 +1612,240 @@ source_roots = ["./src/", "libs\\extra", "sample_app", "tools", "src"]
             "tests/test_tools_pkg.py".to_owned(),
             "tests/test_tools_short.py".to_owned(),
         ])
+    );
+}
+
+#[test]
+fn non_exec_asset_literal_is_non_transitive_while_subprocess_caller_stays_transitive() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/app/__init__.py", b"".to_vec());
+    base.insert(
+        "src/app/worker.py",
+        b"def run_job():\n    return 1\n".to_vec(),
+    );
+    base.insert(
+        "scripts/cli_probe.py",
+        b"from app.worker import run_job\nif __name__ == '__main__':\n    print(run_job())\n"
+            .to_vec(),
+    );
+    // `conftest.py` compares a test filename literal for ordering (non-executing!).
+    base.insert(
+        "tests/conftest.py",
+        b"SPECIAL = 'tests/test_worker.py'\ndef is_special(p):\n    return p == SPECIAL\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_worker.py",
+        b"from app.worker import run_job\ndef test_worker():\n    assert run_job() == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_plain():\n    assert 1 + 1 == 2\n".to_vec(),
+    );
+    // Subprocess caller executing `scripts/cli_probe.py` MUST stay transitively impacted.
+    base.insert(
+        "tests/test_cli_subprocess.py",
+        b"import subprocess, sys\ndef test_cli():\n    subprocess.run([sys.executable, 'scripts/cli_probe.py'], check=True)\n"
+            .to_vec(),
+    );
+
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let keys_base: BTreeMap<String, String> = g_base
+        .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid, r.cache_key))
+        .collect();
+
+    // 1. Editing `src/app/worker.py` must select `test_worker.py` AND `test_cli_subprocess.py`,
+    //    while NOT fanning out through `tests/conftest.py`'s string literal to `test_unrelated.py`!
+    let mut edit_worker = base.clone();
+    edit_worker.insert(
+        "src/app/worker.py",
+        b"def run_job():\n    return 2\n".to_vec(),
+    );
+    let plan_worker = plan_python_tests(Some(&base), &edit_worker, None, &PlanOptions::default());
+    assert_eq!(
+        plan_worker.selected_files,
+        vec![
+            "tests/test_cli_subprocess.py".to_owned(),
+            "tests/test_worker.py".to_owned(),
+        ],
+        "non-exec conftest string literal must not fan out to unrelated tests, while subprocess caller stays transitive"
+    );
+
+    // Cache-key duality: `test_unrelated.py`'s key stays identical while `test_worker.py` & `test_cli_subprocess.py` change!
+    let g_worker = DependencyGraph::build(&edit_worker, None, GraphConfig::default());
+    let keys_worker: BTreeMap<String, String> = g_worker
+        .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid, r.cache_key))
+        .collect();
+    assert_eq!(
+        keys_base["tests/test_unrelated.py::test_plain"],
+        keys_worker["tests/test_unrelated.py::test_plain"]
+    );
+    assert_ne!(
+        keys_base["tests/test_worker.py::test_worker"],
+        keys_worker["tests/test_worker.py::test_worker"]
+    );
+
+    // 2. Direct edit to `tests/test_worker.py` MUST still hit `conftest.py` (depth == 0 direct asset ref).
+    let direct_impact = g_base.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("tests/test_worker.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let direct_files: BTreeSet<String> = direct_impact
+        .impacted
+        .iter()
+        .map(|f| f.test_file.clone())
+        .collect();
+    assert!(
+        direct_files.contains("tests/test_unrelated.py"),
+        "direct edit to asset-referenced file must still reach non-exec caller: {direct_files:?}"
+    );
+}
+
+#[test]
+fn type_checking_and_pep562_lazy_init_imports_do_not_fan_out_across_package_init() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"pkgdemo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert(
+        "src/pkg/__init__.py",
+        b"from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from pkg.heavy import HeavyBackend\nelse:\n    from pkg.boot import BOOT_FLAG\n\ndef __getattr__(name):\n    if name == 'HeavyBackend':\n        from pkg import heavy\n        return heavy.HeavyBackend\n    raise AttributeError(name)\n"
+            .to_vec(),
+    );
+    base.insert("src/pkg/boot.py", b"BOOT_FLAG = 1\n".to_vec());
+    base.insert(
+        "src/pkg/heavy.py",
+        b"class HeavyBackend:\n    val = 1\n".to_vec(),
+    );
+    base.insert(
+        "src/pkg/light.py",
+        b"def add(a, b):\n    return a + b\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_light.py",
+        b"from pkg.light import add\ndef test_add():\n    assert add(1, 2) == 3\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_heavy_via_init.py",
+        b"from pkg import HeavyBackend\ndef test_heavy():\n    assert HeavyBackend.val == 1\n"
+            .to_vec(),
+    );
+
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let keys_base: BTreeMap<String, String> = g_base
+        .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid, r.cache_key))
+        .collect();
+
+    // Whole-file edit to `src/pkg/heavy.py`: must select `test_heavy_via_init.py` (which accesses
+    // `HeavyBackend` dynamically via `__getattr__`), while pruning `test_light.py` (which only
+    // hits `pkg/__init__.py` via `PackageInit`/`PreambleOnly`).
+    let heavy_impact = g_base.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("src/pkg/heavy.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let heavy_files: BTreeSet<String> = heavy_impact
+        .impacted
+        .iter()
+        .map(|f| f.test_file.clone())
+        .collect();
+    assert_eq!(
+        heavy_files,
+        BTreeSet::from(["tests/test_heavy_via_init.py".to_owned()]),
+        "TYPE_CHECKING + PEP 562 __getattr__ lazy import must not fan out to sibling pkg.light tests"
+    );
+
+    // Duality check: editing `heavy.py` keeps `test_light.py`'s CAS cache key identical!
+    let mut edit_heavy = base.clone();
+    edit_heavy.insert(
+        "src/pkg/heavy.py",
+        b"class HeavyBackend:\n    val = 2\n".to_vec(),
+    );
+    let g_heavy = DependencyGraph::build(&edit_heavy, None, GraphConfig::default());
+    let keys_heavy: BTreeMap<String, String> = g_heavy
+        .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid, r.cache_key))
+        .collect();
+    assert_eq!(
+        keys_base["tests/test_light.py::test_add"],
+        keys_heavy["tests/test_light.py::test_add"]
+    );
+
+    // Soundness check: the runtime `else:` branch of `if TYPE_CHECKING:` (`pkg.boot`) DOES run at
+    // import time, so editing `pkg/boot.py` MUST still impact BOTH `test_light.py` and `test_heavy_via_init.py`!
+    let boot_impact = g_base.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("src/pkg/boot.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let boot_files: BTreeSet<String> = boot_impact
+        .impacted
+        .iter()
+        .map(|f| f.test_file.clone())
+        .collect();
+    assert_eq!(
+        boot_files,
+        BTreeSet::from([
+            "tests/test_heavy_via_init.py".to_owned(),
+            "tests/test_light.py".to_owned(),
+        ]),
+        "runtime else branch of if TYPE_CHECKING must remain an active PackageInit dependency"
+    );
+}
+
+#[test]
+fn logger_channel_names_do_not_create_false_string_module_ref_hubs() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"logdemo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    tree.insert("src/pkg/__init__.py", b"VALUE = 1\n".to_vec());
+    tree.insert(
+        "src/pkg/worker/__init__.py",
+        b"def work():\n    return 1\n".to_vec(),
+    );
+    tree.insert(
+        "src/pkg/logutil.py",
+        b"import logging\ndef get_logger(name):\n    return logging.getLogger(name)\ndef get_worker_logger():\n    return get_logger('pkg.worker')\ndef get_named_logger():\n    return logging.getLogger(name='pkg.task')\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_log_only.py",
+        b"from pkg.logutil import get_logger\ndef test_log():\n    assert get_logger('x') is not None\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_dynamic_import.py",
+        b"import importlib\ndef test_dyn():\n    assert importlib.import_module('pkg.worker').work() == 1\n"
+            .to_vec(),
+    );
+
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+    let impact = graph.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("src/pkg/worker/__init__.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let files: BTreeSet<String> = impact
+        .impacted
+        .iter()
+        .map(|f| f.test_file.clone())
+        .collect();
+    assert_eq!(
+        files,
+        BTreeSet::from(["tests/test_dynamic_import.py".to_owned()]),
+        "get_logger('pkg.worker') must not create a false StringModuleRef edge while importlib.import_module('pkg.worker') still does"
     );
 }
