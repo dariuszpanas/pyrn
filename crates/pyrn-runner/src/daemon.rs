@@ -28,7 +28,8 @@ use crate::resources::detect_worker_budget;
 use crate::scheduler::{AffinityWorkQueue, LastFailedStore, TimingHistory};
 use crate::supervisor::{
     LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports, empty_report, execute_on_pool,
-    find_conftest_seed_dir, spawn_worker, spawn_worker_pool,
+    find_conftest_seed_dir, prefilter_discovered_files_for_markers, spawn_worker,
+    spawn_worker_pool,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
@@ -435,8 +436,15 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 let priority_files = (failed_first && !last_failed_store.is_empty())
                     .then(|| last_failed_store.failed_files());
 
-                let (files, nodeid_filters_by_file) = resolved_targets
+                let (mut files, nodeid_filters_by_file) = resolved_targets
                     .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
+                prefilter_discovered_files_for_markers(
+                    &cfg.project_root,
+                    &effective_pyrn_cfg,
+                    markers.as_deref(),
+                    &cfg.extra_pytest_args,
+                    &mut files,
+                );
                 let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
                 if files.is_empty() {

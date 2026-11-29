@@ -29,6 +29,10 @@ use crate::scheduler::{
 };
 use anyhow::{Context, Result, anyhow};
 use pyrn_core::config::PyrnConfig;
+use pyrn_core::{
+    DependencyGraph, GraphConfig, InMemoryTree, normalize_rel_path,
+    parse_required_positive_marker_clauses,
+};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -548,6 +552,38 @@ pub async fn kill_process_tree(pid: u32, child: &mut Child) {
     }
 }
 
+/// Fail-closed static marker pre-filter for cold and warm-daemon runs.
+///
+/// Only loads/parses the repository graph when `markers` requires at least one unconditional
+/// positive marker clause (e.g. `-m postgresql` or `-m "real_ray and not live_cluster"`).
+pub(crate) fn prefilter_discovered_files_for_markers(
+    project_root: &Path,
+    pyrn_cfg: &PyrnConfig,
+    markers: Option<&str>,
+    extra_pytest_args: &[String],
+    files: &mut Vec<DiscoveredFile>,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let Some(expr) = markers else {
+        return;
+    };
+    if parse_required_positive_marker_clauses(expr).is_none_or(|clauses| clauses.is_empty()) {
+        return;
+    }
+    let Ok(tree) = InMemoryTree::load_from_fs(project_root) else {
+        return;
+    };
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::from_project(pyrn_cfg.clone()));
+    let candidates: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
+    if let Some(kept) =
+        graph.prefilter_files_for_marker_expr(&tree, &candidates, expr, extra_pytest_args)
+    {
+        files.retain(|f| kept.contains(&normalize_rel_path(&f.rel_path)));
+    }
+}
+
 /// Execute a cold one-shot test run (spawns fresh isolated pool, executes, shuts down cleanly).
 pub async fn execute_cold_run(cfg: &RunConfig) -> Result<RunReport> {
     execute_cold_run_with_exclusions(cfg, None).await
@@ -557,6 +593,14 @@ pub async fn execute_cold_run(cfg: &RunConfig) -> Result<RunReport> {
 pub async fn execute_cold_run_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<RunReport> {
+    execute_cold_run_with_options(cfg, exclude_nodeids_by_file, false).await
+}
+
+pub(crate) async fn execute_cold_run_with_options(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    skip_marker_prefilter: bool,
 ) -> Result<RunReport> {
     let t_start = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
@@ -615,8 +659,17 @@ pub async fn execute_cold_run_with_exclusions(
     let priority_files = (cfg.failed_first && !last_failed_store.is_empty())
         .then(|| last_failed_store.failed_files());
 
-    let (files, nodeid_filters_by_file) = resolved_targets
+    let (mut files, nodeid_filters_by_file) = resolved_targets
         .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
+    if !skip_marker_prefilter {
+        prefilter_discovered_files_for_markers(
+            &cfg.project_root,
+            &pyrn_cfg,
+            cfg.markers.as_deref(),
+            &cfg.extra_pytest_args,
+            &mut files,
+        );
+    }
     let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
     if files.is_empty() {
@@ -703,13 +756,23 @@ pub async fn execute_cold_run_with_exclusions(
     }
 
     // Re-resolve budget with exact scheduled unit cap so we never spawn idle interpreters.
-    let budget = detect_worker_budget(Some(&cfg.project_root), cfg.workers, Some(total_units));
-    let effective_workers = budget.selected_workers;
+    let parallel_units = herm_units + sqlite_units;
+    let budget = detect_worker_budget(
+        Some(&cfg.project_root),
+        cfg.workers,
+        Some(parallel_units.max(usize::from(has_serial))),
+    );
+    let effective_parallel_workers = if parallel_units == 0 {
+        0
+    } else {
+        detect_worker_budget(Some(&cfg.project_root), cfg.workers, Some(parallel_units))
+            .selected_workers
+    };
 
     let (herm_w, sqlite_w) = plan_worker_split(
         &files,
         &history,
-        effective_workers,
+        effective_parallel_workers,
         herm_units,
         sqlite_units,
     );
@@ -723,6 +786,9 @@ pub async fn execute_cold_run_with_exclusions(
     }
     if has_serial {
         lanes.push(ResourceLane::SerialExternal);
+    }
+    if lanes.is_empty() {
+        lanes.push(ResourceLane::Hermetic);
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;

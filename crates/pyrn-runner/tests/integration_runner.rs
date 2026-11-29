@@ -3529,3 +3529,121 @@ async fn full_and_transitive_runs_dual_seed_lower_tiers_one_way() {
     );
     assert_eq!(full_after_trans.report.passed, 1);
 }
+
+#[tokio::test]
+async fn static_marker_prefilter_and_serial_only_single_worker() {
+    use pyrn_runner::ResourceLane;
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\n  \"postgresql: serial pg\",\n  \"tooling: dynamic conftest marker\",\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/conftest.py"),
+        "import pytest\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if 'test_tool_target.py' in item.nodeid:\n            item.add_marker(pytest.mark.tooling)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/pg_helpers.py"),
+        "import pytest\n\n@pytest.mark.postgresql\nclass PgBase:\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_pg_direct.py"),
+        "import pytest\n\n@pytest.mark.postgresql\ndef test_pg_one():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_pg_sub.py"),
+        "from tests.pg_helpers import PgBase\n\nclass TestPgSub(PgBase):\n    def test_pg_two(self):\n        assert True\n",
+    )
+    .unwrap();
+    // Module-level RuntimeError guarantees pytest will fail if this unrelated file is collected!
+    fs::write(
+        repo.path().join("tests/test_unrelated_boom.py"),
+        "raise RuntimeError('unrelated file must be pre-filtered out before collection')\n\ndef test_never():\n    assert True\n",
+    )
+    .unwrap();
+
+    // 1. Cold `-m postgresql` run skips `test_unrelated_boom.py` before pytest collection AND
+    //    spawns strictly 1 worker (the single SerialExternal worker, zero idle Hermetic workers)!
+    let cold_pg = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        markers: Some("postgresql".to_owned()),
+        workers: Some(4),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold pg run");
+    assert_eq!(cold_pg.exit_code, 0, "{cold_pg:?}");
+    assert_eq!(cold_pg.passed, 2);
+    assert_eq!(
+        cold_pg.workers_requested, 1,
+        "serial-only run must spawn strictly 1 SerialExternal worker, got {:?}",
+        cold_pg.worker_stats
+    );
+    assert_eq!(cold_pg.worker_stats.len(), 1);
+    assert_eq!(
+        cold_pg.worker_stats[0].lane,
+        ResourceLane::SerialExternal.as_str()
+    );
+
+    // 2. Unified `--cache -m postgresql` run also skips `test_unrelated_boom.py` and runs cleanly.
+    let unified_pg = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            markers: Some("postgresql".to_owned()),
+            workers: Some(4),
+            role: SlotRole::Verify,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("unified pg run");
+    assert_eq!(unified_pg.report.exit_code, 0, "{:?}", unified_pg.report);
+    assert_eq!(unified_pg.report.passed, 2);
+    assert_eq!(unified_pg.report.workers_requested, 1);
+
+    // 3. Fail-closed check for conftest-added `-m tooling`: remove boom file, add plain file
+    //    without static `@pytest.mark.tooling`, and verify `-m tooling` collects and runs it!
+    fs::remove_file(repo.path().join("tests/test_unrelated_boom.py")).unwrap();
+    fs::write(
+        repo.path().join("tests/test_tool_target.py"),
+        "def test_tool():\n    assert True\n",
+    )
+    .unwrap();
+    let cold_tooling = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python,
+        markers: Some("tooling".to_owned()),
+        workers: Some(2),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold tooling run");
+    assert_eq!(cold_tooling.exit_code, 0, "{cold_tooling:?}");
+    assert_eq!(
+        cold_tooling.passed, 1,
+        "conftest-attached `tooling` marker must fail closed and execute test_tool_target.py"
+    );
+}

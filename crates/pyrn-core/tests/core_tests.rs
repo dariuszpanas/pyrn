@@ -1849,3 +1849,203 @@ fn logger_channel_names_do_not_create_false_string_module_ref_hubs() {
         "get_logger('pkg.worker') must not create a false StringModuleRef edge while importlib.import_module('pkg.worker') still does"
     );
 }
+
+#[test]
+fn marker_expression_cnf_and_fail_closed_prefilter() {
+    use pyrn_core::parse_required_positive_marker_clauses;
+
+    let c =
+        |slice: &[&str]| -> BTreeSet<String> { slice.iter().map(|s| (*s).to_owned()).collect() };
+
+    assert_eq!(
+        parse_required_positive_marker_clauses("postgresql"),
+        Some(vec![c(&["postgresql"])])
+    );
+    assert_eq!(
+        parse_required_positive_marker_clauses("real_ray and not live_cluster"),
+        Some(vec![c(&["real_ray"])])
+    );
+    assert_eq!(
+        parse_required_positive_marker_clauses("postgresql or real_ray"),
+        Some(vec![c(&["postgresql", "real_ray"])])
+    );
+    assert_eq!(
+        parse_required_positive_marker_clauses(
+            "(postgresql and unit) or (postgresql and integration)"
+        ),
+        Some(vec![c(&["postgresql"]), c(&["integration", "unit"])])
+    );
+    assert_eq!(
+        parse_required_positive_marker_clauses(
+            "not live_cluster and (not postgresql or sqlite_compatible)"
+        ),
+        Some(vec![])
+    );
+    assert_eq!(
+        parse_required_positive_marker_clauses("postgresql(version='16') and not slow"),
+        Some(vec![c(&["postgresql"])])
+    );
+    assert_eq!(
+        parse_required_positive_marker_clauses("postgresql and"),
+        None
+    );
+    assert_eq!(parse_required_positive_marker_clauses("(postgresql"), None);
+
+    // Build a realistic repo with `conftest.py` adding `tooling` dynamically via `add_marker`,
+    // plus direct, aliased, `pytestmark`, helper-inherited, dynamic-mark, and unrelated test files.
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"mdemo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\naddopts = \"-v --tb=short\"\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/conftest.py",
+        b"import pytest\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if 'tool' in item.nodeid:\n            item.add_marker(pytest.mark.tooling)\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/pg_helpers.py",
+        b"import pytest\n\n@pytest.mark.postgresql\nclass PgBase:\n    pass\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_pg_direct.py",
+        b"import pytest\n\n@pytest.mark.postgresql\ndef test_pg():\n    assert True\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_pg_alias.py",
+        b"from pytest import mark as mk\n\n@mk.postgresql\ndef test_pg_alias():\n    assert True\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_pg_inherited.py",
+        b"from tests.pg_helpers import PgBase\n\nclass TestChild(PgBase):\n    def test_child(self):\n        assert True\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_dynamic_getattr.py",
+        b"import pytest\n\ndef _m():\n    return getattr(pytest.mark, 'post' + 'gresql')\n\ndef test_dyn():\n    assert _m() is not None\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_plain_unit.py",
+        b"def test_unit():\n    assert 1 + 1 == 2\n".to_vec(),
+    );
+
+    let candidates = vec![
+        "tests/test_pg_direct.py".to_owned(),
+        "tests/test_pg_alias.py".to_owned(),
+        "tests/test_pg_inherited.py".to_owned(),
+        "tests/test_dynamic_getattr.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+
+    // 1. `-m postgresql` keeps direct, aliased, helper-inherited, AND dynamic `getattr(pytest.mark, ...)`,
+    //    while dropping `test_plain_unit.py`!
+    let kept_pg = graph
+        .prefilter_files_for_marker_expr(&tree, &candidates, "postgresql", &[])
+        .expect("postgresql should pre-filter safely");
+    assert_eq!(
+        kept_pg,
+        BTreeSet::from([
+            "tests/test_pg_direct.py".to_owned(),
+            "tests/test_pg_alias.py".to_owned(),
+            "tests/test_pg_inherited.py".to_owned(),
+            "tests/test_dynamic_getattr.py".to_owned(),
+        ])
+    );
+
+    // 2. `-m tooling` MUST fail closed (`None`) because `tests/conftest.py` calls `item.add_marker(pytest.mark.tooling)`.
+    assert_eq!(
+        graph.prefilter_files_for_marker_expr(&tree, &candidates, "tooling", &[]),
+        None,
+        "conftest.py add_marker(pytest.mark.tooling) must fail closed for -m tooling"
+    );
+
+    // 3. Unbounded dynamic `item.add_marker(var)` in `conftest.py` fails closed for ALL markers!
+    let mut dyn_conftest = tree.clone();
+    dyn_conftest.insert(
+        "tests/conftest.py",
+        b"def pytest_collection_modifyitems(items):\n    for item in items:\n        m = 'postgresql'\n        item.add_marker(m)\n"
+            .to_vec(),
+    );
+    let dyn_graph = DependencyGraph::build(&dyn_conftest, None, GraphConfig::default());
+    assert_eq!(
+        dyn_graph.prefilter_files_for_marker_expr(&dyn_conftest, &candidates, "postgresql", &[]),
+        None,
+        "non-literal add_marker(var) in conftest.py must fail closed for all markers"
+    );
+
+    // 4. Local `pytest11` entry point in `pyproject.toml` fails closed!
+    let mut plugin_tree = tree.clone();
+    plugin_tree.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"mdemo\"\n[project.entry-points.pytest11]\nmyplug = \"pkg.plugin\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    let plugin_graph = DependencyGraph::build(&plugin_tree, None, GraphConfig::default());
+    assert_eq!(
+        plugin_graph.prefilter_files_for_marker_expr(&plugin_tree, &candidates, "postgresql", &[]),
+        None,
+        "pytest11 entry points must fail closed"
+    );
+
+    // 5. `asyncio_mode = "auto"` fails closed for `-m asyncio` while still pre-filtering `-m postgresql`.
+    let mut async_tree = tree.clone();
+    async_tree.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"mdemo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nasyncio_mode = \"auto\"\n"
+            .to_vec(),
+    );
+    let async_graph = DependencyGraph::build(&async_tree, None, GraphConfig::default());
+    assert_eq!(
+        async_graph.prefilter_files_for_marker_expr(&async_tree, &candidates, "asyncio", &[]),
+        None
+    );
+    assert!(
+        async_graph
+            .prefilter_files_for_marker_expr(&async_tree, &candidates, "postgresql", &[])
+            .is_some()
+    );
+
+    // 6. Unrelated production helper `def add_marker(v):` does not falsely fail closed, while
+    //    escaping `fn = item.add_marker` in `conftest.py` DOES fail closed!
+    let mut prod_helper_tree = tree.clone();
+    prod_helper_tree.insert(
+        "src/prod_util.py",
+        b"def collect_errors():\n    seen = set()\n    def add_marker(v):\n        seen.add(v)\n    add_marker('x')\n    return seen\n"
+            .to_vec(),
+    );
+    prod_helper_tree.insert(
+        "tests/conftest.py",
+        b"import pytest\nfrom src.prod_util import collect_errors\n\ndef pytest_collection_modifyitems(items):\n    _ = collect_errors()\n    for item in items:\n        if 'tool' in item.nodeid:\n            item.add_marker(pytest.mark.tooling)\n"
+            .to_vec(),
+    );
+    let prod_graph = DependencyGraph::build(&prod_helper_tree, None, GraphConfig::default());
+    assert!(
+        prod_graph
+            .prefilter_files_for_marker_expr(&prod_helper_tree, &candidates, "postgresql", &[])
+            .is_some(),
+        "unrelated local `def add_marker` in non-pytest helper must not force fail-closed"
+    );
+
+    let mut escaped_method_tree = tree.clone();
+    escaped_method_tree.insert(
+        "tests/conftest.py",
+        b"def pytest_collection_modifyitems(items):\n    for item in items:\n        fn = item.add_marker\n        fn('postgresql')\n"
+            .to_vec(),
+    );
+    let escaped_graph = DependencyGraph::build(&escaped_method_tree, None, GraphConfig::default());
+    assert_eq!(
+        escaped_graph.prefilter_files_for_marker_expr(
+            &escaped_method_tree,
+            &candidates,
+            "postgresql",
+            &[]
+        ),
+        None,
+        "escaping `item.add_marker` method reference must fail closed"
+    );
+}

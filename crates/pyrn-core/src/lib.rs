@@ -17,6 +17,7 @@ pub mod config;
 pub mod dynamic;
 pub mod graph;
 pub mod key;
+pub mod markers;
 pub mod parser;
 pub mod policy;
 pub mod receipt;
@@ -38,6 +39,7 @@ pub use graph::{
     ImpactResult, ImpactedTestFile, SymbolFilter,
 };
 pub use key::TestCacheKeyRecord;
+pub use markers::parse_required_positive_marker_clauses;
 pub use parser::{
     ChangedSymbols, FixtureDef, ImportRef, ParsedPyFile, SymbolDef, SymbolKind, TestNode,
     diff_python_symbols, parse_python_file,

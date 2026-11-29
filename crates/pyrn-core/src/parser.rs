@@ -130,6 +130,18 @@ pub struct ParsedPyFile {
     /// keeping `RepoAssetLiteral`/`RepoAssetDirPrefix` edges transitively expanded.
     #[serde(default)]
     pub uses_dynamic_file_exec: bool,
+    /// Marker names referenced statically in this file (`pytest.mark.<M>`, `mark.<M>`,
+    /// `pytest.Mark("<M>")`, or literal `add_marker(...)`).
+    #[serde(default)]
+    pub static_markers: BTreeSet<String>,
+    /// Literal marker names passed to `*.add_marker(...)` in this file.
+    #[serde(default)]
+    pub dynamic_added_markers: BTreeSet<String>,
+    /// True when this file may construct or attach pytest markers dynamically (e.g. non-literal
+    /// `add_marker(var)`, escaped `pytest.mark` / `getattr(pytest.mark, ...)`, `own_markers` /
+    /// `keywords` mutation, dynamic `pytest_plugins`, `from pytest import *`, or `parse_fallback`).
+    #[serde(default)]
+    pub uses_dynamic_markers: bool,
     pub module_taint_reasons: Vec<String>,
 }
 
@@ -383,6 +395,9 @@ pub fn parse_python_file(
     let ast_hash = compute_suite_ast_hash(&suite);
     let (module_preamble_hash, symbols, preamble_referenced_names) = extract_symbol_table(&suite);
 
+    let mut pytest_aliases = BTreeSet::new();
+    pytest_aliases.insert("pytest".to_owned());
+
     let mut ctx = ExtractCtx {
         rel_path: rel_path.to_string(),
         config,
@@ -396,6 +411,8 @@ pub fn parse_python_file(
         asset_path_refs: BTreeSet::new(),
         env_vars_read: BTreeSet::new(),
         module_markers: BTreeSet::new(),
+        static_markers: BTreeSet::new(),
+        dynamic_added_markers: BTreeSet::new(),
         module_taint_reasons: BTreeSet::new(),
         uses_django_db_module: false,
         uses_migration_executor: false,
@@ -405,6 +422,11 @@ pub fn parse_python_file(
         uses_django_tasks: false,
         uses_source_introspection: false,
         uses_dynamic_file_exec: false,
+        uses_dynamic_markers: false,
+        imports_pytest: false,
+        has_pytest_hook: false,
+        pytest_aliases,
+        pytest_mark_aliases: BTreeSet::new(),
     };
 
     for stmt in &suite {
@@ -474,6 +496,9 @@ pub fn parse_python_file(
         uses_django_tasks: ctx.uses_django_tasks,
         uses_source_introspection: ctx.uses_source_introspection,
         uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
+        static_markers: ctx.static_markers,
+        dynamic_added_markers: ctx.dynamic_added_markers,
+        uses_dynamic_markers: ctx.uses_dynamic_markers,
         module_taint_reasons: mod_taints,
     }
 }
@@ -1238,6 +1263,9 @@ fn fallback_parsed(
         uses_django_tasks: source.contains("django.tasks") || source.contains("task_backends"),
         uses_source_introspection: true,
         uses_dynamic_file_exec: true,
+        static_markers: BTreeSet::new(),
+        dynamic_added_markers: BTreeSet::new(),
+        uses_dynamic_markers: true,
         module_taint_reasons: vec!["parse_fallback".to_string()],
     }
 }
@@ -1255,6 +1283,8 @@ struct ExtractCtx<'a> {
     asset_path_refs: BTreeSet<String>,
     env_vars_read: BTreeSet<String>,
     module_markers: BTreeSet<String>,
+    static_markers: BTreeSet<String>,
+    dynamic_added_markers: BTreeSet<String>,
     module_taint_reasons: BTreeSet<String>,
     uses_django_db_module: bool,
     uses_migration_executor: bool,
@@ -1264,21 +1294,74 @@ struct ExtractCtx<'a> {
     uses_django_tasks: bool,
     uses_source_introspection: bool,
     uses_dynamic_file_exec: bool,
+    uses_dynamic_markers: bool,
+    imports_pytest: bool,
+    has_pytest_hook: bool,
+    pytest_aliases: BTreeSet<String>,
+    pytest_mark_aliases: BTreeSet<String>,
 }
 
 impl ExtractCtx<'_> {
-    fn scan_top_level_metadata(&mut self, stmt: &Stmt) {
+    fn record_pytest_import_aliases(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    if alias.name.as_str() == "pytest" {
+                        self.imports_pytest = true;
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "pytest".to_owned());
+                        self.pytest_aliases.insert(bound);
+                    }
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                let level = imp.level.map(|i| i.to_usize()).unwrap_or(0);
+                if level == 0 && imp.module.as_deref() == Some("pytest") {
+                    self.imports_pytest = true;
+                    for alias in &imp.names {
+                        if alias.name.as_str() == "*" {
+                            self.uses_dynamic_markers = true;
+                        } else if alias.name.as_str() == "mark" {
+                            let bound = alias
+                                .asname
+                                .as_ref()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "mark".to_owned());
+                            self.pytest_mark_aliases.insert(bound);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_top_level_metadata(&mut self, stmt: &Stmt) {
+        self.record_pytest_import_aliases(stmt);
+        match stmt {
+            Stmt::FunctionDef(f) if f.name.as_str().starts_with("pytest_") => {
+                self.has_pytest_hook = true;
+            }
+            Stmt::AsyncFunctionDef(f) if f.name.as_str().starts_with("pytest_") => {
+                self.has_pytest_hook = true;
+            }
             Stmt::Assign(a) => {
                 for target in &a.targets {
                     if let Expr::Name(n) = target {
                         match n.id.as_str() {
                             "pytest_plugins" => {
+                                if !is_literal_string_or_seq(&a.value) {
+                                    self.uses_dynamic_markers = true;
+                                }
                                 collect_string_literals(&a.value, &mut self.pytest_plugins);
                             }
                             "pytestmark" => {
                                 let mut marks = Vec::new();
                                 extract_markers_from_expr(&a.value, &mut marks);
+                                self.static_markers.extend(marks.iter().cloned());
                                 self.module_markers.extend(marks);
                             }
                             _ => {}
@@ -1288,12 +1371,23 @@ impl ExtractCtx<'_> {
             }
             Stmt::AnnAssign(a) => {
                 if let Expr::Name(n) = a.target.as_ref()
-                    && n.id.as_str() == "pytestmark"
                     && let Some(val) = &a.value
                 {
-                    let mut marks = Vec::new();
-                    extract_markers_from_expr(val, &mut marks);
-                    self.module_markers.extend(marks);
+                    match n.id.as_str() {
+                        "pytest_plugins" => {
+                            if !is_literal_string_or_seq(val) {
+                                self.uses_dynamic_markers = true;
+                            }
+                            collect_string_literals(val, &mut self.pytest_plugins);
+                        }
+                        "pytestmark" => {
+                            let mut marks = Vec::new();
+                            extract_markers_from_expr(val, &mut marks);
+                            self.static_markers.extend(marks.iter().cloned());
+                            self.module_markers.extend(marks);
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -1574,6 +1668,7 @@ impl ExtractCtx<'_> {
     ) {
         match stmt {
             Stmt::Import(imp) => {
+                self.record_pytest_import_aliases(stmt);
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 self.check_import_signals(None, &names);
                 self.imports.push(ImportRef {
@@ -1589,6 +1684,7 @@ impl ExtractCtx<'_> {
                 });
             }
             Stmt::ImportFrom(imp) => {
+                self.record_pytest_import_aliases(stmt);
                 let module = imp.module.as_ref().map(|m| m.to_string());
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 let is_wildcard = names.iter().any(|n| n == "*");
@@ -1665,16 +1761,28 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::Assign(a) => {
+                let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
                 for t in &a.targets {
+                    if target_mutates_markers(t, pytest_ctx) {
+                        self.uses_dynamic_markers = true;
+                    }
                     self.visit_expr(t, taints);
                 }
                 self.visit_expr(&a.value, taints);
             }
             Stmt::AugAssign(a) => {
+                let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
+                if target_mutates_markers(&a.target, pytest_ctx) {
+                    self.uses_dynamic_markers = true;
+                }
                 self.visit_expr(&a.target, taints);
                 self.visit_expr(&a.value, taints);
             }
             Stmt::AnnAssign(a) => {
+                let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
+                if target_mutates_markers(&a.target, pytest_ctx) {
+                    self.uses_dynamic_markers = true;
+                }
                 self.visit_expr(&a.target, taints);
                 if let Some(v) = &a.value {
                     self.visit_expr(v, taints);
@@ -2087,11 +2195,72 @@ impl ExtractCtx<'_> {
                     }
                 }
 
+                let is_add_marker_call = callee.ends_with(".add_marker");
+                if is_add_marker_call {
+                    let has_splat = call.args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                        || call.keywords.iter().any(|k| k.arg.is_none());
+                    let marker_arg = call.args.first().or_else(|| {
+                        call.keywords
+                            .iter()
+                            .find(|k| k.arg.as_deref() == Some("marker"))
+                            .map(|k| &k.value)
+                    });
+                    if has_splat {
+                        self.uses_dynamic_markers = true;
+                    } else if let Some(arg) = marker_arg
+                        && let Some(m) = extract_static_marker_arg(
+                            arg,
+                            &self.pytest_aliases,
+                            &self.pytest_mark_aliases,
+                        )
+                    {
+                        self.dynamic_added_markers.insert(m.clone());
+                        self.static_markers.insert(m);
+                    } else {
+                        self.uses_dynamic_markers = true;
+                    }
+                }
+                let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
+                if callee.ends_with(".own_markers.append")
+                    || callee.ends_with(".own_markers.extend")
+                    || callee.ends_with(".own_markers.insert")
+                    || (pytest_ctx
+                        && (callee.ends_with(".keywords.update")
+                            || callee.ends_with(".keywords.setdefault")))
+                {
+                    self.uses_dynamic_markers = true;
+                }
+                if self.imports_pytest
+                    && (callee == "Mark"
+                        || callee.ends_with(".Mark")
+                        || callee == "MarkDecorator"
+                        || callee.ends_with(".MarkDecorator"))
+                {
+                    let name_arg = call.args.first().or_else(|| {
+                        call.keywords
+                            .iter()
+                            .find(|k| k.arg.as_deref() == Some("name"))
+                            .map(|k| &k.value)
+                    });
+                    if let Some(Expr::Constant(c)) = name_arg
+                        && let Constant::Str(ref m) = c.value
+                        && !m.is_empty()
+                    {
+                        self.static_markers.insert(m.clone());
+                    } else {
+                        self.uses_dynamic_markers = true;
+                    }
+                }
+
                 let is_logger_name_call = callee == "getLogger"
                     || callee.ends_with(".getLogger")
                     || callee == "get_logger"
                     || callee.ends_with(".get_logger");
-                self.visit_expr(&call.func, taints);
+                if is_add_marker_call && let Expr::Attribute(a) = call.func.as_ref() {
+                    self.visit_expr(&a.value, taints);
+                } else {
+                    self.visit_expr(&call.func, taints);
+                }
                 for (idx, arg) in call.args.iter().enumerate() {
                     if is_logger_name_call
                         && idx == 0
@@ -2140,7 +2309,19 @@ impl ExtractCtx<'_> {
                 if a.attr.as_str() == "__doc__" {
                     self.uses_source_introspection = true;
                 }
-                self.visit_expr(&a.value, taints);
+                if a.attr.as_str() == "add_marker" {
+                    self.uses_dynamic_markers = true;
+                }
+                if is_pytest_mark_root(&a.value, &self.pytest_aliases, &self.pytest_mark_aliases) {
+                    self.static_markers.insert(a.attr.to_string());
+                } else {
+                    if a.attr.as_str() == "mark"
+                        && is_pytest_module_expr(&a.value, &self.pytest_aliases)
+                    {
+                        self.uses_dynamic_markers = true;
+                    }
+                    self.visit_expr(&a.value, taints);
+                }
             }
             Expr::BoolOp(b) => {
                 for v in &b.values {
@@ -2259,7 +2440,11 @@ impl ExtractCtx<'_> {
                     self.visit_expr(st, taints);
                 }
             }
-            Expr::Name(_) => {}
+            Expr::Name(n) => {
+                if self.pytest_mark_aliases.contains(n.id.as_str()) {
+                    self.uses_dynamic_markers = true;
+                }
+            }
         }
     }
 
@@ -3228,4 +3413,70 @@ fn hash_comp(h: &mut blake3::Hasher, g: &Comprehension) {
         hash_expr(h, cond);
     }
     h.update(&[u8::from(g.is_async)]);
+}
+
+fn is_literal_string_or_seq(expr: &Expr) -> bool {
+    match expr {
+        Expr::Constant(c) => matches!(c.value, Constant::Str(_)),
+        Expr::List(l) => l.elts.iter().all(is_literal_string_or_seq),
+        Expr::Tuple(t) => t.elts.iter().all(is_literal_string_or_seq),
+        _ => false,
+    }
+}
+
+fn target_mutates_markers(expr: &Expr, pytest_ctx: bool) -> bool {
+    match expr {
+        Expr::Attribute(a) => a.attr.as_str() == "own_markers",
+        Expr::Subscript(s) => matches!(
+            s.value.as_ref(),
+            Expr::Attribute(a)
+                if a.attr.as_str() == "own_markers"
+                    || (pytest_ctx && a.attr.as_str() == "keywords")
+        ),
+        Expr::Tuple(t) => t.elts.iter().any(|e| target_mutates_markers(e, pytest_ctx)),
+        Expr::List(l) => l.elts.iter().any(|e| target_mutates_markers(e, pytest_ctx)),
+        _ => false,
+    }
+}
+
+fn is_pytest_module_expr(expr: &Expr, pytest_aliases: &BTreeSet<String>) -> bool {
+    matches!(expr, Expr::Name(n) if pytest_aliases.contains(n.id.as_str()))
+}
+
+fn is_pytest_mark_root(
+    expr: &Expr,
+    pytest_aliases: &BTreeSet<String>,
+    pytest_mark_aliases: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Name(n) => pytest_mark_aliases.contains(n.id.as_str()),
+        Expr::Attribute(a) => {
+            a.attr.as_str() == "mark"
+                && (is_pytest_module_expr(&a.value, pytest_aliases)
+                    || matches!(a.value.as_ref(), Expr::Name(_) | Expr::Attribute(_)))
+        }
+        _ => false,
+    }
+}
+
+fn extract_static_marker_arg(
+    expr: &Expr,
+    pytest_aliases: &BTreeSet<String>,
+    pytest_mark_aliases: &BTreeSet<String>,
+) -> Option<String> {
+    match expr {
+        Expr::Constant(c) => match &c.value {
+            Constant::Str(s) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        },
+        Expr::Attribute(a)
+            if is_pytest_mark_root(&a.value, pytest_aliases, pytest_mark_aliases) =>
+        {
+            Some(a.attr.to_string())
+        }
+        Expr::Call(call) => {
+            extract_static_marker_arg(&call.func, pytest_aliases, pytest_mark_aliases)
+        }
+        _ => None,
+    }
 }

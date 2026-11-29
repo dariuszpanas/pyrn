@@ -80,6 +80,7 @@ use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
 use pyrn_core::git_replay::git_changed_specs_against_base;
 use pyrn_core::graph::{ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
 use pyrn_core::key::TestCacheKeyRecord;
+use pyrn_core::markers::parse_required_positive_marker_clauses;
 use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -284,7 +285,7 @@ pub async fn execute_unified_run_with_env(
     // 1. Determine selected files (either via TIA impact analysis or full discovery).
     // Include ALL discovered test files when `!opts.tia` so files with 0 static `def test_*`
     // functions (e.g. inherited `unittest.TestCase` subclasses or `pytest_generate_tests`) are NEVER dropped!
-    let (impact_opt, selected_files): (Option<ImpactResult>, BTreeSet<String>) = if opts.tia {
+    let (impact_opt, mut selected_files): (Option<ImpactResult>, BTreeSet<String>) = if opts.tia {
         let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) =
             if !opts.changed_files.is_empty() {
                 let specs: Vec<ChangedFileSpec> = opts
@@ -373,6 +374,24 @@ pub async fn execute_unified_run_with_env(
         }
         (None, files)
     };
+
+    // Fail-closed static marker pre-filter for positive `-m <expr>` expressions: avoids collecting
+    // hundreds of unrelated test files when a targeted positive marker slice (e.g. `-m postgresql`)
+    // is requested and no `conftest.py` / plugin can attach those markers dynamically.
+    if let Some(marker_expr) = run_cfg.markers.as_deref()
+        && !selected_files.is_empty()
+        && parse_required_positive_marker_clauses(marker_expr).is_some_and(|c| !c.is_empty())
+    {
+        let candidates: Vec<String> = selected_files.iter().cloned().collect();
+        if let Some(kept) = graph.prefilter_files_for_marker_expr(
+            &tree,
+            &candidates,
+            marker_expr,
+            &run_cfg.extra_pytest_args,
+        ) {
+            selected_files.retain(|f| kept.contains(f));
+        }
+    }
 
     // 2. Compute BLAKE3 cache keys across selected test nodes.
     let effective_tier = impact_opt
@@ -576,12 +595,17 @@ pub async fn execute_unified_run_with_env(
         } else {
             "cold+cas"
         };
+        let limit_reason = if cached_count > 0 {
+            "all_cached"
+        } else {
+            "zero_selected"
+        };
         let mut rep = empty_report(
             mode_label,
             run_cfg.role,
             effective_tier,
             0,
-            "all_cached",
+            limit_reason,
             t_total.elapsed().as_millis() as u64,
             0,
         );
@@ -629,7 +653,7 @@ pub async fn execute_unified_run_with_env(
         let mut rep = if opts.daemon {
             execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?
         } else {
-            execute_cold_run_with_exclusions(&exec_cfg, exclude_arg).await?
+            supervisor::execute_cold_run_with_options(&exec_cfg, exclude_arg, true).await?
         };
 
         rep.tia_parse_ms = tia_parse_ms;
