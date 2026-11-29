@@ -8,18 +8,24 @@
 //! - Optional built-in `--cov-sysmon` isolated coverage capture + clean combine
 //! - Optional live NDJSON event streaming
 
-use crate::discovery::{DiscoveredFile, compute_migrations_hash, discover_test_files_with_targets};
+use crate::discovery::{
+    DiscoveredFile, compute_migrations_hash, discover_test_files_with_targets,
+    merge_explicit_allowlists,
+};
 use crate::isolation::{
     CacheLayout, WorkerSandbox, generate_auth_token, has_non_empty_cov_filters,
     merge_coverage_shards_with_config, resolve_cov_config, short_sandbox_root,
     validate_cov_filters,
 };
 use crate::protocol::{
-    ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, ExecVerdict, ResourceLane, RunReport,
-    SlotRole, StreamEvent, TestOutcome, TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, ExecVerdict, LastFailedNoFailures,
+    ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord, WorkerCommand,
+    WorkerEvent, WorkerStats,
 };
 use crate::resources::detect_worker_budget;
-use crate::scheduler::{AffinityWorkQueue, TimingHistory, WorkUnit, plan_worker_split};
+use crate::scheduler::{
+    AffinityWorkQueue, LastFailedStore, TimingHistory, WorkUnit, plan_worker_split,
+};
 use anyhow::{Context, Result, anyhow};
 use pyrn_core::config::PyrnConfig;
 use serde_json::json;
@@ -56,6 +62,12 @@ pub struct RunConfig {
     pub reruns: u32,
     /// Stop scheduling further work once this many deterministic failures occur (`None` or `Some(0)` disables).
     pub maxfail: Option<usize>,
+    /// Re-run only tests that failed on the previous run (`--lf` / `--last-failed`).
+    pub last_failed: bool,
+    /// Fallback mode for `--lf` when no prior failures are recorded (`--lfnf all|none`).
+    pub last_failed_no_failures: LastFailedNoFailures,
+    /// Prioritize previously failing test files ahead of passing files (`--ff` / `--failed-first`).
+    pub failed_first: bool,
     pub fast_path: bool,
     pub shard_heavy: bool,
     pub sqlite_template: bool,
@@ -90,6 +102,9 @@ impl Default for RunConfig {
             test_timeout_secs: 60,
             reruns: 0,
             maxfail: None,
+            last_failed: false,
+            last_failed_no_failures: LastFailedNoFailures::All,
+            failed_first: false,
             fast_path: true,
             shard_heavy: true,
             sqlite_template: true,
@@ -506,8 +521,6 @@ pub async fn execute_cold_run_with_exclusions(
         cfg.markers.as_deref(),
         &pyrn_cfg,
     )?;
-    let (files, nodeid_filters_by_file) = resolved_targets
-        .filter_discovered_files(discovered_files, cfg.explicit_nodeids_by_file.as_ref());
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
@@ -516,10 +529,41 @@ pub async fn execute_cold_run_with_exclusions(
         &cfg.python_exe,
         &migrations_hash,
     )?;
+    let mut last_failed_store =
+        LastFailedStore::load_existing(&cache.last_failed_path, &cfg.project_root);
     let mut history = TimingHistory::load(&cache.timings_path);
-    let discovery_ms = t_disc.elapsed().as_millis() as u64;
-
     let initial_budget = detect_worker_budget(Some(&cfg.project_root), cfg.workers, None);
+
+    let effective_caller_explicit = if cfg.last_failed {
+        if last_failed_store.is_empty() {
+            if cfg.last_failed_no_failures == LastFailedNoFailures::None {
+                return Ok(empty_report(
+                    "cold",
+                    cfg.role,
+                    cfg.tier,
+                    initial_budget.selected_workers,
+                    &initial_budget.limiting_factor,
+                    t_start.elapsed().as_millis() as u64,
+                    t_disc.elapsed().as_millis() as u64,
+                ));
+            }
+            cfg.explicit_nodeids_by_file.clone()
+        } else {
+            Some(merge_explicit_allowlists(
+                cfg.explicit_nodeids_by_file.as_ref(),
+                &last_failed_store.failed_by_file,
+            ))
+        }
+    } else {
+        cfg.explicit_nodeids_by_file.clone()
+    };
+
+    let priority_files = (cfg.failed_first && !last_failed_store.is_empty())
+        .then(|| last_failed_store.failed_files());
+
+    let (files, nodeid_filters_by_file) = resolved_targets
+        .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
+    let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
     if files.is_empty() {
         return Ok(empty_report(
@@ -533,14 +577,16 @@ pub async fn execute_cold_run_with_exclusions(
         ));
     }
 
-    let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_nodeid_filters(
-        &files,
-        &history,
-        initial_budget.selected_workers,
-        cfg.shard_heavy,
-        &nodeid_filters_by_file,
-        exclude_nodeids_by_file,
-    );
+    let (queue, herm_units, sqlite_units) =
+        AffinityWorkQueue::build_with_nodeid_filters_and_priority(
+            &files,
+            &history,
+            initial_budget.selected_workers,
+            cfg.shard_heavy,
+            &nodeid_filters_by_file,
+            exclude_nodeids_by_file,
+            priority_files.as_ref(),
+        );
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();
 
@@ -693,6 +739,15 @@ pub async fn execute_cold_run_with_exclusions(
 
     report.wall_ms = t_start.elapsed().as_millis() as u64;
     history.update_and_save(&cache.timings_path, &report.results);
+    let ran_partial_subset = !cfg.targets.is_empty()
+        || cfg.markers.is_some()
+        || cfg.keyword.is_some()
+        || cfg.last_failed
+        || cfg.maxfail.is_some_and(|n| n > 0)
+        || cfg.explicit_nodeids_by_file.is_some()
+        || exclude_nodeids_by_file.is_some_and(|m| !m.is_empty());
+    last_failed_store.update_from_results(&report.results, ran_partial_subset);
+    last_failed_store.save(&cache.last_failed_path);
 
     if cfg.ndjson {
         emit_stream(&StreamEvent::RunFinished {
@@ -887,6 +942,7 @@ pub async fn execute_on_pool(
                             exclude_nodeids: None,
                             estimated_ms: 100.0,
                             retry_attempt: attempt,
+                            priority: true,
                         };
                         let rerun = run_single_unit_for_flake(
                             &mut w,
@@ -1425,6 +1481,7 @@ async fn run_worker_loop(
                     exclude_nodeids: None,
                     estimated_ms: unit.estimated_ms,
                     retry_attempt: unit.retry_attempt + 1,
+                    priority: true,
                 });
             }
 
@@ -1477,6 +1534,7 @@ async fn run_worker_loop(
                             exclude_nodeids: None,
                             estimated_ms: 100.0,
                             retry_attempt: attempt,
+                            priority: true,
                         };
                         let rerun = run_single_unit_for_flake(
                             &mut worker,

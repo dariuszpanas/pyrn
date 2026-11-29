@@ -12,7 +12,7 @@ mod presentation;
 mod self_manage;
 
 use anyhow::{Context, Result, bail};
-use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
 use clap_complete::Shell;
 use presentation::{RichOutput, TracebackStyle};
 use pyrn_core::{
@@ -21,10 +21,10 @@ use pyrn_core::{
     git_changed_specs_against_base, plan_python_tests, replay_git_history,
 };
 use pyrn_runner::{
-    CacheLayout, DaemonResponse, DaemonServeConfig, RunConfig, TimingHistory, UnifiedRunOptions,
-    build_compact_receipt, clean_canonical_path, collect_doctor_report, compute_migrations_hash,
-    daemon_status, daemon_stop, emit_metrics_kv, execute_unified_run, format_metrics_kv,
-    serve_daemon,
+    CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, TimingHistory,
+    UnifiedRunOptions, build_compact_receipt, clean_canonical_path, collect_doctor_report,
+    compute_migrations_hash, daemon_status, daemon_stop, emit_metrics_kv, execute_unified_run,
+    format_metrics_kv, serve_daemon,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -70,6 +70,22 @@ enum Commands {
     SelfCmd(SelfArgs),
     /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
     Completion(CompletionArgs),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum LfnfArg {
+    #[default]
+    All,
+    None,
+}
+
+impl From<LfnfArg> for LastFailedNoFailures {
+    fn from(value: LfnfArg) -> Self {
+        match value {
+            LfnfArg::All => Self::All,
+            LfnfArg::None => Self::None,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -173,6 +189,18 @@ struct RunArgs {
     /// Stop execution after `N` deterministic failures (`0` disables the limit).
     #[arg(long = "maxfail")]
     maxfail: Option<usize>,
+
+    /// Re-run only the tests that failed on the previous run (`--lf` / `--last-failed`).
+    #[arg(long = "lf", alias = "last-failed")]
+    last_failed: bool,
+
+    /// Behavior for `--lf` when no prior failures are recorded (`all` or `none`).
+    #[arg(long = "lfnf", value_enum, default_value_t = LfnfArg::All)]
+    lfnf: LfnfArg,
+
+    /// Run previously failed test files first, followed by the rest of the suite (`--ff` / `--failed-first`).
+    #[arg(long = "ff", alias = "failed-first")]
+    failed_first: bool,
 
     /// Hard per-test watchdog timeout in seconds (kills hung worker process tree & respawns).
     #[arg(long, default_value_t = 60)]
@@ -690,6 +718,9 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             test_timeout_secs: args.test_timeout,
             reruns: args.reruns,
             maxfail,
+            last_failed: args.last_failed,
+            last_failed_no_failures: args.lfnf.into(),
+            failed_first: args.failed_first,
             fast_path: !args.no_fast_path,
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
@@ -1795,6 +1826,27 @@ mod tests {
             Commands::Run(r) => {
                 assert!(!r.exitfirst);
                 assert_eq!(r.maxfail, Some(3));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_lf = Cli::try_parse_from(["pyrn", "run", "--lf", "--lfnf", "none"])
+            .expect("parse --lf --lfnf none");
+        match cli_lf.command {
+            Commands::Run(r) => {
+                assert!(r.last_failed);
+                assert_eq!(r.lfnf, LfnfArg::None);
+                assert!(!r.failed_first);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_ff =
+            Cli::try_parse_from(["pyrn", "run", "--failed-first"]).expect("parse --failed-first");
+        match cli_ff.command {
+            Commands::Run(r) => {
+                assert!(!r.last_failed);
+                assert!(r.failed_first);
             }
             other => panic!("unexpected command: {other:?}"),
         }

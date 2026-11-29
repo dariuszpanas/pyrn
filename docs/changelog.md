@@ -9,6 +9,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Last-failed and failed-first selection (`crates/pyrn-runner`, `crates/pyrn-cli`):**
+  - Persisted failed/errored/timed-out/crashed nodeids to `last_failed.json` inside each project's
+    isolated cache directory, clearing passed tests incrementally on partial reruns and resetting
+    cleanly on full runs.
+  - Added `--lf` / `--last-failed`, `--lfnf <all|none>` (default `all`), and `--ff` / `--failed-first`
+    on `pyrn run` across cold runs, warm `--daemon` pools, and unified `--tia`/`--cache` pipelines.
 - **Fail-fast execution flags (`crates/pyrn-cli`, `crates/pyrn-runner`, `action.yml`):**
   - Added `-x` / `--exitfirst` and `--maxfail <N>` on `pyrn run` (and `exitfirst` / `maxfail`
     inputs on `action.yml`) across cold runs and warm `--daemon` pools, stopping both inter-unit
