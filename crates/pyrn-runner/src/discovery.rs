@@ -475,6 +475,9 @@ pub fn discover_test_files_with_targets(
         }
     }
 
+    let expr_forces_serial = exclude_markers
+        .is_some_and(|expr| expr_requires_serial_marker(expr, &config.serial_markers));
+
     let mut out = Vec::with_capacity(seen.len());
     for (rel_path, abs_path) in seen {
         let content = fs::read_to_string(&abs_path)
@@ -485,12 +488,13 @@ pub fn discover_test_files_with_targets(
             .iter()
             .any(|pat| content.contains(pat));
 
-        let has_serial = config.serial_markers.iter().any(|marker| {
-            let m = marker.trim();
-            !m.is_empty()
-                && marker_used_in_source(&content, m)
-                && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
-        });
+        let has_serial = expr_forces_serial
+            || config.serial_markers.iter().any(|marker| {
+                let m = marker.trim();
+                !m.is_empty()
+                    && marker_used_in_source(&content, m)
+                    && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
+            });
         let has_db = DB_INDICATORS.iter().any(|pat| content.contains(pat));
 
         let lane = if has_serial {
@@ -525,6 +529,21 @@ pub fn discover_test_files(
 ) -> Result<Vec<DiscoveredFile>> {
     discover_test_files_with_targets(project_root, targets, exclude_markers, config)
         .map(|(files, _)| files)
+}
+
+fn expr_requires_serial_marker(expr: &str, serial_markers: &[String]) -> bool {
+    if serial_markers.is_empty() {
+        return false;
+    }
+    let Some(clauses) = pyrn_core::parse_required_positive_marker_clauses(expr) else {
+        return false;
+    };
+    clauses.iter().any(|clause| {
+        !clause.is_empty()
+            && clause
+                .iter()
+                .all(|m| serial_markers.iter().any(|sm| sm.trim() == m))
+    })
 }
 
 fn is_py_ident_char(ch: char) -> bool {

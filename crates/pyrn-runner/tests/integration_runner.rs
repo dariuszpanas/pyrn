@@ -3547,6 +3547,11 @@ async fn static_marker_prefilter_and_serial_only_single_worker() {
     )
     .unwrap();
     fs::write(
+        repo.path().join(".pyrn.toml"),
+        "[runner]\nserial_markers = [\"postgresql\"]\n",
+    )
+    .unwrap();
+    fs::write(
         repo.path().join("tests/conftest.py"),
         "import pytest\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if 'test_tool_target.py' in item.nodeid:\n            item.add_marker(pytest.mark.tooling)\n",
     )
