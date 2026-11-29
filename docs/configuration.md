@@ -36,7 +36,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `python_classes` | `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in `ini_options`) | `["Test*"]` | Wildcard (`*`, `?`) patterns matched against Python test class names. |
 | `python_functions` | pytest config / `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
 | `norecursedirs` | pytest config / `[tool.pytest.ini_options]`, top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `[]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (applied alongside built-in VCS/build directory exclusions). |
-| `source_roots` | `[tool.hatch.build.targets.wheel].packages` (auto-extracted) | `list[str]` | `[]` (+ auto `"src"` if `src/*/__init__.py` exists, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Not parsed from `.pyrn.toml`; detected from `pyproject.toml` or repository layout (or set via `PyrnConfig` in Rust). |
+| `source_roots` | `[tool.hatch.build.targets.wheel].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` if `src/*/__init__.py` exists, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override Hatch-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
 | `serial_markers` | top-level, `[runner]` | `list[str]` | `[]` | Pytest marker names whose test files route to the dedicated single-worker `serial_external` lane (unless excluded via `-m "not <marker>"`). |
 | `tainted_markers` | top-level, `[runner]`, `[tia]` | `list[str]` | `[]` | Pytest marker names whose tests are classified `TaintedAlwaysRun` and excluded from CAS cache hits and seeding. |
@@ -59,6 +59,7 @@ testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
+source_roots = ["src"]
 
 [tia]
 symbol_level_tia = true
