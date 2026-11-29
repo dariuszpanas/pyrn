@@ -179,6 +179,22 @@ inputs:
     description: "Output verbosity for run: 0/false (default), 1/true (-v), or 2 (-vv)"
     required: false
     default: ""
+  quiet:
+    description: Decrease output verbosity and hide the Diagnostics panel (-q / --quiet)
+    required: false
+    default: "false"
+  no-capture:
+    description: Disable pytest output capture and stream live worker stdout (-s / --no-capture)
+    required: false
+    default: "false"
+  override-ini:
+    description: Optional newline-separated pytest ini overrides (-o KEY=VAL)
+    required: false
+    default: ""
+  top-slow:
+    description: Number of slowest tests/files to display in diagnostics (--top-slow / --durations; 0 disables)
+    required: false
+    default: ""
   extra-args:
     description: Optional whitespace-separated extra pytest arguments forwarded after --
     required: false
@@ -391,6 +407,10 @@ runs:
         PYRN_INPUT_PLAIN: ${{ inputs.plain }}
         PYRN_INPUT_TB: ${{ inputs.tb }}
         PYRN_INPUT_VERBOSE: ${{ inputs.verbose }}
+        PYRN_INPUT_QUIET: ${{ inputs.quiet }}
+        PYRN_INPUT_NO_CAPTURE: ${{ inputs.no-capture }}
+        PYRN_INPUT_OVERRIDE_INI: ${{ inputs.override-ini }}
+        PYRN_INPUT_TOP_SLOW: ${{ inputs.top-slow }}
         PYRN_INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
         PYRN_INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
@@ -491,6 +511,15 @@ runs:
                 exit 2
                 ;;
             esac
+            if [[ "$PYRN_INPUT_QUIET" == "true" ]]; then CMD+=(-q); fi
+            if [[ "$PYRN_INPUT_NO_CAPTURE" == "true" ]]; then CMD+=(-s); fi
+            if [[ -n "$PYRN_INPUT_OVERRIDE_INI" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(-o "$line")
+              done <<< "$PYRN_INPUT_OVERRIDE_INI"
+            fi
+            if [[ -n "$PYRN_INPUT_TOP_SLOW" ]]; then CMD+=(--top-slow "$PYRN_INPUT_TOP_SLOW"); fi
 
             if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
               RECEIPT_PATH="$PYRN_INPUT_RECEIPT_OUT"

@@ -92,7 +92,7 @@ impl From<LfnfArg> for LastFailedNoFailures {
 #[derive(Args, Debug)]
 struct RunArgs {
     /// Target repository root directory.
-    #[arg(long, alias = "project", default_value = ".")]
+    #[arg(long, aliases = ["project", "rootdir"], default_value = ".")]
     repo: PathBuf,
 
     /// Python interpreter executable (auto-detects `.venv` when omitted).
@@ -127,8 +127,13 @@ struct RunArgs {
     #[arg(long, default_value = "strict")]
     tier: String,
 
-    /// Worker count: `auto` (physical cores + cgroup CPU/memory OOM budget) or explicit integer `N`.
-    #[arg(short = 'w', long = "workers", default_value = "auto")]
+    /// Worker count: `auto` (physical cores + cgroup CPU/memory OOM budget) or explicit integer `N` (short alias `-n`).
+    #[arg(
+        short = 'w',
+        short_alias = 'n',
+        long = "workers",
+        default_value = "auto"
+    )]
     workers: String,
 
     /// Enable built-in Python 3.12+ `COVERAGE_CORE=sysmon` coverage capture + shard merge.
@@ -311,9 +316,9 @@ struct RunArgs {
     #[arg(long)]
     no_sqlite_template: bool,
 
-    /// Number of slowest tests/files to show in human diagnostics (`0` disables).
-    #[arg(long, default_value_t = 10)]
-    top_slow: usize,
+    /// Number of slowest tests/files to show in human diagnostics (`0` disables; alias `--durations`; defaults to `5`, or `0` under `-q`).
+    #[arg(long = "top-slow", alias = "durations")]
+    top_slow: Option<usize>,
 
     /// Maximum failures/flakes to display in human diagnostics.
     #[arg(long, default_value_t = 20)]
@@ -327,9 +332,32 @@ struct RunArgs {
     #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
     verbose: u8,
 
-    /// Optional target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`), plus extra pytest args after `--`.
-    #[arg(trailing_var_arg = true)]
-    targets_and_extra: Vec<String>,
+    /// Decrease output verbosity (suppresses the Diagnostics panel unless `--top-slow`/`--durations` is set).
+    #[arg(short = 'q', long = "quiet")]
+    quiet: bool,
+
+    /// Disable pytest output capture (`-s` / `--capture=no`) and stream live worker stdout in human mode.
+    #[arg(short = 's', long = "no-capture")]
+    no_capture: bool,
+
+    /// Pytest output capturing method (`fd`, `sys`, `no`, or `tee-sys`).
+    #[arg(long = "capture")]
+    capture: Option<String>,
+
+    /// Override a pytest ini option (`-o KEY=VAL`, repeatable).
+    #[arg(short = 'o', long = "override-ini")]
+    override_ini: Vec<String>,
+
+    /// Forward a Python warning filter to pytest workers (`-W SPEC`, repeatable).
+    #[arg(short = 'W', long = "pythonwarnings")]
+    pythonwarnings: Vec<String>,
+
+    /// Target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`).
+    targets: Vec<String>,
+
+    /// Extra pytest arguments forwarded verbatim to workers after `--`.
+    #[arg(last = true)]
+    extra_pytest_args: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -401,7 +429,12 @@ enum DaemonAction {
         repo: PathBuf,
         #[arg(long, env = "PYRN_PYTHON")]
         python: Option<String>,
-        #[arg(short = 'w', long = "workers", default_value = "auto")]
+        #[arg(
+            short = 'w',
+            short_alias = 'n',
+            long = "workers",
+            default_value = "auto"
+        )]
         workers: String,
         #[arg(long, default_value = "agent")]
         role: String,
@@ -653,22 +686,25 @@ fn parse_workers(raw: &str) -> Result<Option<usize>> {
     Ok(Some(parsed))
 }
 
-fn split_targets_and_extra(items: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut targets = Vec::new();
-    let mut extra = Vec::new();
-    let mut in_extra = false;
-    for item in items {
-        if !in_extra && item == "--" {
-            in_extra = true;
-            continue;
+fn validate_capture_method(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "fd" | "sys" | "no" | "tee-sys" => Ok(norm),
+        _ => bail!("invalid --capture '{raw}' (expected 'fd', 'sys', 'no', or 'tee-sys')"),
+    }
+}
+
+fn extra_pytest_args_disables_capture(extra: &[String]) -> bool {
+    let mut iter = extra.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-s" || arg.eq_ignore_ascii_case("--capture=no") {
+            return true;
         }
-        if in_extra || item.starts_with('-') {
-            extra.push(item.clone());
-        } else {
-            targets.push(item.clone());
+        if arg == "--capture" && iter.next().is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+            return true;
         }
     }
-    (targets, extra)
+    false
 }
 
 fn collect_env_map() -> BTreeMap<String, String> {
@@ -733,7 +769,37 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     let role = SlotRole::parse(&args.role)?;
     let tier = ConfidenceTier::parse(&args.tier)?;
     let workers = parse_workers(&args.workers)?;
-    let (targets, extra_pytest_args) = split_targets_and_extra(&args.targets_and_extra);
+    let capture_method = match args.capture.as_deref() {
+        Some(raw) => Some(validate_capture_method(raw)?),
+        None => None,
+    };
+    let targets = args.targets;
+    let mut extra_pytest_args = Vec::new();
+    for item in args.override_ini {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() {
+            extra_pytest_args.push("-o".to_owned());
+            extra_pytest_args.push(trimmed.to_owned());
+        }
+    }
+    for item in args.pythonwarnings {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() {
+            extra_pytest_args.push("-W".to_owned());
+            extra_pytest_args.push(trimmed.to_owned());
+        }
+    }
+    if let Some(ref method) = capture_method {
+        extra_pytest_args.push(format!("--capture={method}"));
+    }
+    if args.no_capture {
+        extra_pytest_args.push("-s".to_owned());
+    }
+    extra_pytest_args.extend(args.extra_pytest_args);
+    let capture_disabled = args.no_capture
+        || capture_method.as_deref() == Some("no")
+        || extra_pytest_args_disables_capture(&extra_pytest_args);
+    let passthrough_stdout = capture_disabled && !args.json && !args.ndjson;
     let tia_enabled = args.tia || args.base.is_some() || !args.changed.is_empty();
     let (
         cov_sysmon,
@@ -847,7 +913,9 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
             ndjson: args.ndjson,
-            live_progress: detect_live_progress_enabled(plain, args.json, args.ndjson),
+            live_progress: !passthrough_stdout
+                && detect_live_progress_enabled(plain, args.json, args.ndjson),
+            passthrough_stdout,
             trace: args.trace,
             trace_granularity: args.trace_granularity,
             trace_symbols: args.trace_symbols,
@@ -955,12 +1023,14 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         if args.collect_only {
             out.render_collect_only(&outcome.report, is_tia_zero_impact);
         } else {
+            let effective_top_slow = args.top_slow.unwrap_or(if args.quiet { 0 } else { 5 });
+            let effective_verbose = if args.quiet { 0 } else { args.verbose };
             out.render_run_report(
                 &outcome.report,
                 outcome.cache_seeded,
-                args.top_slow,
+                effective_top_slow,
                 args.show_failures,
-                args.verbose,
+                effective_verbose,
                 args.tb,
                 is_tia_zero_impact,
             );
@@ -1713,7 +1783,51 @@ mod tests {
                 assert_eq!(r.test_timeout, 30);
                 assert_eq!(r.markers.as_deref(), Some("not slow"));
                 assert_eq!(r.keyword.as_deref(), Some("leasing"));
-                assert_eq!(r.targets_and_extra, vec!["tests/unit/test_leasing.py"]);
+                assert_eq!(r.targets, vec!["tests/unit/test_leasing.py"]);
+                assert!(r.extra_pytest_args.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Clap definition invariants + pytest-style interspersed flags after targets.
+        Cli::command().debug_assert();
+        let interspersed = Cli::try_parse_from([
+            "pyrn",
+            "run",
+            "tests/a.py",
+            "tests/b.py",
+            "-m",
+            "not slow",
+            "-n",
+            "4",
+            "--cov=pkg",
+            "--cov-report=term",
+            "--durations=20",
+            "-vv",
+            "-q",
+            "-s",
+            "-o",
+            "faulthandler_timeout=90",
+            "-W",
+            "error",
+            "--",
+            "--setup-show",
+        ])
+        .expect("parse pytest-style interspersed flags");
+        match interspersed.command {
+            Commands::Run(r) => {
+                assert_eq!(r.targets, vec!["tests/a.py", "tests/b.py"]);
+                assert_eq!(r.markers.as_deref(), Some("not slow"));
+                assert_eq!(parse_workers(&r.workers).unwrap(), Some(4));
+                assert_eq!(r.cov_source, vec!["pkg"]);
+                assert_eq!(r.cov_report, vec!["term"]);
+                assert_eq!(r.top_slow, Some(20));
+                assert_eq!(r.verbose, 2);
+                assert!(r.quiet);
+                assert!(r.no_capture);
+                assert_eq!(r.override_ini, vec!["faulthandler_timeout=90"]);
+                assert_eq!(r.pythonwarnings, vec!["error"]);
+                assert_eq!(r.extra_pytest_args, vec!["--setup-show"]);
             }
             other => panic!("unexpected command: {other:?}"),
         }

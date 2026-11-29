@@ -71,22 +71,22 @@ Every subcommand that accepts `--python` resolves the target interpreter in this
 Execute pytest targets across an isolated cold worker pool or a running warm daemon, optionally combining symbol-level TIA (`--tia`), SQLite WAL CAS caching (`--cache`), PEP 669 + PEP 578 + `os.environ` tracing (`--trace`), flake reruns (`--reruns`), and Python 3.12+ `sys.monitoring` coverage (`--cov-sysmon`).
 
 ```sh
-pyrn run [OPTIONS] [TARGETS_AND_EXTRA]...
+pyrn run [OPTIONS] [TARGETS]... [-- <EXTRA_PYTEST_ARGS>...]
 ```
 
 ### Target and pass-through argument parsing
 
-Trailing positional arguments before `--` that do not begin with `-` are treated as target test files, directories, or pytest-style `file::nodeid` selectors (functions, classes, methods, and parametrized items). Any explicitly supplied target path that does not exist on disk exits with code `2`. Arguments starting with `-`, and all arguments after `--`, are forwarded as extra pytest arguments:
+Positional arguments before `--` are treated as target test files, directories, or pytest-style `file::nodeid` selectors (functions, classes, methods, and parametrized items), and may appear before or after `pyrn` flags just like `pytest`. Any explicitly supplied target path that does not exist on disk exits with code `2`. Additional pytest flags not handled directly by `pyrn` can be passed verbatim after `--`:
 
 ```sh
-pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv --maxfail=3
+pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=20 -- --setup-show
 ```
 
 ### Options
 
 | Flag | Short / Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
+| `--repo <REPO>` | `--project`, `--rootdir` | — | `.` | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable used by workers. |
 | `--tia` | — | — | `false` | Enable symbol-level TIA (`pyrn-core`) to select only impacted test files. |
 | `--base <BASE>` | — | — | unset (`HEAD` if `--tia` without `--changed`) | Git base ref for read-only symbol diffing (e.g., `HEAD`, `main`, `origin/main`). Implies `--tia`. |
@@ -95,7 +95,7 @@ pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv -
 | `--daemon` | — | — | `false` | Route test execution through a running warm daemon for `(role, repo, python)`. |
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role: `agent` or `verify`. |
 | `--tier <TIER>` | — | — | `strict` | TIA/cache confidence tier: `strict` (`strict_impacted`), `transitive` (`transitive_impacted`), or `full` (`full_verified`). |
-| `--workers <WORKERS>` | `-w` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Worker count: `auto` (physical cores + cgroup CPU/memory budget) or positive integer `>= 1`. |
+| `--workers <WORKERS>` | `-w`, `-n` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Worker count: `auto` (physical cores + cgroup CPU/memory budget) or positive integer `>= 1`. |
 | `--cov-sysmon` | — | `COVERAGE_CORE` (optional override) | `false` | Capture Python 3.12+ `COVERAGE_CORE=sysmon` coverage into per-worker shards and merge at run end. Authoritative coverage gates should run in cold mode (without `--daemon`) so module import-time lines are measured cleanly. |
 | `--cov-branch` | — | `COVERAGE_CORE` (auto-selected when unset) | `false` | Enable branch coverage measurement (`branch=True`). Implies `--cov-sysmon` and lets `coverage.py` choose its branch-capable core when `COVERAGE_CORE` is unset (avoiding `no-sysmon` warnings on Python 3.12/3.13). |
 | `--cov-append` | — | — | `false` | Preserve and append newly measured shards into an existing `.coverage` data file (`coverage combine --append`). Implies `--cov-sysmon`. |
@@ -141,10 +141,15 @@ pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv -
 | `--no-fast-path` | — | — | `false` | Disable hybrid direct fast-path execution and run every test through full `runtestprotocol`. |
 | `--no-shard-heavy` | — | — | `false` | Disable deterministic sub-file sharding for heavy-tail files. |
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite `:memory:` and file-backed migration template cloning. |
-| `--top-slow <N>` | — | — | `10` | Number of slowest tests and files shown in human diagnostics (`0` disables slow diagnostics). |
+| `--top-slow <N>` | `--durations` | — | `5` (`0` under `-q`) | Number of slowest tests and files shown in human diagnostics (`0` disables slow diagnostics). |
 | `--show-failures <N>` | — | — | `20` | Maximum failure/fault/flake entries printed in human diagnostics. |
 | `--tb <STYLE>` | — | — | `auto` | Failure traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
 | `--verbose` | `-v` / `-vv` | — | `0` | Increase output verbosity: `-v` prints per-test outcome lines (`PASSED`, `FAILED`, `SKIPPED`, `XFAIL`, `FLAKY`, `CACHED`); `-vv` also disables traceback and captured-output truncation under `--tb=auto`. |
+| `--quiet` | `-q` | — | `false` | Decrease output verbosity (suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
+| `--no-capture` | `-s` | — | `false` | Disable pytest stdout/stderr capture (`-s` / `--capture=no`) and stream live worker stdout in human mode (suppressed under `--json` / `--ndjson`). Applies to cold runs. |
+| `--capture <METHOD>` | — | — | pytest default (`fd`) | Pytest capture method (`fd`, `sys`, `no`, or `tee-sys`). `--capture=no` streams live worker stdout in human mode. Applies to cold runs. |
+| `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; forwarded to cold workers as `-o KEY=VAL`). |
+| `--pythonwarnings <SPEC>` | `-W` | — | empty | Forward a Python warning filter to cold workers (repeatable; e.g., `-W error`). |
 
 !!! note "Live interactive TTY progress"
     When `stderr` is an interactive TTY (and none of `--plain`, `--json`, `--ndjson`, `CI`, `GITHUB_ACTIONS`, or `TERM=dumb` are active), `pyrn run` renders a single-line live progress indicator on `stderr` showing completed/collected test counts, passed/failed/skipped tallies, active workers, elapsed time, and the latest test nodeid, then clears the line cleanly before printing the final summary panel.

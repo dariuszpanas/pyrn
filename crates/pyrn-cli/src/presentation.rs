@@ -818,7 +818,7 @@ impl RichOutput {
 
         if !by_test.is_empty() {
             let mut top_tests = Text::new();
-            for (idx, rec) in by_test.iter().take(top_n.min(5)).enumerate() {
+            for (idx, rec) in by_test.iter().take(top_n).enumerate() {
                 if idx > 0 {
                     top_tests.push("\n");
                 }
@@ -837,7 +837,7 @@ impl RichOutput {
 
         if !file_vec.is_empty() {
             let mut top_files = Text::new();
-            for (idx, (f, ms, n)) in file_vec.iter().take(top_n.min(5)).enumerate() {
+            for (idx, (f, ms, n)) in file_vec.iter().take(top_n).enumerate() {
                 if idx > 0 {
                     top_files.push("\n");
                 }

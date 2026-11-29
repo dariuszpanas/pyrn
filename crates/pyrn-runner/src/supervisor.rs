@@ -31,6 +31,7 @@ use anyhow::{Context, Result, anyhow};
 use pyrn_core::config::PyrnConfig;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -81,6 +82,8 @@ pub struct RunConfig {
     pub ndjson: bool,
     /// Stream a single-line live progress indicator to stderr when running on an interactive TTY.
     pub live_progress: bool,
+    /// Forward raw worker stdout directly to this process's stdout (used for `-s` / `--capture=no`).
+    pub passthrough_stdout: bool,
     pub trace: bool,
     pub trace_granularity: String,
     pub trace_symbols: bool,
@@ -141,6 +144,7 @@ impl Default for RunConfig {
             sqlite_template: true,
             ndjson: false,
             live_progress: false,
+            passthrough_stdout: false,
             trace: false,
             trace_granularity: "file".to_owned(),
             trace_symbols: false,
@@ -242,6 +246,7 @@ pub struct WorkerSpawnSpec {
     pub tainted_markers: Vec<String>,
     pub tainted_fixtures: Vec<String>,
     pub extra_pytest_args: Vec<String>,
+    pub passthrough_stdout: bool,
     pub host: String,
     pub port: u16,
     pub auth_token: String,
@@ -281,7 +286,7 @@ pub async fn spawn_worker(
         .with_context(|| format!("spawn Python worker via {}", spec.python_exe))?;
     let pid = child.id().unwrap_or(0);
 
-    let stderr_buf = attach_pipe_drainers(&mut child);
+    let stderr_buf = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
 
     let (stream, boot_ms, remote_pid) =
         accept_matching_worker(listener, &spec.auth_token, &worker_id).await?;
@@ -334,7 +339,7 @@ fn build_worker_boot_json(
     .to_string()
 }
 
-fn attach_pipe_drainers(child: &mut Child) -> Arc<Mutex<String>> {
+fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> Arc<Mutex<String>> {
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     if let Some(mut err_pipe) = child.stderr.take() {
         let buf_clone = Arc::clone(&stderr_buf);
@@ -360,6 +365,11 @@ fn attach_pipe_drainers(child: &mut Child) -> Arc<Mutex<String>> {
             while let Ok(n) = out_pipe.read(&mut sink).await {
                 if n == 0 {
                     break;
+                }
+                if passthrough_stdout {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(&sink[..n]);
+                    let _ = out.flush();
                 }
             }
         });
@@ -403,7 +413,7 @@ pub async fn spawn_worker_pool(
             .spawn()
             .with_context(|| format!("spawn Python worker {worker_id}"))?;
         let pid = child.id().unwrap_or(0);
-        let stderr_buf = attach_pipe_drainers(&mut child);
+        let stderr_buf = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
 
         launched.push((slot_index, lane, worker_id, pid, child, sandbox, stderr_buf));
     }
@@ -760,6 +770,7 @@ pub async fn execute_cold_run_with_exclusions(
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
+        passthrough_stdout: cfg.passthrough_stdout,
         host: "127.0.0.1".to_owned(),
         port,
         auth_token,
