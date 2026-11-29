@@ -9,6 +9,14 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Configurable serial-lane and tainted markers/fixtures (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
+  - Added `serial_markers`, `tainted_markers`, and `tainted_fixtures` (default `["live_server"]`)
+    to `PyrnConfig` in `.pyrn.toml` / `[tool.pyrn]`, replacing hardcoded repository-specific
+    marker and fixture names across `pyrn-core`, `discovery.rs`, `pyrn_worker.py`, and
+    `pytest_pyrn_trace.py`.
+  - Forwarded configured `tainted_markers` and `tainted_fixtures` into workers via boot JSON,
+    wired `serial_markers` into lane classification with per-marker `-m "not <marker>"` exclusion,
+    and surfaced all three lists in `pyrn config show` and `pyrn config init`.
 - **Auto-detect `pytest.ini`, `.pytest.ini`, `tox.ini`, and `setup.cfg` (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
   - Extended `PyrnConfig` (`from_tree` and `load_from_dir`) with a zero-dependency INI parser following
     pytest's standard config discovery precedence (`pytest.ini`, `.pytest.ini`, `pyproject.toml`

@@ -1303,10 +1303,13 @@ conftest_policy = \"smart_fixture_scoped\"\n\
 unknown_path_policy = \"full\"\n\
 env_allowlist_prefixes = [\"DJANGO_\", \"RAY_\"]\n\
 extra_full_triggers = []\n\
+tainted_markers = []\n\
+tainted_fixtures = [\"live_server\"]\n\
 \n\
 [runner]\n\
 worker_mem_mb = 300\n\
-pure_autouse_guards = []\n"
+pure_autouse_guards = []\n\
+serial_markers = []\n"
             );
             fs::write(&target, starter.as_bytes())
                 .with_context(|| format!("write '{}'", target.display()))?;

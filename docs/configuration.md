@@ -38,6 +38,9 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `norecursedirs` | pytest config / `[tool.pytest.ini_options]`, top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `[]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (applied alongside built-in VCS/build directory exclusions). |
 | `source_roots` | `[tool.hatch.build.targets.wheel].packages` (auto-extracted) | `list[str]` | `[]` (+ auto `"src"` if `src/*/__init__.py` exists, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Not parsed from `.pyrn.toml`; detected from `pyproject.toml` or repository layout (or set via `PyrnConfig` in Rust). |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
+| `serial_markers` | top-level, `[runner]` | `list[str]` | `[]` | Pytest marker names whose test files route to the dedicated single-worker `serial_external` lane (unless excluded via `-m "not <marker>"`). |
+| `tainted_markers` | top-level, `[runner]`, `[tia]` | `list[str]` | `[]` | Pytest marker names whose tests are classified `TaintedAlwaysRun` and excluded from CAS cache hits and seeding. |
+| `tainted_fixtures` | top-level, `[runner]`, `[tia]` | `list[str]` | `["live_server"]` | Pytest fixture names whose requesting tests are classified `TaintedAlwaysRun` and excluded from CAS cache hits and seeding. |
 | `ignore` | top-level, `[runner]` | `list[str]` | `[]` | Repository-relative test file or directory paths excluded from discovery, `pyrn plan`, and TIA. |
 | `ignore_globs` | top-level, `[runner]` | `list[str]` | `[]` | Wildcard glob patterns (`*`, `?`, `**/`) excluded from discovery, `pyrn plan`, and TIA. |
 | `max_workers` | top-level, `[runner]` | `usize` (positive; `0` ignored) | unset | Hard upper cap on `-w auto` worker selection (`limiting_factor = "config_max_workers"`). |
@@ -63,12 +66,18 @@ conftest_policy = "smart_fixture_scoped"
 unknown_path_policy = "full"
 env_allowlist_prefixes = ["DJANGO_", "RAY_", "APP_FEATURE_"]
 extra_full_triggers = ["config/runtime_defaults.yaml"]
+tainted_markers = ["live_cluster", "postgresql"]
+tainted_fixtures = ["live_server", "external_cluster"]
 
 [runner]
 max_workers = 8
 worker_mem_mb = 350
 pure_autouse_guards = ["_reset_in_memory_registry"]
+serial_markers = ["live_cluster", "postgresql"]
 ```
+
+!!! note "Migrating stack-specific markers and fixtures from earlier `0.2.x` releases"
+    Projects that previously relied on built-in `real_ray`, `live_cluster`, `postgresql`, `compiled_graph_opt_in`, `ray_cluster`, or `live_ray_cluster` lane/taint rules can now declare them explicitly via `serial_markers`, `tainted_markers`, and `tainted_fixtures` in `.pyrn.toml` or `[tool.pyrn]`. Dynamic PEP 578 audit hooks (`subprocess.Popen` and `socket.connect`) continue to taint impure tests automatically without configuration.
 
 ### Embedded `pyproject.toml` example
 

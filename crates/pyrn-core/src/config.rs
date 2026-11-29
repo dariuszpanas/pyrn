@@ -58,6 +58,17 @@ pub struct PyrnConfig {
     pub source_roots: Vec<String>,
     /// Opt-in project autouse fixtures verified to be pure/DB-conditional guards (zero hardcoding in engine!).
     pub pure_autouse_guards: Vec<String>,
+    /// Pytest markers whose test files route to the dedicated `serial_external` worker lane
+    /// (unless excluded via `-m "not <marker>"`).
+    #[serde(default)]
+    pub serial_markers: Vec<String>,
+    /// Pytest markers whose tests are classified `TaintedAlwaysRun` and excluded from CAS caching.
+    #[serde(default)]
+    pub tainted_markers: Vec<String>,
+    /// Pytest fixture names whose requesting tests are classified `TaintedAlwaysRun` and excluded
+    /// from CAS caching (default: `["live_server"]`).
+    #[serde(default)]
+    pub tainted_fixtures: Vec<String>,
     /// Repository-relative paths (files or directories) excluded from test discovery and TIA.
     pub ignore: Vec<String>,
     /// Glob patterns excluded from test discovery and TIA (e.g. `*_slow.py`, `tests/e2e/*`).
@@ -89,6 +100,9 @@ impl Default for PyrnConfig {
             pytest_config_source: None,
             source_roots: Vec::new(),
             pure_autouse_guards: Vec::new(),
+            serial_markers: Vec::new(),
+            tainted_markers: Vec::new(),
+            tainted_fixtures: vec!["live_server".to_string()],
             ignore: Vec::new(),
             ignore_globs: Vec::new(),
             max_workers: None,
@@ -116,6 +130,12 @@ struct PyrnTomlFile {
     norecursedirs: Option<Vec<String>>,
     #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
+    #[serde(default)]
+    serial_markers: Option<Vec<String>>,
+    #[serde(default)]
+    tainted_markers: Option<Vec<String>>,
+    #[serde(default)]
+    tainted_fixtures: Option<Vec<String>>,
     #[serde(default)]
     ignore: Option<Vec<String>>,
     #[serde(default)]
@@ -147,6 +167,12 @@ struct PyrnRunnerSection {
     #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
     #[serde(default)]
+    serial_markers: Option<Vec<String>>,
+    #[serde(default)]
+    tainted_markers: Option<Vec<String>>,
+    #[serde(default)]
+    tainted_fixtures: Option<Vec<String>>,
+    #[serde(default)]
     ignore: Option<Vec<String>>,
     #[serde(default)]
     ignore_globs: Option<Vec<String>>,
@@ -168,6 +194,10 @@ struct PyrnTiaSection {
     env_allowlist_prefixes: Option<Vec<String>>,
     #[serde(default)]
     extra_full_triggers: Option<Vec<String>>,
+    #[serde(default)]
+    tainted_markers: Option<Vec<String>>,
+    #[serde(default)]
+    tainted_fixtures: Option<Vec<String>>,
 }
 
 impl PyrnConfig {
@@ -418,6 +448,15 @@ impl PyrnConfig {
         if let Some(v) = parsed.pure_autouse_guards {
             self.pure_autouse_guards = v;
         }
+        if let Some(v) = parsed.serial_markers {
+            self.serial_markers = v;
+        }
+        if let Some(v) = parsed.tainted_markers {
+            self.tainted_markers = v;
+        }
+        if let Some(v) = parsed.tainted_fixtures {
+            self.tainted_fixtures = v;
+        }
         if let Some(v) = parsed.ignore {
             self.ignore = v;
         }
@@ -452,6 +491,15 @@ impl PyrnConfig {
             if let Some(v) = runner.pure_autouse_guards {
                 self.pure_autouse_guards = v;
             }
+            if let Some(v) = runner.serial_markers {
+                self.serial_markers = v;
+            }
+            if let Some(v) = runner.tainted_markers {
+                self.tainted_markers = v;
+            }
+            if let Some(v) = runner.tainted_fixtures {
+                self.tainted_fixtures = v;
+            }
             if let Some(v) = runner.ignore {
                 self.ignore = v;
             }
@@ -480,6 +528,12 @@ impl PyrnConfig {
             }
             if let Some(v) = tia.extra_full_triggers {
                 self.extra_full_triggers = v;
+            }
+            if let Some(v) = tia.tainted_markers {
+                self.tainted_markers = v;
+            }
+            if let Some(v) = tia.tainted_fixtures {
+                self.tainted_fixtures = v;
             }
         }
     }

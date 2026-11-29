@@ -77,10 +77,8 @@ _UNSAFE_FAST_PATH_MODULE_TOKENS = (
     "django.template",
 )
 
-_TAINTED_MARKERS = frozenset(
-    {"real_ray", "live_cluster", "postgresql", "compiled_graph_opt_in"}
-)
-_TAINTED_FIXTURES = frozenset({"ray_cluster", "live_ray_cluster", "live_server"})
+_DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
+_DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
 _AUDIT_EVENTS = frozenset(
     {"open", "os.listdir", "os.scandir", "subprocess.Popen", "socket.connect"}
 )
@@ -274,6 +272,8 @@ class _WorkerTracer:
         root: Path,
         granularity: str = "file",
         capture_symbols: bool = False,
+        tainted_markers: frozenset[str] = _DEFAULT_TAINTED_MARKERS,
+        tainted_fixtures: frozenset[str] = _DEFAULT_TAINTED_FIXTURES,
     ) -> None:
         self.root = root.resolve()
         root_s = str(self.root)
@@ -283,6 +283,8 @@ class _WorkerTracer:
         self.root_lower = root_s.lower()
         self.granularity = granularity
         self.capture_symbols = capture_symbols
+        self.tainted_markers = tainted_markers
+        self.tainted_fixtures = tainted_fixtures
         self.active: _ActiveTestCapture | None = None
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
@@ -386,10 +388,10 @@ class _WorkerTracer:
         fixtures = sorted(set(getattr(item, "fixturenames", ())))
         taints: set[str] = set()
         for m in markers:
-            if m in _TAINTED_MARKERS:
+            if m in self.tainted_markers:
                 taints.add(f"marker:{m}")
         for f in fixtures:
-            if f in _TAINTED_FIXTURES:
+            if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
 
         should_restart = self.granularity == "test" or rel_file != self.last_file_path
@@ -1263,6 +1265,18 @@ def main() -> int:
     sqlite_template_path: str = cfg.get("sqlite_template_path") or ""
     extra_pytest_args: list[str] = list(cfg.get("extra_pytest_args") or [])
     pure_autouse_guards: frozenset[str] = frozenset(cfg.get("pure_autouse_guards") or ())
+    raw_tainted_markers = cfg.get("tainted_markers")
+    tainted_markers: frozenset[str] = (
+        frozenset(m.strip() for m in raw_tainted_markers if isinstance(m, str) and m.strip())
+        if raw_tainted_markers is not None
+        else _DEFAULT_TAINTED_MARKERS
+    )
+    raw_tainted_fixtures = cfg.get("tainted_fixtures")
+    tainted_fixtures: frozenset[str] = (
+        frozenset(f.strip() for f in raw_tainted_fixtures if isinstance(f, str) and f.strip())
+        if raw_tainted_fixtures is not None
+        else _DEFAULT_TAINTED_FIXTURES
+    )
     boot_cov_data_file: str | None = cfg.get("cov_data_file")
     boot_cov_source: list[str] = _normalize_cov_list(cfg.get("cov_source"))
     boot_cov_include: list[str] = _normalize_cov_list(cfg.get("cov_include"))
@@ -1352,7 +1366,11 @@ def main() -> int:
 
     keepalive_sentinel = _make_keepalive_item(session)
     module_safe_cache: dict[Path, bool] = {}
-    tracer = _WorkerTracer(root=project_root)
+    tracer = _WorkerTracer(
+        root=project_root,
+        tainted_markers=tainted_markers,
+        tainted_fixtures=tainted_fixtures,
+    )
 
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 

@@ -27,8 +27,8 @@ pub enum CacheSafety {
     DeterministicCacheable,
     /// Deterministic conditional on explicit environment variable `(key, value)` hashes.
     EnvDependentCacheable { env_keys: Vec<String> },
-    /// Impure/external/resource-owning test (`real_ray`, `live_cluster`, `postgresql`, network, subprocess).
-    /// NEVER served from cache; always executes when selected or in full runs.
+    /// Impure/external/resource-owning test (configured `tainted_markers` / `tainted_fixtures`,
+    /// network, or subprocess calls). NEVER served from cache; always executes when selected.
     TaintedAlwaysRun { reasons: Vec<String> },
 }
 
@@ -309,19 +309,29 @@ impl DependencyGraph {
         if config.project.pure_autouse_guards.is_empty() {
             config.project.pure_autouse_guards = detected_proj.pure_autouse_guards;
         }
+        let default_proj = PyrnConfig::default();
+        if config.project.serial_markers == default_proj.serial_markers {
+            config.project.serial_markers = detected_proj.serial_markers;
+        }
+        if config.project.tainted_markers == default_proj.tainted_markers {
+            config.project.tainted_markers = detected_proj.tainted_markers;
+        }
+        if config.project.tainted_fixtures == default_proj.tainted_fixtures {
+            config.project.tainted_fixtures = detected_proj.tainted_fixtures;
+        }
         if config.project.extra_full_triggers.is_empty() {
             config.project.extra_full_triggers = detected_proj.extra_full_triggers;
         }
-        if config.project.python_files == PyrnConfig::default().python_files {
+        if config.project.python_files == default_proj.python_files {
             config.project.python_files = detected_proj.python_files;
         }
-        if config.project.python_classes == PyrnConfig::default().python_classes {
+        if config.project.python_classes == default_proj.python_classes {
             config.project.python_classes = detected_proj.python_classes;
         }
-        if config.project.python_functions == PyrnConfig::default().python_functions {
+        if config.project.python_functions == default_proj.python_functions {
             config.project.python_functions = detected_proj.python_functions;
         }
-        if config.project.testpaths == PyrnConfig::default().testpaths {
+        if config.project.testpaths == default_proj.testpaths {
             config.project.testpaths = detected_proj.testpaths;
         }
         if config.project.norecursedirs.is_empty() {

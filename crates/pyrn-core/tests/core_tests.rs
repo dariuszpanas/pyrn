@@ -1395,3 +1395,85 @@ fn pytest_ini_tox_ini_setup_cfg_discovery_precedence_and_norecursedirs() {
     );
     assert_eq!(cfg_override.testpaths, vec!["override_tests".to_owned()]);
 }
+
+#[test]
+fn configurable_serial_markers_and_tainted_markers_fixtures_control_cache_safety() {
+    // 1. Defaults: `live_server` is tainted; repo-specific markers/fixtures are NOT hardcoded.
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "tests/test_mix.py",
+        br#"
+import pytest
+
+@pytest.mark.custom_ext
+def test_with_custom_marker():
+    assert True
+
+def test_with_custom_fixture(ext_bus):
+    assert ext_bus is not None
+
+def test_with_live_server(live_server):
+    assert live_server is not None
+
+def test_pure():
+    assert 1 + 1 == 2
+"#
+        .to_vec(),
+    );
+
+    let default_cfg = PyrnConfig::from_tree(&base);
+    assert!(default_cfg.serial_markers.is_empty());
+    assert!(default_cfg.tainted_markers.is_empty());
+    assert_eq!(default_cfg.tainted_fixtures, vec!["live_server".to_owned()]);
+
+    let g_def = DependencyGraph::build(&base, None, GraphConfig::default());
+    let keys_def = g_def.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+    let safety_of = |keys: &[pyrn_core::TestCacheKeyRecord], suffix: &str| {
+        keys.iter()
+            .find(|k| k.nodeid.ends_with(suffix))
+            .unwrap()
+            .safety
+            .clone()
+    };
+    assert!(!safety_of(&keys_def, "test_with_custom_marker").is_tainted());
+    assert!(!safety_of(&keys_def, "test_with_custom_fixture").is_tainted());
+    assert!(safety_of(&keys_def, "test_with_live_server").is_tainted());
+    assert!(!safety_of(&keys_def, "test_pure").is_tainted());
+
+    // 2. Configure custom `serial_markers`, `tainted_markers`, and `tainted_fixtures` in `.pyrn.toml`.
+    let mut configured = base.clone();
+    configured.insert(
+        ".pyrn.toml",
+        br#"
+[runner]
+serial_markers = ["exclusive_gpu"]
+
+[tia]
+tainted_markers = ["custom_ext"]
+tainted_fixtures = ["ext_bus"]
+"#
+        .to_vec(),
+    );
+    let cfg = PyrnConfig::from_tree(&configured);
+    assert_eq!(cfg.serial_markers, vec!["exclusive_gpu".to_owned()]);
+    assert_eq!(cfg.tainted_markers, vec!["custom_ext".to_owned()]);
+    assert_eq!(cfg.tainted_fixtures, vec!["ext_bus".to_owned()]);
+
+    let g_cfg = DependencyGraph::build(&configured, None, GraphConfig::default());
+    let keys_cfg = g_cfg.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        safety_of(&keys_cfg, "test_with_custom_marker"),
+        CacheSafety::TaintedAlwaysRun {
+            reasons: vec!["marker:custom_ext".to_owned()]
+        }
+    );
+    assert_eq!(
+        safety_of(&keys_cfg, "test_with_custom_fixture"),
+        CacheSafety::TaintedAlwaysRun {
+            reasons: vec!["fixture:ext_bus".to_owned()]
+        }
+    );
+    // Explicitly overriding `tainted_fixtures = ["ext_bus"]` replaces the default `live_server`.
+    assert!(!safety_of(&keys_cfg, "test_with_live_server").is_tainted());
+    assert!(!safety_of(&keys_cfg, "test_pure").is_tainted());
+}

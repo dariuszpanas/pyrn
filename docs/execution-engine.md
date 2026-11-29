@@ -26,7 +26,7 @@ Each worker boots a single persistent `pytest.Config` and `pytest.Session` once 
 | --- | --- | --- |
 | `hermetic` | Default when neither DB nor external markers are present. | Runs pure Python and mocked unit tests. Steals from `sqlite_django` only after the `hermetic` queue drains. |
 | `sqlite_django` | File contains `django_db`, `transactional_db`, `django_db_reset_sequences`, `django_db_serialized_rollback`, `admin_client`, `admin_user`, `live_server`, `MigrationExecutor`, `TransactionTestCase`, `TestCase)`, `(TestCase`, `(db)`, `(db,`, `, db)`, `, db,`, or `db:`. | Keeps warm Django/SQLite session state together. Steals from `hermetic` only after the `sqlite_django` queue drains. |
-| `serial_external` | File contains `pytest.mark.real_ray`, `pytest.mark.live_cluster`, or `pytest.mark.postgresql` (unless `-m` excludes all three with `not real_ray`, `not live_cluster`, and `not postgresql`). | Runs sequentially on a single dedicated worker (never sharded, never steals across lanes). |
+| `serial_external` | File uses a pytest marker configured in `serial_markers` in `.pyrn.toml` / `[tool.pyrn]` (unless that marker is excluded via `-m "not <marker>"`). | Runs sequentially on a single dedicated worker (never sharded, never steals across lanes). |
 
 Worker allocation differs by mode:
 

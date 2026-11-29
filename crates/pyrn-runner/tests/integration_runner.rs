@@ -3013,3 +3013,140 @@ async fn autodetects_pytest_ini_tox_ini_and_setup_cfg_without_pyproject() {
         );
     }
 }
+
+#[tokio::test]
+async fn custom_serial_markers_and_tainted_markers_fixtures_work_end_to_end() {
+    use pyrn_runner::ResourceLane;
+
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping configurable lanes/taints test: no Python with pytest found");
+        return;
+    };
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tempfile::tempdir().expect("cache");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\n  \"exclusive_hw: serial lane\",\n  \"non_deterministic: bypass CAS\",\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join(".pyrn.toml"),
+        concat!(
+            "[runner]\n",
+            "serial_markers = [\"exclusive_hw\"]\n",
+            "[tia]\n",
+            "tainted_markers = [\"non_deterministic\"]\n",
+            "tainted_fixtures = [\"external_bus\"]\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef external_bus():\n    return 'bus'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_serial_lane.py"),
+        "import pytest\n\n@pytest.mark.exclusive_hw\ndef test_hw_step():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_taint_and_cache.py"),
+        concat!(
+            "import pytest\n\n",
+            "def test_pure_cached():\n",
+            "    assert 2 + 2 == 4\n\n",
+            "@pytest.mark.non_deterministic\n",
+            "def test_marked_tainted():\n",
+            "    assert True\n\n",
+            "def test_fixture_tainted(external_bus):\n",
+            "    assert external_bus == 'bus'\n",
+        ),
+    )
+    .unwrap();
+
+    // Run 1 with `--cache`: seeds pure tests, routes `test_serial_lane.py` to `SerialExternal`,
+    // and records worker-side + static taints for `non_deterministic` and `external_bus`.
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let r1 = execute_unified_run(&opts).await.expect("run 1");
+    assert_eq!(r1.report.exit_code, 0, "{r1:?}");
+    assert_eq!(r1.report.passed, 4);
+    assert_eq!(r1.report.tests_tainted, 2, "{r1:?}");
+    let hw_rec = r1
+        .report
+        .results
+        .iter()
+        .find(|r| r.nodeid == "tests/test_serial_lane.py::test_hw_step")
+        .expect("serial lane result");
+    assert_eq!(
+        hw_rec.lane,
+        ResourceLane::SerialExternal,
+        "configured serial_markers must route test file to SerialExternal lane"
+    );
+    // Worker traces MUST carry configured marker & fixture taint reasons too!
+    let marked_trace = r1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "tests/test_taint_and_cache.py::test_marked_tainted")
+        .expect("marked trace");
+    assert!(
+        marked_trace
+            .taint_reasons
+            .iter()
+            .any(|r| r == "marker:non_deterministic"),
+        "worker trace missing marker taint: {:?}",
+        marked_trace.taint_reasons
+    );
+    let fixture_trace = r1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "tests/test_taint_and_cache.py::test_fixture_tainted")
+        .expect("fixture trace");
+    assert!(
+        fixture_trace
+            .taint_reasons
+            .iter()
+            .any(|r| r == "fixture:external_bus"),
+        "worker trace missing fixture taint: {:?}",
+        fixture_trace.taint_reasons
+    );
+
+    // Run 2 with `--cache`: pure tests (`test_hw_step`, `test_pure_cached`) hit CAS cache (2 cached),
+    // while both custom-tainted tests ALWAYS re-execute (2 executed, 0 cached)!
+    let r2 = execute_unified_run(&opts).await.expect("run 2");
+    assert_eq!(r2.report.exit_code, 0, "{r2:?}");
+    assert_eq!(r2.report.tests_cached, 2, "{r2:?}");
+    assert_eq!(r2.report.passed, 2, "{r2:?}");
+    let executed_ids: Vec<&str> = r2
+        .report
+        .results
+        .iter()
+        .filter(|r| r.outcome != pyrn_runner::TestOutcome::Cached)
+        .map(|r| r.nodeid.as_str())
+        .collect();
+    assert_eq!(
+        executed_ids,
+        vec![
+            "tests/test_taint_and_cache.py::test_fixture_tainted",
+            "tests/test_taint_and_cache.py::test_marked_tainted",
+        ]
+    );
+}

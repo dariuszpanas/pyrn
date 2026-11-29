@@ -42,15 +42,6 @@ const DB_INDICATORS: &[&str] = &[
     "db:",
 ];
 
-const EXTERNAL_INDICATORS: &[&str] = &[
-    "@pytest.mark.real_ray",
-    "pytest.mark.real_ray",
-    "@pytest.mark.live_cluster",
-    "pytest.mark.live_cluster",
-    "@pytest.mark.postgresql",
-    "pytest.mark.postgresql",
-];
-
 const MODULE_FIXTURE_INDICATORS: &[&str] = &[
     "scope=\"module\"",
     "scope='module'",
@@ -484,14 +475,6 @@ pub fn discover_test_files_with_targets(
         }
     }
 
-    let excludes_external = exclude_markers
-        .map(|m| {
-            m.contains("not real_ray")
-                && m.contains("not live_cluster")
-                && m.contains("not postgresql")
-        })
-        .unwrap_or(false);
-
     let mut out = Vec::with_capacity(seen.len());
     for (rel_path, abs_path) in seen {
         let content = fs::read_to_string(&abs_path)
@@ -502,10 +485,15 @@ pub fn discover_test_files_with_targets(
             .iter()
             .any(|pat| content.contains(pat));
 
-        let has_external = EXTERNAL_INDICATORS.iter().any(|pat| content.contains(pat));
+        let has_serial = config.serial_markers.iter().any(|marker| {
+            let m = marker.trim();
+            !m.is_empty()
+                && marker_used_in_source(&content, m)
+                && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
+        });
         let has_db = DB_INDICATORS.iter().any(|pat| content.contains(pat));
 
-        let lane = if has_external && !excludes_external {
+        let lane = if has_serial {
             ResourceLane::SerialExternal
         } else if has_db {
             ResourceLane::SqliteDjango
@@ -537,6 +525,46 @@ pub fn discover_test_files(
 ) -> Result<Vec<DiscoveredFile>> {
     discover_test_files_with_targets(project_root, targets, exclude_markers, config)
         .map(|(files, _)| files)
+}
+
+fn is_py_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn marker_used_in_source(content: &str, marker: &str) -> bool {
+    let needle = format!("pytest.mark.{marker}");
+    let mut start = 0;
+    while let Some(pos) = content[start..].find(&needle) {
+        let end = start + pos + needle.len();
+        let next_is_ident = content[end..].chars().next().is_some_and(is_py_ident_char);
+        if !next_is_ident {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn marker_excluded_by_expr(expr: &str, marker: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let needle = format!("not {marker}");
+    let mut start = 0;
+    while let Some(pos) = expr[start..].find(&needle) {
+        let abs_start = start + pos;
+        let abs_end = abs_start + needle.len();
+        let prev_is_ident = abs_start > 0
+            && expr[..abs_start]
+                .chars()
+                .next_back()
+                .is_some_and(is_py_ident_char);
+        let next_is_ident =
+            abs_end < bytes.len() && expr[abs_end..].chars().next().is_some_and(is_py_ident_char);
+        if !prev_is_ident && !next_is_ident {
+            return true;
+        }
+        start = abs_end;
+    }
+    false
 }
 
 fn is_ignored_dir(name: &str) -> bool {
@@ -954,5 +982,65 @@ mod tests {
             reverse_inter,
             vec!["tests/test_a.py::TestCls::test_m[p1]".to_owned()]
         );
+    }
+
+    #[test]
+    fn custom_serial_markers_route_to_serial_lane_and_respect_marker_exclusion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tests_dir = dir.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            tests_dir.join("test_gpu.py"),
+            "import pytest\n\n@pytest.mark.gpu\ndef test_cuda():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_gpu_v2.py"),
+            "import pytest\n\n@pytest.mark.gpu_v2\ndef test_other():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_plain.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+
+        // With default empty `serial_markers`, all three files stay Hermetic.
+        let default_cfg = PyrnConfig::default();
+        let default_files =
+            discover_test_files(dir.path(), &["tests".to_owned()], None, &default_cfg).unwrap();
+        assert!(
+            default_files
+                .iter()
+                .all(|f| f.lane == ResourceLane::Hermetic)
+        );
+
+        // With configured `serial_markers = ["gpu"]`, ONLY exact `gpu` (not `gpu_v2`) routes to SerialExternal.
+        let custom_cfg = PyrnConfig {
+            serial_markers: vec!["gpu".to_owned(), "live_hardware".to_owned()],
+            ..PyrnConfig::default()
+        };
+        let custom_files =
+            discover_test_files(dir.path(), &["tests".to_owned()], None, &custom_cfg).unwrap();
+        let lane_of = |name: &str| {
+            custom_files
+                .iter()
+                .find(|f| f.rel_path.ends_with(name))
+                .expect(name)
+                .lane
+        };
+        assert_eq!(lane_of("test_gpu.py"), ResourceLane::SerialExternal);
+        assert_eq!(lane_of("test_gpu_v2.py"), ResourceLane::Hermetic);
+        assert_eq!(lane_of("test_plain.py"), ResourceLane::Hermetic);
+
+        // Excluding `-m "not gpu"` demotes `test_gpu.py` back to Hermetic without requiring `not live_hardware`.
+        let excl_files = discover_test_files(
+            dir.path(),
+            &["tests".to_owned()],
+            Some("not gpu"),
+            &custom_cfg,
+        )
+        .unwrap();
+        assert!(excl_files.iter().all(|f| f.lane == ResourceLane::Hermetic));
     }
 }
