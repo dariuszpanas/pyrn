@@ -11,18 +11,19 @@
 
 use crate::discovery::{
     RepoFingerprint, compute_migrations_hash, diff_changed_test_files,
-    discover_test_files_with_targets, resolve_targets, scan_repo_fingerprint,
+    discover_test_files_with_targets, merge_explicit_allowlists, resolve_targets,
+    scan_repo_fingerprint,
 };
 use crate::isolation::{
     CacheLayout, generate_auth_token, has_non_empty_cov_filters, merge_coverage_shards_with_config,
     resolve_cov_config, short_sandbox_root, validate_cov_filters,
 };
 use crate::protocol::{
-    ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, ResourceLane, RunReport,
-    SlotRole, WorkerCommand, WorkerEvent,
+    ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, LastFailedNoFailures,
+    ResourceLane, RunReport, SlotRole, WorkerCommand, WorkerEvent,
 };
 use crate::resources::detect_worker_budget;
-use crate::scheduler::{AffinityWorkQueue, TimingHistory};
+use crate::scheduler::{AffinityWorkQueue, LastFailedStore, TimingHistory};
 use crate::supervisor::{
     LiveWorker, RunConfig, WorkerSpawnSpec, empty_report, execute_on_pool, find_conftest_seed_dir,
     spawn_worker, spawn_worker_pool,
@@ -258,6 +259,9 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 explicit_nodeids_by_file,
                 exclude_nodeids_by_file,
                 maxfail,
+                last_failed,
+                last_failed_no_failures,
+                failed_first,
             } => {
                 if auth_token != rpc_token {
                     let _ = write_daemon_resp(
@@ -369,8 +373,44 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                         continue;
                     }
                 };
+                let mut last_failed_store =
+                    LastFailedStore::load_existing(&cache.last_failed_path, &cfg.project_root);
+                let effective_caller_explicit = if last_failed {
+                    if last_failed_store.is_empty() {
+                        if last_failed_no_failures == LastFailedNoFailures::None {
+                            let rep = empty_report(
+                                "warm-daemon",
+                                cfg.role,
+                                ConfidenceTier::StrictImpacted,
+                                pool.len(),
+                                &budget.limiting_factor,
+                                t_run.elapsed().as_millis() as u64,
+                                t_disc.elapsed().as_millis() as u64,
+                            );
+                            let _ = write_daemon_resp(
+                                &mut w_half,
+                                &DaemonResponse::RunResult {
+                                    report: Box::new(rep),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
+                        explicit_nodeids_by_file.as_deref().cloned()
+                    } else {
+                        Some(merge_explicit_allowlists(
+                            explicit_nodeids_by_file.as_deref(),
+                            &last_failed_store.failed_by_file,
+                        ))
+                    }
+                } else {
+                    explicit_nodeids_by_file.as_deref().cloned()
+                };
+                let priority_files = (failed_first && !last_failed_store.is_empty())
+                    .then(|| last_failed_store.failed_files());
+
                 let (files, nodeid_filters_by_file) = resolved_targets
-                    .filter_discovered_files(discovered_files, explicit_nodeids_by_file.as_deref());
+                    .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
                 let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
                 if files.is_empty() {
@@ -393,13 +433,14 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     continue;
                 }
 
-                let (queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters(
+                let (queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters_and_priority(
                     &files,
                     &history,
                     pool.len(),
                     shard_heavy,
                     &nodeid_filters_by_file,
                     exclude_nodeids_by_file.as_deref(),
+                    priority_files.as_ref(),
                 );
 
                 if queue.remaining() == 0 {
@@ -448,6 +489,9 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     test_timeout_secs,
                     reruns,
                     maxfail: maxfail.map(|n| n as usize).filter(|&n| n > 0),
+                    last_failed,
+                    last_failed_no_failures,
+                    failed_first,
                     fast_path,
                     shard_heavy,
                     sqlite_template: cfg.sqlite_template,
@@ -510,6 +554,17 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
 
                 report.wall_ms = t_run.elapsed().as_millis() as u64;
                 history.update_and_save(&cache.timings_path, &report.results);
+                let ran_partial_subset = !run_cfg.targets.is_empty()
+                    || run_cfg.markers.is_some()
+                    || run_cfg.keyword.is_some()
+                    || run_cfg.last_failed
+                    || run_cfg.maxfail.is_some_and(|n| n > 0)
+                    || run_cfg.explicit_nodeids_by_file.is_some()
+                    || exclude_nodeids_by_file
+                        .as_deref()
+                        .is_some_and(|m| !m.is_empty());
+                last_failed_store.update_from_results(&report.results, ran_partial_subset);
+                last_failed_store.save(&cache.last_failed_path);
                 runs_served += 1;
 
                 let _ = write_daemon_resp(
@@ -706,6 +761,9 @@ pub async fn execute_via_daemon_with_exclusions(
             .maxfail
             .filter(|&n| n > 0)
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        last_failed: cfg.last_failed,
+        last_failed_no_failures: cfg.last_failed_no_failures,
+        failed_first: cfg.failed_first,
     })
     .await?;
 

@@ -110,6 +110,9 @@ pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv -
 | `--reruns <N>` | — | — | `0` | Auto-rerun non-`TimedOut` failing tests up to `N` times to classify flakes (`ExecVerdict::Flaky`). |
 | `--exitfirst` | `-x` | — | `false` | Stop scheduling and exit immediately on the first deterministic failure (equivalent to `--maxfail=1`). |
 | `--maxfail <N>` | — | — | unset | Stop execution once `N` deterministic failures occur (`0` disables the limit). Flaky tests that recover on `--reruns` do not prematurely trip `--maxfail`. |
+| `--lf` | `--last-failed` | — | `false` | Re-run only tests that failed on the previous run (persisted in `last_failed.json` inside the project cache directory). |
+| `--lfnf <MODE>` | — | — | `all` | Behavior of `--lf` when no prior failures are recorded: `all` (run all selected tests) or `none` (skip execution and exit `0`). |
+| `--ff` | `--failed-first` | — | `false` | Prioritize previously failed test files at the front of the work queue, followed by the rest of the suite. |
 | `--test-timeout <SECS>` | — | — | `60` | Hard per-test watchdog timeout in seconds (clamped to `>= 1`). Collection watchdog uses `max(45, 2 * test_timeout)` seconds. |
 | `--markers <EXPR>` | `-m` | — | unset | Pytest marker expression (`-m`). Included in CAS environment fingerprint when caching. |
 | `--keyword <EXPR>` | `-k` | — | unset | Pytest keyword expression (`-k`). Included in CAS environment fingerprint when caching. |

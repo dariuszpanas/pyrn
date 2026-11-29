@@ -33,8 +33,8 @@ pub use diagnostics::{
 pub use discovery::{
     DiscoveredFile, FileContentSig, RepoFingerprint, ResolvedTargets, compute_migrations_hash,
     diff_changed_test_files, discover_test_files, discover_test_files_with_targets,
-    intersect_nodeid_selectors, nodeid_matches_selector, resolve_targets, scan_repo_fingerprint,
-    to_rel_posix,
+    intersect_nodeid_selectors, merge_explicit_allowlists, nodeid_matches_selector,
+    resolve_targets, scan_repo_fingerprint, to_rel_posix,
 };
 pub use isolation::{
     CacheLayout, EMBEDDED_TRACE_PLUGIN_PY, EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path,
@@ -45,8 +45,9 @@ pub use isolation::{
 pub use protocol::{
     CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
     DaemonRequest, DaemonResponse, DynamicTestTrace, DynamicTraceFile, ExecVerdict,
-    MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, SlotRole,
-    StreamEvent, TestOutcome, TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunMetrics,
+    RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord, WorkerCommand, WorkerEvent,
+    WorkerStats,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
@@ -55,7 +56,9 @@ pub use resources::{
     parse_cgroup_v2_cpu_max, parse_cpuset_list, parse_proc_self_cgroup_v2_rel,
     physical_default_workers, resolve_worker_budget,
 };
-pub use scheduler::{AffinityWorkQueue, TimingHistory, WorkUnit, plan_worker_split};
+pub use scheduler::{
+    AffinityWorkQueue, LastFailedStore, TimingHistory, WorkUnit, plan_worker_split,
+};
 pub use supervisor::{
     LiveWorker, RunConfig, WorkerSpawnSpec, compute_verdict, emit_stream, empty_report,
     execute_cold_run, execute_cold_run_with_exclusions, execute_on_pool, find_conftest_seed_dir,
@@ -177,6 +180,40 @@ pub async fn execute_unified_run_with_env(
     }
 
     // --- Unified TIA + CAS Cache Pipeline ---
+    if run_cfg.last_failed {
+        let lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+        if lf_store.is_empty() {
+            if run_cfg.last_failed_no_failures == LastFailedNoFailures::None {
+                let mode_label = if opts.daemon {
+                    "warm-daemon+cas"
+                } else {
+                    "cold+cas"
+                };
+                let rep = empty_report(
+                    mode_label,
+                    run_cfg.role,
+                    run_cfg.tier,
+                    0,
+                    "last_failed_none",
+                    t_total.elapsed().as_millis() as u64,
+                    0,
+                );
+                return Ok(UnifiedRunOutcome {
+                    report: rep,
+                    impact: None,
+                    env_fingerprint: layout.env_fingerprint,
+                    cache_seeded: 0,
+                    resource_budget,
+                });
+            }
+        } else {
+            run_cfg.explicit_nodeids_by_file = Some(merge_explicit_allowlists(
+                run_cfg.explicit_nodeids_by_file.as_ref(),
+                &lf_store.failed_by_file,
+            ));
+        }
+    }
+
     let pyrn_cfg = PyrnConfig::load_from_dir(&project_root);
     let tree = InMemoryTree::load_from_fs(&project_root)
         .with_context(|| format!("load repo tree {}", project_root.display()))?;

@@ -13,6 +13,17 @@ pub use pyrn_core::receipt::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Behavior of `--lf` / `--last-failed` when no failures were recorded in the previous run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LastFailedNoFailures {
+    /// Fall back to running all discovered/selected tests (matches pytest default `--lfnf=all`).
+    #[default]
+    All,
+    /// Select zero tests and exit without executing the suite (`--lfnf=none`).
+    None,
+}
+
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageFilterOptions {
@@ -245,6 +256,12 @@ pub enum DaemonRequest {
         exclude_nodeids_by_file: Option<Box<std::collections::BTreeMap<String, Vec<String>>>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         maxfail: Option<u32>,
+        #[serde(default)]
+        last_failed: bool,
+        #[serde(default)]
+        last_failed_no_failures: LastFailedNoFailures,
+        #[serde(default)]
+        failed_first: bool,
     },
 }
 

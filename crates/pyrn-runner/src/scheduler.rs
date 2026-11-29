@@ -4,7 +4,7 @@
 use crate::discovery::DiscoveredFile;
 use crate::protocol::{ResourceLane, TestRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -67,6 +67,98 @@ impl TimingHistory {
     }
 }
 
+/// Persisted last-failed nodeids stored in external cache dir (`last_failed.json`) for `--lf` and `--ff`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastFailedStore {
+    /// Failed/errored/timed-out/crashed nodeids keyed by repo-relative POSIX test file path.
+    #[serde(default)]
+    pub failed_by_file: BTreeMap<String, Vec<String>>,
+}
+
+impl LastFailedStore {
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Load `last_failed.json` and prune any test files that no longer exist under `project_root`.
+    #[must_use]
+    pub fn load_existing(path: &Path, project_root: &Path) -> Self {
+        let mut store = Self::load(path);
+        store
+            .failed_by_file
+            .retain(|rel, nids| !nids.is_empty() && project_root.join(rel).is_file());
+        store
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.failed_by_file.values().all(Vec::is_empty)
+    }
+
+    #[must_use]
+    pub fn failed_files(&self) -> BTreeSet<String> {
+        self.failed_by_file
+            .iter()
+            .filter(|(_, nids)| !nids.is_empty())
+            .map(|(file, _)| file.clone())
+            .collect()
+    }
+
+    /// Update stored failures from completed test results.
+    ///
+    /// - Full runs (`ran_partial_subset == false`) replace the stored set with failures from `results`.
+    /// - Partial runs (`--lf`, `-x`/`--maxfail`, targeted files, `-m`/`-k`, CAS skips) remove any
+    ///   executed test that now passed/recovered and add any newly failed test without erasing
+    ///   unrelated unexecuted failures.
+    pub fn update_from_results(&mut self, results: &[TestRecord], ran_partial_subset: bool) {
+        if !ran_partial_subset {
+            self.failed_by_file.clear();
+        }
+
+        for r in results {
+            let file = r
+                .nodeid
+                .split("::")
+                .next()
+                .unwrap_or(&r.nodeid)
+                .replace('\\', "/");
+            if r.outcome.is_failure() {
+                let entry = self.failed_by_file.entry(file).or_default();
+                if !entry.contains(&r.nodeid) {
+                    entry.push(r.nodeid.clone());
+                }
+            } else if ran_partial_subset && let Some(entry) = self.failed_by_file.get_mut(&file) {
+                entry.retain(|nid| nid != &r.nodeid);
+                if entry.is_empty() {
+                    self.failed_by_file.remove(&file);
+                }
+            }
+        }
+
+        for nids in self.failed_by_file.values_mut() {
+            nids.sort();
+            nids.dedup();
+        }
+        self.failed_by_file.retain(|_, nids| !nids.is_empty());
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+}
+
 /// Atomic unit of work scheduled to a worker.
 #[derive(Clone, Debug)]
 pub struct WorkUnit {
@@ -79,6 +171,8 @@ pub struct WorkUnit {
     pub exclude_nodeids: Option<Vec<String>>,
     pub estimated_ms: f64,
     pub retry_attempt: u32,
+    /// When `true`, scheduled strictly ahead of non-priority units (used by `--ff` / `--failed-first`).
+    pub priority: bool,
 }
 
 /// Affinity-partitioned LPT work-stealing queue.
@@ -138,6 +232,28 @@ impl AffinityWorkQueue {
         nodeid_filters_by_file: &BTreeMap<String, Vec<String>>,
         exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     ) -> (Self, usize, usize) {
+        Self::build_with_nodeid_filters_and_priority(
+            files,
+            history,
+            workers,
+            shard_heavy,
+            nodeid_filters_by_file,
+            exclude_nodeids_by_file,
+            None,
+        )
+    }
+
+    /// Build LPT-ordered work units with optional per-file nodeid filters, CAS exclusions, and
+    /// `priority_files` scheduled strictly ahead of non-priority files (for `--ff`).
+    pub fn build_with_nodeid_filters_and_priority(
+        files: &[DiscoveredFile],
+        history: &TimingHistory,
+        workers: usize,
+        shard_heavy: bool,
+        nodeid_filters_by_file: &BTreeMap<String, Vec<String>>,
+        exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+        priority_files: Option<&BTreeSet<String>>,
+    ) -> (Self, usize, usize) {
         let mut hermetic_units = Vec::new();
         let mut sqlite_units = Vec::new();
         let mut serial_units = Vec::new();
@@ -160,6 +276,7 @@ impl AffinityWorkQueue {
                 .and_then(|m| m.get(&f.rel_path))
                 .filter(|v| !v.is_empty())
                 .cloned();
+            let is_priority = priority_files.is_some_and(|pf| pf.contains(&f.rel_path));
 
             let est_ms = estimate_file_ms(f, history);
 
@@ -200,6 +317,7 @@ impl AffinityWorkQueue {
                         exclude_nodeids: excluded.clone(),
                         estimated_ms: est_ms / (shards as f64),
                         retry_attempt: 0,
+                        priority: is_priority,
                     };
                     next_id += 1;
                     match f.lane {
@@ -232,6 +350,7 @@ impl AffinityWorkQueue {
                     exclude_nodeids: excluded.clone(),
                     estimated_ms: est_ms / (shards as f64),
                     retry_attempt: 0,
+                    priority: is_priority,
                 };
                 next_id += 1;
                 match f.lane {
@@ -247,10 +366,12 @@ impl AffinityWorkQueue {
         hermetic_units = batch_small_units(hermetic_units, workers, &mut next_id);
         sqlite_units = batch_small_units(sqlite_units, workers, &mut next_id);
 
-        // LPT ordering: longest estimated duration first so heavy-tail items start at t=0.
+        // Priority-first then LPT ordering: `--ff` failed files start first, followed by longest
+        // estimated duration first so heavy-tail items start at t=0.
         let lpt_cmp = |a: &WorkUnit, b: &WorkUnit| {
-            b.estimated_ms
-                .total_cmp(&a.estimated_ms)
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| b.estimated_ms.total_cmp(&a.estimated_ms))
                 .then_with(|| a.unit_id.cmp(&b.unit_id))
         };
         hermetic_units.sort_by(lpt_cmp);
@@ -276,6 +397,9 @@ impl AffinityWorkQueue {
         warm_files: &HashSet<String>,
     ) -> Option<WorkUnit> {
         let pop_sticky = |dq: &mut VecDeque<WorkUnit>| -> Option<WorkUnit> {
+            if dq.front().is_some_and(|u| u.priority) {
+                return dq.pop_front();
+            }
             if !warm_files.is_empty() && dq.len() > 1 {
                 let window = dq.len().min(16);
                 if let Some(pos) = dq
@@ -386,6 +510,7 @@ fn batch_small_units(units: Vec<WorkUnit>, workers: usize, next_id: &mut usize) 
     let mut small = Vec::new();
     for u in units {
         let batchable = u.shard_total == 1
+            && !u.priority
             && u.explicit_nodeids.is_none()
             && u.exclude_nodeids.is_none()
             && u.paths.len() == 1
@@ -427,6 +552,7 @@ fn batch_small_units(units: Vec<WorkUnit>, workers: usize, next_id: &mut usize) 
             exclude_nodeids: None,
             estimated_ms: *ms,
             retry_attempt: 0,
+            priority: false,
         });
         *nid += 1;
         *ms = 0.0;
@@ -645,5 +771,98 @@ mod tests {
             .find(|u| u.paths == vec!["tests/test_b.py".to_owned()])
             .expect("unit for test_b.py");
         assert_eq!(unit_b.explicit_nodeids, None);
+    }
+
+    #[test]
+    fn last_failed_store_updates_clears_and_priority_queue_beats_sticky_warm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("tests")).unwrap();
+        fs::write(dir.path().join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+        fs::write(dir.path().join("tests/test_b.py"), "def test_b(): pass\n").unwrap();
+        let store_path = dir.path().join("last_failed.json");
+
+        let make_rec = |nodeid: &str, outcome: crate::protocol::TestOutcome| TestRecord {
+            nodeid: nodeid.to_owned(),
+            outcome,
+            setup_ms: 0.1,
+            call_ms: 1.0,
+            teardown_ms: 0.0,
+            total_ms: 1.1,
+            worker_id: "w0".to_owned(),
+            lane: ResourceLane::Hermetic,
+            fast_path: true,
+            attempts: 1,
+            longrepr: None,
+        };
+
+        // Full run: test_a and test_b fail.
+        let mut store = LastFailedStore::default();
+        store.update_from_results(
+            &[
+                make_rec(
+                    "tests/test_a.py::test_a",
+                    crate::protocol::TestOutcome::Failed,
+                ),
+                make_rec(
+                    "tests/test_b.py::test_b",
+                    crate::protocol::TestOutcome::Failed,
+                ),
+            ],
+            false,
+        );
+        store.save(&store_path);
+        let loaded = LastFailedStore::load_existing(&store_path, dir.path());
+        assert_eq!(loaded.failed_files().len(), 2);
+
+        // Partial rerun: test_a passes -> removed while test_b stays.
+        let mut partial = loaded;
+        partial.update_from_results(
+            &[make_rec(
+                "tests/test_a.py::test_a",
+                crate::protocol::TestOutcome::Passed,
+            )],
+            true,
+        );
+        assert_eq!(
+            partial.failed_files(),
+            BTreeSet::from(["tests/test_b.py".to_owned()])
+        );
+
+        // Priority scheduling puts small failed file ahead of large warm passing file.
+        let files = vec![
+            DiscoveredFile {
+                rel_path: "tests/test_big_pass.py".to_owned(),
+                abs_path: PathBuf::from("tests/test_big_pass.py"),
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 120,
+                line_count: 1000,
+                has_module_fixture: false,
+            },
+            DiscoveredFile {
+                rel_path: "tests/test_b.py".to_owned(),
+                abs_path: PathBuf::from("tests/test_b.py"),
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 1,
+                line_count: 10,
+                has_module_fixture: false,
+            },
+        ];
+        let priority = BTreeSet::from(["tests/test_b.py".to_owned()]);
+        let (mut q, _, _) = AffinityWorkQueue::build_with_nodeid_filters_and_priority(
+            &files,
+            &TimingHistory::default(),
+            1,
+            false,
+            &BTreeMap::new(),
+            None,
+            Some(&priority),
+        );
+        // Even if test_big_pass.py is warm on this worker, priority unit must pop first!
+        let warm = HashSet::from(["tests/test_big_pass.py".to_owned()]);
+        let first = q
+            .pop_for_sticky(ResourceLane::Hermetic, &warm)
+            .expect("first");
+        assert_eq!(first.paths, vec!["tests/test_b.py".to_owned()]);
+        assert!(first.priority);
     }
 }

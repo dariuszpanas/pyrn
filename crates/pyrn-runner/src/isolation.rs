@@ -37,6 +37,7 @@ pub struct CacheLayout {
     pub worker_script: PathBuf,
     pub sqlite_template_path: PathBuf,
     pub timings_path: PathBuf,
+    pub last_failed_path: PathBuf,
     pub daemon_state_path: PathBuf,
     pub cas_db_path: PathBuf,
     pub default_cov_out_path: PathBuf,
@@ -136,6 +137,7 @@ impl CacheLayout {
             &migrations_hash[..16.min(migrations_hash.len())]
         ));
         let timings_path = project_dir.join("timings.json");
+        let last_failed_path = project_dir.join("last_failed.json");
         let daemon_state_path = runtime_dir.join("daemon.json");
         let cas_db_path = project_dir.join("cas_cache.sqlite3");
         let default_cov_out_path = runtime_dir.join("coverage").join(".coverage");
@@ -146,6 +148,7 @@ impl CacheLayout {
             worker_script,
             sqlite_template_path,
             timings_path,
+            last_failed_path,
             daemon_state_path,
             cas_db_path,
             default_cov_out_path,

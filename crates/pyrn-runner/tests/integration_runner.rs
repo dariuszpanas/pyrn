@@ -2046,3 +2046,330 @@ async fn maxfail_stops_early_in_cold_daemon_and_respects_flake_reruns() {
     );
     assert_eq!(rep_det.results[0].attempts, 2);
 }
+
+#[tokio::test]
+async fn last_failed_lfnf_and_failed_first_work_in_cold_and_daemon_modes() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, LastFailedNoFailures, daemon_status, daemon_stop,
+        execute_via_daemon, serve_daemon,
+    };
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+
+    let order_log = cache_dir.path().join("exec_order.txt");
+    let order_log_py = order_log.to_string_lossy().replace('\\', "/");
+    let fail_flag = cache_dir.path().join("should_fail.flag");
+    fs::write(&fail_flag, "1").unwrap();
+    let fail_flag_py = fail_flag.to_string_lossy().replace('\\', "/");
+
+    // Make test_alpha.py appear much heavier (many tests) than test_zeta.py so LPT normally runs
+    // test_alpha.py first unless `--ff` prioritizes previously failed test_zeta.py.
+    fs::write(
+        repo.path().join("tests/test_alpha.py"),
+        format!(
+            concat!(
+                "from pathlib import Path\n",
+                "LOG = Path(r'{log}')\n\n",
+                "def _mark(name):\n",
+                "    with LOG.open('a', encoding='utf-8') as fh:\n",
+                "        fh.write(name + '\\n')\n\n",
+                "def test_a1():\n    _mark('a1')\n    assert True\n",
+                "def test_a2():\n    _mark('a2')\n    assert True\n",
+                "def test_a3():\n    _mark('a3')\n    assert True\n",
+                "def test_a4():\n    _mark('a4')\n    assert True\n",
+                "def test_a5():\n    _mark('a5')\n    assert True\n",
+            ),
+            log = order_log_py
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_zeta.py"),
+        format!(
+            concat!(
+                "from pathlib import Path\n",
+                "LOG = Path(r'{log}')\n",
+                "FLAG = Path(r'{flag}')\n\n",
+                "def test_z_ok():\n",
+                "    with LOG.open('a', encoding='utf-8') as fh:\n",
+                "        fh.write('z_ok\\n')\n",
+                "    assert True\n\n",
+                "def test_z_toggle():\n",
+                "    with LOG.open('a', encoding='utf-8') as fh:\n",
+                "        fh.write('z_toggle\\n')\n",
+                "    assert not FLAG.exists(), 'toggled failure'\n",
+            ),
+            log = order_log_py,
+            flag = fail_flag_py
+        ),
+    )
+    .unwrap();
+
+    // 1. Cold full run: test_z_toggle fails, recording it in last_failed.json.
+    let r1 = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("initial cold run");
+    assert_eq!(r1.exit_code, 1);
+    assert_eq!(r1.total_collected, 7);
+    assert_eq!(r1.failed, 1);
+
+    // 2. Cold `--lf`: executes ONLY `tests/test_zeta.py::test_z_toggle`.
+    let r_lf = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        last_failed: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold --lf run");
+    assert_eq!(r_lf.exit_code, 1);
+    assert_eq!(r_lf.results.len(), 1);
+    assert_eq!(r_lf.results[0].nodeid, "tests/test_zeta.py::test_z_toggle");
+
+    // 3. Cold `--ff`: prioritizes previously failed `test_zeta.py` ahead of larger `test_alpha.py`.
+    let _ = fs::remove_file(&order_log);
+    let r_ff = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        failed_first: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold --ff run");
+    assert_eq!(r_ff.exit_code, 1);
+    assert_eq!(r_ff.total_collected, 7);
+    let order_lines: Vec<String> = fs::read_to_string(&order_log)
+        .expect("read order log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        order_lines.first().is_some_and(|s| s.starts_with("z_")),
+        "expected test_zeta.py to execute before test_alpha.py under --ff, got {order_lines:?}"
+    );
+
+    // 4. Fix failure -> cold `--lf` runs only test_z_toggle, passes, and clears last_failed.json.
+    fs::remove_file(&fail_flag).unwrap();
+    let r_lf_pass = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        last_failed: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold --lf passing run");
+    assert_eq!(r_lf_pass.exit_code, 0);
+    assert_eq!(r_lf_pass.results.len(), 1);
+    assert_eq!(
+        r_lf_pass.results[0].nodeid,
+        "tests/test_zeta.py::test_z_toggle"
+    );
+
+    // 5. After clearing: `--lf --lfnf none` skips all tests; `--lf --lfnf all` runs all 7 tests.
+    let r_lfnf_none = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        last_failed: true,
+        last_failed_no_failures: LastFailedNoFailures::None,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold --lf --lfnf none");
+    assert_eq!(r_lfnf_none.exit_code, 0);
+    assert_eq!(r_lfnf_none.total_collected, 0);
+
+    let r_lfnf_all = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        last_failed: true,
+        last_failed_no_failures: LastFailedNoFailures::All,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold --lf --lfnf all");
+    assert_eq!(r_lfnf_all.exit_code, 0);
+    assert_eq!(r_lfnf_all.total_collected, 7);
+
+    // 6. Warm `--daemon` mode: verifies `--lf`, `--lfnf none`, and `--ff` end-to-end.
+    let daemon_cache = tempfile::tempdir().expect("daemon cache");
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+    let mut ready = false;
+    for _ in 0..60 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) = daemon_status(
+            repo.path(),
+            &python,
+            SlotRole::Agent,
+            Some(daemon_cache.path()),
+        )
+        .await
+            && workers_total == 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    fs::write(&fail_flag, "1").unwrap();
+    let d1 = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon initial failing run");
+    assert_eq!(d1.exit_code, 1);
+    assert_eq!(d1.total_collected, 7);
+
+    let d_lf = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        last_failed: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon --lf run");
+    assert_eq!(d_lf.exit_code, 1);
+    assert_eq!(d_lf.results.len(), 1);
+    assert_eq!(d_lf.results[0].nodeid, "tests/test_zeta.py::test_z_toggle");
+
+    // Daemon `--ff`: even though test_alpha.py is warm in the worker, failed test_zeta.py runs first.
+    let _ = fs::remove_file(&order_log);
+    let d_ff = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        failed_first: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon --ff run");
+    assert_eq!(d_ff.exit_code, 1);
+    let d_order: Vec<String> = fs::read_to_string(&order_log)
+        .expect("read daemon order log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        d_order.first().is_some_and(|s| s.starts_with("z_")),
+        "expected daemon --ff to run test_zeta.py first despite warm test_alpha.py, got {d_order:?}"
+    );
+
+    // Fix failure -> daemon `--lf` clears last_failed.json -> `--lf --lfnf none` runs 0 tests.
+    fs::remove_file(&fail_flag).unwrap();
+    let d_clear = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        last_failed: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon --lf clear run");
+    assert_eq!(d_clear.exit_code, 0);
+    assert_eq!(d_clear.results.len(), 1);
+
+    let d_none = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        last_failed: true,
+        last_failed_no_failures: LastFailedNoFailures::None,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon --lf --lfnf none");
+    assert_eq!(d_none.exit_code, 0);
+    assert_eq!(d_none.total_collected, 0);
+
+    let stop = daemon_stop(
+        repo.path(),
+        &python,
+        SlotRole::Agent,
+        Some(daemon_cache.path()),
+    )
+    .await
+    .expect("daemon stop");
+    assert!(matches!(stop, DaemonResponse::Stopped));
+    let _ = server_handle.await;
+}

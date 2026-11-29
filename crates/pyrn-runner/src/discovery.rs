@@ -233,6 +233,30 @@ pub fn intersect_nodeid_selectors(target_sels: &[String], caller_sels: &[String]
     out
 }
 
+/// Intersect an optional existing per-file allowlist with another per-file allowlist (such as
+/// persisted `--lf` last-failed nodeids), preserving only overlapping files and narrower selectors.
+#[must_use]
+pub fn merge_explicit_allowlists(
+    existing: Option<&BTreeMap<String, Vec<String>>>,
+    overlay: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    match existing {
+        None => overlay.clone(),
+        Some(base) => {
+            let mut merged = BTreeMap::new();
+            for (file, base_sels) in base {
+                if let Some(overlay_sels) = overlay.get(file) {
+                    let inter = intersect_nodeid_selectors(overlay_sels, base_sels);
+                    if !inter.is_empty() {
+                        merged.insert(file.clone(), inter);
+                    }
+                }
+            }
+            merged
+        }
+    }
+}
+
 /// Parse and validate explicit target arguments (`file`, `dir`, or `file::nodeid`) against
 /// `project_root`.
 ///
