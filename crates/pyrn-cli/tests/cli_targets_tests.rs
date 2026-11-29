@@ -456,3 +456,72 @@ fn cli_cov_branch_reports_fail_under_and_cache_guard_exit_codes() {
     .expect("parse cov.json");
     assert_eq!(cov_json["meta"]["branch_coverage"], serde_json::json!(true));
 }
+
+#[test]
+fn cli_non_tty_plain_json_ndjson_emit_zero_progress_escapes() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping CLI progress suppression test: no Python with pytest found");
+        return;
+    };
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_clean_stdio.py"),
+        "def test_one():\n    assert 1 == 1\n\ndef test_two():\n    assert 2 == 2\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+
+    // Non-TTY piped execution under default, --plain, --json, and --ndjson MUST emit zero `\r` or ANSI escapes on stderr.
+    let modes: &[(&str, &[&str])] = &[
+        ("default-piped", &["run"]),
+        ("plain", &["--plain", "run"]),
+        ("json", &["run", "--json"]),
+        ("ndjson", &["run", "--ndjson"]),
+    ];
+    for (label, prefix) in modes {
+        let mut args: Vec<&str> = prefix.to_vec();
+        args.extend([
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+        ]);
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed mode {label}: {e}"));
+        assert_eq!(out.status.code(), Some(0), "{label}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains('\r') && !stderr.contains("\x1b["),
+            "mode {label} leaked progress control characters to stderr: {stderr:?}"
+        );
+        if *label == "json" {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("valid --json stdout");
+            assert_eq!(parsed["ok"], serde_json::json!(true));
+        }
+        if *label == "ndjson" {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+                let _: serde_json::Value = serde_json::from_str(line).expect("valid --ndjson line");
+            }
+        }
+    }
+}

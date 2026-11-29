@@ -23,8 +23,9 @@ use pyrn_core::{
 use pyrn_runner::{
     CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, TimingHistory,
     UnifiedRunOptions, build_compact_receipt, clean_canonical_path, collect_doctor_report,
-    compute_migrations_hash, daemon_status, daemon_stop, emit_metrics_kv, execute_unified_run,
-    format_metrics_kv, normalize_ignore_entries, serve_daemon, write_junit_xml,
+    compute_migrations_hash, daemon_status, daemon_stop, detect_live_progress_enabled,
+    emit_metrics_kv, execute_unified_run, format_metrics_kv, normalize_ignore_entries,
+    serve_daemon, write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -790,6 +791,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
             ndjson: args.ndjson,
+            live_progress: detect_live_progress_enabled(plain, args.json, args.ndjson),
             trace: args.trace,
             trace_granularity: args.trace_granularity,
             trace_symbols: args.trace_symbols,

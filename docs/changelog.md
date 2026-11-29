@@ -9,6 +9,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Live interactive TTY progress indicator (`crates/pyrn-runner`, `crates/pyrn-cli`):**
+  - Added a single-line `stderr` progress indicator during `pyrn run` when `stderr` is an
+    interactive TTY, showing live completed/collected counts, passed/failed/skipped tallies, active
+    workers, elapsed time, and truncated latest nodeid (plus a warm-daemon client spinner), then
+    clearing the line cleanly (`\r\x1b[2K`) before rendering the final Rich summary panel.
+  - Automatically suppressed under non-TTY pipes, `--plain`, `--json`, `--ndjson`, `CI` /
+    `GITHUB_ACTIONS`, and `TERM=dumb`/`unknown` (and respects `NO_COLOR`).
 - **Configurable serial-lane and tainted markers/fixtures (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
   - Added `serial_markers`, `tainted_markers`, and `tainted_fixtures` (default `["live_server"]`)
     to `PyrnConfig` in `.pyrn.toml` / `[tool.pyrn]`, replacing hardcoded repository-specific
