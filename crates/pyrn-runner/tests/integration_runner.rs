@@ -1792,3 +1792,257 @@ async fn full_pytest_failure_captures_stdout_stderr_and_logging_sections() {
         "call stdout section should not be duplicated: {longrepr}"
     );
 }
+
+#[tokio::test]
+async fn maxfail_stops_early_in_cold_daemon_and_respects_flake_reruns() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon,
+        serve_daemon,
+    };
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+
+    // 4 files with 3 failing tests each (12 total tests).
+    for idx in 1..=4 {
+        fs::write(
+            repo.path().join(format!("tests/test_fail_{idx}.py")),
+            concat!(
+                "def test_a():\n    assert False\n\n",
+                "def test_b():\n    assert False\n\n",
+                "def test_c():\n    assert False\n",
+            ),
+        )
+        .unwrap();
+    }
+
+    // 1. Cold mode `-x` (`maxfail = Some(1)`) stops after the very first failure (mid-file + remaining files skipped).
+    let rep_x = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        maxfail: Some(1),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold -x run");
+    assert_eq!(rep_x.exit_code, 1);
+    assert_eq!(rep_x.verdict, ExecVerdict::Failed);
+    assert_eq!(rep_x.failed, 1);
+    assert_eq!(
+        rep_x.total_collected, 1,
+        "single-worker -x must stop immediately after 1st failure: {:?}",
+        rep_x.results
+    );
+
+    // 2. Cold mode `--maxfail 2` stops after exactly 2 deterministic failures on a 12-test suite.
+    let rep_mf2 = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        maxfail: Some(2),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold --maxfail 2 run");
+    assert_eq!(rep_mf2.exit_code, 1);
+    assert_eq!(rep_mf2.failed, 2);
+    assert_eq!(rep_mf2.total_collected, 2);
+
+    // 3. Warm `--daemon` mode: `--maxfail 2` stops early AND keeps daemon healthy for subsequent runs.
+    fs::write(
+        repo.path().join("tests/test_ok_only.py"),
+        "def test_ok_1():\n    assert True\n\ndef test_ok_2():\n    assert True\n",
+    )
+    .unwrap();
+    let daemon_cache = tempfile::tempdir().expect("daemon cache");
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+    let mut ready = false;
+    for _ in 0..60 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) = daemon_status(
+            repo.path(),
+            &python,
+            SlotRole::Agent,
+            Some(daemon_cache.path()),
+        )
+        .await
+            && workers_total == 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    let d_mf = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/test_fail_1.py".to_owned(),
+            "tests/test_fail_2.py".to_owned(),
+            "tests/test_fail_3.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        maxfail: Some(2),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon --maxfail 2");
+    assert_eq!(d_mf.exit_code, 1);
+    assert_eq!(d_mf.failed, 2);
+    assert_eq!(d_mf.total_collected, 2);
+
+    // Warm daemon remains completely healthy for a subsequent full passing run.
+    let d_ok = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_ok_only.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon follow-up passing run");
+    assert_eq!(d_ok.exit_code, 0);
+    assert_eq!(d_ok.passed, 2);
+
+    let stop = daemon_stop(
+        repo.path(),
+        &python,
+        SlotRole::Agent,
+        Some(daemon_cache.path()),
+    )
+    .await
+    .expect("daemon stop");
+    assert!(matches!(stop, DaemonResponse::Stopped));
+    let _ = server_handle.await;
+
+    // 4. Flake + `--maxfail 1 --reruns 2`: a flaky test that recovers on rerun does NOT trip
+    //    `--maxfail=1`, so all subsequent test files still run and pass (`ExecVerdict::Flaky`).
+    let flake_repo = tempfile::tempdir().expect("flake repo");
+    let flake_cache = tempfile::tempdir().expect("flake cache");
+    fs::create_dir_all(flake_repo.path().join("tests")).unwrap();
+    fs::write(
+        flake_repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    let sentinel = flake_cache.path().join("flake_once.flag");
+    let sentinel_py = sentinel.to_string_lossy().replace('\\', "/");
+    fs::write(
+        flake_repo.path().join("tests/test_01_flake.py"),
+        format!(
+            concat!(
+                "from pathlib import Path\n\n",
+                "def test_recovers_on_rerun():\n",
+                "    p = Path(r'{sentinel}')\n",
+                "    if not p.exists():\n",
+                "        p.write_text('seen', encoding='utf-8')\n",
+                "        assert False, 'first attempt flake'\n",
+                "    assert True\n",
+            ),
+            sentinel = sentinel_py
+        ),
+    )
+    .unwrap();
+    fs::write(
+        flake_repo.path().join("tests/test_02_after_flake.py"),
+        "def test_still_runs():\n    assert True\n",
+    )
+    .unwrap();
+
+    let rep_flake = execute_cold_run(&RunConfig {
+        project_root: flake_repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(flake_cache.path().to_path_buf()),
+        reruns: 2,
+        maxfail: Some(1),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("flake with maxfail=1 reruns=2");
+    assert_eq!(rep_flake.exit_code, 0, "{rep_flake:?}");
+    assert_eq!(rep_flake.verdict, ExecVerdict::Flaky);
+    assert_eq!(rep_flake.flaky, 1);
+    assert_eq!(rep_flake.passed, 1);
+    assert_eq!(rep_flake.failed, 0);
+
+    // 5. Exhausted deterministic failure with `--maxfail 1 --reruns 1` DOES stop remaining files!
+    let det_repo = tempfile::tempdir().expect("det repo");
+    let det_cache = tempfile::tempdir().expect("det cache");
+    fs::create_dir_all(det_repo.path().join("tests")).unwrap();
+    fs::write(
+        det_repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    for idx in 1..=4 {
+        fs::write(
+            det_repo.path().join(format!("tests/test_det_{idx}.py")),
+            "def test_always_fails():\n    assert False\n",
+        )
+        .unwrap();
+    }
+    let rep_det = execute_cold_run(&RunConfig {
+        project_root: det_repo.path().to_path_buf(),
+        python_exe: python,
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(det_cache.path().to_path_buf()),
+        reruns: 1,
+        maxfail: Some(1),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("deterministic failure with maxfail=1 reruns=1");
+    assert_eq!(rep_det.exit_code, 1);
+    assert_eq!(rep_det.failed, 1);
+    assert_eq!(
+        rep_det.total_collected, 1,
+        "should stop remaining files once deterministic failure exhausts reruns: {:?}",
+        rep_det.results
+    );
+    assert_eq!(rep_det.results[0].attempts, 2);
+}

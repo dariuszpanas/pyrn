@@ -89,6 +89,8 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `cache` | `"false"` | Enable role-segregated SQLite WAL CAS test cache for `run`. |
 | `cache-dir` | `""` | Override base cache directory (pair with `actions/cache`). |
 | `reruns` | `"0"` | Auto-rerun failing tests up to `N` times (`ExecVerdict::Flaky`). |
+| `exitfirst` | `"false"` | Exit immediately on the first deterministic failure (`-x` / `--exitfirst`). |
+| `maxfail` | `""` | Stop execution after `N` deterministic failures (`--maxfail`; `0` disables). |
 | `test-timeout` | `"60"` | Hard per-test watchdog timeout in seconds. |
 | `metrics-kv` | `"true"` | Emit `PYRN_METRIC key=value` line to stdout. |
 | `metrics-prefix` | `""` | Custom prefix for `--metrics-kv` output. |

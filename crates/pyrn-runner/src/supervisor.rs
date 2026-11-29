@@ -54,6 +54,8 @@ pub struct RunConfig {
     pub cache_dir: Option<PathBuf>,
     pub test_timeout_secs: u64,
     pub reruns: u32,
+    /// Stop scheduling further work once this many deterministic failures occur (`None` or `Some(0)` disables).
+    pub maxfail: Option<usize>,
     pub fast_path: bool,
     pub shard_heavy: bool,
     pub sqlite_template: bool,
@@ -87,6 +89,7 @@ impl Default for RunConfig {
             cache_dir: None,
             test_timeout_secs: 60,
             reruns: 0,
+            maxfail: None,
             fast_path: true,
             shard_heavy: true,
             sqlite_template: true,
@@ -731,7 +734,9 @@ pub async fn execute_on_pool(
     let shared_traces = Arc::new(Mutex::new(Vec::<DynamicTestTrace>::new()));
     let shared_collect_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let shared_deselected = Arc::new(AtomicUsize::new(0));
+    let shared_failures = Arc::new(AtomicUsize::new(0));
     let next_recovery_id = Arc::new(AtomicUsize::new(1));
+    let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
 
     let mut handles = Vec::with_capacity(workers.len());
     for worker in workers {
@@ -740,12 +745,14 @@ pub async fn execute_on_pool(
         let trace_store = Arc::clone(&shared_traces);
         let col_errs = Arc::clone(&shared_collect_errors);
         let desel = Arc::clone(&shared_deselected);
+        let fail_cnt = Arc::clone(&shared_failures);
         let rec_seq = Arc::clone(&next_recovery_id);
         let spec = spawn_spec.clone();
         let lst = Arc::clone(listener);
         let markers = cfg.markers.clone();
         let keyword = cfg.keyword.clone();
         let timeout_secs = cfg.test_timeout_secs.max(1);
+        let reruns = cfg.reruns;
         let fast_path = cfg.fast_path;
         let ndjson = cfg.ndjson;
         let trace = cfg.trace;
@@ -785,6 +792,9 @@ pub async fn execute_on_pool(
                 trace_store,
                 col_errs,
                 desel,
+                fail_cnt,
+                effective_maxfail,
+                reruns,
                 rec_seq,
                 spec,
                 lst,
@@ -825,11 +835,14 @@ pub async fn execute_on_pool(
     };
 
     // Automatic flake detection pass (`--reruns N`) with full crash/timeout respawn safety!
+    // Records with `attempts > 1` were already rerun-verified inline during fail-fast execution.
     if cfg.reruns > 0 && !surviving_workers.is_empty() {
         let failing_indices: Vec<usize> = all_results
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.outcome.is_failure() && r.outcome != TestOutcome::TimedOut)
+            .filter(|(_, r)| {
+                r.outcome.is_failure() && r.outcome != TestOutcome::TimedOut && r.attempts <= 1
+            })
             .map(|(i, _)| i)
             .collect();
 
@@ -1075,6 +1088,10 @@ pub const fn compute_verdict(
     }
 }
 
+fn maxfail_reached(failure_count: &AtomicUsize, maxfail: Option<usize>) -> bool {
+    maxfail.is_some_and(|limit| failure_count.load(Ordering::Acquire) >= limit)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_loop(
     mut worker: LiveWorker,
@@ -1083,6 +1100,9 @@ async fn run_worker_loop(
     traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     collect_errors: Arc<Mutex<Vec<String>>>,
     deselected_counter: Arc<AtomicUsize>,
+    failure_count: Arc<AtomicUsize>,
+    maxfail: Option<usize>,
+    reruns: u32,
     recovery_seq: Arc<AtomicUsize>,
     spawn_spec: WorkerSpawnSpec,
     listener: Arc<Mutex<TcpListener>>,
@@ -1110,9 +1130,16 @@ async fn run_worker_loop(
     let mut did_work = false;
 
     loop {
+        if maxfail_reached(&failure_count, maxfail) {
+            break;
+        }
         let maybe_unit = {
             let mut q = queue.lock().await;
-            q.pop_for_sticky(worker.lane, &worker.warm_files)
+            if maxfail_reached(&failure_count, maxfail) {
+                None
+            } else {
+                q.pop_for_sticky(worker.lane, &worker.warm_files)
+            }
         };
         let Some(unit) = maybe_unit else {
             break;
@@ -1129,6 +1156,14 @@ async fn run_worker_loop(
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .or_else(|| cov_data_file.clone());
+        let unit_maxfail = if reruns == 0 {
+            maxfail.map(|limit| {
+                let remaining = limit.saturating_sub(failure_count.load(Ordering::Acquire));
+                u32::try_from(remaining.max(1)).unwrap_or(u32::MAX)
+            })
+        } else {
+            None
+        };
         let cmd = WorkerCommand::RunUnit {
             unit_id: unit.unit_id.clone(),
             paths: unit.paths.clone(),
@@ -1145,6 +1180,7 @@ async fn run_worker_loop(
             trace_symbols,
             cov_data_file: unit_cov,
             cov_filters: Box::new(cov_filters.clone()),
+            maxfail: unit_maxfail,
         };
 
         if let Err(send_err) = worker.send_cmd(&cmd).await {
@@ -1166,6 +1202,7 @@ async fn run_worker_loop(
 
         let mut collected_nodeids: Vec<String> = Vec::new();
         let mut completed_nodeids: HashSet<String> = HashSet::new();
+        let mut unit_failures_to_verify: Vec<String> = Vec::new();
         let mut current_test: Option<String> = None;
         let mut unit_finished = false;
         let mut fault_kind: Option<(&'static str, String)> = None;
@@ -1200,6 +1237,7 @@ async fn run_worker_loop(
                             .lock()
                             .await
                             .push(format!("{}: {error}", unit.paths.join(",")));
+                        failure_count.fetch_add(1, Ordering::AcqRel);
                         unit_finished = true;
                     }
                     WorkerEvent::TestStart { nodeid, .. } => {
@@ -1235,6 +1273,13 @@ async fn run_worker_loop(
                                 worker_id: worker.worker_id.clone(),
                                 fast_path: used_fp,
                             });
+                        }
+                        if outcome.is_failure() {
+                            if reruns == 0 || outcome == TestOutcome::TimedOut {
+                                failure_count.fetch_add(1, Ordering::AcqRel);
+                            } else if maxfail.is_some() {
+                                unit_failures_to_verify.push(nodeid.clone());
+                            }
                         }
                         results.lock().await.push(TestRecord {
                             nodeid,
@@ -1273,6 +1318,7 @@ async fn run_worker_loop(
                     }
                     WorkerEvent::WorkerError { message } => {
                         collect_errors.lock().await.push(message);
+                        failure_count.fetch_add(1, Ordering::AcqRel);
                         unit_finished = true;
                     }
                     _ => {}
@@ -1334,6 +1380,11 @@ async fn run_worker_loop(
                 } else {
                     0.0
                 };
+                if kind == "timed_out" || reruns == 0 {
+                    failure_count.fetch_add(1, Ordering::AcqRel);
+                } else if maxfail.is_some() {
+                    unit_failures_to_verify.push(culprit_nodeid.clone());
+                }
                 results.lock().await.push(TestRecord {
                     nodeid: culprit_nodeid.clone(),
                     outcome,
@@ -1349,15 +1400,20 @@ async fn run_worker_loop(
                 });
             } else {
                 collect_errors.lock().await.push(reason.clone());
+                failure_count.fetch_add(1, Ordering::AcqRel);
             }
 
             let remaining_nodeids: Vec<String> = collected_nodeids
                 .into_iter()
                 .filter(|nid| !completed_nodeids.contains(nid))
                 .collect();
-            let requeued_count = remaining_nodeids.len();
+            let requeued_count = if maxfail_reached(&failure_count, maxfail) {
+                0
+            } else {
+                remaining_nodeids.len()
+            };
 
-            if !remaining_nodeids.is_empty() {
+            if requeued_count > 0 {
                 let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
                 queue.lock().await.push_front(WorkUnit {
                     unit_id: format!("recover-{rseq:04}"),
@@ -1381,9 +1437,120 @@ async fn run_worker_loop(
                 });
             }
 
-            if !try_respawn(&mut worker, &mut stats, &spawn_spec, &listener, &reason).await {
+            if (maxfail_reached(&failure_count, maxfail) && unit_failures_to_verify.is_empty())
+                || !try_respawn(&mut worker, &mut stats, &spawn_spec, &listener, &reason).await
+            {
                 worker_alive = false;
+                if !unit_failures_to_verify.is_empty() {
+                    failure_count.fetch_add(unit_failures_to_verify.len(), Ordering::AcqRel);
+                }
                 break;
+            }
+        }
+
+        // When both `--maxfail` and `--reruns` are active, verify this unit's failing tests
+        // inline before dispatching further units so flakes that recover on rerun do not
+        // prematurely trip `--maxfail`, while exhausted deterministic failures stop immediately.
+        if maxfail.is_some() && reruns > 0 && !unit_failures_to_verify.is_empty() && worker_alive {
+            let mut verify_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for nid in unit_failures_to_verify {
+                let file = nid.split("::").next().unwrap_or("").to_owned();
+                verify_by_file.entry(file).or_default().push(nid);
+            }
+
+            for (file, mut remaining) in verify_by_file {
+                for attempt in 1..=reruns {
+                    if remaining.is_empty() || !worker_alive {
+                        break;
+                    }
+                    let mut attempt_remaining = remaining.clone();
+                    let mut sub_seq = 0usize;
+                    while !attempt_remaining.is_empty() && worker_alive {
+                        sub_seq += 1;
+                        let rerun_unit = WorkUnit {
+                            unit_id: format!("ff-r{attempt}-s{sub_seq}"),
+                            lane: worker.lane,
+                            paths: vec![file.clone()],
+                            shard_index: 0,
+                            shard_total: 1,
+                            explicit_nodeids: Some(attempt_remaining.clone()),
+                            exclude_nodeids: None,
+                            estimated_ms: 100.0,
+                            retry_attempt: attempt,
+                        };
+                        let rerun = run_single_unit_for_flake(
+                            &mut worker,
+                            &rerun_unit,
+                            markers.as_deref(),
+                            keyword.as_deref(),
+                            timeout_secs,
+                            fast_path,
+                            trace,
+                            &trace_granularity,
+                            trace_symbols,
+                        )
+                        .await;
+
+                        let mut handled: HashSet<String> = HashSet::new();
+                        {
+                            let mut res_guard = results.lock().await;
+                            for (nid, out) in rerun.outcomes {
+                                handled.insert(nid.clone());
+                                if let Some(rec) = res_guard.iter_mut().find(|r| r.nodeid == nid) {
+                                    rec.attempts += 1;
+                                    if out == TestOutcome::Passed {
+                                        rec.outcome = TestOutcome::Flaky;
+                                        remaining.retain(|x| x != &nid);
+                                    }
+                                }
+                            }
+                        }
+                        if !rerun.traces.is_empty() {
+                            traces.lock().await.extend(rerun.traces);
+                        }
+
+                        if rerun.worker_faulted {
+                            if let Some(ref blamed) = rerun.blamed_nodeid {
+                                handled.insert(blamed.clone());
+                                let mut res_guard = results.lock().await;
+                                if let Some(rec) =
+                                    res_guard.iter_mut().find(|r| r.nodeid == *blamed)
+                                {
+                                    rec.attempts += 1;
+                                    if rerun.fault_kind == Some("timed_out") {
+                                        rec.outcome = TestOutcome::TimedOut;
+                                        remaining.retain(|x| x != blamed);
+                                        failure_count.fetch_add(1, Ordering::AcqRel);
+                                    } else {
+                                        rec.outcome = TestOutcome::Crashed;
+                                    }
+                                }
+                            } else if let Some(first) = attempt_remaining.first() {
+                                handled.insert(first.clone());
+                            }
+                            worker.hard_kill().await;
+                            if !try_respawn(
+                                &mut worker,
+                                &mut stats,
+                                &spawn_spec,
+                                &listener,
+                                "inline flake rerun fault",
+                            )
+                            .await
+                            {
+                                worker_alive = false;
+                                break;
+                            }
+                            attempt_remaining.retain(|nid| !handled.contains(nid));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if !remaining.is_empty() {
+                    failure_count.fetch_add(remaining.len(), Ordering::AcqRel);
+                }
             }
         }
     }
@@ -1470,6 +1637,7 @@ async fn run_single_unit_for_flake(
         trace_symbols,
         cov_data_file: None,
         cov_filters: Box::default(),
+        maxfail: None,
     };
     if worker.send_cmd(&cmd).await.is_err() {
         res.worker_faulted = true;

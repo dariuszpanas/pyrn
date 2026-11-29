@@ -9,6 +9,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Fail-fast execution flags (`crates/pyrn-cli`, `crates/pyrn-runner`, `action.yml`):**
+  - Added `-x` / `--exitfirst` and `--maxfail <N>` on `pyrn run` (and `exitfirst` / `maxfail`
+    inputs on `action.yml`) across cold runs and warm `--daemon` pools, stopping both inter-unit
+    scheduling and intra-unit execution cleanly once the failure threshold is reached.
+  - Verified failing tests inline when `--maxfail` is combined with `--reruns` so flaky tests that
+    recover on rerun do not prematurely trip `--maxfail`, while exhausted deterministic failures
+    halt remaining units immediately.
 - **Captured stdout/stderr/logs on full-pytest failures, `--tb`, and `-v`/`-vv` (`crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
   - Appended deduplicated pytest captured `stdout`, `stderr`, and `logging` sections across `setup`,
     `call`, and `teardown` phases on failure/error in `_run_full_pytest_item`.

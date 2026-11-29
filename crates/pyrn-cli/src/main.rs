@@ -166,6 +166,14 @@ struct RunArgs {
     #[arg(long, default_value_t = 0)]
     reruns: u32,
 
+    /// Exit instantly on first error or failed test (equivalent to `--maxfail=1`).
+    #[arg(short = 'x', long = "exitfirst")]
+    exitfirst: bool,
+
+    /// Stop execution after `N` deterministic failures (`0` disables the limit).
+    #[arg(long = "maxfail")]
+    maxfail: Option<usize>,
+
     /// Hard per-test watchdog timeout in seconds (kills hung worker process tree & respawns).
     #[arg(long, default_value_t = 60)]
     test_timeout: u64,
@@ -661,6 +669,11 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         || !cov_include.is_empty()
         || !cov_omit.is_empty()
         || args.cov_config.is_some();
+    let maxfail = if args.exitfirst {
+        Some(1)
+    } else {
+        args.maxfail.filter(|&n| n > 0)
+    };
 
     let opts = UnifiedRunOptions {
         run: RunConfig {
@@ -676,6 +689,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             cache_dir: args.cache_dir,
             test_timeout_secs: args.test_timeout,
             reruns: args.reruns,
+            maxfail,
             fast_path: !args.no_fast_path,
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
@@ -1759,6 +1773,28 @@ mod tests {
             Commands::Run(r) => {
                 assert_eq!(r.verbose, 1);
                 assert_eq!(r.tb, TracebackStyle::Line);
+                assert!(!r.exitfirst);
+                assert_eq!(r.maxfail, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_x =
+            Cli::try_parse_from(["pyrn", "run", "-x", "tests/test_sample.py"]).expect("parse -x");
+        match cli_x.command {
+            Commands::Run(r) => {
+                assert!(r.exitfirst);
+                assert_eq!(r.maxfail, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_mf =
+            Cli::try_parse_from(["pyrn", "run", "--maxfail", "3"]).expect("parse --maxfail 3");
+        match cli_mf.command {
+            Commands::Run(r) => {
+                assert!(!r.exitfirst);
+                assert_eq!(r.maxfail, Some(3));
             }
             other => panic!("unexpected command: {other:?}"),
         }

@@ -62,6 +62,8 @@ pub enum WorkerCommand {
         cov_data_file: Option<String>,
         #[serde(default, flatten)]
         cov_filters: Box<CoverageFilterOptions>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maxfail: Option<u32>,
     },
     Invalidate {
         changed_paths: Vec<String>,
@@ -241,6 +243,8 @@ pub enum DaemonRequest {
         explicit_nodeids_by_file: Option<Box<std::collections::BTreeMap<String, Vec<String>>>>,
         #[serde(default)]
         exclude_nodeids_by_file: Option<Box<std::collections::BTreeMap<String, Vec<String>>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maxfail: Option<u32>,
     },
 }
 

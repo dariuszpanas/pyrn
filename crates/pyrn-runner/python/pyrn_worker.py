@@ -1398,6 +1398,8 @@ def main() -> int:
             unit_cov_include: list[str] = _normalize_cov_list(msg.get("cov_include"))
             unit_cov_omit: list[str] = _normalize_cov_list(msg.get("cov_omit"))
             unit_cov_config: str | None = msg.get("cov_config")
+            raw_maxfail = msg.get("maxfail")
+            unit_maxfail: int | None = int(raw_maxfail) if raw_maxfail is not None and int(raw_maxfail) > 0 else None
 
             if changed_paths:
                 _invalidate_changed_modules(changed_paths, project_root, session)
@@ -1535,6 +1537,7 @@ def main() -> int:
                 tracer.pause()
 
             total_items = len(items)
+            unit_failures = 0
             try:
                 for idx, item in enumerate(items):
                     chan.send(
@@ -1580,6 +1583,11 @@ def main() -> int:
                     if trace_rec is not None:
                         payload["trace"] = trace_rec
                     chan.send(payload)
+
+                    if res["outcome"] in ("failed", "error"):
+                        unit_failures += 1
+                        if unit_maxfail is not None and unit_failures >= unit_maxfail:
+                            break
             finally:
                 tracer.pause()
                 # Tear down module/class/function fixtures while coverage is still active so

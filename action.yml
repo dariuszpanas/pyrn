@@ -91,6 +91,14 @@ inputs:
     description: Auto-rerun failing tests up to N times to classify flakes (ExecVerdict::Flaky)
     required: false
     default: "0"
+  exitfirst:
+    description: Exit instantly on first error or failed test (-x / --exitfirst)
+    required: false
+    default: "false"
+  maxfail:
+    description: Stop execution after N deterministic failures (--maxfail; 0 disables)
+    required: false
+    default: ""
   test-timeout:
     description: Hard per-test watchdog timeout in seconds
     required: false
@@ -310,6 +318,8 @@ runs:
         PYRN_INPUT_CACHE: ${{ inputs.cache }}
         PYRN_INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
         PYRN_INPUT_RERUNS: ${{ inputs.reruns }}
+        PYRN_INPUT_EXITFIRST: ${{ inputs.exitfirst }}
+        PYRN_INPUT_MAXFAIL: ${{ inputs.maxfail }}
         PYRN_INPUT_TEST_TIMEOUT: ${{ inputs.test-timeout }}
         PYRN_INPUT_METRICS_KV: ${{ inputs.metrics-kv }}
         PYRN_INPUT_METRICS_PREFIX: ${{ inputs.metrics-prefix }}
@@ -374,6 +384,8 @@ runs:
             if [[ "$PYRN_INPUT_CACHE" == "true" ]]; then CMD+=(--cache); fi
             if [[ -n "$PYRN_INPUT_CACHE_DIR" ]]; then CMD+=(--cache-dir "$PYRN_INPUT_CACHE_DIR"); fi
             if [[ -n "$PYRN_INPUT_RERUNS" && "$PYRN_INPUT_RERUNS" != "0" ]]; then CMD+=(--reruns "$PYRN_INPUT_RERUNS"); fi
+            if [[ "$PYRN_INPUT_EXITFIRST" == "true" ]]; then CMD+=(-x); fi
+            if [[ -n "$PYRN_INPUT_MAXFAIL" && "$PYRN_INPUT_MAXFAIL" != "0" ]]; then CMD+=(--maxfail "$PYRN_INPUT_MAXFAIL"); fi
             if [[ -n "$PYRN_INPUT_TEST_TIMEOUT" ]]; then CMD+=(--test-timeout "$PYRN_INPUT_TEST_TIMEOUT"); fi
             if [[ "$PYRN_INPUT_METRICS_KV" == "true" ]]; then CMD+=(--metrics-kv); fi
             if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$PYRN_INPUT_METRICS_PREFIX"); fi

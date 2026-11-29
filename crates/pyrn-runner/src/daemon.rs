@@ -257,6 +257,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 cov_filters,
                 explicit_nodeids_by_file,
                 exclude_nodeids_by_file,
+                maxfail,
             } => {
                 if auth_token != rpc_token {
                     let _ = write_daemon_resp(
@@ -446,6 +447,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     cache_dir: cfg.cache_dir.clone(),
                     test_timeout_secs,
                     reruns,
+                    maxfail: maxfail.map(|n| n as usize).filter(|&n| n > 0),
                     fast_path,
                     shard_heavy,
                     sqlite_template: cfg.sqlite_template,
@@ -700,6 +702,10 @@ pub async fn execute_via_daemon_with_exclusions(
         }),
         explicit_nodeids_by_file: cfg.explicit_nodeids_by_file.clone().map(Box::new),
         exclude_nodeids_by_file: exclude_nodeids_by_file.cloned().map(Box::new),
+        maxfail: cfg
+            .maxfail
+            .filter(|&n| n > 0)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
     })
     .await?;
 
