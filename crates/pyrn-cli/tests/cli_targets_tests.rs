@@ -443,6 +443,8 @@ fn cli_cov_branch_reports_fail_under_and_cache_guard_exit_codes() {
             "pkg",
             "--cov-branch",
             "--cov-report",
+            "term-missing",
+            "--cov-report",
             "json:cov.json",
             "--cov-fail-under",
             "50",
@@ -450,6 +452,17 @@ fn cli_cov_branch_reports_fail_under_and_cache_guard_exit_codes() {
         .output()
         .expect("run cov pass");
     assert_eq!(pass_out.status.code(), Some(0), "{pass_out:?}");
+    let pass_stdout = String::from_utf8_lossy(&pass_out.stdout);
+    assert!(
+        pass_stdout.contains("-- Coverage Report --"),
+        "expected unwrapped Coverage Report section heading in stdout:\n{pass_stdout}"
+    );
+    assert!(
+        pass_stdout
+            .lines()
+            .any(|line| line.contains("calc.py") && !line.trim_start().starts_with('|')),
+        "expected coverage table rows to render verbatim without panel borders:\n{pass_stdout}"
+    );
     let cov_json: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(repo.path().join("cov.json")).expect("read cov.json"),
     )
