@@ -224,6 +224,34 @@ impl RichOutput {
         }
     }
 
+    fn append_section_heading(&mut self, title: &str, style: Style) {
+        let rule_ch = if matches!(self.border, BorderStyle::Ascii) {
+            '-'
+        } else {
+            '─'
+        };
+        let prefix = format!("{rule_ch}{rule_ch} {title} ");
+        let prefix_chars = prefix.chars().count();
+        let pad = self.context.width.saturating_sub(prefix_chars).max(4);
+        let mut line = prefix;
+        line.extend(std::iter::repeat_n(rule_ch, pad));
+        let sgr_prefix = if self.styled {
+            sgr(&style, self.colors)
+        } else {
+            String::new()
+        };
+        if !sgr_prefix.is_empty() {
+            self.buffer.push_str("\x1b[");
+            self.buffer.push_str(&sgr_prefix);
+            self.buffer.push('m');
+            self.buffer.push_str(&line);
+            self.buffer.push_str("\x1b[0m\n");
+        } else {
+            self.buffer.push_str(&line);
+            self.buffer.push('\n');
+        }
+    }
+
     fn panel(
         &self,
         title: &str,
@@ -610,11 +638,11 @@ impl RichOutput {
             let cov_style = if report.coverage_threshold_error.is_some() {
                 Style::new().foreground(Color::Red).bold()
             } else {
-                Style::new().foreground(Color::Cyan)
+                Style::new().foreground(Color::Cyan).bold()
             };
-            let mut body = Text::new();
-            body.push(term_cov.trim_end().to_owned());
-            self.append(&self.panel("Coverage Report", body, cov_style));
+            self.append_section_heading("Coverage Report", cov_style);
+            self.buffer.push_str(term_cov.trim_end());
+            self.buffer.push('\n');
         }
 
         // Failures / Faults / Flakes panel
@@ -843,14 +871,21 @@ impl RichOutput {
                         Style::new().foreground(Color::Green).bold(),
                     ),
                     Span::styled(
-                        format!(
-                            " ({}/{} nodes · -{:.1}% reduction · {} symbol-pruned · {} tainted)",
-                            imp.impacted_test_nodes,
-                            imp.total_test_nodes,
-                            imp.reduction_pct,
-                            imp.symbol_pruned_edges,
-                            imp.tainted_test_nodes,
-                        ),
+                        {
+                            let reduction = if imp.reduction_pct > 0.05 {
+                                format!("-{:.1}%", imp.reduction_pct)
+                            } else {
+                                "0.0%".to_owned()
+                            };
+                            format!(
+                                " ({}/{} nodes · {} reduction · {} symbol-pruned · {} tainted)",
+                                imp.impacted_test_nodes,
+                                imp.total_test_nodes,
+                                reduction,
+                                imp.symbol_pruned_edges,
+                                imp.tainted_test_nodes,
+                            )
+                        },
                         Style::new().dim(),
                     ),
                 ]),

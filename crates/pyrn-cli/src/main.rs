@@ -2239,4 +2239,69 @@ mod tests {
         assert!(!no_s.contains("AssertionError"));
         assert!(!no_s.contains("stdout-marker-line"));
     }
+
+    #[test]
+    fn coverage_report_renders_verbatim_without_wrapping_and_plan_avoids_negative_zero() {
+        let wide_row = "src/very/deep/nested/package/runner/cancellation_recovery.py     412     14     86      5  95.82%   12-18, 44-50, 91-97";
+        let term_table = format!(
+            "Name                                                            Stmts   Miss Branch BrPart   Cover   Missing\n------------------------------------------------------------------------------------------------------------\n{wide_row}\n------------------------------------------------------------------------------------------------------------\nTOTAL                                                             412     14     86      5  95.82%\n"
+        );
+        let mut report = pyrn_runner::empty_report(
+            "cold",
+            SlotRole::Verify,
+            ConfidenceTier::FullVerified,
+            1,
+            "physical_cpus",
+            10,
+            0,
+        );
+        report.coverage_term_report = Some(term_table);
+
+        let mut out = RichOutput::new(false, true);
+        out.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Auto, false);
+        let rendered = out.finish();
+        assert!(rendered.contains("-- Coverage Report --"));
+        assert!(
+            rendered.lines().any(|line| line == wide_row),
+            "expected wide coverage table row to remain unwrapped on a single line, got:\n{rendered}"
+        );
+
+        // Zero reduction in `pyrn plan` renders `0.0% reduction`, never `-0.0% reduction`.
+        let mut tree = InMemoryTree::default();
+        tree.insert("app.py", b"def a(): return 1\n".to_vec());
+        tree.insert(
+            "tests/test_a.py",
+            b"import app\ndef test_a(): assert app.a() == 1\n".to_vec(),
+        );
+        tree.insert("tests/test_b.py", b"def test_b(): assert True\n".to_vec());
+        let full_plan = plan_python_tests(
+            None,
+            &tree,
+            None,
+            &PlanOptions {
+                tier: ConfidenceTier::FullVerified,
+                ..PlanOptions::default()
+            },
+        );
+        let mut plan_out = RichOutput::new(false, true);
+        plan_out.render_plan_report(&full_plan, SlotRole::Agent, false);
+        let plan_s = plan_out.finish();
+        assert!(plan_s.contains("0.0% reduction"), "got:\n{plan_s}");
+        assert!(!plan_s.contains("-0.0% reduction"), "got:\n{plan_s}");
+
+        let partial_plan = plan_python_tests(
+            None,
+            &tree,
+            None,
+            &PlanOptions {
+                tier: ConfidenceTier::StrictImpacted,
+                explicit_changed: Some(vec![ChangedFileSpec::all("app.py")]),
+                ..PlanOptions::default()
+            },
+        );
+        let mut partial_out = RichOutput::new(false, true);
+        partial_out.render_plan_report(&partial_plan, SlotRole::Agent, false);
+        let partial_s = partial_out.finish();
+        assert!(partial_s.contains("-50.0% reduction"), "got:\n{partial_s}");
+    }
 }
