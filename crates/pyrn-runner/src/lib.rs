@@ -38,10 +38,11 @@ pub use discovery::{
     normalize_ignore_entries, resolve_targets, scan_repo_fingerprint, to_rel_posix,
 };
 pub use isolation::{
-    CacheLayout, EMBEDDED_TRACE_PLUGIN_PY, EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path,
-    generate_auth_token, has_non_empty_cov_filters, merge_coverage_shards,
-    merge_coverage_shards_with_config, resolve_cov_config, short_sandbox_root,
-    validate_cov_filters,
+    CacheLayout, CoverageReportKind, CoverageReportOutcome, EMBEDDED_TRACE_PLUGIN_PY,
+    EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path, generate_auth_token,
+    generate_coverage_reports, has_non_empty_cov_filters, merge_coverage_shards,
+    merge_coverage_shards_with_config, parse_cov_report_spec, resolve_cov_config,
+    short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
 pub use protocol::{
     CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
@@ -66,7 +67,7 @@ pub use supervisor::{
     spawn_worker, spawn_worker_pool,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use pyrn_core::cache::{CachedTestEntry, CasTestCache};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
@@ -89,6 +90,9 @@ pub struct UnifiedRunOptions {
     pub tia: bool,
     /// Enable SQLite WAL content-addressed test result caching via `pyrn-core::CasTestCache`.
     pub cache: bool,
+    /// Explicitly allow combining `--cache` with coverage capture even though cached tests skip
+    /// Python execution and emit partial coverage.
+    pub allow_partial_cov: bool,
     /// Git base ref for TIA symbol diffing (e.g. `"HEAD"`, `"main"`, `"origin/main"`).
     pub base_ref: Option<String>,
     /// Explicit changed file paths for TIA (takes precedence over `base_ref` when non-empty).
@@ -140,7 +144,14 @@ pub async fn execute_unified_run_with_env(
     let mut run_cfg = opts.run.clone();
     run_cfg.project_root = project_root.clone();
     validate_cov_filters(&run_cfg.cov_source, &run_cfg.cov_include)?;
+    let _ = validate_cov_report_specs(&run_cfg.cov_report)?;
+    let _ = validate_cov_fail_under(run_cfg.cov_fail_under)?;
     let _ = resolve_cov_config(&project_root, run_cfg.cov_config.as_deref())?;
+    if opts.cache && run_cfg.coverage_enabled() && !opts.allow_partial_cov {
+        bail!(
+            "--cache cannot be combined with coverage capture (--cov-sysmon / --cov-branch / --cov-out / --cov-source / --cov-include / --cov-omit / --cov-config / --cov-report / --cov-fail-under) because cached tests skip Python execution and emit silently incomplete coverage; omit --cache for accurate coverage, or pass --allow-partial-cov to intentionally measure only uncached tests"
+        );
+    }
     let resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
 
     let migrations_hash = compute_migrations_hash(&project_root, &run_cfg.python_exe);

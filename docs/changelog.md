@@ -9,6 +9,15 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Branch coverage, post-merge coverage reports/thresholds, and `--cache` + coverage safeguard (`crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
+  - Added `--cov-branch`, repeatable `--cov-report <SPEC>` (`term`, `term-missing`, `xml[:PATH]`,
+    `json[:PATH]`, `html[:DIR]`, plus `:skip-covered`), and `--cov-fail-under <PCT>` on `pyrn run`
+    (and matching inputs on `action.yml`) across both cold and `--daemon` runs, forwarding
+    `--rcfile` when `--cov-config` is set and failing with exit code `1` when total coverage is
+    below threshold.
+  - Added a fail-fast safeguard rejecting `--cache` combined with any `--cov-*` flag (exit code
+    `2`) unless `--allow-partial-cov` is explicitly passed, preventing silently incomplete
+    coverage reports when cached tests skip Python execution.
 - **Standard JUnit XML output (`crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
   - Added `--junitxml <PATH>` and `--junit-suite-name <NAME>` on `pyrn run` (plus `junitxml`,
     `junit-suite-name`, and `junitxml-path` on `action.yml`) emitting XML 1.0 compliant reports

@@ -13,9 +13,9 @@ use crate::discovery::{
     merge_explicit_allowlists, normalize_ignore_entries,
 };
 use crate::isolation::{
-    CacheLayout, WorkerSandbox, generate_auth_token, has_non_empty_cov_filters,
-    merge_coverage_shards_with_config, resolve_cov_config, short_sandbox_root,
-    validate_cov_filters,
+    CacheLayout, CoverageReportKind, WorkerSandbox, generate_auth_token, generate_coverage_reports,
+    has_non_empty_cov_filters, merge_coverage_shards_with_config, resolve_cov_config,
+    short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
 use crate::protocol::{
     ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, ExecVerdict, LastFailedNoFailures,
@@ -82,14 +82,31 @@ pub struct RunConfig {
     pub trace_granularity: String,
     pub trace_symbols: bool,
     pub cov_sysmon: bool,
+    pub cov_branch: bool,
     pub cov_out: Option<PathBuf>,
     pub cov_source: Vec<String>,
     pub cov_include: Vec<String>,
     pub cov_omit: Vec<String>,
     pub cov_config: Option<PathBuf>,
+    pub cov_report: Vec<String>,
+    pub cov_fail_under: Option<f64>,
     pub extra_pytest_args: Vec<String>,
     /// Optional explicit per-file nodeid allowlist (internal recovery/rerun use).
     pub explicit_nodeids_by_file: Option<BTreeMap<String, Vec<String>>>,
+}
+
+impl RunConfig {
+    /// Return `true` when any coverage capture, filter, report, or threshold option is enabled.
+    #[must_use]
+    pub fn coverage_enabled(&self) -> bool {
+        self.cov_sysmon
+            || self.cov_branch
+            || self.cov_out.is_some()
+            || has_non_empty_cov_filters(&self.cov_source, &self.cov_include, &self.cov_omit)
+            || self.cov_config.is_some()
+            || !self.cov_report.is_empty()
+            || self.cov_fail_under.is_some()
+    }
 }
 
 impl Default for RunConfig {
@@ -122,11 +139,14 @@ impl Default for RunConfig {
             trace_granularity: "file".to_owned(),
             trace_symbols: false,
             cov_sysmon: false,
+            cov_branch: false,
             cov_out: None,
             cov_source: Vec::new(),
             cov_include: Vec::new(),
             cov_omit: Vec::new(),
             cov_config: None,
+            cov_report: Vec::new(),
+            cov_fail_under: None,
             extra_pytest_args: Vec::new(),
             explicit_nodeids_by_file: None,
         }
@@ -206,6 +226,7 @@ pub struct WorkerSpawnSpec {
     pub sandbox_parent: PathBuf,
     pub cov_shard_dir: Option<PathBuf>,
     pub cov_sysmon: bool,
+    pub cov_branch: bool,
     pub cov_source: Vec<String>,
     pub cov_include: Vec<String>,
     pub cov_omit: Vec<String>,
@@ -292,6 +313,7 @@ fn build_worker_boot_json(
         "sqlite_template_path": spec.sqlite_template_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "pure_autouse_guards": spec.pure_autouse_guards,
         "cov_data_file": sandbox.cov_data_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "cov_branch": spec.cov_branch,
         "cov_source": spec.cov_source,
         "cov_include": spec.cov_include,
         "cov_omit": spec.cov_omit,
@@ -517,10 +539,10 @@ pub async fn execute_cold_run_with_exclusions(
 ) -> Result<RunReport> {
     let t_start = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
+    let parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
+    let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
     let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
-    let effective_cov_sysmon = cfg.cov_sysmon
-        || has_non_empty_cov_filters(&cfg.cov_source, &cfg.cov_include, &cfg.cov_omit)
-        || resolved_cov_config.is_some();
+    let effective_cov_sysmon = cfg.coverage_enabled();
 
     let t_disc = Instant::now();
     let mut pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
@@ -672,6 +694,7 @@ pub async fn execute_cold_run_with_exclusions(
         sandbox_parent: short_sandbox_root(),
         cov_shard_dir: cov_shard_dir.clone(),
         cov_sysmon: effective_cov_sysmon,
+        cov_branch: cfg.cov_branch,
         cov_source: cfg.cov_source.clone(),
         cov_include: cfg.cov_include.clone(),
         cov_omit: cfg.cov_omit.clone(),
@@ -747,6 +770,15 @@ pub async fn execute_cold_run_with_exclusions(
             let _ = std::fs::remove_dir_all(shard_dir);
         }
     }
+
+    apply_coverage_reports(
+        cfg,
+        &mut report,
+        resolved_cov_config.as_deref(),
+        &parsed_cov_reports,
+        validated_fail_under,
+    )
+    .await?;
 
     report.wall_ms = t_start.elapsed().as_millis() as u64;
     if !cfg.collect_only {
@@ -853,6 +885,7 @@ pub async fn execute_on_pool(
             cov_include: cfg.cov_include.clone(),
             cov_omit: cfg.cov_omit.clone(),
             cov_config: resolved_unit_cov_cfg,
+            cov_branch: cfg.cov_branch,
         };
 
         handles.push(tokio::spawn(async move {
@@ -1142,6 +1175,9 @@ pub async fn execute_on_pool(
         full_pytest_tests,
         worker_restarts,
         coverage_file: None,
+        coverage_term_report: None,
+        coverage_reports: Vec::new(),
+        coverage_threshold_error: None,
         collection_errors: collect_errors,
         verdict,
         exit_code,
@@ -1852,6 +1888,9 @@ pub fn empty_report(
         full_pytest_tests: 0,
         worker_restarts: 0,
         coverage_file: None,
+        coverage_term_report: None,
+        coverage_reports: Vec::new(),
+        coverage_threshold_error: None,
         collection_errors: Vec::new(),
         verdict: ExecVerdict::Pass,
         exit_code: 0,
@@ -1860,6 +1899,61 @@ pub fn empty_report(
         collected_nodeids: Vec::new(),
         traces: Vec::new(),
     }
+}
+
+/// Run post-merge `--cov-report` outputs and enforce `--cov-fail-under` against `report`.
+pub(crate) async fn apply_coverage_reports(
+    cfg: &RunConfig,
+    report: &mut RunReport,
+    resolved_cov_config: Option<&Path>,
+    parsed_reports: &[CoverageReportKind],
+    fail_under: Option<f64>,
+) -> Result<()> {
+    if cfg.collect_only || (parsed_reports.is_empty() && fail_under.is_none()) {
+        return Ok(());
+    }
+    let Some(ref cov_file) = report.coverage_file else {
+        if let Some(pct) = fail_under
+            && report.total_collected > 0
+        {
+            report.coverage_threshold_error = Some(format!(
+                "Coverage failure: no coverage data produced to satisfy --cov-fail-under={pct}"
+            ));
+            if report.exit_code == 0 {
+                report.exit_code = 1;
+            }
+            if matches!(report.verdict, ExecVerdict::Pass | ExecVerdict::Flaky) {
+                report.verdict = ExecVerdict::Failed;
+            }
+        }
+        return Ok(());
+    };
+
+    let outcome = generate_coverage_reports(
+        &cfg.python_exe,
+        &cfg.project_root,
+        Path::new(cov_file),
+        resolved_cov_config,
+        &cfg.cov_source,
+        &cfg.cov_include,
+        &cfg.cov_omit,
+        parsed_reports,
+        fail_under,
+    )
+    .await?;
+
+    report.coverage_term_report = outcome.term_report;
+    report.coverage_reports = outcome.generated_reports;
+    if let Some(err) = outcome.threshold_error {
+        report.coverage_threshold_error = Some(err);
+        if report.exit_code == 0 {
+            report.exit_code = 1;
+        }
+        if matches!(report.verdict, ExecVerdict::Pass | ExecVerdict::Flaky) {
+            report.verdict = ExecVerdict::Failed;
+        }
+    }
+    Ok(())
 }
 
 fn round3(v: f64) -> f64 {

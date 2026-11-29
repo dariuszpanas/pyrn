@@ -129,6 +129,12 @@ pub fn build_compact_receipt(
                 .collection_errors
                 .first()
                 .map(|e| CrashCapsule::from_failure("pyrn-collect", "collection", e))
+        })
+        .or_else(|| {
+            report
+                .coverage_threshold_error
+                .as_deref()
+                .map(|e| CrashCapsule::from_failure("pyrn-cov", "coverage", e))
         });
 
     let empty_suffix = if report.total_collected == 0
@@ -139,8 +145,13 @@ pub fn build_compact_receipt(
     } else {
         ""
     };
+    let cov_gate_suffix = if report.coverage_threshold_error.is_some() {
+        " cov_threshold_failed=true"
+    } else {
+        ""
+    };
     let summary = format!(
-        "{} mode={} tier={} workers={}({}) passed={} cached={} failed={} skipped={} flaky={} wall={}ms{}",
+        "{} mode={} tier={} workers={}({}) passed={} cached={} failed={} skipped={} flaky={} wall={}ms{}{}",
         report.verdict.as_str(),
         report.mode,
         report.tier.as_str(),
@@ -153,6 +164,7 @@ pub fn build_compact_receipt(
         report.flaky,
         report.wall_ms,
         empty_suffix,
+        cov_gate_suffix,
     );
 
     let receipt = CompactReceipt {

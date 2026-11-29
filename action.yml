@@ -67,8 +67,12 @@ inputs:
     description: Enable built-in Python 3.12+ COVERAGE_CORE=sysmon coverage capture and shard merge (true/false)
     required: false
     default: "false"
+  cov-branch:
+    description: Enable branch coverage measurement (--cov-branch; implies --cov-sysmon)
+    required: false
+    default: "false"
   cov-out:
-    description: Output path for merged --cov-sysmon .coverage file
+    description: Output path for merged --cov-sysmon .coverage file (implies --cov-sysmon)
     required: false
     default: ""
   cov-source:
@@ -87,6 +91,18 @@ inputs:
     description: Optional explicit coverage.py config file path (--cov-config; implies --cov-sysmon)
     required: false
     default: ""
+  cov-report:
+    description: "Optional newline-separated post-merge coverage reports (--cov-report; e.g. term-missing, xml:coverage.xml, json:coverage.json, html:htmlcov; implies --cov-sysmon)"
+    required: false
+    default: ""
+  cov-fail-under:
+    description: Fail with exit code 1 when total coverage percentage is below this threshold (--cov-fail-under; implies --cov-sysmon)
+    required: false
+    default: ""
+  allow-partial-cov:
+    description: Explicitly allow combining cache with coverage capture even though cached tests skip Python execution (--allow-partial-cov)
+    required: false
+    default: "false"
   tia:
     description: Enable symbol-level Test Impact Analysis for run (true/false)
     required: false
@@ -343,11 +359,15 @@ runs:
         PYRN_INPUT_NO_TESTS_EXIT_CODE: ${{ inputs.no-tests-exit-code }}
         PYRN_INPUT_TARGETS: ${{ inputs.targets }}
         PYRN_INPUT_COV_SYSMON: ${{ inputs.cov-sysmon }}
+        PYRN_INPUT_COV_BRANCH: ${{ inputs.cov-branch }}
         PYRN_INPUT_COV_OUT: ${{ inputs.cov-out }}
         PYRN_INPUT_COV_SOURCE: ${{ inputs.cov-source }}
         PYRN_INPUT_COV_INCLUDE: ${{ inputs.cov-include }}
         PYRN_INPUT_COV_OMIT: ${{ inputs.cov-omit }}
         PYRN_INPUT_COV_CONFIG: ${{ inputs.cov-config }}
+        PYRN_INPUT_COV_REPORT: ${{ inputs.cov-report }}
+        PYRN_INPUT_COV_FAIL_UNDER: ${{ inputs.cov-fail-under }}
+        PYRN_INPUT_ALLOW_PARTIAL_COV: ${{ inputs.allow-partial-cov }}
         PYRN_INPUT_TIA: ${{ inputs.tia }}
         PYRN_INPUT_BASE: ${{ inputs.base }}
         PYRN_INPUT_CHANGED: ${{ inputs.changed }}
@@ -411,6 +431,7 @@ runs:
             if [[ "$PYRN_INPUT_FAIL_ON_EMPTY" == "true" ]]; then CMD+=(--fail-on-empty); fi
             if [[ -n "$PYRN_INPUT_NO_TESTS_EXIT_CODE" ]]; then CMD+=(--no-tests-exit-code "$PYRN_INPUT_NO_TESTS_EXIT_CODE"); fi
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
+            if [[ "$PYRN_INPUT_COV_BRANCH" == "true" ]]; then CMD+=(--cov-branch); fi
             if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then CMD+=(--cov-out "$PYRN_INPUT_COV_OUT"); fi
             if [[ -n "$PYRN_INPUT_COV_SOURCE" ]]; then
               while IFS= read -r line; do
@@ -431,6 +452,14 @@ runs:
               done <<< "$PYRN_INPUT_COV_OMIT"
             fi
             if [[ -n "$PYRN_INPUT_COV_CONFIG" ]]; then CMD+=(--cov-config "$PYRN_INPUT_COV_CONFIG"); fi
+            if [[ -n "$PYRN_INPUT_COV_REPORT" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(--cov-report "$line")
+              done <<< "$PYRN_INPUT_COV_REPORT"
+            fi
+            if [[ -n "$PYRN_INPUT_COV_FAIL_UNDER" ]]; then CMD+=(--cov-fail-under "$PYRN_INPUT_COV_FAIL_UNDER"); fi
+            if [[ "$PYRN_INPUT_ALLOW_PARTIAL_COV" == "true" ]]; then CMD+=(--allow-partial-cov); fi
             if [[ "$PYRN_INPUT_TIA" == "true" ]]; then CMD+=(--tia); fi
             if [[ -n "$PYRN_INPUT_BASE" ]]; then CMD+=(--base "$PYRN_INPUT_BASE"); fi
             if [[ -n "$PYRN_INPUT_CHANGED" ]]; then CMD+=(--changed "$PYRN_INPUT_CHANGED"); fi

@@ -44,6 +44,8 @@ pub struct CoverageFilterOptions {
     pub cov_omit: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cov_config: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cov_branch: bool,
 }
 
 impl CoverageFilterOptions {
@@ -53,6 +55,7 @@ impl CoverageFilterOptions {
             && self.cov_include.is_empty()
             && self.cov_omit.is_empty()
             && self.cov_config.is_none()
+            && !self.cov_branch
     }
 }
 
@@ -221,6 +224,12 @@ pub struct RunReport {
     pub full_pytest_tests: usize,
     pub worker_restarts: u32,
     pub coverage_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_term_report: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage_reports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_threshold_error: Option<String>,
     pub collection_errors: Vec<String>,
     pub verdict: ExecVerdict,
     pub exit_code: i32,
