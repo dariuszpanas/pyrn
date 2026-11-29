@@ -1221,15 +1221,18 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
     }
 }
 
-fn describe_config_sources(project_root: &Path) -> String {
-    let mut found = Vec::new();
+fn describe_config_sources(project_root: &Path, cfg: &PyrnConfig) -> String {
+    let mut found: Vec<&str> = Vec::new();
+    if let Some(ref src) = cfg.pytest_config_source {
+        found.push(src.as_str());
+    }
     for name in ["pyproject.toml", ".pyrn.toml", "pyrn.toml"] {
-        if project_root.join(name).is_file() {
+        if project_root.join(name).is_file() && !found.contains(&name) {
             found.push(name);
         }
     }
     if found.is_empty() {
-        "defaults (no pyproject.toml or .pyrn.toml found)".to_owned()
+        "defaults (no pytest config, pyproject.toml, or .pyrn.toml found)".to_owned()
     } else {
         found.join(" + ")
     }
@@ -1243,7 +1246,7 @@ fn cmd_config(args: ConfigArgs, plain: bool) -> Result<i32> {
         } => {
             let project_root = resolve_repo_root(&repo)?;
             let cfg = PyrnConfig::load_from_dir(&project_root);
-            let sources = describe_config_sources(&project_root);
+            let sources = describe_config_sources(&project_root, &cfg);
             if as_json {
                 println!(
                     "{}",

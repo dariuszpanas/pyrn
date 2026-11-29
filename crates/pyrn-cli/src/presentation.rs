@@ -961,8 +961,11 @@ impl RichOutput {
             (
                 "Discovery",
                 Text::from(format!(
-                    "testpaths={:?} · python_files={:?} · pure_autouse_guards={:?}",
-                    report.testpaths, report.python_files, report.pure_autouse_guards
+                    "pytest_config={} · testpaths={:?} · python_files={:?} · pure_autouse_guards={:?}",
+                    report.pytest_config_source.as_deref().unwrap_or("none"),
+                    report.testpaths,
+                    report.python_files,
+                    report.pure_autouse_guards
                 )),
             ),
             (
@@ -1110,10 +1113,23 @@ impl RichOutput {
         let rows = vec![
             ("Repository", Text::from(project_root.display().to_string())),
             ("Source", Text::from(source_file.to_owned())),
+            (
+                "pytest_config",
+                Text::from(
+                    cfg.pytest_config_source
+                        .as_deref()
+                        .unwrap_or("none")
+                        .to_owned(),
+                ),
+            ),
             ("testpaths", Text::from(format!("{:?}", cfg.testpaths))),
             (
                 "python_files",
                 Text::from(format!("{:?}", cfg.python_files)),
+            ),
+            (
+                "norecursedirs",
+                Text::from(format!("{:?}", cfg.norecursedirs)),
             ),
             ("ignore", Text::from(format!("{:?}", cfg.ignore))),
             (

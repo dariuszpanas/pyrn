@@ -393,6 +393,10 @@ pub struct DoctorReport {
     pub worker_budget_explanation: String,
     pub testpaths: Vec<String>,
     pub python_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub norecursedirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pytest_config_source: Option<String>,
     pub pure_autouse_guards: Vec<String>,
     pub cache_dir: String,
     pub cas_db_path: String,
@@ -441,6 +445,8 @@ pub async fn collect_doctor_report(
         worker_budget: budget,
         testpaths: cfg.testpaths,
         python_files: cfg.python_files,
+        norecursedirs: cfg.norecursedirs,
+        pytest_config_source: cfg.pytest_config_source,
         pure_autouse_guards: cfg.pure_autouse_guards,
         cache_dir: cache.runtime_dir.to_string_lossy().into_owned(),
         cas_db_path: cache.cas_db_path.to_string_lossy().into_owned(),

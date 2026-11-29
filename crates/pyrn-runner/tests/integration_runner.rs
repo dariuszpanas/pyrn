@@ -2909,3 +2909,107 @@ async fn cov_branch_reports_fail_under_and_cache_guard_work_in_cold_and_daemon_m
     assert_eq!(allowed.report.exit_code, 0);
     assert!(repo.path().join("reports/partial.json").is_file());
 }
+
+#[tokio::test]
+async fn autodetects_pytest_ini_tox_ini_and_setup_cfg_without_pyproject() {
+    use pyrn_core::config::PyrnConfig;
+    use pyrn_runner::scan_repo_fingerprint;
+
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping pytest config autodetect test: no Python with pytest found");
+        return;
+    };
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "pytest.ini",
+            concat!(
+                "[pytest]\n",
+                "testpaths = specs\n",
+                "python_files = spec_*.py\n",
+                "python_functions = check_*\n",
+                "norecursedirs = .git skipped_suite\n",
+            ),
+        ),
+        (
+            "tox.ini",
+            concat!(
+                "[tox]\nenvlist = py312\n\n",
+                "[pytest]\n",
+                "testpaths =\n    specs\n",
+                "python_files = spec_*.py\n",
+                "python_functions = check_*\n",
+                "norecursedirs = skipped_suite\n",
+            ),
+        ),
+        (
+            "setup.cfg",
+            concat!(
+                "[metadata]\nname = legacy-pkg\n\n",
+                "[tool:pytest]\n",
+                "testpaths = specs\n",
+                "python_files = spec_*.py\n",
+                "python_functions = check_*\n",
+                "norecursedirs = skipped_suite\n",
+            ),
+        ),
+    ];
+
+    for (cfg_name, cfg_body) in cases {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("cache");
+        let specs = repo.path().join("specs");
+        let skipped = specs.join("skipped_suite");
+        fs::create_dir_all(&skipped).unwrap();
+
+        fs::write(repo.path().join(cfg_name), cfg_body).unwrap();
+        fs::write(
+            specs.join("spec_math.py"),
+            "def check_addition():\n    assert 2 + 2 == 4\n",
+        )
+        .unwrap();
+        fs::write(
+            skipped.join("spec_ignored.py"),
+            "def check_should_not_run():\n    raise AssertionError('norecursedirs violated')\n",
+        )
+        .unwrap();
+
+        let loaded = PyrnConfig::load_from_dir(repo.path());
+        assert_eq!(loaded.pytest_config_source.as_deref(), Some(*cfg_name));
+        let fp_before = scan_repo_fingerprint(repo.path(), &loaded);
+
+        // Execute WITHOUT `-c` and WITHOUT explicit targets: pyrn must auto-detect config,
+        // discover `specs/spec_math.py`, skip `specs/skipped_suite`, and forward `-c` so
+        // pytest honors `python_functions = check_*`!
+        let rep = execute_cold_run(&RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("cold run failed for {cfg_name}: {e:#}"));
+        assert_eq!(rep.exit_code, 0, "{cfg_name}: {rep:?}");
+        assert_eq!(rep.passed, 1, "{cfg_name}: {rep:?}");
+        assert_eq!(rep.results.len(), 1, "{cfg_name}: {rep:?}");
+        assert_eq!(
+            rep.results[0].nodeid, "specs/spec_math.py::check_addition",
+            "{cfg_name}"
+        );
+
+        // Editing the pytest config file must change `core_epoch` for warm daemon invalidation.
+        fs::write(
+            repo.path().join(cfg_name),
+            format!("{cfg_body}\n# edited\n"),
+        )
+        .unwrap();
+        let fp_after = scan_repo_fingerprint(repo.path(), &loaded);
+        assert_ne!(
+            fp_before.core_epoch, fp_after.core_epoch,
+            "editing {cfg_name} must invalidate core_epoch"
+        );
+    }
+}

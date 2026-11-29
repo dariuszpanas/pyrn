@@ -180,6 +180,8 @@ pub fn should_index_file(rel: &str) -> bool {
         "pyproject.toml"
             | "uv.lock"
             | "pytest.ini"
+            | ".pytest.ini"
+            | "tox.ini"
             | "setup.cfg"
             | "setup.py"
             | ".python-version"

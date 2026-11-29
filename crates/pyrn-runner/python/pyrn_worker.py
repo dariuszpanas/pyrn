@@ -1323,6 +1323,8 @@ def main() -> int:
         "no:cov",
         "--rootdir",
         str(project_root),
+        "--confcutdir",
+        str(project_root),
         "-o",
         "addopts=",
     ]

@@ -98,10 +98,10 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         let t = cfg.project_root.join("tests");
         t.join("conftest.py").is_file().then_some(t)
     };
-    let config_file = cfg.config_file.clone().or_else(|| {
-        let p = cfg.project_root.join("pyproject.toml");
-        p.is_file().then_some(p)
-    });
+    let config_file = cfg
+        .config_file
+        .clone()
+        .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
 
     let mut spawn_spec = WorkerSpawnSpec {
         project_root: cfg.project_root.clone(),
@@ -334,6 +334,10 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     let t_rec = Instant::now();
                     shutdown_pool_parallel(&mut pool).await;
                     spawn_spec.pure_autouse_guards = pyrn_cfg.pure_autouse_guards.clone();
+                    spawn_spec.config_file = cfg
+                        .config_file
+                        .clone()
+                        .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
                     let new_mig = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
                     if new_mig != current_migrations_hash {
                         current_migrations_hash = new_mig;
