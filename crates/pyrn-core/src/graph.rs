@@ -1052,10 +1052,10 @@ impl DependencyGraph {
         start_file: &str,
         symbol_aware: bool,
     ) -> BTreeMap<String, SymbolFilter> {
-        // Maps node -> (only_via_synthetic_settings, merged_symbol_filter)
-        let mut visited: BTreeMap<String, (bool, SymbolFilter)> = BTreeMap::new();
+        // Maps node -> (only_via_synthetic_settings, expanded_transitive, merged_symbol_filter)
+        let mut visited: BTreeMap<String, (bool, bool, SymbolFilter)> = BTreeMap::new();
         let mut queue = VecDeque::new();
-        visited.insert(start_file.to_string(), (false, SymbolFilter::All));
+        visited.insert(start_file.to_string(), (false, true, SymbolFilter::All));
         queue.push_back((start_file.to_string(), false, SymbolFilter::All));
 
         while let Some((curr, restricted, curr_filter)) = queue.pop_front() {
@@ -1063,6 +1063,9 @@ impl DependencyGraph {
                 continue;
             };
             let curr_parsed = self.py_files.get(&curr);
+            let curr_can_exec_assets = curr_parsed
+                .map(|p| p.parse_fallback || p.uses_dynamic_file_exec)
+                .unwrap_or(true);
             let active_caller_syms: Option<BTreeSet<String>> = match (&curr_filter, curr_parsed) {
                 (SymbolFilter::Named(s), Some(p)) if symbol_aware && !p.parse_fallback => {
                     if s.iter().all(|name| p.symbols.contains_key(name)) {
@@ -1105,6 +1108,11 @@ impl DependencyGraph {
                 {
                     continue;
                 }
+
+                // Non-executing callers referencing another file solely via string path literals
+                // (`RepoAssetLiteral`/`RepoAssetDirPrefix`) depend on that file's direct bytes,
+                // not on its transitive Python imports.
+                let want_expand = !(edge_is_only_repo_asset(detail) && !curr_can_exec_assets);
 
                 let edge_is_only_settings =
                     detail.kinds.len() == 1 && detail.kinds.contains(&EdgeKind::DjangoSettings);
@@ -1153,25 +1161,34 @@ impl DependencyGraph {
 
                 let needs_visit = match visited.get_mut(next) {
                     None => {
-                        visited.insert(next.clone(), (next_restricted, next_filter.clone()));
-                        true
+                        visited.insert(
+                            next.clone(),
+                            (next_restricted, want_expand, next_filter.clone()),
+                        );
+                        want_expand
                     }
-                    Some((prev_restricted, prev_filter)) => {
+                    Some((prev_restricted, prev_expanded, prev_filter)) => {
                         let mut changed = false;
+                        if want_expand && !*prev_expanded {
+                            *prev_expanded = true;
+                            changed = true;
+                        }
                         if *prev_restricted && !next_restricted {
                             *prev_restricted = false;
-                            changed = true;
+                            if *prev_expanded {
+                                changed = true;
+                            }
                         }
                         let before = prev_filter.clone();
                         prev_filter.merge(next_filter.clone());
-                        if *prev_filter != before {
+                        if *prev_filter != before && *prev_expanded {
                             changed = true;
                         }
                         changed
                     }
                 };
                 if needs_visit {
-                    let (r, f) = visited[next].clone();
+                    let (r, _exp, f) = visited[next].clone();
                     queue.push_back((next.clone(), r, f));
                 }
             }
@@ -1179,7 +1196,7 @@ impl DependencyGraph {
 
         visited
             .into_iter()
-            .map(|(path, (_r, filter))| (path, filter))
+            .map(|(path, (_r, _exp, filter))| (path, filter))
             .collect()
     }
 
@@ -1329,12 +1346,33 @@ impl DependencyGraph {
                         continue;
                     };
 
+                    // 0. Non-executing callers referencing `curr` solely via string path literals
+                    // (`RepoAssetLiteral`/`RepoAssetDirPrefix`) observe direct edits to `curr`
+                    // (`depth == 0`), never transitive Python imports of `curr` (`depth > 0`).
+                    if depth > 0 && edge_is_only_repo_asset(detail) {
+                        let dep_can_exec_assets = self
+                            .py_files
+                            .get(dep)
+                            .map(|p| p.parse_fallback || p.uses_dynamic_file_exec)
+                            .unwrap_or(true);
+                        if !dep_can_exec_assets {
+                            continue;
+                        }
+                    }
+
                     // 1. Symmetric DjangoSettings check
                     let only_synthetic_settings =
                         detail.kinds.len() == 1 && detail.kinds.contains(&EdgeKind::DjangoSettings);
                     if only_synthetic_settings && !state.only_static_or_init {
                         continue;
                     }
+
+                    let only_import_edges = detail.kinds.iter().all(|k| {
+                        matches!(
+                            k,
+                            EdgeKind::StaticImport | EdgeKind::LazyImport | EdgeKind::PackageInit
+                        )
+                    });
 
                     // 2. Sound symbol-level edge check (when `state.affected_exports` is `Some(aff)`)
                     let mut next_affected: Option<BTreeSet<String>> = None;
@@ -1368,14 +1406,6 @@ impl DependencyGraph {
                                     symbol_pruned_edges += 1;
                                     continue;
                                 }
-                                let only_import_edges = detail.kinds.iter().all(|k| {
-                                    matches!(
-                                        k,
-                                        EdgeKind::StaticImport
-                                            | EdgeKind::LazyImport
-                                            | EdgeKind::PackageInit
-                                    )
-                                });
                                 // Overlap! Narrow downstream affected exports soundly:
                                 // (a) Local import inside named enclosing symbols `caller_syms` ->
                                 //     propagate only `dep.affected_exports(caller_syms)`.
@@ -1410,6 +1440,22 @@ impl DependencyGraph {
                             }
                             _ => {}
                         }
+                    }
+
+                    // Even when `curr` had a whole-file edit (`state.affected_exports` is `None`)
+                    // or `dep` imports `curr` as a whole module (`SymbolFilter::All`), if every
+                    // edge `dep -> curr` occurs strictly inside named local symbols `caller_syms`
+                    // (e.g. PEP 562 `def __getattr__` lazy re-exports or function-body imports),
+                    // only `dep.affected_exports(caller_syms)` can observe the change.
+                    if use_symbol_tia
+                        && next_affected.is_none()
+                        && only_import_edges
+                        && let Some(ref caller_syms) = detail.caller_symbols
+                        && !caller_syms.is_empty()
+                        && let Some(dep_parsed) = self.py_files.get(dep)
+                        && !dep_parsed.parse_fallback
+                    {
+                        next_affected = dep_parsed.affected_exports(caller_syms);
                     }
 
                     let next_only_static = state.only_static_or_init
@@ -1879,6 +1925,14 @@ fn is_known_unreferenced_safe_file(rel: &str) -> bool {
         || lower == ".gitattributes"
         || lower == ".gitmessage"
         || lower == ".editorconfig"
+}
+
+fn edge_is_only_repo_asset(detail: &EdgeDetail) -> bool {
+    !detail.kinds.is_empty()
+        && detail
+            .kinds
+            .iter()
+            .all(|k| matches!(k, EdgeKind::RepoAssetLiteral | EdgeKind::RepoAssetDirPrefix))
 }
 
 fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, String>) -> String {
