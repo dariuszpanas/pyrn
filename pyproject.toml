@@ -49,8 +49,11 @@ dev = ["zensical>=0.0.20"]
 
 [tool.hatch.build.targets.sdist]
 only-include = [
+    ".gitattributes",
+    ".github",
     ".gitignore",
     ".pre-commit-hooks.yaml",
+    ".yaga",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "Cargo.lock",
@@ -94,3 +97,38 @@ packages = ["src/pyrn"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
 path = "scripts/native_wheel.py"
+
+[tool.yaga]
+config-version = 1
+
+[tool.yaga.commit]
+allowed-types = [
+    "build",
+    "chore",
+    "ci",
+    "docs",
+    "feat",
+    "fix",
+    "perf",
+    "refactor",
+    "revert",
+    "style",
+    "test",
+]
+type-case = "lower"
+scope-policy = "optional"
+scope-policy-by-type = { feat = "required", fix = "required" }
+scope-case = "lower"
+header-max-length = 100
+description-min-length = 3
+description-ending = "forbid"
+breaking-markers = "paired"
+forbidden-footer-tokens = ["WIP"]
+body-policy = "required"
+body-min-words = 8
+body-paragraph-splitting = "check"
+typos = "check"
+dependabot-pull-requests = "skip"
+merge-commits = "reject"
+ignored-headers = []
+max-commits = 1000

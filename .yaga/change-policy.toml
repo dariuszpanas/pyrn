@@ -1,0 +1,6 @@
+change-policy-version = 1
+
+[[rules]]
+name = "rust-source-needs-tests"
+when-any = ["crates/*/src/**/*.rs", "crates/*/python/**/*.py"]
+require-any = ["crates/*/tests/**/*.rs", "crates/*/src/**/*test*.rs"]
