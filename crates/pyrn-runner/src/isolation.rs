@@ -236,6 +236,56 @@ impl Drop for WorkerSandbox {
     }
 }
 
+/// Return `true` when any coverage filter list contains a non-blank entry.
+#[must_use]
+pub fn has_non_empty_cov_filters(
+    cov_source: &[String],
+    cov_include: &[String],
+    cov_omit: &[String],
+) -> bool {
+    cov_source
+        .iter()
+        .chain(cov_include.iter())
+        .chain(cov_omit.iter())
+        .any(|s| !s.trim().is_empty())
+}
+
+/// Validate per-invocation coverage filter combinations before spawning workers.
+pub fn validate_cov_filters(cov_source: &[String], cov_include: &[String]) -> Result<()> {
+    let has_source = cov_source.iter().any(|s| !s.trim().is_empty());
+    let has_include = cov_include.iter().any(|s| !s.trim().is_empty());
+    if has_source && has_include {
+        bail!(
+            "--cov-source and --cov-include are mutually exclusive in coverage.py; use --cov-source (optionally with --cov-omit) or --cov-include"
+        );
+    }
+    Ok(())
+}
+
+/// Resolve an optional `--cov-config` path against `project_root` and verify it exists as a file.
+pub fn resolve_cov_config(
+    project_root: &Path,
+    cov_config: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let Some(raw) = cov_config else {
+        return Ok(None);
+    };
+    let resolved = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        project_root.join(raw)
+    };
+    if !resolved.is_file() {
+        bail!(
+            "--cov-config file '{}' does not exist or is not a regular file",
+            resolved.display()
+        );
+    }
+    Ok(Some(clean_canonical_path(
+        fs::canonicalize(&resolved).unwrap_or(resolved),
+    )))
+}
+
 /// Merge per-worker `.coverage.*` shards cleanly into `target_cov_file` using `<python> -m coverage combine`.
 /// Never writes inside `project_root` unless `target_cov_file` explicitly points there.
 pub async fn merge_coverage_shards(
@@ -243,6 +293,19 @@ pub async fn merge_coverage_shards(
     project_root: &Path,
     shard_dir: &Path,
     target_cov_file: &Path,
+) -> Result<Option<PathBuf>> {
+    merge_coverage_shards_with_config(python_exe, project_root, shard_dir, target_cov_file, None)
+        .await
+}
+
+/// Like [`merge_coverage_shards`], forwarding `--rcfile <cov_config>` when an explicit config file
+/// was selected for the run.
+pub async fn merge_coverage_shards_with_config(
+    python_exe: &str,
+    project_root: &Path,
+    shard_dir: &Path,
+    target_cov_file: &Path,
+    cov_config: Option<&Path>,
 ) -> Result<Option<PathBuf>> {
     let mut shards = Vec::new();
     if let Ok(entries) = fs::read_dir(shard_dir) {
@@ -275,11 +338,16 @@ pub async fn merge_coverage_shards(
     let _ = fs::remove_file(&resolved_target);
 
     let mut cmd = tokio::process::Command::new(python_exe);
-    cmd.arg("-m")
-        .arg("coverage")
-        .arg("combine")
-        .arg("--data-file")
-        .arg(&resolved_target);
+    cmd.arg("-m").arg("coverage").arg("combine");
+    if let Some(rcfile) = cov_config {
+        let resolved_rc = if rcfile.is_absolute() {
+            rcfile.to_path_buf()
+        } else {
+            project_root.join(rcfile)
+        };
+        cmd.arg("--rcfile").arg(&resolved_rc);
+    }
+    cmd.arg("--data-file").arg(&resolved_target);
     for s in &shards {
         cmd.arg(s);
     }

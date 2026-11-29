@@ -173,6 +173,17 @@ pyrn run --repo . -w auto --cov-sysmon --cov-out .coverage
 python -m coverage report --show-missing
 ```
 
+Scope measurement to specific modules, glob patterns, or an alternate coverage config per invocation
+(including under `--daemon` without restarting the pool):
+
+```sh
+# Measure only selected dotted modules/packages (overrides pyproject source/source_pkgs)
+pyrn run --repo . -w auto --cov-source mypkg.billing,mypkg.auth --cov-omit "*/migrations/*" --cov-out .coverage
+
+# Or use an explicit rcfile (resolved against --repo and forwarded to `coverage combine --rcfile`)
+pyrn run --repo . -w auto --cov-config testproject/.coveragerc --cov-out .coverage
+```
+
 When `--cov-out` is omitted, the merged coverage file is written inside `pyrn`'s cache directory
 so your working tree stays clean. Confirm `sys.monitoring=true` and `coverage` presence beforehand
 with `pyrn doctor --repo .`.

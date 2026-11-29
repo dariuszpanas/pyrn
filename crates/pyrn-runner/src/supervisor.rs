@@ -10,11 +10,13 @@
 
 use crate::discovery::{DiscoveredFile, compute_migrations_hash, discover_test_files};
 use crate::isolation::{
-    CacheLayout, WorkerSandbox, generate_auth_token, merge_coverage_shards, short_sandbox_root,
+    CacheLayout, WorkerSandbox, generate_auth_token, has_non_empty_cov_filters,
+    merge_coverage_shards_with_config, resolve_cov_config, short_sandbox_root,
+    validate_cov_filters,
 };
 use crate::protocol::{
-    ConfidenceTier, DynamicTestTrace, ExecVerdict, ResourceLane, RunReport, SlotRole, StreamEvent,
-    TestOutcome, TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, ExecVerdict, ResourceLane, RunReport,
+    SlotRole, StreamEvent, TestOutcome, TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{AffinityWorkQueue, TimingHistory, WorkUnit, plan_worker_split};
@@ -61,6 +63,10 @@ pub struct RunConfig {
     pub trace_symbols: bool,
     pub cov_sysmon: bool,
     pub cov_out: Option<PathBuf>,
+    pub cov_source: Vec<String>,
+    pub cov_include: Vec<String>,
+    pub cov_omit: Vec<String>,
+    pub cov_config: Option<PathBuf>,
     pub extra_pytest_args: Vec<String>,
     /// Optional explicit per-file nodeid allowlist (internal recovery/rerun use).
     pub explicit_nodeids_by_file: Option<BTreeMap<String, Vec<String>>>,
@@ -90,6 +96,10 @@ impl Default for RunConfig {
             trace_symbols: false,
             cov_sysmon: false,
             cov_out: None,
+            cov_source: Vec::new(),
+            cov_include: Vec::new(),
+            cov_omit: Vec::new(),
+            cov_config: None,
             extra_pytest_args: Vec::new(),
             explicit_nodeids_by_file: None,
         }
@@ -169,6 +179,10 @@ pub struct WorkerSpawnSpec {
     pub sandbox_parent: PathBuf,
     pub cov_shard_dir: Option<PathBuf>,
     pub cov_sysmon: bool,
+    pub cov_source: Vec<String>,
+    pub cov_include: Vec<String>,
+    pub cov_omit: Vec<String>,
+    pub cov_config: Option<PathBuf>,
     pub pure_autouse_guards: Vec<String>,
     pub extra_pytest_args: Vec<String>,
     pub host: String,
@@ -251,6 +265,10 @@ fn build_worker_boot_json(
         "sqlite_template_path": spec.sqlite_template_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "pure_autouse_guards": spec.pure_autouse_guards,
         "cov_data_file": sandbox.cov_data_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "cov_source": spec.cov_source,
+        "cov_include": spec.cov_include,
+        "cov_omit": spec.cov_omit,
+        "cov_config": spec.cov_config.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "extra_pytest_args": spec.extra_pytest_args,
     })
     .to_string()
@@ -471,6 +489,11 @@ pub async fn execute_cold_run_with_exclusions(
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
     let t_start = Instant::now();
+    validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
+    let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
+    let effective_cov_sysmon = cfg.cov_sysmon
+        || has_non_empty_cov_filters(&cfg.cov_source, &cfg.cov_include, &cfg.cov_omit)
+        || resolved_cov_config.is_some();
 
     let t_disc = Instant::now();
     let pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
@@ -562,7 +585,7 @@ pub async fn execute_cold_run_with_exclusions(
         p.is_file().then_some(p)
     });
 
-    let cov_shard_dir = if cfg.cov_sysmon {
+    let cov_shard_dir = if effective_cov_sysmon {
         let d = short_sandbox_root().join(format!(
             "cov-{}-{}",
             std::process::id(),
@@ -586,7 +609,11 @@ pub async fn execute_cold_run_with_exclusions(
             .then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
         cov_shard_dir: cov_shard_dir.clone(),
-        cov_sysmon: cfg.cov_sysmon,
+        cov_sysmon: effective_cov_sysmon,
+        cov_source: cfg.cov_source.clone(),
+        cov_include: cfg.cov_include.clone(),
+        cov_omit: cfg.cov_omit.clone(),
+        cov_config: resolved_cov_config.clone(),
         pure_autouse_guards: pyrn_cfg.pure_autouse_guards.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
         host: "127.0.0.1".to_owned(),
@@ -644,8 +671,14 @@ pub async fn execute_cold_run_with_exclusions(
             .cov_out
             .clone()
             .unwrap_or_else(|| cache.default_cov_out_path.clone());
-        if let Ok(Some(merged)) =
-            merge_coverage_shards(&cfg.python_exe, &cfg.project_root, shard_dir, &target_cov).await
+        if let Ok(Some(merged)) = merge_coverage_shards_with_config(
+            &cfg.python_exe,
+            &cfg.project_root,
+            shard_dir,
+            &target_cov,
+            resolved_cov_config.as_deref(),
+        )
+        .await
         {
             report.coverage_file = Some(merged.to_string_lossy().into_owned());
         } else {
@@ -717,11 +750,30 @@ pub async fn execute_on_pool(
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
         let changed = changed_paths.to_vec();
-        let worker_cov_file = run_cov_shard_dir.map(|d| {
-            d.join(format!(".coverage.{}", worker.worker_id))
-                .to_string_lossy()
-                .into_owned()
-        });
+        let worker_cov_file = worker
+            .sandbox
+            .cov_data_file
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| {
+                run_cov_shard_dir.map(|d| {
+                    d.join(format!(".coverage.{}", worker.worker_id))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            });
+        let resolved_unit_cov_cfg =
+            resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())
+                .ok()
+                .flatten()
+                .or_else(|| spawn_spec.cov_config.clone())
+                .map(|p| p.to_string_lossy().into_owned());
+        let cov_filters = CoverageFilterOptions {
+            cov_source: cfg.cov_source.clone(),
+            cov_include: cfg.cov_include.clone(),
+            cov_omit: cfg.cov_omit.clone(),
+            cov_config: resolved_unit_cov_cfg,
+        };
 
         handles.push(tokio::spawn(async move {
             run_worker_loop(
@@ -743,6 +795,7 @@ pub async fn execute_on_pool(
                 trace_granularity,
                 trace_symbols,
                 worker_cov_file,
+                cov_filters,
                 changed,
             )
             .await
@@ -1040,6 +1093,7 @@ async fn run_worker_loop(
     trace_granularity: String,
     trace_symbols: bool,
     cov_data_file: Option<String>,
+    cov_filters: CoverageFilterOptions,
     mut pending_changed_paths: Vec<String>,
 ) -> (Option<LiveWorker>, WorkerStats) {
     let mut stats = WorkerStats {
@@ -1067,13 +1121,12 @@ async fn run_worker_loop(
         for p in &changed_to_send {
             worker.warm_files.remove(p);
         }
-        let unit_cov = cov_data_file.clone().or_else(|| {
-            worker
-                .sandbox
-                .cov_data_file
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-        });
+        let unit_cov = worker
+            .sandbox
+            .cov_data_file
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| cov_data_file.clone());
         let cmd = WorkerCommand::RunUnit {
             unit_id: unit.unit_id.clone(),
             paths: unit.paths.clone(),
@@ -1089,6 +1142,7 @@ async fn run_worker_loop(
             trace_granularity: trace_granularity.clone(),
             trace_symbols,
             cov_data_file: unit_cov,
+            cov_filters: Box::new(cov_filters.clone()),
         };
 
         if let Err(send_err) = worker.send_cmd(&cmd).await {
@@ -1413,6 +1467,7 @@ async fn run_single_unit_for_flake(
         trace_granularity: trace_granularity.to_owned(),
         trace_symbols,
         cov_data_file: None,
+        cov_filters: Box::default(),
     };
     if worker.send_cmd(&cmd).await.is_err() {
         res.worker_faulted = true;

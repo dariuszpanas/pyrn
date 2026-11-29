@@ -97,6 +97,10 @@ pyrn run --repo . tests/unit/test_billing.py -- -vv --maxfail=3
 | `--workers <WORKERS>` | `-w` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Worker count: `auto` (physical cores + cgroup CPU/memory budget) or positive integer `>= 1`. |
 | `--cov-sysmon` | — | — | `false` | Capture Python 3.12+ `COVERAGE_CORE=sysmon` coverage into per-worker shards and merge at run end. |
 | `--cov-out <COV_OUT>` | — | — | `<cache>/<role>/<proj>/<rt>/coverage/.coverage` | Destination path for merged `--cov-sysmon` coverage file. |
+| `--cov-source <MODULE_OR_PATH>` | — | — | unset | Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated; overrides `source`/`source_pkgs` in config and implies `--cov-sysmon`). |
+| `--cov-include <PATTERN>` | — | — | unset | Filename glob patterns to include under `--cov-sysmon` (repeatable or comma-separated; mutually exclusive with `--cov-source` and implies `--cov-sysmon`). |
+| `--cov-omit <PATTERN>` | — | — | unset | Filename glob patterns to omit under `--cov-sysmon` (repeatable or comma-separated; implies `--cov-sysmon`). |
+| `--cov-config <PATH>` | — | — | auto-discovered | Explicit `coverage.py` configuration file (`.coveragerc` / `pyproject.toml`) forwarded to worker capture and `coverage combine --rcfile` (resolved relative to `--repo`; implies `--cov-sysmon`). |
 | `--metrics-kv` | — | — | `false` | Emit `<PREFIX> key=<i64> ...` telemetry line to `stdout`. |
 | `--metrics-prefix <PREFIX>` | — | `PYRN_METRICS_PREFIX` | `PYRN_METRIC` | Prefix for `--metrics-kv` output. |
 | `--receipt-out <PATH>` | — | — | unset | Write bounded `<= 2,048 B` `CompactReceipt` JSON (`pyrn.receipt.v1`) to `PATH`. |

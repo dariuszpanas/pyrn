@@ -1173,7 +1173,19 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
         session._collection_cache.clear()
 
 
-def _create_coverage_controller(cov_data_file: str | None) -> Any:
+def _normalize_cov_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
+
+
+def _create_coverage_controller(
+    cov_data_file: str | None,
+    cov_source: list[str] | None = None,
+    cov_include: list[str] | None = None,
+    cov_omit: list[str] | None = None,
+    cov_config: str | None = None,
+) -> Any:
     """Instantiate a CPython 3.12 sys.monitoring coverage controller when `--cov-sysmon` is enabled."""
     if not cov_data_file:
         return None
@@ -1181,11 +1193,26 @@ def _create_coverage_controller(cov_data_file: str | None) -> Any:
         import coverage
 
         Path(cov_data_file).parent.mkdir(parents=True, exist_ok=True)
-        return coverage.Coverage(
-            data_file=cov_data_file,
-            data_suffix=False,
-            config_file=True,
-        )
+        sources = _normalize_cov_list(cov_source)
+        includes = _normalize_cov_list(cov_include)
+        omits = _normalize_cov_list(cov_omit)
+        kwargs: dict[str, Any] = {
+            "data_file": cov_data_file,
+            "data_suffix": False,
+            "config_file": cov_config if cov_config else True,
+        }
+        if sources:
+            # Clear `source_pkgs` too so per-invocation `--cov-source` overrides pyproject `source_pkgs`.
+            kwargs["source"] = sources
+            kwargs["source_pkgs"] = []
+        elif includes:
+            # Clear config `source`/`source_pkgs` so coverage.py honors CLI `--cov-include`.
+            kwargs["source"] = []
+            kwargs["source_pkgs"] = []
+            kwargs["include"] = includes
+        if omits:
+            kwargs["omit"] = omits
+        return coverage.Coverage(**kwargs)
     except Exception:
         return None
 
@@ -1210,7 +1237,18 @@ def main() -> int:
     extra_pytest_args: list[str] = list(cfg.get("extra_pytest_args") or [])
     pure_autouse_guards: frozenset[str] = frozenset(cfg.get("pure_autouse_guards") or ())
     boot_cov_data_file: str | None = cfg.get("cov_data_file")
+    boot_cov_source: list[str] = _normalize_cov_list(cfg.get("cov_source"))
+    boot_cov_include: list[str] = _normalize_cov_list(cfg.get("cov_include"))
+    boot_cov_omit: list[str] = _normalize_cov_list(cfg.get("cov_omit"))
+    boot_cov_config: str | None = cfg.get("cov_config")
+    boot_cov_opts = (
+        tuple(boot_cov_source),
+        tuple(boot_cov_include),
+        tuple(boot_cov_omit),
+        boot_cov_config,
+    )
     cov_data_file: str | None = boot_cov_data_file
+    cov_opts = boot_cov_opts
 
     os.chdir(project_root)
     if str(project_root) not in sys.path:
@@ -1219,7 +1257,13 @@ def main() -> int:
     # Start coverage BEFORE importing pytest/Django/conftest or collecting test modules
     # so top-level imports, class/function definitions, and module constants are measured
     # with exact pytest-cov parity under CPython 3.12+ sys.monitoring.
-    cov_ctrl = _create_coverage_controller(cov_data_file)
+    cov_ctrl = _create_coverage_controller(
+        cov_data_file,
+        cov_source=boot_cov_source,
+        cov_include=boot_cov_include,
+        cov_omit=boot_cov_omit,
+        cov_config=boot_cov_config,
+    )
     cov_running = False
     if cov_ctrl is not None:
         with contextlib.suppress(Exception):
@@ -1326,6 +1370,10 @@ def main() -> int:
             trace_granularity: str = str(msg.get("trace_granularity") or "file")
             trace_symbols: bool = bool(msg.get("trace_symbols", False))
             unit_cov_file: str | None = msg.get("cov_data_file")
+            unit_cov_source: list[str] = _normalize_cov_list(msg.get("cov_source"))
+            unit_cov_include: list[str] = _normalize_cov_list(msg.get("cov_include"))
+            unit_cov_omit: list[str] = _normalize_cov_list(msg.get("cov_omit"))
+            unit_cov_config: str | None = msg.get("cov_config")
 
             if changed_paths:
                 _invalidate_changed_modules(changed_paths, project_root, session)
@@ -1336,19 +1384,47 @@ def main() -> int:
 
             # Ensure coverage is active BEFORE collection so module-import lines are captured.
             effective_cov_file = unit_cov_file or boot_cov_data_file
+            if unit_cov_file is not None:
+                effective_cov_source = unit_cov_source
+                effective_cov_include = unit_cov_include
+                effective_cov_omit = unit_cov_omit
+                effective_cov_config = unit_cov_config
+            else:
+                effective_cov_source = boot_cov_source
+                effective_cov_include = boot_cov_include
+                effective_cov_omit = boot_cov_omit
+                effective_cov_config = boot_cov_config
+            effective_cov_opts = (
+                tuple(effective_cov_source),
+                tuple(effective_cov_include),
+                tuple(effective_cov_omit),
+                effective_cov_config,
+            )
             active_cov = cov_ctrl if effective_cov_file else None
-            if effective_cov_file and (active_cov is None or effective_cov_file != cov_data_file):
+            if effective_cov_file and (
+                active_cov is None
+                or effective_cov_file != cov_data_file
+                or effective_cov_opts != cov_opts
+            ):
                 if cov_ctrl is not None and cov_running:
                     with contextlib.suppress(Exception):
                         cov_ctrl.stop()
                         cov_ctrl.save()
                     cov_running = False
-                active_cov = _create_coverage_controller(effective_cov_file)
+                active_cov = _create_coverage_controller(
+                    effective_cov_file,
+                    cov_source=effective_cov_source,
+                    cov_include=effective_cov_include,
+                    cov_omit=effective_cov_omit,
+                    cov_config=effective_cov_config,
+                )
                 cov_ctrl = active_cov
                 cov_data_file = effective_cov_file
+                cov_opts = effective_cov_opts
             continuous_cold_cov = bool(
                 boot_cov_data_file
                 and effective_cov_file == boot_cov_data_file
+                and effective_cov_opts == boot_cov_opts
                 and active_cov is cov_ctrl
             )
             if active_cov is not None and not cov_running:

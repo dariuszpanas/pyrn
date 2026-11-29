@@ -79,6 +79,10 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `targets` | `""` | Space- or newline-separated test files or directories for `run`. |
 | `cov-sysmon` | `"false"` | Enable built-in Python 3.12+ `COVERAGE_CORE=sysmon` capture and shard merge. |
 | `cov-out` | `""` | Destination path for merged `--cov-sysmon` `.coverage` file. |
+| `cov-source` | `""` | Comma- or newline-separated module/package names or paths to measure (`--cov-source`; implies `--cov-sysmon`). |
+| `cov-include` | `""` | Comma- or newline-separated filename glob patterns to include (`--cov-include`; implies `--cov-sysmon`). |
+| `cov-omit` | `""` | Comma- or newline-separated filename glob patterns to omit (`--cov-omit`; implies `--cov-sysmon`). |
+| `cov-config` | `""` | Explicit `coverage.py` configuration file path (`--cov-config`; implies `--cov-sysmon`). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |
 | `base` | `""` | Git base ref for TIA symbol diffing (e.g., `origin/main`). |
 | `changed` | `""` | Comma-separated explicit changed repository-relative paths. |
