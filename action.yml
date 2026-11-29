@@ -51,6 +51,14 @@ inputs:
     description: Collect matching tests without executing test bodies (--collect-only)
     required: false
     default: "false"
+  fail-on-empty:
+    description: Fail with exit code 5 (or no-tests-exit-code) when a non-TIA run collects 0 tests (--fail-on-empty)
+    required: false
+    default: "false"
+  no-tests-exit-code:
+    description: Custom exit code when a non-TIA run collects 0 tests (--no-tests-exit-code; 5 for pytest parity)
+    required: false
+    default: ""
   targets:
     description: Optional newline- or space-separated test files or directories for run
     required: false
@@ -320,6 +328,8 @@ runs:
         PYRN_INPUT_IGNORE: ${{ inputs.ignore }}
         PYRN_INPUT_IGNORE_GLOB: ${{ inputs.ignore-glob }}
         PYRN_INPUT_COLLECT_ONLY: ${{ inputs.collect-only }}
+        PYRN_INPUT_FAIL_ON_EMPTY: ${{ inputs.fail-on-empty }}
+        PYRN_INPUT_NO_TESTS_EXIT_CODE: ${{ inputs.no-tests-exit-code }}
         PYRN_INPUT_TARGETS: ${{ inputs.targets }}
         PYRN_INPUT_COV_SYSMON: ${{ inputs.cov-sysmon }}
         PYRN_INPUT_COV_OUT: ${{ inputs.cov-out }}
@@ -385,6 +395,8 @@ runs:
               done <<< "$PYRN_INPUT_IGNORE_GLOB"
             fi
             if [[ "$PYRN_INPUT_COLLECT_ONLY" == "true" ]]; then CMD+=(--collect-only); fi
+            if [[ "$PYRN_INPUT_FAIL_ON_EMPTY" == "true" ]]; then CMD+=(--fail-on-empty); fi
+            if [[ -n "$PYRN_INPUT_NO_TESTS_EXIT_CODE" ]]; then CMD+=(--no-tests-exit-code "$PYRN_INPUT_NO_TESTS_EXIT_CODE"); fi
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
             if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then CMD+=(--cov-out "$PYRN_INPUT_COV_OUT"); fi
             if [[ -n "$PYRN_INPUT_COV_SOURCE" ]]; then
@@ -564,7 +576,7 @@ runs:
 
         if [[ "${PYRN_INPUT_STEP_SUMMARY:-true}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
           BADGE="PASS"
-          if [[ "$STATUS" -eq 1 ]]; then BADGE="FAIL"; elif [[ "$STATUS" -ne 0 ]]; then BADGE="ERROR"; fi
+          if [[ "$STATUS" -eq 1 ]]; then BADGE="FAIL"; elif [[ "$STATUS" -eq 5 ]]; then BADGE="NO TESTS"; elif [[ "$STATUS" -ne 0 ]]; then BADGE="ERROR"; fi
           {
             printf '### pyrn `%s` — **%s** (exit `%s`)\n\n' "$PYRN_INPUT_COMMAND" "$BADGE" "$STATUS"
             if [[ -n "$VERDICT" ]]; then

@@ -40,6 +40,7 @@ Every subcommand follows one deterministic exit code contract:
 | `0` | All selected tests passed (`pass`), every failing test passed on rerun (`flaky`), or an informational/management command succeeded (`plan`, `daemon start`, running `daemon status`, `daemon stop`, `cache status`, `cache prune`, `doctor`, `replay-git`). |
 | `1` | Deterministic test failure, setup/teardown/collection error, worker crash, or timeout (`failed` / `timed_out`), or `pyrn daemon status` when no active daemon is running. |
 | `2` | Invalid CLI arguments, invalid `--role` / `--tier` / `--workers` value, missing repository or target path, malformed `file::nodeid` selector, missing daemon on `daemon stop`, missing native executable in the Python launcher, or any other configuration/operational error. |
+| `5` | No tests collected and zero cache hits on a non-TIA `pyrn run` when `--fail-on-empty` (or `--no-tests-exit-code 5`) is enabled (pytest exit code 5 parity). |
 
 Stream conventions:
 
@@ -119,6 +120,8 @@ pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv -
 | `--ignore <PATH>` | — | — | empty | Exclude a test file or directory from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore`). |
 | `--ignore-glob <PATTERN>` | — | — | empty | Exclude test paths matching a wildcard glob from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore_globs`). |
 | `--collect-only` | `--co` | — | `false` | Collect exact pytest nodeids inside workers (honoring `conftest.py`, `-m`, `-k`, and parametrization) without executing any test bodies. |
+| `--fail-on-empty` | — | — | `false` | Exit with pytest exit code `5` (or `--no-tests-exit-code`) when a non-TIA run collects 0 tests and serves 0 cache hits. Legitimate 0-impact `--tia` runs continue to exit `0`. |
+| `--no-tests-exit-code <CODE>` | — | — | unset (`5` with `--fail-on-empty`) | Custom exit code returned when a non-TIA run collects 0 tests and serves 0 cache hits (`0` disables). |
 | `--config-file <PATH>` | `-c` | — | auto (`pyproject.toml` if present) | Explicit pytest configuration file passed to workers. |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base directory for CAS DB, daemon state, timing history, and SQLite templates. |
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |

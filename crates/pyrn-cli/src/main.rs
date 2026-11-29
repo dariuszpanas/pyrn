@@ -226,6 +226,14 @@ struct RunArgs {
     #[arg(long = "collect-only", alias = "co")]
     collect_only: bool,
 
+    /// Fail with pytest exit code `5` (or `--no-tests-exit-code`) when a non-TIA run collects 0 tests and serves 0 cache hits.
+    #[arg(long = "fail-on-empty")]
+    fail_on_empty: bool,
+
+    /// Exit code returned when a non-TIA run collects 0 tests and serves 0 cache hits (`5` for pytest parity; `0` disables).
+    #[arg(long = "no-tests-exit-code")]
+    no_tests_exit_code: Option<u8>,
+
     /// Explicit pytest config file (`-c`).
     #[arg(short = 'c', long = "config-file")]
     config_file: Option<PathBuf>,
@@ -770,7 +778,29 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         commit_sha: args.commit_sha,
     };
 
-    let outcome = execute_unified_run(&opts).await?;
+    let empty_exit_code = args
+        .no_tests_exit_code
+        .map(i32::from)
+        .or_else(|| args.fail_on_empty.then_some(5))
+        .filter(|&c| c != 0);
+
+    let mut outcome = execute_unified_run(&opts).await?;
+    let is_tia_zero_impact = tia_enabled
+        && outcome
+            .impact
+            .as_ref()
+            .is_some_and(|i| i.impacted.is_empty());
+    let is_empty_selection = outcome.report.exit_code == 0
+        && outcome.report.total_collected == 0
+        && outcome.report.tests_cached == 0
+        && outcome.report.collection_errors.is_empty();
+    if let Some(code) = empty_exit_code
+        && is_empty_selection
+        && !is_tia_zero_impact
+    {
+        outcome.report.exit_code = code;
+    }
+
     let (receipt, receipt_bytes) = build_compact_receipt(&outcome.report, &outcome.env_fingerprint);
 
     if let Some(ref receipt_path) = args.receipt_out {
@@ -787,6 +817,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             "command": "run",
             "ok": outcome.report.exit_code == 0,
             "exit_code": outcome.report.exit_code,
+            "empty_selection": is_empty_selection && !is_tia_zero_impact,
             "receipt": receipt,
             "receipt_bytes": receipt_bytes.len(),
             "cache_seeded": outcome.cache_seeded,
@@ -807,7 +838,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     } else if !args.ndjson {
         let mut out = RichOutput::new(false, plain);
         if args.collect_only {
-            out.render_collect_only(&outcome.report);
+            out.render_collect_only(&outcome.report, is_tia_zero_impact);
         } else {
             out.render_run_report(
                 &outcome.report,
@@ -816,6 +847,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
                 args.show_failures,
                 args.verbose,
                 args.tb,
+                is_tia_zero_impact,
             );
         }
         print!("{}", out.finish());
@@ -1927,11 +1959,55 @@ mod tests {
             "tests/test_a.py::test_two[p1]".to_owned(),
         ];
         let mut co_out = RichOutput::new(false, true);
-        co_out.render_collect_only(&co_report);
+        co_out.render_collect_only(&co_report, false);
         let co_s = co_out.finish();
         assert!(co_s.contains("tests/test_a.py::test_one"));
         assert!(co_s.contains("tests/test_a.py::test_two[p1]"));
         assert!(co_s.contains("2 test(s)"));
+
+        // Empty-selection flags and diagnostic rendering.
+        let cli_empty =
+            Cli::try_parse_from(["pyrn", "run", "--fail-on-empty"]).expect("parse --fail-on-empty");
+        match cli_empty.command {
+            Commands::Run(r) => {
+                assert!(r.fail_on_empty);
+                assert_eq!(r.no_tests_exit_code, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli_code5 = Cli::try_parse_from(["pyrn", "run", "--no-tests-exit-code", "5"])
+            .expect("parse --no-tests-exit-code 5");
+        match cli_code5.command {
+            Commands::Run(r) => {
+                assert!(!r.fail_on_empty);
+                assert_eq!(r.no_tests_exit_code, Some(5));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mut empty_rep = pyrn_runner::empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "test",
+            5,
+            1,
+        );
+        empty_rep.deselected = 3;
+        empty_rep.exit_code = 5;
+        let mut out_empty = RichOutput::new(false, true);
+        out_empty.render_run_report(&empty_rep, 0, 0, 20, 0, TracebackStyle::Auto, false);
+        let empty_s = out_empty.finish();
+        assert!(empty_s.contains("NO TESTS COLLECTED"));
+        assert!(empty_s.contains("no tests collected"));
+
+        let mut out_tia_zero = RichOutput::new(false, true);
+        empty_rep.exit_code = 0;
+        out_tia_zero.render_run_report(&empty_rep, 0, 0, 20, 0, TracebackStyle::Auto, true);
+        let tia_s = out_tia_zero.finish();
+        assert!(tia_s.contains("0 impacted tests"));
+        assert!(!tia_s.contains("no tests collected"));
 
         let mut long_tb = String::new();
         for i in 1..=25 {
@@ -2018,7 +2094,7 @@ mod tests {
 
         // Default auto + verbose=0 truncates early frames but keeps captured sections.
         let mut out_auto = RichOutput::new(false, true);
-        out_auto.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Auto);
+        out_auto.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Auto, false);
         let auto_s = out_auto.finish();
         assert!(!auto_s.contains("frame_line_01"));
         assert!(auto_s.contains("earlier lines omitted"));
@@ -2028,7 +2104,7 @@ mod tests {
 
         // `-v` prints per-test outcome lines.
         let mut out_v = RichOutput::new(false, true);
-        out_v.render_run_report(&report, 0, 0, 20, 1, TracebackStyle::Auto);
+        out_v.render_run_report(&report, 0, 0, 20, 1, TracebackStyle::Auto, false);
         let v_s = out_v.finish();
         assert!(v_s.contains("tests/test_demo.py::test_pass PASSED"));
         assert!(v_s.contains("tests/test_demo.py::test_fail FAILED"));
@@ -2037,7 +2113,7 @@ mod tests {
 
         // `-vv` upgrades `--tb=auto` to complete untruncated output.
         let mut out_vv = RichOutput::new(false, true);
-        out_vv.render_run_report(&report, 0, 0, 20, 2, TracebackStyle::Auto);
+        out_vv.render_run_report(&report, 0, 0, 20, 2, TracebackStyle::Auto, false);
         let vv_s = out_vv.finish();
         assert!(vv_s.contains("frame_line_01"));
         assert!(vv_s.contains("stdout-marker-line"));
@@ -2045,14 +2121,14 @@ mod tests {
 
         // `--tb=long` prints complete untruncated output even without `-vv`.
         let mut out_long = RichOutput::new(false, true);
-        out_long.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Long);
+        out_long.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Long, false);
         let long_s = out_long.finish();
         assert!(long_s.contains("frame_line_01"));
         assert!(long_s.contains("log-marker-line"));
 
         // `--tb=line` shows one-line summary without frame stack or captured sections.
         let mut out_line = RichOutput::new(false, true);
-        out_line.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Line);
+        out_line.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Line, false);
         let line_s = out_line.finish();
         assert!(line_s.contains("tests/test_demo.py:30: AssertionError"));
         assert!(line_s.contains("assert 1 == 2"));
@@ -2061,7 +2137,7 @@ mod tests {
 
         // `--tb=no` suppresses tracebacks and sections completely.
         let mut out_no = RichOutput::new(false, true);
-        out_no.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::No);
+        out_no.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::No, false);
         let no_s = out_no.finish();
         assert!(no_s.contains("[Failed] tests/test_demo.py::test_fail"));
         assert!(!no_s.contains("AssertionError"));
