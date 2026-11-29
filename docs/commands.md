@@ -116,6 +116,9 @@ pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv -
 | `--test-timeout <SECS>` | — | — | `60` | Hard per-test watchdog timeout in seconds (clamped to `>= 1`). Collection watchdog uses `max(45, 2 * test_timeout)` seconds. |
 | `--markers <EXPR>` | `-m` | — | unset | Pytest marker expression (`-m`). Included in CAS environment fingerprint when caching. |
 | `--keyword <EXPR>` | `-k` | — | unset | Pytest keyword expression (`-k`). Included in CAS environment fingerprint when caching. |
+| `--ignore <PATH>` | — | — | empty | Exclude a test file or directory from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore`). |
+| `--ignore-glob <PATTERN>` | — | — | empty | Exclude test paths matching a wildcard glob from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore_globs`). |
+| `--collect-only` | `--co` | — | `false` | Collect exact pytest nodeids inside workers (honoring `conftest.py`, `-m`, `-k`, and parametrization) without executing any test bodies. |
 | `--config-file <PATH>` | `-c` | — | auto (`pyproject.toml` if present) | Explicit pytest configuration file passed to workers. |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base directory for CAS DB, daemon state, timing history, and SQLite templates. |
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |
@@ -159,6 +162,8 @@ If neither `--base` nor `--changed` is provided, `pyrn plan` conservatively sele
 | `--tier <TIER>` | — | — | `strict` | Confidence tier: `strict`, `transitive`, or `full`. |
 | `--role <ROLE>` | — | — | `agent` | Slot role recorded in the plan receipt (`agent` or `verify`). |
 | `--trace-in <PATH>` | — | — | unset | Optional `DynamicTraceFile` JSON to merge runtime Python, asset, directory, and env edges. |
+| `--ignore <PATH>` | — | — | empty | Exclude a test file or directory from planning (repeatable; merged with `.pyrn.toml` `ignore`). |
+| `--ignore-glob <PATTERN>` | — | — | empty | Exclude test paths matching a wildcard glob from planning (repeatable; merged with `.pyrn.toml` `ignore_globs`). |
 | `--json` | — | — | `false` | Emit structured `pyrn.v1` JSON plan to `stdout`. |
 | `--metrics-kv` | — | — | `false` | Emit `<PREFIX> key=<i64> ...` line to `stdout` (when `--json` is not set). |
 | `--metrics-prefix <PREFIX>` | — | `PYRN_METRICS_PREFIX` | `PYRN_METRIC` | Prefix for `--metrics-kv`. |

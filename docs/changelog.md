@@ -9,6 +9,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Ignore filters (`--ignore`, `--ignore-glob`) and `--collect-only` / `--co` (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
+  - Added repeatable `--ignore <PATH>` and `--ignore-glob <PATTERN>` flags to `pyrn run` and `pyrn plan`,
+    plus `ignore` and `ignore_globs` in `.pyrn.toml` / `[tool.pyrn]` (shown in `pyrn config show` and
+    enforced consistently across `discover_test_files` and `DependencyGraph`).
+  - Added `--collect-only` / `--co` to `pyrn run` (and `ignore` / `ignore-glob` / `collect-only` inputs
+    on `action.yml`) to perform real pytest collection inside workers and report collected nodeids in
+    human or `--json` output without executing test bodies.
 - **Last-failed and failed-first selection (`crates/pyrn-runner`, `crates/pyrn-cli`):**
   - Persisted failed/errored/timed-out/crashed nodeids to `last_failed.json` inside each project's
     isolated cache directory, clearing passed tests incrementally on partial reruns and resetting

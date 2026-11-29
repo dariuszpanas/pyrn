@@ -34,7 +34,7 @@ pub use discovery::{
     DiscoveredFile, FileContentSig, RepoFingerprint, ResolvedTargets, compute_migrations_hash,
     diff_changed_test_files, discover_test_files, discover_test_files_with_targets,
     intersect_nodeid_selectors, merge_explicit_allowlists, nodeid_matches_selector,
-    resolve_targets, scan_repo_fingerprint, to_rel_posix,
+    normalize_ignore_entries, resolve_targets, scan_repo_fingerprint, to_rel_posix,
 };
 pub use isolation::{
     CacheLayout, EMBEDDED_TRACE_PLUGIN_PY, EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path,
@@ -45,9 +45,9 @@ pub use isolation::{
 pub use protocol::{
     CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
     DaemonRequest, DaemonResponse, DynamicTestTrace, DynamicTraceFile, ExecVerdict,
-    LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunMetrics,
-    RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord, WorkerCommand, WorkerEvent,
-    WorkerStats,
+    IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES,
+    ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord,
+    WorkerCommand, WorkerEvent, WorkerStats,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
@@ -214,7 +214,9 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
-    let pyrn_cfg = PyrnConfig::load_from_dir(&project_root);
+    let mut pyrn_cfg = PyrnConfig::load_from_dir(&project_root);
+    let norm_ignores = normalize_ignore_entries(&project_root, &run_cfg.ignore);
+    pyrn_cfg.extend_ignores(&norm_ignores, &run_cfg.ignore_globs);
     let tree = InMemoryTree::load_from_fs(&project_root)
         .with_context(|| format!("load repo tree {}", project_root.display()))?;
 
@@ -403,7 +405,7 @@ pub async fn execute_unified_run_with_env(
     let mut static_cached_by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut key_by_base_nodeid: BTreeMap<String, TestCacheKeyRecord> = BTreeMap::new();
 
-    let mut cas_opt = if opts.cache {
+    let mut cas_opt = if opts.cache && !run_cfg.collect_only {
         Some(CasTestCache::open(&layout.cas_db_path)?)
     } else {
         None
@@ -495,7 +497,10 @@ pub async fn execute_unified_run_with_env(
     for file in &selected_files {
         let static_total = static_total_by_file.get(file).copied().unwrap_or(0);
         let static_cached = static_cached_by_file.get(file).copied().unwrap_or(0);
-        let all_static_cached = opts.cache && static_total > 0 && static_cached == static_total;
+        let all_static_cached = opts.cache
+            && !run_cfg.collect_only
+            && static_total > 0
+            && static_cached == static_total;
 
         let all_target_selectors_cached = resolved_targets
             .explicit_nodeids_by_file

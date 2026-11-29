@@ -10,7 +10,7 @@
 
 use crate::discovery::{
     DiscoveredFile, compute_migrations_hash, discover_test_files_with_targets,
-    merge_explicit_allowlists,
+    merge_explicit_allowlists, normalize_ignore_entries,
 };
 use crate::isolation::{
     CacheLayout, WorkerSandbox, generate_auth_token, has_non_empty_cov_filters,
@@ -68,6 +68,12 @@ pub struct RunConfig {
     pub last_failed_no_failures: LastFailedNoFailures,
     /// Prioritize previously failing test files ahead of passing files (`--ff` / `--failed-first`).
     pub failed_first: bool,
+    /// Repository-relative (or absolute) paths/directories excluded from discovery (`--ignore`).
+    pub ignore: Vec<String>,
+    /// Glob patterns excluded from discovery (`--ignore-glob`).
+    pub ignore_globs: Vec<String>,
+    /// Collect matching pytest nodeids inside workers without executing test bodies (`--collect-only` / `--co`).
+    pub collect_only: bool,
     pub fast_path: bool,
     pub shard_heavy: bool,
     pub sqlite_template: bool,
@@ -105,6 +111,9 @@ impl Default for RunConfig {
             last_failed: false,
             last_failed_no_failures: LastFailedNoFailures::All,
             failed_first: false,
+            ignore: Vec::new(),
+            ignore_globs: Vec::new(),
+            collect_only: false,
             fast_path: true,
             shard_heavy: true,
             sqlite_template: true,
@@ -514,7 +523,9 @@ pub async fn execute_cold_run_with_exclusions(
         || resolved_cov_config.is_some();
 
     let t_disc = Instant::now();
-    let pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
+    let mut pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
+    let norm_ignores = normalize_ignore_entries(&cfg.project_root, &cfg.ignore);
+    pyrn_cfg.extend_ignores(&norm_ignores, &cfg.ignore_globs);
     let (discovered_files, resolved_targets) = discover_test_files_with_targets(
         &cfg.project_root,
         &cfg.targets,
@@ -738,16 +749,18 @@ pub async fn execute_cold_run_with_exclusions(
     }
 
     report.wall_ms = t_start.elapsed().as_millis() as u64;
-    history.update_and_save(&cache.timings_path, &report.results);
-    let ran_partial_subset = !cfg.targets.is_empty()
-        || cfg.markers.is_some()
-        || cfg.keyword.is_some()
-        || cfg.last_failed
-        || cfg.maxfail.is_some_and(|n| n > 0)
-        || cfg.explicit_nodeids_by_file.is_some()
-        || exclude_nodeids_by_file.is_some_and(|m| !m.is_empty());
-    last_failed_store.update_from_results(&report.results, ran_partial_subset);
-    last_failed_store.save(&cache.last_failed_path);
+    if !cfg.collect_only {
+        history.update_and_save(&cache.timings_path, &report.results);
+        let ran_partial_subset = !cfg.targets.is_empty()
+            || cfg.markers.is_some()
+            || cfg.keyword.is_some()
+            || cfg.last_failed
+            || cfg.maxfail.is_some_and(|n| n > 0)
+            || cfg.explicit_nodeids_by_file.is_some()
+            || exclude_nodeids_by_file.is_some_and(|m| !m.is_empty());
+        last_failed_store.update_from_results(&report.results, ran_partial_subset);
+        last_failed_store.save(&cache.last_failed_path);
+    }
 
     if cfg.ndjson {
         emit_stream(&StreamEvent::RunFinished {
@@ -786,17 +799,20 @@ pub async fn execute_on_pool(
     let workers_requested = workers.len();
     let shared_queue = Arc::new(Mutex::new(queue));
     let shared_results = Arc::new(Mutex::new(Vec::<TestRecord>::new()));
+    let shared_collected = Arc::new(Mutex::new(Vec::<String>::new()));
     let shared_traces = Arc::new(Mutex::new(Vec::<DynamicTestTrace>::new()));
     let shared_collect_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let shared_deselected = Arc::new(AtomicUsize::new(0));
     let shared_failures = Arc::new(AtomicUsize::new(0));
     let next_recovery_id = Arc::new(AtomicUsize::new(1));
     let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
+    let collect_only = cfg.collect_only;
 
     let mut handles = Vec::with_capacity(workers.len());
     for worker in workers {
         let q = Arc::clone(&shared_queue);
         let res_store = Arc::clone(&shared_results);
+        let collected_store = Arc::clone(&shared_collected);
         let trace_store = Arc::clone(&shared_traces);
         let col_errs = Arc::clone(&shared_collect_errors);
         let desel = Arc::clone(&shared_deselected);
@@ -844,12 +860,14 @@ pub async fn execute_on_pool(
                 worker,
                 q,
                 res_store,
+                collected_store,
                 trace_store,
                 col_errs,
                 desel,
                 fail_cnt,
                 effective_maxfail,
                 reruns,
+                collect_only,
                 rec_seq,
                 spec,
                 lst,
@@ -1080,6 +1098,18 @@ pub async fn execute_on_pool(
     );
     let exit_code = verdict.exit_code();
 
+    let mut collected_nodeids = {
+        let mut g = shared_collected.lock().await;
+        std::mem::take(&mut *g)
+    };
+    collected_nodeids.sort();
+    collected_nodeids.dedup();
+    let total_collected = if cfg.collect_only {
+        collected_nodeids.len()
+    } else {
+        all_results.len()
+    };
+
     let report = RunReport {
         mode: mode.to_owned(),
         role: cfg.role,
@@ -1094,8 +1124,8 @@ pub async fn execute_on_pool(
         collect_total_ms: round3(collect_total_ms),
         db_setup_total_ms: round3(db_setup_total_ms),
         db_template_hits,
-        total_collected: all_results.len(),
-        tests_selected: all_results.len(),
+        total_collected,
+        tests_selected: total_collected,
         tests_cached: cached,
         tests_tainted: 0,
         deselected,
@@ -1117,6 +1147,11 @@ pub async fn execute_on_pool(
         exit_code,
         worker_stats,
         results: all_results,
+        collected_nodeids: if cfg.collect_only {
+            collected_nodeids
+        } else {
+            Vec::new()
+        },
         traces: all_traces,
     };
 
@@ -1153,12 +1188,14 @@ async fn run_worker_loop(
     mut worker: LiveWorker,
     queue: Arc<Mutex<AffinityWorkQueue>>,
     results: Arc<Mutex<Vec<TestRecord>>>,
+    collected_store: Arc<Mutex<Vec<String>>>,
     traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     collect_errors: Arc<Mutex<Vec<String>>>,
     deselected_counter: Arc<AtomicUsize>,
     failure_count: Arc<AtomicUsize>,
     maxfail: Option<usize>,
     reruns: u32,
+    collect_only: bool,
     recovery_seq: Arc<AtomicUsize>,
     spawn_spec: WorkerSpawnSpec,
     listener: Arc<Mutex<TcpListener>>,
@@ -1237,6 +1274,7 @@ async fn run_worker_loop(
             cov_data_file: unit_cov,
             cov_filters: Box::new(cov_filters.clone()),
             maxfail: unit_maxfail,
+            collect_only,
         };
 
         if let Err(send_err) = worker.send_cmd(&cmd).await {
@@ -1283,6 +1321,9 @@ async fn run_worker_loop(
                     } => {
                         stats.collect_ms += collect_ms;
                         deselected_counter.fetch_add(deselected, Ordering::Relaxed);
+                        if collect_only && !nodeids.is_empty() {
+                            collected_store.lock().await.extend(nodeids.iter().cloned());
+                        }
                         collected_nodeids = nodeids;
                     }
                     WorkerEvent::UnitCollectError {
@@ -1696,6 +1737,7 @@ async fn run_single_unit_for_flake(
         cov_data_file: None,
         cov_filters: Box::default(),
         maxfail: None,
+        collect_only: false,
     };
     if worker.send_cmd(&cmd).await.is_err() {
         res.worker_faulted = true;
@@ -1815,6 +1857,7 @@ pub fn empty_report(
         exit_code: 0,
         worker_stats: Vec::new(),
         results: Vec::new(),
+        collected_nodeids: Vec::new(),
         traces: Vec::new(),
     }
 }

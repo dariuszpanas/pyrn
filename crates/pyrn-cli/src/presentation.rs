@@ -968,6 +968,58 @@ impl RichOutput {
         ));
     }
 
+    /// Render `--collect-only` / `--co` output listing exact collected pytest nodeids.
+    pub fn render_collect_only(&mut self, report: &RunReport) {
+        for nid in &report.collected_nodeids {
+            self.buffer.push_str(nid);
+            self.buffer.push('\n');
+        }
+        if !report.collected_nodeids.is_empty() {
+            self.buffer.push('\n');
+        }
+        let border_style = if report.collection_errors.is_empty() {
+            Style::new().foreground(Color::Cyan).bold()
+        } else {
+            Style::new().foreground(Color::Red).bold()
+        };
+        let rows = vec![
+            (
+                "Collected",
+                Text::from(format!(
+                    "{} test(s) (deselected={}, mode={})",
+                    report.collected_nodeids.len(),
+                    report.deselected,
+                    report.mode
+                )),
+            ),
+            (
+                "Timing",
+                Text::from(format!(
+                    "{:.2}s wall (discovery {}ms · collect {:.2}s)",
+                    report.wall_ms as f64 / 1000.0,
+                    report.discovery_ms,
+                    report.collect_total_ms / 1000.0
+                )),
+            ),
+        ];
+        self.append(&self.panel(
+            "pyrn run --collect-only",
+            Self::kv_table(rows),
+            border_style,
+        ));
+
+        if !report.collection_errors.is_empty() {
+            let mut body = Text::new();
+            for err in report.collection_errors.iter().take(5) {
+                for line in err.lines().take(8) {
+                    body.push(format!("{line}\n"));
+                }
+            }
+            let ctitle = format!("Collection Errors ({})", report.collection_errors.len());
+            self.append(&self.panel(&ctitle, body, Style::new().foreground(Color::Red).bold()));
+        }
+    }
+
     /// Render `pyrn config show` output.
     pub fn render_config_show(&mut self, project_root: &Path, source_file: &str, cfg: &PyrnConfig) {
         let rows = vec![
@@ -977,6 +1029,11 @@ impl RichOutput {
             (
                 "python_files",
                 Text::from(format!("{:?}", cfg.python_files)),
+            ),
+            ("ignore", Text::from(format!("{:?}", cfg.ignore))),
+            (
+                "ignore_globs",
+                Text::from(format!("{:?}", cfg.ignore_globs)),
             ),
             (
                 "source_roots",

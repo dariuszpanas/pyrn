@@ -30,6 +30,10 @@ pub struct PlanOptions {
     pub env_values: BTreeMap<String, String>,
     /// Optional explicit changed paths; when `None`, paths are computed by diffing `base_tree` vs `candidate_tree`.
     pub explicit_changed: Option<Vec<ChangedFileSpec>>,
+    /// Extra repository-relative paths to ignore during planning (merged with `.pyrn.toml` `ignore`).
+    pub extra_ignore: Vec<String>,
+    /// Extra glob patterns to ignore during planning (merged with `.pyrn.toml` `ignore_globs`).
+    pub extra_ignore_globs: Vec<String>,
 }
 
 impl Default for PlanOptions {
@@ -42,6 +46,8 @@ impl Default for PlanOptions {
             django_settings_module: "default".to_string(),
             env_values: BTreeMap::new(),
             explicit_changed: None,
+            extra_ignore: Vec::new(),
+            extra_ignore_globs: Vec::new(),
         }
     }
 }
@@ -112,10 +118,11 @@ pub fn plan_python_tests(
     opts: &PlanOptions,
 ) -> TestPlan {
     // Authoritative config from `base_tree` (fallback `candidate_tree` if base is absent/empty)
-    let auth_project = match base_tree {
+    let mut auth_project = match base_tree {
         Some(bt) if !bt.paths().is_empty() => PyrnConfig::from_tree(bt),
         _ => PyrnConfig::from_tree(candidate_tree),
     };
+    auth_project.extend_ignores(&opts.extra_ignore, &opts.extra_ignore_globs);
 
     let base_graph_cfg = GraphConfig {
         project: auth_project.clone(),

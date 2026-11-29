@@ -1400,6 +1400,7 @@ def main() -> int:
             unit_cov_config: str | None = msg.get("cov_config")
             raw_maxfail = msg.get("maxfail")
             unit_maxfail: int | None = int(raw_maxfail) if raw_maxfail is not None and int(raw_maxfail) > 0 else None
+            collect_only: bool = bool(msg.get("collect_only", False))
 
             if changed_paths:
                 _invalidate_changed_modules(changed_paths, project_root, session)
@@ -1530,6 +1531,23 @@ def main() -> int:
                     "collect_ms": collect_ms,
                 }
             )
+
+            if collect_only:
+                if active_cov is not None and cov_running and not continuous_cold_cov:
+                    with contextlib.suppress(Exception):
+                        active_cov.stop()
+                        active_cov.save()
+                    cov_running = False
+                chan.send(
+                    {
+                        "event": "unit_done",
+                        "unit_id": unit_id,
+                        "db_setup_ms": 0.0,
+                        "db_template_hit": False,
+                        "db_template_hits": 0,
+                    }
+                )
+                continue
 
             if trace_enabled:
                 tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)

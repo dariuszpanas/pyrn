@@ -24,6 +24,15 @@ pub enum LastFailedNoFailures {
     None,
 }
 
+/// Optional per-run ignore path/glob overrides serialized flat onto wire commands.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreFilterOptions {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_globs: Vec<String>,
+}
+
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageFilterOptions {
@@ -75,6 +84,8 @@ pub enum WorkerCommand {
         cov_filters: Box<CoverageFilterOptions>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         maxfail: Option<u32>,
+        #[serde(default)]
+        collect_only: bool,
     },
     Invalidate {
         changed_paths: Vec<String>,
@@ -216,6 +227,8 @@ pub struct RunReport {
     pub worker_stats: Vec<WorkerStats>,
     pub results: Vec<TestRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collected_nodeids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<DynamicTestTrace>,
 }
 
@@ -262,6 +275,10 @@ pub enum DaemonRequest {
         last_failed_no_failures: LastFailedNoFailures,
         #[serde(default)]
         failed_first: bool,
+        #[serde(default, flatten)]
+        ignore_filters: Box<IgnoreFilterOptions>,
+        #[serde(default)]
+        collect_only: bool,
     },
 }
 

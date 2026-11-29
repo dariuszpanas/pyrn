@@ -39,6 +39,18 @@ inputs:
     description: Explicit pytest configuration file (-c) for run
     required: false
     default: ""
+  ignore:
+    description: Optional newline-separated test paths or directories to ignore (--ignore)
+    required: false
+    default: ""
+  ignore-glob:
+    description: Optional newline-separated glob patterns to ignore (--ignore-glob)
+    required: false
+    default: ""
+  collect-only:
+    description: Collect matching tests without executing test bodies (--collect-only)
+    required: false
+    default: "false"
   targets:
     description: Optional newline- or space-separated test files or directories for run
     required: false
@@ -305,6 +317,9 @@ runs:
         PYRN_INPUT_MARKERS: ${{ inputs.markers }}
         PYRN_INPUT_KEYWORD: ${{ inputs.keyword }}
         PYRN_INPUT_CONFIG_FILE: ${{ inputs.config-file }}
+        PYRN_INPUT_IGNORE: ${{ inputs.ignore }}
+        PYRN_INPUT_IGNORE_GLOB: ${{ inputs.ignore-glob }}
+        PYRN_INPUT_COLLECT_ONLY: ${{ inputs.collect-only }}
         PYRN_INPUT_TARGETS: ${{ inputs.targets }}
         PYRN_INPUT_COV_SYSMON: ${{ inputs.cov-sysmon }}
         PYRN_INPUT_COV_OUT: ${{ inputs.cov-out }}
@@ -357,6 +372,19 @@ runs:
             if [[ -n "$PYRN_INPUT_MARKERS" ]]; then CMD+=(-m "$PYRN_INPUT_MARKERS"); fi
             if [[ -n "$PYRN_INPUT_KEYWORD" ]]; then CMD+=(-k "$PYRN_INPUT_KEYWORD"); fi
             if [[ -n "$PYRN_INPUT_CONFIG_FILE" ]]; then CMD+=(-c "$PYRN_INPUT_CONFIG_FILE"); fi
+            if [[ -n "$PYRN_INPUT_IGNORE" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(--ignore "$line")
+              done <<< "$PYRN_INPUT_IGNORE"
+            fi
+            if [[ -n "$PYRN_INPUT_IGNORE_GLOB" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(--ignore-glob "$line")
+              done <<< "$PYRN_INPUT_IGNORE_GLOB"
+            fi
+            if [[ "$PYRN_INPUT_COLLECT_ONLY" == "true" ]]; then CMD+=(--collect-only); fi
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
             if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then CMD+=(--cov-out "$PYRN_INPUT_COV_OUT"); fi
             if [[ -n "$PYRN_INPUT_COV_SOURCE" ]]; then
@@ -433,6 +461,18 @@ runs:
             CMD+=(plan --repo "$PYRN_INPUT_REPO" --role "$PYRN_INPUT_ROLE" --tier "$PYRN_INPUT_TIER")
             if [[ -n "$PYRN_INPUT_BASE" ]]; then CMD+=(--base "$PYRN_INPUT_BASE"); fi
             if [[ -n "$PYRN_INPUT_CHANGED" ]]; then CMD+=(--changed "$PYRN_INPUT_CHANGED"); fi
+            if [[ -n "$PYRN_INPUT_IGNORE" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(--ignore "$line")
+              done <<< "$PYRN_INPUT_IGNORE"
+            fi
+            if [[ -n "$PYRN_INPUT_IGNORE_GLOB" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                CMD+=(--ignore-glob "$line")
+              done <<< "$PYRN_INPUT_IGNORE_GLOB"
+            fi
             if [[ "$PYRN_INPUT_METRICS_KV" == "true" ]]; then CMD+=(--metrics-kv); fi
             if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$PYRN_INPUT_METRICS_PREFIX"); fi
 
