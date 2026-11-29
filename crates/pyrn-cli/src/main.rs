@@ -134,7 +134,11 @@ struct RunArgs {
     #[arg(long)]
     cov_sysmon: bool,
 
-    /// Output path for merged `--cov-sysmon` `.coverage` file.
+    /// Enable branch coverage measurement (`branch=True`). Implies `--cov-sysmon`.
+    #[arg(long = "cov-branch")]
+    cov_branch: bool,
+
+    /// Output path for merged `--cov-sysmon` `.coverage` file. Implies `--cov-sysmon`.
     #[arg(long)]
     cov_out: Option<PathBuf>,
 
@@ -153,6 +157,18 @@ struct RunArgs {
     /// Explicit `coverage.py` configuration file (`.coveragerc` / `pyproject.toml`) for `--cov-sysmon`. Implies `--cov-sysmon`.
     #[arg(long = "cov-config")]
     cov_config: Option<PathBuf>,
+
+    /// Post-merge coverage report format (`term`, `term-missing`, `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`; repeatable). Implies `--cov-sysmon`.
+    #[arg(long = "cov-report")]
+    cov_report: Vec<String>,
+
+    /// Fail with exit code `1` when total coverage percentage is below `PCT` (`0..=100`). Implies `--cov-sysmon`.
+    #[arg(long = "cov-fail-under")]
+    cov_fail_under: Option<f64>,
+
+    /// Explicitly allow combining `--cache` with coverage capture even though cached tests skip Python execution.
+    #[arg(long = "allow-partial-cov")]
+    allow_partial_cov: bool,
 
     /// Emit `<PREFIX> key=<i64>` metrics line to stdout for CI telemetry parsers.
     #[arg(long)]
@@ -728,11 +744,21 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    let cov_report: Vec<String> = args
+        .cov_report
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let cov_sysmon = args.cov_sysmon
+        || args.cov_branch
+        || args.cov_out.is_some()
         || !cov_source.is_empty()
         || !cov_include.is_empty()
         || !cov_omit.is_empty()
-        || args.cov_config.is_some();
+        || args.cov_config.is_some()
+        || !cov_report.is_empty()
+        || args.cov_fail_under.is_some();
     let maxfail = if args.exitfirst {
         Some(1)
     } else {
@@ -768,17 +794,21 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             trace_granularity: args.trace_granularity,
             trace_symbols: args.trace_symbols,
             cov_sysmon,
+            cov_branch: args.cov_branch,
             cov_out: args.cov_out,
             cov_source,
             cov_include,
             cov_omit,
             cov_config: args.cov_config,
+            cov_report,
+            cov_fail_under: args.cov_fail_under,
             extra_pytest_args,
             explicit_nodeids_by_file: None,
         },
         daemon: args.daemon,
         tia: tia_enabled,
         cache: args.cache,
+        allow_partial_cov: args.allow_partial_cov,
         base_ref: args.base,
         changed_files: args.changed,
         trace_in: args.trace_in,
@@ -845,6 +875,20 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
                 "collected_nodeids".to_owned(),
                 json!(outcome.report.collected_nodeids),
             );
+        }
+        if let Some(obj) = envelope.as_object_mut() {
+            if !outcome.report.coverage_reports.is_empty() {
+                obj.insert(
+                    "coverage_reports".to_owned(),
+                    json!(outcome.report.coverage_reports),
+                );
+            }
+            if let Some(ref cov_err) = outcome.report.coverage_threshold_error {
+                obj.insert("coverage_threshold_error".to_owned(), json!(cov_err));
+            }
+            if let Some(ref term_rep) = outcome.report.coverage_term_report {
+                obj.insert("coverage_term_report".to_owned(), json!(term_rep));
+            }
         }
         println!("{}", serde_json::to_string_pretty(&envelope)?);
     } else if !args.ndjson {
@@ -1545,12 +1589,20 @@ mod tests {
             "-w",
             "auto",
             "--cov-sysmon",
+            "--cov-branch",
             "--cov-source",
             "pkg.mod_a,pkg.mod_b",
             "--cov-omit",
             "*/migrations/*",
             "--cov-config",
             ".coveragerc",
+            "--cov-report",
+            "term-missing",
+            "--cov-report",
+            "xml:reports/cov.xml",
+            "--cov-fail-under",
+            "90.5",
+            "--allow-partial-cov",
             "--metrics-kv",
             "--metrics-prefix",
             "CUSTOM_METRIC",
@@ -1579,9 +1631,16 @@ mod tests {
                 assert_eq!(r.tier, "strict");
                 assert_eq!(parse_workers(&r.workers).unwrap(), None);
                 assert!(r.cov_sysmon);
+                assert!(r.cov_branch);
                 assert_eq!(r.cov_source, vec!["pkg.mod_a", "pkg.mod_b"]);
                 assert_eq!(r.cov_omit, vec!["*/migrations/*"]);
                 assert_eq!(r.cov_config, Some(PathBuf::from(".coveragerc")));
+                assert_eq!(
+                    r.cov_report,
+                    vec!["term-missing".to_owned(), "xml:reports/cov.xml".to_owned()]
+                );
+                assert_eq!(r.cov_fail_under, Some(90.5));
+                assert!(r.allow_partial_cov);
                 assert!(r.metrics_kv);
                 assert_eq!(r.metrics_prefix, "CUSTOM_METRIC");
                 assert!(r.ndjson);

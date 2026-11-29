@@ -548,6 +548,24 @@ impl RichOutput {
                 )]),
             ));
         }
+        if !report.coverage_reports.is_empty() {
+            rows.push((
+                "Cov Reports",
+                Text::from_spans([Span::styled(
+                    report.coverage_reports.join(" · "),
+                    Style::new().foreground(Color::Cyan),
+                )]),
+            ));
+        }
+        if let Some(ref cov_err) = report.coverage_threshold_error {
+            rows.push((
+                "Cov Gate",
+                Text::from_spans([Span::styled(
+                    cov_err.clone(),
+                    Style::new().foreground(Color::Red).bold(),
+                )]),
+            ));
+        }
         if cache_seeded > 0 {
             rows.push((
                 "CAS Cache",
@@ -585,6 +603,19 @@ impl RichOutput {
         let summary_table = Self::kv_table(rows);
         let title = format!("pyrn run · {}", report.role.as_str());
         self.append(&self.panel(&title, summary_table, border_style));
+
+        if let Some(ref term_cov) = report.coverage_term_report
+            && !term_cov.trim().is_empty()
+        {
+            let cov_style = if report.coverage_threshold_error.is_some() {
+                Style::new().foreground(Color::Red).bold()
+            } else {
+                Style::new().foreground(Color::Cyan)
+            };
+            let mut body = Text::new();
+            body.push(term_cov.trim_end().to_owned());
+            self.append(&self.panel("Coverage Report", body, cov_style));
+        }
 
         // Failures / Faults / Flakes panel
         let effective_tb = if tb == TracebackStyle::Auto && verbose >= 2 {

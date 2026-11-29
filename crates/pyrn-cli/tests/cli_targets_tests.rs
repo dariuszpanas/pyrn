@@ -316,3 +316,143 @@ fn cli_junitxml_emits_valid_parseable_xml_including_cached_runs() {
         String::from_utf8_lossy(&verify.stderr)
     );
 }
+
+#[test]
+fn cli_cov_branch_reports_fail_under_and_cache_guard_exit_codes() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping CLI coverage test: no Python with pytest found");
+        return;
+    };
+    let check = Command::new(&python)
+        .args([
+            "-c",
+            "import coverage, sys; assert sys.version_info >= (3, 12)",
+        ])
+        .status();
+    if !check.is_ok_and(|s| s.success()) {
+        eprintln!("skipping CLI coverage test: coverage or Python 3.12+ unavailable");
+        return;
+    }
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let pkg = repo.path().join("pkg");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+    fs::write(
+        pkg.join("calc.py"),
+        "def sign(x):\n    if x >= 0:\n        return 1\n    return -1\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_calc.py"),
+        "from pkg.calc import sign\n\ndef test_pos():\n    assert sign(5) == 1\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+
+    // 1. `--cache` + `--cov-report` fails fast with exit code 2 and actionable guidance.
+    let guard = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--cache",
+            "--cov-report",
+            "term-missing",
+        ])
+        .output()
+        .expect("run cache + cov guard");
+    assert_eq!(guard.status.code(), Some(2), "{guard:?}");
+    let guard_err = String::from_utf8_lossy(&guard.stderr);
+    assert!(
+        guard_err.contains("--allow-partial-cov"),
+        "expected safeguard guidance in stderr, got: {guard_err}"
+    );
+
+    // 2. `--cov-branch --cov-report term-missing --cov-report xml:cov.xml --cov-fail-under 99 --json`
+    //    exits 1 while emitting valid JSON and writing cov.xml.
+    let fail_out = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--cov-source",
+            "pkg",
+            "--cov-branch",
+            "--cov-report",
+            "term-missing",
+            "--cov-report",
+            "xml:cov.xml",
+            "--cov-fail-under",
+            "99",
+            "--json",
+        ])
+        .output()
+        .expect("run cov fail-under");
+    assert_eq!(fail_out.status.code(), Some(1), "{fail_out:?}");
+    assert!(repo.path().join("cov.xml").is_file());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&fail_out.stdout).expect("valid --json output under --cov-report");
+    assert_eq!(parsed["ok"], serde_json::json!(false));
+    assert_eq!(parsed["exit_code"], serde_json::json!(1));
+    assert!(
+        parsed["coverage_threshold_error"]
+            .as_str()
+            .is_some_and(|s| s.contains("99")),
+        "expected coverage_threshold_error in {parsed}"
+    );
+    assert!(
+        parsed["coverage_term_report"]
+            .as_str()
+            .is_some_and(|s| s.contains("Branch")),
+        "expected branch table in {parsed}"
+    );
+
+    // 3. Passing threshold exits 0 and writes JSON with branch_coverage=true.
+    let pass_out = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--cov-source",
+            "pkg",
+            "--cov-branch",
+            "--cov-report",
+            "json:cov.json",
+            "--cov-fail-under",
+            "50",
+        ])
+        .output()
+        .expect("run cov pass");
+    assert_eq!(pass_out.status.code(), Some(0), "{pass_out:?}");
+    let cov_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.path().join("cov.json")).expect("read cov.json"),
+    )
+    .expect("parse cov.json");
+    assert_eq!(cov_json["meta"]["branch_coverage"], serde_json::json!(true));
+}

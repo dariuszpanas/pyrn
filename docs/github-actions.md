@@ -83,11 +83,15 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `no-tests-exit-code` | `""` | Custom exit code when a non-TIA run collects 0 tests (`--no-tests-exit-code`). |
 | `targets` | `""` | Space- or newline-separated test files or directories for `run`. |
 | `cov-sysmon` | `"false"` | Enable built-in Python 3.12+ `COVERAGE_CORE=sysmon` capture and shard merge. |
-| `cov-out` | `""` | Destination path for merged `--cov-sysmon` `.coverage` file. |
+| `cov-branch` | `"false"` | Enable branch coverage measurement (`--cov-branch`; implies `--cov-sysmon`). |
+| `cov-out` | `""` | Destination path for merged `--cov-sysmon` `.coverage` file (implies `--cov-sysmon`). |
 | `cov-source` | `""` | Comma- or newline-separated module/package names or paths to measure (`--cov-source`; implies `--cov-sysmon`). |
 | `cov-include` | `""` | Comma- or newline-separated filename glob patterns to include (`--cov-include`; implies `--cov-sysmon`). |
 | `cov-omit` | `""` | Comma- or newline-separated filename glob patterns to omit (`--cov-omit`; implies `--cov-sysmon`). |
 | `cov-config` | `""` | Explicit `coverage.py` configuration file path (`--cov-config`; implies `--cov-sysmon`). |
+| `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
+| `cov-fail-under` | `""` | Minimum coverage percentage required to pass (`--cov-fail-under`; exits `1` when below threshold; implies `--cov-sysmon`). |
+| `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` with coverage capture (`--allow-partial-cov`). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |
 | `base` | `""` | Git base ref for TIA symbol diffing (e.g., `origin/main`). |
 | `changed` | `""` | Comma-separated explicit changed repository-relative paths. |

@@ -1209,6 +1209,7 @@ def _create_coverage_controller(
     cov_include: list[str] | None = None,
     cov_omit: list[str] | None = None,
     cov_config: str | None = None,
+    cov_branch: bool = False,
 ) -> Any:
     """Instantiate a CPython 3.12 sys.monitoring coverage controller when `--cov-sysmon` is enabled."""
     if not cov_data_file:
@@ -1225,6 +1226,8 @@ def _create_coverage_controller(
             "data_suffix": False,
             "config_file": cov_config if cov_config else True,
         }
+        if cov_branch:
+            kwargs["branch"] = True
         if sources:
             # Clear `source_pkgs` too so per-invocation `--cov-source` overrides pyproject `source_pkgs`.
             kwargs["source"] = sources
@@ -1265,11 +1268,13 @@ def main() -> int:
     boot_cov_include: list[str] = _normalize_cov_list(cfg.get("cov_include"))
     boot_cov_omit: list[str] = _normalize_cov_list(cfg.get("cov_omit"))
     boot_cov_config: str | None = cfg.get("cov_config")
+    boot_cov_branch: bool = bool(cfg.get("cov_branch", False))
     boot_cov_opts = (
         tuple(boot_cov_source),
         tuple(boot_cov_include),
         tuple(boot_cov_omit),
         boot_cov_config,
+        boot_cov_branch,
     )
     cov_data_file: str | None = boot_cov_data_file
     cov_opts = boot_cov_opts
@@ -1287,6 +1292,7 @@ def main() -> int:
         cov_include=boot_cov_include,
         cov_omit=boot_cov_omit,
         cov_config=boot_cov_config,
+        cov_branch=boot_cov_branch,
     )
     cov_running = False
     if cov_ctrl is not None:
@@ -1398,6 +1404,7 @@ def main() -> int:
             unit_cov_include: list[str] = _normalize_cov_list(msg.get("cov_include"))
             unit_cov_omit: list[str] = _normalize_cov_list(msg.get("cov_omit"))
             unit_cov_config: str | None = msg.get("cov_config")
+            unit_cov_branch: bool = bool(msg.get("cov_branch", False))
             raw_maxfail = msg.get("maxfail")
             unit_maxfail: int | None = int(raw_maxfail) if raw_maxfail is not None and int(raw_maxfail) > 0 else None
             collect_only: bool = bool(msg.get("collect_only", False))
@@ -1416,16 +1423,19 @@ def main() -> int:
                 effective_cov_include = unit_cov_include
                 effective_cov_omit = unit_cov_omit
                 effective_cov_config = unit_cov_config
+                effective_cov_branch = unit_cov_branch
             else:
                 effective_cov_source = boot_cov_source
                 effective_cov_include = boot_cov_include
                 effective_cov_omit = boot_cov_omit
                 effective_cov_config = boot_cov_config
+                effective_cov_branch = boot_cov_branch
             effective_cov_opts = (
                 tuple(effective_cov_source),
                 tuple(effective_cov_include),
                 tuple(effective_cov_omit),
                 effective_cov_config,
+                effective_cov_branch,
             )
             active_cov = cov_ctrl if effective_cov_file else None
             if effective_cov_file and (
@@ -1444,6 +1454,7 @@ def main() -> int:
                     cov_include=effective_cov_include,
                     cov_omit=effective_cov_omit,
                     cov_config=effective_cov_config,
+                    cov_branch=effective_cov_branch,
                 )
                 cov_ctrl = active_cov
                 cov_data_file = effective_cov_file

@@ -2608,3 +2608,304 @@ async fn ignore_filters_and_collect_only_work_across_cold_daemon_and_tia() {
     assert!(matches!(stop, DaemonResponse::Stopped));
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn cov_branch_reports_fail_under_and_cache_guard_work_in_cold_and_daemon_modes() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon,
+        serve_daemon,
+    };
+
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping cov branch/report test: no Python 3.12+ with pytest + coverage");
+        return;
+    };
+    let check = std::process::Command::new(&python)
+        .args([
+            "-c",
+            "import coverage, sys; assert sys.version_info >= (3, 12)",
+        ])
+        .status();
+    if !check.is_ok_and(|s| s.success()) {
+        eprintln!("skipping cov branch/report test: coverage or Python 3.12+ unavailable");
+        return;
+    }
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tempfile::tempdir().expect("cache");
+    let pkg = repo.path().join("pkg");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::create_dir_all(&tests_dir).unwrap();
+
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+    fs::write(
+        pkg.join("logic.py"),
+        concat!(
+            "def classify(x: int) -> str:\n",
+            "    if x > 0:\n",
+            "        return 'pos'\n",
+            "    return 'neg'\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_logic.py"),
+        "from pkg.logic import classify\n\ndef test_pos():\n    assert classify(1) == 'pos'\n",
+    )
+    .unwrap();
+
+    // 1. Cold mode: `--cov-branch` + all report formats + passing `--cov-fail-under`.
+    let cold_ok = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_branch: true,
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec![
+            "term-missing".to_owned(),
+            "xml:reports/cov.xml".to_owned(),
+            "json:reports/cov.json".to_owned(),
+            "html:reports/htmlcov".to_owned(),
+        ],
+        cov_fail_under: Some(50.0),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold branch + reports run");
+    assert_eq!(cold_ok.exit_code, 0, "{cold_ok:?}");
+    assert_eq!(cold_ok.verdict, ExecVerdict::Pass);
+    assert!(cold_ok.coverage_threshold_error.is_none());
+    let term_txt = cold_ok
+        .coverage_term_report
+        .as_deref()
+        .expect("term-missing output");
+    assert!(
+        term_txt.contains("Branch"),
+        "expected Branch column:\n{term_txt}"
+    );
+    assert!(
+        term_txt.contains("BrPart"),
+        "expected BrPart column:\n{term_txt}"
+    );
+    assert!(
+        term_txt.contains("Missing"),
+        "expected Missing column:\n{term_txt}"
+    );
+    assert!(repo.path().join("reports/cov.xml").is_file());
+    assert!(repo.path().join("reports/cov.json").is_file());
+    assert!(repo.path().join("reports/htmlcov/index.html").is_file());
+
+    let cov_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.path().join("reports/cov.json")).expect("read cov.json"),
+    )
+    .expect("parse cov.json");
+    assert_eq!(cov_json["meta"]["branch_coverage"], serde_json::json!(true));
+    assert!(
+        cov_json["totals"]["num_branches"].as_u64().unwrap_or(0) >= 2,
+        "expected recorded branches in {cov_json}"
+    );
+    assert!(
+        cov_json["totals"]["num_partial_branches"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected partial branch in {cov_json}"
+    );
+
+    // 2. Cold mode: failing `--cov-fail-under=99` exits 1 while STILL emitting XML report.
+    let cold_fail = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        cov_branch: true,
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec![
+            "term-missing".to_owned(),
+            "xml:reports/fail_cov.xml".to_owned(),
+        ],
+        cov_fail_under: Some(99.0),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold fail-under run");
+    assert_eq!(cold_fail.exit_code, 1, "{cold_fail:?}");
+    assert_eq!(cold_fail.verdict, ExecVerdict::Failed);
+    let gate_err = cold_fail
+        .coverage_threshold_error
+        .as_deref()
+        .expect("threshold failure message");
+    assert!(
+        gate_err.contains("99"),
+        "expected fail-under=99 diagnostic, got: {gate_err}"
+    );
+    assert!(
+        repo.path().join("reports/fail_cov.xml").is_file(),
+        "XML report must still be written when threshold fails"
+    );
+
+    // 3. Warm `--daemon` mode: toggles `--cov-branch` on -> off cleanly without restart & enforces `--cov-fail-under`.
+    let daemon_cache = tempfile::tempdir().expect("daemon cache");
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+    let mut ready = false;
+    for _ in 0..60 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) = daemon_status(
+            repo.path(),
+            &python,
+            SlotRole::Agent,
+            Some(daemon_cache.path()),
+        )
+        .await
+            && workers_total == 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    let d_branch = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        cov_branch: true,
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec!["json:reports/daemon_branch.json".to_owned()],
+        cov_fail_under: Some(50.0),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon branch run");
+    assert_eq!(d_branch.exit_code, 0, "{d_branch:?}");
+    let dj_branch: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.path().join("reports/daemon_branch.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        dj_branch["meta"]["branch_coverage"],
+        serde_json::json!(true)
+    );
+    assert!(dj_branch["totals"]["num_branches"].as_u64().unwrap_or(0) >= 2);
+
+    let d_line = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        cov_branch: false,
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec!["json:reports/daemon_line.json".to_owned()],
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon line-only run");
+    assert_eq!(d_line.exit_code, 0, "{d_line:?}");
+    let dj_line: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.path().join("reports/daemon_line.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dj_line["meta"]["branch_coverage"], serde_json::json!(false));
+
+    let d_fail = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        cov_branch: true,
+        cov_source: vec!["pkg".to_owned()],
+        cov_fail_under: Some(99.0),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon fail-under run");
+    assert_eq!(d_fail.exit_code, 1, "{d_fail:?}");
+    assert_eq!(d_fail.verdict, ExecVerdict::Failed);
+    assert!(d_fail.coverage_threshold_error.is_some());
+
+    let stop = daemon_stop(
+        repo.path(),
+        &python,
+        SlotRole::Agent,
+        Some(daemon_cache.path()),
+    )
+    .await
+    .expect("daemon stop");
+    assert!(matches!(stop, DaemonResponse::Stopped));
+    let _ = server_handle.await;
+
+    // 4. `--cache` + coverage safeguard rejects by default across any `--cov-*` flag, and succeeds with `--allow-partial-cov`.
+    let guard_err = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            cov_branch: true,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect_err("--cache + --cov-branch must fail fast by default");
+    let msg = guard_err.to_string();
+    assert!(
+        msg.contains("--allow-partial-cov"),
+        "expected actionable safeguard error mentioning --allow-partial-cov, got: {msg}"
+    );
+
+    let allowed = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            cov_source: vec!["pkg".to_owned()],
+            cov_report: vec!["json:reports/partial.json".to_owned()],
+            ..RunConfig::default()
+        },
+        cache: true,
+        allow_partial_cov: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("--cache + --cov-source + --allow-partial-cov succeeds");
+    assert_eq!(allowed.report.exit_code, 0);
+    assert!(repo.path().join("reports/partial.json").is_file());
+}

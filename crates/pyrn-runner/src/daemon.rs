@@ -16,7 +16,8 @@ use crate::discovery::{
 };
 use crate::isolation::{
     CacheLayout, generate_auth_token, has_non_empty_cov_filters, merge_coverage_shards_with_config,
-    resolve_cov_config, short_sandbox_root, validate_cov_filters,
+    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
+    validate_cov_report_specs,
 };
 use crate::protocol::{
     ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, IgnoreFilterOptions,
@@ -25,8 +26,8 @@ use crate::protocol::{
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{AffinityWorkQueue, LastFailedStore, TimingHistory};
 use crate::supervisor::{
-    LiveWorker, RunConfig, WorkerSpawnSpec, empty_report, execute_on_pool, find_conftest_seed_dir,
-    spawn_worker, spawn_worker_pool,
+    LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports, empty_report, execute_on_pool,
+    find_conftest_seed_dir, spawn_worker, spawn_worker_pool,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
@@ -115,6 +116,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         sandbox_parent: short_sandbox_root(),
         cov_shard_dir: None,
         cov_sysmon: true, // Always expose COVERAGE_CORE=sysmon so per-run cov requests work zero-restart!
+        cov_branch: false,
         cov_source: Vec::new(),
         cov_include: Vec::new(),
         cov_omit: Vec::new(),
@@ -281,6 +283,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     cov_include,
                     cov_omit,
                     cov_config,
+                    cov_branch,
                 } = *cov_filters;
                 let IgnoreFilterOptions {
                     ignore,
@@ -314,6 +317,8 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     }
                 };
                 let effective_cov_sysmon = cov_sysmon
+                    || cov_branch
+                    || cov_out.is_some()
                     || has_non_empty_cov_filters(&cov_source, &cov_include, &cov_omit)
                     || resolved_cov_config.is_some();
 
@@ -512,11 +517,14 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     trace_granularity,
                     trace_symbols,
                     cov_sysmon: effective_cov_sysmon,
+                    cov_branch,
                     cov_out: cov_out.map(PathBuf::from),
                     cov_source,
                     cov_include,
                     cov_omit,
                     cov_config: resolved_cov_config.clone(),
+                    cov_report: Vec::new(),
+                    cov_fail_under: None,
                     extra_pytest_args: cfg.extra_pytest_args.clone(),
                     explicit_nodeids_by_file: explicit_nodeids_by_file.map(|b| *b),
                 };
@@ -729,11 +737,11 @@ pub async fn execute_via_daemon_with_exclusions(
     exclude_nodeids_by_file: Option<&std::collections::BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
+    let parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
+    let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
     let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
     let _ = resolve_targets(&cfg.project_root, &cfg.targets)?;
-    let effective_cov_sysmon = cfg.cov_sysmon
-        || has_non_empty_cov_filters(&cfg.cov_source, &cfg.cov_include, &cfg.cov_omit)
-        || resolved_cov_config.is_some();
+    let effective_cov_sysmon = cfg.coverage_enabled();
 
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(
@@ -768,6 +776,7 @@ pub async fn execute_via_daemon_with_exclusions(
             cov_config: resolved_cov_config
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
+            cov_branch: cfg.cov_branch,
         }),
         explicit_nodeids_by_file: cfg.explicit_nodeids_by_file.clone().map(Box::new),
         exclude_nodeids_by_file: exclude_nodeids_by_file.cloned().map(Box::new),
@@ -789,6 +798,14 @@ pub async fn execute_via_daemon_with_exclusions(
     match resp {
         DaemonResponse::RunResult { mut report } => {
             report.tier = cfg.tier;
+            apply_coverage_reports(
+                cfg,
+                &mut report,
+                resolved_cov_config.as_deref(),
+                &parsed_cov_reports,
+                validated_fail_under,
+            )
+            .await?;
             Ok(*report)
         }
         DaemonResponse::Error { message } => bail!("daemon error: {message}"),

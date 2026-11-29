@@ -375,6 +375,356 @@ pub async fn merge_coverage_shards_with_config(
     Ok(Some(resolved_target))
 }
 
+/// Parsed `--cov-report` output specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoverageReportKind {
+    Term {
+        show_missing: bool,
+        skip_covered: bool,
+    },
+    Xml {
+        output: Option<PathBuf>,
+    },
+    Json {
+        output: Option<PathBuf>,
+    },
+    Html {
+        directory: Option<PathBuf>,
+    },
+}
+
+/// Result of invoking `python -m coverage` post-merge reporting and threshold checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverageReportOutcome {
+    pub term_report: Option<String>,
+    pub generated_reports: Vec<String>,
+    pub threshold_error: Option<String>,
+}
+
+/// Parse a single `--cov-report <SPEC>` argument (`term`, `term-missing`, `xml[:PATH]`,
+/// `json[:PATH]`, `html[:DIR]`, plus optional `:skip-covered` on terminal reports).
+pub fn parse_cov_report_spec(raw: &str) -> Result<CoverageReportKind> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "empty --cov-report specification; expected one of term, term-missing, xml[:PATH], json[:PATH], or html[:DIR]"
+        );
+    }
+    let (head, tail) = match trimmed.split_once(':') {
+        Some((k, rest)) => (k.trim().to_ascii_lowercase(), Some(rest.trim())),
+        None => (trimmed.to_ascii_lowercase(), None),
+    };
+    match head.as_str() {
+        "term" | "term-missing" => {
+            let show_missing = head == "term-missing";
+            let skip_covered = match tail {
+                None => false,
+                Some(opt) if opt.eq_ignore_ascii_case("skip-covered") => true,
+                Some(other) => bail!(
+                    "invalid --cov-report modifier '{other}' for '{head}'; only ':skip-covered' is supported"
+                ),
+            };
+            Ok(CoverageReportKind::Term {
+                show_missing,
+                skip_covered,
+            })
+        }
+        "xml" => match tail {
+            None => Ok(CoverageReportKind::Xml { output: None }),
+            Some("") => {
+                bail!("invalid --cov-report spec '{raw}': missing output path after 'xml:'")
+            }
+            Some(path) => Ok(CoverageReportKind::Xml {
+                output: Some(PathBuf::from(path)),
+            }),
+        },
+        "json" => match tail {
+            None => Ok(CoverageReportKind::Json { output: None }),
+            Some("") => {
+                bail!("invalid --cov-report spec '{raw}': missing output path after 'json:'")
+            }
+            Some(path) => Ok(CoverageReportKind::Json {
+                output: Some(PathBuf::from(path)),
+            }),
+        },
+        "html" => match tail {
+            None => Ok(CoverageReportKind::Html { directory: None }),
+            Some("") => {
+                bail!("invalid --cov-report spec '{raw}': missing output directory after 'html:'")
+            }
+            Some(dir) => Ok(CoverageReportKind::Html {
+                directory: Some(PathBuf::from(dir)),
+            }),
+        },
+        _ => bail!(
+            "unsupported --cov-report format '{trimmed}'; expected term, term-missing, xml[:PATH], json[:PATH], or html[:DIR]"
+        ),
+    }
+}
+
+/// Validate and parse all `--cov-report` arguments before executing tests.
+pub fn validate_cov_report_specs(specs: &[String]) -> Result<Vec<CoverageReportKind>> {
+    let mut parsed = Vec::with_capacity(specs.len());
+    for raw in specs {
+        parsed.push(parse_cov_report_spec(raw)?);
+    }
+    Ok(parsed)
+}
+
+/// Validate `--cov-fail-under <PCT>` lies in `[0, 100]` and is finite.
+pub fn validate_cov_fail_under(fail_under: Option<f64>) -> Result<Option<f64>> {
+    let Some(pct) = fail_under else {
+        return Ok(None);
+    };
+    if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+        bail!("--cov-fail-under must be a finite percentage between 0 and 100 (got {pct})");
+    }
+    Ok(Some(pct))
+}
+
+fn extract_cov_threshold_message(stdout: &str, stderr: &str, fail_under: Option<f64>) -> String {
+    for src in [stderr, stdout] {
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Coverage failure")
+                || trimmed.to_ascii_lowercase().contains("fail-under")
+            {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    if let Some(pct) = fail_under {
+        format!("Coverage failure: total coverage is less than fail-under={pct}")
+    } else {
+        "Coverage failure: total coverage is less than configured fail_under threshold".to_owned()
+    }
+}
+
+fn strip_cov_failure_lines(stdout: &str) -> String {
+    stdout
+        .lines()
+        .filter(|line| !line.trim().starts_with("Coverage failure"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_owned()
+}
+
+/// Execute requested post-merge coverage reports (`term`, `term-missing`, `xml`, `json`, `html`)
+/// and enforce `--cov-fail-under` (plus any `fail_under` configured in `.coveragerc`/`pyproject.toml`).
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_coverage_reports(
+    python_exe: &str,
+    project_root: &Path,
+    data_file: &Path,
+    cov_config: Option<&Path>,
+    cov_source: &[String],
+    cov_include: &[String],
+    cov_omit: &[String],
+    specs: &[CoverageReportKind],
+    fail_under: Option<f64>,
+) -> Result<CoverageReportOutcome> {
+    if specs.is_empty() && fail_under.is_none() {
+        return Ok(CoverageReportOutcome::default());
+    }
+
+    let fallback_term = [CoverageReportKind::Term {
+        show_missing: false,
+        skip_covered: false,
+    }];
+    let effective_specs: &[CoverageReportKind] = if specs.is_empty() {
+        &fallback_term
+    } else {
+        specs
+    };
+
+    let resolved_rc = cov_config.map(|rc| {
+        if rc.is_absolute() {
+            rc.to_path_buf()
+        } else {
+            project_root.join(rc)
+        }
+    });
+    let has_source = cov_source.iter().any(|s| !s.trim().is_empty());
+    let include_csv = if !has_source {
+        let items: Vec<&str> = cov_include
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!items.is_empty()).then(|| items.join(","))
+    } else {
+        None
+    };
+    let omit_csv = {
+        let items: Vec<&str> = cov_omit
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!items.is_empty()).then(|| items.join(","))
+    };
+
+    let mut outcome = CoverageReportOutcome::default();
+
+    for spec in effective_specs {
+        let mut cmd = tokio::process::Command::new(python_exe);
+        cmd.arg("-m").arg("coverage");
+
+        let (subcmd, artifact_label) = match spec {
+            CoverageReportKind::Term {
+                show_missing,
+                skip_covered,
+            } => {
+                cmd.arg("report");
+                if *show_missing {
+                    cmd.arg("--show-missing");
+                }
+                if *skip_covered {
+                    cmd.arg("--skip-covered");
+                }
+                ("report", None)
+            }
+            CoverageReportKind::Xml { output } => {
+                let explicit = output.as_deref().map(|raw| {
+                    if raw.is_absolute() {
+                        raw.to_path_buf()
+                    } else {
+                        project_root.join(raw)
+                    }
+                });
+                cmd.arg("xml");
+                if let Some(ref target) = explicit {
+                    if let Some(parent) = target.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent)?;
+                    }
+                    cmd.arg("-o").arg(target);
+                }
+                (
+                    "xml",
+                    Some((
+                        "xml",
+                        explicit.unwrap_or_else(|| project_root.join("coverage.xml")),
+                    )),
+                )
+            }
+            CoverageReportKind::Json { output } => {
+                let explicit = output.as_deref().map(|raw| {
+                    if raw.is_absolute() {
+                        raw.to_path_buf()
+                    } else {
+                        project_root.join(raw)
+                    }
+                });
+                cmd.arg("json");
+                if let Some(ref target) = explicit {
+                    if let Some(parent) = target.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent)?;
+                    }
+                    cmd.arg("-o").arg(target);
+                }
+                (
+                    "json",
+                    Some((
+                        "json",
+                        explicit.unwrap_or_else(|| project_root.join("coverage.json")),
+                    )),
+                )
+            }
+            CoverageReportKind::Html { directory } => {
+                let explicit = directory.as_deref().map(|raw| {
+                    if raw.is_absolute() {
+                        raw.to_path_buf()
+                    } else {
+                        project_root.join(raw)
+                    }
+                });
+                cmd.arg("html");
+                if let Some(ref target) = explicit {
+                    fs::create_dir_all(target)?;
+                    cmd.arg("-d").arg(target);
+                }
+                (
+                    "html",
+                    Some((
+                        "html",
+                        explicit.unwrap_or_else(|| project_root.join("htmlcov")),
+                    )),
+                )
+            }
+        };
+
+        cmd.arg("--data-file").arg(data_file);
+        if let Some(ref rc) = resolved_rc {
+            cmd.arg("--rcfile").arg(rc);
+        }
+        if let Some(ref inc) = include_csv {
+            cmd.arg(format!("--include={inc}"));
+        }
+        if let Some(ref om) = omit_csv {
+            cmd.arg(format!("--omit={om}"));
+        }
+        if let Some(pct) = fail_under {
+            cmd.arg(format!("--fail-under={pct}"));
+        }
+        cmd.current_dir(project_root)
+            .env("COVERAGE_FILE", data_file)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let output = cmd
+            .output()
+            .await
+            .with_context(|| format!("invoke `{python_exe} -m coverage {subcmd}`"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+        match output.status.code() {
+            Some(0) => {}
+            Some(2) => {
+                if outcome.threshold_error.is_none() {
+                    outcome.threshold_error =
+                        Some(extract_cov_threshold_message(&stdout, &stderr, fail_under));
+                }
+            }
+            other => {
+                bail!(
+                    "coverage {subcmd} failed (exit {}): {} {}",
+                    other.map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+                    stderr.trim(),
+                    stdout.trim()
+                );
+            }
+        }
+
+        if matches!(spec, CoverageReportKind::Term { .. }) {
+            let cleaned = strip_cov_failure_lines(&stdout);
+            if !cleaned.is_empty() {
+                outcome.term_report = Some(cleaned);
+            }
+        }
+        if let Some((kind, default_path)) = artifact_label {
+            let reported = stdout
+                .lines()
+                .find_map(|line| {
+                    let t = line.trim();
+                    t.split_once(" report to ")
+                        .map(|(_, path)| path.trim().to_owned())
+                })
+                .unwrap_or_else(|| default_path.display().to_string());
+            outcome
+                .generated_reports
+                .push(format!("{kind} -> {reported}"));
+        }
+    }
+
+    Ok(outcome)
+}
+
 /// Generate a random 128-bit hex session auth token for loopback TCP handshakes.
 #[must_use]
 pub fn generate_auth_token() -> String {
@@ -386,6 +736,74 @@ pub fn generate_auth_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_cov_report_spec_and_fail_under_validation() {
+        assert_eq!(
+            parse_cov_report_spec("term").unwrap(),
+            CoverageReportKind::Term {
+                show_missing: false,
+                skip_covered: false
+            }
+        );
+        assert_eq!(
+            parse_cov_report_spec("term-missing").unwrap(),
+            CoverageReportKind::Term {
+                show_missing: true,
+                skip_covered: false
+            }
+        );
+        assert_eq!(
+            parse_cov_report_spec("term-missing:skip-covered").unwrap(),
+            CoverageReportKind::Term {
+                show_missing: true,
+                skip_covered: true
+            }
+        );
+        assert_eq!(
+            parse_cov_report_spec("xml").unwrap(),
+            CoverageReportKind::Xml { output: None }
+        );
+        assert_eq!(
+            parse_cov_report_spec("xml:reports/cov.xml").unwrap(),
+            CoverageReportKind::Xml {
+                output: Some(PathBuf::from("reports/cov.xml"))
+            }
+        );
+        assert_eq!(
+            parse_cov_report_spec("json:out/cov.json").unwrap(),
+            CoverageReportKind::Json {
+                output: Some(PathBuf::from("out/cov.json"))
+            }
+        );
+        assert_eq!(
+            parse_cov_report_spec("html:build/htmlcov").unwrap(),
+            CoverageReportKind::Html {
+                directory: Some(PathBuf::from("build/htmlcov"))
+            }
+        );
+        // Preserves Windows drive-letter colons after the first delimiter.
+        assert_eq!(
+            parse_cov_report_spec(r"xml:C:\tmp\cov.xml").unwrap(),
+            CoverageReportKind::Xml {
+                output: Some(PathBuf::from(r"C:\tmp\cov.xml"))
+            }
+        );
+
+        assert!(parse_cov_report_spec("").is_err());
+        assert!(parse_cov_report_spec("xml:").is_err());
+        assert!(parse_cov_report_spec("lcov:out.info").is_err());
+        assert!(parse_cov_report_spec("term:bogus").is_err());
+
+        assert_eq!(validate_cov_fail_under(None).unwrap(), None);
+        assert_eq!(validate_cov_fail_under(Some(0.0)).unwrap(), Some(0.0));
+        assert_eq!(validate_cov_fail_under(Some(92.5)).unwrap(), Some(92.5));
+        assert_eq!(validate_cov_fail_under(Some(100.0)).unwrap(), Some(100.0));
+        assert!(validate_cov_fail_under(Some(-0.1)).is_err());
+        assert!(validate_cov_fail_under(Some(100.1)).is_err());
+        assert!(validate_cov_fail_under(Some(f64::NAN)).is_err());
+        assert!(validate_cov_fail_under(Some(f64::INFINITY)).is_err());
+    }
 
     #[test]
     fn daemon_state_path_stable_across_migration_hash_and_segregated_by_role() {
