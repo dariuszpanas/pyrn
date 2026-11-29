@@ -9,6 +9,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Captured stdout/stderr/logs on full-pytest failures, `--tb`, and `-v`/`-vv` (`crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
+  - Appended deduplicated pytest captured `stdout`, `stderr`, and `logging` sections across `setup`,
+    `call`, and `teardown` phases on failure/error in `_run_full_pytest_item`.
+  - Added `--tb <auto|short|long|full|line|no>` and repeatable `-v` / `-vv` (`--verbose`) flags on
+    `pyrn run` (plus `tb` and `verbose` inputs on `action.yml`) for per-test outcome lines and
+    configurable traceback verbosity.
 - **Pytest-style `file::nodeid` target selection and missing-target validation (`crates/pyrn-runner`, `crates/pyrn-cli`):**
   - Added support for `file.py::test_fn`, `file.py::TestClass`, `file.py::TestClass::test_method`,
     and parametrized `file.py::test_fn[param]` targets (including `::` inside parameter IDs and
