@@ -247,9 +247,17 @@
     } finally {
         try {
             if ($client) { $client.Dispose() }
-            foreach ($file in $manifest, $archive, $stage, $stagedReceipt, $backup, (Join-Path $tmp 'previous.exe')) { [IO.File]::Delete($file) }
+            foreach ($file in $manifest, $archive, $stage, $stagedReceipt, $backup) { [IO.File]::Delete($file) }
             if ([IO.Directory]::Exists($pendingLock)) { [IO.Directory]::Delete($pendingLock) }
-            [IO.Directory]::Delete($tmp)
+            $previousExe = Join-Path $tmp 'previous.exe'
+            if ([IO.File]::Exists($previousExe)) {
+                try { [IO.File]::Delete($previousExe) }
+                catch [UnauthorizedAccessException] {}
+                catch [IO.IOException] {}
+            }
+            if ([IO.Directory]::Exists($tmp) -and -not [IO.File]::Exists($previousExe)) {
+                [IO.Directory]::Delete($tmp)
+            }
         } finally {
             if ($locked) { [IO.Directory]::Delete($lock) }
         }
