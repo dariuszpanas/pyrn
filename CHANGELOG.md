@@ -8,6 +8,56 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+### Added
+
+- **Drop-in `pytest` / `pytest-xdist` / `pytest-cov` CLI parity (`crates/pyrn-cli`, `crates/pyrn-runner`, `action.yml`):**
+  - **Targets & selectors**: Pytest-style `file::nodeid` targets (functions, classes, methods,
+    parametrized items) with fail-fast exit code `2` on missing paths or malformed selectors, plus
+    interspersed flags before or after positional targets while keeping `-- <extra args>`
+    passthrough.
+  - **Execution control & selection**: `-x` / `--exitfirst`, `--maxfail <N>` (with inline flake
+    rerun verification), persistent `--lf` / `--last-failed`, `--lfnf <all|none>`,
+    `--ff` / `--failed-first`, repeatable `--ignore` / `--ignore-glob` (CLI + `.pyrn.toml`),
+    `--collect-only` / `--co`, and `--fail-on-empty` / `--no-tests-exit-code` (pytest exit code `5`
+    parity while keeping 0-impact `--tia` runs exit `0`).
+  - **Common flags & live output**: `-q` / `--quiet`, `-v` / `-vv`, `--tb <auto|short|long|full|line|no>`,
+    captured `stdout`/`stderr`/`logging` sections on full-pytest failures, `--durations` alias on
+    `--top-slow` (unbounded), `-n` short alias on `--workers`, `--rootdir` alias on `--repo`,
+    repeatable `-o` / `--override-ini` and `-W` / `--pythonwarnings`, `-s` / `--no-capture` +
+    `--capture=<fd|sys|no|tee-sys>` live worker stdout streaming, and a single-line interactive TTY
+    `stderr` progress indicator (suppressed automatically on pipes, `--plain`, `--json`, `--ndjson`,
+    `CI`, and `TERM=dumb`).
+  - **Reporting**: Standard XML 1.0 `--junitxml` and `--junit-suite-name` (plus `action.yml` inputs
+    and `junitxml-path` output).
+  - **Coverage pipelines**: `--cov-branch`, repeatable `--cov-report` (`""`/`none`, `term`,
+    `term-missing`, `:skip-covered`, `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`),
+    `--cov-fail-under`, `--cov-source` / `--cov`, `--cov-include`, `--cov-omit`, `--cov-config`,
+    `--cov-append` (multi-phase `coverage combine --append`), `--no-cov`, `COVERAGE_FILE` fallback
+    when coverage flags are active, warning-free branch-mode `COVERAGE_CORE` selection on Python
+    3.12/3.13, and fail-fast `--cache` + `--cov-*` guard with `--allow-partial-cov`.
+- **Zero-config pytest INI discovery & generic lane/taint rules (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
+  - Auto-detected `pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest.ini_options]`,
+    `tox.ini` `[pytest]`, and `setup.cfg` `[tool:pytest]` in pytest's official precedence order
+    (`testpaths`, `python_files`, `python_classes`, `python_functions`, `norecursedirs`) and bounded
+    worker traversal with `--confcutdir`.
+  - Replaced hardcoded lane/taint names with configurable `serial_markers`, `tainted_markers`, and
+    `tainted_fixtures` (default `["live_server"]`) in `.pyrn.toml` / `[tool.pyrn]`.
+
+### Fixed
+
+- **Honor `source_roots` in `.pyrn.toml` and `[tool.pyrn]` (`crates/pyrn-core`)**:
+  - Parsed and normalized `source_roots` from `.pyrn.toml` / `[tool.pyrn]` and indexed both stripped
+    source-root names and repo-root package names while keeping `__init__.py` packages qualified for
+    relative imports.
+- **Terminal coverage report alignment & plan formatting (`crates/pyrn-cli`)**:
+  - Rendered `Coverage Report` verbatim under a section rule without `Panel` mid-row line-wrapping,
+    and formatted zero TIA reduction as `0.0% reduction` rather than `-0.0% reduction`.
+- **Windows standalone `pyrn self update` (`docs/install.ps1`, `crates/pyrn-cli`)**:
+  - Handled locked Windows executable backups safely on in-place replacement, pruned stale
+    `.pyrn-install.<guid>` directories, and forwarded bare `PYRN_VERSION` + `PYRN_INSTALL_DIR`.
+
 ## [0.2.3] - 2026-11-27
 
 ### Fixed

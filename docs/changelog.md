@@ -7,8 +7,29 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
 ### Added
 
+- **Pytest-style CLI ergonomics and live `-s` stdout streaming (`crates/pyrn-cli`, `crates/pyrn-runner`, `action.yml`):**
+  - Allowed `pyrn run` options to appear freely before or after positional targets (matching `pytest`
+    CLI order) while preserving `-- <extra pytest args>` passthrough.
+  - Added `-q` / `--quiet` (suppressing the `Diagnostics` panel unless `--top-slow` / `--durations`
+    is explicitly passed), `--durations` alias on `--top-slow` (removing the 5-item display cap),
+    `-n` short alias on `-w` / `--workers`, `--rootdir` alias on `--repo`, repeatable
+    `-o` / `--override-ini`, and repeatable `-W` / `--pythonwarnings`.
+  - Added `-s` / `--no-capture` and `--capture=<fd|sys|no|tee-sys>`, disabling direct fast-path
+    redirection under `--capture=no` and streaming worker stdout live in human mode (suppressed
+    under `--json` / `--ndjson`), plus `quiet`, `no-capture`, `override-ini`, and `top-slow` inputs
+    on `action.yml`.
+- **Multi-phase coverage pipelines and `pytest-cov` parity (`crates/pyrn-runner`, `crates/pyrn-cli`, `action.yml`):**
+  - Added `--cov-append` (and `cov-append` on `action.yml`) to preserve existing merged `.coverage`
+    files and combine new shards with `coverage combine --append` (including 0-test phases), while
+    propagating combine errors instead of ignoring them.
+  - Added `--cov` alias on `--cov-source`, `--no-cov` override flag, `--cov-report=` /
+    `--cov-report=none` terminal-table suppression (still enforcing `--cov-fail-under`),
+    `COVERAGE_FILE` fallback when coverage is explicitly enabled via CLI flags, and warning-free
+    branch-mode `COVERAGE_CORE` selection on Python 3.12/3.13.
 - **Live interactive TTY progress indicator (`crates/pyrn-runner`, `crates/pyrn-cli`):**
   - Added a single-line `stderr` progress indicator during `pyrn run` when `stderr` is an
     interactive TTY, showing live completed/collected counts, passed/failed/skipped tallies, active
@@ -96,6 +117,15 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- **Honor `source_roots` in `.pyrn.toml` and `[tool.pyrn]` (`crates/pyrn-core`):**
+  - Deserialized and normalized `source_roots` from top-level and `[tia]` sections of `.pyrn.toml`
+    and `[tool.pyrn]`, and indexed both stripped source-root names and repo-root package names in
+    `DependencyGraph` while keeping package directories (`__init__.py`) qualified for relative
+    imports.
+- **Unwrapped terminal `Coverage Report` and zero-reduction formatting (`crates/pyrn-cli`):**
+  - Rendered `coverage.py`'s pre-aligned terminal table verbatim under a `Coverage Report` section
+    rule instead of boxing it in a width-constrained panel, preventing mid-row wrapping on long
+    source paths, and formatted `0.0%` TIA reductions without a leading minus sign (`-0.0%`).
 - **Clean Windows standalone `pyrn self update` and installer arguments (`docs/install.ps1`, `crates/pyrn-cli`):**
   - Handle Windows executable image locks (`UnauthorizedAccessException` / `IOException`) when
     cleaning up `previous.exe` after atomically replacing a running `pyrn.exe`, and safely prune
