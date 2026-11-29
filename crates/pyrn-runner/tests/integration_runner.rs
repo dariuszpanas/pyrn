@@ -3283,3 +3283,249 @@ async fn cov_append_combines_multiphase_runs_and_suppresses_term_report_on_none(
     assert!(p3.coverage_file.is_some());
     assert!(p3.coverage_term_report.is_none());
 }
+
+#[tokio::test]
+async fn full_and_transitive_runs_dual_seed_lower_tiers_one_way() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    fs::create_dir_all(repo.path().join("pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(repo.path().join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.path().join("pkg/math_ops.py"),
+        "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_add.py"),
+        "from pkg.math_ops import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_mul.py"),
+        "from pkg.math_ops import mul\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_tainted.py"),
+        "import subprocess, sys\n\ndef test_subproc():\n    out = subprocess.check_output([sys.executable, '-c', 'print(1)'])\n    assert out.strip() == b'1'\n",
+    )
+    .unwrap();
+
+    // 1. Seed on `main` using `--tier full --cache`.
+    //    `test_add` and `test_mul` pass & are untainted -> seeded for FullVerified, TransitiveImpacted,
+    //    and StrictImpacted; `test_subproc` is tainted and must NEVER be seeded for any tier.
+    let full_cache_dir = tempfile::tempdir().expect("full cache dir");
+    let full_seed = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(full_cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("full seed run");
+    assert_eq!(full_seed.report.exit_code, 0, "{:?}", full_seed.report);
+    assert_eq!(full_seed.report.passed, 3);
+    assert_eq!(
+        full_seed.cache_seeded, 2,
+        "cache_seeded must report distinct passing untainted test families, not tier multiples"
+    );
+
+    // 2. Subsequent `--tier strict --cache` run reuses `main`-seeded keys for both untainted tests
+    //    and re-runs ONLY the tainted test!
+    let strict_after_full = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(full_cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("strict after full");
+    assert_eq!(strict_after_full.report.exit_code, 0);
+    assert_eq!(
+        strict_after_full.report.tests_cached, 2,
+        "StrictImpacted must hit CAS entries dual-seeded by FullVerified"
+    );
+    assert_eq!(
+        strict_after_full.report.passed, 1,
+        "only the tainted test should execute"
+    );
+
+    // 3. Subsequent `--tier transitive --cache` run also gets CAS hits for untainted tests!
+    let trans_after_full = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::TransitiveImpacted,
+            cache_dir: Some(full_cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("transitive after full");
+    assert_eq!(trans_after_full.report.exit_code, 0);
+    assert_eq!(
+        trans_after_full.report.tests_cached, 2,
+        "TransitiveImpacted must hit CAS entries dual-seeded by FullVerified"
+    );
+    assert_eq!(trans_after_full.report.passed, 1);
+
+    // 4. Subsequent `--tier strict --tia --cache` PR run where `pkg/math_ops.py` was modified
+    //    in `mul` only (keeping `add` unchanged) hits CAS on `test_add` if selected or skips it,
+    //    and with whole-file `--changed tests/test_add.py` still serves `test_add` from CAS when
+    //    bytes are unchanged!
+    let strict_tia = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(full_cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        tia: true,
+        cache: true,
+        changed_files: vec!["tests/test_add.py".to_owned()],
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("strict tia after full");
+    assert_eq!(strict_tia.report.exit_code, 0);
+    assert_eq!(strict_tia.report.tests_cached, 1);
+    assert_eq!(strict_tia.report.workers_requested, 0);
+
+    // 5. One-way monotonicity: seeding under `--tier strict --cache` must NEVER satisfy
+    //    `--tier transitive --cache` or `--tier full --cache`.
+    let strict_only_cache = tempfile::tempdir().expect("strict-only cache");
+    let strict_seed = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_add.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(strict_only_cache.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("strict seed");
+    assert_eq!(strict_seed.cache_seeded, 1);
+
+    let full_after_strict = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_add.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(strict_only_cache.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("full after strict");
+    assert_eq!(
+        full_after_strict.report.tests_cached, 0,
+        "StrictImpacted entries must NEVER satisfy FullVerified lookups"
+    );
+    assert_eq!(full_after_strict.report.passed, 1);
+
+    // 6. TransitiveImpacted seeds StrictImpacted, but NEVER satisfies FullVerified.
+    let trans_only_cache = tempfile::tempdir().expect("trans-only cache");
+    let trans_seed = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_add.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::TransitiveImpacted,
+            cache_dir: Some(trans_only_cache.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("trans seed");
+    assert_eq!(trans_seed.cache_seeded, 1);
+
+    let strict_after_trans = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_add.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(trans_only_cache.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("strict after trans");
+    assert_eq!(strict_after_trans.report.tests_cached, 1);
+    assert_eq!(strict_after_trans.report.workers_requested, 0);
+
+    let full_after_trans = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python,
+            targets: vec!["tests/test_add.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(trans_only_cache.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("full after trans");
+    assert_eq!(
+        full_after_trans.report.tests_cached, 0,
+        "TransitiveImpacted entries must NEVER satisfy FullVerified lookups"
+    );
+    assert_eq!(full_after_trans.report.passed, 1);
+}
