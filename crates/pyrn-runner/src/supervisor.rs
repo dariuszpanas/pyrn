@@ -17,6 +17,7 @@ use crate::isolation::{
     has_non_empty_cov_filters, merge_coverage_shards_with_config, resolve_cov_config,
     short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
+use crate::progress::LiveProgress;
 use crate::protocol::{
     ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, ExecVerdict, LastFailedNoFailures,
     ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord, WorkerCommand,
@@ -78,6 +79,8 @@ pub struct RunConfig {
     pub shard_heavy: bool,
     pub sqlite_template: bool,
     pub ndjson: bool,
+    /// Stream a single-line live progress indicator to stderr when running on an interactive TTY.
+    pub live_progress: bool,
     pub trace: bool,
     pub trace_granularity: String,
     pub trace_symbols: bool,
@@ -135,6 +138,7 @@ impl Default for RunConfig {
             shard_heavy: true,
             sqlite_template: true,
             ndjson: false,
+            live_progress: false,
             trace: false,
             trace_granularity: "file".to_owned(),
             trace_symbols: false,
@@ -835,6 +839,7 @@ pub async fn execute_on_pool(
     run_cov_shard_dir: Option<&Path>,
 ) -> Result<(RunReport, Vec<LiveWorker>)> {
     let workers_requested = workers.len();
+    let total_units = queue.remaining();
     let shared_queue = Arc::new(Mutex::new(queue));
     let shared_results = Arc::new(Mutex::new(Vec::<TestRecord>::new()));
     let shared_collected = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -845,6 +850,24 @@ pub async fn execute_on_pool(
     let next_recovery_id = Arc::new(AtomicUsize::new(1));
     let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
     let collect_only = cfg.collect_only;
+    let progress = Arc::new(LiveProgress::new(
+        cfg.live_progress && !cfg.ndjson,
+        workers_requested,
+        total_units,
+        collect_only,
+        t_start,
+    ));
+    let progress_ticker = if progress.is_enabled() {
+        let p = Arc::clone(&progress);
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                p.tick_render();
+            }
+        }))
+    } else {
+        None
+    };
 
     let mut handles = Vec::with_capacity(workers.len());
     for worker in workers {
@@ -856,6 +879,7 @@ pub async fn execute_on_pool(
         let desel = Arc::clone(&shared_deselected);
         let fail_cnt = Arc::clone(&shared_failures);
         let rec_seq = Arc::clone(&next_recovery_id);
+        let prog = Arc::clone(&progress);
         let spec = spawn_spec.clone();
         let lst = Arc::clone(listener);
         let markers = cfg.markers.clone();
@@ -921,6 +945,7 @@ pub async fn execute_on_pool(
                 worker_cov_file,
                 cov_filters,
                 changed,
+                prog,
             )
             .await
         }));
@@ -1081,6 +1106,11 @@ pub async fn execute_on_pool(
             surviving_workers = worker_pool;
         }
     }
+
+    if let Some(ticker) = progress_ticker {
+        ticker.abort();
+    }
+    progress.finish();
 
     // Build deterministic final report.
     all_results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
@@ -1252,6 +1282,7 @@ async fn run_worker_loop(
     cov_data_file: Option<String>,
     cov_filters: CoverageFilterOptions,
     mut pending_changed_paths: Vec<String>,
+    progress: Arc<LiveProgress>,
 ) -> (Option<LiveWorker>, WorkerStats) {
     let mut stats = WorkerStats {
         worker_id: worker.worker_id.clone(),
@@ -1280,6 +1311,7 @@ async fn run_worker_loop(
             break;
         };
         did_work = true;
+        let _busy_guard = progress.worker_busy_guard();
 
         let changed_to_send = std::mem::take(&mut pending_changed_paths);
         for p in &changed_to_send {
@@ -1363,6 +1395,7 @@ async fn run_worker_loop(
                     } => {
                         stats.collect_ms += collect_ms;
                         deselected_counter.fetch_add(deselected, Ordering::Relaxed);
+                        progress.on_unit_collected(nodeids.len());
                         if collect_only && !nodeids.is_empty() {
                             collected_store.lock().await.extend(nodeids.iter().cloned());
                         }
@@ -1377,9 +1410,11 @@ async fn run_worker_loop(
                             .await
                             .push(format!("{}: {error}", unit.paths.join(",")));
                         failure_count.fetch_add(1, Ordering::AcqRel);
+                        progress.on_unit_finished();
                         unit_finished = true;
                     }
                     WorkerEvent::TestStart { nodeid, .. } => {
+                        progress.on_test_started(&nodeid);
                         current_test = Some(nodeid);
                     }
                     WorkerEvent::TestResult {
@@ -1404,6 +1439,7 @@ async fn run_worker_loop(
                         if let Some(tr) = maybe_trace {
                             traces.lock().await.push(*tr);
                         }
+                        progress.on_test_finished(outcome, &nodeid);
                         if ndjson {
                             emit_stream(&StreamEvent::TestFinished {
                                 nodeid: nodeid.clone(),
@@ -1453,6 +1489,7 @@ async fn run_worker_loop(
                             0
                         };
                         stats.db_template_hits += hit_delta;
+                        progress.on_unit_finished();
                         unit_finished = true;
                     }
                     WorkerEvent::WorkerError { message } => {
@@ -1524,6 +1561,7 @@ async fn run_worker_loop(
                 } else if maxfail.is_some() {
                     unit_failures_to_verify.push(culprit_nodeid.clone());
                 }
+                progress.on_test_finished(outcome, culprit_nodeid);
                 results.lock().await.push(TestRecord {
                     nodeid: culprit_nodeid.clone(),
                     outcome,

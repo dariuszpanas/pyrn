@@ -19,6 +19,7 @@ use crate::isolation::{
     resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
     validate_cov_report_specs,
 };
+use crate::progress::DaemonProgressGuard;
 use crate::protocol::{
     ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, IgnoreFilterOptions,
     LastFailedNoFailures, ResourceLane, RunReport, SlotRole, WorkerCommand, WorkerEvent,
@@ -521,6 +522,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     shard_heavy,
                     sqlite_template: cfg.sqlite_template,
                     ndjson: false,
+                    live_progress: false,
                     trace,
                     trace_granularity,
                     trace_symbols,
@@ -760,6 +762,8 @@ pub async fn execute_via_daemon_with_exclusions(
         &migrations_hash,
     )?;
 
+    let mut progress_guard =
+        DaemonProgressGuard::start(cfg.live_progress && !cfg.ndjson, cfg.collect_only);
     let resp = send_daemon_request(&cache.daemon_state_path, |auth_token| DaemonRequest::Run {
         auth_token,
         paths: cfg.targets.clone(),
@@ -802,6 +806,7 @@ pub async fn execute_via_daemon_with_exclusions(
         collect_only: cfg.collect_only,
     })
     .await?;
+    progress_guard.finish();
 
     match resp {
         DaemonResponse::RunResult { mut report } => {

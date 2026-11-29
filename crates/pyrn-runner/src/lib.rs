@@ -17,6 +17,7 @@ pub mod daemon;
 pub mod diagnostics;
 pub mod discovery;
 pub mod isolation;
+pub mod progress;
 pub mod protocol;
 pub mod resources;
 pub mod scheduler;
@@ -43,6 +44,10 @@ pub use isolation::{
     generate_coverage_reports, has_non_empty_cov_filters, merge_coverage_shards,
     merge_coverage_shards_with_config, parse_cov_report_spec, resolve_cov_config,
     short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
+};
+pub use progress::{
+    DaemonProgressGuard, LiveProgress, ProgressDecisionInputs, ProgressSnapshot,
+    detect_live_progress_enabled, format_progress_line, should_enable_live_progress,
 };
 pub use protocol::{
     CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
