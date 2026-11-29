@@ -4,7 +4,7 @@
 //! pages while respecting `NO_COLOR`, `FORCE_COLOR`, `GITHUB_ACTIONS`, `--plain`, and TTY state.
 
 use crate::self_manage::SelfStatus;
-use clap::Command;
+use clap::{Command, ValueEnum};
 use fast_rich::{
     Padding, Panel, Style, Text,
     console::RenderContext,
@@ -21,6 +21,125 @@ use std::collections::BTreeMap;
 use std::env;
 use std::io::IsTerminal;
 use std::path::Path;
+
+/// Failure traceback presentation style for `pyrn run --tb`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum TracebackStyle {
+    /// Compact trailing traceback (expands to full untruncated output under `-vv`).
+    #[default]
+    Auto,
+    /// Shorter compact trailing traceback snippet.
+    Short,
+    /// Complete untruncated traceback and captured output sections.
+    #[value(alias = "full")]
+    Long,
+    /// Single-line failure summary per failing test.
+    Line,
+    /// Suppress failure tracebacks (show failure headers only).
+    No,
+}
+
+fn split_longrepr_sections(longrepr: &str) -> (&str, Option<&str>) {
+    if longrepr.starts_with("--- Captured ") {
+        return ("", Some(longrepr));
+    }
+    if let Some(idx) = longrepr.find("\n--- Captured ") {
+        let tb = &longrepr[..idx];
+        let sections = &longrepr[idx + 1..];
+        return (tb, Some(sections));
+    }
+    (longrepr, None)
+}
+
+fn extract_one_line_summary(tb_part: &str) -> Option<String> {
+    let last_non_empty = tb_part
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let last_e = tb_part
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("E "))
+        .map(|l| l.trim_start_matches('E').trim());
+    if let Some(e_msg) = last_e
+        && !e_msg.is_empty()
+        && last_non_empty != e_msg
+        && !last_non_empty.starts_with("E ")
+    {
+        return Some(format!("{last_non_empty} — {e_msg}"));
+    }
+    Some(last_non_empty.to_owned())
+}
+
+fn push_traceback_lines(body: &mut Text, tb_part: &str, max_tail_lines: Option<usize>) {
+    let lines: Vec<&str> = tb_part.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+    let start = match max_tail_lines {
+        Some(limit) => lines.len().saturating_sub(limit),
+        None => 0,
+    };
+    if start > 0 {
+        body.push_styled(
+            format!("  ... ({start} earlier lines omitted; use --tb=long or -vv for full)\n"),
+            Style::new().dim(),
+        );
+    }
+    for line in &lines[start..] {
+        let style = if line.trim_start().starts_with("E ") {
+            Style::new().foreground(Color::Red)
+        } else {
+            Style::new().dim()
+        };
+        body.push_styled(format!("  {line}\n"), style);
+    }
+}
+
+fn push_captured_sections(body: &mut Text, sections: &str, max_tail_lines: Option<usize>) {
+    let lines: Vec<&str> = sections.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+    let start = match max_tail_lines {
+        Some(limit) => lines.len().saturating_sub(limit),
+        None => 0,
+    };
+    if start > 0 {
+        body.push_styled(
+            format!(
+                "  ... ({start} earlier captured lines omitted; use --tb=long or -vv for full)\n"
+            ),
+            Style::new().dim(),
+        );
+    }
+    for line in &lines[start..] {
+        let trimmed = line.trim_start();
+        let style = if trimmed.starts_with("--- Captured ") && trimmed.ends_with(" ---") {
+            Style::new().foreground(Color::Cyan).bold()
+        } else {
+            Style::new().dim()
+        };
+        body.push_styled(format!("  {line}\n"), style);
+    }
+}
+
+fn outcome_badge(outcome: TestOutcome) -> (&'static str, Style) {
+    match outcome {
+        TestOutcome::Passed => ("PASSED", Style::new().foreground(Color::Green).bold()),
+        TestOutcome::Cached => ("CACHED", Style::new().foreground(Color::Cyan).bold()),
+        TestOutcome::Failed => ("FAILED", Style::new().foreground(Color::Red).bold()),
+        TestOutcome::Error => ("ERROR", Style::new().foreground(Color::Red).bold()),
+        TestOutcome::TimedOut => ("TIMED OUT", Style::new().foreground(Color::Red).bold()),
+        TestOutcome::Crashed => ("CRASHED", Style::new().foreground(Color::Red).bold()),
+        TestOutcome::Skipped => ("SKIPPED", Style::new().foreground(Color::Yellow)),
+        TestOutcome::Xfailed => ("XFAIL", Style::new().foreground(Color::Yellow)),
+        TestOutcome::Xpassed => ("XPASS", Style::new().foreground(Color::Yellow).bold()),
+        TestOutcome::Flaky => ("FLAKY", Style::new().foreground(Color::Yellow).bold()),
+    }
+}
 
 /// Styled Rich output renderer targeting either stdout or stderr.
 pub struct RichOutput {
@@ -290,7 +409,23 @@ impl RichOutput {
         cache_seeded: usize,
         top_slow: usize,
         show_failures: usize,
+        verbose: u8,
+        tb: TracebackStyle,
     ) {
+        if verbose >= 1 && !report.results.is_empty() {
+            let mut sorted: Vec<&TestRecord> = report.results.iter().collect();
+            sorted.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
+            for rec in sorted {
+                let (label, label_style) = outcome_badge(rec.outcome);
+                let mut line = Text::new();
+                line.push(format!("{} ", rec.nodeid));
+                line.push_styled(label, label_style);
+                line.push_styled(format!(" ({:.1}ms)", rec.total_ms), Style::new().dim());
+                self.append(&line);
+            }
+            self.buffer.push('\n');
+        }
+
         let (verdict_label, border_style) = match report.verdict {
             ExecVerdict::Pass => ("PASSED", Style::new().foreground(Color::Green).bold()),
             ExecVerdict::Flaky => ("FLAKY", Style::new().foreground(Color::Yellow).bold()),
@@ -415,6 +550,11 @@ impl RichOutput {
         self.append(&self.panel(&title, summary_table, border_style));
 
         // Failures / Faults / Flakes panel
+        let effective_tb = if tb == TracebackStyle::Auto && verbose >= 2 {
+            TracebackStyle::Long
+        } else {
+            tb
+        };
         let failures: Vec<&TestRecord> = report
             .results
             .iter()
@@ -441,21 +581,35 @@ impl RichOutput {
                     Style::new().dim(),
                 );
                 if let Some(ref lr) = rec.longrepr {
-                    let lines: Vec<&str> = lr.lines().collect();
-                    let start = lines.len().saturating_sub(14);
-                    if start > 0 {
-                        body.push_styled(
-                            format!("  ... ({start} earlier lines omitted)\n"),
-                            Style::new().dim(),
-                        );
-                    }
-                    for line in &lines[start..] {
-                        let style = if line.trim_start().starts_with("E ") {
-                            Style::new().foreground(Color::Red)
-                        } else {
-                            Style::new().dim()
-                        };
-                        body.push_styled(format!("  {line}\n"), style);
+                    let (tb_part, sections_part) = split_longrepr_sections(lr);
+                    match effective_tb {
+                        TracebackStyle::No => {}
+                        TracebackStyle::Line => {
+                            if let Some(summary) = extract_one_line_summary(tb_part) {
+                                body.push_styled(
+                                    format!("  {summary}\n"),
+                                    Style::new().foreground(Color::Red),
+                                );
+                            }
+                        }
+                        TracebackStyle::Short => {
+                            push_traceback_lines(&mut body, tb_part, Some(8));
+                            if let Some(secs) = sections_part {
+                                push_captured_sections(&mut body, secs, Some(8));
+                            }
+                        }
+                        TracebackStyle::Auto => {
+                            push_traceback_lines(&mut body, tb_part, Some(14));
+                            if let Some(secs) = sections_part {
+                                push_captured_sections(&mut body, secs, Some(16));
+                            }
+                        }
+                        TracebackStyle::Long => {
+                            push_traceback_lines(&mut body, tb_part, None);
+                            if let Some(secs) = sections_part {
+                                push_captured_sections(&mut body, secs, None);
+                            }
+                        }
                     }
                 }
             }

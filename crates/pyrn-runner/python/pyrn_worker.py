@@ -1014,6 +1014,25 @@ def _run_direct_fast_path(
     }
 
 
+def _format_report_sections(reports: list[Any]) -> str:
+    """Format deduplicated non-empty pytest captured sections (stdout/stderr/log)."""
+    parts: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for rep in reports:
+        if rep is None:
+            continue
+        for header, content in getattr(rep, "sections", None) or ():
+            text = str(content).rstrip()
+            if not text:
+                continue
+            key = (str(header), text)
+            if key in seen:
+                continue
+            seen.add(key)
+            parts.append(f"--- {header} ---\n{text}")
+    return "\n".join(parts)
+
+
 def _run_full_pytest_item(item: Any, nextitem: Any) -> dict[str, Any]:
     """Execute one item through pytest's exact native runtestprotocol."""
     from _pytest.runner import runtestprotocol
@@ -1061,6 +1080,11 @@ def _run_full_pytest_item(item: Any, nextitem: Any) -> dict[str, Any]:
             outcome = "error"
         td_txt = str(teardown_r.longreprtext)
         longrepr = f"{longrepr}\n--- teardown ---\n{td_txt}" if longrepr else td_txt
+
+    if outcome in ("failed", "error"):
+        sections_text = _format_report_sections([setup_r, call_r, teardown_r])
+        if sections_text:
+            longrepr = f"{longrepr}\n{sections_text}" if longrepr else sections_text
 
     return {
         "outcome": outcome,

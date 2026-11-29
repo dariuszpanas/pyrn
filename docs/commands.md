@@ -124,6 +124,8 @@ pyrn run --repo . tests/unit/test_billing.py::TestInvoice::test_tax[eu] -- -vv -
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite `:memory:` and file-backed migration template cloning. |
 | `--top-slow <N>` | — | — | `10` | Number of slowest tests and files shown in human diagnostics (`0` disables slow diagnostics). |
 | `--show-failures <N>` | — | — | `20` | Maximum failure/fault/flake entries printed in human diagnostics. |
+| `--tb <STYLE>` | — | — | `auto` | Failure traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
+| `--verbose` | `-v` / `-vv` | — | `0` | Increase output verbosity: `-v` prints per-test outcome lines (`PASSED`, `FAILED`, `SKIPPED`, `XFAIL`, `FLAKY`, `CACHED`); `-vv` also disables traceback and captured-output truncation under `--tb=auto`. |
 
 !!! note "Tracing granularity and symbol capture"
     In `pyrn_worker.py`, `--trace-granularity file` (the default) resets `sys.monitoring` one-shot events once per test file, while `--trace-granularity test` resets per test item. Pass `--trace-symbols` alongside `--trace` to record `rel_path::qualname` symbol entries.

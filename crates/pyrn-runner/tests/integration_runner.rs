@@ -1699,3 +1699,96 @@ async fn nodeid_targets_work_across_cold_daemon_and_tia_cache_and_reject_missing
     assert!(matches!(stop, DaemonResponse::Stopped));
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn full_pytest_failure_captures_stdout_stderr_and_logging_sections() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_capture_sections.py"),
+        concat!(
+            "import logging\n",
+            "import sys\n",
+            "import pytest\n\n",
+            "@pytest.fixture\n",
+            "def noisy_fixture():\n",
+            "    print('fixture-setup-stdout')\n",
+            "    yield 'ok'\n",
+            "    print('fixture-teardown-stdout')\n\n",
+            "def test_full_pytest_captures_all_streams(noisy_fixture):\n",
+            "    print('call-stdout-marker')\n",
+            "    print('call-stderr-marker', file=sys.stderr)\n",
+            "    logging.getLogger('pyrn.test').warning('call-log-marker')\n",
+            "    assert noisy_fixture == 'boom'\n",
+        ),
+    )
+    .unwrap();
+
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python,
+        targets: vec!["tests/test_capture_sections.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with failing full-pytest test");
+
+    assert_eq!(rep.exit_code, 1);
+    assert_eq!(rep.results.len(), 1);
+    let rec = &rep.results[0];
+    assert_eq!(rec.outcome, TestOutcome::Failed);
+    assert!(
+        !rec.fast_path,
+        "fixture test must execute via full pytest protocol"
+    );
+    let longrepr = rec.longrepr.as_deref().expect("longrepr present");
+    assert!(
+        longrepr.contains("AssertionError"),
+        "missing assertion traceback: {longrepr}"
+    );
+    assert!(
+        longrepr.contains("Captured stdout setup") && longrepr.contains("fixture-setup-stdout"),
+        "missing setup stdout section: {longrepr}"
+    );
+    assert!(
+        longrepr.contains("Captured stdout call") && longrepr.contains("call-stdout-marker"),
+        "missing call stdout section: {longrepr}"
+    );
+    assert!(
+        longrepr.contains("Captured stderr call") && longrepr.contains("call-stderr-marker"),
+        "missing call stderr section: {longrepr}"
+    );
+    assert!(
+        longrepr.contains("Captured log call") && longrepr.contains("call-log-marker"),
+        "missing call log section: {longrepr}"
+    );
+    assert!(
+        longrepr.contains("Captured stdout teardown")
+            && longrepr.contains("fixture-teardown-stdout"),
+        "missing teardown stdout section: {longrepr}"
+    );
+    // Ensure accumulated pytest report sections were deduplicated cleanly.
+    assert_eq!(
+        longrepr.matches("--- Captured stdout setup ---").count(),
+        1,
+        "setup section should not be duplicated: {longrepr}"
+    );
+    assert_eq!(
+        longrepr.matches("--- Captured stdout call ---").count(),
+        1,
+        "call stdout section should not be duplicated: {longrepr}"
+    );
+}

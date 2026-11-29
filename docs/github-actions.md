@@ -95,6 +95,8 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `receipt-out` | `""` | Path to persist the bounded `<= 2,048 B` `CompactReceipt` JSON. |
 | `json-out` | `""` | Path to persist the full `RunReport` JSON. |
 | `plain` | `"false"` | Disable ANSI colors and Unicode box borders (`--plain`). |
+| `tb` | `""` | Failure traceback format for `run`: `auto`, `short`, `long`, `full`, `line`, or `no`. |
+| `verbose` | `""` | Output verbosity for `run`: `0`/`false` (default), `1`/`true` (`-v`), or `2` (`-vv`). |
 | `extra-args` | `""` | Whitespace-separated extra pytest arguments forwarded after `--`. |
 | `version` | `"0.2.3"` | Verified release version of `pyrn` to install. |
 | `step-summary` | `"true"` | Append a structured Markdown summary table to `$GITHUB_STEP_SUMMARY`. |

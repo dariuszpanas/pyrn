@@ -115,6 +115,14 @@ inputs:
     description: Disable ANSI colors and Unicode box borders in output (true/false)
     required: false
     default: "false"
+  tb:
+    description: "Failure traceback style for run: auto, short, long, full, line, or no"
+    required: false
+    default: ""
+  verbose:
+    description: "Output verbosity for run: 0/false (default), 1/true (-v), or 2 (-vv)"
+    required: false
+    default: ""
   extra-args:
     description: Optional whitespace-separated extra pytest arguments forwarded after --
     required: false
@@ -308,6 +316,8 @@ runs:
         PYRN_INPUT_RECEIPT_OUT: ${{ inputs.receipt-out }}
         PYRN_INPUT_JSON_OUT: ${{ inputs.json-out }}
         PYRN_INPUT_PLAIN: ${{ inputs.plain }}
+        PYRN_INPUT_TB: ${{ inputs.tb }}
+        PYRN_INPUT_VERBOSE: ${{ inputs.verbose }}
         PYRN_INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
         PYRN_INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
@@ -368,6 +378,17 @@ runs:
             if [[ "$PYRN_INPUT_METRICS_KV" == "true" ]]; then CMD+=(--metrics-kv); fi
             if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$PYRN_INPUT_METRICS_PREFIX"); fi
             if [[ -n "$PYRN_INPUT_JSON_OUT" ]]; then CMD+=(--json-out "$PYRN_INPUT_JSON_OUT"); fi
+            if [[ -n "$PYRN_INPUT_TB" ]]; then CMD+=(--tb "$PYRN_INPUT_TB"); fi
+            case "${PYRN_INPUT_VERBOSE:-}" in
+              ""|"0"|"false") ;;
+              "1"|"true") CMD+=(-v) ;;
+              "2") CMD+=(-vv) ;;
+              *)
+                printf '::error title=pyrn action::Invalid verbose input "%s" (expected 0, 1, 2, true, or false)\n' "$PYRN_INPUT_VERBOSE" >&2
+                printf 'exit-code=2\n' >> "$GITHUB_OUTPUT"
+                exit 2
+                ;;
+            esac
 
             if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
               RECEIPT_PATH="$PYRN_INPUT_RECEIPT_OUT"

@@ -12,9 +12,9 @@ mod presentation;
 mod self_manage;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use clap_complete::Shell;
-use presentation::RichOutput;
+use presentation::{RichOutput, TracebackStyle};
 use pyrn_core::{
     CasTestCache, ChangedFileSpec, ConfidenceTier, DEFAULT_METRICS_PREFIX, DependencyGraph,
     DynamicTraceIndex, ExecVerdict, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig, SlotRole,
@@ -229,6 +229,14 @@ struct RunArgs {
     /// Maximum failures/flakes to display in human diagnostics.
     #[arg(long, default_value_t = 20)]
     show_failures: usize,
+
+    /// Failure traceback format (`auto`, `short`, `long`/`full`, `line`, `no`).
+    #[arg(long = "tb", value_enum, default_value_t = TracebackStyle::Auto)]
+    tb: TracebackStyle,
+
+    /// Increase output verbosity (`-v` prints per-test outcome lines; `-vv` also shows full untruncated tracebacks).
+    #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
+    verbose: u8,
 
     /// Optional target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`), plus extra pytest args after `--`.
     #[arg(trailing_var_arg = true)]
@@ -726,6 +734,8 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             outcome.cache_seeded,
             args.top_slow,
             args.show_failures,
+            args.verbose,
+            args.tb,
         );
         print!("{}", out.finish());
     }
@@ -1723,5 +1733,168 @@ mod tests {
             self_manage::detect_install_owner(Path::new("/usr/local/bin/pyrn")).0,
             "standalone"
         );
+    }
+
+    #[test]
+    fn parses_tb_and_verbose_flags_and_formats_failure_output() {
+        let cli_vv = Cli::try_parse_from([
+            "pyrn",
+            "run",
+            "-vv",
+            "--tb=full",
+            "tests/test_sample.py::test_fail",
+        ])
+        .expect("parse -vv --tb=full");
+        match cli_vv.command {
+            Commands::Run(r) => {
+                assert_eq!(r.verbose, 2);
+                assert_eq!(r.tb, TracebackStyle::Long);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_line =
+            Cli::try_parse_from(["pyrn", "run", "-v", "--tb", "line"]).expect("parse -v --tb line");
+        match cli_line.command {
+            Commands::Run(r) => {
+                assert_eq!(r.verbose, 1);
+                assert_eq!(r.tb, TracebackStyle::Line);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mut long_tb = String::new();
+        for i in 1..=25 {
+            long_tb.push_str(&format!("frame_line_{i:02}\n"));
+        }
+        long_tb.push_str(">       assert 1 == 2\n");
+        long_tb.push_str("E       assert 1 == 2\n\n");
+        long_tb.push_str("tests/test_demo.py:30: AssertionError\n");
+        long_tb.push_str("--- Captured stdout call ---\n");
+        long_tb.push_str("stdout-marker-line\n");
+        long_tb.push_str("--- Captured log call ---\n");
+        long_tb.push_str("WARNING  demo:test_demo.py:29 log-marker-line");
+
+        let mut report = pyrn_runner::empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "test",
+            12,
+            1,
+        );
+        report.verdict = ExecVerdict::Failed;
+        report.exit_code = 1;
+        report.total_collected = 4;
+        report.passed = 1;
+        report.failed = 1;
+        report.skipped = 1;
+        report.xfailed = 1;
+        report.results = vec![
+            pyrn_runner::TestRecord {
+                nodeid: "tests/test_demo.py::test_pass".to_owned(),
+                outcome: pyrn_runner::TestOutcome::Passed,
+                setup_ms: 0.1,
+                call_ms: 0.4,
+                teardown_ms: 0.0,
+                total_ms: 0.5,
+                worker_id: "w0".to_owned(),
+                lane: pyrn_runner::ResourceLane::Hermetic,
+                fast_path: true,
+                attempts: 1,
+                longrepr: None,
+            },
+            pyrn_runner::TestRecord {
+                nodeid: "tests/test_demo.py::test_fail".to_owned(),
+                outcome: pyrn_runner::TestOutcome::Failed,
+                setup_ms: 0.1,
+                call_ms: 1.0,
+                teardown_ms: 0.1,
+                total_ms: 1.2,
+                worker_id: "w0".to_owned(),
+                lane: pyrn_runner::ResourceLane::Hermetic,
+                fast_path: false,
+                attempts: 1,
+                longrepr: Some(long_tb),
+            },
+            pyrn_runner::TestRecord {
+                nodeid: "tests/test_demo.py::test_skip".to_owned(),
+                outcome: pyrn_runner::TestOutcome::Skipped,
+                setup_ms: 0.1,
+                call_ms: 0.0,
+                teardown_ms: 0.0,
+                total_ms: 0.1,
+                worker_id: "w0".to_owned(),
+                lane: pyrn_runner::ResourceLane::Hermetic,
+                fast_path: false,
+                attempts: 1,
+                longrepr: None,
+            },
+            pyrn_runner::TestRecord {
+                nodeid: "tests/test_demo.py::test_xf".to_owned(),
+                outcome: pyrn_runner::TestOutcome::Xfailed,
+                setup_ms: 0.1,
+                call_ms: 0.2,
+                teardown_ms: 0.0,
+                total_ms: 0.3,
+                worker_id: "w0".to_owned(),
+                lane: pyrn_runner::ResourceLane::Hermetic,
+                fast_path: false,
+                attempts: 1,
+                longrepr: None,
+            },
+        ];
+
+        // Default auto + verbose=0 truncates early frames but keeps captured sections.
+        let mut out_auto = RichOutput::new(false, true);
+        out_auto.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Auto);
+        let auto_s = out_auto.finish();
+        assert!(!auto_s.contains("frame_line_01"));
+        assert!(auto_s.contains("earlier lines omitted"));
+        assert!(auto_s.contains("stdout-marker-line"));
+        assert!(auto_s.contains("log-marker-line"));
+        assert!(!auto_s.contains("tests/test_demo.py::test_pass PASSED"));
+
+        // `-v` prints per-test outcome lines.
+        let mut out_v = RichOutput::new(false, true);
+        out_v.render_run_report(&report, 0, 0, 20, 1, TracebackStyle::Auto);
+        let v_s = out_v.finish();
+        assert!(v_s.contains("tests/test_demo.py::test_pass PASSED"));
+        assert!(v_s.contains("tests/test_demo.py::test_fail FAILED"));
+        assert!(v_s.contains("tests/test_demo.py::test_skip SKIPPED"));
+        assert!(v_s.contains("tests/test_demo.py::test_xf XFAIL"));
+
+        // `-vv` upgrades `--tb=auto` to complete untruncated output.
+        let mut out_vv = RichOutput::new(false, true);
+        out_vv.render_run_report(&report, 0, 0, 20, 2, TracebackStyle::Auto);
+        let vv_s = out_vv.finish();
+        assert!(vv_s.contains("frame_line_01"));
+        assert!(vv_s.contains("stdout-marker-line"));
+        assert!(!vv_s.contains("earlier lines omitted"));
+
+        // `--tb=long` prints complete untruncated output even without `-vv`.
+        let mut out_long = RichOutput::new(false, true);
+        out_long.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Long);
+        let long_s = out_long.finish();
+        assert!(long_s.contains("frame_line_01"));
+        assert!(long_s.contains("log-marker-line"));
+
+        // `--tb=line` shows one-line summary without frame stack or captured sections.
+        let mut out_line = RichOutput::new(false, true);
+        out_line.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Line);
+        let line_s = out_line.finish();
+        assert!(line_s.contains("tests/test_demo.py:30: AssertionError"));
+        assert!(line_s.contains("assert 1 == 2"));
+        assert!(!line_s.contains("frame_line_25"));
+        assert!(!line_s.contains("stdout-marker-line"));
+
+        // `--tb=no` suppresses tracebacks and sections completely.
+        let mut out_no = RichOutput::new(false, true);
+        out_no.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::No);
+        let no_s = out_no.finish();
+        assert!(no_s.contains("[Failed] tests/test_demo.py::test_fail"));
+        assert!(!no_s.contains("AssertionError"));
+        assert!(!no_s.contains("stdout-marker-line"));
     }
 }
