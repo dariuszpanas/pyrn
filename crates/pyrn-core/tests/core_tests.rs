@@ -1222,3 +1222,60 @@ fn optional_bench_repo_git_replay_preserves_cochange_recall() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn ignore_paths_and_globs_filter_dependency_graph_and_plan() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        ".pyrn.toml",
+        b"testpaths = [\"tests\"]\nignore = [\"tests/vendor\"]\nignore_globs = [\"*_slow.py\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/app.py", b"def calc():\n    return 1\n".to_vec());
+    base.insert(
+        "tests/test_fast.py",
+        b"from src.app import calc\n\ndef test_fast():\n    assert calc() == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_other.py",
+        b"from src.app import calc\n\ndef test_other():\n    assert calc() == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/vendor/test_vendored.py",
+        b"from src.app import calc\n\ndef test_vendored():\n    assert calc() == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/sub/test_api_slow.py",
+        b"from src.app import calc\n\ndef test_slow():\n    assert calc() == 1\n".to_vec(),
+    );
+
+    let mut cand = base.clone();
+    cand.insert("src/app.py", b"def calc():\n    return 2\n".to_vec());
+
+    // `.pyrn.toml` ignores `tests/vendor` and `*_slow.py`.
+    let plan1 = plan_python_tests(Some(&base), &cand, None, &PlanOptions::default());
+    assert_eq!(
+        plan1.selected_files,
+        vec![
+            "tests/test_fast.py".to_owned(),
+            "tests/test_other.py".to_owned()
+        ]
+    );
+
+    // CLI/caller `extra_ignore` and `extra_ignore_globs` apply on top of `.pyrn.toml`.
+    let plan2 = plan_python_tests(
+        Some(&base),
+        &cand,
+        None,
+        &PlanOptions {
+            extra_ignore: vec!["tests/test_other.py".to_owned()],
+            ..PlanOptions::default()
+        },
+    );
+    assert_eq!(plan2.selected_files, vec!["tests/test_fast.py".to_owned()]);
+
+    let cfg = PyrnConfig::from_tree(&base);
+    assert!(cfg.is_ignored("tests/vendor/test_vendored.py"));
+    assert!(cfg.is_ignored("tests/sub/test_api_slow.py"));
+    assert!(!cfg.is_ignored("tests/test_fast.py"));
+}

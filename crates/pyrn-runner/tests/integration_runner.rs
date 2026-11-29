@@ -2373,3 +2373,238 @@ async fn last_failed_lfnf_and_failed_first_work_in_cold_and_daemon_modes() {
     assert!(matches!(stop, DaemonResponse::Stopped));
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn ignore_filters_and_collect_only_work_across_cold_daemon_and_tia() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon,
+        serve_daemon,
+    };
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let side_effect = cache_dir.path().join("must_not_run.txt");
+    let side_effect_py = side_effect.to_string_lossy().replace('\\', "/");
+
+    fs::create_dir_all(repo.path().join("pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("tests/vendor")).unwrap();
+    fs::create_dir_all(repo.path().join("tests/e2e")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join(".pyrn.toml"),
+        "ignore = [\"tests/vendor\"]\nignore_globs = [\"*_slow.py\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.path().join("pkg/math.py"),
+        "def dbl(x):\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_core.py"),
+        format!(
+            concat!(
+                "from pathlib import Path\n",
+                "import pytest\n",
+                "from pkg.math import dbl\n\n",
+                "SIDE = Path(r'{side}')\n\n",
+                "@pytest.mark.parametrize('x', [1, 2])\n",
+                "def test_dbl(x):\n",
+                "    SIDE.write_text('ran', encoding='utf-8')\n",
+                "    assert dbl(x) == x * 2\n",
+            ),
+            side = side_effect_py
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_extra.py"),
+        "from pkg.math import dbl\n\ndef test_extra():\n    assert dbl(3) == 6\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_api_slow.py"),
+        "def test_ignored_by_config_glob():\n    assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/vendor/test_vendored.py"),
+        "def test_ignored_by_config_dir():\n    assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/e2e/test_browser.py"),
+        "def test_ignored_by_cli_flag():\n    assert False\n",
+    )
+    .unwrap();
+
+    // 1. Cold `--collect-only` with CLI `--ignore tests/e2e` and `--ignore-glob test_extra.py`:
+    //    collects exact parametrized nodeids from test_core.py WITHOUT running any test body!
+    let co_cold = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        ignore: vec!["tests/e2e".to_owned()],
+        ignore_globs: vec!["test_extra.py".to_owned()],
+        collect_only: true,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold --collect-only");
+    assert_eq!(co_cold.exit_code, 0, "{co_cold:?}");
+    assert!(
+        !side_effect.exists(),
+        "--collect-only must NOT execute any test bodies!"
+    );
+    assert!(co_cold.results.is_empty());
+    assert_eq!(co_cold.total_collected, 2);
+    assert_eq!(
+        co_cold.collected_nodeids,
+        vec![
+            "tests/test_core.py::test_dbl[1]".to_owned(),
+            "tests/test_core.py::test_dbl[2]".to_owned(),
+        ]
+    );
+
+    // 2. Unified `--tia --cache` honors BOTH `.pyrn.toml` ignores and CLI `--ignore`.
+    let unified = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            targets: vec!["tests".to_owned()],
+            ignore: vec!["tests/e2e".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        tia: true,
+        cache: true,
+        changed_files: vec!["pkg/math.py".to_owned()],
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("unified tia+cache with ignores");
+    assert_eq!(unified.report.exit_code, 0, "{:?}", unified.report);
+    let mut ran_ids: Vec<String> = unified
+        .report
+        .results
+        .iter()
+        .map(|r| r.nodeid.clone())
+        .collect();
+    ran_ids.sort();
+    assert_eq!(
+        ran_ids,
+        vec![
+            "tests/test_core.py::test_dbl[1]".to_owned(),
+            "tests/test_core.py::test_dbl[2]".to_owned(),
+            "tests/test_extra.py::test_extra".to_owned(),
+        ]
+    );
+    assert!(side_effect.exists());
+    let _ = fs::remove_file(&side_effect);
+
+    // 3. Warm `--daemon` mode: `--collect-only` + `--ignore` collects without running, then normal run executes.
+    let daemon_cache = tempfile::tempdir().expect("daemon cache");
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+    let mut ready = false;
+    for _ in 0..60 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) = daemon_status(
+            repo.path(),
+            &python,
+            SlotRole::Agent,
+            Some(daemon_cache.path()),
+        )
+        .await
+            && workers_total == 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    let d_co = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        ignore: vec!["tests/e2e".to_owned()],
+        collect_only: true,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon --collect-only");
+    assert_eq!(d_co.exit_code, 0, "{d_co:?}");
+    assert!(
+        !side_effect.exists(),
+        "daemon --collect-only must NOT execute any test bodies!"
+    );
+    assert_eq!(
+        d_co.collected_nodeids,
+        vec![
+            "tests/test_core.py::test_dbl[1]".to_owned(),
+            "tests/test_core.py::test_dbl[2]".to_owned(),
+            "tests/test_extra.py::test_extra".to_owned(),
+        ]
+    );
+
+    // Follow-up real execution on the same warm daemon works cleanly.
+    let d_run = execute_via_daemon(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        ignore: vec!["tests/e2e".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run after collect-only");
+    assert_eq!(d_run.exit_code, 0);
+    assert_eq!(d_run.passed, 3);
+    assert!(side_effect.exists());
+
+    let stop = daemon_stop(
+        repo.path(),
+        &python,
+        SlotRole::Agent,
+        Some(daemon_cache.path()),
+    )
+    .await
+    .expect("daemon stop");
+    assert!(matches!(stop, DaemonResponse::Stopped));
+    let _ = server_handle.await;
+}

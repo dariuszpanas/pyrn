@@ -24,7 +24,7 @@ use pyrn_runner::{
     CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, TimingHistory,
     UnifiedRunOptions, build_compact_receipt, clean_canonical_path, collect_doctor_report,
     compute_migrations_hash, daemon_status, daemon_stop, emit_metrics_kv, execute_unified_run,
-    format_metrics_kv, serve_daemon,
+    format_metrics_kv, normalize_ignore_entries, serve_daemon,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -214,6 +214,18 @@ struct RunArgs {
     #[arg(short = 'k', long = "keyword")]
     keyword: Option<String>,
 
+    /// Exclude a test file or directory from discovery and TIA (repeatable).
+    #[arg(long = "ignore")]
+    ignore: Vec<String>,
+
+    /// Exclude test paths matching a glob pattern from discovery and TIA (repeatable).
+    #[arg(long = "ignore-glob")]
+    ignore_glob: Vec<String>,
+
+    /// Collect matching tests inside pytest workers without executing any test bodies.
+    #[arg(long = "collect-only", alias = "co")]
+    collect_only: bool,
+
     /// Explicit pytest config file (`-c`).
     #[arg(short = 'c', long = "config-file")]
     config_file: Option<PathBuf>,
@@ -304,6 +316,14 @@ struct PlanArgs {
     /// Optional dynamic trace JSON file to include runtime asset/import/env edges.
     #[arg(long)]
     trace_in: Option<PathBuf>,
+
+    /// Exclude a test file or directory from planning (repeatable).
+    #[arg(long = "ignore")]
+    ignore: Vec<String>,
+
+    /// Exclude test paths matching a glob pattern from planning (repeatable).
+    #[arg(long = "ignore-glob")]
+    ignore_glob: Vec<String>,
 
     /// Emit structured JSON plan to stdout.
     #[arg(long)]
@@ -721,6 +741,9 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             last_failed: args.last_failed,
             last_failed_no_failures: args.lfnf.into(),
             failed_first: args.failed_first,
+            ignore: args.ignore,
+            ignore_globs: args.ignore_glob,
+            collect_only: args.collect_only,
             fast_path: !args.no_fast_path,
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
@@ -759,7 +782,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     }
 
     if args.json {
-        let envelope = json!({
+        let mut envelope = json!({
             "schema_version": "pyrn.v1",
             "command": "run",
             "ok": outcome.report.exit_code == 0,
@@ -771,17 +794,30 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             "metrics_kv": format_metrics_kv(&outcome.report, &args.metrics_prefix),
             "impact": outcome.impact,
         });
+        if args.collect_only
+            && let Some(obj) = envelope.as_object_mut()
+        {
+            obj.insert("collect_only".to_owned(), json!(true));
+            obj.insert(
+                "collected_nodeids".to_owned(),
+                json!(outcome.report.collected_nodeids),
+            );
+        }
         println!("{}", serde_json::to_string_pretty(&envelope)?);
     } else if !args.ndjson {
         let mut out = RichOutput::new(false, plain);
-        out.render_run_report(
-            &outcome.report,
-            outcome.cache_seeded,
-            args.top_slow,
-            args.show_failures,
-            args.verbose,
-            args.tb,
-        );
+        if args.collect_only {
+            out.render_collect_only(&outcome.report);
+        } else {
+            out.render_run_report(
+                &outcome.report,
+                outcome.cache_seeded,
+                args.top_slow,
+                args.show_failures,
+                args.verbose,
+                args.tb,
+            );
+        }
         print!("{}", out.finish());
     }
 
@@ -831,6 +867,8 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         role,
         env_values: collect_env_map(),
         explicit_changed,
+        extra_ignore: normalize_ignore_entries(&project_root, &args.ignore),
+        extra_ignore_globs: args.ignore_glob,
         ..PlanOptions::default()
     };
     if let Ok(dsm) = std::env::var("DJANGO_SETTINGS_MODULE")
@@ -1165,6 +1203,8 @@ fn cmd_config(args: ConfigArgs, plain: bool) -> Result<i32> {
                 "# pyrn configuration — https://dariuszpanas.github.io/pyrn/configuration.html\n\
 testpaths = [{testpaths_toml}]\n\
 python_files = [\"test_*.py\", \"*_test.py\"]\n\
+ignore = []\n\
+ignore_globs = []\n\
 \n\
 [tia]\n\
 symbol_level_tia = true\n\
@@ -1643,6 +1683,8 @@ mod tests {
                 tier: "strict".to_owned(),
                 role: "verify".to_owned(),
                 trace_in: None,
+                ignore: Vec::new(),
+                ignore_glob: Vec::new(),
                 json: false,
                 metrics_kv: true,
                 metrics_prefix: "CUSTOM_METRIC".to_owned(),
@@ -1850,6 +1892,46 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let cli_co = Cli::try_parse_from([
+            "pyrn",
+            "run",
+            "--co",
+            "--ignore",
+            "tests/vendor",
+            "--ignore-glob",
+            "*_slow.py",
+        ])
+        .expect("parse --co --ignore --ignore-glob");
+        match cli_co.command {
+            Commands::Run(r) => {
+                assert!(r.collect_only);
+                assert_eq!(r.ignore, vec!["tests/vendor"]);
+                assert_eq!(r.ignore_glob, vec!["*_slow.py"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mut co_report = pyrn_runner::empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "test",
+            8,
+            1,
+        );
+        co_report.total_collected = 2;
+        co_report.collected_nodeids = vec![
+            "tests/test_a.py::test_one".to_owned(),
+            "tests/test_a.py::test_two[p1]".to_owned(),
+        ];
+        let mut co_out = RichOutput::new(false, true);
+        co_out.render_collect_only(&co_report);
+        let co_s = co_out.finish();
+        assert!(co_s.contains("tests/test_a.py::test_one"));
+        assert!(co_s.contains("tests/test_a.py::test_two[p1]"));
+        assert!(co_s.contains("2 test(s)"));
 
         let mut long_tb = String::new();
         for i in 1..=25 {

@@ -47,6 +47,10 @@ pub struct PyrnConfig {
     pub source_roots: Vec<String>,
     /// Opt-in project autouse fixtures verified to be pure/DB-conditional guards (zero hardcoding in engine!).
     pub pure_autouse_guards: Vec<String>,
+    /// Repository-relative paths (files or directories) excluded from test discovery and TIA.
+    pub ignore: Vec<String>,
+    /// Glob patterns excluded from test discovery and TIA (e.g. `*_slow.py`, `tests/e2e/*`).
+    pub ignore_globs: Vec<String>,
     /// Optional hard cap on worker count (`[runner].max_workers` or top-level `max_workers`).
     pub max_workers: Option<usize>,
     /// Estimated per-worker memory budget in MiB for container OOM protection (default 300 MiB).
@@ -72,6 +76,8 @@ impl Default for PyrnConfig {
             python_functions: vec!["test_*".to_string()],
             source_roots: Vec::new(),
             pure_autouse_guards: Vec::new(),
+            ignore: Vec::new(),
+            ignore_globs: Vec::new(),
             max_workers: None,
             worker_mem_mb: None,
             env_allowlist_prefixes: vec!["DJANGO_".to_string(), "RAY_".to_string()],
@@ -96,6 +102,10 @@ struct PyrnTomlFile {
     #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
     #[serde(default)]
+    ignore: Option<Vec<String>>,
+    #[serde(default)]
+    ignore_globs: Option<Vec<String>>,
+    #[serde(default)]
     max_workers: Option<usize>,
     #[serde(default)]
     worker_mem_mb: Option<u64>,
@@ -119,6 +129,10 @@ struct PyrnTomlFile {
 struct PyrnRunnerSection {
     #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
+    #[serde(default)]
+    ignore: Option<Vec<String>>,
+    #[serde(default)]
+    ignore_globs: Option<Vec<String>>,
     #[serde(default)]
     max_workers: Option<usize>,
     #[serde(default)]
@@ -253,6 +267,12 @@ impl PyrnConfig {
         if let Some(v) = parsed.pure_autouse_guards {
             self.pure_autouse_guards = v;
         }
+        if let Some(v) = parsed.ignore {
+            self.ignore = v;
+        }
+        if let Some(v) = parsed.ignore_globs {
+            self.ignore_globs = v;
+        }
         if let Some(v) = parsed.max_workers {
             self.max_workers = Some(v);
         }
@@ -277,6 +297,12 @@ impl PyrnConfig {
         if let Some(runner) = parsed.runner {
             if let Some(v) = runner.pure_autouse_guards {
                 self.pure_autouse_guards = v;
+            }
+            if let Some(v) = runner.ignore {
+                self.ignore = v;
+            }
+            if let Some(v) = runner.ignore_globs {
+                self.ignore_globs = v;
             }
             if let Some(v) = runner.max_workers {
                 self.max_workers = Some(v);
@@ -328,6 +354,76 @@ impl PyrnConfig {
             .iter()
             .any(|pat| simple_glob_match(pat, fn_name))
     }
+
+    /// Append CLI or caller-supplied ignore paths and glob patterns without duplicates.
+    pub fn extend_ignores(&mut self, ignore: &[String], ignore_globs: &[String]) {
+        for raw in ignore {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !self.ignore.iter().any(|x| x == trimmed) {
+                self.ignore.push(trimmed.to_owned());
+            }
+        }
+        for raw in ignore_globs {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !self.ignore_globs.iter().any(|x| x == trimmed) {
+                self.ignore_globs.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    /// Return `true` if `rel_path` matches any configured `ignore` path/directory or `ignore_globs` pattern.
+    #[must_use]
+    pub fn is_ignored(&self, rel_path: &str) -> bool {
+        if self.ignore.is_empty() && self.ignore_globs.is_empty() {
+            return false;
+        }
+        let norm = normalize_ignore_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        for raw in &self.ignore {
+            let ign = normalize_ignore_path(raw);
+            if ign.is_empty() {
+                continue;
+            }
+            if norm == ign || norm.starts_with(&format!("{ign}/")) {
+                return true;
+            }
+        }
+        let fname = norm.rsplit('/').next().unwrap_or(&norm);
+        for raw in &self.ignore_globs {
+            let glob = normalize_ignore_path(raw);
+            if glob.is_empty() {
+                continue;
+            }
+            if simple_glob_match(&glob, &norm) {
+                return true;
+            }
+            if let Some(rest) = glob.strip_prefix("**/")
+                && simple_glob_match(rest, &norm)
+            {
+                return true;
+            }
+            if !glob.contains('/')
+                && (simple_glob_match(&glob, fname)
+                    || norm.split('/').any(|seg| simple_glob_match(&glob, seg)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn normalize_ignore_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_owned();
+    }
+    while s.ends_with('/') && s.len() > 1 {
+        s.pop();
+    }
+    if s == "." { String::new() } else { s }
 }
 
 fn extract_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {

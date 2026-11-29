@@ -69,6 +69,32 @@ pub fn to_rel_posix(project_root: &Path, abs_path: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
+/// Normalize CLI/caller `--ignore` paths relative to `project_root` (preserving relative POSIX
+/// paths and resolving absolute paths inside `project_root` to repository-relative POSIX strings).
+#[must_use]
+pub fn normalize_ignore_entries(project_root: &Path, raw_ignores: &[String]) -> Vec<String> {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    raw_ignores
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                let canon =
+                    clean_canonical_path(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                Some(to_rel_posix(&root_canon, &canon))
+            } else {
+                Some(normalize_rel_path(trimmed))
+            }
+        })
+        .collect()
+}
+
 /// Resolved representation of CLI/runner target specifications (`file`, `dir`, or `file::nodeid`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedTargets {
@@ -417,20 +443,36 @@ pub fn discover_test_files_with_targets(
         if full.is_file() {
             let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
             let rel = to_rel_posix(&root_canon, &canon);
-            if canon.extension().and_then(|e| e.to_str()) == Some("py") {
+            if canon.extension().and_then(|e| e.to_str()) == Some("py") && !config.is_ignored(&rel)
+            {
                 seen.insert(rel, canon);
             }
             continue;
         }
         if full.is_dir() {
+            let dir_rel = to_rel_posix(&root_canon, &full);
+            if !dir_rel.is_empty() && config.is_ignored(&dir_rel) {
+                continue;
+            }
             for entry in WalkDir::new(&full)
                 .into_iter()
-                .filter_entry(|e| !is_ignored_dir(e.file_name().to_str().unwrap_or("")))
+                .filter_entry(|e| {
+                    if is_ignored_dir(e.file_name().to_str().unwrap_or("")) {
+                        return false;
+                    }
+                    if e.depth() > 0 && e.file_type().is_dir() {
+                        let rel = to_rel_posix(&root_canon, e.path());
+                        if config.is_ignored(&rel) {
+                            return false;
+                        }
+                    }
+                    true
+                })
                 .flatten()
             {
                 if entry.file_type().is_file() {
                     let rel = to_rel_posix(&root_canon, entry.path());
-                    if config.matches_test_filename(&rel) {
+                    if config.matches_test_filename(&rel) && !config.is_ignored(&rel) {
                         seen.insert(rel, entry.path().to_path_buf());
                     }
                 }

@@ -76,6 +76,9 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `markers` | `""` | Pytest marker expression (`-m`) for `run`. |
 | `keyword` | `""` | Pytest keyword expression (`-k`) for `run`. |
 | `config-file` | `""` | Explicit pytest configuration file (`-c`) for `run`. |
+| `ignore` | `""` | Newline-separated test paths or directories to ignore (`--ignore`) for `run` and `plan`. |
+| `ignore-glob` | `""` | Newline-separated glob patterns to ignore (`--ignore-glob`) for `run` and `plan`. |
+| `collect-only` | `"false"` | Collect matching tests inside workers without executing test bodies (`--collect-only`). |
 | `targets` | `""` | Space- or newline-separated test files or directories for `run`. |
 | `cov-sysmon` | `"false"` | Enable built-in Python 3.12+ `COVERAGE_CORE=sysmon` capture and shard merge. |
 | `cov-out` | `""` | Destination path for merged `--cov-sysmon` `.coverage` file. |

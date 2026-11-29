@@ -11,16 +11,16 @@
 
 use crate::discovery::{
     RepoFingerprint, compute_migrations_hash, diff_changed_test_files,
-    discover_test_files_with_targets, merge_explicit_allowlists, resolve_targets,
-    scan_repo_fingerprint,
+    discover_test_files_with_targets, merge_explicit_allowlists, normalize_ignore_entries,
+    resolve_targets, scan_repo_fingerprint,
 };
 use crate::isolation::{
     CacheLayout, generate_auth_token, has_non_empty_cov_filters, merge_coverage_shards_with_config,
     resolve_cov_config, short_sandbox_root, validate_cov_filters,
 };
 use crate::protocol::{
-    ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, LastFailedNoFailures,
-    ResourceLane, RunReport, SlotRole, WorkerCommand, WorkerEvent,
+    ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, IgnoreFilterOptions,
+    LastFailedNoFailures, ResourceLane, RunReport, SlotRole, WorkerCommand, WorkerEvent,
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{AffinityWorkQueue, LastFailedStore, TimingHistory};
@@ -262,6 +262,8 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 last_failed,
                 last_failed_no_failures,
                 failed_first,
+                ignore_filters,
+                collect_only,
             } => {
                 if auth_token != rpc_token {
                     let _ = write_daemon_resp(
@@ -280,6 +282,10 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     cov_omit,
                     cov_config,
                 } = *cov_filters;
+                let IgnoreFilterOptions {
+                    ignore,
+                    ignore_globs,
+                } = *ignore_filters;
 
                 if let Err(err) = validate_cov_filters(&cov_source, &cov_include) {
                     let _ = write_daemon_resp(
@@ -355,11 +361,14 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     }
                 }
 
+                let mut effective_pyrn_cfg = pyrn_cfg.clone();
+                let norm_ignores = normalize_ignore_entries(&cfg.project_root, &ignore);
+                effective_pyrn_cfg.extend_ignores(&norm_ignores, &ignore_globs);
                 let (discovered_files, resolved_targets) = match discover_test_files_with_targets(
                     &cfg.project_root,
                     &paths,
                     markers.as_deref(),
-                    &pyrn_cfg,
+                    &effective_pyrn_cfg,
                 ) {
                     Ok(res) => res,
                     Err(err) => {
@@ -492,6 +501,9 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     last_failed,
                     last_failed_no_failures,
                     failed_first,
+                    ignore,
+                    ignore_globs,
+                    collect_only,
                     fast_path,
                     shard_heavy,
                     sqlite_template: cfg.sqlite_template,
@@ -553,18 +565,20 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 }
 
                 report.wall_ms = t_run.elapsed().as_millis() as u64;
-                history.update_and_save(&cache.timings_path, &report.results);
-                let ran_partial_subset = !run_cfg.targets.is_empty()
-                    || run_cfg.markers.is_some()
-                    || run_cfg.keyword.is_some()
-                    || run_cfg.last_failed
-                    || run_cfg.maxfail.is_some_and(|n| n > 0)
-                    || run_cfg.explicit_nodeids_by_file.is_some()
-                    || exclude_nodeids_by_file
-                        .as_deref()
-                        .is_some_and(|m| !m.is_empty());
-                last_failed_store.update_from_results(&report.results, ran_partial_subset);
-                last_failed_store.save(&cache.last_failed_path);
+                if !collect_only {
+                    history.update_and_save(&cache.timings_path, &report.results);
+                    let ran_partial_subset = !run_cfg.targets.is_empty()
+                        || run_cfg.markers.is_some()
+                        || run_cfg.keyword.is_some()
+                        || run_cfg.last_failed
+                        || run_cfg.maxfail.is_some_and(|n| n > 0)
+                        || run_cfg.explicit_nodeids_by_file.is_some()
+                        || exclude_nodeids_by_file
+                            .as_deref()
+                            .is_some_and(|m| !m.is_empty());
+                    last_failed_store.update_from_results(&report.results, ran_partial_subset);
+                    last_failed_store.save(&cache.last_failed_path);
+                }
                 runs_served += 1;
 
                 let _ = write_daemon_resp(
@@ -764,6 +778,11 @@ pub async fn execute_via_daemon_with_exclusions(
         last_failed: cfg.last_failed,
         last_failed_no_failures: cfg.last_failed_no_failures,
         failed_first: cfg.failed_first,
+        ignore_filters: Box::new(IgnoreFilterOptions {
+            ignore: cfg.ignore.clone(),
+            ignore_globs: cfg.ignore_globs.clone(),
+        }),
+        collect_only: cfg.collect_only,
     })
     .await?;
 
