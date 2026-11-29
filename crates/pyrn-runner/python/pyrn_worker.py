@@ -1587,6 +1587,7 @@ def main() -> int:
 
             total_items = len(items)
             unit_failures = 0
+            capture_disabled = getattr(py_config.option, "capture", None) == "no"
             try:
                 for idx, item in enumerate(items):
                     chan.send(
@@ -1599,7 +1600,7 @@ def main() -> int:
 
                     eligible, cleanup_funcs = (
                         _check_fast_path(item, module_safe_cache, pure_autouse_guards)
-                        if fast_path_enabled
+                        if (fast_path_enabled and not capture_disabled)
                         else (False, [])
                     )
 

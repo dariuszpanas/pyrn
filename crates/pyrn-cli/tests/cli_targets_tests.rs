@@ -688,3 +688,206 @@ fn cli_cov_alias_no_cov_append_report_none_and_coverage_file_env() {
     assert_eq!(nocov.status.code(), Some(0), "{nocov:?}");
     assert!(!nocov_path.exists());
 }
+
+#[test]
+fn cli_interspersed_flags_quiet_durations_warnings_override_ini_and_live_stdout() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping CLI ergonomics test: no Python with pytest found");
+        return;
+    };
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_ergonomics.py"),
+        concat!(
+            "import warnings\n\n",
+            "def test_live_print():\n",
+            "    print('PYRN_LIVE_STDOUT_SENTINEL')\n",
+            "    assert True\n\n",
+            "def test_emits_warning():\n",
+            "    warnings.warn('probe warning', UserWarning)\n",
+            "    assert True\n",
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+
+    // 1. Flags AFTER targets (`-v`, `-n 1`, `-k`) work natively!
+    let after_targets = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "tests/test_ergonomics.py",
+            "-k",
+            "test_live_print",
+            "-v",
+            "-n",
+            "1",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+        ])
+        .output()
+        .expect("flags after targets");
+    assert_eq!(after_targets.status.code(), Some(0), "{after_targets:?}");
+    let out_after = String::from_utf8_lossy(&after_targets.stdout);
+    assert!(
+        out_after.contains("tests/test_ergonomics.py::test_live_print PASSED"),
+        "expected -v line when -v follows target:\n{out_after}"
+    );
+    assert!(
+        out_after.contains("Diagnostics"),
+        "default run should show Diagnostics panel:\n{out_after}"
+    );
+
+    // 2. `-q` suppresses Diagnostics panel; `-q --durations=1` re-enables Diagnostics cleanly.
+    let quiet_run = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "tests/test_ergonomics.py",
+            "-q",
+            "-n",
+            "1",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+        ])
+        .output()
+        .expect("quiet run");
+    assert_eq!(quiet_run.status.code(), Some(0), "{quiet_run:?}");
+    let out_quiet = String::from_utf8_lossy(&quiet_run.stdout);
+    assert!(
+        !out_quiet.contains("Diagnostics"),
+        "expected -q to suppress Diagnostics panel:\n{out_quiet}"
+    );
+
+    let quiet_dur = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "tests/test_ergonomics.py",
+            "-q",
+            "--durations=1",
+            "-n",
+            "1",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+        ])
+        .output()
+        .expect("quiet durations");
+    assert_eq!(quiet_dur.status.code(), Some(0), "{quiet_dur:?}");
+    assert!(String::from_utf8_lossy(&quiet_dur.stdout).contains("Diagnostics"));
+
+    // 3. `-s` streams live stdout from passing tests in human mode, while `--json` remains valid JSON.
+    let live_s = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "tests/test_ergonomics.py::test_live_print",
+            "-s",
+            "-q",
+            "-n",
+            "1",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+        ])
+        .output()
+        .expect("-s human run");
+    assert_eq!(live_s.status.code(), Some(0), "{live_s:?}");
+    let out_live = String::from_utf8_lossy(&live_s.stdout);
+    assert!(
+        out_live.contains("PYRN_LIVE_STDOUT_SENTINEL"),
+        "expected -s to stream passing test stdout:\n{out_live}"
+    );
+
+    let live_json = Command::new(bin)
+        .args([
+            "run",
+            "tests/test_ergonomics.py::test_live_print",
+            "-s",
+            "--json",
+            "-n",
+            "1",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+        ])
+        .output()
+        .expect("-s json run");
+    assert_eq!(live_json.status.code(), Some(0), "{live_json:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&live_json.stdout).expect("-s --json must remain valid JSON");
+    assert_eq!(parsed["ok"], serde_json::json!(true));
+
+    // 4. `-W error` and `-o filterwarnings=error` both escalate warnings to test failures.
+    let warn_w = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "tests/test_ergonomics.py::test_emits_warning",
+            "-W",
+            "error::UserWarning",
+            "-q",
+            "-n",
+            "1",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+        ])
+        .output()
+        .expect("-W error");
+    assert_eq!(warn_w.status.code(), Some(1), "{warn_w:?}");
+
+    let warn_o = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "tests/test_ergonomics.py::test_emits_warning",
+            "-o",
+            "filterwarnings=error::UserWarning",
+            "-q",
+            "-n",
+            "1",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+        ])
+        .output()
+        .expect("-o filterwarnings");
+    assert_eq!(warn_o.status.code(), Some(1), "{warn_o:?}");
+}

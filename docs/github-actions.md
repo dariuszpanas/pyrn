@@ -111,6 +111,10 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `plain` | `"false"` | Disable ANSI colors and Unicode box borders (`--plain`). |
 | `tb` | `""` | Failure traceback format for `run`: `auto`, `short`, `long`, `full`, `line`, or `no`. |
 | `verbose` | `""` | Output verbosity for `run`: `0`/`false` (default), `1`/`true` (`-v`), or `2` (`-vv`). |
+| `quiet` | `"false"` | Decrease output verbosity and suppress the `Diagnostics` panel (`-q` / `--quiet`). |
+| `no-capture` | `"false"` | Disable pytest capture and stream live worker stdout (`-s` / `--no-capture`). |
+| `override-ini` | `""` | Newline-separated pytest ini overrides forwarded as `-o KEY=VAL`. |
+| `top-slow` | `""` | Number of slowest tests/files shown in diagnostics (`--top-slow` / `--durations`; `0` disables). |
 | `extra-args` | `""` | Whitespace-separated extra pytest arguments forwarded after `--`. |
 | `version` | `"0.2.3"` | Verified release version of `pyrn` to install. |
 | `step-summary` | `"true"` | Append a structured Markdown summary table to `$GITHUB_STEP_SUMMARY`. |
