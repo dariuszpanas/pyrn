@@ -39,7 +39,9 @@ pub use discovery::{
     intersect_nodeid_selectors, merge_explicit_allowlists, nodeid_matches_selector,
     normalize_ignore_entries, resolve_targets, scan_repo_fingerprint, to_rel_posix,
 };
-pub use env_fp::{InterpreterEnvFingerprint, compute_interpreter_env_fingerprint};
+pub use env_fp::{
+    InterpreterEnvFingerprint, compute_interpreter_env_fingerprint, resolve_python_exe_for_project,
+};
 pub use isolation::{
     CacheLayout, CoverageReportKind, CoverageReportOutcome, EMBEDDED_TRACE_PLUGIN_PY,
     EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path, generate_auth_token,
@@ -415,28 +417,23 @@ pub async fn execute_unified_run_with_env(
     // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
     // CAS reads and seeding) when the interpreter environment or explicit config cannot be
     // fingerprinted soundly.
-    let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs(
-        &project_root,
-        run_cfg.config_file.as_deref(),
-        &run_cfg.extra_pytest_args,
-    );
-    let interp_env_fp_opt = if opts.cache && !run_cfg.collect_only && config_file_fp_valid {
-        compute_interpreter_env_fingerprint(
+    let runtime_fp_opt = if opts.cache && !run_cfg.collect_only {
+        compute_runtime_env_fingerprint(
             &project_root,
             &run_cfg.python_exe,
+            run_cfg.config_file.as_deref(),
+            &run_cfg.extra_pytest_args,
             &effective_interp_env,
         )
     } else {
         None
     };
-    let cas_env_fp_opt = interp_env_fp_opt.as_ref().map(|interp_fp| {
+    let cas_env_fp_opt = runtime_fp_opt.as_ref().map(|(_, runtime_fp)| {
         compute_cas_env_fingerprint(
             &graph.env_fingerprint,
-            &interp_fp.fingerprint,
+            runtime_fp,
             run_cfg.markers.as_deref(),
             run_cfg.keyword.as_deref(),
-            config_file_hash.as_deref(),
-            &run_cfg.extra_pytest_args,
         )
     });
 
@@ -626,6 +623,13 @@ pub async fn execute_unified_run_with_env(
         rep
     } else {
         let mut exec_cfg = run_cfg.clone();
+        // On cold runs, pass the exact resolved absolute interpreter path that was fingerprinted
+        // so execution and fingerprinting can never resolve different relative interpreters.
+        if !opts.daemon
+            && let Some((ref interp_fp, _)) = runtime_fp_opt
+        {
+            exec_cfg.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
+        }
         exec_cfg.targets = files_to_run
             .iter()
             .flat_map(
@@ -680,12 +684,27 @@ pub async fn execute_unified_run_with_env(
     };
 
     // 5. Seed ONLY verified all-passing, non-tainted base nodeid families back into CasTestCache!
+    // In `--daemon` mode, verify the daemon pool's runtime env fingerprint and observed worker
+    // env vars match the client's fingerprint so stale/mismatched warm workers never poison CAS.
     let mut cache_seeded = 0usize;
-    if let (Some(cas), Some(cas_env_fp), Some(interp_fp)) = (
+    let daemon_env_matches = if opts.daemon {
+        runtime_fp_opt.as_ref().is_some_and(|(_, client_rt_fp)| {
+            report.daemon_runtime_env_fp.as_deref() == Some(client_rt_fp.as_str())
+                && report.traces.iter().all(|tr| {
+                    tr.env_vars_read
+                        .iter()
+                        .all(|(k, observed)| env_fp::env_get(&env_map, k) == observed.as_deref())
+                })
+        })
+    } else {
+        true
+    };
+    if let (Some(cas), Some(cas_env_fp), Some((_, client_rt_fp))) = (
         cas_opt.as_mut(),
         cas_env_fp_opt.as_deref(),
-        interp_env_fp_opt.as_ref(),
-    ) && !report.results.is_empty()
+        runtime_fp_opt.as_ref(),
+    ) && daemon_env_matches
+        && !report.results.is_empty()
     {
         let mut dynamic_taint_by_base: BTreeSet<String> = BTreeSet::new();
         for tr in &report.traces {
@@ -828,11 +847,9 @@ pub async fn execute_unified_run_with_env(
 
                     let tier_cas_env_fp = compute_cas_env_fingerprint(
                         &tier_graph.env_fingerprint,
-                        &interp_fp.fingerprint,
+                        client_rt_fp,
                         run_cfg.markers.as_deref(),
                         run_cfg.keyword.as_deref(),
-                        config_file_hash.as_deref(),
-                        &run_cfg.extra_pytest_args,
                     );
                     let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_graph
                         .compute_all_cache_keys(&env_map, lower_tier)
@@ -926,7 +943,7 @@ fn reverse_reachable_from_changes(
     visited
 }
 
-fn collect_normalized_env() -> BTreeMap<String, String> {
+pub(crate) fn collect_normalized_env() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (k, v) in std::env::vars() {
         #[cfg(windows)]
@@ -1072,13 +1089,46 @@ fn hash_explicit_pytest_configs(
     (true, Some(hasher.finalize().to_hex().to_string()))
 }
 
+pub(crate) fn compute_runtime_env_fingerprint(
+    project_root: &Path,
+    python_exe: &str,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_map: &BTreeMap<String, String>,
+) -> Option<(InterpreterEnvFingerprint, String)> {
+    let (config_file_fp_valid, config_file_hash) =
+        hash_explicit_pytest_configs(project_root, config_file, extra_pytest_args);
+    if !config_file_fp_valid {
+        return None;
+    }
+    let interp_fp = compute_interpreter_env_fingerprint(project_root, python_exe, env_map)?;
+    let mut h = blake3::Hasher::new();
+    let write_lp = |hasher: &mut blake3::Hasher, data: &[u8]| {
+        hasher.update(&(data.len() as u64).to_le_bytes());
+        hasher.update(data);
+    };
+    write_lp(&mut h, b"pyrn.runtime-env.v1");
+    write_lp(&mut h, interp_fp.fingerprint.as_bytes());
+    match config_file_hash.as_deref() {
+        Some(ch) => {
+            write_lp(&mut h, b"cfg:set");
+            write_lp(&mut h, ch.as_bytes());
+        }
+        None => write_lp(&mut h, b"cfg:none"),
+    }
+    h.update(&(extra_pytest_args.len() as u64).to_le_bytes());
+    for arg in extra_pytest_args {
+        write_lp(&mut h, arg.as_bytes());
+    }
+    let rt_fp = h.finalize().to_hex().to_string();
+    Some((interp_fp, rt_fp))
+}
+
 fn compute_cas_env_fingerprint(
     base_env_fp: &str,
-    interp_env_fp: &str,
+    runtime_env_fp: &str,
     markers: Option<&str>,
     keyword: Option<&str>,
-    config_file_hash: Option<&str>,
-    extra_pytest_args: &[String],
 ) -> String {
     let mut h = blake3::Hasher::new();
     let write_lp = |hasher: &mut blake3::Hasher, data: &[u8]| {
@@ -1087,7 +1137,7 @@ fn compute_cas_env_fingerprint(
     };
     write_lp(&mut h, b"pyrn.cas-env.v2");
     write_lp(&mut h, base_env_fp.as_bytes());
-    write_lp(&mut h, interp_env_fp.as_bytes());
+    write_lp(&mut h, runtime_env_fp.as_bytes());
     match markers {
         Some(m) => {
             write_lp(&mut h, b"m:set");
@@ -1101,17 +1151,6 @@ fn compute_cas_env_fingerprint(
             write_lp(&mut h, k.as_bytes());
         }
         None => write_lp(&mut h, b"k:none"),
-    }
-    match config_file_hash {
-        Some(ch) => {
-            write_lp(&mut h, b"cfg:set");
-            write_lp(&mut h, ch.as_bytes());
-        }
-        None => write_lp(&mut h, b"cfg:none"),
-    }
-    h.update(&(extra_pytest_args.len() as u64).to_le_bytes());
-    for arg in extra_pytest_args {
-        write_lp(&mut h, arg.as_bytes());
     }
     h.finalize().to_hex().to_string()
 }

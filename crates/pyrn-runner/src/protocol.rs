@@ -242,6 +242,10 @@ pub struct RunReport {
     pub collected_nodeids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<DynamicTestTrace>,
+    /// Runtime interpreter + site-packages + explicit pytest config fingerprint observed by the
+    /// daemon pool that executed this run (used to verify `--daemon --cache` seeding parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_runtime_env_fp: Option<String>,
 }
 
 /// Client -> Warm Daemon RPC requests.

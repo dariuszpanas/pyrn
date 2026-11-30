@@ -5,17 +5,15 @@
 //! - **Zero subprocesses**: Pure filesystem inspection so cached runs pay no Python startup tax.
 //! - **Portable across worktrees & runners**: Never hashes raw `python_exe` paths, `pyvenv.cfg`
 //!   `home`/`prompt`/`base-prefix`/`command` paths, `PYTHONUSERBASE` paths, or local `<PROJECT_ROOT>`
-//!   / `<VENV_ROOT>` path prefixes inside `.pth`, `.egg-link`, `_editable_*.py`, or `direct_url.json`.
-//! - **Venv symlink safe**: Resolves `python_exe` without dereferencing leaf symlinks before
-//!   checking PEP 405 `pyvenv.cfg` (so `<venv>/bin/python -> /usr/bin/python3.12` still detects the
-//!   venv and its own `site-packages`).
-//! - **Accurate user-site semantics**: Respects `PYTHONNOUSERSITE` and `include-system-site-packages`,
-//!   keeps user-site enabled under `PYTHONSAFEPATH=1` (matching CPython), handles Windows/Linux/macOS
-//!   and `PYTHONUSERBASE` layouts, and hashes `user_site:absent` when nonexistent so creating user-site
-//!   packages later invalidates prior cache entries.
-//! - **Fail closed (`None`)**: Returns `None` on non-empty `PYTHONHOME`, unresolved/broken
-//!   interpreters, missing/unreadable `site-packages` directories, broken symlinks, or external
-//!   editable/`PYTHONPATH` trees exceeding the bounded walk cap.
+//!   / `<VENV_ROOT>` / `<SITE_DIR>` path prefixes (including both raw and canonicalized spellings so
+//!   macOS `/var` symlinks and Windows 8.3 short paths normalize identically).
+//! - **Venv symlink safe**: Resolves `python_exe` relative to `project_root` first (matching worker
+//!   spawning) without dereferencing leaf symlinks before checking PEP 405 `pyvenv.cfg`.
+//! - **Content-verified `site-packages`**: Hashes actual `.py`/`.pyi`/extension/metadata files in
+//!   parallel via streaming BLAKE3 rather than trusting install-time `RECORD` hashes.
+//! - **Fail closed (`None`)**: Returns `None` on non-empty `PYTHONHOME`, unknown executable `.pth`
+//!   lines (such as `import sys; sys.path.append(...)`), unresolved/broken interpreters, missing or
+//!   unreadable `site-packages`, broken symlinks, or walks exceeding safety caps.
 
 use crate::isolation::clean_canonical_path;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,12 +21,15 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
-const DOMAIN_INTERP_ENV_FP: &[u8] = b"pyrn.interp-env.v1";
+const DOMAIN_INTERP_ENV_FP: &[u8] = b"pyrn.interp-env.v2";
 
-/// Maximum files hashed when walking an external editable / `PYTHONPATH` / untracked package dir.
+/// Maximum files hashed inside a single `site-packages` / `dist-packages` tree.
+const MAX_SITE_DIR_FILES: usize = 200_000;
+
+/// Maximum files hashed when walking external `.pth` / editable / `PYTHONPATH` directories.
 const MAX_EXTERNAL_WALK_FILES: usize = 16_000;
 
-/// Maximum byte size for a single `.zip`/`.egg`/`.whl` entry on `PYTHONPATH`.
+/// Maximum byte size for a single `.zip`/`.egg`/`.whl` entry on `PYTHONPATH` or `.pth`.
 const MAX_PYTHONPATH_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Python and pytest environment variables that directly change interpreter/plugin/test semantics
@@ -47,6 +48,9 @@ const RUNTIME_ENV_VARS: &[&str] = &[
     "PYTHONCOERCECLOCALE",
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
     "PYTEST_PLUGINS",
+    "COVERAGE_PROCESS_START",
+    "COVERAGE_PROCESS_CONFIG",
+    "SETUPTOOLS_USE_DISTUTILS",
 ];
 
 /// Portable `pyvenv.cfg` keys that affect interpreter semantics without containing machine paths.
@@ -64,6 +68,8 @@ const PORTABLE_PYVENV_KEYS: &[&str] = &[
 pub struct InterpreterEnvFingerprint {
     /// Hex-encoded BLAKE3 digest (64 hex chars).
     pub fingerprint: String,
+    /// Resolved absolute interpreter path (with leaf symlink preserved) that was fingerprinted.
+    pub resolved_python_exe: PathBuf,
     /// Detected Python `(major, minor)` version, if determinable without spawning Python.
     pub python_version: Option<(u32, u32)>,
     /// Whether a PEP 405 `pyvenv.cfg` was found for `python_exe`.
@@ -95,13 +101,11 @@ struct PyvenvCfg {
 #[derive(Clone, Debug)]
 struct PortableNormalizer {
     /// `(needle, needle_search_key, replacement)` sorted by descending needle length.
-    /// On Windows `needle_search_key` is ASCII-lowercased so `str::find` can run against a single
-    /// lowercased haystack pass; on Unix it equals `needle`.
     replacements: Vec<(String, String, &'static str)>,
 }
 
 impl PortableNormalizer {
-    fn new(project_root: &Path, venv_root: Option<&Path>, site_dir: Option<&Path>) -> Self {
+    fn new(project_roots: &[&Path], venv_roots: &[&Path], site_dirs: &[&Path]) -> Self {
         let mut pairs: Vec<(String, String, &'static str)> = Vec::new();
         let mut add_root = |path: &Path, token: &'static str| {
             let cleaned = clean_canonical_path(path.to_path_buf());
@@ -134,11 +138,13 @@ impl PortableNormalizer {
             }
         };
 
-        add_root(project_root, "<PROJECT_ROOT>");
-        if let Some(v) = venv_root {
+        for p in project_roots {
+            add_root(p, "<PROJECT_ROOT>");
+        }
+        for v in venv_roots {
             add_root(v, "<VENV_ROOT>");
         }
-        if let Some(s) = site_dir {
+        for s in site_dirs {
             add_root(s, "<SITE_DIR>");
         }
 
@@ -185,8 +191,6 @@ impl PortableNormalizer {
     }
 }
 
-/// Replace occurrences of `needle_key` in `search_hay` (which has identical byte lengths/boundaries
-/// to `orig_hay`) at path boundaries using fast `str::find` scanning.
 fn replace_path_prefix_indexed(
     orig_hay: &str,
     search_hay: &str,
@@ -213,7 +217,6 @@ fn replace_path_prefix_indexed(
             last_copy = end;
             scan_from = end;
         } else {
-            // Advance past one UTF-8 character from `start` so we don't loop forever.
             let step = orig_hay[start..].chars().next().map_or(1, char::len_utf8);
             scan_from = start + step;
         }
@@ -248,6 +251,54 @@ fn is_path_end_boundary(s: &str, idx: usize) -> bool {
     )
 }
 
+/// Resolve `python_exe` consistently with worker spawning (checking relative paths against
+/// `project_root` FIRST, then current working directory, or searching `PATH` for bare names) while
+/// keeping leaf symlinks un-dereferenced so `<venv>/bin/python -> /usr/bin/python3.12` stays in `<venv>`.
+#[must_use]
+pub fn resolve_python_exe_for_project(
+    python_exe: &str,
+    project_root: &Path,
+    env_map: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let trimmed = python_exe.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = Path::new(trimmed);
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+
+    if raw.is_absolute() || has_sep {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if raw.is_absolute() {
+            candidates.push(raw.to_path_buf());
+        } else {
+            // Check `project_root` FIRST to match worker spawning (`Command::new(...).current_dir(project_root)`).
+            candidates.push(project_root.join(raw));
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join(raw));
+            }
+        }
+        for cand in candidates {
+            if let Some(found) = check_executable_candidate(&cand) {
+                return preserve_leaf_canonicalize_parent(&found);
+            }
+        }
+        return None;
+    }
+
+    let path_var = env_get(env_map, "PATH")?;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(trimmed);
+        if let Some(found) = check_executable_candidate(&cand) {
+            return preserve_leaf_canonicalize_parent(&found);
+        }
+    }
+    None
+}
+
 /// Compute a portable, zero-subprocess fingerprint for `python_exe` and its active package search
 /// paths (`site-packages`, `dist-packages`, user-site, `.pth`/`.egg-link`, and `PYTHONPATH`).
 ///
@@ -258,7 +309,6 @@ pub fn compute_interpreter_env_fingerprint(
     python_exe: &str,
     env_map: &BTreeMap<String, String>,
 ) -> Option<InterpreterEnvFingerprint> {
-    // PYTHONHOME completely overrides stdlib/site-packages discovery across CPython platforms.
     if env_is_non_empty(env_map, "PYTHONHOME") {
         return None;
     }
@@ -266,12 +316,16 @@ pub fn compute_interpreter_env_fingerprint(
     let project_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
+    let mut project_roots: Vec<&Path> = vec![project_canon.as_path()];
+    if project_root != project_canon.as_path() {
+        project_roots.push(project_root);
+    }
 
-    let exe_path = resolve_python_exe(python_exe, &project_canon, env_map)?;
+    let exe_path = resolve_python_exe_for_project(python_exe, &project_canon, env_map)?;
     let canon_exe = clean_canonical_path(fs::canonicalize(&exe_path).ok()?);
-    let (venv_root, pyvenv_cfg) = match locate_pyvenv_cfg(&exe_path)? {
-        Some((root, cfg)) => (Some(root), Some(cfg)),
-        None => (None, None),
+    let (venv_root, venv_raw_root, pyvenv_cfg) = match locate_pyvenv_cfg(&exe_path)? {
+        Some((canon_root, raw_root, cfg)) => (Some(canon_root), Some(raw_root), Some(cfg)),
+        None => (None, None, None),
     };
 
     let is_venv = venv_root.is_some();
@@ -279,7 +333,6 @@ pub fn compute_interpreter_env_fingerprint(
         .as_ref()
         .is_some_and(|c| c.include_system_site_packages);
 
-    // Detect Python (major, minor, free_threaded) without spawning a subprocess.
     let py_ver = detect_python_version(
         &exe_path,
         &canon_exe,
@@ -318,7 +371,6 @@ pub fn compute_interpreter_env_fingerprint(
         }
     }
 
-    // Hash portable runtime env vars (values only; raw user-base paths are never hashed).
     for &var_name in RUNTIME_ENV_VARS {
         write_lp(&mut hasher, b"env");
         write_lp(&mut hasher, var_name.as_bytes());
@@ -331,7 +383,6 @@ pub fn compute_interpreter_env_fingerprint(
         }
     }
 
-    // Hash interpreter binary / shared-library identity portably (content-only, no paths).
     hash_interpreter_binaries(
         &mut hasher,
         &exe_path,
@@ -341,7 +392,6 @@ pub fn compute_interpreter_env_fingerprint(
         py_ver,
     )?;
 
-    // Discover active site-packages / dist-packages directories.
     let mut seen_site_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut ordered_site_dirs: Vec<(&'static str, PathBuf)> = Vec::new();
 
@@ -377,7 +427,17 @@ pub fn compute_interpreter_env_fingerprint(
         return None;
     }
 
-    let mut walk_budget = MAX_EXTERNAL_WALK_FILES;
+    let mut venv_roots: Vec<&Path> = Vec::new();
+    if let Some(ref vr) = venv_root {
+        venv_roots.push(vr.as_path());
+    }
+    if let Some(ref raw_vr) = venv_raw_root
+        && venv_root.as_deref() != Some(raw_vr.as_path())
+    {
+        venv_roots.push(raw_vr.as_path());
+    }
+
+    let mut external_walk_budget = MAX_EXTERNAL_WALK_FILES;
     let mut recorded_site_dirs: Vec<PathBuf> = Vec::with_capacity(ordered_site_dirs.len());
     for (tag, site_dir) in ordered_site_dirs {
         write_lp(&mut hasher, tag.as_bytes());
@@ -385,8 +445,11 @@ pub fn compute_interpreter_env_fingerprint(
             &mut hasher,
             &site_dir,
             &project_canon,
+            &project_roots,
             venv_root.as_deref(),
-            &mut walk_budget,
+            &venv_roots,
+            env_map,
+            &mut external_walk_budget,
         )?;
         recorded_site_dirs.push(site_dir);
     }
@@ -421,8 +484,11 @@ pub fn compute_interpreter_env_fingerprint(
                             &mut hasher,
                             &canon_user,
                             &project_canon,
+                            &project_roots,
                             venv_root.as_deref(),
-                            &mut walk_budget,
+                            &venv_roots,
+                            env_map,
+                            &mut external_walk_budget,
                         )?;
                         recorded_site_dirs.push(canon_user);
                     } else {
@@ -433,7 +499,6 @@ pub fn compute_interpreter_env_fingerprint(
         }
     }
 
-    // Hash PYTHONPATH entries (normalized for project/venv dirs; bounded content walk for externals).
     if let Some(pypath) = env_get(env_map, "PYTHONPATH")
         && !pypath.is_empty()
     {
@@ -442,8 +507,9 @@ pub fn compute_interpreter_env_fingerprint(
             &mut hasher,
             pypath,
             &project_canon,
-            venv_root.as_deref(),
-            &mut walk_budget,
+            &project_roots,
+            &venv_roots,
+            &mut external_walk_budget,
         )?;
     } else {
         write_lp(&mut hasher, b"pythonpath:unset");
@@ -451,57 +517,12 @@ pub fn compute_interpreter_env_fingerprint(
 
     Some(InterpreterEnvFingerprint {
         fingerprint: hasher.finalize().to_hex().to_string(),
+        resolved_python_exe: exe_path,
         python_version: py_ver.map(|v| (v.major, v.minor)),
         is_venv,
         user_site_enabled,
         site_dirs: recorded_site_dirs,
     })
-}
-
-/// Resolve `python_exe` WITHOUT dereferencing the leaf executable symlink so venv symlinks
-/// (`<venv>/bin/python -> /usr/bin/python3.12`) remain inside `<venv>` for `pyvenv.cfg` detection.
-fn resolve_python_exe(
-    python_exe: &str,
-    project_root: &Path,
-    env_map: &BTreeMap<String, String>,
-) -> Option<PathBuf> {
-    let trimmed = python_exe.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let raw = Path::new(trimmed);
-    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
-
-    if raw.is_absolute() || has_sep {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if raw.is_absolute() {
-            candidates.push(raw.to_path_buf());
-        } else {
-            if let Ok(cwd) = std::env::current_dir() {
-                candidates.push(cwd.join(raw));
-            }
-            candidates.push(project_root.join(raw));
-        }
-        for cand in candidates {
-            if let Some(found) = check_executable_candidate(&cand) {
-                return preserve_leaf_canonicalize_parent(&found);
-            }
-        }
-        return None;
-    }
-
-    // Bare command name: search PATH from `env_map`.
-    let path_var = env_get(env_map, "PATH")?;
-    for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let cand = dir.join(trimmed);
-        if let Some(found) = check_executable_candidate(&cand) {
-            return preserve_leaf_canonicalize_parent(&found);
-        }
-    }
-    None
 }
 
 fn check_executable_candidate(cand: &Path) -> Option<PathBuf> {
@@ -535,8 +556,6 @@ fn is_valid_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Canonicalize `path.parent()` (resolving e.g. `/var` -> `/private/var` and `..`) while
-/// preserving `path.file_name()` un-dereferenced so `<venv>/bin/python` stays inside `<venv>`.
 fn preserve_leaf_canonicalize_parent(path: &Path) -> Option<PathBuf> {
     let file_name = path.file_name()?;
     let parent = path.parent()?;
@@ -544,9 +563,7 @@ fn preserve_leaf_canonicalize_parent(path: &Path) -> Option<PathBuf> {
     Some(canon_parent.join(file_name))
 }
 
-/// Locate and parse PEP 405 `pyvenv.cfg` next to `exe_path` or its parent directory.
-/// Returns `Ok(None)` when absent, `Ok(Some(..))` when valid, or `None` (outer `Option`) on I/O error.
-fn locate_pyvenv_cfg(exe_path: &Path) -> Option<Option<(PathBuf, PyvenvCfg)>> {
+fn locate_pyvenv_cfg(exe_path: &Path) -> Option<Option<(PathBuf, PathBuf, PyvenvCfg)>> {
     let bin_dir = exe_path.parent()?;
     let mut dirs_to_check = vec![bin_dir.to_path_buf()];
     if let Some(parent) = bin_dir.parent() {
@@ -562,7 +579,7 @@ fn locate_pyvenv_cfg(exe_path: &Path) -> Option<Option<(PathBuf, PyvenvCfg)>> {
                 let text = fs::read_to_string(&cfg_path).ok()?;
                 let parsed = parse_pyvenv_cfg(&text, &dir);
                 let canon_root = clean_canonical_path(fs::canonicalize(&dir).ok()?);
-                return Some(Some((canon_root, parsed)));
+                return Some(Some((canon_root, dir, parsed)));
             }
         }
     }
@@ -656,7 +673,6 @@ fn detect_python_version(
         .and_then(|c| c.version)
         .is_some_and(|v| v.free_threaded);
 
-    // Check executable filenames (`python3.13t`, `python3.12`) for free-threaded flag and version.
     let exe_ver = parse_version_from_exe_name(canon_exe)
         .or_else(|| parse_version_from_exe_name(exe_path))
         .or_else(|| {
@@ -670,7 +686,6 @@ fn detect_python_version(
 
     if let Some(mut v) = pyvenv_cfg.and_then(|c| c.version) {
         v.free_threaded |= free_threaded;
-        // Also check venv lib/python<M>.<m>t if present.
         if let Some(vroot) = venv_root
             && has_free_threaded_lib_dir(vroot, v.major, v.minor)
         {
@@ -684,7 +699,6 @@ fn detect_python_version(
         return Some(v);
     }
 
-    // Windows DLL probe (`python312.dll`, `python313t.dll`) in base/home/exe directory.
     let mut dll_dirs: Vec<PathBuf> = Vec::new();
     if let Some(cfg) = pyvenv_cfg {
         if let Some(ref home) = cfg.home {
@@ -706,7 +720,6 @@ fn detect_python_version(
         }
     }
 
-    // Fallback: inspect `<prefix>/lib/python*` when there is a single unambiguous version directory.
     let mut lib_prefixes: Vec<PathBuf> = Vec::new();
     if let Some(vroot) = venv_root {
         lib_prefixes.push(vroot.to_path_buf());
@@ -774,7 +787,6 @@ fn detect_version_from_windows_dll(dir: &Path) -> Option<PythonVersion> {
             .strip_prefix("python")
             .and_then(|s| s.strip_suffix(".dll"))
         {
-            // Skip `python3.dll` (stable ABI forwarder with only 1 digit).
             let free_threaded = rest.ends_with('t');
             let digits = rest.strip_suffix('t').unwrap_or(rest);
             if digits.len() >= 2 && digits.chars().all(|c| c.is_ascii_digit()) {
@@ -895,11 +907,9 @@ fn discover_site_dirs_under_prefix(
         }
     };
 
-    // Windows / PyPy prefix layout (`Lib/site-packages`, `lib/site-packages`).
     try_add(prefix.join("Lib").join("site-packages"));
     try_add(prefix.join("lib").join("site-packages"));
 
-    // Unix / macOS layout (`lib/python<M>.<m>[t]/{site,dist}-packages`, `lib64/...`).
     for lib_name in ["lib", "lib64"] {
         let lib_dir = prefix.join(lib_name);
         let Ok(entries) = fs::read_dir(&lib_dir) else {
@@ -937,10 +947,8 @@ fn discover_site_dirs_under_prefix(
         }
     }
 
-    // Debian/Ubuntu `/usr` system Python also searches `/usr/local/lib/python*`.
     if include_debian_dist_packages && prefix == Path::new("/usr") {
-        let local_prefix = Path::new("/usr/local");
-        for dir in discover_site_dirs_under_prefix(local_prefix, py_ver, true) {
+        for dir in discover_site_dirs_under_prefix(Path::new("/usr/local"), py_ver, true) {
             if seen.insert(dir.clone()) {
                 out.push(dir);
             }
@@ -1017,7 +1025,8 @@ fn resolve_user_site_candidates(
     }
 }
 
-/// Hash the base interpreter executable(s) and shared Python DLL/so bytes portably (no paths).
+/// Hash the base interpreter executable(s) and shared Python DLL/`libpython` bytes portably across
+/// symlink venvs, copy-mode Unix venvs, Windows venvs, and system installs.
 fn hash_interpreter_binaries(
     hasher: &mut blake3::Hasher,
     exe_path: &Path,
@@ -1044,11 +1053,6 @@ fn hash_interpreter_binaries(
         Some(())
     };
 
-    // On Windows venvs (or copy-mode venvs where `canon_exe` stays inside `venv_root`), the venv
-    // executable is a tiny launcher copy; also hash the real base interpreter binary and Python
-    // DLLs from `pyvenv.cfg`'s `base-executable` / `home`. On Unix symlink venvs, `canon_exe`
-    // already dereferences straight to the exact base binary, so avoid probing unrelated siblings
-    // in shared directories like `/usr/bin`.
     let canon_inside_venv =
         venv_root.is_some_and(|vr| strip_prefix_portable(canon_exe, vr).is_some());
     if let Some(cfg) = pyvenv_cfg {
@@ -1083,24 +1087,33 @@ fn hash_interpreter_binaries(
         }
     }
 
-    // Always include canonicalized exe (follows Unix venv symlinks straight to base binary) and
-    // sibling Windows DLLs / Unix shared `libpython` libraries.
     add_bin(canon_exe)?;
     if let Some(dir) = canon_exe.parent() {
         add_windows_python_dlls(dir, py_ver, &mut add_bin)?;
-        if let Some(prefix) = dir.parent() {
-            add_unix_libpython(prefix, py_ver, &mut add_bin)?;
-        }
     }
-    let _ = exe_path;
+
+    // Probe ALL base prefixes (covering copy-mode Unix venvs whose `canon_exe` stays inside
+    // `<venv>/bin`, symlink venvs, and system installs) for Windows DLLs and Unix `libpython`.
+    for prefix in collect_base_prefixes(exe_path, canon_exe, pyvenv_cfg) {
+        add_windows_python_dlls(&prefix, py_ver, &mut add_bin)?;
+        add_unix_libpython(&prefix, py_ver, &mut add_bin)?;
+    }
     drop(add_bin);
 
-    bin_targets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    write_lp(hasher, b"interp_bins");
-    write_u64(hasher, bin_targets.len() as u64);
+    let mut hashed_bins: Vec<(String, u64, [u8; 32])> = Vec::with_capacity(bin_targets.len());
     for (name, path) in bin_targets {
+        let (len, digest) = hash_file_digest(&path)?;
+        hashed_bins.push((name, len, digest));
+    }
+    // Sort strictly by portable `(name, byte_len, digest)` so worktree paths can never alter
+    // ordering when two binaries share a filename (e.g. Windows base vs venv `python.exe`).
+    hashed_bins.sort();
+    write_lp(hasher, b"interp_bins");
+    write_u64(hasher, hashed_bins.len() as u64);
+    for (name, len, digest) in hashed_bins {
         write_lp(hasher, name.as_bytes());
-        hash_file_streaming(hasher, &path)?;
+        write_u64(hasher, len);
+        hasher.update(&digest);
     }
     Some(())
 }
@@ -1160,8 +1173,13 @@ where
             if v.free_threaded { "t" } else { "" }
         )
     });
-    for lib_name in ["lib", "lib64"] {
-        let lib_dir = prefix.join(lib_name);
+    for rel_lib in [
+        "lib",
+        "lib64",
+        "lib/x86_64-linux-gnu",
+        "lib/aarch64-linux-gnu",
+    ] {
+        let lib_dir = prefix.join(rel_lib);
         let Ok(entries) = fs::read_dir(&lib_dir) else {
             continue;
         };
@@ -1186,224 +1204,281 @@ where
     Some(())
 }
 
-/// Hash a single `site-packages` / `dist-packages` / user-site directory deterministically and
-/// portably without embedding absolute paths.
+#[derive(Clone)]
+struct PendingContentHash {
+    rel: String,
+    path: PathBuf,
+    normalize_text: bool,
+}
+
+/// Content-verify and hash an entire `site-packages` / `dist-packages` / user-site tree
+/// deterministically and portably without blindly trusting install-time `RECORD` hashes.
+#[allow(clippy::too_many_arguments)]
 fn hash_site_dir(
     hasher: &mut blake3::Hasher,
     site_dir: &Path,
-    project_root: &Path,
-    venv_root: Option<&Path>,
-    walk_budget: &mut usize,
+    project_canon: &Path,
+    project_roots: &[&Path],
+    venv_canon: Option<&Path>,
+    venv_roots: &[&Path],
+    env_map: &BTreeMap<String, String>,
+    external_walk_budget: &mut usize,
 ) -> Option<()> {
-    let normalizer = PortableNormalizer::new(project_root, venv_root, Some(site_dir));
-    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let normalizer = PortableNormalizer::new(project_roots, venv_roots, &[site_dir]);
+    let mut top_entries: Vec<(String, PathBuf)> = Vec::new();
     for entry_res in fs::read_dir(site_dir).ok()? {
         let entry = entry_res.ok()?;
-        entries.push((
+        top_entries.push((
             entry.file_name().to_string_lossy().into_owned(),
             entry.path(),
         ));
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    top_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Pass 1: Hash `*.dist-info` and `*.egg-info` metadata and track wheel-recorded package dirs.
-    let mut recorded_top_dirs: BTreeSet<String> = BTreeSet::new();
-    write_lp(hasher, b"site_dist_info");
-    for (name, path) in &entries {
+    // Pass 1: Process `*.dist-info` / `*.egg-info` `direct_url.json` first so editable install
+    // targets are hashed and we know whether PEP 660 editable finder `.pth` hooks are backed.
+    let mut has_editable_dist = false;
+    write_lp(hasher, b"site_direct_urls");
+    for (name, path) in &top_entries {
         if !(name.ends_with(".dist-info") || name.ends_with(".egg-info")) {
             continue;
         }
         let meta = fs::metadata(path).ok()?;
-        if meta.is_dir() {
-            write_lp(hasher, b"dist_dir");
-            write_lp(hasher, name.as_bytes());
-            for meta_file in [
-                "METADATA",
-                "PKG-INFO",
-                "entry_points.txt",
-                "RECORD",
-                "top_level.txt",
-                "namespace_packages.txt",
-            ] {
-                let fp = path.join(meta_file);
-                match fs::symlink_metadata(&fp) {
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        write_lp(hasher, b"absent");
-                    }
-                    Err(_) => return None,
-                    Ok(_) => {
-                        write_lp(hasher, meta_file.as_bytes());
-                        let bytes = fs::read(&fp).ok()?;
-                        if meta_file == "RECORD" {
-                            let text = String::from_utf8_lossy(&bytes);
-                            collect_recorded_top_dirs(&text, &mut recorded_top_dirs);
-                            let norm = normalizer.normalize(&text);
-                            write_lp(hasher, norm.as_bytes());
-                        } else {
-                            write_lp(hasher, &bytes);
-                        }
-                    }
-                }
+        if !meta.is_dir() {
+            continue;
+        }
+        let du_path = path.join("direct_url.json");
+        match fs::symlink_metadata(&du_path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+            Ok(_) => {
+                let raw = fs::read_to_string(&du_path).ok()?;
+                write_lp(hasher, name.as_bytes());
+                let was_editable = hash_direct_url_json(
+                    hasher,
+                    &raw,
+                    project_canon,
+                    venv_canon,
+                    site_dir,
+                    &normalizer,
+                    external_walk_budget,
+                )?;
+                has_editable_dist |= was_editable;
             }
-            // `direct_url.json`: normalize local archive / editable URLs portably and hash
-            // external editable directories outside `project_root` / `venv_root`.
-            let du_path = path.join("direct_url.json");
-            match fs::symlink_metadata(&du_path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    write_lp(hasher, b"direct_url:absent");
-                }
-                Err(_) => return None,
-                Ok(_) => {
-                    let raw = fs::read_to_string(&du_path).ok()?;
-                    hash_direct_url_json(
-                        hasher,
-                        &raw,
-                        project_root,
-                        venv_root,
-                        site_dir,
-                        &normalizer,
-                        walk_budget,
-                    )?;
-                }
-            }
-        } else if meta.is_file() {
-            write_lp(hasher, b"dist_file");
-            write_lp(hasher, name.as_bytes());
-            let bytes = fs::read(path).ok()?;
-            write_lp(hasher, &bytes);
         }
     }
 
-    // Pass 2: Hash `.pth` / `.egg-link`, top-level modules/extensions, and top-level packages.
-    write_lp(hasher, b"site_entries");
-    for (name, path) in &entries {
-        if name == "__pycache__"
-            || name.ends_with(".dist-info")
-            || name.ends_with(".egg-info")
-            || name.ends_with(".pyc")
-            || name.ends_with(".pyo")
-        {
+    // Pass 2: Process top-level `.pth` / `.egg-link` files (fail closed on unknown executable
+    // lines; resolve plain path lines canonically so symlinks/8.3 paths remain portable).
+    write_lp(hasher, b"site_pth_files");
+    for (name, path) in &top_entries {
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".pth") || lower.ends_with(".egg-link")) {
             continue;
         }
         let meta = fs::metadata(path).ok()?;
-        if meta.is_file() {
+        if !meta.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(path).ok()?;
+        write_lp(hasher, name.as_bytes());
+        hash_pth_file(
+            hasher,
+            &text,
+            site_dir,
+            project_canon,
+            venv_canon,
+            &normalizer,
+            has_editable_dist,
+            env_map,
+            external_walk_budget,
+        )?;
+    }
+
+    // Pass 3: Walk the ENTIRE `site_dir` and content-hash all Python, extension, archive, and
+    // distribution metadata files in parallel so in-place submodule edits or unrecorded modules
+    // are always detected (never trusting install-time `RECORD` hashes alone).
+    let mut files_to_hash: Vec<PendingContentHash> = Vec::new();
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(site_dir.to_path_buf(), String::new())];
+    let mut site_file_budget = MAX_SITE_DIR_FILES;
+
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let canon_dir = clean_canonical_path(fs::canonicalize(&dir).ok()?);
+        if !visited_dirs.insert(canon_dir) {
+            continue;
+        }
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        for entry_res in fs::read_dir(&dir).ok()? {
+            let entry = entry_res.ok()?;
+            children.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in children {
+            if name == "__pycache__" {
+                continue;
+            }
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".pth") || lower.ends_with(".egg-link") {
-                let text = fs::read_to_string(path).ok()?;
-                write_lp(hasher, b"pth");
-                write_lp(hasher, name.as_bytes());
-                let norm = normalizer.normalize(&text);
-                write_lp(hasher, norm.as_bytes());
-                hash_pth_targets(
-                    hasher,
-                    &text,
-                    site_dir,
-                    project_root,
-                    venv_root,
-                    &normalizer,
-                    walk_budget,
-                )?;
-            } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
-                let bytes = fs::read(path).ok()?;
-                write_lp(hasher, b"top_py");
-                write_lp(hasher, name.as_bytes());
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    let norm = normalizer.normalize(text);
-                    write_lp(hasher, norm.as_bytes());
-                } else {
-                    write_lp(hasher, &bytes);
-                }
-            } else if lower.ends_with(".so")
-                || lower.ends_with(".pyd")
-                || lower.ends_with(".dylib")
-                || lower.ends_with(".egg")
-                || lower.ends_with(".whl")
-                || lower.ends_with(".zip")
-            {
-                write_lp(hasher, b"top_bin");
-                write_lp(hasher, name.as_bytes());
-                hash_file_streaming(hasher, path)?;
+            if lower.ends_with(".pyc") || lower.ends_with(".pyo") {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
             } else {
-                write_lp(hasher, b"top_file");
-                write_lp(hasher, name.as_bytes());
-                write_u64(hasher, meta.len());
-            }
-        } else if meta.is_dir() {
-            write_lp(hasher, b"top_dir");
-            write_lp(hasher, name.as_bytes());
-            // Always hash direct `__init__.py` when present (catches loose in-place package edits).
-            let init_py = path.join("__init__.py");
-            match fs::symlink_metadata(&init_py) {
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    write_lp(hasher, b"init:absent");
+                format!("{rel_prefix}/{name}")
+            };
+            let meta = fs::metadata(&path).ok()?;
+            if meta.is_dir() {
+                stack.push((path, rel));
+            } else if meta.is_file() {
+                let is_top_level = rel_prefix.is_empty();
+                // Top-level `.pth`/`.egg-link` and `*.dist-info/direct_url.json` are already
+                // semantically hashed in Passes 1 & 2 (avoid hashing raw un-canonicalized paths).
+                if is_top_level && (lower.ends_with(".pth") || lower.ends_with(".egg-link")) {
+                    continue;
                 }
-                Err(_) => return None,
-                Ok(_) => {
-                    let bytes = fs::read(&init_py).ok()?;
-                    write_lp(hasher, b"init:present");
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        let norm = normalizer.normalize(text);
-                        write_lp(hasher, norm.as_bytes());
-                    } else {
-                        write_lp(hasher, &bytes);
+                if lower == "direct_url.json"
+                    && (rel_prefix.ends_with(".dist-info") || rel_prefix.ends_with(".egg-info"))
+                {
+                    continue;
+                }
+                let is_dist_meta = (rel_prefix.ends_with(".dist-info")
+                    || rel_prefix.ends_with(".egg-info"))
+                    && matches!(
+                        name.as_str(),
+                        "METADATA"
+                            | "PKG-INFO"
+                            | "entry_points.txt"
+                            | "top_level.txt"
+                            | "namespace_packages.txt"
+                            | "RECORD"
+                    );
+                let is_top_egg_info_file = is_top_level && lower.ends_with(".egg-info");
+                let is_code_or_ext = lower.ends_with(".py")
+                    || lower.ends_with(".pyi")
+                    || lower.ends_with(".so")
+                    || lower.ends_with(".pyd")
+                    || lower.ends_with(".dylib")
+                    || lower.ends_with(".egg")
+                    || lower.ends_with(".whl")
+                    || lower.ends_with(".zip")
+                    || lower.ends_with(".pth")
+                    || lower.ends_with(".egg-link");
+
+                if is_dist_meta || is_top_egg_info_file || is_code_or_ext {
+                    if site_file_budget == 0 {
+                        return None;
                     }
+                    site_file_budget -= 1;
+                    let normalize_text = (is_top_level
+                        && (lower.ends_with(".py") || lower.ends_with(".pyi")))
+                        || name == "RECORD"
+                        || lower.ends_with(".pth")
+                        || lower.ends_with(".egg-link");
+                    files_to_hash.push(PendingContentHash {
+                        rel,
+                        path,
+                        normalize_text,
+                    });
                 }
-            }
-            // If this directory is NOT covered by a wheel `RECORD` (e.g. a hand-crafted plugin or
-            // loose package in user-site/site-packages), hash its Python/extension files too.
-            if !recorded_top_dirs.contains(name) {
-                write_lp(hasher, b"unrecorded_pkg");
-                hash_external_code_dir(hasher, path, &normalizer, walk_budget)?;
             }
         }
+    }
+
+    files_to_hash.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let digests = hash_files_parallel(&files_to_hash, &normalizer)?;
+    write_lp(hasher, b"site_files");
+    write_u64(hasher, files_to_hash.len() as u64);
+    for (item, (len, digest)) in files_to_hash.iter().zip(digests) {
+        write_lp(hasher, item.rel.as_bytes());
+        write_u64(hasher, len);
+        hasher.update(&digest);
     }
 
     Some(())
 }
 
-/// Extract top-level package directory names that have at least one hashed `.py`/extension entry in
-/// a PEP 376 `RECORD` file.
-fn collect_recorded_top_dirs(record_text: &str, out: &mut BTreeSet<String>) {
-    for line in record_text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut cols = trimmed.splitn(3, ',');
-        let Some(rel_path) = cols.next() else {
-            continue;
-        };
-        let Some(hash_col) = cols.next() else {
-            continue;
-        };
-        if hash_col.trim().is_empty() {
-            continue;
-        }
-        let rel = rel_path.trim().trim_matches('"').replace('\\', "/");
-        if let Some((first, _)) = rel.split_once('/')
-            && !first.is_empty()
-            && first != ".."
-            && !first.ends_with(".dist-info")
-            && !first.ends_with(".egg-info")
-        {
-            out.insert(first.to_owned());
-        }
+type FileDigest = (u64, [u8; 32]);
+
+/// Hash a slice of files in parallel across worker threads, returning `(byte_len, blake3_digest)`
+/// in exact input order or `None` if any file cannot be read.
+fn hash_files_parallel(
+    items: &[PendingContentHash],
+    normalizer: &PortableNormalizer,
+) -> Option<Vec<FileDigest>> {
+    if items.is_empty() {
+        return Some(Vec::new());
     }
+    let hash_one = |item: &PendingContentHash| -> Option<FileDigest> {
+        if item.normalize_text {
+            let bytes = fs::read(&item.path).ok()?;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let norm = normalizer.normalize(text);
+                let digest = blake3::hash(norm.as_bytes());
+                return Some((norm.len() as u64, *digest.as_bytes()));
+            }
+            let digest = blake3::hash(&bytes);
+            return Some((bytes.len() as u64, *digest.as_bytes()));
+        }
+        hash_file_digest(&item.path)
+    };
+
+    if items.len() < 64 {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(hash_one(item)?);
+        }
+        return Some(out);
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let chunk_size = items.len().div_ceil(threads);
+    let mut chunk_results: Vec<Option<Vec<FileDigest>>> = Vec::new();
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in items.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for item in chunk {
+                    local.push(hash_one(item)?);
+                }
+                Some(local)
+            }));
+        }
+        for h in handles {
+            chunk_results.push(h.join().ok().flatten());
+        }
+    });
+
+    let mut out = Vec::with_capacity(items.len());
+    for part in chunk_results {
+        out.extend(part?);
+    }
+    Some(out)
 }
 
+/// Returns `Some(is_editable)` on success or `None` on fail-closed error.
 fn hash_direct_url_json(
     hasher: &mut blake3::Hasher,
     raw: &str,
-    project_root: &Path,
-    venv_root: Option<&Path>,
+    project_canon: &Path,
+    venv_canon: Option<&Path>,
     site_dir: &Path,
     normalizer: &PortableNormalizer,
     walk_budget: &mut usize,
-) -> Option<()> {
+) -> Option<bool> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         write_lp(hasher, b"direct_url:raw");
         write_lp(hasher, normalizer.normalize(raw).as_bytes());
-        return Some(());
+        return Some(false);
     };
 
     let is_editable = val
@@ -1435,19 +1510,17 @@ fn hash_direct_url_json(
                 hasher,
                 &local_dir,
                 site_dir,
-                project_root,
-                venv_root,
+                project_canon,
+                venv_canon,
                 normalizer,
                 walk_budget,
             )?;
-            return Some(());
+            return Some(true);
         }
         write_lp(hasher, normalizer.normalize(raw).as_bytes());
-        return Some(());
+        return Some(true);
     }
 
-    // Non-editable archive/VCS install: `RECORD` already hashes installed files; hash portable
-    // `archive_info` / `vcs_info` metadata without leaking local `file://` cache directory paths.
     if let Some(archive_info) = val.get("archive_info") {
         write_lp(hasher, b"direct_url:archive");
         write_lp(hasher, archive_info.to_string().as_bytes());
@@ -1456,7 +1529,7 @@ fn hash_direct_url_json(
         {
             write_lp(hasher, u.as_bytes());
         }
-        return Some(());
+        return Some(false);
     }
     if let Some(vcs_info) = val.get("vcs_info") {
         write_lp(hasher, b"direct_url:vcs");
@@ -1466,32 +1539,42 @@ fn hash_direct_url_json(
         {
             write_lp(hasher, u.as_bytes());
         }
-        return Some(());
+        return Some(false);
     }
 
     write_lp(hasher, b"direct_url:other");
     write_lp(hasher, normalizer.normalize(raw).as_bytes());
-    Some(())
+    Some(false)
 }
 
-fn hash_pth_targets(
+#[allow(clippy::too_many_arguments)]
+fn hash_pth_file(
     hasher: &mut blake3::Hasher,
     text: &str,
     site_dir: &Path,
-    project_root: &Path,
-    venv_root: Option<&Path>,
+    project_canon: &Path,
+    venv_canon: Option<&Path>,
     normalizer: &PortableNormalizer,
+    has_editable_dist: bool,
+    env_map: &BTreeMap<String, String>,
     walk_budget: &mut usize,
 ) -> Option<()> {
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("import ")
-            || trimmed.starts_with("import\t")
-        {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if trimmed.starts_with("import ") || trimmed.starts_with("import\t") {
+            // Fail closed on arbitrary executable `.pth` lines (e.g. `import sys; sys.path.append(...)`)
+            // because their runtime mutations to `sys.path` / `sys.meta_path` cannot be resolved statically.
+            if !is_allowed_executable_pth_line(trimmed, site_dir, has_editable_dist, env_map) {
+                return None;
+            }
+            write_lp(hasher, b"pth:exec");
+            write_lp(hasher, normalizer.normalize(trimmed).as_bytes());
+            continue;
+        }
+        write_lp(hasher, b"pth:path");
         let target = {
             let p = PathBuf::from(trimmed);
             if p.is_absolute() { p } else { site_dir.join(p) }
@@ -1500,8 +1583,8 @@ fn hash_pth_targets(
             hasher,
             &target,
             site_dir,
-            project_root,
-            venv_root,
+            project_canon,
+            venv_canon,
             normalizer,
             walk_budget,
         )?;
@@ -1509,12 +1592,88 @@ fn hash_pth_targets(
     Some(())
 }
 
+/// Strictly allowlist well-known stdlib/packaging executable `.pth` lines whose side effects are
+/// bounded to files already hashed inside `site_dir` (or no-ops when coverage env vars are unset).
+/// Any arbitrary executable `.pth` line (such as `import sys; sys.path.append(...)`) fails closed.
+fn is_allowed_executable_pth_line(
+    trimmed: &str,
+    site_dir: &Path,
+    has_editable_dist: bool,
+    env_map: &BTreeMap<String, String>,
+) -> bool {
+    // 1. Standard `coverage.py` startup hook (`a1_coverage.pth`): no-op unless COVERAGE_PROCESS_* is set.
+    let is_coverage_pth = (trimmed.starts_with("import sys; exec('import os")
+        || trimmed.starts_with("import sys; exec(\"import os"))
+        && (trimmed.ends_with("coverage.process_startup()')")
+            || trimmed.ends_with("coverage.process_startup(slug=\"pth\")')")
+            || trimmed.ends_with("coverage.process_startup()\")")
+            || trimmed.ends_with("coverage.process_startup(slug='pth')\")"))
+        && trimmed.contains("COVERAGE_PROCESS_START")
+        && !trimmed.contains("sys.path")
+        && !trimmed.contains("meta_path")
+        && !trimmed.contains("path_hooks")
+        && !trimmed.contains("addsitedir");
+    if is_coverage_pth
+        && !env_is_non_empty(env_map, "COVERAGE_PROCESS_START")
+        && !env_is_non_empty(env_map, "COVERAGE_PROCESS_CONFIG")
+    {
+        return true;
+    }
+
+    // 2. Standard setuptools / virtualenv / pywin32 bootstrap imports (all backed by hashed
+    //    modules inside `site_dir` with no external `sys.path` mutations).
+    if trimmed == "import _virtualenv" && site_dir.join("_virtualenv.py").is_file() {
+        return true;
+    }
+    if trimmed == "import pywin32_bootstrap" && site_dir.join("pywin32_bootstrap.py").is_file() {
+        return true;
+    }
+    if trimmed.starts_with("import os; var = 'SETUPTOOLS_USE_DISTUTILS';")
+        && trimmed.ends_with("__import__('_distutils_hack').add_shim()")
+        && !trimmed.contains("sys.path")
+        && !trimmed.contains("meta_path")
+        && !trimmed.contains("addsitedir")
+        && site_dir.join("_distutils_hack").is_dir()
+    {
+        return true;
+    }
+
+    // 3. PEP 660 editable finder hooks (`setuptools` / `editables` / `hatchling`), allowed only
+    //    when backed by both a hashed finder module in `site_dir` AND an editable `direct_url.json`.
+    if has_editable_dist && let Some(mod_name) = trimmed.strip_prefix("import ") {
+        let mod_name = mod_name.trim();
+        if is_safe_ascii_ident(mod_name)
+            && (mod_name.starts_with("_editable_impl_") || mod_name.starts_with("__editable__"))
+            && site_dir.join(format!("{mod_name}.py")).is_file()
+        {
+            return true;
+        }
+        if let Some((first, second)) = mod_name.split_once(';') {
+            let m = first.trim();
+            let call = second.trim();
+            if is_safe_ascii_ident(m)
+                && (m.starts_with("__editable__") || m.starts_with("_editable_impl_"))
+                && call == format!("{m}.install()")
+                && site_dir.join(format!("{m}.py")).is_file()
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_safe_ascii_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn hash_referenced_dir_target(
     hasher: &mut blake3::Hasher,
     target: &Path,
     site_dir: &Path,
-    project_root: &Path,
-    venv_root: Option<&Path>,
+    project_canon: &Path,
+    venv_canon: Option<&Path>,
     normalizer: &PortableNormalizer,
     walk_budget: &mut usize,
 ) -> Option<()> {
@@ -1527,12 +1686,12 @@ fn hash_referenced_dir_target(
         Ok(_) => {}
     }
     let canon = clean_canonical_path(fs::canonicalize(target).ok()?);
-    if let Some(rel) = strip_prefix_portable(&canon, project_root) {
+    if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
         write_lp(hasher, b"target:project");
         write_lp(hasher, rel.as_bytes());
         return Some(());
     }
-    if let Some(vroot) = venv_root
+    if let Some(vroot) = venv_canon
         && let Some(rel) = strip_prefix_portable(&canon, vroot)
     {
         write_lp(hasher, b"target:venv");
@@ -1564,11 +1723,12 @@ fn hash_referenced_dir_target(
 fn hash_pythonpath(
     hasher: &mut blake3::Hasher,
     pypath: &str,
-    project_root: &Path,
-    venv_root: Option<&Path>,
+    project_canon: &Path,
+    project_roots: &[&Path],
+    venv_roots: &[&Path],
     walk_budget: &mut usize,
 ) -> Option<()> {
-    let normalizer = PortableNormalizer::new(project_root, venv_root, None);
+    let normalizer = PortableNormalizer::new(project_roots, venv_roots, &[]);
     for raw_entry in std::env::split_paths(pypath) {
         if raw_entry.as_os_str().is_empty() {
             write_lp(hasher, b"pp:cwd");
@@ -1577,7 +1737,7 @@ fn hash_pythonpath(
         let resolved = if raw_entry.is_absolute() {
             raw_entry
         } else {
-            project_root.join(raw_entry)
+            project_canon.join(raw_entry)
         };
         match fs::symlink_metadata(&resolved) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -1588,11 +1748,9 @@ fn hash_pythonpath(
             Err(_) => return None,
             Ok(_) => {
                 let canon = clean_canonical_path(fs::canonicalize(&resolved).ok()?);
-                if let Some(rel) = strip_prefix_portable(&canon, project_root) {
+                if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
                     write_lp(hasher, b"pp:project");
                     write_lp(hasher, rel.as_bytes());
-                    // Hidden or build/dist/target dirs inside project_root may be skipped by
-                    // `InMemoryTree`, so hash their Python contents directly when referenced via PYTHONPATH.
                     if canon.is_dir() && has_potentially_ignored_component(&rel) {
                         hash_external_code_dir(hasher, &canon, &normalizer, walk_budget)?;
                     }
@@ -1625,15 +1783,13 @@ fn has_potentially_ignored_component(rel_posix: &str) -> bool {
     })
 }
 
-/// Walk an external / untracked Python code directory deterministically up to `walk_budget` files.
-/// Fails closed (`None`) on unreadable entries, broken symlinks, or exceeding `walk_budget`.
 fn hash_external_code_dir(
     hasher: &mut blake3::Hasher,
     root: &Path,
     normalizer: &PortableNormalizer,
     walk_budget: &mut usize,
 ) -> Option<()> {
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<PendingContentHash> = Vec::new();
     let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
 
@@ -1665,8 +1821,6 @@ fn hash_external_code_dir(
             };
             let meta = fs::metadata(&path).ok()?;
             if meta.is_dir() {
-                // Never descend into nested virtualenvs (`venv/`, `venv-py314/`, etc.) or
-                // non-package top-level build outputs (`target/`, `build/`, `dist/`).
                 if path.join("pyvenv.cfg").is_file() {
                     continue;
                 }
@@ -1694,28 +1848,24 @@ fn hash_external_code_dir(
                         return None;
                     }
                     *walk_budget -= 1;
-                    files.push((rel, path));
+                    let normalize_text = lower.ends_with(".pth") || lower.ends_with(".egg-link");
+                    files.push(PendingContentHash {
+                        rel,
+                        path,
+                        normalize_text,
+                    });
                 }
             }
         }
     }
 
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let digests = hash_files_parallel(&files, normalizer)?;
     write_u64(hasher, files.len() as u64);
-    for (rel, path) in files {
-        write_lp(hasher, rel.as_bytes());
-        let lower = rel.to_ascii_lowercase();
-        if lower.ends_with(".pth") || lower.ends_with(".egg-link") {
-            let bytes = fs::read(&path).ok()?;
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                let norm = normalizer.normalize(text);
-                write_lp(hasher, norm.as_bytes());
-            } else {
-                write_lp(hasher, &bytes);
-            }
-        } else {
-            hash_file_streaming(hasher, &path)?;
-        }
+    for (item, (len, digest)) in files.iter().zip(digests) {
+        write_lp(hasher, item.rel.as_bytes());
+        write_u64(hasher, len);
+        hasher.update(&digest);
     }
     Some(())
 }
@@ -1791,7 +1941,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn hash_file_streaming(hasher: &mut blake3::Hasher, path: &Path) -> Option<()> {
+fn hash_file_digest(path: &Path) -> Option<(u64, [u8; 32])> {
     let mut file = File::open(path).ok()?;
     let mut file_hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
@@ -1804,12 +1954,17 @@ fn hash_file_streaming(hasher: &mut blake3::Hasher, path: &Path) -> Option<()> {
         total += n as u64;
         file_hasher.update(&buf[..n]);
     }
+    Some((total, *file_hasher.finalize().as_bytes()))
+}
+
+fn hash_file_streaming(hasher: &mut blake3::Hasher, path: &Path) -> Option<()> {
+    let (total, digest) = hash_file_digest(path)?;
     write_u64(hasher, total);
-    hasher.update(file_hasher.finalize().as_bytes());
+    hasher.update(&digest);
     Some(())
 }
 
-fn env_get<'a>(env_map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+pub(crate) fn env_get<'a>(env_map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     if let Some(v) = env_map.get(key) {
         return Some(v.as_str());
     }
@@ -1867,7 +2022,6 @@ mod tests {
         }
     }
 
-    /// Create a portable mock venv (works on Windows, Linux, and macOS).
     fn create_mock_venv(
         venv_root: &Path,
         base_dir: &Path,
@@ -1929,7 +2083,6 @@ mod tests {
         );
         write_file(&venv_root.join("pyvenv.cfg"), pyvenv_cfg.as_bytes());
 
-        // Editable install pointing to `<project_root>/src` (tests worktree portability).
         write_file(
             &venv_site.join("_editable_proj.pth"),
             format!("{}\n", project_root.join("src").display()).as_bytes(),
@@ -1964,18 +2117,19 @@ mod tests {
         );
         write_file(
             &venv_site.join("pytest-8.3.4.dist-info").join("RECORD"),
-            b"pytest/__init__.py,sha256=abc,10\n",
+            b"pytest/__init__.py,sha256=abc,10\npytest/submod.py,sha256=def,10\n",
         );
         write_file(
             &venv_site.join("pytest").join("__init__.py"),
             b"__version__ = '8.3.4'\n",
         );
+        write_file(&venv_site.join("pytest").join("submod.py"), b"VAL = 1\n");
 
         (exe_path, venv_site)
     }
 
     #[test]
-    fn portable_across_worktrees_and_invalidates_on_pytest11_plugin_change() {
+    fn portable_across_worktrees_and_invalidates_on_pytest11_and_submodule_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let base_dir = tmp.path().join("base-py312");
         let wt1 = tmp.path().join("worktree-alpha");
@@ -2000,6 +2154,24 @@ mod tests {
             "identical venvs in two different worktrees must produce the exact same portable fingerprint"
         );
 
+        // Editing a submodule inside a wheel-recorded package (without changing RECORD) MUST invalidate!
+        write_file(&site1.join("pytest").join("submod.py"), b"VAL = 2\n");
+        let fp1_submod =
+            compute_interpreter_env_fingerprint(&wt1, &exe1.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp1.fingerprint, fp1_submod.fingerprint,
+            "editing an installed submodule must invalidate CAS env fingerprint even if RECORD is unchanged"
+        );
+
+        // Dropping a new unrecorded module inside an existing recorded package MUST invalidate!
+        write_file(&site1.join("pytest").join("extra.py"), b"EXTRA = True\n");
+        let fp1_extra =
+            compute_interpreter_env_fingerprint(&wt1, &exe1.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp1_submod.fingerprint, fp1_extra.fingerprint,
+            "adding an unrecorded submodule must invalidate CAS env fingerprint"
+        );
+
         // Adding a `[pytest11]` plugin in worktree 1's venv must invalidate the fingerprint!
         write_file(
             &site1
@@ -2010,9 +2182,116 @@ mod tests {
         let fp1_plugin = compute_interpreter_env_fingerprint(&wt1, &exe1.to_string_lossy(), &env)
             .expect("fp1 with plugin");
         assert_ne!(
-            fp1.fingerprint, fp1_plugin.fingerprint,
+            fp1_extra.fingerprint, fp1_plugin.fingerprint,
             "adding a [pytest11] entry point must invalidate CAS env fingerprint"
         );
+    }
+
+    #[test]
+    fn executable_pth_lines_fail_closed_unless_explicitly_allowlisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let (exe, venv_site) =
+            create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
+        let env = BTreeMap::new();
+
+        // Standard coverage startup `.pth` hook is allowed when COVERAGE_PROCESS_* is unset.
+        write_file(
+            &venv_site.join("a1_coverage.pth"),
+            b"import sys; exec('import os\\nif os.getenv(\"COVERAGE_PROCESS_START\"): import coverage; coverage.process_startup()')\n",
+        );
+        assert!(
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).is_some(),
+            "standard coverage.py .pth hook should succeed when COVERAGE_PROCESS_START is unset"
+        );
+
+        // Arbitrary executable `.pth` modifying sys.path MUST fail closed (`None`)!
+        write_file(
+            &venv_site.join("dynamic_inject.pth"),
+            b"import sys; sys.path.append('/tmp/external_site_packages')\n",
+        );
+        assert!(
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).is_none(),
+            "executable .pth lines mutating sys.path must fail closed"
+        );
+    }
+
+    #[test]
+    fn copy_mode_unix_venv_hashes_base_libpython_shared_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py314");
+        let repo = tmp.path().join("repo");
+        let venv = repo.join(".venv");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let base_bin = base_dir.join("bin").join("python3.14");
+        let base_lib = base_dir.join("lib").join("libpython3.14.so.1.0");
+        write_file(&base_bin, b"base-bin-3.14");
+        make_executable(&base_bin);
+        write_file(&base_lib, b"libpython-v1");
+
+        // Copy-mode venv: `<venv>/bin/python` is a regular file (NOT a symlink), no libpython in venv.
+        let venv_exe = venv.join("bin").join("python");
+        write_file(&venv_exe, b"copied-launcher-3.14");
+        make_executable(&venv_exe);
+        let venv_site = venv.join("lib").join("python3.14").join("site-packages");
+        fs::create_dir_all(&venv_site).unwrap();
+        write_file(&venv_site.join("mod.py"), b"X = 1\n");
+        write_file(
+            &venv.join("pyvenv.cfg"),
+            format!(
+                "home = {}\nimplementation = CPython\nversion_info = 3.14.0\ninclude-system-site-packages = false\n",
+                base_bin.parent().unwrap().display()
+            )
+            .as_bytes(),
+        );
+
+        let env = BTreeMap::new();
+        let fp1 = compute_interpreter_env_fingerprint(&repo, &venv_exe.to_string_lossy(), &env)
+            .expect("fp1");
+
+        // Updating the base installation's `libpython3.14.so.1.0` MUST invalidate the fingerprint!
+        write_file(&base_lib, b"libpython-v2-patched");
+        let fp2 = compute_interpreter_env_fingerprint(&repo, &venv_exe.to_string_lossy(), &env)
+            .expect("fp2");
+        assert_ne!(
+            fp1.fingerprint, fp2.fingerprint,
+            "copy-mode venv must hash base libpython shared library"
+        );
+    }
+
+    #[test]
+    fn relative_python_exe_resolves_against_project_root_before_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let (exe, site) = create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
+        let rel_exe = if cfg!(windows) {
+            ".venv\\Scripts\\python.exe"
+        } else {
+            ".venv/bin/python"
+        };
+        let env = BTreeMap::new();
+
+        let fp_rel = compute_interpreter_env_fingerprint(&repo, rel_exe, &env)
+            .expect("relative python_exe resolves inside project_root");
+        let fp_abs = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env)
+            .expect("absolute python_exe");
+        assert_eq!(fp_rel.fingerprint, fp_abs.fingerprint);
+        assert_eq!(
+            clean_canonical_path(fp_rel.resolved_python_exe),
+            clean_canonical_path(fp_abs.resolved_python_exe)
+        );
+
+        // Mutating the project's venv changes the fingerprint computed from the relative path.
+        write_file(&site.join("project_only.py"), b"P = 1\n");
+        let fp_rel2 = compute_interpreter_env_fingerprint(&repo, rel_exe, &env).unwrap();
+        assert_ne!(fp_rel.fingerprint, fp_rel2.fingerprint);
     }
 
     #[test]
@@ -2022,7 +2301,6 @@ mod tests {
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join("src")).unwrap();
 
-        // `include-system-site-packages = true` activates user-site packages!
         let (exe, _venv_site) =
             create_mock_venv(&repo.join(".venv"), &base_dir, &repo, true, "3.12.8");
         let user_base = tmp.path().join("custom-userbase");
@@ -2042,7 +2320,6 @@ mod tests {
             "PYTHONSAFEPATH=1 must NOT disable user-site packages"
         );
 
-        // Now create the user-site directory with a `[pytest11]` plugin.
         let user_site = if cfg!(windows) {
             user_base.join("Python312").join("site-packages")
         } else {
@@ -2066,8 +2343,6 @@ mod tests {
             "creating a user-site plugin under PYTHONSAFEPATH=1 must invalidate the fingerprint"
         );
 
-        // Setting PYTHONNOUSERSITE=1 disables user-site and changes the fingerprint, and editing
-        // user-site while PYTHONNOUSERSITE=1 must NOT change the fingerprint!
         let mut env_no_user = env_safepath.clone();
         env_no_user.insert("PYTHONNOUSERSITE".to_owned(), "1".to_owned());
         let fp_disabled_1 =
@@ -2095,7 +2370,6 @@ mod tests {
         let (exe, venv_site) =
             create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
 
-        // Non-empty PYTHONHOME fails closed.
         let mut env = BTreeMap::new();
         env.insert("PYTHONHOME".to_owned(), "/custom/python".to_owned());
         assert!(
@@ -2103,7 +2377,6 @@ mod tests {
             "non-empty PYTHONHOME must fail closed"
         );
 
-        // Removing site-packages fails closed.
         fs::remove_dir_all(&venv_site).unwrap();
         assert!(
             compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &BTreeMap::new())
@@ -2132,7 +2405,6 @@ mod tests {
         let fp1 =
             compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).expect("fp1");
 
-        // Editing an external `.pth` target outside `project_root` invalidates the fingerprint.
         write_file(&external_pkg.join("ext_mod.py"), b"VAL = 2\n");
         let fp2 =
             compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).expect("fp2");
@@ -2141,7 +2413,6 @@ mod tests {
             "editing an external .pth target must invalidate CAS env fingerprint"
         );
 
-        // Toggling PYTHONOPTIMIZE=1 invalidates the fingerprint (asserts disabled!).
         let mut env_opt = BTreeMap::new();
         env_opt.insert("PYTHONOPTIMIZE".to_owned(), "1".to_owned());
         let fp3 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env_opt)
@@ -2151,7 +2422,6 @@ mod tests {
             "PYTHONOPTIMIZE=1 must invalidate CAS env fingerprint"
         );
 
-        // Setting PYTHONPATH to an external directory invalidates on edits inside that directory.
         let pp_dir = tmp.path().join("pp_extra");
         write_file(&pp_dir.join("helper.py"), b"A = 1\n");
         let mut env_pp = BTreeMap::new();

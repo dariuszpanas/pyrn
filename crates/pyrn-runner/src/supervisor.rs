@@ -1298,6 +1298,7 @@ pub async fn execute_on_pool(
             Vec::new()
         },
         traces: all_traces,
+        daemon_runtime_env_fp: None,
     };
 
     Ok((report, surviving_workers))
@@ -2015,6 +2016,7 @@ pub fn empty_report(
         results: Vec::new(),
         collected_nodeids: Vec::new(),
         traces: Vec::new(),
+        daemon_runtime_env_fp: None,
     }
 }
 
