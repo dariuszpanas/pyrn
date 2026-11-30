@@ -180,6 +180,10 @@ pub struct ParsedPyFile {
     /// True when this file contains a relative wildcard import (`from .pkg import *`).
     #[serde(default)]
     pub has_relative_wildcard: bool,
+    /// True when this file defines a `pytest_*` hook function or a class containing a
+    /// `pytest_*` hook method (e.g. `pytest_generate_tests` in a test module or class).
+    #[serde(default)]
+    pub has_pytest_hook: bool,
     /// Non-stdlib absolute (`level == 0`) wildcard import module names (`from mod import *`).
     #[serde(default)]
     pub wildcard_import_modules: Vec<String>,
@@ -810,6 +814,7 @@ pub fn parse_python_file(
         tracked_import_bindings,
         local_assign_rhs_refs: ctx.local_assign_rhs_refs,
         has_relative_wildcard,
+        has_pytest_hook: ctx.has_pytest_hook,
         wildcard_import_modules: ctx.wildcard_import_modules.into_iter().collect(),
         imported_pytest_hook_modules: ctx.imported_pytest_hook_modules.into_iter().collect(),
         module_taint_reasons: mod_taints,
@@ -1587,6 +1592,7 @@ fn fallback_parsed(
         tracked_import_bindings: BTreeMap::new(),
         local_assign_rhs_refs: BTreeMap::new(),
         has_relative_wildcard: false,
+        has_pytest_hook: true,
         wildcard_import_modules: Vec::new(),
         imported_pytest_hook_modules: Vec::new(),
         module_taint_reasons: vec!["parse_fallback".to_string()],
@@ -1659,6 +1665,9 @@ impl ExtractCtx<'_> {
                             .entry(bound.clone())
                             .or_default()
                             .insert(entry);
+                        if is_collectable_test_binding(&bound, self.config) {
+                            self.test_carrier_roots.insert(bound.clone());
+                        }
                     }
                     if mod_name == "pytest" || mod_name == "_pytest.mark" {
                         self.imports_pytest = true;
@@ -1698,9 +1707,12 @@ impl ExtractCtx<'_> {
                                 .insert(entry.clone());
                             if is_top_level {
                                 self.top_level_import_bindings
-                                    .entry(bound)
+                                    .entry(bound.clone())
                                     .or_default()
                                     .insert(entry);
+                                if is_collectable_test_binding(&bound, self.config) {
+                                    self.test_carrier_roots.insert(bound);
+                                }
                             }
                         }
                     }
@@ -1734,9 +1746,12 @@ impl ExtractCtx<'_> {
                             .insert(entry.clone());
                         if is_top_level {
                             self.top_level_import_bindings
-                                .entry(bound)
+                                .entry(bound.clone())
                                 .or_default()
                                 .insert(entry);
+                            if is_collectable_test_binding(&bound, self.config) {
+                                self.test_carrier_roots.insert(bound);
+                            }
                         }
                         if name.starts_with("pytest_") {
                             self.imported_pytest_hook_modules
@@ -1803,6 +1818,9 @@ impl ExtractCtx<'_> {
                             .entry(n.id.to_string())
                             .or_default();
                         collect_expr_name_refs(&a.value, rhs_entry);
+                        if is_collectable_test_binding(n.id.as_str(), self.config) {
+                            self.test_carrier_roots.insert(n.id.to_string());
+                        }
                         match n.id.as_str() {
                             "pytest_plugins" => {
                                 if !is_literal_string_or_seq(&a.value) {
@@ -1832,6 +1850,9 @@ impl ExtractCtx<'_> {
                         .entry(n.id.to_string())
                         .or_default();
                     collect_expr_name_refs(val, rhs_entry);
+                    if is_collectable_test_binding(n.id.as_str(), self.config) {
+                        self.test_carrier_roots.insert(n.id.to_string());
+                    }
                     match n.id.as_str() {
                         "pytest_plugins" => {
                             if !is_literal_string_or_seq(val) {
@@ -1916,6 +1937,19 @@ impl ExtractCtx<'_> {
             }
             Stmt::ClassDef(c) => {
                 self.visit_class(c);
+            }
+            Stmt::Expr(e) => {
+                if matches!(e.value.as_ref(), Expr::Call(_)) {
+                    let mut refs = BTreeSet::new();
+                    collect_expr_name_refs(&e.value, &mut refs);
+                    if refs
+                        .iter()
+                        .any(|r| r == "pytestmark" || is_collectable_test_binding(r, self.config))
+                    {
+                        self.test_carrier_roots.extend(refs);
+                    }
+                }
+                self.visit_stmt_deep(stmt, false, false, false, None, &mut Vec::new());
             }
             _ => {
                 self.visit_stmt_deep(stmt, false, false, false, None, &mut Vec::new());
@@ -2027,6 +2061,7 @@ impl ExtractCtx<'_> {
             }
             self.visit_expr(dec, &mut dec_taints);
         }
+        self.visit_arg_defaults(args, &mut dec_taints);
 
         let params = extract_param_names(args);
         let is_cache_reset_only = self.is_conftest && is_cache_reset_fixture_body(body);
@@ -2146,7 +2181,7 @@ impl ExtractCtx<'_> {
     ) {
         match stmt {
             Stmt::Import(imp) => {
-                self.record_pytest_import_aliases(stmt, false);
+                self.record_pytest_import_aliases(stmt, !is_local);
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 self.check_import_signals(None, &names);
                 self.imports.push(ImportRef {
@@ -2162,7 +2197,7 @@ impl ExtractCtx<'_> {
                 });
             }
             Stmt::ImportFrom(imp) => {
-                self.record_pytest_import_aliases(stmt, false);
+                self.record_pytest_import_aliases(stmt, !is_local);
                 let module = imp.module.as_ref().map(|m| m.to_string());
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 let is_wildcard = names.iter().any(|n| n == "*");
@@ -2181,10 +2216,18 @@ impl ExtractCtx<'_> {
                 });
             }
             Stmt::FunctionDef(f) => {
+                if f.name.as_str().starts_with("pytest_") {
+                    self.has_pytest_hook = true;
+                }
+                let is_collectable = is_collectable_test_binding(f.name.as_str(), self.config);
                 for d in &f.decorator_list {
                     record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
+                    if is_collectable {
+                        record_carrier_root_expr(d, &mut self.test_carrier_roots);
+                    }
                     self.visit_expr(d, taints);
                 }
+                self.visit_arg_defaults(&f.args, taints);
                 for s in &f.body {
                     self.visit_stmt_deep(
                         s,
@@ -2197,10 +2240,18 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::AsyncFunctionDef(f) => {
+                if f.name.as_str().starts_with("pytest_") {
+                    self.has_pytest_hook = true;
+                }
+                let is_collectable = is_collectable_test_binding(f.name.as_str(), self.config);
                 for d in &f.decorator_list {
                     record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
+                    if is_collectable {
+                        record_carrier_root_expr(d, &mut self.test_carrier_roots);
+                    }
                     self.visit_expr(d, taints);
                 }
+                self.visit_arg_defaults(&f.args, taints);
                 for s in &f.body {
                     self.visit_stmt_deep(
                         s,
@@ -2213,12 +2264,19 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::ClassDef(c) => {
+                let is_collectable = is_collectable_test_binding(c.name.as_str(), self.config);
                 for d in &c.decorator_list {
                     record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
+                    if is_collectable {
+                        record_carrier_root_expr(d, &mut self.test_carrier_roots);
+                    }
                     self.visit_expr(d, taints);
                 }
                 for b in &c.bases {
                     record_carrier_root_expr(b, &mut self.decorator_or_base_roots);
+                    if is_collectable {
+                        record_carrier_root_expr(b, &mut self.test_carrier_roots);
+                    }
                     self.visit_expr(b, taints);
                 }
                 for s in &c.body {
@@ -2251,6 +2309,9 @@ impl ExtractCtx<'_> {
                             .entry(n.id.to_string())
                             .or_default();
                         collect_expr_name_refs(&a.value, rhs_entry);
+                        if is_collectable_test_binding(n.id.as_str(), self.config) {
+                            self.test_carrier_roots.insert(n.id.to_string());
+                        }
                     }
                     if target_mutates_markers(t, pytest_ctx) {
                         self.uses_dynamic_markers = true;
@@ -2303,6 +2364,9 @@ impl ExtractCtx<'_> {
                         .entry(n.id.to_string())
                         .or_default();
                     collect_expr_name_refs(v, rhs_entry);
+                    if is_collectable_test_binding(n.id.as_str(), self.config) {
+                        self.test_carrier_roots.insert(n.id.to_string());
+                    }
                 }
                 if target_mutates_markers(&a.target, pytest_ctx) {
                     self.uses_dynamic_markers = true;
@@ -2936,7 +3000,10 @@ impl ExtractCtx<'_> {
                 self.visit_expr(&n.value, taints);
             }
             Expr::UnaryOp(u) => self.visit_expr(&u.operand, taints),
-            Expr::Lambda(l) => self.visit_expr(&l.body, taints),
+            Expr::Lambda(l) => {
+                self.visit_arg_defaults(&l.args, taints);
+                self.visit_expr(&l.body, taints);
+            }
             Expr::IfExp(i) => {
                 self.visit_expr(&i.test, taints);
                 self.visit_expr(&i.body, taints);
@@ -3049,6 +3116,19 @@ impl ExtractCtx<'_> {
                 {
                     self.uses_dynamic_markers = true;
                 }
+            }
+        }
+    }
+
+    fn visit_arg_defaults(&mut self, args: &Arguments, taints: &mut Vec<String>) {
+        for a in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            if let Some(def) = &a.default {
+                self.visit_expr(def, taints);
             }
         }
     }
@@ -4074,6 +4154,13 @@ fn collect_tracked_import_ref(imp: &ImportRef, out: &mut BTreeSet<(String, Optio
             }
         }
     }
+}
+
+fn is_collectable_test_binding(name: &str, config: &PyrnConfig) -> bool {
+    config.matches_test_function(name)
+        || config.matches_test_class(name)
+        || name.starts_with("test_")
+        || name.starts_with("Test")
 }
 
 fn record_carrier_root_expr(expr: &Expr, out: &mut BTreeSet<String>) {

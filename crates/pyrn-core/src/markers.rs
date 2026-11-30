@@ -343,6 +343,12 @@ fn inspect_marker_config_guards(
                     scan_pytest_arg_tokens(&toks, &mut guards);
                 }
             }
+            if has_nonstandard_test_pattern(ini.get("python_functions"), &["test", "Test"])
+                || has_nonstandard_test_pattern(ini.get("python_classes"), &["Test"])
+            {
+                guards.fail_closed_all = true;
+                return guards;
+            }
         }
     }
 
@@ -358,6 +364,26 @@ fn inspect_marker_config_guards(
 
     scan_pytest_arg_tokens(extra_pytest_args, &mut guards);
     guards
+}
+
+fn has_nonstandard_test_pattern(val: Option<&toml::Value>, allowed_prefixes: &[&str]) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    let check_pat = |pat: &str| {
+        let p = pat.trim();
+        !p.is_empty() && !allowed_prefixes.iter().any(|pref| p.starts_with(pref))
+    };
+    if let Some(s) = v.as_str() {
+        return s.split_whitespace().any(check_pat);
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .any(|s| s.split_whitespace().any(check_pat));
+    }
+    true
 }
 
 fn pyproject_declares_pytest11(val: &toml::Value) -> bool {
@@ -427,6 +453,15 @@ fn inspect_ini_marker_guards(filename: &str, raw: &str, guards: &mut MarkerConfi
             } else if key == "addopts" {
                 addopts_buf.push(' ');
                 addopts_buf.push_str(val);
+            } else if (key == "python_functions"
+                && !val
+                    .split_whitespace()
+                    .all(|p| p.starts_with("test") || p.starts_with("Test")))
+                || (key == "python_classes"
+                    && !val.split_whitespace().all(|p| p.starts_with("Test")))
+            {
+                guards.fail_closed_all = true;
+                return;
             }
         }
     }
@@ -518,6 +553,14 @@ fn record_override_ini_value(val: &str, guards: &mut MarkerConfigGuards) {
         let value = v.trim();
         if key.eq_ignore_ascii_case("asyncio_mode") && value.eq_ignore_ascii_case("auto") {
             guards.dynamic_markers.insert("asyncio".to_owned());
+        } else if (key.eq_ignore_ascii_case("python_functions")
+            && !value
+                .split_whitespace()
+                .all(|p| p.starts_with("test") || p.starts_with("Test")))
+            || (key.eq_ignore_ascii_case("python_classes")
+                && !value.split_whitespace().all(|p| p.starts_with("Test")))
+        {
+            guards.fail_closed_all = true;
         } else if key.eq_ignore_ascii_case("addopts") && !value.is_empty() {
             // Conservatively scan overridden `addopts` for newly enabled plugins/doctests,
             // without letting `-o addopts=-p no:...` suppress plugin inspection.
@@ -1091,6 +1134,10 @@ impl DependencyGraph {
                     .pytest_plugins
                     .iter()
                     .any(|plug| !self.module_to_path.contains_key(plug))
+                    || parsed
+                        .imported_pytest_hook_modules
+                        .iter()
+                        .any(|m| !self.module_to_path.contains_key(m))
                 {
                     must_keep = true;
                     break;
@@ -1136,6 +1183,14 @@ impl DependencyGraph {
                         must_keep = true;
                         break;
                     }
+                    let owned_root_refs: Option<Vec<(String, Option<String>)>> =
+                        if is_root && parsed.has_pytest_hook {
+                            let mut combined = parsed.test_carrier_refs.clone();
+                            combined.extend(parsed.hook_external_refs.iter().cloned());
+                            Some(combined)
+                        } else {
+                            None
+                        };
                     let owned_sym_refs: Option<Vec<(String, Option<String>)>> = if is_root {
                         None
                     } else if let Some(ref sym) = sym_filter {
@@ -1143,13 +1198,16 @@ impl DependencyGraph {
                     } else {
                         None
                     };
-                    let refs: &[(String, Option<String>)] = if is_root {
-                        &parsed.test_carrier_refs
-                    } else if let Some(ref sym_refs) = owned_sym_refs {
-                        sym_refs
-                    } else {
-                        &parsed.all_external_imports
-                    };
+                    let refs: &[(String, Option<String>)] =
+                        if let Some(ref root_refs) = owned_root_refs {
+                            root_refs
+                        } else if is_root {
+                            &parsed.test_carrier_refs
+                        } else if let Some(ref sym_refs) = owned_sym_refs {
+                            sym_refs
+                        } else {
+                            &parsed.all_external_imports
+                        };
                     for (mod_name, sym_opt) in refs {
                         if let Some((target_path, next_sym)) =
                             self.resolve_carrier_ref(&curr, mod_name, sym_opt.as_deref())

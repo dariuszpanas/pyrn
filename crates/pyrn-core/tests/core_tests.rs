@@ -2386,4 +2386,52 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
     assert!(disabled.contains("pytest_cov"));
     assert!(!disabled.contains("demo"));
     assert!(!disabled.contains("after_dd"));
+
+    // 13. Function/nested/lambda default argument markers, test-module `pytest_generate_tests`
+    //     referencing external `CASES`, and externally imported collectable tests (`test_*`/`Test*`).
+    let mut r5_tree = tree.clone();
+    r5_tree.insert(
+        "tests/test_default_arg_marker.py",
+        b"import pytest\n\ndef marked(fn, marker=pytest.mark.selected):\n    return marker(fn)\n\n@marked\ndef test_one():\n    assert True\n"
+            .to_vec(),
+    );
+    r5_tree.insert(
+        "tests/test_nested_default_arg.py",
+        b"import pytest\n\ndef outer():\n    def inner(fn, *, marker=pytest.mark.selected):\n        return marker(fn)\n    return inner\n\n@outer()\ndef test_two():\n    assert True\n"
+            .to_vec(),
+    );
+    r5_tree.insert(
+        "tests/test_generate_tests_ext.py",
+        b"from shared_support import CASES\n\ndef pytest_generate_tests(metafunc):\n    if 'x' in metafunc.fixturenames:\n        metafunc.parametrize('x', CASES)\n\ndef test_gen(x):\n    assert x\n"
+            .to_vec(),
+    );
+    r5_tree.insert(
+        "tests/test_imported_test_fn.py",
+        b"from shared_support import test_selected\n".to_vec(),
+    );
+    r5_tree.insert(
+        "tests/test_imported_test_cls.py",
+        b"from shared_support import TestSelected\n".to_vec(),
+    );
+    let r5_cands = vec![
+        "tests/test_default_arg_marker.py".to_owned(),
+        "tests/test_nested_default_arg.py".to_owned(),
+        "tests/test_generate_tests_ext.py".to_owned(),
+        "tests/test_imported_test_fn.py".to_owned(),
+        "tests/test_imported_test_cls.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let r5_graph = DependencyGraph::build(&r5_tree, None, GraphConfig::default());
+    assert_eq!(
+        r5_graph
+            .prefilter_files_for_marker_expr(&r5_tree, &r5_cands, "selected", &[])
+            .expect("default-arg markers, test-module hooks, and imported tests must be retained"),
+        BTreeSet::from([
+            "tests/test_default_arg_marker.py".to_owned(),
+            "tests/test_nested_default_arg.py".to_owned(),
+            "tests/test_generate_tests_ext.py".to_owned(),
+            "tests/test_imported_test_fn.py".to_owned(),
+            "tests/test_imported_test_cls.py".to_owned(),
+        ])
+    );
 }

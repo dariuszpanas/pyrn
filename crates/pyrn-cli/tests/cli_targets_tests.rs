@@ -1261,4 +1261,56 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j8: serde_json::Value = serde_json::from_slice(&out_helper_ep.stdout).expect("json");
     assert_eq!(j8["receipt"]["tests_failed"], 1, "{j8}");
+
+    // 6. Default-argument decorator marker, test-module `pytest_generate_tests` referencing
+    //    external `CASES`, and externally imported collectable `test_selected` function.
+    fs::remove_file(tests_dir.join("test_unmarked.py")).unwrap();
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import pytest\nCASES = [pytest.param(1, marks=pytest.mark.r5_selected)]\n\n@pytest.mark.r5_selected\ndef test_reexported():\n    assert False, 'imported test must run'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_default_arg.py"),
+        "import pytest\n\ndef marked(fn, marker=pytest.mark.r5_selected):\n    return marker(fn)\n\n@marked\ndef test_default_marker():\n    assert False, 'default-arg marker must run'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_gen_ext.py"),
+        "from shared_test_support import CASES\n\ndef pytest_generate_tests(metafunc):\n    if 'x' in metafunc.fixturenames:\n        metafunc.parametrize('x', CASES)\n\ndef test_gen_case(x):\n    assert False, 'pytest_generate_tests external CASES must run'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_reexport_fn.py"),
+        "from shared_test_support import test_reexported\n",
+    )
+    .unwrap();
+    let out_r5 = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r5_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with default-arg marker, pytest_generate_tests, and re-exported test");
+    assert_eq!(
+        out_r5.status.code(),
+        Some(1),
+        "default-arg marker, pytest_generate_tests, and imported test must all execute and fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_r5.stdout),
+        String::from_utf8_lossy(&out_r5.stderr),
+    );
+    let j9: serde_json::Value = serde_json::from_slice(&out_r5.stdout).expect("json");
+    assert_eq!(j9["receipt"]["tests_failed"], 3, "{j9}");
 }
