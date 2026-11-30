@@ -1882,14 +1882,34 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
         Some(vec![])
     );
     assert_eq!(
-        parse_required_positive_marker_clauses("postgresql(version='16') and not slow"),
+        parse_required_positive_marker_clauses(
+            "postgresql(version='16', retries=-1, strict=True, flag=False, tag=None) and not slow"
+        ),
         Some(vec![c(&["postgresql"])])
     );
-    assert_eq!(
-        parse_required_positive_marker_clauses("postgresql and"),
-        None
-    );
-    assert_eq!(parse_required_positive_marker_clauses("(postgresql"), None);
+    // Malformed marker-call syntax and non-space/tab whitespace must fail closed (`None`) so
+    // pytest surfaces its own `UsageError` rather than being bypassed by pre-filtering.
+    for malformed in [
+        "postgresql and",
+        "(postgresql",
+        "selected(broken)",
+        "selected()",
+        "selected(for=1)",
+        "selected(True=1)",
+        "selected(a=1, a=2)",
+        "selected(a='x\\y')",
+        "selected(a=1,)",
+        "selected(a=1.5)",
+        "selected(a=+1)",
+        "selected(a=foo)",
+        "selected\n",
+    ] {
+        assert_eq!(
+            parse_required_positive_marker_clauses(malformed),
+            None,
+            "malformed marker expression `{malformed}` must fail closed"
+        );
+    }
 
     // Build a realistic repo with `conftest.py` adding `tooling` dynamically via `add_marker`,
     // plus direct, aliased, `pytestmark`, helper-inherited, dynamic-mark, and unrelated test files.

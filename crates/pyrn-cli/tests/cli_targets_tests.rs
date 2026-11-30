@@ -1908,4 +1908,83 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j22: serde_json::Value = serde_json::from_slice(&out_ann.stdout).expect("json");
     assert_eq!(j22["receipt"]["tests_failed"], 2, "{j22}");
+
+    // 16. Malformed marker-call arguments (`-m 'selected(broken)'`) AND `--strict-markers`
+    //     with an unknown marker on an unmarked suite must surface pytest's UsageError rather
+    //     than silently returning an empty report.
+    fs::remove_file(tests_dir.join("test_ann_return.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_ann_param.py")).unwrap();
+    let out_bad_expr = Command::new(bin)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "selected(broken)",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with malformed marker-call expr");
+    assert!(
+        !out_bad_expr.status.success() && out_bad_expr.status.code() != Some(5),
+        "malformed -m 'selected(broken)' must surface pytest UsageError (not exit 0 or 5): status={:?} stdout={} stderr={}",
+        out_bad_expr.status.code(),
+        String::from_utf8_lossy(&out_bad_expr.stdout),
+        String::from_utf8_lossy(&out_bad_expr.stderr),
+    );
+    let j23: serde_json::Value = serde_json::from_slice(&out_bad_expr.stdout).expect("json");
+    assert_eq!(j23["ok"], false, "{j23}");
+    assert_eq!(j23["receipt"]["verdict"], "failed", "{j23}");
+    assert!(
+        j23["receipt"]["crash_capsule"]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("UsageError") && s.contains("expected =")),
+        "malformed -m must record pytest UsageError in crash_capsule: {j23}"
+    );
+
+    let out_strict_unknown = Command::new(bin)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "unknown_strict_marker",
+            "--json",
+            "--",
+            "--strict-markers",
+        ])
+        .output()
+        .expect("pyrn with --strict-markers unknown marker");
+    assert!(
+        !out_strict_unknown.status.success() && out_strict_unknown.status.code() != Some(5),
+        "--strict-markers with unknown marker must surface pytest UsageError: status={:?} stdout={} stderr={}",
+        out_strict_unknown.status.code(),
+        String::from_utf8_lossy(&out_strict_unknown.stdout),
+        String::from_utf8_lossy(&out_strict_unknown.stderr),
+    );
+    let j24: serde_json::Value = serde_json::from_slice(&out_strict_unknown.stdout).expect("json");
+    assert_eq!(j24["ok"], false, "{j24}");
+    assert_eq!(j24["receipt"]["verdict"], "failed", "{j24}");
+    assert!(
+        j24["receipt"]["crash_capsule"]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("UsageError") && s.contains("Unknown marker")),
+        "--strict-markers unknown marker must record pytest UsageError in crash_capsule: {j24}"
+    );
 }

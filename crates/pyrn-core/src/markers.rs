@@ -64,7 +64,9 @@ fn tokenize_marker_expr(input: &str) -> Option<Vec<MarkerToken>> {
 
     while i < len {
         let b = bytes[i];
-        if b.is_ascii_whitespace() {
+        // Pytest's `_pytest.mark.expression.Scanner` only treats space and tab as whitespace;
+        // other ASCII whitespace (e.g. `\n`, `\r`) raises `SyntaxError` and must fail closed.
+        if is_pytest_expr_space(b) {
             i += 1;
             continue;
         }
@@ -90,14 +92,15 @@ fn tokenize_marker_expr(input: &str) -> Option<Vec<MarkerToken>> {
                 "or" => out.push(MarkerToken::Or),
                 "not" => out.push(MarkerToken::Not),
                 _ => {
-                    // Support pytest 8+ parametrized marker matcher syntax `marker(arg=val)` by
-                    // skipping balanced argument parentheses while keeping `marker` as the atom.
+                    // Support pytest 8+ parametrized marker matcher syntax `marker(k=v, ...)`
+                    // ONLY when arguments strictly match `_pytest.mark.expression`'s grammar;
+                    // any malformed call fails closed so pytest surfaces its `UsageError`.
                     let mut j = i;
-                    while j < len && bytes[j].is_ascii_whitespace() {
+                    while j < len && is_pytest_expr_space(bytes[j]) {
                         j += 1;
                     }
                     if j < len && bytes[j] == b'(' {
-                        let after = skip_balanced_parens(bytes, j)?;
+                        let after = validate_marker_kwargs(input, j)?;
                         i = after;
                     }
                     out.push(MarkerToken::Ident(word.to_owned()));
@@ -111,6 +114,10 @@ fn tokenize_marker_expr(input: &str) -> Option<Vec<MarkerToken>> {
     Some(out)
 }
 
+fn is_pytest_expr_space(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
@@ -119,45 +126,153 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn skip_balanced_parens(bytes: &[u8], open_idx: usize) -> Option<usize> {
+fn is_pytest_scanner_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b':' | b'+' | b'-' | b'.' | b'[' | b']' | b'\\' | b'/'
+        )
+}
+
+fn is_python_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "False"
+            | "None"
+            | "True"
+            | "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
+
+/// Strictly validate pytest 8+ `marker(name=value, ...)` kwargs against `_pytest.mark.expression`:
+/// - At least one `name = value` pair (empty `()` is rejected).
+/// - `name` must be an ASCII Python identifier, not a Python keyword, and unique within the call.
+/// - `value` must be an unescaped `'...'`/`"..."` string (no `\`), an integer `(-)?[0-9]+`,
+///   or `True` / `False` / `None`.
+/// - No trailing comma; whitespace restricted to space/tab.
+fn validate_marker_kwargs(input: &str, open_idx: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
     if bytes.get(open_idx) != Some(&b'(') {
         return None;
     }
-    let mut depth = 0usize;
-    let mut i = open_idx;
-    let mut quote: Option<u8> = None;
+    let mut i = open_idx + 1;
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
+    loop {
+        while i < len && is_pytest_expr_space(bytes[i]) {
             i += 1;
-            continue;
         }
-        match b {
-            b'\'' | b'"' => {
-                quote = Some(b);
-            }
-            b'(' => {
-                depth += 1;
-            }
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            _ => {}
+        if i >= len || !is_ident_start(bytes[i]) {
+            return None;
+        }
+        let key_start = i;
+        i += 1;
+        while i < len && is_ident_continue(bytes[i]) {
+            i += 1;
+        }
+        let key = &input[key_start..i];
+        if is_python_keyword(key) || !seen_keys.insert(key) {
+            return None;
+        }
+
+        while i < len && is_pytest_expr_space(bytes[i]) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            return None;
         }
         i += 1;
+
+        while i < len && is_pytest_expr_space(bytes[i]) {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                let c = bytes[i];
+                // `_pytest.mark.expression.Scanner` forbids backslash escaping in string literals.
+                if c == b'\\' {
+                    return None;
+                }
+                i += 1;
+                if c == quote {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return None;
+            }
+        } else {
+            let val_start = i;
+            while i < len && is_pytest_scanner_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let val = &input[val_start..i];
+            if val.is_empty() {
+                return None;
+            }
+            let is_int = val.bytes().all(|c| c.is_ascii_digit())
+                || (val.starts_with('-')
+                    && val.len() > 1
+                    && val[1..].bytes().all(|c| c.is_ascii_digit()));
+            let is_builtin = matches!(val, "True" | "False" | "None");
+            if !is_int && !is_builtin {
+                return None;
+            }
+        }
+
+        while i < len && is_pytest_expr_space(bytes[i]) {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(&b',') => {
+                i += 1;
+            }
+            Some(&b')') => {
+                return Some(i + 1);
+            }
+            _ => return None,
+        }
     }
-    None
 }
 
 struct Parser<'a> {

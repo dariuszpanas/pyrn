@@ -402,7 +402,14 @@ pub async fn execute_unified_run_with_env(
             &run_cfg.extra_pytest_args,
             &marker_env,
         ) {
-            selected_files.retain(|f| kept.contains(f));
+            if kept.is_empty() {
+                if let Some(probe) = selected_files.iter().next().cloned() {
+                    selected_files.clear();
+                    selected_files.insert(probe);
+                }
+            } else {
+                selected_files.retain(|f| kept.contains(f));
+            }
         }
     }
 

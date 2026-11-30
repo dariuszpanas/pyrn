@@ -950,7 +950,14 @@ pub(crate) fn prefilter_discovered_files_for_markers(
         extra_pytest_args,
         &env_ctx,
     ) {
-        files.retain(|f| kept.contains(&normalize_rel_path(&f.rel_path)));
+        if kept.is_empty() {
+            // Keep one probe candidate so pytest still boots to validate `-m` syntax,
+            // `--strict-markers` / `strict_markers`, and CLI flags rather than returning an
+            // empty report without invoking pytest.
+            files.truncate(1);
+        } else {
+            files.retain(|f| kept.contains(&normalize_rel_path(&f.rel_path)));
+        }
     }
 }
 
