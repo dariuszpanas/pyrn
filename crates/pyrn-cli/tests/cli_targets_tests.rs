@@ -1635,4 +1635,85 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j16: serde_json::Value = serde_json::from_slice(&out_cfg.stdout).expect("json");
     assert_eq!(j16["receipt"]["tests_failed"], 1, "{j16}");
+
+    // 12. Pytest 9 native `pytest.toml` AND `-o python_functions=test*` override must both
+    //     fail closed so non-`test_*` decorated functions execute and fail.
+    fs::remove_file(repo.path().join("custom.ini")).unwrap();
+    fs::write(
+        tests_dir.join("test_custom_fn.py"),
+        "from shared_test_support import selected\n\n@selected\ndef testfoo():\n    assert False, '-o python_functions=test* must not drop testfoo'\n",
+    )
+    .unwrap();
+    let out_o_fn = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-o",
+            "python_functions=test*",
+            "-n",
+            "1",
+            "-m",
+            "custom_ini_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with -o python_functions=test*");
+    assert_eq!(
+        out_o_fn.status.code(),
+        Some(1),
+        "-o python_functions=test* must bypass pre-filter and run testfoo: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_o_fn.stdout),
+        String::from_utf8_lossy(&out_o_fn.stderr),
+    );
+    let j17: serde_json::Value = serde_json::from_slice(&out_o_fn.stdout).expect("json");
+    assert_eq!(j17["receipt"]["tests_failed"], 1, "{j17}");
+
+    fs::remove_file(repo.path().join("pyproject.toml")).unwrap();
+    fs::write(
+        repo.path().join("pytest.toml"),
+        "[pytest]\ntestpaths = [\"tests\"]\npython_functions = [\"check_*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_custom_fn.py"),
+        "from shared_test_support import selected\n\n@selected\ndef check_from_pytest_toml():\n    assert False, 'pytest.toml python_functions must not drop check_from_pytest_toml'\n",
+    )
+    .unwrap();
+    let out_pt_toml = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "custom_ini_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with pytest.toml");
+    assert_eq!(
+        out_pt_toml.status.code(),
+        Some(1),
+        "pytest.toml must bypass pre-filter and run check_from_pytest_toml: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_pt_toml.stdout),
+        String::from_utf8_lossy(&out_pt_toml.stderr),
+    );
+    let j18: serde_json::Value = serde_json::from_slice(&out_pt_toml.stdout).expect("json");
+    assert_eq!(j18["receipt"]["tests_failed"], 1, "{j18}");
 }

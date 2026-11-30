@@ -817,6 +817,8 @@ pub(crate) fn has_unindexed_conftest_or_pytest_config(
 ) -> bool {
     for cfg in [
         "pyproject.toml",
+        "pytest.toml",
+        ".pytest.toml",
         "pytest.ini",
         ".pytest.ini",
         "tox.ini",

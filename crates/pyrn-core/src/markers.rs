@@ -311,6 +311,18 @@ fn inspect_marker_config_guards(
 ) -> MarkerConfigGuards {
     let mut guards = MarkerConfigGuards::default();
 
+    // Pytest 9+ supports native `pytest.toml` / `.pytest.toml` configuration files; fail closed
+    // whenever present so custom collection patterns or plugins declared there are never bypassed.
+    if tree.paths().iter().any(|p| {
+        p == "pytest.toml"
+            || p == ".pytest.toml"
+            || p.ends_with("/pytest.toml")
+            || p.ends_with("/.pytest.toml")
+    }) {
+        guards.fail_closed_all = true;
+        return guards;
+    }
+
     // Check `pyproject.toml` for local `pytest11` entry points, `asyncio_mode`, and `addopts`.
     if let Some(raw) = tree
         .get("pyproject.toml")
@@ -343,7 +355,7 @@ fn inspect_marker_config_guards(
                     scan_pytest_arg_tokens(&toks, &mut guards);
                 }
             }
-            if has_nonstandard_test_pattern(ini.get("python_functions"), &["test", "Test"])
+            if has_nonstandard_test_pattern(ini.get("python_functions"), &["test_"])
                 || has_nonstandard_test_pattern(ini.get("python_classes"), &["Test"])
             {
                 guards.fail_closed_all = true;
@@ -454,9 +466,7 @@ fn inspect_ini_marker_guards(filename: &str, raw: &str, guards: &mut MarkerConfi
                 addopts_buf.push(' ');
                 addopts_buf.push_str(val);
             } else if (key == "python_functions"
-                && !val
-                    .split_whitespace()
-                    .all(|p| p.starts_with("test") || p.starts_with("Test")))
+                && !val.split_whitespace().all(|p| p.starts_with("test_")))
                 || (key == "python_classes"
                     && !val.split_whitespace().all(|p| p.starts_with("Test")))
             {
@@ -564,11 +574,10 @@ fn record_override_ini_value(val: &str, guards: &mut MarkerConfigGuards) {
         if key.eq_ignore_ascii_case("asyncio_mode") && value.eq_ignore_ascii_case("auto") {
             guards.dynamic_markers.insert("asyncio".to_owned());
         } else if (key.eq_ignore_ascii_case("python_functions")
-            && !value
-                .split_whitespace()
-                .all(|p| p.starts_with("test") || p.starts_with("Test")))
+            && !value.split_whitespace().all(|p| p.starts_with("test_")))
             || (key.eq_ignore_ascii_case("python_classes")
                 && !value.split_whitespace().all(|p| p.starts_with("Test")))
+            || key.eq_ignore_ascii_case("python_files")
         {
             guards.fail_closed_all = true;
         } else if key.eq_ignore_ascii_case("addopts") && !value.is_empty() {

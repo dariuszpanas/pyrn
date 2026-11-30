@@ -2621,4 +2621,33 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
         None,
         "explicit -c config file in extra pytest args must fail closed globally"
     );
+
+    // 19. Pytest 9 native `pytest.toml` / `.pytest.toml` and `-o python_functions=test*`
+    //     overrides (wider than default `test_*`) must fail closed globally.
+    let mut toml_cfg_tree = tree.clone();
+    toml_cfg_tree.insert(
+        "pytest.toml",
+        b"[pytest]\npython_functions = [\"check_*\"]\n".to_vec(),
+    );
+    let toml_cfg_graph = DependencyGraph::build(&toml_cfg_tree, None, GraphConfig::default());
+    assert_eq!(
+        toml_cfg_graph.prefilter_files_for_marker_expr(
+            &toml_cfg_tree,
+            &candidates,
+            "postgresql",
+            &[],
+        ),
+        None,
+        "pytest.toml must fail closed globally"
+    );
+    assert_eq!(
+        graph.prefilter_files_for_marker_expr(
+            &tree,
+            &candidates,
+            "postgresql",
+            &["-o".to_owned(), "python_functions=test*".to_owned()],
+        ),
+        None,
+        "-o python_functions=test* is wider than test_* and must fail closed globally"
+    );
 }
