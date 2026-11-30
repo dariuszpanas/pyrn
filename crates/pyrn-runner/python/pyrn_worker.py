@@ -2610,6 +2610,51 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
 # Pytest session helpers, Hybrid Direct Fast-Path, and Sharding
 # ---------------------------------------------------------------------------
 
+def _guarded_framework_testcase_ids(tracer: _WorkerTracer) -> set[int]:
+    """Return object IDs of stdlib/Django base TestCase classes whose MRO surfaces are invariant-checked."""
+    ids: set[int] = set()
+    for mod_name in ("unittest", "unittest.case"):
+        mod = sys.modules.get(mod_name)
+        tc = getattr(mod, "TestCase", None) if mod is not None else None
+        if tc is not None:
+            ids.add(id(tc))
+    if not tracer.django_test_tampered:
+        for mod_name in ("django.test", "django.test.testcases"):
+            if mod_name not in tracer.known_django_test_invariants:
+                continue
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
+            for attr in (
+                "TestCase",
+                "SimpleTestCase",
+                "TransactionTestCase",
+                "LiveServerTestCase",
+            ):
+                cls = getattr(mod, attr, None)
+                if cls is not None:
+                    ids.add(id(cls))
+    return ids
+
+
+def _class_has_foreign_method_file(cls_obj: type, expected_mod_key: str) -> bool:
+    """Return True if any method defined directly on `cls_obj` has `co_filename` outside `expected_mod_key`."""
+    try:
+        cdict = type.__getattribute__(cls_obj, "__dict__")
+    except Exception:
+        return True
+    for mv in cdict.values():
+        fn = getattr(mv, "__func__", mv) if isinstance(mv, (staticmethod, classmethod)) else mv
+        if isinstance(fn, types.FunctionType):
+            co_file = getattr(getattr(fn, "__code__", None), "co_filename", None)
+            if isinstance(co_file, str) and co_file and not co_file.startswith("<"):
+                abs_co = os.path.abspath(co_file)
+                norm_co = abs_co.lower() if sys.platform == "win32" else abs_co
+                if norm_co != expected_mod_key:
+                    return True
+    return False
+
+
 class _WorkerPlugin:
     """Lightweight pytest plugin to track deselected items, skips, and per-file collection caps."""
 
@@ -2624,6 +2669,7 @@ class _WorkerPlugin:
         self.collection_errors: list[str] = []
         self.skipped_files: set[str] = set()
         self.collected_modules: set[str] = set()
+        self.foreign_collector_files: set[str] = set()
         self.any_non_module_collect_skipped: bool = False
         self.file_collect_caps: dict[str, _CollectCapture] = {}
         self._active_file_stack: list[
@@ -2659,6 +2705,7 @@ class _WorkerPlugin:
         self.collection_errors = []
         self.skipped_files = set()
         self.collected_modules = set()
+        self.foreign_collector_files = set()
         self.any_non_module_collect_skipped = False
         self.file_collect_caps = {}
         self._active_file_stack = []
@@ -2716,6 +2763,18 @@ class _WorkerPlugin:
                 self._active_file_stack.append((rel, cap, collector, prev_new_mods))
                 if self._tracer.collect_cap is not None:
                     self._tracer.file_collect_cap = cap
+        elif self._active_file_stack:
+            top_rel, _, top_collector, _ = self._active_file_stack[-1]
+            cobj = getattr(collector, "obj", None)
+            top_mod = getattr(top_collector, "_obj", None)
+            if cobj is not None and _is_module_object(top_mod):
+                top_mod_dict = object.__getattribute__(top_mod, "__dict__")
+                top_mod_name = top_mod_dict.get("__name__") if isinstance(top_mod_dict, dict) else None
+                if (
+                    id(cobj) not in _guarded_framework_testcase_ids(self._tracer)
+                    and getattr(cobj, "__module__", None) != top_mod_name
+                ):
+                    self.foreign_collector_files.add(top_rel)
 
     def pytest_collectreport(self, report: Any) -> None:
         if report.failed:
@@ -2767,6 +2826,21 @@ class _WorkerPlugin:
                     m_dict = object.__getattribute__(mod_obj, "__dict__")
                     if isinstance(m_dict, dict):
                         has_mod_hook = any(h in m_dict for h in _PYTEST_COLLECTION_HOOK_NAMES)
+                        mod_name_str = m_dict.get("__name__")
+                        guarded_tc_ids = _guarded_framework_testcase_ids(self._tracer)
+                        for v in dict.values(m_dict):
+                            vt = type(v)
+                            if (
+                                issubclass(vt, type)
+                                and issubclass(v, unittest.TestCase)
+                                and id(v) not in guarded_tc_ids
+                                and (
+                                    getattr(v, "__module__", None) != mod_name_str
+                                    or _class_has_foreign_method_file(v, top_mod_key)
+                                )
+                            ):
+                                self.foreign_collector_files.add(top_rel)
+                                break
                 if self.check_dynamic_plugins() or has_mod_hook:
                     top_cap.tainted = True
                     if self._tracer.collect_cap is not None:
@@ -3795,7 +3869,11 @@ def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int])
             h = hashlib.blake2b(digest_size=12)
             h.update(f"CLS:{val.__qualname__}:{vid}:".encode("utf-8", errors="ignore"))
             cls_dict = type.__getattribute__(val, "__dict__")
-            for k in sorted(k for k in cls_dict.keys() if isinstance(k, str) and not k.startswith("__")):
+            for k in sorted(
+                k
+                for k in cls_dict.keys()
+                if isinstance(k, str) and (k == "__test__" or not k.startswith("__"))
+            ):
                 h.update(k.encode("utf-8", errors="ignore"))
                 h.update(b"=")
                 h.update(_digest_state_value(cls_dict[k], depth - 1, budget, seen))
@@ -5081,6 +5159,10 @@ def main() -> int:
                         norm_p in unfiltered_files
                         or norm_p in worker_plugin.skipped_files
                         or norm_p not in worker_plugin.collected_modules
+                        or (
+                            not unit_isolated_clean
+                            and norm_p in worker_plugin.foreign_collector_files
+                        )
                     ):
                         continue
                     fcap = worker_plugin.file_collect_caps.get(norm_p)

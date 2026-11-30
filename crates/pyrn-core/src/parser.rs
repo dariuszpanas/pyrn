@@ -107,6 +107,24 @@ pub struct TopLevelImportSpec {
     pub is_whole_module: bool,
 }
 
+/// Kind of runtime binding created by a top-level statement in a pure-static module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum RuntimeBoundSymbol {
+    /// Non-class value defined directly in this module (`def`, `async def`, pure literal/Path/regex assign).
+    NonClassValue,
+    /// Class defined directly in this module (`class Foo: ...`).
+    Class,
+    /// Whole-module import (`import pkg` or `import pkg.sub as s`), binding a `ModuleType`.
+    Module,
+    /// `from <module> import <orig_name> [as bound]` re-export binding.
+    ReExport {
+        module: Option<String>,
+        orig_name: String,
+        level: usize,
+    },
+}
+
 /// Complete extracted AST metadata for one Python file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedPyFile {
@@ -156,6 +174,10 @@ pub struct ParsedPyFile {
     /// `if TYPE_CHECKING:`/`__main__` blocks).
     #[serde(default)]
     pub top_level_runtime_bound_names: BTreeSet<String>,
+    /// Exact top-level runtime binding kinds in statement order (used to forbid imported classes
+    /// and unresolvable re-exports in pure-static test modules).
+    #[serde(default)]
+    pub top_level_runtime_symbols: BTreeMap<String, RuntimeBoundSymbol>,
     /// True when this module references frame introspection or pytest collection globals
     /// (`_getframe`, `currentframe`, `pytestmark`, `pytest_plugins`), preventing downstream
     /// pure-static test modules importing it from assuming import-time isolation.
@@ -485,16 +507,24 @@ pub fn parse_python_file(
         || source.contains("currentframe")
         || source.contains("pytestmark")
         || source.contains("pytest_plugins");
-    let (has_pure_static_collection_surface, top_level_runtime_imports, col_bound_names) =
-        compute_pure_static_surface(&suite, config, false);
-    let (raw_helper_surface, helper_imports, helper_bound_names) =
+    let (
+        has_pure_static_collection_surface,
+        top_level_runtime_imports,
+        col_bound_names,
+        col_runtime_symbols,
+    ) = compute_pure_static_surface(&suite, config, false);
+    let (raw_helper_surface, helper_imports, helper_bound_names, helper_runtime_symbols) =
         compute_pure_static_surface(&suite, config, true);
     let has_pure_static_import_surface = raw_helper_surface && !uses_collection_frame_introspection;
-    let (top_level_runtime_imports, top_level_runtime_bound_names) =
+    let (top_level_runtime_imports, top_level_runtime_bound_names, top_level_runtime_symbols) =
         if has_pure_static_collection_surface {
-            (top_level_runtime_imports, col_bound_names)
+            (
+                top_level_runtime_imports,
+                col_bound_names,
+                col_runtime_symbols,
+            )
         } else {
-            (helper_imports, helper_bound_names)
+            (helper_imports, helper_bound_names, helper_runtime_symbols)
         };
 
     ParsedPyFile {
@@ -525,6 +555,7 @@ pub fn parse_python_file(
         has_pure_static_import_surface,
         top_level_runtime_imports,
         top_level_runtime_bound_names,
+        top_level_runtime_symbols,
         uses_collection_frame_introspection,
         module_taint_reasons: mod_taints,
     }
@@ -1294,6 +1325,7 @@ fn fallback_parsed(
         has_pure_static_import_surface: false,
         top_level_runtime_imports: Vec::new(),
         top_level_runtime_bound_names: BTreeSet::new(),
+        top_level_runtime_symbols: BTreeMap::new(),
         uses_collection_frame_introspection: true,
         module_taint_reasons: vec!["parse_fallback".to_string()],
     }
@@ -3626,24 +3658,31 @@ fn is_forbidden_surface_binding(name: &str, config: &PyrnConfig, is_helper_modul
 
 /// Conservatively prove from the Python AST that a module's pytest collection surface (or helper
 /// import surface when `is_helper_module == true`) is 100% static, returning
-/// `(ok, runtime_imports, runtime_bound_names)`.
+/// `(ok, runtime_imports, runtime_bound_names, runtime_symbols)`.
 fn compute_pure_static_surface(
     suite: &[Stmt],
     config: &PyrnConfig,
     is_helper_module: bool,
-) -> (bool, Vec<TopLevelImportSpec>, BTreeSet<String>) {
+) -> (
+    bool,
+    Vec<TopLevelImportSpec>,
+    BTreeSet<String>,
+    BTreeMap<String, RuntimeBoundSymbol>,
+) {
     let mut runtime_imports = Vec::new();
     let mut runtime_bound_names = BTreeSet::new();
+    let mut runtime_symbols = BTreeMap::new();
     if compute_pure_static_surface_inner(
         suite,
         config,
         is_helper_module,
         &mut runtime_imports,
         &mut runtime_bound_names,
+        &mut runtime_symbols,
     ) {
-        (true, runtime_imports, runtime_bound_names)
+        (true, runtime_imports, runtime_bound_names, runtime_symbols)
     } else {
-        (false, Vec::new(), BTreeSet::new())
+        (false, Vec::new(), BTreeSet::new(), BTreeMap::new())
     }
 }
 
@@ -3653,6 +3692,7 @@ fn compute_pure_static_surface_inner(
     is_helper_module: bool,
     runtime_imports: &mut Vec<TopLevelImportSpec>,
     runtime_bound_names: &mut BTreeSet<String>,
+    runtime_symbols: &mut BTreeMap<String, RuntimeBoundSymbol>,
 ) -> bool {
     let mut future_annotations = false;
     let mut pytest_imported = false;
@@ -3732,6 +3772,7 @@ fn compute_pure_static_surface_inner(
                         return false;
                     }
                     runtime_bound_names.insert(bound.to_owned());
+                    runtime_symbols.insert(bound.to_owned(), RuntimeBoundSymbol::Module);
                     if alias.name.as_str() == "pytest" && alias.asname.is_none() {
                         pytest_imported = true;
                     } else if alias.name.as_str() == "re" && alias.asname.is_none() {
@@ -3800,6 +3841,14 @@ fn compute_pure_static_surface_inner(
                         continue;
                     }
                     runtime_bound_names.insert(bound.to_owned());
+                    runtime_symbols.insert(
+                        bound.to_owned(),
+                        RuntimeBoundSymbol::ReExport {
+                            module: imp.module.as_ref().map(ToString::to_string),
+                            orig_name: alias.name.to_string(),
+                            level,
+                        },
+                    );
                     spec_names.push(alias.name.to_string());
                     if level == 0
                         && matches!(mod_name, "django.test" | "django.test.utils")
@@ -3963,6 +4012,7 @@ fn compute_pure_static_surface_inner(
                         return false;
                     }
                     runtime_bound_names.insert(name.to_owned());
+                    runtime_symbols.insert(name.to_owned(), RuntimeBoundSymbol::NonClassValue);
                 }
             }
             Stmt::AnnAssign(a) => {
@@ -4015,6 +4065,7 @@ fn compute_pure_static_surface_inner(
                         return false;
                     }
                     runtime_bound_names.insert(name.to_owned());
+                    runtime_symbols.insert(name.to_owned(), RuntimeBoundSymbol::NonClassValue);
                 }
             }
             Stmt::FunctionDef(f) => {
@@ -4068,6 +4119,7 @@ fn compute_pure_static_surface_inner(
                     &mut local_path_vars,
                 );
                 runtime_bound_names.insert(name.to_owned());
+                runtime_symbols.insert(name.to_owned(), RuntimeBoundSymbol::NonClassValue);
             }
             Stmt::AsyncFunctionDef(f) => {
                 let name = f.name.as_str();
@@ -4120,6 +4172,7 @@ fn compute_pure_static_surface_inner(
                     &mut local_path_vars,
                 );
                 runtime_bound_names.insert(name.to_owned());
+                runtime_symbols.insert(name.to_owned(), RuntimeBoundSymbol::NonClassValue);
             }
             Stmt::ClassDef(c) => {
                 let cname = c.name.as_str();
@@ -4333,6 +4386,7 @@ fn compute_pure_static_surface_inner(
                     &mut local_path_vars,
                 );
                 runtime_bound_names.insert(cname.to_owned());
+                runtime_symbols.insert(cname.to_owned(), RuntimeBoundSymbol::Class);
             }
             _ => return false,
         }

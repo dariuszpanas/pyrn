@@ -2201,4 +2201,77 @@ fn pure_static_import_closure_and_ancestor_package_init_soundness() {
         ann_keys["tests/test_init_ann.py"].pure_static_collection_surface,
         "initialized AnnAssign should preserve pure_static_collection_surface even when conftest.py has pytest_plugins"
     );
+
+    // 6. Importing a class (e.g. non-`Test*` `unittest.TestCase` subclass `BaseCase`) or an
+    //    unresolvable/external re-export into a test module's top-level namespace must reject
+    //    `pure_static_collection_surface`, whereas importing a direct or re-exported non-class
+    //    function/constant preserves `pure_static_collection_surface`.
+    let mut tree_cls = InMemoryTree::default();
+    tree_cls.insert("tests/__init__.py", Vec::new());
+    tree_cls.insert(
+        "tests/helpers.py",
+        concat!(
+            "import unittest\n\n",
+            "CONST = 42\n\n",
+            "def helper_fn():\n",
+            "    return CONST\n\n",
+            "class BaseCase(unittest.TestCase):\n",
+            "    def test_common(self):\n",
+            "        assert False\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    tree_cls.insert(
+        "tests/reexport.py",
+        concat!(
+            "from unittest import TestCase as ExternalCase\n",
+            "from tests.helpers import BaseCase as ReExportedCase, CONST, helper_fn\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    tree_cls.insert(
+        "tests/test_imp_cls.py",
+        b"from tests.helpers import BaseCase\n\ndef test_local():\n    pass\n".to_vec(),
+    );
+    tree_cls.insert(
+        "tests/test_imp_reexport_cls.py",
+        b"from tests.reexport import ReExportedCase\n\ndef test_local():\n    pass\n".to_vec(),
+    );
+    tree_cls.insert(
+        "tests/test_imp_ext_reexport.py",
+        b"from tests.reexport import ExternalCase\n\ndef test_local():\n    pass\n".to_vec(),
+    );
+    tree_cls.insert(
+        "tests/test_imp_reexport_fn.py",
+        b"from tests.reexport import CONST, helper_fn\n\ndef test_local():\n    assert helper_fn() == CONST\n"
+            .to_vec(),
+    );
+    let graph_cls = DependencyGraph::build(&tree_cls, None, GraphConfig::default());
+    let cls_set: BTreeSet<String> = [
+        "tests/test_imp_cls.py".to_owned(),
+        "tests/test_imp_reexport_cls.py".to_owned(),
+        "tests/test_imp_ext_reexport.py".to_owned(),
+        "tests/test_imp_reexport_fn.py".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let cls_keys = graph_cls.compute_file_collection_keys(&cls_set, &BTreeMap::new());
+    assert!(
+        !cls_keys["tests/test_imp_cls.py"].pure_static_collection_surface,
+        "importing in-repo class BaseCase into a test module must not be marked pure-static"
+    );
+    assert!(
+        !cls_keys["tests/test_imp_reexport_cls.py"].pure_static_collection_surface,
+        "importing re-exported in-repo class must not be marked pure-static"
+    );
+    assert!(
+        !cls_keys["tests/test_imp_ext_reexport.py"].pure_static_collection_surface,
+        "importing external re-export from helper module must not be marked pure-static"
+    );
+    assert!(
+        cls_keys["tests/test_imp_reexport_fn.py"].pure_static_collection_surface,
+        "importing re-exported pure non-class function/constant should remain pure-static"
+    );
 }

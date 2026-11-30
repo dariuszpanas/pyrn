@@ -3189,6 +3189,208 @@ fn cli_empty_collection_cache_round5_soundness_and_security_guards() {
         );
     }
 
+    // Case 12b: imported non-`Test*` `unittest.TestCase` subclass (`from tests.helpers import BaseCase`)
+    // and runtime function-to-`TestCase` rebinding on a dirty worker must NEVER certify `test_b.py`
+    // as empty when an earlier module sets `BaseCase.__test__ = False`.
+    {
+        // 12b-i: `from tests.helpers import BaseCase` where `test_a.py` sets `BaseCase.__test__ = False`
+        let repo = tempfile::tempdir().expect("temp repo imported basecase");
+        let cache = tempfile::tempdir().expect("temp cache imported basecase");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(tests_dir.join("__init__.py"), "").unwrap();
+        fs::write(
+            tests_dir.join("helpers.py"),
+            concat!(
+                "import pytest, unittest\n\n",
+                "@pytest.mark.selected\n",
+                "class BaseCase(unittest.TestCase):\n",
+                "    def test_common(self):\n",
+                "        assert False, 'imported BaseCase::test_common must fail on clean worker'\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a.py"),
+            concat!(
+                "import pytest, unittest\n",
+                "from tests.helpers import BaseCase\n\n",
+                "BaseCase.__test__ = False\n\n",
+                "@pytest.mark.selected\n",
+                "class TestA(unittest.TestCase):\n",
+                "    def test_a_ok_1(self):\n",
+                "        assert True\n\n",
+                "    def test_a_ok_2(self):\n",
+                "        assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_b.py"),
+            concat!(
+                "from tests.helpers import BaseCase\n\n",
+                "def test_b_other():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_c.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_c_ok():\n    assert True\n",
+        )
+        .unwrap();
+
+        let r1 = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "--cache",
+                "--tier",
+                "full",
+                "-m",
+                "selected",
+                "-w",
+                "1",
+            ])
+            .output()
+            .expect("12b-i run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "--cache",
+                "--tier",
+                "full",
+                "-m",
+                "selected",
+                "-w",
+                "1",
+                "tests/test_b.py",
+                "tests/test_c.py",
+            ])
+            .output()
+            .expect("12b-i run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "imported BaseCase disabled by sibling test_a must NOT be cached empty: {r2:?}"
+        );
+
+        // 12b-ii: runtime rebind of a pure helper function (`helpers.slot`) to a disabled
+        // `unittest.TestCase` subclass before `test_b.py` imports `slot` must still be blocked by
+        // the worker's `foreign_collector_files` guard!
+        let repo_rb = tempfile::tempdir().expect("temp repo rebind testcase");
+        let cache_rb = tempfile::tempdir().expect("temp cache rebind testcase");
+        let tests_rb = repo_rb.path().join("tests");
+        fs::create_dir_all(&tests_rb).unwrap();
+        fs::write(
+            repo_rb.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(tests_rb.join("__init__.py"), "").unwrap();
+        fs::write(tests_rb.join("helpers.py"), "def slot():\n    return 1\n").unwrap();
+        fs::write(
+            tests_rb.join("test_a.py"),
+            concat!(
+                "import pytest, unittest\n",
+                "from tests import helpers\n\n",
+                "class _InjectedCase(unittest.TestCase):\n",
+                "    __test__ = False\n",
+                "    def test_unselected(self):\n",
+                "        pass\n\n",
+                "helpers.slot = _InjectedCase\n\n",
+                "@pytest.mark.selected\n",
+                "def test_a_ok():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_rb.join("test_b.py"),
+            "from tests.helpers import slot\n\ndef test_b_unselected():\n    assert slot is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_rb.join("test_c.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_c_ok():\n    assert True\n",
+        )
+        .unwrap();
+        let rb1 = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo_rb.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache_rb.path().to_str().unwrap(),
+                "--cache",
+                "--tier",
+                "full",
+                "-m",
+                "selected",
+                "-w",
+                "1",
+            ])
+            .output()
+            .expect("12b-ii run 1");
+        assert_eq!(rb1.status.code(), Some(0), "{rb1:?}");
+
+        let rb2 = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo_rb.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache_rb.path().to_str().unwrap(),
+                "--cache",
+                "--tier",
+                "full",
+                "-m",
+                "selected",
+                "-w",
+                "1",
+                "--json",
+                "tests/test_b.py",
+                "tests/test_c.py",
+            ])
+            .output()
+            .expect("12b-ii run 2");
+        assert_eq!(rb2.status.code(), Some(0), "{rb2:?}");
+        let jrb2: serde_json::Value = serde_json::from_slice(&rb2.stdout).unwrap();
+        assert!(
+            !jrb2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "runtime-rebound foreign TestCase in test_b.__dict__ must prevent dirty-worker empty certification: {jrb2}"
+        );
+    }
+
     // Case 13: batched collection inside a Python package preserves `Package` collector identity
     // so `scope="package"` fixtures are NOT torn down and re-initialized between sibling files
     // (both with `--cache` disabled and with `--cache` enabled).
@@ -4125,6 +4327,44 @@ fn cli_empty_collection_cache_auditor_round6_regressions() {
         );
 
         // 6b: first-import collection mutation of `django.test.SimpleTestCase.__test__ = False`
+        // Self-contained synthetic `site-packages/django/test` via `PYTHONPATH` + `-p no:django`
+        // so CI environments with `pytest`-only venvs (no `django` installed) exercise the exact
+        // same `_check_django_test_invariants` / `_maybe_snapshot_django_test_on_import` path.
+        let ext_dj = tempfile::tempdir().expect("temp external site-packages for django stub");
+        let dj_site = ext_dj.path().join("site-packages");
+        let dj_test_dir = dj_site.join("django").join("test");
+        fs::create_dir_all(&dj_test_dir).unwrap();
+        fs::write(dj_site.join("django").join("__init__.py"), "").unwrap();
+        fs::write(
+            dj_test_dir.join("utils.py"),
+            "class override_settings:\n    def __init__(self, **kwargs):\n        self.kwargs = kwargs\n    def __call__(self, obj):\n        return obj\n",
+        )
+        .unwrap();
+        fs::write(
+            dj_test_dir.join("testcases.py"),
+            concat!(
+                "import unittest\n\n",
+                "class SimpleTestCase(unittest.TestCase):\n    pass\n\n",
+                "class TransactionTestCase(SimpleTestCase):\n    pass\n\n",
+                "class TestCase(TransactionTestCase):\n    pass\n\n",
+                "class LiveServerTestCase(TransactionTestCase):\n    pass\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dj_test_dir.join("__init__.py"),
+            concat!(
+                "from django.test.testcases import (\n",
+                "    LiveServerTestCase,\n",
+                "    SimpleTestCase,\n",
+                "    TestCase,\n",
+                "    TransactionTestCase,\n",
+                ")\n",
+                "from django.test.utils import override_settings\n",
+            ),
+        )
+        .unwrap();
+
         let repo_dj = tempfile::tempdir().expect("temp repo django first import mut");
         let cache_dj = tempfile::tempdir().expect("temp cache django first import mut");
         let tests_dj = repo_dj.path().join("tests");
@@ -4176,14 +4416,101 @@ fn cli_empty_collection_cache_auditor_round6_regressions() {
             "selected",
             "-w",
             "1",
+            "--",
+            "-p",
+            "no:django",
         ];
-        let dj1 = Command::new(bin).args(dj_args).output().expect("6b r1");
+        let dj1 = Command::new(bin)
+            .args(dj_args)
+            .env("PYTHONPATH", &dj_site)
+            .output()
+            .expect("6b r1");
         assert_eq!(dj1.status.code(), Some(0), "{dj1:?}");
-        let dj2 = Command::new(bin).args(dj_args).output().expect("6b r2");
+        let dj2 = Command::new(bin)
+            .args(dj_args)
+            .env("PYTHONPATH", &dj_site)
+            .output()
+            .expect("6b r2");
         assert_eq!(
             dj2.status.code(),
             Some(1),
             "first-import mutation of django.test.SimpleTestCase.__test__ must block empty caching: {dj2:?}"
+        );
+
+        // Positive check: when `django.test` is NOT mutated, synthetic `site-packages/django/test`
+        // passes `_check_django_test_invariants` and warm-hits `workers_selected=0`.
+        let repo_dj_ok = tempfile::tempdir().expect("temp repo django clean");
+        let cache_dj_ok = tempfile::tempdir().expect("temp cache django clean");
+        let tests_dj_ok = repo_dj_ok.path().join("tests");
+        fs::create_dir_all(&tests_dj_ok).unwrap();
+        fs::write(
+            repo_dj_ok.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dj_ok.join("test_a_dj_clean.py"),
+            concat!(
+                "import django.test, pytest, unittest\n\n",
+                "@pytest.mark.selected\n",
+                "class TestCleanGate(unittest.TestCase):\n",
+                "    def test_1(self):\n",
+                "        self.assertTrue(True)\n",
+                "    def test_2(self):\n",
+                "        self.assertTrue(True)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dj_ok.join("test_z_dj_deselected.py"),
+            concat!(
+                "from django.test import SimpleTestCase\n\n",
+                "class TestCleanDeselected(SimpleTestCase):\n",
+                "    def test_unmarked(self):\n",
+                "        self.assertTrue(True)\n",
+            ),
+        )
+        .unwrap();
+        let dj_ok_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_dj_ok.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_dj_ok.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+            "--",
+            "-p",
+            "no:django",
+        ];
+        let dj_c1 = Command::new(bin)
+            .args(dj_ok_args)
+            .env("PYTHONPATH", &dj_site)
+            .output()
+            .expect("6b clean r1");
+        assert_eq!(dj_c1.status.code(), Some(0), "{dj_c1:?}");
+        let dj_c2 = Command::new(bin)
+            .args(dj_ok_args)
+            .env("PYTHONPATH", &dj_site)
+            .output()
+            .expect("6b clean r2");
+        assert_eq!(dj_c2.status.code(), Some(0), "{dj_c2:?}");
+        let j_dj_c2: serde_json::Value = serde_json::from_slice(&dj_c2.stdout).unwrap();
+        assert!(
+            j_dj_c2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "clean synthetic site-packages/django/test should pass _check_django_test_invariants and warm-hit 0 workers: {j_dj_c2}"
         );
 
         // 6c: cross-file `helper_1.enabled = False` tainting newly imported `helper_2` in `test_b`
@@ -4475,4 +4802,258 @@ fn cli_empty_collection_cache_auditor_round6_regressions() {
             "mutating cross-module HOOK_CFG referenced by collection hook must block empty caching: {b2:?}"
         );
     }
+}
+
+#[test]
+fn cli_empty_collection_cache_cross_venv_pytest11_and_version_isolation() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let scratch = tempfile::tempdir().expect("temp venv scratch");
+    let venv_a = scratch.path().join("venv_a");
+    let venv_b = scratch.path().join("venv_b");
+
+    // Build two real offline Python venvs containing only core `pytest` runtime dependencies
+    // (avoiding any extra third-party `pytest11` plugins installed in the developer host venv),
+    // then install `[pytest11] autoselect = autoselect_plugin` ONLY into `venv_b`.
+    let setup_script = concat!(
+        "import json, os, pathlib, shutil, sys, sysconfig, venv\n",
+        "va = pathlib.Path(sys.argv[1])\n",
+        "vb = pathlib.Path(sys.argv[2])\n",
+        "host_sp = [pathlib.Path(p) for p in sys.path if p and ('site-packages' in p or 'dist-packages' in p) and pathlib.Path(p).is_dir()]\n",
+        "purelib = sysconfig.get_path('purelib')\n",
+        "if purelib and pathlib.Path(purelib).is_dir() and pathlib.Path(purelib) not in host_sp:\n",
+        "    host_sp.insert(0, pathlib.Path(purelib))\n",
+        "for target in (va, vb):\n",
+        "    venv.EnvBuilder(with_pip=False).create(str(target))\n",
+        "def find_sp(root: pathlib.Path) -> pathlib.Path:\n",
+        "    win = root / 'Lib' / 'site-packages'\n",
+        "    if win.is_dir():\n",
+        "        return win\n",
+        "    for p in sorted((root / 'lib').glob('python*/site-packages')):\n",
+        "        if p.is_dir():\n",
+        "            return p\n",
+        "    raise RuntimeError(f'no site-packages in {root}')\n",
+        "def find_py(root: pathlib.Path) -> str:\n",
+        "    for rel in ('Scripts/python.exe', 'bin/python', 'bin/python3'):\n",
+        "        cand = root / rel\n",
+        "        if cand.exists():\n",
+        "            return str(cand)\n",
+        "    raise RuntimeError(f'no python in {root}')\n",
+        "def link_or_copy(src: pathlib.Path, dst: pathlib.Path) -> None:\n",
+        "    if dst.exists():\n",
+        "        return\n",
+        "    if src.is_dir():\n",
+        "        try:\n",
+        "            if sys.platform == 'win32':\n",
+        "                import _winapi\n",
+        "                _winapi.CreateJunction(str(src), str(dst))\n",
+        "            else:\n",
+        "                os.symlink(str(src), str(dst), target_is_directory=True)\n",
+        "            return\n",
+        "        except Exception:\n",
+        "            shutil.copytree(src, dst)\n",
+        "    else:\n",
+        "        shutil.copy2(src, dst)\n",
+        "spa = find_sp(va)\n",
+        "spb = find_sp(vb)\n",
+        "core_exact = {'pytest', '_pytest', 'py.py', 'pluggy', 'iniconfig', 'packaging', 'pygments', 'colorama', 'tomli', 'exceptiongroup'}\n",
+        "core_dist_prefixes = ('pytest-', 'pluggy-', 'iniconfig-', 'packaging-', 'pygments-', 'colorama-', 'tomli-', 'exceptiongroup-')\n",
+        "for sp_src in host_sp:\n",
+        "    for item in sp_src.iterdir():\n",
+        "        n = item.name\n",
+        "        nl = n.lower()\n",
+        "        keep = (n in core_exact) or (nl.endswith(('.dist-info', '.egg-info')) and nl.startswith(core_dist_prefixes))\n",
+        "        if keep:\n",
+        "            link_or_copy(item, spa / n)\n",
+        "            link_or_copy(item, spb / n)\n",
+        "(spb / 'autoselect_plugin.py').write_text(\n",
+        "    'import pytest\\n\\n'\n",
+        "    'def pytest_collection_modifyitems(items):\\n'\n",
+        "    '    for item in items:\\n'\n",
+        "    '        item.add_marker(pytest.mark.selected)\\n',\n",
+        "    encoding='utf-8',\n",
+        ")\n",
+        "dist = spb / 'autoselect-0.1.0.dist-info'\n",
+        "dist.mkdir(parents=True, exist_ok=True)\n",
+        "(dist / 'METADATA').write_text('Metadata-Version: 2.1\\nName: autoselect\\nVersion: 0.1.0\\n', encoding='utf-8')\n",
+        "(dist / 'entry_points.txt').write_text('[pytest11]\\nautoselect = autoselect_plugin\\n', encoding='utf-8')\n",
+        "print(json.dumps({'py_a': find_py(va), 'py_b': find_py(vb)}))\n",
+    );
+
+    let setup_out = Command::new(&python)
+        .args(["-I", "-c", setup_script])
+        .arg(&venv_a)
+        .arg(&venv_b)
+        .output()
+        .expect("create offline test venvs");
+    assert!(
+        setup_out.status.success(),
+        "venv setup failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&setup_out.stdout),
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    let venv_info: serde_json::Value =
+        serde_json::from_slice(&setup_out.stdout).expect("parse venv setup json");
+    let py_a = venv_info["py_a"].as_str().unwrap().to_owned();
+    let py_b = venv_info["py_b"].as_str().unwrap().to_owned();
+
+    let repo = tempfile::tempdir().expect("temp repo cross-venv");
+    let cache = tempfile::tempdir().expect("temp cache cross-venv");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_c.py"),
+        "import pytest\n\n@pytest.mark.selected\ndef test_c_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_x.py"),
+        "def test_x_boom():\n    assert False, 'pytest11 autoselect plugin in venv_b must execute and fail test_x'\n",
+    )
+    .unwrap();
+
+    // 1. Cold run under `venv_a` (no autoselect plugin) passes and seeds `tests/test_x.py` empty.
+    let va_r1 = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &py_a,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("venv_a cold run");
+    assert_eq!(va_r1.status.code(), Some(0), "{va_r1:?}");
+
+    // 2. Warm run under `venv_a` hits `collection_empty_cache` with `workers_selected=0`.
+    let va_r2 = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &py_a,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("venv_a warm run");
+    assert_eq!(va_r2.status.code(), Some(0), "{va_r2:?}");
+    let j_va2: serde_json::Value = serde_json::from_slice(&va_r2.stdout).unwrap();
+    assert!(
+        j_va2["metrics_kv"]
+            .as_str()
+            .unwrap_or("")
+            .contains("workers_selected=0"),
+        "warm run under identical venv_a should skip worker spawn: {j_va2}"
+    );
+
+    // 3. Running under `venv_b` (which has `[pytest11] autoselect = autoselect_plugin`) against the
+    //    exact same repo & cache dir MUST miss `venv_a`'s empty-collection cache and fail `test_x`!
+    let vb_r1 = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &py_b,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ])
+        .output()
+        .expect("venv_b run");
+    assert_eq!(
+        vb_r1.status.code(),
+        Some(1),
+        "venv_b with [pytest11] autoselect plugin must not reuse venv_a empty-collection cache: {vb_r1:?}"
+    );
+
+    // 4. Changing Python version metadata in `venv_a/pyvenv.cfg` must also miss `venv_a`'s prior
+    //    `collection_env_fp` (`workers_selected >= 1` instead of `0`).
+    let pyvenv_a = venv_a.join("pyvenv.cfg");
+    let orig_cfg = fs::read_to_string(&pyvenv_a).expect("read venv_a pyvenv.cfg");
+    let mut bumped_cfg = String::new();
+    let mut replaced_ver = false;
+    for line in orig_cfg.lines() {
+        if let Some((k, _)) = line.split_once('=') {
+            let kt = k.trim();
+            if kt.eq_ignore_ascii_case("version") || kt.eq_ignore_ascii_case("version_info") {
+                bumped_cfg.push_str(&format!("{kt} = 3.99.0\n"));
+                replaced_ver = true;
+                continue;
+            }
+        }
+        bumped_cfg.push_str(line);
+        bumped_cfg.push('\n');
+    }
+    if !replaced_ver {
+        bumped_cfg.push_str("version_info = 3.99.0\n");
+    }
+    fs::write(&pyvenv_a, bumped_cfg).expect("write bumped pyvenv.cfg");
+
+    let va_r3 = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &py_a,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("venv_a bumped version run");
+    assert_eq!(va_r3.status.code(), Some(0), "{va_r3:?}");
+    let j_va3: serde_json::Value = serde_json::from_slice(&va_r3.stdout).unwrap();
+    assert!(
+        !j_va3["metrics_kv"]
+            .as_str()
+            .unwrap_or("")
+            .contains("workers_selected=0"),
+        "recreating venv in place with a different Python version in pyvenv.cfg must invalidate empty cache: {j_va3}"
+    );
 }

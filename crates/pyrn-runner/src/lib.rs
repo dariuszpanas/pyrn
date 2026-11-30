@@ -1455,6 +1455,8 @@ const COLLECTION_ENV_FP_KEYS: &[&str] = &[
     "PYTHONOPTIMIZE",
     "PYTHONHASHSEED",
     "PYTHONUTF8",
+    "PYTHONNOUSERSITE",
+    "PYTHONSAFEPATH",
     "DJANGO_SETTINGS_MODULE",
     "DJANGO_CONFIGURATION",
     "FAIL_INVALID_TEMPLATE_VARS",
@@ -1465,6 +1467,8 @@ const COLLECTION_ENV_FP_KEYS: &[&str] = &[
 
 const MAX_PYTHONPATH_FILES: usize = 512;
 const MAX_PYTHONPATH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SITE_PACKAGES_DIRS: usize = 16;
+const MAX_TOP_LEVEL_SITE_PY_HASH_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug)]
 struct CollectionEnvFingerprint {
@@ -1949,6 +1953,587 @@ fn hash_pythonpath_entries(
     Some(())
 }
 
+fn replace_root_prefix_portable(haystack: &str, needle: &str, placeholder: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        let h_lower = haystack.to_ascii_lowercase();
+        let n_lower = needle.to_ascii_lowercase();
+        if !h_lower.contains(&n_lower) {
+            return haystack.to_owned();
+        }
+        let mut out = String::with_capacity(haystack.len());
+        let mut start = 0usize;
+        while let Some(rel_pos) = h_lower[start..].find(&n_lower) {
+            let pos = start + rel_pos;
+            let end = pos + n_lower.len();
+            if haystack.is_char_boundary(pos) && haystack.is_char_boundary(end) {
+                out.push_str(&haystack[start..pos]);
+                out.push_str(placeholder);
+                start = end;
+            } else {
+                return haystack.replace(needle, placeholder);
+            }
+        }
+        out.push_str(&haystack[start..]);
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        haystack.replace(needle, placeholder)
+    }
+}
+
+fn normalize_portable_site_bytes(
+    project_root: &Path,
+    venv_root: Option<&Path>,
+    raw: &[u8],
+) -> Vec<u8> {
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    let mut roots: Vec<(PathBuf, &'static str)> =
+        vec![(project_root.to_path_buf(), "<PROJECT_ROOT>")];
+    if let Ok(canon_proj) = fs::canonicalize(project_root) {
+        let cleaned = clean_canonical_path(canon_proj);
+        if cleaned != project_root {
+            roots.push((cleaned, "<PROJECT_ROOT>"));
+        }
+    }
+    if let Some(vr) = venv_root {
+        roots.push((vr.to_path_buf(), "<VENV_ROOT>"));
+        if let Ok(canon_vr) = fs::canonicalize(vr) {
+            let cleaned = clean_canonical_path(canon_vr);
+            if cleaned != vr {
+                roots.push((cleaned, "<VENV_ROOT>"));
+            }
+        }
+    }
+    for (root, tag) in roots {
+        let raw_s = root.to_string_lossy().into_owned();
+        let trimmed = raw_s.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let slash = trimmed.replace('\\', "/");
+        let file_url = format!("file:///{}", slash.trim_start_matches('/'));
+        let escaped = trimmed.replace('\\', "\\\\");
+        for cand in [file_url.as_str(), escaped.as_str(), slash.as_str(), trimmed] {
+            text = replace_root_prefix_portable(&text, cand, tag);
+        }
+    }
+    text.into_bytes()
+}
+
+fn resolve_python_exe_path(
+    project_root: &Path,
+    raw_python_exe: &str,
+    env_map: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let trimmed = raw_python_exe.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = Path::new(trimmed);
+    if raw.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+        let cand = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            project_root.join(raw)
+        };
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        if cand.extension().is_none() {
+            let with_exe = cand.with_extension("exe");
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+        return None;
+    }
+
+    let path_os = env_lookup(env_map, "PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+
+    #[cfg(windows)]
+    let path_exts: Vec<String> = env_lookup(env_map, "PATHEXT")
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+        .collect();
+
+    for dir in std::env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            if raw.extension().is_some() {
+                let exact = dir.join(raw);
+                if exact.is_file() {
+                    return Some(exact);
+                }
+            }
+            for ext in &path_exts {
+                let cand = dir.join(format!("{trimmed}{ext}"));
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            let fallback = dir.join(raw);
+            if fallback.is_file() {
+                return Some(fallback);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let cand = dir.join(raw);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn detect_prefix_python_version_tag(prefix: &Path) -> Option<String> {
+    let mut best: Option<String> = None;
+    for lib_name in ["lib", "lib64"] {
+        let lib_dir = prefix.join(lib_name);
+        let Ok(rd) = fs::read_dir(&lib_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            let is_ver_dir = (lower.starts_with("python")
+                && lower.len() > 6
+                && lower.as_bytes()[6].is_ascii_digit())
+                || (lower.starts_with("pypy")
+                    && lower.len() > 4
+                    && lower.as_bytes()[4].is_ascii_digit());
+            if is_ver_dir
+                && entry.path().is_dir()
+                && best.as_ref().is_none_or(|cur| {
+                    lower.len() > cur.len() || (lower.len() == cur.len() && lower > *cur)
+                })
+            {
+                best = Some(lower);
+            }
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    if let Ok(rd) = fs::read_dir(prefix) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if let Some(stem) = lower.strip_suffix(".dll")
+                && stem.starts_with("python3")
+                && stem.len() > 7
+                && stem[7..].bytes().all(|b| b.is_ascii_digit() || b == b't')
+                && best.as_ref().is_none_or(|cur| stem.len() > cur.len())
+            {
+                best = Some(stem.to_owned());
+            }
+        }
+    }
+    best
+}
+
+fn collect_prefix_site_dirs(prefix: &Path, include_dist_packages: bool, out: &mut Vec<PathBuf>) {
+    for rel in ["Lib/site-packages", "site-packages"] {
+        let cand = prefix.join(rel);
+        if cand.is_dir() {
+            out.push(cand);
+        }
+    }
+    if include_dist_packages {
+        let cand = prefix.join("Lib/dist-packages");
+        if cand.is_dir() {
+            out.push(cand);
+        }
+    }
+    for lib_name in ["lib", "lib64"] {
+        let lib_dir = prefix.join(lib_name);
+        let Ok(rd) = fs::read_dir(&lib_dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("python") || lower.starts_with("pypy") {
+                    let p = e.path();
+                    if p.is_dir() {
+                        return Some((name, p));
+                    }
+                }
+                None
+            })
+            .collect();
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, sub) in subdirs {
+            let sp = sub.join("site-packages");
+            if sp.is_dir() {
+                out.push(sp);
+            }
+            if include_dist_packages {
+                let dp = sub.join("dist-packages");
+                if dp.is_dir() {
+                    out.push(dp);
+                }
+            }
+        }
+    }
+    if include_dist_packages && prefix == Path::new("/usr") {
+        collect_prefix_site_dirs(Path::new("/usr/local"), true, out);
+    }
+}
+
+fn collect_user_site_dirs(env_map: &BTreeMap<String, String>, out: &mut Vec<PathBuf>) {
+    if let Some(ub) = env_lookup(env_map, "PYTHONUSERBASE")
+        && !ub.trim().is_empty()
+    {
+        let base = Path::new(ub.trim());
+        collect_prefix_site_dirs(base, false, out);
+        let py_win_dir = base.join("Python");
+        if let Ok(rd) = fs::read_dir(&py_win_dir) {
+            let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            subs.sort();
+            for sub in subs {
+                let sp = sub.join("site-packages");
+                if sp.is_dir() {
+                    out.push(sp);
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = env_lookup(env_map, "APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+    {
+        let py_dir = appdata.join("Python");
+        if let Ok(rd) = fs::read_dir(&py_dir) {
+            let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            subs.sort();
+            for sub in subs {
+                let sp = sub.join("site-packages");
+                if sp.is_dir() {
+                    out.push(sp);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = env_lookup(env_map, "HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    {
+        collect_prefix_site_dirs(&home.join(".local"), false, out);
+    }
+}
+
+/// Hash portable interpreter identity (`OS`, `ARCH`, Python version / `pyvenv.cfg` flags) and
+/// installed `site-packages` metadata (`*.dist-info` / `*.egg-info` names, `entry_points.txt`,
+/// `direct_url.json`, `*.pth` / `*.egg-link`, and top-level `.py` modules) with zero subprocess
+/// spawns and zero absolute paths. Fails closed (`None`) if `python_exe` or its `site-packages`
+/// cannot be located.
+fn hash_interpreter_and_site_packages(
+    project_root: &Path,
+    run_cfg: &RunConfig,
+    env_map: &BTreeMap<String, String>,
+    hasher: &mut blake3::Hasher,
+) -> Option<()> {
+    if env_lookup(env_map, "PYTHONHOME").is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+
+    hasher.update(b"\0interp=");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b":");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b"\n");
+
+    let resolved_exe = resolve_python_exe_path(project_root, &run_cfg.python_exe, env_map)?;
+    let exe_dir = resolved_exe.parent()?;
+
+    let pyvenv_hit: Option<(PathBuf, PathBuf)> = {
+        let flat = exe_dir.join("pyvenv.cfg");
+        if flat.is_file() {
+            Some((exe_dir.to_path_buf(), flat))
+        } else if let Some(parent) = exe_dir.parent() {
+            let std_cfg = parent.join("pyvenv.cfg");
+            if std_cfg.is_file() {
+                Some((parent.to_path_buf(), std_cfg))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let mut raw_site_dirs: Vec<PathBuf> = Vec::new();
+    let venv_root_opt: Option<PathBuf>;
+    let allow_user_site: bool;
+
+    if let Some((venv_root, cfg_path)) = pyvenv_hit {
+        let cfg_text = fs::read_to_string(&cfg_path).ok()?;
+        let mut include_system = false;
+        let mut portable_kv: BTreeMap<String, String> = BTreeMap::new();
+        let mut home_dir: Option<PathBuf> = None;
+
+        for line in cfg_text.lines() {
+            let Some((raw_k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = raw_k.trim().to_ascii_lowercase();
+            let v = raw_v.trim();
+            match k.as_str() {
+                "include-system-site-packages" => {
+                    include_system =
+                        matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                }
+                "version_info" | "version" | "implementation" => {
+                    portable_kv.insert(k, v.to_owned());
+                }
+                "home" if !v.is_empty() => {
+                    home_dir = Some(PathBuf::from(v));
+                }
+                _ => {}
+            }
+        }
+
+        let ver_tag = portable_kv
+            .get("version_info")
+            .or_else(|| portable_kv.get("version"))
+            .cloned()
+            .or_else(|| detect_prefix_python_version_tag(&venv_root))
+            .or_else(|| {
+                home_dir.as_deref().and_then(|hd| {
+                    detect_prefix_python_version_tag(hd)
+                        .or_else(|| hd.parent().and_then(detect_prefix_python_version_tag))
+                })
+            })
+            .or_else(|| {
+                let canon = fs::canonicalize(&resolved_exe).ok()?;
+                let cp = canon.parent()?;
+                detect_prefix_python_version_tag(cp)
+                    .or_else(|| cp.parent().and_then(detect_prefix_python_version_tag))
+            })
+            .or_else(|| {
+                let len = fs::metadata(&resolved_exe).ok()?.len();
+                Some(format!("bin_len:{len}"))
+            })?;
+
+        hasher.update(b"MODE:venv\n");
+        hasher.update(format!("INC_SYS:{include_system}\nVER:{ver_tag}\n").as_bytes());
+        for (k, v) in &portable_kv {
+            hasher.update(format!("CFG:{k}={v}\n").as_bytes());
+        }
+
+        collect_prefix_site_dirs(&venv_root, include_system, &mut raw_site_dirs);
+        if include_system {
+            let mut sys_dirs = Vec::new();
+            if let Some(ref hd) = home_dir {
+                collect_prefix_site_dirs(hd, true, &mut sys_dirs);
+                if let Some(hdp) = hd.parent() {
+                    collect_prefix_site_dirs(hdp, true, &mut sys_dirs);
+                }
+            }
+            if let Ok(canon) = fs::canonicalize(&resolved_exe) {
+                let cleaned = clean_canonical_path(canon);
+                if let Some(cp) = cleaned.parent() {
+                    collect_prefix_site_dirs(cp, true, &mut sys_dirs);
+                    if let Some(cpp) = cp.parent() {
+                        collect_prefix_site_dirs(cpp, true, &mut sys_dirs);
+                    }
+                }
+            }
+            if sys_dirs.is_empty() {
+                return None;
+            }
+            raw_site_dirs.extend(sys_dirs);
+        }
+        venv_root_opt = Some(venv_root);
+        allow_user_site = include_system;
+    } else {
+        let canon_exe = clean_canonical_path(fs::canonicalize(&resolved_exe).ok()?);
+        let c_dir = canon_exe.parent()?;
+        collect_prefix_site_dirs(c_dir, true, &mut raw_site_dirs);
+        if let Some(c_parent) = c_dir.parent() {
+            collect_prefix_site_dirs(c_parent, true, &mut raw_site_dirs);
+        }
+        let ver_tag = detect_prefix_python_version_tag(c_dir)
+            .or_else(|| c_dir.parent().and_then(detect_prefix_python_version_tag))
+            .or_else(|| {
+                let len = fs::metadata(&canon_exe).ok()?.len();
+                let fname = canon_exe
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Some(format!("{fname}:{len}"))
+            })?;
+        hasher.update(b"MODE:base\n");
+        hasher.update(format!("VER:{ver_tag}\n").as_bytes());
+        venv_root_opt = None;
+        allow_user_site = true;
+    }
+
+    if allow_user_site
+        && env_lookup(env_map, "PYTHONNOUSERSITE").is_none_or(|v| v.trim().is_empty())
+        && env_lookup(env_map, "PYTHONSAFEPATH").is_none_or(|v| v.trim().is_empty())
+    {
+        collect_user_site_dirs(env_map, &mut raw_site_dirs);
+    }
+
+    let proj_canon = fs::canonicalize(project_root)
+        .map(clean_canonical_path)
+        .unwrap_or_else(|_| project_root.to_path_buf());
+
+    let mut seen_site_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut site_queue: Vec<PathBuf> = Vec::new();
+    for dir in raw_site_dirs {
+        if let Ok(canon) = fs::canonicalize(&dir) {
+            let cleaned = clean_canonical_path(canon);
+            if seen_site_dirs.insert(cleaned.clone()) {
+                site_queue.push(cleaned);
+            }
+        }
+    }
+
+    if site_queue.is_empty() {
+        return None;
+    }
+
+    let mut sp_idx = 0usize;
+    while sp_idx < site_queue.len() {
+        if site_queue.len() > MAX_SITE_PACKAGES_DIRS {
+            return None;
+        }
+        let sp_dir = site_queue[sp_idx].clone();
+        hasher.update(format!("SP:{sp_idx}\n").as_bytes());
+
+        let rd = fs::read_dir(&sp_dir).ok()?;
+        let mut entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+        for entry_res in rd {
+            let entry = entry_res.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "__pycache__" {
+                continue;
+            }
+            let path = entry.path();
+            let ft = entry.file_type().ok()?;
+            let meta = if ft.is_symlink() {
+                let Ok(m) = fs::metadata(&path) else {
+                    hasher.update(format!("BROKEN_LINK:{name}\n").as_bytes());
+                    continue;
+                };
+                m
+            } else {
+                entry.metadata().ok()?
+            };
+            entries.push((name, path, meta));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path, meta) in entries {
+            if meta.is_dir() && (name.ends_with(".dist-info") || name.ends_with(".egg-info")) {
+                hasher.update(format!("DIST:{name}\n").as_bytes());
+                let ep = path.join("entry_points.txt");
+                if ep.is_file() {
+                    let ep_bytes = fs::read(&ep).ok()?;
+                    let ep_dig = blake3::hash(&ep_bytes).to_hex().to_string();
+                    hasher.update(format!("EP:{ep_dig}\n").as_bytes());
+                }
+                let durl = path.join("direct_url.json");
+                if durl.is_file() {
+                    let durl_bytes = fs::read(&durl).ok()?;
+                    let norm = normalize_portable_site_bytes(
+                        project_root,
+                        venv_root_opt.as_deref(),
+                        &durl_bytes,
+                    );
+                    let durl_dig = blake3::hash(&norm).to_hex().to_string();
+                    hasher.update(format!("DURL:{durl_dig}\n").as_bytes());
+                }
+            } else if meta.is_file()
+                && (name.ends_with(".pth")
+                    || name.ends_with(".egg-link")
+                    || name.ends_with(".egg-info"))
+            {
+                let raw_bytes = fs::read(&path).ok()?;
+                let norm = normalize_portable_site_bytes(
+                    project_root,
+                    venv_root_opt.as_deref(),
+                    &raw_bytes,
+                );
+                let dig = blake3::hash(&norm).to_hex().to_string();
+                hasher.update(format!("PTH:{name}={dig}\n").as_bytes());
+
+                if name.ends_with(".pth") || name.ends_with(".egg-link") {
+                    let text = String::from_utf8_lossy(&raw_bytes);
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty()
+                            || trimmed.starts_with('#')
+                            || trimmed.starts_with("import ")
+                            || trimmed.starts_with("import\t")
+                        {
+                            continue;
+                        }
+                        let cand = Path::new(trimmed);
+                        let linked = if cand.is_absolute() {
+                            cand.to_path_buf()
+                        } else {
+                            sp_dir.join(cand)
+                        };
+                        if let Ok(canon_linked) = fs::canonicalize(&linked) {
+                            let cleaned = clean_canonical_path(canon_linked);
+                            if cleaned.is_dir()
+                                && !cleaned.starts_with(&proj_canon)
+                                && seen_site_dirs.insert(cleaned.clone())
+                            {
+                                site_queue.push(cleaned);
+                            }
+                        }
+                    }
+                }
+            } else if meta.is_file()
+                && (name.ends_with(".py")
+                    || name.ends_with(".pyd")
+                    || name.ends_with(".so")
+                    || name.ends_with(".dylib"))
+            {
+                if name.ends_with(".py") && meta.len() <= MAX_TOP_LEVEL_SITE_PY_HASH_BYTES {
+                    let raw_bytes = fs::read(&path).ok()?;
+                    let norm = normalize_portable_site_bytes(
+                        project_root,
+                        venv_root_opt.as_deref(),
+                        &raw_bytes,
+                    );
+                    let dig = blake3::hash(&norm).to_hex().to_string();
+                    hasher.update(format!("PY:{name}={dig}\n").as_bytes());
+                } else {
+                    hasher.update(format!("EXT:{name}:{}\n", meta.len()).as_bytes());
+                }
+            }
+        }
+        sp_idx += 1;
+    }
+
+    Some(())
+}
+
 /// Compute a portable (zero absolute paths!) collection environment fingerprint for
 /// `collection_empty_cache`. Returns `None` (fail-closed, disabling empty-collection caching)
 /// if explicit config files or bounded `PYTHONPATH` entries cannot be read safely or if
@@ -1966,8 +2551,9 @@ fn compute_collection_env_fingerprint(
     let mut covered_files: BTreeSet<String> = BTreeSet::new();
     let mut covered_env_keys: BTreeSet<String> = BTreeSet::new();
 
-    h.update(b"pyrn.collection-env-fp.v1\0");
+    h.update(b"pyrn.collection-env-fp.v2\0");
     h.update(graph.env_fingerprint.as_bytes());
+    hash_interpreter_and_site_packages(project_root, run_cfg, env_map, &mut h)?;
     h.update(b"\0tier=");
     h.update(tier.as_str().as_bytes());
 
@@ -2300,4 +2886,175 @@ fn write_trace_file(path: &Path, traces: &[DynamicTestTrace], total_wall_ms: f64
     fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod collection_env_fp_tests {
+    use super::*;
+
+    fn populate_synthetic_worktree(wt: &Path, home_hint: &str, prompt: &str) -> PathBuf {
+        fs::create_dir_all(wt.join("src/pkg")).unwrap();
+        fs::create_dir_all(wt.join("tests")).unwrap();
+        fs::write(
+            wt.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        fs::write(wt.join("src/pkg/__init__.py"), "VAL = 1\n").unwrap();
+        fs::write(
+            wt.join("tests/test_sample.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+
+        let venv = wt.join(".venv");
+        let bin_dir = if cfg!(windows) {
+            venv.join("Scripts")
+        } else {
+            venv.join("bin")
+        };
+        let sp_dir = if cfg!(windows) {
+            venv.join("Lib/site-packages")
+        } else {
+            venv.join("lib/python3.12/site-packages")
+        };
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&sp_dir).unwrap();
+
+        let py_exe = if cfg!(windows) {
+            bin_dir.join("python.exe")
+        } else {
+            bin_dir.join("python")
+        };
+        fs::write(&py_exe, b"synthetic-python-launcher").unwrap();
+        fs::write(
+            venv.join("pyvenv.cfg"),
+            format!(
+                "home = {home_hint}\nimplementation = CPython\nversion_info = 3.12.12\ninclude-system-site-packages = false\nprompt = {prompt}\n"
+            ),
+        )
+        .unwrap();
+
+        let pytest_dist = sp_dir.join("pytest-9.2.0.dist-info");
+        fs::create_dir_all(&pytest_dist).unwrap();
+        fs::write(
+            pytest_dist.join("METADATA"),
+            "Name: pytest\nVersion: 9.2.0\n",
+        )
+        .unwrap();
+
+        let proj_dist = sp_dir.join("pkg-0.1.0.dist-info");
+        fs::create_dir_all(&proj_dist).unwrap();
+        let wt_slash = wt.to_string_lossy().replace('\\', "/");
+        let file_url = format!("file:///{}", wt_slash.trim_start_matches('/'));
+        fs::write(
+            proj_dist.join("direct_url.json"),
+            format!("{{\"dir_info\":{{\"editable\":true}},\"url\":\"{file_url}\"}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            sp_dir.join("_editable_impl_pkg.pth"),
+            format!("{}\n", wt.join("src").display()),
+        )
+        .unwrap();
+
+        py_exe
+    }
+
+    #[test]
+    fn collection_env_fp_is_worktree_portable_and_detects_plugins_and_missing_site_packages() {
+        let wt1 = tempfile::tempdir().unwrap();
+        let wt2 = tempfile::tempdir().unwrap();
+        let py1 = populate_synthetic_worktree(wt1.path(), "/opt/toolchains/py312-a", "wt-alpha");
+        let py2 = populate_synthetic_worktree(wt2.path(), "/srv/runners/py312-b", "wt-beta");
+
+        let tree1 = InMemoryTree::load_from_fs(wt1.path()).unwrap();
+        let graph1 = DependencyGraph::build(&tree1, None, GraphConfig::default());
+        let tree2 = InMemoryTree::load_from_fs(wt2.path()).unwrap();
+        let graph2 = DependencyGraph::build(&tree2, None, GraphConfig::default());
+
+        let selected: BTreeSet<String> = ["tests/test_sample.py".to_owned()].into_iter().collect();
+        let env_map = BTreeMap::new();
+
+        let cfg1 = RunConfig {
+            python_exe: py1.to_string_lossy().into_owned(),
+            markers: Some("selected".to_owned()),
+            ..RunConfig::default()
+        };
+        let cfg2 = RunConfig {
+            python_exe: py2.to_string_lossy().into_owned(),
+            markers: Some("selected".to_owned()),
+            ..RunConfig::default()
+        };
+
+        let fp1 = compute_collection_env_fingerprint(
+            wt1.path(),
+            &tree1,
+            &graph1,
+            ConfidenceTier::default(),
+            &cfg1,
+            &selected,
+            &env_map,
+        )
+        .expect("fp1 should succeed");
+        let fp2 = compute_collection_env_fingerprint(
+            wt2.path(),
+            &tree2,
+            &graph2,
+            ConfidenceTier::default(),
+            &cfg2,
+            &selected,
+            &env_map,
+        )
+        .expect("fp2 should succeed");
+
+        assert_eq!(
+            fp1.fingerprint, fp2.fingerprint,
+            "collection_env_fp must remain zero-absolute-path portable across worktrees with editable .pth and direct_url.json"
+        );
+
+        // Adding a [pytest11] plugin to wt2's site-packages must change the fingerprint.
+        let sp2 = if cfg!(windows) {
+            wt2.path().join(".venv/Lib/site-packages")
+        } else {
+            wt2.path().join(".venv/lib/python3.12/site-packages")
+        };
+        let plugin_dist = sp2.join("autoselect-0.1.0.dist-info");
+        fs::create_dir_all(&plugin_dist).unwrap();
+        fs::write(
+            plugin_dist.join("entry_points.txt"),
+            "[pytest11]\nautoselect = autoselect_plugin\n",
+        )
+        .unwrap();
+        let fp2_plugin = compute_collection_env_fingerprint(
+            wt2.path(),
+            &tree2,
+            &graph2,
+            ConfidenceTier::default(),
+            &cfg2,
+            &selected,
+            &env_map,
+        )
+        .expect("fp2_plugin should succeed");
+        assert_ne!(
+            fp1.fingerprint, fp2_plugin.fingerprint,
+            "adding a [pytest11] entry point must change collection_env_fp"
+        );
+
+        // Missing site-packages directory must fail closed (`None`).
+        fs::remove_dir_all(&sp2).unwrap();
+        let fp_missing_sp = compute_collection_env_fingerprint(
+            wt2.path(),
+            &tree2,
+            &graph2,
+            ConfidenceTier::default(),
+            &cfg2,
+            &selected,
+            &env_map,
+        );
+        assert!(
+            fp_missing_sp.is_none(),
+            "missing site-packages must fail closed (return None)"
+        );
+    }
 }

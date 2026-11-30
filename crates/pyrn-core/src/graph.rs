@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ConftestPolicy, PyrnConfig, UnknownPathPolicy};
 use crate::dynamic::{DynamicTraceIndex, base_nodeid};
-use crate::parser::{ChangedSymbols, ParsedPyFile, SymbolKind, TestNode, parse_python_file};
+use crate::parser::{
+    ChangedSymbols, ParsedPyFile, RuntimeBoundSymbol, SymbolKind, TestNode, parse_python_file,
+};
 use crate::receipt::ConfidenceTier;
 use crate::tree::{
     DOMAIN_ENV_FP, DOMAIN_PROJECT_FP, DOMAIN_RAW_BLOB, TreeSource, blake3_domain_hex,
@@ -1773,11 +1775,14 @@ impl DependencyGraph {
                                 queue.push_back(bp.clone());
                             }
                         } else if let Some(bp) = self.module_to_path.get(&base) {
-                            if !self
-                                .py_files
-                                .get(bp)
-                                .is_some_and(|p| p.top_level_runtime_bound_names.contains(name))
-                            {
+                            let symbol_ok = if cur == start_file {
+                                self.resolves_to_non_class_runtime_symbol(bp, name)
+                            } else {
+                                self.py_files
+                                    .get(bp)
+                                    .is_some_and(|p| p.top_level_runtime_bound_names.contains(name))
+                            };
+                            if !symbol_ok {
                                 return false;
                             }
                             if visited.insert(bp.clone()) {
@@ -1812,11 +1817,14 @@ impl DependencyGraph {
                                 queue.push_back(bp.clone());
                             }
                         } else if let Some(bp) = self.module_to_path.get(base) {
-                            if !self
-                                .py_files
-                                .get(bp)
-                                .is_some_and(|p| p.top_level_runtime_bound_names.contains(name))
-                            {
+                            let symbol_ok = if cur == start_file {
+                                self.resolves_to_non_class_runtime_symbol(bp, name)
+                            } else {
+                                self.py_files
+                                    .get(bp)
+                                    .is_some_and(|p| p.top_level_runtime_bound_names.contains(name))
+                            };
+                            if !symbol_ok {
                                 return false;
                             }
                             if visited.insert(bp.clone()) {
@@ -1848,6 +1856,110 @@ impl DependencyGraph {
             }
         }
         true
+    }
+
+    /// Follow `from ... import ...` re-exports in `self.py_files` (cycle-safely) to verify that a
+    /// symbol imported into a test module's top-level namespace resolves to a concrete non-class
+    /// value (`NonClassValue` or `Module`), rejecting classes (`unittest.TestCase` subclasses are
+    /// collected by pytest regardless of class name) and unresolvable/external re-exports.
+    fn resolves_to_non_class_runtime_symbol(
+        &self,
+        start_mod_path: &str,
+        symbol_name: &str,
+    ) -> bool {
+        let mut cur_path = start_mod_path.to_owned();
+        let mut cur_sym = symbol_name.to_owned();
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+
+        for _ in 0..64 {
+            if !seen.insert((cur_path.clone(), cur_sym.clone())) {
+                return false;
+            }
+            let Some(parsed) = self.py_files.get(&cur_path) else {
+                return false;
+            };
+            if parsed.parse_fallback
+                || !parsed.has_pure_static_import_surface
+                || parsed.uses_collection_frame_introspection
+                || !parsed.module_taint_reasons.is_empty()
+            {
+                return false;
+            }
+            let Some(bound_kind) = parsed.top_level_runtime_symbols.get(&cur_sym) else {
+                return false;
+            };
+            match bound_kind {
+                RuntimeBoundSymbol::NonClassValue | RuntimeBoundSymbol::Module => return true,
+                RuntimeBoundSymbol::Class => return false,
+                RuntimeBoundSymbol::ReExport {
+                    module,
+                    orig_name,
+                    level,
+                } => {
+                    if *level > 0 {
+                        let cur_mod = self
+                            .path_to_module
+                            .get(&cur_path)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let is_pkg_init =
+                            cur_path.ends_with("/__init__.py") || cur_path == "__init__.py";
+                        let Some(base) = resolve_relative_module(
+                            cur_mod,
+                            is_pkg_init,
+                            *level,
+                            module.as_deref(),
+                        ) else {
+                            return false;
+                        };
+                        if self
+                            .module_to_path
+                            .contains_key(&format!("{base}.{orig_name}"))
+                        {
+                            return true;
+                        }
+                        let Some(next_p) = self.module_to_path.get(&base) else {
+                            return false;
+                        };
+                        cur_path = next_p.clone();
+                        cur_sym = orig_name.clone();
+                    } else {
+                        let Some(base) = module.as_deref() else {
+                            return false;
+                        };
+                        let cur_dir = parent_dir(&cur_path);
+                        if !cur_dir.is_empty()
+                            && !self
+                                .py_files
+                                .contains_key(&format!("{cur_dir}/__init__.py"))
+                        {
+                            let top_seg = base.split('.').next().unwrap_or(base);
+                            if self
+                                .py_files
+                                .contains_key(&format!("{cur_dir}/{top_seg}.py"))
+                                || self
+                                    .py_files
+                                    .contains_key(&format!("{cur_dir}/{top_seg}/__init__.py"))
+                            {
+                                return false;
+                            }
+                        }
+                        if self
+                            .module_to_path
+                            .contains_key(&format!("{base}.{orig_name}"))
+                        {
+                            return true;
+                        }
+                        let Some(next_p) = self.module_to_path.get(base) else {
+                            return false;
+                        };
+                        cur_path = next_p.clone();
+                        cur_sym = orig_name.clone();
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
