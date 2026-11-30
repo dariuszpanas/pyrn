@@ -2710,4 +2710,144 @@ fn cli_empty_collection_cache_round5_soundness_and_security_guards() {
             "dynamic plugin registration during run must trigger fallback re-run of cached empty siblings: {s2:?}"
         );
     }
+
+    // Case 7: dynamic user reads of display-related env vars (e.g. `NO_COLOR`, `FORCE_COLOR`,
+    // `TERM`) must NOT be exempted from collection env verification.
+    {
+        let repo = tempfile::tempdir().expect("temp repo display env");
+        let cache = tempfile::tempdir().expect("temp cache display env");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_color_env.py"),
+            concat!(
+                "import os, pytest\n",
+                "if os.environ.get(''.join(['NO', '_COLOR'])) == '1':\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_color_boom():\n",
+                "    assert False, 'NO_COLOR=1 activated failing test'\n",
+            ),
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .env("NO_COLOR", "0")
+            .output()
+            .expect("display env run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("display env run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "dynamic user read of NO_COLOR must not be exempted from collection verification: {r2:?}"
+        );
+    }
+
+    // Case 8: mutable hook default arguments (`def pytest_collection_modifyitems(items, seen=[False])`),
+    // function attributes, and helper class state must be detected by collection-hook snapshotting.
+    {
+        let repo = tempfile::tempdir().expect("temp repo mutable defaults");
+        let cache = tempfile::tempdir().expect("temp cache mutable defaults");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "def pytest_collection_modifyitems(items, seen=[False]):\n",
+                "    if not seen[0]:\n",
+                "        for it in items:\n",
+                "            it.add_marker(pytest.mark.selected)\n",
+                "        seen[0] = True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a_first.py"),
+            "def test_first_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_b_second.py"),
+            "def test_second_boom():\n    assert False, 'second file must fail when collected alone'\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        // Run 1: test_a_first.py runs first (selected & passes, mutates default `seen[0] = True`),
+        // then test_b_second.py collects empty; snapshot must detect `__defaults__` mutation!
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("mutable default run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        // Run 2: request test_a_first.py (cached!) + test_b_second.py -> test_b_second.py runs in a
+        // fresh worker where seen=[False] and MUST fail!
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("mutable default run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "mutable hook default argument mutation must block empty caching so Run 2 fails: {r2:?}"
+        );
+    }
 }

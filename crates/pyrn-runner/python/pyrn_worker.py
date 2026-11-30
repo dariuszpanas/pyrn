@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import _random
 import builtins
+import collections
 import contextlib
 import datetime
 import functools
@@ -659,6 +660,16 @@ def _is_stdlib_fs_wrapper(norm: str) -> bool:
     )
 
 
+_FROZEN_STDLIB_FS_WRAPPERS = frozenset(
+    {
+        "<frozen os>",
+        "<frozen posixpath>",
+        "<frozen ntpath>",
+        "<frozen genericpath>",
+    }
+)
+
+
 def _direct_caller_is_stdlib_fs(start_depth: int = 2) -> bool:
     """Return True iff the direct frame at `start_depth` is worker or stdlib FS wrapper code."""
     try:
@@ -668,7 +679,11 @@ def _direct_caller_is_stdlib_fs(start_depth: int = 2) -> bool:
     if frame is None:
         return False
     fname = frame.f_code.co_filename
-    if not fname or fname.startswith("<"):
+    if not fname:
+        return False
+    if fname in _FROZEN_STDLIB_FS_WRAPPERS:
+        return True
+    if fname.startswith("<"):
         return False
     norm = os.path.abspath(fname)
     if sys.platform == "win32":
@@ -1016,8 +1031,7 @@ def _record_fs_stat_probe(
     non-symlink repository files and taint absent, symlink, directory, or external paths.
     """
     if (
-        metadata_taint
-        and getattr(_FS_PROBE_STATE, "existence_depth", 0) > 0
+        getattr(_FS_PROBE_STATE, "existence_depth", 0) > 0
         and _direct_caller_is_stdlib_fs(start_depth=3)
     ):
         return
@@ -1076,6 +1090,8 @@ def _record_fs_stat_probe(
         is_existing_reg = False
 
     if check_realpath and rel is not None and is_existing_reg and not is_symlink:
+        depth = getattr(_FS_PROBE_STATE, "existence_depth", 0)
+        _FS_PROBE_STATE.existence_depth = depth + 1
         try:
             real_p = _ORIG_OS_PATH_REALPATH(raw_p)
             real_rel = _normalize_repo_rel(real_p, tracer.root_str, tracer.root_lower)
@@ -1083,6 +1099,8 @@ def _record_fs_stat_probe(
                 is_symlink = True
         except OSError:
             is_existing_reg = False
+        finally:
+            _FS_PROBE_STATE.existence_depth = depth
 
     stack_mods = _collect_user_stack_modules(tracer, start_depth=3)
     if rel is not None and is_existing_reg and not is_symlink:
@@ -2554,6 +2572,42 @@ def _discover_collection_hook_targets(
     return targets, hook_fns
 
 
+_NON_USER_STATE_MOD_PREFIXES = (
+    "builtins",
+    "django.",
+    "_pytest.",
+    "pluggy.",
+    "pytest_django.",
+    "importlib",
+    "typing",
+    "abc",
+    "collections",
+    "functools",
+    "itertools",
+    "pathlib",
+    "re",
+    "os",
+    "sys",
+    "logging",
+    "warnings",
+    "inspect",
+    "dataclasses",
+    "enum",
+    "types",
+    "datetime",
+    "json",
+    "pytest",
+)
+_INITIAL_BUILTINS_KEYS = frozenset(builtins.__dict__.keys())
+_INITIAL_SYS_KEYS = frozenset(sys.__dict__.keys())
+
+
+def _is_user_state_module(mod_name: str) -> bool:
+    if not mod_name or mod_name.startswith("_"):
+        return False
+    return not mod_name.startswith(_NON_USER_STATE_MOD_PREFIXES)
+
+
 def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int]) -> bytes:
     """Compute a safe, proxy-proof structural digest using C-level `type()` checks only."""
     if budget[0] <= 0:
@@ -2572,6 +2626,8 @@ def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int])
         return hashlib.blake2b(b"S:" + val.encode("utf-8", errors="surrogatepass"), digest_size=12).digest()
     if vt is bytes:
         return hashlib.blake2b(b"Y:" + val, digest_size=12).digest()
+    if vt is bytearray:
+        return hashlib.blake2b(b"BA:" + bytes(val), digest_size=12).digest()
     if depth <= 0:
         return f"L:{vt.__qualname__}:{id(val)}".encode("utf-8", errors="ignore")
 
@@ -2579,42 +2635,48 @@ def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int])
     if vid in seen:
         return b"C"
 
-    if vt is list or vt is tuple:
+    if vt is list or vt is tuple or vt is collections.deque or (issubclass(vt, list) and _is_user_state_module(getattr(vt, "__module__", "") or "")):
         seen.add(vid)
         h = hashlib.blake2b(digest_size=12)
-        h.update(b"LIST:" if vt is list else b"TUP:")
-        h.update(str(len(val)).encode("ascii"))
-        for elem in val[:128]:
+        h.update(f"SEQ:{vt.__name__}:{len(val)}".encode("ascii", errors="ignore"))
+        seq_items = list.__iter__(val) if issubclass(vt, list) else iter(val)
+        for idx, elem in enumerate(seq_items):
+            if idx >= 128:
+                break
             h.update(b",")
             h.update(_digest_state_value(elem, depth - 1, budget, seen))
         seen.discard(vid)
         return h.digest()
-    if vt is set or vt is frozenset:
+    if vt is set or vt is frozenset or (issubclass(vt, (set, frozenset)) and _is_user_state_module(getattr(vt, "__module__", "") or "")):
         seen.add(vid)
         h = hashlib.blake2b(digest_size=12)
-        h.update(b"SET:" if vt is set else b"FSET:")
-        h.update(str(len(val)).encode("ascii"))
-        parts = sorted(
-            _digest_state_value(elem, depth - 1, budget, seen) for elem in list(val)[:128]
-        )
-        for part in parts:
+        h.update(f"SET:{vt.__name__}:{len(val)}".encode("ascii", errors="ignore"))
+        it = set.__iter__(val) if issubclass(vt, set) else frozenset.__iter__(val)
+        sample = []
+        for idx, elem in enumerate(it):
+            if idx >= 128:
+                break
+            sample.append(_digest_state_value(elem, depth - 1, budget, seen))
+        for part in sorted(sample):
             h.update(b",")
             h.update(part)
         seen.discard(vid)
         return h.digest()
-    if vt is dict:
+    if vt is dict or issubclass(vt, dict):
         seen.add(vid)
         h = hashlib.blake2b(digest_size=12)
-        h.update(b"DICT:")
-        h.update(str(len(val)).encode("ascii"))
-        pairs = sorted(
-            (
-                _digest_state_value(k, depth - 1, budget, seen),
-                _digest_state_value(v, depth - 1, budget, seen),
+        h.update(f"DICT:{vt.__name__}:{dict.__len__(val)}".encode("ascii", errors="ignore"))
+        pairs = []
+        for idx, (k, v) in enumerate(dict.items(val)):
+            if idx >= 128:
+                break
+            pairs.append(
+                (
+                    _digest_state_value(k, depth - 1, budget, seen),
+                    _digest_state_value(v, depth - 1, budget, seen),
+                )
             )
-            for k, v in list(val.items())[:128]
-        )
-        for kd, vd in pairs:
+        for kd, vd in sorted(pairs):
             h.update(b";")
             h.update(kd)
             h.update(b"=")
@@ -2622,28 +2684,116 @@ def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int])
         seen.discard(vid)
         return h.digest()
 
-    if (
+    if vt is types.FunctionType:
+        fmod = getattr(val, "__module__", "") or ""
+        if _is_user_state_module(fmod):
+            seen.add(vid)
+            h = hashlib.blake2b(digest_size=12)
+            h.update(f"FN:{vid}:".encode("ascii"))
+            if val.__defaults__ is not None:
+                h.update(b"DEF=")
+                h.update(_digest_state_value(val.__defaults__, depth - 1, budget, seen))
+            if val.__kwdefaults__ is not None:
+                h.update(b"KWDEF=")
+                h.update(_digest_state_value(val.__kwdefaults__, depth - 1, budget, seen))
+            if val.__closure__:
+                h.update(b"CL=")
+                for cell in val.__closure__:
+                    try:
+                        cval = cell.cell_contents
+                    except ValueError:
+                        h.update(b"E;")
+                    else:
+                        h.update(_digest_state_value(cval, depth - 1, budget, seen))
+                        h.update(b";")
+            fdict = getattr(val, "__dict__", None)
+            if type(fdict) is dict and fdict:
+                h.update(b"FD=")
+                h.update(_digest_state_value(fdict, depth - 1, budget, seen))
+            seen.discard(vid)
+            return h.digest()
+    elif vt is types.MethodType:
+        seen.add(vid)
+        h = hashlib.blake2b(digest_size=12)
+        h.update(b"METH:")
+        h.update(_digest_state_value(val.__func__, depth - 1, budget, seen))
+        h.update(b":")
+        h.update(_digest_state_value(val.__self__, depth - 1, budget, seen))
+        seen.discard(vid)
+        return h.digest()
+    elif vt is functools.partial:
+        seen.add(vid)
+        h = hashlib.blake2b(digest_size=12)
+        h.update(b"PART:")
+        h.update(_digest_state_value(val.func, depth - 1, budget, seen))
+        h.update(_digest_state_value(val.args, depth - 1, budget, seen))
+        h.update(_digest_state_value(val.keywords, depth - 1, budget, seen))
+        seen.discard(vid)
+        return h.digest()
+    elif vt.__name__ == "_lru_cache_wrapper":
+        seen.add(vid)
+        h = hashlib.blake2b(digest_size=12)
+        h.update(f"LRU:{vid}:".encode("ascii"))
+        with contextlib.suppress(Exception):
+            ci = val.cache_info()
+            h.update(f"{ci.currsize}:{ci.hits}:{ci.misses}:".encode("ascii"))
+        wrapped = getattr(val, "__wrapped__", None)
+        if wrapped is not None:
+            h.update(_digest_state_value(wrapped, depth - 1, budget, seen))
+        seen.discard(vid)
+        return h.digest()
+    elif issubclass(vt, type):
+        cmod = getattr(val, "__module__", "") or ""
+        if _is_user_state_module(cmod):
+            seen.add(vid)
+            h = hashlib.blake2b(digest_size=12)
+            h.update(f"CLS:{val.__qualname__}:{vid}:".encode("utf-8", errors="ignore"))
+            cls_dict = type.__getattribute__(val, "__dict__")
+            for k in sorted(k for k in cls_dict.keys() if isinstance(k, str) and not k.startswith("__")):
+                h.update(k.encode("utf-8", errors="ignore"))
+                h.update(b"=")
+                h.update(_digest_state_value(cls_dict[k], depth - 1, budget, seen))
+                h.update(b";")
+            seen.discard(vid)
+            return h.digest()
+    elif (
         vt not in _INSPECTABLE_CALLABLE_TYPES
-        and not issubclass(vt, (type, types.ModuleType))
+        and not issubclass(vt, types.ModuleType)
     ):
         vmod = getattr(vt, "__module__", "") or ""
-        if (
-            vmod
-            and not vmod.startswith(("builtins", "django.", "_pytest.", "pluggy.", "pytest_django."))
-            and not vmod.startswith("_")
-        ):
+        if _is_user_state_module(vmod):
+            seen.add(vid)
+            h = hashlib.blake2b(digest_size=12)
+            h.update(b"OBJ:")
+            h.update(vt.__qualname__.encode("utf-8", errors="ignore"))
             try:
                 inst_dict = object.__getattribute__(val, "__dict__")
             except AttributeError:
                 inst_dict = None
             if type(inst_dict) is dict:
-                seen.add(vid)
-                h = hashlib.blake2b(digest_size=12)
-                h.update(b"OBJ:")
-                h.update(vt.__qualname__.encode("utf-8", errors="ignore"))
                 h.update(_digest_state_value(inst_dict, depth - 1, budget, seen))
-                seen.discard(vid)
-                return h.digest()
+            for cls in vt.__mro__:
+                if cls is object:
+                    continue
+                slots = type.__getattribute__(cls, "__dict__").get("__slots__")
+                if not slots:
+                    continue
+                slot_names = (slots,) if isinstance(slots, str) else slots
+                for sname in slot_names:
+                    if not isinstance(sname, str) or sname in ("__dict__", "__weakref__"):
+                        continue
+                    desc = type.__getattribute__(cls, "__dict__").get(sname)
+                    if desc is not None and type(desc) is types.MemberDescriptorType:
+                        try:
+                            sval = desc.__get__(val, vt)
+                        except AttributeError:
+                            h.update(f"SLOT:{sname}=UNSET;".encode("utf-8", errors="ignore"))
+                        else:
+                            h.update(f"SLOT:{sname}=".encode("utf-8", errors="ignore"))
+                            h.update(_digest_state_value(sval, depth - 1, budget, seen))
+                            h.update(b";")
+            seen.discard(vid)
+            return h.digest()
 
     return f"O:{vt.__qualname__}:{vid}".encode("utf-8", errors="ignore")
 
@@ -2651,10 +2801,10 @@ def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int])
 def _snapshot_collection_hook_state(
     targets_and_fns: tuple[list[Any], list[Any]], py_config: Any, session: Any
 ) -> bytes:
-    """Compute a structural state digest across non-core collection hooks, closures, `config.stash`, and `session`."""
+    """Compute a structural state digest across non-core collection hooks, defaults, closures, stash, and session."""
     targets, hook_fns = targets_and_fns
     h = hashlib.blake2b(digest_size=16)
-    budget = [2048]
+    budget = [4096]
     seen: set[int] = set()
     for t in targets:
         h.update(b"\0T:")
@@ -2666,20 +2816,53 @@ def _snapshot_collection_hook_state(
             for k in sorted(k for k in t_dict.keys() if isinstance(k, str) and not k.startswith("__")):
                 h.update(k.encode("utf-8", errors="ignore"))
                 h.update(b"=")
-                h.update(_digest_state_value(t_dict[k], 3, budget, seen))
+                h.update(_digest_state_value(t_dict[k], 4, budget, seen))
                 h.update(b"\n")
     for fn in hook_fns:
+        h.update(b"\0HFN:")
+        h.update(_digest_state_value(fn, 4, budget, seen))
+        # Always inspect defaults/kwdefaults/closure/dict directly on registered hook functions
+        # even if their defining module name starts with an underscore or special prefix.
+        defaults = getattr(fn, "__defaults__", None)
+        if defaults is not None:
+            h.update(b"|DEF=")
+            h.update(_digest_state_value(defaults, 4, budget, seen))
+        kwdefaults = getattr(fn, "__kwdefaults__", None)
+        if kwdefaults is not None:
+            h.update(b"|KWDEF=")
+            h.update(_digest_state_value(kwdefaults, 4, budget, seen))
         closure = getattr(fn, "__closure__", None)
         if closure:
-            h.update(b"\0CL:")
+            h.update(b"|CL=")
             for cell in closure:
                 try:
                     cval = cell.cell_contents
                 except ValueError:
                     h.update(b"EMPTY;")
                 else:
-                    h.update(_digest_state_value(cval, 3, budget, seen))
+                    h.update(_digest_state_value(cval, 4, budget, seen))
                     h.update(b";")
+        fdict = getattr(fn, "__dict__", None)
+        if type(fdict) is dict and fdict:
+            h.update(b"|FD=")
+            h.update(_digest_state_value(fdict, 4, budget, seen))
+    # Also detect any user-added attributes on `builtins` or `sys`.
+    extra_builtins = sorted(k for k in builtins.__dict__.keys() if k not in _INITIAL_BUILTINS_KEYS)
+    if extra_builtins:
+        h.update(b"\0BI:")
+        for k in extra_builtins:
+            h.update(k.encode("utf-8", errors="ignore"))
+            h.update(b"=")
+            h.update(_digest_state_value(builtins.__dict__[k], 3, budget, seen))
+            h.update(b";")
+    extra_sys = sorted(k for k in sys.__dict__.keys() if k not in _INITIAL_SYS_KEYS)
+    if extra_sys:
+        h.update(b"\0SYS:")
+        for k in extra_sys:
+            h.update(k.encode("utf-8", errors="ignore"))
+            h.update(b"=")
+            h.update(_digest_state_value(sys.__dict__[k], 3, budget, seen))
+            h.update(b";")
     stash = getattr(py_config, "stash", None)
     if stash is not None:
         try:

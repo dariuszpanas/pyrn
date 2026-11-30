@@ -1307,21 +1307,6 @@ const COLLECTION_ENV_FP_KEYS: &[&str] = &[
     "LANG",
 ];
 
-const COLLECTION_HARMLESS_ENV_KEYS: &[&str] = &[
-    "COLUMNS",
-    "LINES",
-    "TERM",
-    "NO_COLOR",
-    "FORCE_COLOR",
-    "PY_COLORS",
-    "COLORTERM",
-    "CLICOLOR",
-    "CLICOLOR_FORCE",
-    "PYTEST_DEBUG",
-    "PYTEST_THEME",
-    "PYTEST_THEME_MODE",
-];
-
 const MAX_PYTHONPATH_FILES: usize = 512;
 const MAX_PYTHONPATH_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1378,13 +1363,10 @@ fn collection_entry_is_sound(
     pyrn_cfg: &PyrnConfig,
 ) -> bool {
     for ev in &ecf.collection_env_vars {
-        let harmless = COLLECTION_HARMLESS_ENV_KEYS
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(ev));
         let in_col_env = env_key_in_set(&col_env.covered_env_keys, ev);
         let in_file_key = env_key_in_set(&key_rec.hashed_env_keys, ev);
         let in_allowlist = env_key_matches_prefix(&pyrn_cfg.env_allowlist_prefixes, ev);
-        if !harmless && !in_col_env && !in_file_key && !in_allowlist {
+        if !in_col_env && !in_file_key && !in_allowlist {
             return false;
         }
     }
