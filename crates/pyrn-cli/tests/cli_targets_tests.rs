@@ -1049,3 +1049,189 @@ fn cli_empty_collection_cache_invalidates_on_pythonpath_and_env_vars_and_preserv
         "cached zero-match run with --fail-on-empty must preserve exit code 5: {e2:?}"
     );
 }
+
+#[test]
+fn cli_empty_collection_cache_captures_bootstrap_and_shared_import_dynamic_env_deps() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+
+    // Case 1: conftest.py reads a dynamically constructed env var during bootstrap
+    // (`_prepareconfig` / `_getconftestmodules`) and uses it in `pytest_collection_modifyitems`.
+    {
+        let repo = tempfile::tempdir().expect("temp repo bootstrap");
+        let cache = tempfile::tempdir().expect("temp cache bootstrap");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(tests_dir.join("__init__.py"), "").unwrap();
+        fs::write(
+            tests_dir.join("lazy_mod.py"),
+            concat!(
+                "class _LazyProxy:\n",
+                "    @property\n",
+                "    def __class__(self):\n",
+                "        raise RuntimeError('must not evaluate __class__ during import hook')\n\n",
+                "lazy_obj = _LazyProxy()\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import os, pytest\n",
+                "from tests.lazy_mod import lazy_obj  # noqa: F401\n",
+                "_BOOT_KEY = 'BOOT_' + 'TOGGLE'\n",
+                "_BOOT_ENABLED = os.environ.get(_BOOT_KEY) == '1'\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    if _BOOT_ENABLED:\n",
+                "        for item in items:\n",
+                "            item.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_target.py"),
+            "def test_boot_guarded():\n    assert False, 'bootstrap toggle enabled'\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .env_remove("BOOT_TOGGLE")
+            .output()
+            .expect("bootstrap run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .env("BOOT_TOGGLE", "1")
+            .output()
+            .expect("bootstrap run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "bootstrap dynamic env var in conftest must prevent stale empty-collection skip: {r2:?}"
+        );
+    }
+
+    // Case 2: shared helper imported by an earlier file in the same batch/worker reads a
+    // dynamically constructed env var; the second importer hits `sys.modules` and MUST still
+    // inherit that uncovered env dependency so it is never cached as empty.
+    {
+        let repo = tempfile::tempdir().expect("temp repo shared");
+        let cache = tempfile::tempdir().expect("temp cache shared");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(tests_dir.join("__init__.py"), "").unwrap();
+        fs::write(
+            tests_dir.join("shared_helper.py"),
+            concat!(
+                "import os\n",
+                "_KEY = 'SHARED_' + 'TOGGLE'\n",
+                "ENABLE = os.environ.get(_KEY) == '1'\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_00_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_01_first_importer.py"),
+            "import tests.shared_helper\n\ndef test_first():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_02_second_importer.py"),
+            concat!(
+                "import pytest\n",
+                "from tests.shared_helper import ENABLE\n\n",
+                "if ENABLE:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_second_boom():\n",
+                "    assert False, 'shared helper toggle enabled'\n",
+            ),
+        )
+        .unwrap();
+        // Add extra tiny files so `-w 1` triggers `batch_small_units` (> 6 units) and batches
+        // `test_01_first_importer.py` and `test_02_second_importer.py` together.
+        for idx in 3..=8 {
+            fs::write(
+                tests_dir.join(format!("test_{idx:02}_filler.py")),
+                "def test_filler():\n    assert True\n",
+            )
+            .unwrap();
+        }
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .env_remove("SHARED_TOGGLE")
+            .output()
+            .expect("shared run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .env("SHARED_TOGGLE", "1")
+            .output()
+            .expect("shared run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "shared helper dynamic env dep must propagate across sys.modules hit to second file: {r2:?}"
+        );
+    }
+}

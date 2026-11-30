@@ -28,8 +28,10 @@ Key capabilities:
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import hashlib
+import importlib
 import inspect
 import io
 import json
@@ -40,6 +42,7 @@ import sqlite3
 import sys
 import time
 import traceback
+import types
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -192,11 +195,24 @@ class _CollectCapture:
     opened_py_files: set[str] = field(default_factory=set)
     tainted: bool = False
 
+    def merge_from(self, other: _CollectCapture) -> None:
+        if other.env_vars_read:
+            self.env_vars_read.update(other.env_vars_read)
+        if other.read_assets:
+            self.read_assets.update(other.read_assets)
+        if other.opened_py_files:
+            self.opened_py_files.update(other.opened_py_files)
+        if other.tainted:
+            self.tainted = True
+
 
 _ACTIVE_TRACER: _WorkerTracer | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
+_IMPORT_HOOK_INSTALLED = False
 _ORIG_ENVIRON_GETITEM: Any = None
+_ORIG_BUILTIN_IMPORT: Any = None
+_ORIG_IMPORTLIB_IMPORT_MODULE: Any = None
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -214,12 +230,29 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             if "w" not in mode and "x" not in mode and "a" not in mode:
                 rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
                 if rel is not None and not rel.endswith((".pyc", ".pyo")):
+                    stack_mods = _collect_user_stack_modules(tracer, start_depth=1)
+                    if tracer.in_bootstrap:
+                        inner = _innermost_user_caller(tracer, start_depth=1)
+                        if inner is None:
+                            return
+                        if rel.endswith(".py") and not inner.endswith(f"{os.sep}conftest.py"):
+                            return
                     if rel.endswith(".py"):
                         col.opened_py_files.add(rel)
+                        for sm in stack_mods:
+                            tracer.module_collect_deps.setdefault(
+                                sm, _CollectCapture()
+                            ).opened_py_files.add(rel)
                     else:
                         col.read_assets.add(rel)
+                        for sm in stack_mods:
+                            tracer.module_collect_deps.setdefault(
+                                sm, _CollectCapture()
+                            ).read_assets.add(rel)
         elif event in ("subprocess.Popen", "socket.connect"):
             col.tainted = True
+            for sm in _collect_user_stack_modules(tracer, start_depth=1):
+                tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
         return
 
     if event == "open":
@@ -290,16 +323,17 @@ _OS_FILE_NORM = (
 )
 
 
-def _is_collection_user_env_caller(tracer: _WorkerTracer) -> bool:
-    """Return True if the `os.environ` read during collection originates outside stdlib/site-packages."""
+def _collect_user_stack_modules(tracer: _WorkerTracer, start_depth: int = 2) -> list[str]:
+    """Return normalized absolute filenames of all user modules currently on the call stack."""
     try:
-        frame: Any = sys._getframe(2)
+        frame: Any = sys._getframe(start_depth)
     except (ValueError, AttributeError):
-        return True
-    repo_prefix = tracer.root_lower if sys.platform == "win32" else tracer.root_str
-    for _ in range(8):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for _ in range(32):
         if frame is None:
-            return False
+            break
         fname = frame.f_code.co_filename
         frame = frame.f_back
         if not fname or fname.startswith("<"):
@@ -310,11 +344,150 @@ def _is_collection_user_env_caller(tracer: _WorkerTracer) -> bool:
         if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM:
             continue
         if norm.startswith(tracer.stdlib_prefixes):
-            return False
-        if norm.startswith(repo_prefix):
-            return True
-        return True
-    return True
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _innermost_user_caller(tracer: _WorkerTracer, start_depth: int = 2) -> str | None:
+    """Return normalized absolute path of the innermost non-wrapper frame if outside stdlib/site-packages."""
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except (ValueError, AttributeError):
+        return None
+    for _ in range(8):
+        if frame is None:
+            return None
+        fname = frame.f_code.co_filename
+        frame = frame.f_back
+        if not fname or fname.startswith("<"):
+            continue
+        norm = os.path.abspath(fname)
+        if sys.platform == "win32":
+            norm = norm.lower()
+        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM:
+            continue
+        if norm.startswith(tracer.stdlib_prefixes):
+            return None
+        return norm
+    return None
+
+
+def _is_collection_user_env_caller(tracer: _WorkerTracer) -> bool:
+    """Return True if the `os.environ` read during collection originates outside stdlib/site-packages."""
+    return _innermost_user_caller(tracer, start_depth=3) is not None
+
+
+def _record_collection_env_var(
+    tracer: _WorkerTracer, col: _CollectCapture, norm_key: str
+) -> None:
+    if not _is_collection_user_env_caller(tracer):
+        return
+    col.env_vars_read.add(norm_key)
+    for sm in _collect_user_stack_modules(tracer, start_depth=3):
+        tracer.module_collect_deps.setdefault(sm, _CollectCapture()).env_vars_read.add(norm_key)
+
+
+def _is_module_object(obj: Any) -> bool:
+    """Check ModuleType via C-level `type()` without invoking proxy `__class__` descriptors (e.g. Django LazySettings)."""
+    obj_type = type(obj)
+    return obj_type is types.ModuleType or issubclass(obj_type, types.ModuleType)
+
+
+def _propagate_imported_module(tracer: _WorkerTracer, mod: Any, col: _CollectCapture) -> None:
+    if not _is_module_object(mod):
+        return
+    mod_dict = object.__getattribute__(mod, "__dict__")
+    mod_file = mod_dict.get("__file__") if isinstance(mod_dict, dict) else None
+    if not isinstance(mod_file, str) or not mod_file:
+        return
+    norm_abs = os.path.abspath(mod_file)
+    norm_key = norm_abs.lower() if sys.platform == "win32" else norm_abs
+    if norm_key.startswith(tracer.stdlib_prefixes):
+        return
+    rel = _normalize_repo_rel(mod_file, tracer.root_str, tracer.root_lower)
+    dep_cap = tracer.module_collect_deps.get(norm_key)
+    if rel is None and dep_cap is None:
+        return
+    stack_mods = _collect_user_stack_modules(tracer, start_depth=3)
+    if tracer.in_bootstrap:
+        inner = _innermost_user_caller(tracer, start_depth=3)
+        if inner is None and dep_cap is None:
+            return
+        if rel is not None and rel.endswith(".py") and inner is not None and inner.endswith(f"{os.sep}conftest.py"):
+            col.opened_py_files.add(rel)
+            for sm in stack_mods:
+                tracer.module_collect_deps.setdefault(sm, _CollectCapture()).opened_py_files.add(
+                    rel
+                )
+    elif rel is not None and rel.endswith(".py"):
+        col.opened_py_files.add(rel)
+        for sm in stack_mods:
+            tracer.module_collect_deps.setdefault(sm, _CollectCapture()).opened_py_files.add(rel)
+    if dep_cap is not None:
+        col.merge_from(dep_cap)
+        for sm in stack_mods:
+            if sm != norm_key:
+                tracer.module_collect_deps.setdefault(sm, _CollectCapture()).merge_from(dep_cap)
+
+
+def _install_import_collect_proxy() -> None:
+    """Propagate cached import-time collection deps even across `sys.modules` cache hits."""
+    global _IMPORT_HOOK_INSTALLED, _ORIG_BUILTIN_IMPORT, _ORIG_IMPORTLIB_IMPORT_MODULE
+    if _IMPORT_HOOK_INSTALLED:
+        return
+    orig_import = builtins.__import__
+    orig_import_module = importlib.import_module
+    _ORIG_BUILTIN_IMPORT = orig_import
+    _ORIG_IMPORTLIB_IMPORT_MODULE = orig_import_module
+
+    def _traced_import(
+        name: str,
+        globals: Any = None,
+        locals: Any = None,
+        fromlist: Any = (),
+        level: int = 0,
+    ) -> Any:
+        mod = orig_import(name, globals, locals, fromlist, level)
+        tracer = _ACTIVE_TRACER
+        if tracer is None or tracer.active is not None:
+            return mod
+        col = tracer.file_collect_cap if tracer.file_collect_cap is not None else tracer.collect_cap
+        if col is None:
+            return mod
+        _propagate_imported_module(tracer, mod, col)
+        if level == 0 and name:
+            target = sys.modules.get(name)
+            if target is not None and target is not mod:
+                _propagate_imported_module(tracer, target, col)
+        if fromlist and _is_module_object(mod):
+            mod_dict = object.__getattribute__(mod, "__dict__")
+            mod_name = mod_dict.get("__name__", "") if isinstance(mod_dict, dict) else ""
+            for attr in fromlist:
+                if isinstance(attr, str) and attr != "*":
+                    sub = mod_dict.get(attr) if isinstance(mod_dict, dict) else None
+                    if sub is None and isinstance(mod_name, str) and mod_name:
+                        sub = sys.modules.get(f"{mod_name}.{attr}")
+                    if _is_module_object(sub):
+                        _propagate_imported_module(tracer, sub, col)
+        return mod
+
+    def _traced_import_module(name: str, package: str | None = None) -> Any:
+        mod = orig_import_module(name, package)
+        tracer = _ACTIVE_TRACER
+        if tracer is None or tracer.active is not None:
+            return mod
+        col = tracer.file_collect_cap if tracer.file_collect_cap is not None else tracer.collect_cap
+        if col is None:
+            return mod
+        _propagate_imported_module(tracer, mod, col)
+        return mod
+
+    builtins.__import__ = _traced_import  # type: ignore[assignment]
+    importlib.import_module = _traced_import_module  # type: ignore[assignment]
+    _IMPORT_HOOK_INSTALLED = True
 
 
 def _install_environ_read_proxy() -> None:
@@ -355,14 +528,14 @@ def _install_environ_read_proxy() -> None:
             if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
                 if cap is not None:
                     cap.env_vars_read.setdefault(norm_key, None)
-                elif col is not None and _is_collection_user_env_caller(tracer):
-                    col.env_vars_read.add(norm_key)
+                elif col is not None:
+                    _record_collection_env_var(tracer, col, norm_key)
             raise
         if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
             if cap is not None:
                 cap.env_vars_read[norm_key] = val if isinstance(val, str) else str(val)
-            elif col is not None and _is_collection_user_env_caller(tracer):
-                col.env_vars_read.add(norm_key)
+            elif col is not None:
+                _record_collection_env_var(tracer, col, norm_key)
         return val
 
     environ_cls.__getitem__ = _traced_getitem  # type: ignore[method-assign]
@@ -394,6 +567,8 @@ class _WorkerTracer:
         self.active: _ActiveTestCapture | None = None
         self.collect_cap: _CollectCapture | None = None
         self.file_collect_cap: _CollectCapture | None = None
+        self.in_bootstrap: bool = False
+        self.module_collect_deps: dict[str, _CollectCapture] = {}
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
@@ -409,6 +584,16 @@ class _WorkerTracer:
         rel = _normalize_repo_rel(filename, self.root_str, self.root_lower)
         self._filename_cache[filename] = rel
         return rel
+
+    def install_collect_hooks(self) -> None:
+        """Install lightweight audit, environ, and import hooks for collection/bootstrap tracing."""
+        global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
+        _ACTIVE_TRACER = self
+        if not _AUDIT_HOOK_INSTALLED:
+            sys.addaudithook(_audit_hook)
+            _AUDIT_HOOK_INSTALLED = True
+        _install_environ_read_proxy()
+        _install_import_collect_proxy()
 
     def install(self) -> None:
         global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
@@ -439,6 +624,7 @@ class _WorkerTracer:
             _AUDIT_HOOK_INSTALLED = True
 
         _install_environ_read_proxy()
+        _install_import_collect_proxy()
 
     def pause(self) -> None:
         global _ACTIVE_TRACER
@@ -1341,7 +1527,12 @@ def _prepare_fixturemanager_for_unit(session: Any, py_config: Any) -> None:
                     pass
 
 
-def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, session: Any) -> None:
+def _invalidate_changed_modules(
+    changed_paths: list[str],
+    project_root: Path,
+    session: Any,
+    module_collect_deps: dict[str, _CollectCapture] | None = None,
+) -> None:
     """Purge modified or deleted test modules from sys.modules and pytest caches."""
     if not changed_paths:
         return
@@ -1362,6 +1553,15 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
             to_delete.append(mod_name)
     for mod_name in to_delete:
         sys.modules.pop(mod_name, None)
+
+    if module_collect_deps:
+        for key in list(module_collect_deps.keys()):
+            try:
+                resolved = str(Path(key).resolve()).lower()
+            except OSError:
+                resolved = key.lower()
+            if resolved in normalized_targets:
+                module_collect_deps.pop(key, None)
 
     if hasattr(session, "_collection_cache"):
         session._collection_cache.clear()
@@ -1528,17 +1728,44 @@ def main() -> int:
         pytest_args.append(str(conftest_seed_dir))
 
     devnull_out = io.StringIO()
-    with contextlib.redirect_stdout(devnull_out):
-        py_config = _prepareconfig(pytest_args, plugins=[worker_plugin])
-        py_config._do_configure()
-        session = Session.from_config(py_config)
-        py_config.hook.pytest_sessionstart(session=session)
-        if conftest_seed_dir and Path(conftest_seed_dir).exists():
-            with contextlib.suppress(Exception):
-                py_config.pluginmanager._getconftestmodules(Path(conftest_seed_dir))
+    tracer.install_collect_hooks()
+    tracer.in_bootstrap = True
+    tracer.begin_collect()
+    try:
+        with contextlib.redirect_stdout(devnull_out):
+            py_config = _prepareconfig(pytest_args, plugins=[worker_plugin])
+            py_config._do_configure()
+            session = Session.from_config(py_config)
+            py_config.hook.pytest_sessionstart(session=session)
+            if conftest_seed_dir and Path(conftest_seed_dir).exists():
+                with contextlib.suppress(Exception):
+                    py_config.pluginmanager._getconftestmodules(Path(conftest_seed_dir))
+    finally:
+        tracer.in_bootstrap = False
+        bootstrap_cap = tracer.end_collect() or _CollectCapture()
+        tracer.pause()
+
+    # Record every registered in-repo pytest plugin/conftest module into `bootstrap_cap` so
+    # dynamically computed `pytest_plugins` (invisible to static AST) are still verified.
+    for plugin in py_config.pluginmanager.get_plugins():
+        if not _is_module_object(plugin):
+            continue
+        p_dict = object.__getattribute__(plugin, "__dict__")
+        p_file = p_dict.get("__file__") if isinstance(p_dict, dict) else None
+        if not isinstance(p_file, str) or not p_file:
+            continue
+        p_rel = _normalize_repo_rel(p_file, tracer.root_str, tracer.root_lower)
+        if p_rel is not None and p_rel.endswith(".py"):
+            bootstrap_cap.opened_py_files.add(p_rel)
+        p_abs = os.path.abspath(p_file)
+        p_key = p_abs.lower() if sys.platform == "win32" else p_abs
+        p_dep = tracer.module_collect_deps.get(p_key)
+        if p_dep is not None:
+            bootstrap_cap.merge_from(p_dep)
 
     keepalive_sentinel = _make_keepalive_item(session)
     module_safe_cache: dict[Path, bool] = {}
+    worker_had_untraced_collection = False
 
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 
@@ -1566,7 +1793,12 @@ def main() -> int:
             if cmd == "shutdown":
                 break
             if cmd == "invalidate":
-                _invalidate_changed_modules(msg.get("changed_paths") or [], project_root, session)
+                _invalidate_changed_modules(
+                    msg.get("changed_paths") or [],
+                    project_root,
+                    session,
+                    tracer.module_collect_deps,
+                )
                 module_safe_cache.clear()
                 chan.send({"event": "invalidated", "worker_id": worker_id})
                 continue
@@ -1598,7 +1830,9 @@ def main() -> int:
             collect_only: bool = bool(msg.get("collect_only", False))
 
             if changed_paths:
-                _invalidate_changed_modules(changed_paths, project_root, session)
+                _invalidate_changed_modules(
+                    changed_paths, project_root, session, tracer.module_collect_deps
+                )
                 module_safe_cache.clear()
 
             py_config.option.markexpr = markers or ""
@@ -1667,6 +1901,7 @@ def main() -> int:
                 tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)
                 tracer.begin_collect()
             else:
+                worker_had_untraced_collection = True
                 tracer.pause()
 
             t_col0 = time.perf_counter()
@@ -1712,11 +1947,25 @@ def main() -> int:
                 unfiltered_files.add(rel)
 
             empty_files_payload: list[dict[str, Any]] = []
-            if explicit_nodeids is None and shard_index == 0 and all_prefixes_in_unit:
-                unit_tainted = bool(collect_cap.tainted) if collect_cap is not None else False
-                unit_envs = collect_cap.env_vars_read if collect_cap is not None else set()
-                unit_assets = collect_cap.read_assets if collect_cap is not None else set()
-                unit_py = collect_cap.opened_py_files if collect_cap is not None else set()
+            if (
+                trace_enabled
+                and not worker_had_untraced_collection
+                and explicit_nodeids is None
+                and shard_index == 0
+                and all_prefixes_in_unit
+            ):
+                unit_tainted = bootstrap_cap.tainted or (
+                    bool(collect_cap.tainted) if collect_cap is not None else False
+                )
+                unit_envs = bootstrap_cap.env_vars_read | (
+                    collect_cap.env_vars_read if collect_cap is not None else set()
+                )
+                unit_assets = bootstrap_cap.read_assets | (
+                    collect_cap.read_assets if collect_cap is not None else set()
+                )
+                unit_py = bootstrap_cap.opened_py_files | (
+                    collect_cap.opened_py_files if collect_cap is not None else set()
+                )
                 if not unit_tainted:
                     for norm_p in norm_unit_paths:
                         if norm_p in unfiltered_files or norm_p in worker_plugin.skipped_files:

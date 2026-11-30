@@ -191,17 +191,7 @@ impl DependencyGraph {
                     key_hasher.update(b"READ:");
                     key_hasher.update(k.as_bytes());
                     key_hasher.update(b"=");
-                    let env_val = env_values.get(k).or_else(|| {
-                        #[cfg(windows)]
-                        {
-                            env_values.get(&k.to_ascii_uppercase())
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            None
-                        }
-                    });
-                    if let Some(v) = env_val {
+                    if let Some(v) = lookup_env_value(env_values, k) {
                         key_hasher.update(b"SET:");
                         key_hasher.update(v.as_bytes());
                     } else {
@@ -308,17 +298,7 @@ impl DependencyGraph {
                     key_hasher.update(b"READ:");
                     key_hasher.update(k.as_bytes());
                     key_hasher.update(b"=");
-                    let env_val = env_values.get(k).or_else(|| {
-                        #[cfg(windows)]
-                        {
-                            env_values.get(&k.to_ascii_uppercase())
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            None
-                        }
-                    });
-                    if let Some(v) = env_val {
+                    if let Some(v) = lookup_env_value(env_values, k) {
                         key_hasher.update(b"SET:");
                         key_hasher.update(v.as_bytes());
                     } else {
@@ -343,4 +323,17 @@ impl DependencyGraph {
             })
             .collect()
     }
+}
+
+fn lookup_env_value<'a>(env_values: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(v) = env_values.get(key) {
+        return Some(v.as_str());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(v) = env_values.get(&key.to_ascii_uppercase()) {
+            return Some(v.as_str());
+        }
+    }
+    None
 }

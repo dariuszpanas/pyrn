@@ -1990,7 +1990,9 @@ impl ExtractCtx<'_> {
                 if (callee == "os.getenv"
                     || callee == "getenv"
                     || callee == "os.environ.get"
-                    || callee == "environ.get")
+                    || callee == "environ.get"
+                    || callee == "os.environ.setdefault"
+                    || callee == "environ.setdefault")
                     && let Some(Expr::Constant(c)) = call.args.first()
                     && let Constant::Str(ref k) = c.value
                 {
