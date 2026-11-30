@@ -1740,6 +1740,12 @@ impl ExtractCtx<'_> {
                         if is_collectable_test_binding(&bound, self.config) {
                             self.test_carrier_roots.insert(bound.clone());
                         }
+                        if bound == "pytest_plugins" {
+                            self.uses_dynamic_markers = true;
+                            self.has_dynamic_pytest_plugins = true;
+                        } else if bound == "pytestmark" {
+                            self.uses_dynamic_markers = true;
+                        }
                     }
                     if mod_name == "pytest"
                         || mod_name == "_pytest"
@@ -1783,6 +1789,12 @@ impl ExtractCtx<'_> {
                                     .entry(bound.clone())
                                     .or_default()
                                     .insert(entry);
+                                if bound == "pytest_plugins" {
+                                    self.uses_dynamic_markers = true;
+                                    self.has_dynamic_pytest_plugins = true;
+                                } else if bound == "pytestmark" {
+                                    self.uses_dynamic_markers = true;
+                                }
                                 if is_collectable_test_binding(&bound, self.config) {
                                     self.test_carrier_roots.insert(bound);
                                 }
@@ -1822,6 +1834,12 @@ impl ExtractCtx<'_> {
                                 .entry(bound.clone())
                                 .or_default()
                                 .insert(entry);
+                            if bound == "pytest_plugins" {
+                                self.uses_dynamic_markers = true;
+                                self.has_dynamic_pytest_plugins = true;
+                            } else if bound == "pytestmark" {
+                                self.uses_dynamic_markers = true;
+                            }
                             if is_collectable_test_binding(&bound, self.config) {
                                 self.test_carrier_roots.insert(bound);
                             }
@@ -1913,6 +1931,14 @@ impl ExtractCtx<'_> {
                             }
                             _ => {}
                         }
+                    } else {
+                        if is_pytest_plugins_target(target) {
+                            self.uses_dynamic_markers = true;
+                            self.has_dynamic_pytest_plugins = true;
+                        }
+                        if is_pytestmark_target(target) {
+                            self.uses_dynamic_markers = true;
+                        }
                     }
                 }
             }
@@ -1945,6 +1971,14 @@ impl ExtractCtx<'_> {
                             collect_expr_name_refs(val, &mut self.decorator_or_base_roots);
                         }
                         _ => {}
+                    }
+                } else if a.value.is_some() {
+                    if is_pytest_plugins_target(&a.target) {
+                        self.uses_dynamic_markers = true;
+                        self.has_dynamic_pytest_plugins = true;
+                    }
+                    if is_pytestmark_target(&a.target) {
+                        self.uses_dynamic_markers = true;
                     }
                 }
             }
@@ -2425,11 +2459,15 @@ impl ExtractCtx<'_> {
                         self.uses_dynamic_markers = true;
                     }
                     if is_pytestmark_target(t) {
-                        let mut marks = Vec::new();
-                        extract_markers_from_expr(&a.value, &mut marks);
-                        self.static_markers.extend(marks);
-                        collect_expr_name_refs(&a.value, &mut self.test_carrier_roots);
-                        collect_expr_name_refs(&a.value, &mut self.decorator_or_base_roots);
+                        if matches!(t, Expr::Name(_) | Expr::Attribute(_)) {
+                            let mut marks = Vec::new();
+                            extract_markers_from_expr(&a.value, &mut marks);
+                            self.static_markers.extend(marks);
+                            collect_expr_name_refs(&a.value, &mut self.test_carrier_roots);
+                            collect_expr_name_refs(&a.value, &mut self.decorator_or_base_roots);
+                        } else {
+                            self.uses_dynamic_markers = true;
+                        }
                     }
                     if matches!(t, Expr::Name(n) if n.id.as_str() == "pytest_plugins") {
                         if !is_literal_string_or_seq(&a.value) {
@@ -2437,6 +2475,9 @@ impl ExtractCtx<'_> {
                             self.has_dynamic_pytest_plugins = true;
                         }
                         collect_string_literals(&a.value, &mut self.pytest_plugins);
+                    } else if is_pytest_plugins_target(t) || target_mutates_dynamic_namespace(t) {
+                        self.uses_dynamic_markers = true;
+                        self.has_dynamic_pytest_plugins = true;
                     }
                     if self.imports_django_test
                         && matches!(t, Expr::Name(n) if n.id.as_str() == "tags")
@@ -2466,7 +2507,9 @@ impl ExtractCtx<'_> {
                     collect_expr_name_refs(&a.value, &mut self.test_carrier_roots);
                     collect_expr_name_refs(&a.value, &mut self.decorator_or_base_roots);
                 }
-                if matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == "pytest_plugins") {
+                if is_pytest_plugins_target(&a.target)
+                    || target_mutates_dynamic_namespace(&a.target)
+                {
                     self.uses_dynamic_markers = true;
                     self.has_dynamic_pytest_plugins = true;
                 }
@@ -2507,6 +2550,12 @@ impl ExtractCtx<'_> {
                         self.has_dynamic_pytest_plugins = true;
                     }
                     collect_string_literals(v, &mut self.pytest_plugins);
+                } else if a.value.is_some()
+                    && (is_pytest_plugins_target(&a.target)
+                        || target_mutates_dynamic_namespace(&a.target))
+                {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
                 }
                 if self.imports_django_test
                     && matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == "tags")
@@ -2523,6 +2572,12 @@ impl ExtractCtx<'_> {
             Stmt::For(f) => {
                 if is_pytestmark_target(&f.target) {
                     self.uses_dynamic_markers = true;
+                }
+                if is_pytest_plugins_target(&f.target)
+                    || target_mutates_dynamic_namespace(&f.target)
+                {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
                 }
                 self.visit_expr(&f.target, taints);
                 self.visit_expr(&f.iter, taints);
@@ -2550,6 +2605,12 @@ impl ExtractCtx<'_> {
             Stmt::AsyncFor(f) => {
                 if is_pytestmark_target(&f.target) {
                     self.uses_dynamic_markers = true;
+                }
+                if is_pytest_plugins_target(&f.target)
+                    || target_mutates_dynamic_namespace(&f.target)
+                {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
                 }
                 self.visit_expr(&f.target, taints);
                 self.visit_expr(&f.iter, taints);
@@ -2639,6 +2700,10 @@ impl ExtractCtx<'_> {
                         if is_pytestmark_target(ov) {
                             self.uses_dynamic_markers = true;
                         }
+                        if is_pytest_plugins_target(ov) || target_mutates_dynamic_namespace(ov) {
+                            self.uses_dynamic_markers = true;
+                            self.has_dynamic_pytest_plugins = true;
+                        }
                         self.visit_expr(ov, taints);
                     }
                 }
@@ -2659,6 +2724,10 @@ impl ExtractCtx<'_> {
                     if let Some(ov) = &item.optional_vars {
                         if is_pytestmark_target(ov) {
                             self.uses_dynamic_markers = true;
+                        }
+                        if is_pytest_plugins_target(ov) || target_mutates_dynamic_namespace(ov) {
+                            self.uses_dynamic_markers = true;
+                            self.has_dynamic_pytest_plugins = true;
                         }
                         self.visit_expr(ov, taints);
                     }
@@ -2773,6 +2842,13 @@ impl ExtractCtx<'_> {
             Stmt::Match(m) => {
                 self.visit_expr(&m.subject, taints);
                 for case in &m.cases {
+                    if pattern_binds_name(&case.pattern, "pytestmark") {
+                        self.uses_dynamic_markers = true;
+                    }
+                    if pattern_binds_name(&case.pattern, "pytest_plugins") {
+                        self.uses_dynamic_markers = true;
+                        self.has_dynamic_pytest_plugins = true;
+                    }
                     if let Some(g) = &case.guard {
                         self.visit_expr(g, taints);
                     }
@@ -3063,6 +3139,13 @@ impl ExtractCtx<'_> {
                     self.uses_dynamic_markers = true;
                     self.has_dynamic_pytest_plugins = true;
                 }
+                if let Expr::Attribute(a) = call.func.as_ref()
+                    && a.attr.as_str() == "update"
+                    && is_namespace_dict_expr(&a.value)
+                {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
+                }
                 if (callee == "setattr" || callee == "builtins.setattr")
                     && call.args.get(1).is_some_and(|a| {
                         matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "pytestmark" || s == "pytest_plugins"))
@@ -3238,6 +3321,10 @@ impl ExtractCtx<'_> {
                     self.static_markers.extend(marks);
                     collect_expr_name_refs(&n.value, &mut self.test_carrier_roots);
                     collect_expr_name_refs(&n.value, &mut self.decorator_or_base_roots);
+                }
+                if is_pytest_plugins_target(&n.target) {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
                 }
                 if let Expr::Name(tgt) = n.target.as_ref() {
                     let rhs_entry = self
@@ -3520,6 +3607,13 @@ impl ExtractCtx<'_> {
                     self.uses_dynamic_markers = true;
                     self.has_dynamic_pytest_plugins = true;
                 }
+                if let Expr::Attribute(a) = call.func.as_ref()
+                    && a.attr.as_str() == "update"
+                    && is_namespace_dict_expr(&a.value)
+                {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
+                }
                 if (callee == "setattr" || callee == "builtins.setattr")
                     && call.args.get(1).is_some_and(|a| {
                         matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "pytestmark" || s == "pytest_plugins"))
@@ -3631,6 +3725,10 @@ impl ExtractCtx<'_> {
                     self.static_markers.extend(marks);
                     collect_expr_name_refs(&n.value, &mut self.test_carrier_roots);
                     collect_expr_name_refs(&n.value, &mut self.decorator_or_base_roots);
+                }
+                if is_pytest_plugins_target(&n.target) {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
                 }
                 if let Expr::Name(tgt) = n.target.as_ref() {
                     let rhs_entry = self
@@ -4866,13 +4964,86 @@ fn record_carrier_root_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     collect_expr_name_refs(expr, out);
 }
 
-fn is_pytestmark_target(expr: &Expr) -> bool {
+fn target_matches_name(expr: &Expr, name: &str) -> bool {
     match expr {
-        Expr::Name(n) => n.id.as_str() == "pytestmark",
-        Expr::Attribute(a) => a.attr.as_str() == "pytestmark",
-        Expr::Tuple(t) => t.elts.iter().any(is_pytestmark_target),
-        Expr::List(l) => l.elts.iter().any(is_pytestmark_target),
+        Expr::Name(n) => n.id.as_str() == name,
+        Expr::Attribute(a) => a.attr.as_str() == name,
+        Expr::Tuple(t) => t.elts.iter().any(|e| target_matches_name(e, name)),
+        Expr::List(l) => l.elts.iter().any(|e| target_matches_name(e, name)),
+        Expr::Starred(s) => target_matches_name(&s.value, name),
+        Expr::Subscript(s) => matches!(
+            s.slice.as_ref(),
+            Expr::Constant(c) if matches!(&c.value, Constant::Str(st) if st == name)
+        ),
         _ => false,
+    }
+}
+
+fn is_pytestmark_target(expr: &Expr) -> bool {
+    target_matches_name(expr, "pytestmark")
+}
+
+fn is_pytest_plugins_target(expr: &Expr) -> bool {
+    target_matches_name(expr, "pytest_plugins")
+}
+
+fn is_namespace_dict_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(c) => {
+            let callee = dotted_expr_name(&c.func).unwrap_or_default();
+            matches!(
+                callee.as_str(),
+                "globals"
+                    | "locals"
+                    | "vars"
+                    | "builtins.globals"
+                    | "builtins.locals"
+                    | "builtins.vars"
+            )
+        }
+        Expr::Attribute(a) => a.attr.as_str() == "__dict__",
+        _ => false,
+    }
+}
+
+fn target_mutates_dynamic_namespace(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subscript(s) => {
+            is_namespace_dict_expr(&s.value)
+                && !matches!(
+                    s.slice.as_ref(),
+                    Expr::Constant(c) if matches!(&c.value, Constant::Str(st) if st != "pytest_plugins" && st != "pytestmark")
+                )
+        }
+        Expr::Tuple(t) => t.elts.iter().any(target_mutates_dynamic_namespace),
+        Expr::List(l) => l.elts.iter().any(target_mutates_dynamic_namespace),
+        Expr::Starred(s) => target_mutates_dynamic_namespace(&s.value),
+        _ => false,
+    }
+}
+
+fn pattern_binds_name(pat: &Pattern, name: &str) -> bool {
+    match pat {
+        Pattern::MatchAs(p) => {
+            p.name.as_deref() == Some(name)
+                || p.pattern
+                    .as_deref()
+                    .is_some_and(|inner| pattern_binds_name(inner, name))
+        }
+        Pattern::MatchStar(p) => p.name.as_deref() == Some(name),
+        Pattern::MatchSequence(p) => p.patterns.iter().any(|sub| pattern_binds_name(sub, name)),
+        Pattern::MatchMapping(p) => {
+            p.rest.as_deref() == Some(name)
+                || p.patterns.iter().any(|sub| pattern_binds_name(sub, name))
+        }
+        Pattern::MatchClass(p) => {
+            p.patterns.iter().any(|sub| pattern_binds_name(sub, name))
+                || p.kwd_patterns
+                    .iter()
+                    .any(|sub| pattern_binds_name(sub, name))
+        }
+        Pattern::MatchOr(p) => p.patterns.iter().any(|sub| pattern_binds_name(sub, name)),
+        Pattern::MatchValue(_) | Pattern::MatchSingleton(_) => false,
     }
 }
 

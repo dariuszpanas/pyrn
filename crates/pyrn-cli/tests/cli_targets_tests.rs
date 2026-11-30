@@ -2120,4 +2120,52 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j27: serde_json::Value = serde_json::from_slice(&out_ios.stdout).expect("json");
     assert_eq!(j27["receipt"]["tests_failed"], 1, "{j27}");
+
+    // 19. Unpacked `pytest_plugins, = ("mark_plugin",)` in one candidate must fail closed
+    //     globally so an unmarked failing peer file is NOT dropped while another file matches.
+    fs::remove_file(tests_dir.join("test_importorskip_carrier.py")).unwrap();
+    fs::write(
+        ext_support_dir.path().join("unpacked_mark_plugin.py"),
+        "import pytest\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        if 'test_z_unmarked_peer' in item.nodeid:\n            item.add_marker(pytest.mark.r15_selected)\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_a_unpacked_plugins.py"),
+        "pytest_plugins, = ('unpacked_mark_plugin',)\n\ndef test_holder():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_z_unmarked_peer.py"),
+        "def test_z_unmarked_peer_failure():\n    assert False, 'unpacked pytest_plugins must fail closed globally'\n",
+    )
+    .unwrap();
+    let out_unpacked = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r15_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with unpacked pytest_plugins");
+    assert_eq!(
+        out_unpacked.status.code(),
+        Some(1),
+        "unpacked pytest_plugins must fail closed globally and run unmarked peer test: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_unpacked.stdout),
+        String::from_utf8_lossy(&out_unpacked.stderr),
+    );
+    let j28: serde_json::Value = serde_json::from_slice(&out_unpacked.stdout).expect("json");
+    assert_eq!(j28["receipt"]["tests_failed"], 1, "{j28}");
 }

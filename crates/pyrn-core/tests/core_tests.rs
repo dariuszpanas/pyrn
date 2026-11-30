@@ -2845,4 +2845,44 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "tests/test_hookimpl_specname.py".to_owned(),
         ])
     );
+
+    // 23. Unpacked, subscripted, walrus, or match-bound `pytest_plugins` declarations must fail
+    //     closed globally (`None`) because pytest loads `pytest_plugins` session-wide.
+    for (name, src) in [
+        (
+            "unpacked tuple",
+            "pytest_plugins, = ('mark_plugin',)\n\ndef test_a():\n    assert True\n",
+        ),
+        (
+            "globals subscript",
+            "globals()['pytest_plugins'] = ('mark_plugin',)\n\ndef test_a():\n    assert True\n",
+        ),
+        (
+            "match pattern",
+            "match 'mark_plugin':\n    case pytest_plugins:\n        pass\n\ndef test_a():\n    assert True\n",
+        ),
+        (
+            "walrus",
+            "_ = (pytest_plugins := 'mark_plugin')\n\ndef test_a():\n    assert True\n",
+        ),
+    ] {
+        let mut unpack_tree = InMemoryTree::default();
+        unpack_tree.insert("tests/test_a.py", src.as_bytes().to_vec());
+        unpack_tree.insert(
+            "tests/test_b.py",
+            b"def test_b():\n    assert False\n".to_vec(),
+        );
+        let unpack_cands = vec!["tests/test_a.py".to_owned(), "tests/test_b.py".to_owned()];
+        let unpack_graph = DependencyGraph::build(&unpack_tree, None, GraphConfig::default());
+        assert_eq!(
+            unpack_graph.prefilter_files_for_marker_expr(
+                &unpack_tree,
+                &unpack_cands,
+                "selected",
+                &[]
+            ),
+            None,
+            "{name} pytest_plugins binding must fail closed globally"
+        );
+    }
 }
