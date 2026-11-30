@@ -441,6 +441,7 @@ pub fn discover_test_files_with_targets(
             continue;
         }
         if full.is_dir() {
+            let full = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
             let dir_rel = to_rel_posix(&root_canon, &full);
             if !dir_rel.is_empty() && config.is_ignored(&dir_rel) {
                 continue;
@@ -448,10 +449,10 @@ pub fn discover_test_files_with_targets(
             for entry in WalkDir::new(&full)
                 .into_iter()
                 .filter_entry(|e| {
-                    let name = e.file_name().to_str().unwrap_or("");
-                    if is_ignored_dir(name) {
+                    if should_skip_walk_dir(&root_canon, e) {
                         return false;
                     }
+                    let name = e.file_name().to_str().unwrap_or("");
                     if e.depth() > 0 && e.file_type().is_dir() {
                         let rel = to_rel_posix(&root_canon, e.path());
                         if config.is_ignored(&rel) || config.is_norecursedir(name, Some(&rel)) {
@@ -840,22 +841,21 @@ fn marker_excluded_by_expr(expr: &str, marker: &str) -> bool {
     false
 }
 
-fn is_ignored_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".venv"
-            | ".venv-min"
-            | "__pycache__"
-            | ".pytest_cache"
-            | ".ruff_cache"
-            | "node_modules"
-            | "target"
-            | "dist"
-            | "build"
-            | "htmlcov"
-            | ".cache"
-    )
+fn should_skip_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_str().unwrap_or("");
+    let depth_from_root = entry
+        .path()
+        .strip_prefix(root)
+        .map(|rel| {
+            rel.components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or_else(|_| entry.depth());
+    pyrn_core::tree::should_skip_repo_dir(entry.path(), name, depth_from_root)
 }
 
 fn estimate_test_count(content: &str) -> usize {
@@ -885,7 +885,7 @@ pub fn compute_migrations_hash(project_root: &Path, python_exe: &str) -> String 
     for entry in WalkDir::new(project_root)
         .max_depth(6)
         .into_iter()
-        .filter_entry(|e| !is_ignored_dir(e.file_name().to_str().unwrap_or("")))
+        .filter_entry(|e| !should_skip_walk_dir(project_root, e))
         .flatten()
     {
         if !entry.file_type().is_file() {
@@ -950,7 +950,7 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
     for entry in WalkDir::new(project_root)
         .max_depth(7)
         .into_iter()
-        .filter_entry(|e| !is_ignored_dir(e.file_name().to_str().unwrap_or("")))
+        .filter_entry(|e| !should_skip_walk_dir(project_root, e))
         .flatten()
     {
         if !entry.file_type().is_file() {
@@ -1372,6 +1372,75 @@ mod tests {
                 .unwrap()
                 .lane,
             ResourceLane::Hermetic
+        );
+    }
+
+    #[test]
+    fn discovery_migrations_and_fingerprint_preserve_target_packages_and_skip_root_build_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, body).unwrap();
+        };
+
+        write("src/demo/__init__.py", "");
+        write("src/demo/target/__init__.py", "");
+        write(
+            "src/demo/target/models.py",
+            "class TargetModel:\n    v = 1\n",
+        );
+        write(
+            "tests/target/test_attestation.py",
+            "def test_ok():\n    assert True\n",
+        );
+        // Root build directory (no __init__.py) and nested Cargo target MUST be skipped.
+        write("target/debug/test_ignored.py", "def test_bad(): pass\n");
+        write("crates/ext/Cargo.toml", "[package]\nname = \"ext\"\n");
+        write(
+            "crates/ext/target/test_cargo_ignored.py",
+            "def test_bad(): pass\n",
+        );
+
+        let cfg = PyrnConfig::default();
+        for targets in [
+            vec!["tests".to_owned()],
+            vec![".".to_owned()],
+            vec!["tests/target".to_owned()],
+        ] {
+            let files = discover_test_files(root, &targets, None, &cfg).unwrap();
+            let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+            assert_eq!(
+                rels,
+                vec!["tests/target/test_attestation.py"],
+                "targets={targets:?} should discover tests/target/test_attestation.py and skip root/Cargo target dirs"
+            );
+        }
+
+        let mig_v1 = compute_migrations_hash(root, "python3");
+        let fp_v1 = scan_repo_fingerprint(root, &cfg);
+        assert!(
+            fp_v1
+                .test_files
+                .contains_key("tests/target/test_attestation.py")
+        );
+
+        write(
+            "src/demo/target/models.py",
+            "class TargetModel:\n    v = 2\n",
+        );
+        let mig_v2 = compute_migrations_hash(root, "python3");
+        let fp_v2 = scan_repo_fingerprint(root, &cfg);
+        assert_ne!(
+            mig_v1, mig_v2,
+            "compute_migrations_hash must include src/demo/target/models.py"
+        );
+        assert_ne!(
+            fp_v1.core_epoch, fp_v2.core_epoch,
+            "scan_repo_fingerprint must include src/demo/target/models.py"
         );
     }
 }

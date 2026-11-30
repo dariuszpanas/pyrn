@@ -88,32 +88,11 @@ impl InMemoryTree {
             .git_global(false)
             .git_exclude(true)
             .filter_entry(|entry| {
+                if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    return true;
+                }
                 let name = entry.file_name().to_string_lossy();
-                !(entry.depth() > 0
-                    && matches!(
-                        name.as_ref(),
-                        ".git"
-                            | ".venv"
-                            | ".venv-min"
-                            | "venv"
-                            | "node_modules"
-                            | "__pycache__"
-                            | ".pytest_cache"
-                            | ".ruff_cache"
-                            | ".mypy_cache"
-                            | ".tox"
-                            | "htmlcov"
-                            | "site"
-                            | "dist"
-                            | "build"
-                            | "target"
-                            | ".cache"
-                            | ".vault"
-                            | "tmp"
-                            | "artifacts"
-                            | ".idea"
-                            | ".vscode"
-                    ))
+                !should_skip_repo_dir(entry.path(), name.as_ref(), entry.depth())
             })
             .build();
 
@@ -145,6 +124,83 @@ impl InMemoryTree {
         }
         Ok(Self::from_map(blobs))
     }
+}
+
+/// Return `true` if a repository directory entry should be skipped when indexing or scanning.
+///
+/// Always skips VCS, virtualenv, editor, and tool cache directories at any depth `> 0`.
+/// Build-output directory names (`target`, `build`, `dist`, `site`, `tmp`, `artifacts`) are
+/// skipped at the repository root (unless they are Python packages) or when accompanied by
+/// build-output markers, while preserving Python packages (e.g. `src/<pkg>/target/`) and
+/// nested test/source directories.
+#[cfg(feature = "fs")]
+#[must_use]
+pub fn should_skip_repo_dir(
+    path: &std::path::Path,
+    name: &str,
+    depth_from_repo_root: usize,
+) -> bool {
+    if depth_from_repo_root == 0 {
+        return false;
+    }
+    if matches!(
+        name,
+        ".git"
+            | ".venv"
+            | ".venv-min"
+            | "venv"
+            | "node_modules"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".ruff_cache"
+            | ".mypy_cache"
+            | ".tox"
+            | "htmlcov"
+            | ".cache"
+            | ".vault"
+            | ".idea"
+            | ".vscode"
+    ) {
+        return true;
+    }
+    if matches!(
+        name,
+        "site" | "dist" | "build" | "target" | "tmp" | "artifacts"
+    ) {
+        if path.join("__init__.py").is_file()
+            || path
+                .parent()
+                .is_some_and(|parent| parent.join("__init__.py").is_file())
+        {
+            return false;
+        }
+        if depth_from_repo_root == 1 {
+            return true;
+        }
+        if path.join("CACHEDIR.TAG").is_file() {
+            return true;
+        }
+        if let Some(parent) = path.parent() {
+            match name {
+                "target" if parent.join("Cargo.toml").is_file() => return true,
+                "dist" | "build"
+                    if parent.join("package.json").is_file()
+                        || parent.join("pyproject.toml").is_file()
+                        || parent.join("setup.py").is_file() =>
+                {
+                    return true;
+                }
+                "site"
+                    if parent.join("mkdocs.yml").is_file()
+                        || parent.join("zensical.toml").is_file() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Type alias matching the filesystem-loaded `TreeSource` name expected by host consumers.
