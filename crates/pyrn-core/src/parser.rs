@@ -143,11 +143,16 @@ pub struct ParsedPyFile {
     /// or `parse_fallback`).
     #[serde(default)]
     pub uses_dynamic_markers: bool,
-    /// `(module_name, optional_symbol)` for absolute (`level == 0`) imports whose bound identifier
-    /// is used as a test decorator, test-class base, or `pytestmark` expression (excluding
-    /// `pytest`/`_pytest` and pure stdlib modules).
+    /// `(module_name, optional_symbol)` for absolute (`level == 0`) or relative imports whose
+    /// bound identifier is used as a test decorator, class base/decorator/keyword, or
+    /// `pytestmark` expression (excluding `pytest`/`_pytest` and pure stdlib modules).
     #[serde(default)]
     pub test_carrier_refs: Vec<(String, Option<String>)>,
+    /// Non-stdlib, non-pytest top-level `from mod import name` bindings (excluding dynamic
+    /// import helpers handled via preamble/carrier expansion). Any unresolved external symbol
+    /// imported at module top level may be a collectable `unittest.TestCase` subclass or fixture.
+    #[serde(default)]
+    pub top_level_from_imports: Vec<(String, Option<String>)>,
     /// `(module_name, optional_symbol)` for absolute (`level == 0`) imports whose bound identifier
     /// is used as any decorator, class base, or `pytestmark` expression in this file (consulted
     /// when a test file imports a decorator/base from this helper module).
@@ -823,6 +828,18 @@ pub fn parse_python_file(
         all_external_imports_set.insert((rel_wc.clone(), None));
     }
 
+    let mut top_level_from_imports_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for entries in ctx.top_level_import_bindings.values() {
+        for (mod_name, sym_opt) in entries {
+            if sym_opt.is_some()
+                && is_tracked_ref_module(mod_name)
+                && !is_dynamic_import_module(mod_name, sym_opt.as_deref())
+            {
+                top_level_from_imports_set.insert((mod_name.clone(), sym_opt.clone()));
+            }
+        }
+    }
+
     let has_dynamic_pytest_plugins = ctx.has_dynamic_pytest_plugins
         || preamble_referenced_names.contains("exec")
         || preamble_referenced_names.contains("eval");
@@ -855,6 +872,7 @@ pub fn parse_python_file(
         dynamic_added_markers: ctx.dynamic_added_markers,
         uses_dynamic_markers: ctx.uses_dynamic_markers,
         test_carrier_refs: test_carrier_refs_set.into_iter().collect(),
+        top_level_from_imports: top_level_from_imports_set.into_iter().collect(),
         marker_carrier_external_refs: marker_carrier_refs_set.into_iter().collect(),
         hook_external_refs: hook_external_refs_set.into_iter().collect(),
         hook_active_symbols,
@@ -1634,6 +1652,7 @@ fn fallback_parsed(
         dynamic_added_markers: BTreeSet::new(),
         uses_dynamic_markers: true,
         test_carrier_refs: Vec::new(),
+        top_level_from_imports: Vec::new(),
         marker_carrier_external_refs: Vec::new(),
         hook_external_refs: Vec::new(),
         hook_active_symbols: BTreeSet::new(),
@@ -1977,6 +1996,7 @@ impl ExtractCtx<'_> {
                 self.visit_function(
                     &f.name,
                     &f.args,
+                    f.returns.as_deref(),
                     &f.decorator_list,
                     &f.body,
                     stmt,
@@ -1989,6 +2009,7 @@ impl ExtractCtx<'_> {
                 self.visit_function(
                     &f.name,
                     &f.args,
+                    f.returns.as_deref(),
                     &f.decorator_list,
                     &f.body,
                     stmt,
@@ -2024,6 +2045,7 @@ impl ExtractCtx<'_> {
         for dec in &c.decorator_list {
             extract_markers_from_expr(dec, &mut class_markers);
             record_carrier_root_expr(dec, &mut self.decorator_or_base_roots);
+            record_carrier_root_expr(dec, &mut self.test_carrier_roots);
             self.visit_expr(dec, &mut Vec::new());
         }
 
@@ -2031,6 +2053,7 @@ impl ExtractCtx<'_> {
         let mut is_django_testcase = false;
         for base in &c.bases {
             record_carrier_root_expr(base, &mut self.decorator_or_base_roots);
+            record_carrier_root_expr(base, &mut self.test_carrier_roots);
             self.visit_expr(base, &mut Vec::new());
             let base_name = dotted_expr_name(base).unwrap_or_default();
             if base_name.ends_with("TestCase")
@@ -2047,6 +2070,7 @@ impl ExtractCtx<'_> {
         for kw in &c.keywords {
             extract_markers_from_expr(&kw.value, &mut class_markers);
             record_carrier_root_expr(&kw.value, &mut self.decorator_or_base_roots);
+            record_carrier_root_expr(&kw.value, &mut self.test_carrier_roots);
             self.visit_expr(&kw.value, &mut Vec::new());
         }
         if is_django_testcase {
@@ -2054,17 +2078,6 @@ impl ExtractCtx<'_> {
         }
 
         let is_test_class = self.config.matches_test_class(c.name.as_str()) || is_unittest_subclass;
-        if is_test_class {
-            for dec in &c.decorator_list {
-                record_carrier_root_expr(dec, &mut self.test_carrier_roots);
-            }
-            for base in &c.bases {
-                record_carrier_root_expr(base, &mut self.test_carrier_roots);
-            }
-            for kw in &c.keywords {
-                record_carrier_root_expr(&kw.value, &mut self.test_carrier_roots);
-            }
-        }
 
         for body_stmt in &c.body {
             match body_stmt {
@@ -2072,6 +2085,7 @@ impl ExtractCtx<'_> {
                     self.visit_function(
                         &m.name,
                         &m.args,
+                        m.returns.as_deref(),
                         &m.decorator_list,
                         &m.body,
                         body_stmt,
@@ -2084,6 +2098,7 @@ impl ExtractCtx<'_> {
                     self.visit_function(
                         &m.name,
                         &m.args,
+                        m.returns.as_deref(),
                         &m.decorator_list,
                         &m.body,
                         body_stmt,
@@ -2111,6 +2126,7 @@ impl ExtractCtx<'_> {
         &mut self,
         name: &ast::Identifier,
         args: &Arguments,
+        returns: Option<&Expr>,
         decorators: &[Expr],
         body: &[Stmt],
         full_stmt: &Stmt,
@@ -2136,6 +2152,7 @@ impl ExtractCtx<'_> {
             self.visit_expr(dec, &mut dec_taints);
         }
         self.visit_arg_defaults(args, &mut dec_taints);
+        self.visit_arg_annotations(args, returns);
 
         let params = extract_param_names(args);
         let is_cache_reset_only = self.is_conftest && is_cache_reset_fixture_body(body);
@@ -2192,7 +2209,7 @@ impl ExtractCtx<'_> {
         }
 
         let is_test_name = self.config.matches_test_function(name.as_str());
-        if is_test_name {
+        if is_test_name || (class_name.is_some() && name.as_str().starts_with("test")) {
             for dec in decorators {
                 record_carrier_root_expr(dec, &mut self.test_carrier_roots);
             }
@@ -2293,7 +2310,8 @@ impl ExtractCtx<'_> {
                 if f.name.as_str().starts_with("pytest_") {
                     self.has_pytest_hook = true;
                 }
-                let is_collectable = is_collectable_test_binding(f.name.as_str(), self.config);
+                let is_collectable = is_collectable_test_binding(f.name.as_str(), self.config)
+                    || (enclosing_symbol.is_some() && f.name.as_str().starts_with("test"));
                 for d in &f.decorator_list {
                     record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
                     if is_collectable {
@@ -2311,6 +2329,7 @@ impl ExtractCtx<'_> {
                     self.visit_expr(d, taints);
                 }
                 self.visit_arg_defaults(&f.args, taints);
+                self.visit_arg_annotations(&f.args, f.returns.as_deref());
                 for s in &f.body {
                     self.visit_stmt_deep(
                         s,
@@ -2326,7 +2345,8 @@ impl ExtractCtx<'_> {
                 if f.name.as_str().starts_with("pytest_") {
                     self.has_pytest_hook = true;
                 }
-                let is_collectable = is_collectable_test_binding(f.name.as_str(), self.config);
+                let is_collectable = is_collectable_test_binding(f.name.as_str(), self.config)
+                    || (enclosing_symbol.is_some() && f.name.as_str().starts_with("test"));
                 for d in &f.decorator_list {
                     record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
                     if is_collectable {
@@ -2344,6 +2364,7 @@ impl ExtractCtx<'_> {
                     self.visit_expr(d, taints);
                 }
                 self.visit_arg_defaults(&f.args, taints);
+                self.visit_arg_annotations(&f.args, f.returns.as_deref());
                 for s in &f.body {
                     self.visit_stmt_deep(
                         s,
@@ -2356,26 +2377,19 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::ClassDef(c) => {
-                let is_collectable = is_collectable_test_binding(c.name.as_str(), self.config);
                 for d in &c.decorator_list {
                     record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
-                    if is_collectable {
-                        record_carrier_root_expr(d, &mut self.test_carrier_roots);
-                    }
+                    record_carrier_root_expr(d, &mut self.test_carrier_roots);
                     self.visit_expr(d, taints);
                 }
                 for b in &c.bases {
                     record_carrier_root_expr(b, &mut self.decorator_or_base_roots);
-                    if is_collectable {
-                        record_carrier_root_expr(b, &mut self.test_carrier_roots);
-                    }
+                    record_carrier_root_expr(b, &mut self.test_carrier_roots);
                     self.visit_expr(b, taints);
                 }
                 for kw in &c.keywords {
                     record_carrier_root_expr(&kw.value, &mut self.decorator_or_base_roots);
-                    if is_collectable {
-                        record_carrier_root_expr(&kw.value, &mut self.test_carrier_roots);
-                    }
+                    record_carrier_root_expr(&kw.value, &mut self.test_carrier_roots);
                     self.visit_expr(&kw.value, taints);
                 }
                 for s in &c.body {
@@ -2506,6 +2520,7 @@ impl ExtractCtx<'_> {
                     self.record_django_tags_expr(v);
                 }
                 self.visit_expr(&a.target, taints);
+                self.visit_annotation_markers(&a.annotation);
                 if let Some(v) = &a.value {
                     self.visit_expr(v, taints);
                 }
@@ -3065,6 +3080,20 @@ impl ExtractCtx<'_> {
                         self.has_dynamic_pytest_plugins = true;
                     }
                 }
+                if callee == "get_annotations"
+                    || callee.ends_with(".get_annotations")
+                    || callee == "get_type_hints"
+                    || callee.ends_with(".get_type_hints")
+                {
+                    self.uses_dynamic_markers = true;
+                }
+                if (callee == "getattr" || callee == "builtins.getattr")
+                    && call.args.get(1).is_some_and(|a| {
+                        matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "__annotations__"))
+                    })
+                {
+                    self.uses_dynamic_markers = true;
+                }
                 if callee == "tag" || callee.ends_with(".tag") {
                     let mut all_literal_strs = !call.args.is_empty() && call.keywords.is_empty();
                     for arg in &call.args {
@@ -3141,7 +3170,10 @@ impl ExtractCtx<'_> {
                 if a.attr.as_str() == "__doc__" {
                     self.uses_source_introspection = true;
                 }
-                if a.attr.as_str() == "add_marker" {
+                if matches!(
+                    a.attr.as_str(),
+                    "add_marker" | "__annotations__" | "return_annotation"
+                ) {
                     self.uses_dynamic_markers = true;
                 }
                 if is_pytest_mark_root(&a.value, &self.pytest_aliases, &self.pytest_mark_aliases) {
@@ -3320,6 +3352,375 @@ impl ExtractCtx<'_> {
             if let Some(def) = &a.default {
                 self.visit_expr(def, taints);
             }
+        }
+    }
+
+    fn visit_arg_annotations(&mut self, args: &Arguments, returns: Option<&Expr>) {
+        for a in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            if let Some(ann) = &a.def.annotation {
+                self.visit_annotation_markers(ann);
+            }
+        }
+        if let Some(va) = &args.vararg
+            && let Some(ann) = &va.annotation
+        {
+            self.visit_annotation_markers(ann);
+        }
+        if let Some(ka) = &args.kwarg
+            && let Some(ann) = &ka.annotation
+        {
+            self.visit_annotation_markers(ann);
+        }
+        if let Some(ret) = returns {
+            self.visit_annotation_markers(ret);
+        }
+    }
+
+    /// Inspect a type/variable annotation expression for pytest marker references and dynamic
+    /// marker signals without invoking string-literal asset/module TIA heuristics (so forward-ref
+    /// string annotations such as `-> "pkg.Model"` never pollute TIA dependency edges).
+    fn visit_annotation_markers(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Call(call) => {
+                let callee = dotted_expr_name(&call.func).unwrap_or_default();
+                if matches!(
+                    callee.as_str(),
+                    "exec"
+                        | "eval"
+                        | "compile"
+                        | "builtins.exec"
+                        | "builtins.eval"
+                        | "builtins.compile"
+                ) || callee == "get_annotations"
+                    || callee.ends_with(".get_annotations")
+                    || callee == "get_type_hints"
+                    || callee.ends_with(".get_type_hints")
+                {
+                    self.uses_dynamic_markers = true;
+                }
+                let is_add_marker_call = callee.ends_with(".add_marker");
+                if is_add_marker_call {
+                    let has_splat = call.args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                        || call.keywords.iter().any(|k| k.arg.is_none());
+                    let marker_arg = call.args.first().or_else(|| {
+                        call.keywords
+                            .iter()
+                            .find(|k| k.arg.as_deref() == Some("marker"))
+                            .map(|k| &k.value)
+                    });
+                    if has_splat {
+                        self.uses_dynamic_markers = true;
+                    } else if let Some(arg) = marker_arg
+                        && let Some(m) = extract_static_marker_arg(
+                            arg,
+                            &self.pytest_aliases,
+                            &self.pytest_mark_aliases,
+                            &self.pytest_mark_ctor_aliases,
+                            self.imports_pytest,
+                        )
+                    {
+                        self.dynamic_added_markers.insert(m.clone());
+                        self.static_markers.insert(m);
+                    } else {
+                        self.uses_dynamic_markers = true;
+                    }
+                }
+                let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
+                if callee.ends_with(".own_markers.append")
+                    || callee.ends_with(".own_markers.extend")
+                    || callee.ends_with(".own_markers.insert")
+                    || (pytest_ctx
+                        && (callee.ends_with(".keywords.update")
+                            || callee.ends_with(".keywords.setdefault")))
+                {
+                    self.uses_dynamic_markers = true;
+                }
+                let is_mark_ctor_call = self.pytest_mark_ctor_aliases.contains(callee.as_str())
+                    || (self.imports_pytest
+                        && (callee == "Mark"
+                            || callee.ends_with(".Mark")
+                            || callee == "MarkDecorator"
+                            || callee.ends_with(".MarkDecorator")));
+                if is_mark_ctor_call {
+                    let has_splat = call.args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                        || call.keywords.iter().any(|k| k.arg.is_none());
+                    let ctor_arg = call.args.first().or_else(|| {
+                        call.keywords
+                            .iter()
+                            .find(|k| matches!(k.arg.as_deref(), Some("name" | "mark")))
+                            .map(|k| &k.value)
+                    });
+                    if has_splat {
+                        self.uses_dynamic_markers = true;
+                    } else if let Some(arg) = ctor_arg
+                        && let Some(m) = extract_static_marker_arg(
+                            arg,
+                            &self.pytest_aliases,
+                            &self.pytest_mark_aliases,
+                            &self.pytest_mark_ctor_aliases,
+                            self.imports_pytest,
+                        )
+                    {
+                        self.static_markers.insert(m);
+                    } else {
+                        self.uses_dynamic_markers = true;
+                    }
+                }
+                if callee == "pytestmark.append"
+                    || callee == "pytestmark.extend"
+                    || callee.ends_with(".pytestmark.append")
+                    || callee.ends_with(".pytestmark.extend")
+                {
+                    for arg in &call.args {
+                        let mut marks = Vec::new();
+                        extract_markers_from_expr(arg, &mut marks);
+                        self.static_markers.extend(marks);
+                        collect_expr_name_refs(arg, &mut self.test_carrier_roots);
+                        collect_expr_name_refs(arg, &mut self.decorator_or_base_roots);
+                    }
+                }
+                if callee == "pytest_plugins.append" || callee == "pytest_plugins.extend" {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
+                }
+                if (callee == "setattr" || callee == "builtins.setattr")
+                    && call.args.get(1).is_some_and(|a| {
+                        matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "pytestmark" || s == "pytest_plugins"))
+                    })
+                {
+                    self.uses_dynamic_markers = true;
+                    if call.args.get(1).is_some_and(|a| {
+                        matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "pytest_plugins"))
+                    }) {
+                        self.has_dynamic_pytest_plugins = true;
+                    }
+                }
+                if (callee == "getattr" || callee == "builtins.getattr")
+                    && call.args.get(1).is_some_and(|a| {
+                        matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "__annotations__"))
+                    })
+                {
+                    self.uses_dynamic_markers = true;
+                }
+                if callee == "tag" || callee.ends_with(".tag") {
+                    let mut all_literal_strs = !call.args.is_empty() && call.keywords.is_empty();
+                    for arg in &call.args {
+                        if let Expr::Constant(c) = arg
+                            && let Constant::Str(ref s) = c.value
+                            && !s.is_empty()
+                        {
+                            self.static_markers.insert(s.clone());
+                        } else {
+                            all_literal_strs = false;
+                        }
+                    }
+                    if !all_literal_strs && self.imports_django_test {
+                        self.uses_dynamic_markers = true;
+                    }
+                }
+                if is_add_marker_call && let Expr::Attribute(a) = call.func.as_ref() {
+                    self.visit_annotation_markers(&a.value);
+                } else if is_mark_ctor_call && matches!(call.func.as_ref(), Expr::Name(_)) {
+                    // Handled above.
+                } else {
+                    self.visit_annotation_markers(&call.func);
+                }
+                for arg in &call.args {
+                    self.visit_annotation_markers(arg);
+                }
+                for kw in &call.keywords {
+                    self.visit_annotation_markers(&kw.value);
+                }
+            }
+            Expr::Attribute(a) => {
+                if matches!(
+                    a.attr.as_str(),
+                    "add_marker" | "__annotations__" | "return_annotation"
+                ) {
+                    self.uses_dynamic_markers = true;
+                }
+                if is_pytest_mark_root(&a.value, &self.pytest_aliases, &self.pytest_mark_aliases) {
+                    self.static_markers.insert(a.attr.to_string());
+                } else {
+                    if (matches!(
+                        a.attr.as_str(),
+                        "mark"
+                            | "MARK_GEN"
+                            | "Mark"
+                            | "MarkDecorator"
+                            | "MarkGenerator"
+                            | "store_mark"
+                    ) && is_pytest_module_expr(&a.value, &self.pytest_aliases))
+                        || matches!(a.attr.as_str(), "MarkGenerator" | "store_mark")
+                    {
+                        self.uses_dynamic_markers = true;
+                    }
+                    self.visit_annotation_markers(&a.value);
+                }
+            }
+            Expr::NamedExpr(n) => {
+                if is_pytestmark_target(&n.target) {
+                    let mut marks = Vec::new();
+                    extract_markers_from_expr(&n.value, &mut marks);
+                    self.static_markers.extend(marks);
+                    collect_expr_name_refs(&n.value, &mut self.test_carrier_roots);
+                    collect_expr_name_refs(&n.value, &mut self.decorator_or_base_roots);
+                }
+                if let Expr::Name(tgt) = n.target.as_ref() {
+                    let rhs_entry = self
+                        .local_assign_rhs_refs
+                        .entry(tgt.id.to_string())
+                        .or_default();
+                    collect_expr_name_refs(&n.value, rhs_entry);
+                    if is_collectable_test_binding(tgt.id.as_str(), self.config) {
+                        self.test_carrier_roots.insert(tgt.id.to_string());
+                    }
+                }
+                self.visit_annotation_markers(&n.target);
+                self.visit_annotation_markers(&n.value);
+            }
+            Expr::Name(n) => {
+                if self.pytest_mark_aliases.contains(n.id.as_str())
+                    || self.pytest_mark_ctor_aliases.contains(n.id.as_str())
+                {
+                    self.uses_dynamic_markers = true;
+                }
+            }
+            Expr::BinOp(b) => {
+                self.visit_annotation_markers(&b.left);
+                self.visit_annotation_markers(&b.right);
+            }
+            Expr::Subscript(s) => {
+                self.visit_annotation_markers(&s.value);
+                self.visit_annotation_markers(&s.slice);
+            }
+            Expr::BoolOp(b) => {
+                for v in &b.values {
+                    self.visit_annotation_markers(v);
+                }
+            }
+            Expr::UnaryOp(u) => self.visit_annotation_markers(&u.operand),
+            Expr::Lambda(l) => {
+                for a in l
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(l.args.args.iter())
+                    .chain(l.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &a.default {
+                        self.visit_annotation_markers(def);
+                    }
+                }
+                self.visit_annotation_markers(&l.body);
+            }
+            Expr::IfExp(i) => {
+                self.visit_annotation_markers(&i.test);
+                self.visit_annotation_markers(&i.body);
+                self.visit_annotation_markers(&i.orelse);
+            }
+            Expr::Dict(d) => {
+                for k in d.keys.iter().flatten() {
+                    self.visit_annotation_markers(k);
+                }
+                for v in &d.values {
+                    self.visit_annotation_markers(v);
+                }
+            }
+            Expr::Set(s) => {
+                for e in &s.elts {
+                    self.visit_annotation_markers(e);
+                }
+            }
+            Expr::List(l) => {
+                for e in &l.elts {
+                    self.visit_annotation_markers(e);
+                }
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elts {
+                    self.visit_annotation_markers(e);
+                }
+            }
+            Expr::ListComp(c) => {
+                self.visit_annotation_markers(&c.elt);
+                for g in &c.generators {
+                    self.visit_annotation_markers(&g.iter);
+                    for cond in &g.ifs {
+                        self.visit_annotation_markers(cond);
+                    }
+                }
+            }
+            Expr::SetComp(c) => {
+                self.visit_annotation_markers(&c.elt);
+                for g in &c.generators {
+                    self.visit_annotation_markers(&g.iter);
+                    for cond in &g.ifs {
+                        self.visit_annotation_markers(cond);
+                    }
+                }
+            }
+            Expr::DictComp(c) => {
+                self.visit_annotation_markers(&c.key);
+                self.visit_annotation_markers(&c.value);
+                for g in &c.generators {
+                    self.visit_annotation_markers(&g.iter);
+                    for cond in &g.ifs {
+                        self.visit_annotation_markers(cond);
+                    }
+                }
+            }
+            Expr::GeneratorExp(c) => {
+                self.visit_annotation_markers(&c.elt);
+                for g in &c.generators {
+                    self.visit_annotation_markers(&g.iter);
+                    for cond in &g.ifs {
+                        self.visit_annotation_markers(cond);
+                    }
+                }
+            }
+            Expr::Await(a) => self.visit_annotation_markers(&a.value),
+            Expr::Yield(y) => {
+                if let Some(v) = &y.value {
+                    self.visit_annotation_markers(v);
+                }
+            }
+            Expr::YieldFrom(y) => self.visit_annotation_markers(&y.value),
+            Expr::Compare(c) => {
+                self.visit_annotation_markers(&c.left);
+                for comp in &c.comparators {
+                    self.visit_annotation_markers(comp);
+                }
+            }
+            Expr::FormattedValue(fv) => {
+                self.visit_annotation_markers(&fv.value);
+                if let Some(fs) = &fv.format_spec {
+                    self.visit_annotation_markers(fs);
+                }
+            }
+            Expr::JoinedStr(js) => {
+                for v in &js.values {
+                    self.visit_annotation_markers(v);
+                }
+            }
+            Expr::Starred(s) => self.visit_annotation_markers(&s.value),
+            Expr::Slice(s) => {
+                if let Some(l) = &s.lower {
+                    self.visit_annotation_markers(l);
+                }
+                if let Some(u) = &s.upper {
+                    self.visit_annotation_markers(u);
+                }
+                if let Some(st) = &s.step {
+                    self.visit_annotation_markers(st);
+                }
+            }
+            Expr::Constant(_) => {}
         }
     }
 

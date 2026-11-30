@@ -1276,6 +1276,21 @@ impl DependencyGraph {
                             break;
                         }
                     }
+                    if !must_keep && is_root {
+                        for (mod_name, sym_opt) in &parsed.top_level_from_imports {
+                            if self
+                                .resolve_carrier_ref(&curr, mod_name, sym_opt.as_deref())
+                                .is_none()
+                                && !is_known_non_marker_external_carrier(
+                                    mod_name,
+                                    sym_opt.as_deref(),
+                                )
+                            {
+                                must_keep = true;
+                                break;
+                            }
+                        }
+                    }
                     if must_keep {
                         break;
                     }

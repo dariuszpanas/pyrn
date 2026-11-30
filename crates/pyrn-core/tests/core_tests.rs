@@ -2676,4 +2676,68 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
         None,
         "nested tests/pytest.ini must fail closed globally"
     );
+
+    // 21. Arbitrarily named class inheriting from an aliased external `unittest.TestCase`
+    //     subclass (`class Example(Base): pass`), top-level external `from ... import ...`
+    //     referenced in a helper, and marker expressions in function return/parameter/AnnAssign
+    //     annotations must all be retained, while plain typed tests (including forward-ref
+    //     string annotations) still filter cleanly.
+    let mut r14_tree = InMemoryTree::default();
+    r14_tree.insert(
+        "tests/test_plain_typed.py",
+        b"def test_plain(x: \"pyproject.toml\") -> \"pkg.models.Task\":\n    assert True\n"
+            .to_vec(),
+    );
+    r14_tree.insert(
+        "tests/test_unnamed_base.py",
+        b"from shared_support import MarkedBase as Base\n\nclass Example(Base):\n    pass\n"
+            .to_vec(),
+    );
+    r14_tree.insert(
+        "tests/test_top_import_ref.py",
+        b"from shared_support import MarkedBase as Base\n\ndef helper():\n    return Base\n"
+            .to_vec(),
+    );
+    r14_tree.insert(
+        "tests/test_return_ann.py",
+        b"import pytest\n\ndef marked(fn):\n    return fn.__annotations__['return'](fn)\n\n@marked\ndef test_failure() -> pytest.mark.selected:\n    assert False\n"
+            .to_vec(),
+    );
+    r14_tree.insert(
+        "tests/test_param_ann.py",
+        b"import pytest\n\ndef test_param(x: pytest.mark.selected):\n    assert False\n".to_vec(),
+    );
+    r14_tree.insert(
+        "tests/test_var_ann.py",
+        b"import pytest\n\nclass Example:\n    m: pytest.mark.selected\n".to_vec(),
+    );
+    let r14_cands = vec![
+        "tests/test_plain_typed.py".to_owned(),
+        "tests/test_unnamed_base.py".to_owned(),
+        "tests/test_top_import_ref.py".to_owned(),
+        "tests/test_return_ann.py".to_owned(),
+        "tests/test_param_ann.py".to_owned(),
+        "tests/test_var_ann.py".to_owned(),
+    ];
+    let r14_graph = DependencyGraph::build(&r14_tree, None, GraphConfig::default());
+    let plain_parsed = r14_graph
+        .py_files
+        .get("tests/test_plain_typed.py")
+        .expect("parsed plain typed file");
+    assert!(
+        plain_parsed.asset_path_refs.is_empty() && plain_parsed.string_module_refs.is_empty(),
+        "forward-ref string annotations must not add TIA asset/module refs"
+    );
+    assert_eq!(
+        r14_graph
+            .prefilter_files_for_marker_expr(&r14_tree, &r14_cands, "selected", &[])
+            .expect("unresolved base and annotation-marker files must be retained"),
+        BTreeSet::from([
+            "tests/test_unnamed_base.py".to_owned(),
+            "tests/test_top_import_ref.py".to_owned(),
+            "tests/test_return_ann.py".to_owned(),
+            "tests/test_param_ann.py".to_owned(),
+            "tests/test_var_ann.py".to_owned(),
+        ])
+    );
 }

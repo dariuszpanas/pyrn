@@ -1808,4 +1808,104 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j20: serde_json::Value = serde_json::from_slice(&out_parent_ini.stdout).expect("json");
     assert_eq!(j20["receipt"]["tests_failed"], 1, "{j20}");
+
+    // 15. Arbitrarily named subclass of an aliased external `unittest.TestCase` AND marker
+    //     expressions supplied through function return/parameter annotations must be retained
+    //     and fail under `-m r14_selected` with plugin autoload disabled.
+    fs::remove_file(tests_dir.join("pytest.ini")).unwrap();
+    fs::remove_file(tests_dir.join("conftest.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_custom_fn.py")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import unittest\nimport pytest\n\n@pytest.mark.r14_selected\nclass MarkedBase(unittest.TestCase):\n    def test_from_base(self):\n        assert False, 'unresolved base unittest class must not be dropped'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_plain_ok.py"),
+        "def test_ok() -> 'pkg.Model':\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_unnamed_base.py"),
+        "from shared_test_support import MarkedBase as Base\n\nclass Example(Base):\n    pass\n",
+    )
+    .unwrap();
+    let out_unnamed_base = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r14_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with arbitrarily named unittest subclass");
+    assert_eq!(
+        out_unnamed_base.status.code(),
+        Some(1),
+        "arbitrarily named unittest subclass of aliased external base must run and fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_unnamed_base.stdout),
+        String::from_utf8_lossy(&out_unnamed_base.stderr),
+    );
+    let j21: serde_json::Value = serde_json::from_slice(&out_unnamed_base.stdout).expect("json");
+    assert!(
+        j21["receipt"]["tests_failed"].as_u64().unwrap_or(0) >= 1,
+        "{j21}"
+    );
+
+    fs::remove_file(tests_dir.join("test_unnamed_base.py")).unwrap();
+    fs::write(
+        tests_dir.join("test_ann_return.py"),
+        "import pytest\n\ndef marked(fn):\n    return fn.__annotations__['return'](fn)\n\n@marked\ndef test_failure() -> pytest.mark.r14_selected:\n    assert False, 'return annotation marker must not be dropped'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_ann_param.py"),
+        "import pytest\n\ndef marked_param(fn):\n    return fn.__annotations__['x'](fn)\n\n@marked_param\ndef test_param_failure(x: pytest.mark.r14_selected = None):\n    assert False, 'param annotation marker must not be dropped'\n",
+    )
+    .unwrap();
+    let out_ann = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r14_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with annotation-derived markers");
+    assert_eq!(
+        out_ann.status.code(),
+        Some(1),
+        "function return/param annotation markers must run and fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ann.stdout),
+        String::from_utf8_lossy(&out_ann.stderr),
+    );
+    let j22: serde_json::Value = serde_json::from_slice(&out_ann.stdout).expect("json");
+    assert_eq!(j22["receipt"]["tests_failed"], 2, "{j22}");
 }
