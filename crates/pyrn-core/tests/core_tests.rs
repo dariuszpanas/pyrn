@@ -2541,4 +2541,39 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "tests/test_class_kw_ext.py".to_owned(),
         ])
     );
+
+    // 17. Imported/aliased `MarkGenerator` and `store_mark` constructors fail closed.
+    let mut mg_tree = tree.clone();
+    mg_tree.insert(
+        "tests/test_mark_gen_import.py",
+        b"from pytest import MarkGenerator as MG\nmarks = MG()\n\n@marks.selected\ndef test_one():\n    assert True\n"
+            .to_vec(),
+    );
+    mg_tree.insert(
+        "tests/test_mark_gen_attr.py",
+        b"import pytest\nmarks = pytest.MarkGenerator()\n\n@marks.selected\ndef test_two():\n    assert True\n"
+            .to_vec(),
+    );
+    mg_tree.insert(
+        "tests/test_store_mark.py",
+        b"from _pytest.mark.structures import store_mark\n\ndef test_three():\n    assert True\nstore_mark(test_three, None)\n"
+            .to_vec(),
+    );
+    let mg_cands = vec![
+        "tests/test_mark_gen_import.py".to_owned(),
+        "tests/test_mark_gen_attr.py".to_owned(),
+        "tests/test_store_mark.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let mg_graph = DependencyGraph::build(&mg_tree, None, GraphConfig::default());
+    assert_eq!(
+        mg_graph
+            .prefilter_files_for_marker_expr(&mg_tree, &mg_cands, "selected", &[])
+            .expect("MarkGenerator and store_mark files must be retained while plain unit drops"),
+        BTreeSet::from([
+            "tests/test_mark_gen_import.py".to_owned(),
+            "tests/test_mark_gen_attr.py".to_owned(),
+            "tests/test_store_mark.py".to_owned(),
+        ])
+    );
 }

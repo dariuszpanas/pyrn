@@ -1712,6 +1712,7 @@ impl ExtractCtx<'_> {
                     }
                     if mod_name == "pytest"
                         || mod_name == "_pytest.mark"
+                        || mod_name == "_pytest.mark.structures"
                         || mod_name == "_pytest.fixtures"
                     {
                         self.imports_pytest = true;
@@ -1822,7 +1823,7 @@ impl ExtractCtx<'_> {
                             "mark" | "MARK_GEN" => {
                                 self.pytest_mark_aliases.insert(bound);
                             }
-                            "Mark" | "MarkDecorator" => {
+                            "Mark" | "MarkDecorator" | "MarkGenerator" | "store_mark" => {
                                 self.pytest_mark_ctor_aliases.insert(bound);
                             }
                             "fixture" | "yield_fixture" => {
@@ -3103,8 +3104,16 @@ impl ExtractCtx<'_> {
                 if is_pytest_mark_root(&a.value, &self.pytest_aliases, &self.pytest_mark_aliases) {
                     self.static_markers.insert(a.attr.to_string());
                 } else {
-                    if a.attr.as_str() == "mark"
-                        && is_pytest_module_expr(&a.value, &self.pytest_aliases)
+                    if (matches!(
+                        a.attr.as_str(),
+                        "mark"
+                            | "MARK_GEN"
+                            | "Mark"
+                            | "MarkDecorator"
+                            | "MarkGenerator"
+                            | "store_mark"
+                    ) && is_pytest_module_expr(&a.value, &self.pytest_aliases))
+                        || matches!(a.attr.as_str(), "MarkGenerator" | "store_mark")
                     {
                         self.uses_dynamic_markers = true;
                     }

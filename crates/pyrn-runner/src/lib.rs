@@ -389,7 +389,12 @@ pub async fn execute_unified_run_with_env(
             env_override,
         );
         let candidates: Vec<String> = selected_files.iter().cloned().collect();
-        if let Some(kept) = graph.prefilter_files_for_marker_expr_with_env(
+        if !supervisor::has_unindexed_conftest_or_pytest_config(
+            &project_root,
+            &tree,
+            &graph,
+            &candidates,
+        ) && let Some(kept) = graph.prefilter_files_for_marker_expr_with_env(
             &tree,
             &candidates,
             marker_expr,

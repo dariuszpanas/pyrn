@@ -1455,4 +1455,83 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j12: serde_json::Value = serde_json::from_slice(&out_r8.stdout).expect("json");
     assert_eq!(j12["receipt"]["tests_failed"], 2, "{j12}");
+
+    // 10. Imported `MarkGenerator` constructor (`from pytest import MarkGenerator`) AND
+    //     a gitignored root `conftest.py` (excluded from `InMemoryTree::load_from_fs`, but
+    //     still loaded by pytest workers).
+    fs::remove_file(tests_dir.join("test_class_kw.py")).unwrap();
+    fs::write(
+        tests_dir.join("test_mark_gen.py"),
+        "from pytest import MarkGenerator\n\nmarks = MarkGenerator()\n\n@marks.r9_selected\ndef test_from_mark_gen():\n    assert False, 'MarkGenerator marker must run'\n",
+    )
+    .unwrap();
+    let out_mg = Command::new(bin)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r9_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with MarkGenerator");
+    assert_eq!(out_mg.status.code(), Some(1), "{out_mg:?}");
+    let j13: serde_json::Value = serde_json::from_slice(&out_mg.stdout).expect("json");
+    assert_eq!(j13["receipt"]["tests_failed"], 1, "{j13}");
+
+    // Initialize a git repo with `.gitignore` ignoring root `conftest.py` so `InMemoryTree`
+    // omits it while pytest workers still load it.
+    fs::remove_file(tests_dir.join("test_mark_gen.py")).unwrap();
+    let _ = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .status();
+    fs::write(repo.path().join(".gitignore"), "conftest.py\n").unwrap();
+    fs::write(
+        repo.path().join("conftest.py"),
+        "def pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker('ignored_cf_selected')\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_unmarked_ignored_cf.py"),
+        "def test_selected_by_gitignored_conftest():\n    assert False, 'gitignored conftest must fail closed and run'\n",
+    )
+    .unwrap();
+    let out_ignored_cf = Command::new(bin)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "ignored_cf_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with gitignored root conftest.py");
+    assert_eq!(
+        out_ignored_cf.status.code(),
+        Some(1),
+        "gitignored root conftest.py must fail closed and run the failing test: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ignored_cf.stdout),
+        String::from_utf8_lossy(&out_ignored_cf.stderr),
+    );
+    let j14: serde_json::Value = serde_json::from_slice(&out_ignored_cf.stdout).expect("json");
+    assert_eq!(j14["receipt"]["tests_failed"], 1, "{j14}");
 }

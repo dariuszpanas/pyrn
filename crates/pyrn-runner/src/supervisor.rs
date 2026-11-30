@@ -30,7 +30,7 @@ use crate::scheduler::{
 use anyhow::{Context, Result, anyhow};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::{
-    DependencyGraph, GraphConfig, InMemoryTree, MarkerPrefilterEnv,
+    DependencyGraph, GraphConfig, InMemoryTree, MarkerPrefilterEnv, TreeSource,
     disabled_pytest_plugins_from_args, is_known_non_marker_external_carrier, normalize_rel_path,
     parse_python_file, parse_required_positive_marker_clauses,
 };
@@ -805,6 +805,56 @@ pub(crate) fn inspect_worker_marker_env(
     env_ctx
 }
 
+/// Return `true` if the on-disk repository contains an applicable `conftest.py` or pytest
+/// configuration file that was excluded from `tree` or `graph` (for example via `.gitignore`
+/// or `.pyrn.toml` `ignore_paths`), so marker pre-filtering fails closed instead of missing
+/// hooks that pytest workers will still load at collection time.
+pub(crate) fn has_unindexed_conftest_or_pytest_config(
+    project_root: &Path,
+    tree: &InMemoryTree,
+    graph: &DependencyGraph,
+    candidate_files: &[String],
+) -> bool {
+    for cfg in [
+        "pyproject.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+    ] {
+        if project_root.join(cfg).is_file() && !tree.contains(cfg) {
+            return true;
+        }
+    }
+
+    let mut checked_dirs: HashSet<String> = HashSet::new();
+    checked_dirs.insert(String::new());
+    for raw in candidate_files {
+        let norm = normalize_rel_path(raw);
+        let mut cur = norm.as_str();
+        while let Some((dir, _)) = cur.rsplit_once('/') {
+            if !checked_dirs.insert(dir.to_owned()) {
+                break;
+            }
+            cur = dir;
+        }
+    }
+
+    for dir in checked_dirs {
+        let cf_rel = if dir.is_empty() {
+            "conftest.py".to_owned()
+        } else {
+            format!("{dir}/conftest.py")
+        };
+        if project_root.join(&cf_rel).is_file()
+            && (!tree.contains(&cf_rel) || !graph.py_files.contains_key(&cf_rel))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fail-closed static marker pre-filter for cold and warm-daemon runs.
 ///
 /// Only loads/parses the repository graph when `markers` requires at least one unconditional
@@ -835,6 +885,9 @@ pub(crate) fn prefilter_discovered_files_for_markers(
     }
     let graph = DependencyGraph::build(&tree, None, GraphConfig::from_project(pyrn_cfg.clone()));
     let candidates: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
+    if has_unindexed_conftest_or_pytest_config(project_root, &tree, &graph, &candidates) {
+        return;
+    }
     if let Some(kept) = graph.prefilter_files_for_marker_expr_with_env(
         &tree,
         &candidates,
