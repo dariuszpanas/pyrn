@@ -16,6 +16,7 @@
 pub mod daemon;
 pub mod diagnostics;
 pub mod discovery;
+pub mod env_fp;
 pub mod isolation;
 pub mod progress;
 pub mod protocol;
@@ -38,6 +39,7 @@ pub use discovery::{
     intersect_nodeid_selectors, merge_explicit_allowlists, nodeid_matches_selector,
     normalize_ignore_entries, resolve_targets, scan_repo_fingerprint, to_rel_posix,
 };
+pub use env_fp::{InterpreterEnvFingerprint, compute_interpreter_env_fingerprint};
 pub use isolation::{
     CacheLayout, CoverageReportKind, CoverageReportOutcome, EMBEDDED_TRACE_PLUGIN_PY,
     EMBEDDED_WORKER_PY, WorkerSandbox, clean_canonical_path, generate_auth_token,
@@ -263,6 +265,10 @@ pub async fn execute_unified_run_with_env(
         Some(custom) => normalize_env_map(custom),
         None => collect_normalized_env(),
     };
+    let effective_interp_env = match env_override {
+        Some(custom) => merge_env_override(&collect_normalized_env(), custom),
+        None => env_map.clone(),
+    };
 
     let mut base_graph_cfg = GraphConfig::from_project(pyrn_cfg.clone());
     if let Some(dsm) = env_map
@@ -404,13 +410,35 @@ pub async fn execute_unified_run_with_env(
         .filter(|r| r.safety.is_tainted())
         .count();
 
-    // Include marker/keyword expression in CAS env fingerprint when specified so filtered runs
-    // and full runs never collide in the cache table.
-    let cas_env_fp = compute_cas_env_fingerprint(
-        &graph.env_fingerprint,
-        run_cfg.markers.as_deref(),
-        run_cfg.keyword.as_deref(),
+    // Include portable interpreter + site-packages + user-site metadata, marker/keyword
+    // filters, explicit pytest config file contents, and extra pytest args in the CAS env
+    // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
+    // CAS reads and seeding) when the interpreter environment or explicit config cannot be
+    // fingerprinted soundly.
+    let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs(
+        &project_root,
+        run_cfg.config_file.as_deref(),
+        &run_cfg.extra_pytest_args,
     );
+    let interp_env_fp_opt = if opts.cache && !run_cfg.collect_only && config_file_fp_valid {
+        compute_interpreter_env_fingerprint(
+            &project_root,
+            &run_cfg.python_exe,
+            &effective_interp_env,
+        )
+    } else {
+        None
+    };
+    let cas_env_fp_opt = interp_env_fp_opt.as_ref().map(|interp_fp| {
+        compute_cas_env_fingerprint(
+            &graph.env_fingerprint,
+            &interp_fp.fingerprint,
+            run_cfg.markers.as_deref(),
+            run_cfg.keyword.as_deref(),
+            config_file_hash.as_deref(),
+            &run_cfg.extra_pytest_args,
+        )
+    });
 
     // 3. Look up verified passing (`outcome == "passed"`) non-tainted cache hits and build a
     //    STRICT NEGATIVE SKIP-LIST (`exclude_by_file`) rather than a positive allowlist.
@@ -423,7 +451,7 @@ pub async fn execute_unified_run_with_env(
     let mut static_cached_by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut key_by_base_nodeid: BTreeMap<String, TestCacheKeyRecord> = BTreeMap::new();
 
-    let mut cas_opt = if opts.cache && !run_cfg.collect_only {
+    let mut cas_opt = if cas_env_fp_opt.is_some() {
         Some(CasTestCache::open(&layout.cas_db_path)?)
     } else {
         None
@@ -436,7 +464,7 @@ pub async fn execute_unified_run_with_env(
         i.effective_tier == ConfidenceTier::FullVerified && !i.full_fallback_reasons.is_empty()
     });
 
-    if let Some(ref mut cas) = cas_opt
+    if let (Some(cas), Some(cas_env_fp)) = (cas_opt.as_mut(), cas_env_fp_opt.as_deref())
         && !bypass_cas_reads
     {
         let cacheable_keys: Vec<String> = selected_key_records
@@ -448,7 +476,7 @@ pub async fn execute_unified_run_with_env(
         let hits = cas.lookup_passing_hits(
             run_cfg.role,
             &graph.project_fingerprint,
-            &cas_env_fp,
+            cas_env_fp,
             &cacheable_keys,
             true,
         )?;
@@ -617,7 +645,7 @@ pub async fn execute_unified_run_with_env(
         });
         // Automatically enable PEP 669 + PEP 578 + os.environ tracing when caching is active so
         // dynamic taints (subprocess.Popen/socket.connect), non-static nodeids, & env reads guard cache seeding!
-        if opts.cache {
+        if cas_opt.is_some() {
             exec_cfg.trace = true;
         }
         let emit_ndjson_after = exec_cfg.ndjson;
@@ -653,8 +681,11 @@ pub async fn execute_unified_run_with_env(
 
     // 5. Seed ONLY verified all-passing, non-tainted base nodeid families back into CasTestCache!
     let mut cache_seeded = 0usize;
-    if let Some(ref mut cas) = cas_opt
-        && !report.results.is_empty()
+    if let (Some(cas), Some(cas_env_fp), Some(interp_fp)) = (
+        cas_opt.as_mut(),
+        cas_env_fp_opt.as_deref(),
+        interp_env_fp_opt.as_ref(),
+    ) && !report.results.is_empty()
     {
         let mut dynamic_taint_by_base: BTreeSet<String> = BTreeSet::new();
         for tr in &report.traces {
@@ -680,6 +711,17 @@ pub async fn execute_unified_run_with_env(
             let merged_list: Vec<DynamicTestTrace> =
                 dynamic_idx.by_nodeid.values().cloned().collect();
             let _ = write_trace_file(&persisted_trace_path, &merged_list, report.wall_ms as f64);
+
+            // Rebuild `dynamic_idx` from the exact persisted `by_nodeid` snapshot so the
+            // in-memory aggregates used to compute seeded cache keys match what the next run
+            // loads from `dynamic_traces.json` (dropping stale aggregates from overwritten runs).
+            dynamic_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+                schema_version: 1,
+                python_version: String::new(),
+                monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+                total_wall_ms: report.wall_ms as f64,
+                tests: merged_list,
+            });
 
             let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
             let updated_graph = DependencyGraph::build(&tree, Some(&dynamic_idx), re_cfg);
@@ -743,7 +785,7 @@ pub async fn execute_unified_run_with_env(
                     cache_key: key_rec.cache_key.clone(),
                     role: run_cfg.role,
                     project_fp: graph.project_fingerprint.clone(),
-                    env_fingerprint: cas_env_fp.clone(),
+                    env_fingerprint: cas_env_fp.to_owned(),
                     nodeid: base_nid.clone(),
                     outcome: "passed".to_owned(),
                     duration_ms: *dur_ms,
@@ -786,8 +828,11 @@ pub async fn execute_unified_run_with_env(
 
                     let tier_cas_env_fp = compute_cas_env_fingerprint(
                         &tier_graph.env_fingerprint,
+                        &interp_fp.fingerprint,
                         run_cfg.markers.as_deref(),
                         run_cfg.keyword.as_deref(),
+                        config_file_hash.as_deref(),
+                        &run_cfg.extra_pytest_args,
                     );
                     let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_graph
                         .compute_all_cache_keys(&env_map, lower_tier)
@@ -840,7 +885,7 @@ pub async fn execute_unified_run_with_env(
     Ok(UnifiedRunOutcome {
         report,
         impact: impact_opt,
-        env_fingerprint: graph.env_fingerprint,
+        env_fingerprint: cas_env_fp_opt.unwrap_or(graph.env_fingerprint),
         cache_seeded,
         resource_budget,
     })
@@ -953,24 +998,120 @@ fn file_may_have_non_static_tests(source: &str) -> bool {
     false
 }
 
+fn merge_env_override(
+    base: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged = base.clone();
+    for (k, v) in overrides {
+        #[cfg(windows)]
+        {
+            merged.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+            merged.insert(k.to_ascii_uppercase(), v.clone());
+        }
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+/// Read and hash any explicit pytest config file specified via `run_cfg.config_file` or `-c`
+/// inside `extra_pytest_args`. Returns `(false, None)` (fail closed) if a referenced config file
+/// cannot be read.
+fn hash_explicit_pytest_configs(
+    project_root: &Path,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+) -> (bool, Option<String>) {
+    let mut cfg_paths: Vec<PathBuf> = Vec::new();
+    if let Some(p) = config_file {
+        cfg_paths.push(p.to_path_buf());
+    }
+    let mut idx = 0usize;
+    while idx < extra_pytest_args.len() {
+        let arg = &extra_pytest_args[idx];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-c" || arg == "--config-file" {
+            if let Some(next) = extra_pytest_args.get(idx + 1) {
+                cfg_paths.push(PathBuf::from(next));
+                idx += 2;
+                continue;
+            }
+            return (false, None);
+        } else if let Some(rest) = arg.strip_prefix("-c=") {
+            cfg_paths.push(PathBuf::from(rest));
+        } else if let Some(rest) = arg.strip_prefix("--config-file=") {
+            cfg_paths.push(PathBuf::from(rest));
+        } else if let Some(rest) = arg.strip_prefix("-c")
+            && !rest.is_empty()
+        {
+            cfg_paths.push(PathBuf::from(rest));
+        }
+        idx += 1;
+    }
+
+    if cfg_paths.is_empty() {
+        return (true, None);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"pyrn.pytest-cfg.v1\0");
+    for raw in cfg_paths {
+        let resolved = if raw.is_absolute() {
+            raw
+        } else {
+            project_root.join(raw)
+        };
+        let Ok(bytes) = fs::read(&resolved) else {
+            return (false, None);
+        };
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    (true, Some(hasher.finalize().to_hex().to_string()))
+}
+
 fn compute_cas_env_fingerprint(
     base_env_fp: &str,
+    interp_env_fp: &str,
     markers: Option<&str>,
     keyword: Option<&str>,
+    config_file_hash: Option<&str>,
+    extra_pytest_args: &[String],
 ) -> String {
-    if markers.is_none() && keyword.is_none() {
-        return base_env_fp.to_owned();
-    }
     let mut h = blake3::Hasher::new();
-    h.update(b"pyrn.cas-env.v1\0");
-    h.update(base_env_fp.as_bytes());
-    h.update(b"\0m=");
-    if let Some(m) = markers {
-        h.update(m.as_bytes());
+    let write_lp = |hasher: &mut blake3::Hasher, data: &[u8]| {
+        hasher.update(&(data.len() as u64).to_le_bytes());
+        hasher.update(data);
+    };
+    write_lp(&mut h, b"pyrn.cas-env.v2");
+    write_lp(&mut h, base_env_fp.as_bytes());
+    write_lp(&mut h, interp_env_fp.as_bytes());
+    match markers {
+        Some(m) => {
+            write_lp(&mut h, b"m:set");
+            write_lp(&mut h, m.as_bytes());
+        }
+        None => write_lp(&mut h, b"m:none"),
     }
-    h.update(b"\0k=");
-    if let Some(k) = keyword {
-        h.update(k.as_bytes());
+    match keyword {
+        Some(k) => {
+            write_lp(&mut h, b"k:set");
+            write_lp(&mut h, k.as_bytes());
+        }
+        None => write_lp(&mut h, b"k:none"),
+    }
+    match config_file_hash {
+        Some(ch) => {
+            write_lp(&mut h, b"cfg:set");
+            write_lp(&mut h, ch.as_bytes());
+        }
+        None => write_lp(&mut h, b"cfg:none"),
+    }
+    h.update(&(extra_pytest_args.len() as u64).to_le_bytes());
+    for arg in extra_pytest_args {
+        write_lp(&mut h, arg.as_bytes());
     }
     h.finalize().to_hex().to_string()
 }

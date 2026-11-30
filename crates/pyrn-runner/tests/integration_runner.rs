@@ -3609,3 +3609,260 @@ async fn serial_only_suite_spawns_single_serial_worker_with_zero_idle_parallel_w
         "positive serial-marker expression must route inherited file to single serial worker: {pg_run:?}"
     );
 }
+
+fn create_offline_child_venv(
+    base_python: &str,
+    venv_dir: &Path,
+    parent_site_paths: &[String],
+) -> (String, PathBuf) {
+    let status = std::process::Command::new(base_python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(venv_dir)
+        .status()
+        .expect("spawn python -m venv");
+    assert!(
+        status.success(),
+        "python -m venv --without-pip failed for {}",
+        venv_dir.display()
+    );
+
+    let venv_py = if cfg!(windows) {
+        venv_dir.join("Scripts").join("python.exe")
+    } else {
+        venv_dir.join("bin").join("python")
+    };
+    assert!(
+        venv_py.is_file(),
+        "expected venv interpreter at {}",
+        venv_py.display()
+    );
+    let venv_py_str = venv_py.to_string_lossy().into_owned();
+
+    let out = std::process::Command::new(&venv_py_str)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ])
+        .output()
+        .expect("query venv purelib");
+    assert!(out.status.success(), "query venv purelib failed");
+    let venv_site = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    fs::create_dir_all(&venv_site).unwrap();
+
+    // Expose pytest and its dependencies from the test interpreter without duplicating wheels,
+    // while keeping each child venv's own site-packages isolated for package/plugin edits.
+    let mut pth_lines = String::new();
+    for p in parent_site_paths {
+        let escaped = p.replace('\\', "\\\\").replace('\'', "\\'");
+        pth_lines.push_str(&format!(
+            "import sys; p = '{escaped}'; sys.path.append(p) if p not in sys.path else None\n"
+        ));
+    }
+    fs::write(venv_site.join("_parent_test_deps.pth"), pth_lines).unwrap();
+
+    (venv_py_str, venv_site)
+}
+
+#[tokio::test]
+async fn cas_env_fingerprint_isolates_venvs_plugins_configs_and_fails_closed_on_pythonhome() {
+    let Some(base_python) = find_test_python() else {
+        return;
+    };
+
+    // Query parent purelib/platlib so offline child venvs can import pytest.
+    let site_out = std::process::Command::new(&base_python)
+        .args([
+            "-c",
+            "import json, sysconfig; ps = []; [ps.append(p) for p in (sysconfig.get_path('purelib'), sysconfig.get_path('platlib')) if p and p not in ps]; print(json.dumps(ps))",
+        ])
+        .output()
+        .expect("query parent site-packages");
+    assert!(site_out.status.success());
+    let parent_sites: Vec<String> =
+        serde_json::from_slice(&site_out.stdout).expect("parse parent site-packages JSON");
+
+    let tmp = tempfile::tempdir().expect("temp workspace");
+    let repo = tmp.path().join("repo");
+    let tests_dir = repo.join("tests");
+    let cache_dir = tmp.path().join("shared-cas-cache");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_venv_cas.py"),
+        "import my_dep_pkg\n\ndef test_dep_value(monkeypatch):\n    assert my_dep_pkg.VALUE == 1\n",
+    )
+    .unwrap();
+
+    let (py_a, site_a) =
+        create_offline_child_venv(&base_python, &tmp.path().join("venv-alpha"), &parent_sites);
+    let (py_b, site_b) =
+        create_offline_child_venv(&base_python, &tmp.path().join("venv-beta"), &parent_sites);
+
+    fs::write(site_a.join("my_dep_pkg.py"), "VALUE = 1\n").unwrap();
+    fs::write(site_b.join("my_dep_pkg.py"), "VALUE = 1\n").unwrap();
+
+    let make_opts = |python_exe: String,
+                     config_file: Option<PathBuf>,
+                     extra_pytest_args: Vec<String>| UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe,
+            targets: vec!["tests/test_venv_cas.py".to_owned()],
+            config_file,
+            extra_pytest_args,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache_dir.clone()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // 1. Seed CAS using venv-alpha.
+    let run_a1 = execute_unified_run(&make_opts(py_a.clone(), None, Vec::new()))
+        .await
+        .expect("run alpha 1");
+    assert_eq!(run_a1.report.exit_code, 0, "{:?}", run_a1.report);
+    assert_eq!(run_a1.report.passed, 1);
+    assert_eq!(run_a1.cache_seeded, 1);
+
+    // 2. Identical venv-beta at a different path gets a portable 100% CAS hit (0 workers).
+    let run_b1 = execute_unified_run(&make_opts(py_b.clone(), None, Vec::new()))
+        .await
+        .expect("run beta 1");
+    assert_eq!(run_b1.report.exit_code, 0, "{:?}", run_b1.report);
+    assert_eq!(
+        run_b1.report.tests_cached, 1,
+        "equivalent venv at a different path must share portable CAS entries"
+    );
+    assert_eq!(run_b1.report.workers_requested, 0);
+
+    // 3. Modifying an installed package in venv-beta (without touching repo or uv.lock) must miss
+    //    CAS and execute Python, catching the failing assertion instead of serving a stale pass.
+    fs::write(site_b.join("my_dep_pkg.py"), "VALUE = 2\n").unwrap();
+    let run_b2 = execute_unified_run(&make_opts(py_b, None, Vec::new()))
+        .await
+        .expect("run beta 2");
+    assert_eq!(
+        run_b2.report.tests_cached, 0,
+        "installed package change must invalidate CAS env fingerprint"
+    );
+    assert_ne!(
+        run_b2.report.exit_code, 0,
+        "test must fail after venv-beta dependency broke"
+    );
+    assert_eq!(run_b2.report.failed, 1);
+
+    // 4. Adding a `[pytest11]` plugin in venv-alpha (without touching repo or uv.lock) must miss
+    //    CAS and execute the plugin hook.
+    let plug_dist = site_a.join("failplug-0.1.0.dist-info");
+    fs::create_dir_all(&plug_dist).unwrap();
+    fs::write(
+        plug_dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: failplug\nVersion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        plug_dist.join("entry_points.txt"),
+        "[pytest11]\nfailplug = failplug\n",
+    )
+    .unwrap();
+    fs::write(
+        site_a.join("failplug.py"),
+        "import pytest\n\ndef pytest_runtest_setup(item):\n    pytest.fail('pytest11 plugin active')\n",
+    )
+    .unwrap();
+
+    let run_a_plugin = execute_unified_run(&make_opts(py_a.clone(), None, Vec::new()))
+        .await
+        .expect("run alpha with pytest11 plugin");
+    assert_eq!(
+        run_a_plugin.report.tests_cached, 0,
+        "adding a [pytest11] plugin must invalidate CAS env fingerprint"
+    );
+    assert_ne!(
+        run_a_plugin.report.exit_code, 0,
+        "[pytest11] plugin must execute and fail test setup"
+    );
+
+    // Clean up the failing plugin so venv-alpha matches the clean seeded state again.
+    fs::remove_dir_all(&plug_dist).unwrap();
+    fs::remove_file(site_a.join("failplug.py")).unwrap();
+
+    // 5. Non-empty PYTHONHOME fails closed: skips CAS reads AND skips seeding.
+    let mut env_home = BTreeMap::new();
+    env_home.insert("PYTHONHOME".to_owned(), "/custom/pythonhome".to_owned());
+    let run_home =
+        execute_unified_run_with_env(&make_opts(py_a.clone(), None, Vec::new()), Some(&env_home))
+            .await
+            .expect("run with PYTHONHOME fail-closed");
+    assert_eq!(run_home.report.exit_code, 0);
+    assert_eq!(
+        run_home.report.tests_cached, 0,
+        "PYTHONHOME must fail closed and bypass CAS reads"
+    );
+    assert_eq!(
+        run_home.cache_seeded, 0,
+        "PYTHONHOME must fail closed and avoid seeding CAS"
+    );
+
+    // 6. Explicit `-c custom.ini` content edits and `extra_pytest_args` changes invalidate CAS.
+    let custom_ini = repo.join("custom.ini");
+    fs::write(&custom_ini, "[pytest]\ntestpaths = tests\n").unwrap();
+    let run_cfg1 = execute_unified_run(&make_opts(
+        py_a.clone(),
+        Some(PathBuf::from("custom.ini")),
+        Vec::new(),
+    ))
+    .await
+    .expect("run custom.ini 1");
+    assert_eq!(run_cfg1.report.exit_code, 0);
+    assert_eq!(run_cfg1.report.tests_cached, 0);
+    assert_eq!(run_cfg1.cache_seeded, 1);
+
+    let run_cfg2 = execute_unified_run(&make_opts(
+        py_a.clone(),
+        Some(PathBuf::from("custom.ini")),
+        Vec::new(),
+    ))
+    .await
+    .expect("run custom.ini 2");
+    assert_eq!(
+        run_cfg2.report.tests_cached, 1,
+        "cfg1_fp={} cfg2_fp={} cfg1_traces={:?} cfg2={:?}",
+        run_cfg1.env_fingerprint, run_cfg2.env_fingerprint, run_cfg1.report.traces, run_cfg2.report
+    );
+    assert_eq!(run_cfg2.report.workers_requested, 0);
+
+    fs::write(&custom_ini, "[pytest]\ntestpaths = tests\naddopts = -v\n").unwrap();
+    let run_cfg3 = execute_unified_run(&make_opts(
+        py_a.clone(),
+        Some(PathBuf::from("custom.ini")),
+        Vec::new(),
+    ))
+    .await
+    .expect("run custom.ini 3 after edit");
+    assert_eq!(
+        run_cfg3.report.tests_cached, 0,
+        "editing explicit -c config file must invalidate CAS"
+    );
+
+    let run_extra = execute_unified_run(&make_opts(
+        py_a,
+        Some(PathBuf::from("custom.ini")),
+        vec!["-o".to_owned(), "log_cli=false".to_owned()],
+    ))
+    .await
+    .expect("run with extra_pytest_args");
+    assert_eq!(
+        run_extra.report.tests_cached, 0,
+        "changing extra_pytest_args must invalidate CAS"
+    );
+}
