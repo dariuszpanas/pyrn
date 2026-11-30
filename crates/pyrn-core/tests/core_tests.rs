@@ -2885,4 +2885,48 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "{name} pytest_plugins binding must fail closed globally"
         );
     }
+
+    // 24. Unresolved wildcard imports (`from shared_support import *`) and in-repo wildcard
+    //     imports re-exporting `pytest_plugins` must fail closed globally (`None`) because
+    //     imported `pytest_plugins` loads session-wide, while clean in-repo wildcards still
+    //     pre-filter normally.
+    let mut ext_wc_tree = InMemoryTree::default();
+    ext_wc_tree.insert(
+        "tests/test_a.py",
+        b"from shared_support import *\n\ndef test_a():\n    assert True\n".to_vec(),
+    );
+    ext_wc_tree.insert(
+        "tests/test_b.py",
+        b"def test_b():\n    assert False\n".to_vec(),
+    );
+    let ext_wc_cands = vec!["tests/test_a.py".to_owned(), "tests/test_b.py".to_owned()];
+    let ext_wc_graph = DependencyGraph::build(&ext_wc_tree, None, GraphConfig::default());
+    assert_eq!(
+        ext_wc_graph.prefilter_files_for_marker_expr(&ext_wc_tree, &ext_wc_cands, "selected", &[]),
+        None,
+        "unresolved wildcard import in candidate test file must fail closed globally"
+    );
+
+    let mut clean_wc_tree = InMemoryTree::default();
+    clean_wc_tree.insert("tests/__init__.py", b"".to_vec());
+    clean_wc_tree.insert("tests/clean_helper.py", b"CONST = 1\n".to_vec());
+    clean_wc_tree.insert(
+        "tests/test_clean_wc.py",
+        b"from tests.clean_helper import *\n\ndef test_clean():\n    assert CONST == 1\n".to_vec(),
+    );
+    clean_wc_tree.insert(
+        "tests/test_marked.py",
+        b"import pytest\n\n@pytest.mark.selected\ndef test_m():\n    assert True\n".to_vec(),
+    );
+    let clean_wc_cands = vec![
+        "tests/test_clean_wc.py".to_owned(),
+        "tests/test_marked.py".to_owned(),
+    ];
+    let clean_wc_graph = DependencyGraph::build(&clean_wc_tree, None, GraphConfig::default());
+    assert_eq!(
+        clean_wc_graph
+            .prefilter_files_for_marker_expr(&clean_wc_tree, &clean_wc_cands, "selected", &[])
+            .expect("clean in-repo wildcard without pytest_plugins should still pre-filter"),
+        BTreeSet::from(["tests/test_marked.py".to_owned()])
+    );
 }

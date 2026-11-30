@@ -2168,4 +2168,48 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j28: serde_json::Value = serde_json::from_slice(&out_unpacked.stdout).expect("json");
     assert_eq!(j28["receipt"]["tests_failed"], 1, "{j28}");
+
+    // 20. Unresolved wildcard import (`from shared_test_support import *`) exporting
+    //     `pytest_plugins = ['unpacked_mark_plugin']` must fail closed globally so an unmarked
+    //     failing peer file is retained and fails under `-m r15_selected`.
+    fs::remove_file(tests_dir.join("test_a_unpacked_plugins.py")).unwrap();
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "pytest_plugins = ['unpacked_mark_plugin']\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_a_wildcard_plugins.py"),
+        "from shared_test_support import *\n\ndef test_holder():\n    assert True\n",
+    )
+    .unwrap();
+    let out_wc_plug = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r15_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with unresolved wildcard pytest_plugins");
+    assert_eq!(
+        out_wc_plug.status.code(),
+        Some(1),
+        "unresolved wildcard importing pytest_plugins must fail closed globally: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_wc_plug.stdout),
+        String::from_utf8_lossy(&out_wc_plug.stderr),
+    );
+    let j29: serde_json::Value = serde_json::from_slice(&out_wc_plug.stdout).expect("json");
+    assert_eq!(j29["receipt"]["tests_failed"], 1, "{j29}");
 }

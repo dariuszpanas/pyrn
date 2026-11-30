@@ -1172,20 +1172,51 @@ impl DependencyGraph {
             let resolved = self.module_to_path.get(plug_mod)?;
             hook_roots.insert(resolved.clone());
         }
-        // Fail closed globally if any candidate test file has a parse fallback, dynamically
-        // computes/mutates `pytest_plugins`, or declares an unresolved external `pytest_plugins`
-        // module, since pytest loads module-level `pytest_plugins` into the session globally
-        // (affecting all other test files too). Also seed any statically resolved in-repo
-        // `pytest_plugins` declared by candidate test files into `hook_roots`.
+        // Fail closed globally if any candidate test file (or any module reached through
+        // wildcard imports `from mod import *`) has a parse fallback, dynamically
+        // computes/mutates `pytest_plugins`, declares an unresolved external `pytest_plugins`
+        // module, or performs an unresolved wildcard import that could export `pytest_plugins`,
+        // since pytest loads module-level `pytest_plugins` into the session globally (affecting
+        // all other test files too). Also seed any statically resolved in-repo `pytest_plugins`
+        // declared by candidate test files (or their wildcard imports) into `hook_roots`.
+        let mut wc_visited: BTreeSet<String> = BTreeSet::new();
+        let mut wc_queue: VecDeque<String> = VecDeque::new();
         for raw_candidate in candidate_files {
             let norm = normalize_rel_path(raw_candidate);
-            if let Some(parsed) = self.py_files.get(&norm) {
-                if parsed.parse_fallback || parsed.has_dynamic_pytest_plugins {
-                    return None;
+            if wc_visited.insert(norm.clone()) {
+                wc_queue.push_back(norm);
+            }
+        }
+        while let Some(curr) = wc_queue.pop_front() {
+            let Some(parsed) = self.py_files.get(&curr) else {
+                continue;
+            };
+            if parsed.parse_fallback || parsed.has_dynamic_pytest_plugins {
+                return None;
+            }
+            for plug in &parsed.pytest_plugins {
+                let resolved = self.module_to_path.get(plug)?;
+                hook_roots.insert(resolved.clone());
+            }
+            for wc_mod in &parsed.wildcard_import_modules {
+                let resolved = self.module_to_path.get(wc_mod)?;
+                if wc_visited.insert(resolved.clone()) {
+                    wc_queue.push_back(resolved.clone());
                 }
-                for plug in &parsed.pytest_plugins {
-                    let resolved = self.module_to_path.get(plug)?;
-                    hook_roots.insert(resolved.clone());
+            }
+            if parsed.has_relative_wildcard {
+                for imp in &parsed.imports {
+                    if imp.is_wildcard && imp.level > 0 {
+                        let prefix = ".".repeat(imp.level);
+                        let rel_mod = match imp.module.as_deref() {
+                            Some(m) => format!("{prefix}{m}"),
+                            None => prefix,
+                        };
+                        let (resolved, _) = self.resolve_carrier_ref(&curr, &rel_mod, None)?;
+                        if wc_visited.insert(resolved.clone()) {
+                            wc_queue.push_back(resolved);
+                        }
+                    }
                 }
             }
         }

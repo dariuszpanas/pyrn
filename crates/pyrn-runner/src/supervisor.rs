@@ -625,6 +625,44 @@ fn plugin_module_is_internal(
     mod_name == root_pkg || mod_name.starts_with(&format!("{root_pkg}."))
 }
 
+fn merge_worker_marker_env_vars(
+    ambient_plugins: Option<&str>,
+    ambient_disable_autoload: Option<&str>,
+    env_override: Option<&BTreeMap<String, String>>,
+) -> (Option<String>, bool) {
+    let lookup_override = |key: &str| -> Option<String> {
+        env_override.and_then(|map| {
+            map.get(key)
+                .or_else(|| map.get(&key.to_ascii_uppercase()))
+                .cloned()
+        })
+    };
+    let mut plugin_entries: Vec<String> = Vec::new();
+    for raw in [
+        ambient_plugins.map(ToOwned::to_owned),
+        lookup_override("PYTEST_PLUGINS"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for entry in raw.split(',') {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && !plugin_entries.iter().any(|e| e == trimmed) {
+                plugin_entries.push(trimmed.to_owned());
+            }
+        }
+    }
+    let pytest_plugins_env = (!plugin_entries.is_empty()).then(|| plugin_entries.join(","));
+
+    // Only treat pytest11 autoload as disabled when the actual inherited ambient worker
+    // environment disables it (and `env_override`, if specifying it, does not re-enable it).
+    let ambient_disabled = ambient_disable_autoload.is_some_and(|v| !v.is_empty());
+    let override_disable = lookup_override("PYTEST_DISABLE_PLUGIN_AUTOLOAD");
+    let disable_autoload =
+        ambient_disabled && override_disable.as_deref().is_none_or(|v| !v.is_empty());
+    (pytest_plugins_env, disable_autoload)
+}
+
 /// Inspect effective worker environment plugin sources (`PYTEST_PLUGINS`,
 /// `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, worker built-in `-p no:*` args, CLI `extra_pytest_args`,
 /// and installed `pytest11` entry points + their helper dependencies) so static `-m`
@@ -635,19 +673,16 @@ pub(crate) fn inspect_worker_marker_env(
     extra_pytest_args: &[String],
     env_override: Option<&BTreeMap<String, String>>,
 ) -> MarkerPrefilterEnv {
-    let lookup_env = |key: &str| -> Option<String> {
-        if let Some(map) = env_override {
-            map.get(key)
-                .or_else(|| map.get(&key.to_ascii_uppercase()))
-                .cloned()
-        } else {
-            std::env::var(key).ok()
-        }
-    };
-
-    let pytest_plugins_env = lookup_env("PYTEST_PLUGINS").filter(|s| !s.trim().is_empty());
-    let disable_autoload =
-        lookup_env("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty());
+    // Spawned workers always inherit the ambient process environment (minus `PYTEST_ADDOPTS`)
+    // rather than applying `env_override`, so conservatively union ambient plugin variables with
+    // any caller-supplied `env_override` entries.
+    let ambient_plugins = std::env::var("PYTEST_PLUGINS").ok();
+    let ambient_disable_autoload = std::env::var("PYTEST_DISABLE_PLUGIN_AUTOLOAD").ok();
+    let (pytest_plugins_env, disable_autoload) = merge_worker_marker_env_vars(
+        ambient_plugins.as_deref(),
+        ambient_disable_autoload.as_deref(),
+        env_override,
+    );
 
     // `WorkerSandbox::apply_env_with_cov_branch` strips `PYTEST_ADDOPTS` and `pyrn_worker.py`
     // explicitly passes `-o addopts=`, so ambient `PYTEST_ADDOPTS` and config-file `addopts`
@@ -684,9 +719,22 @@ pub(crate) fn inspect_worker_marker_env(
         .env_remove("PYTEST_ADDOPTS");
     if let Some(map) = env_override {
         for (k, v) in map {
-            if !k.eq_ignore_ascii_case("PYTEST_ADDOPTS") {
-                cmd.env(k, v);
+            if k.eq_ignore_ascii_case("PYTEST_ADDOPTS")
+                || k.eq_ignore_ascii_case("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+            {
+                continue;
             }
+            if k.eq_ignore_ascii_case("PYTHONPATH") {
+                let mut paths: Vec<PathBuf> = std::env::split_paths(v).collect();
+                if let Some(ambient) = std::env::var_os("PYTHONPATH") {
+                    paths.extend(std::env::split_paths(&ambient));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PYTHONPATH", joined);
+                    continue;
+                }
+            }
+            cmd.env(k, v);
         }
     }
     let Ok(output) = cmd.output() else {
@@ -2507,4 +2555,37 @@ pub(crate) async fn apply_coverage_reports(
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_worker_marker_env_vars;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn marker_env_merge_preserves_ambient_plugins_and_autoload_under_partial_override() {
+        let mut override_only_dsm = BTreeMap::new();
+        override_only_dsm.insert(
+            "DJANGO_SETTINGS_MODULE".to_owned(),
+            "myproj.settings".to_owned(),
+        );
+        let (plugins, disabled) =
+            merge_worker_marker_env_vars(Some("mark_plugin"), None, Some(&override_only_dsm));
+        assert_eq!(plugins.as_deref(), Some("mark_plugin"));
+        assert!(!disabled);
+
+        // Override alone cannot disable pytest11 inspection when ambient workers autoload.
+        let mut override_disable = BTreeMap::new();
+        override_disable.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+        override_disable.insert("PYTEST_PLUGINS".to_owned(), "extra_plugin".to_owned());
+        let (plugins2, disabled2) =
+            merge_worker_marker_env_vars(Some("mark_plugin"), None, Some(&override_disable));
+        assert_eq!(plugins2.as_deref(), Some("mark_plugin,extra_plugin"));
+        assert!(!disabled2);
+
+        // Ambient disable works when override does not re-enable.
+        let (_, disabled3) =
+            merge_worker_marker_env_vars(None, Some("1"), Some(&override_only_dsm));
+        assert!(disabled3);
+    }
 }
