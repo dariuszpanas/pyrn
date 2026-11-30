@@ -1761,4 +1761,51 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j19: serde_json::Value = serde_json::from_slice(&out_nested_ini.stdout).expect("json");
     assert_eq!(j19["receipt"]["tests_failed"], 1, "{j19}");
+
+    // 14. Parent-directory implicit `pytest.ini` above a project root that has no local
+    //     pytest config: pytest walks upward and selects the parent `pytest.ini`, so
+    //     pre-filtering must fail closed and execute `check_from_parent_ini`.
+    let parent_dir = tempfile::tempdir().expect("parent dir");
+    fs::write(
+        parent_dir.path().join("pytest.ini"),
+        "[pytest]\npython_functions = check_*\n",
+    )
+    .unwrap();
+    let child_repo = parent_dir.path().join("child_proj");
+    let child_tests = child_repo.join("tests");
+    fs::create_dir_all(&child_tests).unwrap();
+    fs::write(
+        child_tests.join("test_parent_cfg.py"),
+        "from shared_test_support import selected\n\n@selected\ndef check_from_parent_ini():\n    assert False, 'parent pytest.ini must not drop check_from_parent_ini'\n",
+    )
+    .unwrap();
+    let out_parent_ini = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            child_repo.to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "custom_ini_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with parent-directory pytest.ini");
+    assert_eq!(
+        out_parent_ini.status.code(),
+        Some(1),
+        "parent pytest.ini above project root must fail closed and run check_from_parent_ini: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_parent_ini.stdout),
+        String::from_utf8_lossy(&out_parent_ini.stderr),
+    );
+    let j20: serde_json::Value = serde_json::from_slice(&out_parent_ini.stdout).expect("json");
+    assert_eq!(j20["receipt"]["tests_failed"], 1, "{j20}");
 }

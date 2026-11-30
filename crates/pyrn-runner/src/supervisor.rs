@@ -829,6 +829,42 @@ pub(crate) fn has_unindexed_conftest_or_pytest_config(
         }
     }
 
+    // When `project_root` does not define its own authoritative pytest configuration,
+    // pytest walks ancestor directories above `project_root` to locate an implicit config
+    // file (even with `--rootdir` / `--confcutdir`). Fail closed if any parent config exists.
+    let root_stops_config_search = project_root.join("pytest.ini").is_file()
+        || project_root.join(".pytest.ini").is_file()
+        || project_root.join("pytest.toml").is_file()
+        || project_root.join(".pytest.toml").is_file()
+        || tree
+            .get("pyproject.toml")
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .is_some_and(|raw| raw.contains("[tool.pytest"))
+        || ["tox.ini", "setup.cfg"].iter().any(|cfg| {
+            tree.get(cfg)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .is_some_and(|raw| raw.contains("[pytest]") || raw.contains("[tool:pytest]"))
+        });
+    if !root_stops_config_search {
+        let mut ancestor = project_root.parent();
+        while let Some(dir) = ancestor {
+            for cfg in [
+                "pytest.ini",
+                ".pytest.ini",
+                "pytest.toml",
+                ".pytest.toml",
+                "pyproject.toml",
+                "tox.ini",
+                "setup.cfg",
+            ] {
+                if dir.join(cfg).is_file() {
+                    return true;
+                }
+            }
+            ancestor = dir.parent();
+        }
+    }
+
     let mut checked_dirs: HashSet<String> = HashSet::new();
     checked_dirs.insert(String::new());
     checked_dirs.insert("tests".to_owned());
