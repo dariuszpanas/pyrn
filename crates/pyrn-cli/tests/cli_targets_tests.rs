@@ -1367,4 +1367,54 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j10: serde_json::Value = serde_json::from_slice(&out_r6.stdout).expect("json");
     assert_eq!(j10["receipt"]["tests_failed"], 3, "{j10}");
+
+    // 8. Dynamically imported marker carriers (`importlib.import_module` and `__import__`)
+    //    with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`.
+    fs::remove_file(tests_dir.join("test_imported_fx.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_imported_autouse_fx.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_aliased_pt_fx.py")).unwrap();
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import pytest\nselected = pytest.mark.r7_selected\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_dyn_importlib.py"),
+        "from importlib import import_module\n\nselected = import_module('shared_test_support').selected\n\n@selected\ndef test_from_import_module():\n    assert False, 'import_module carrier must run'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_dyn_dunder.py"),
+        "selected = __import__('shared_test_support').selected\n\n@selected\ndef test_from_dunder_import():\n    assert False, '__import__ carrier must run'\n",
+    )
+    .unwrap();
+    let out_r7 = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r7_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with dynamically imported marker carriers");
+    assert_eq!(
+        out_r7.status.code(),
+        Some(1),
+        "dynamically imported marker carriers must execute and fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_r7.stdout),
+        String::from_utf8_lossy(&out_r7.stderr),
+    );
+    let j11: serde_json::Value = serde_json::from_slice(&out_r7.stdout).expect("json");
+    assert_eq!(j11["receipt"]["tests_failed"], 2, "{j11}");
 }

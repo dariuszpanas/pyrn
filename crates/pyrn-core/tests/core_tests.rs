@@ -2476,4 +2476,33 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "tests/test_aliased_fixture_from.py".to_owned(),
         ])
     );
+
+    // 15. Dynamically imported marker carriers (`importlib.import_module`, `__import__`)
+    //     are conservatively retained (and fail closed globally if used in `conftest.py`).
+    let mut dyn_imp_tree = tree.clone();
+    dyn_imp_tree.insert(
+        "tests/test_importlib_carrier.py",
+        b"from importlib import import_module\n\nselected = import_module('shared_support').selected\n\n@selected\ndef test_one():\n    assert True\n"
+            .to_vec(),
+    );
+    dyn_imp_tree.insert(
+        "tests/test_dunder_import_carrier.py",
+        b"selected = __import__('shared_support').selected\n\n@selected\ndef test_two():\n    assert True\n"
+            .to_vec(),
+    );
+    let dyn_imp_cands = vec![
+        "tests/test_importlib_carrier.py".to_owned(),
+        "tests/test_dunder_import_carrier.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let dyn_imp_graph = DependencyGraph::build(&dyn_imp_tree, None, GraphConfig::default());
+    assert_eq!(
+        dyn_imp_graph
+            .prefilter_files_for_marker_expr(&dyn_imp_tree, &dyn_imp_cands, "selected", &[])
+            .expect("dynamically imported carriers must be retained while plain unit drops"),
+        BTreeSet::from([
+            "tests/test_importlib_carrier.py".to_owned(),
+            "tests/test_dunder_import_carrier.py".to_owned(),
+        ])
+    );
 }

@@ -655,7 +655,6 @@ const STDLIB_NON_MARKER_ROOTS: &[&str] = &[
     "bdb",
     "binascii",
     "bisect",
-    "builtins",
     "bz2",
     "cProfile",
     "calendar",
@@ -741,7 +740,6 @@ const STDLIB_NON_MARKER_ROOTS: &[&str] = &[
     "pdb",
     "pickle",
     "pipes",
-    "pkgutil",
     "platform",
     "plistlib",
     "poplib",
@@ -828,8 +826,10 @@ const STDLIB_NON_MARKER_ROOTS: &[&str] = &[
 /// framework (`django`, `ray`, `typing_extensions`) that never attaches pytest markers.
 #[must_use]
 pub fn is_known_non_marker_external_carrier(module: &str, symbol: Option<&str>) -> bool {
-    let _ = symbol;
     if module.starts_with('.') {
+        return false;
+    }
+    if module == "django.utils.module_loading" || symbol == Some("import_string") {
         return false;
     }
     let root = module.split('.').next().unwrap_or(module);

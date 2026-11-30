@@ -241,6 +241,9 @@ impl ParsedPyFile {
 
         let mut refs: BTreeSet<(String, Option<String>)> = BTreeSet::new();
         while let Some(name) = queue.pop_front() {
+            if name == "__import__" {
+                refs.insert(("builtins".to_owned(), Some("__import__".to_owned())));
+            }
             if let Some(entries) = self.tracked_import_bindings.get(&name) {
                 for entry in entries {
                     refs.insert(entry.clone());
@@ -592,10 +595,6 @@ pub fn parse_python_file(
         t.taint_reasons.sort();
     }
 
-    let is_tracked_ref_module = |mod_name: &str| -> bool {
-        !is_pure_stdlib_module(mod_name) && mod_name != "pytest" && !mod_name.starts_with("_pytest")
-    };
-
     // Expand `test_carrier_roots` (including fixture decorators such as
     // `@pytest.fixture(params=CASES)`, test/fixture parameter names, `@pytest.mark.usefixtures`,
     // and unreferenced top-level imports such as imported autouse fixtures) transitively through
@@ -629,6 +628,20 @@ pub fn parse_python_file(
             carrier_name_queue.push_back(bound.clone());
         }
     }
+    // Also seed any dynamic-import helper (`__import__`, `importlib`, `runpy`, `pkgutil`,
+    // `builtins`, `django.utils.module_loading`) invoked in top-level module preamble (which
+    // executes at collection time), without tainting runtime function bodies in production code.
+    for pname in &preamble_referenced_names {
+        let is_dyn_import_name = pname == "__import__"
+            || ctx.imported_bindings.get(pname).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(m, sym)| is_dynamic_import_module(m, sym.as_deref()))
+            });
+        if is_dyn_import_name && expanded_test_carrier_names.insert(pname.clone()) {
+            carrier_name_queue.push_back(pname.clone());
+        }
+    }
     while let Some(name) = carrier_name_queue.pop_front() {
         if let Some(def) = symbols.get(&name) {
             for r in &def.referenced_names {
@@ -648,6 +661,9 @@ pub fn parse_python_file(
 
     let mut test_carrier_refs_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
     for root in &expanded_test_carrier_names {
+        if root == "__import__" {
+            test_carrier_refs_set.insert(("builtins".to_owned(), Some("__import__".to_owned())));
+        }
         if let Some(entries) = ctx.imported_bindings.get(root) {
             for (mod_name, sym_opt) in entries {
                 if is_tracked_ref_module(mod_name) {
@@ -715,6 +731,9 @@ pub fn parse_python_file(
     }
     let mut hook_external_refs_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
     for name in &hook_ref_names {
+        if name == "__import__" {
+            hook_external_refs_set.insert(("builtins".to_owned(), Some("__import__".to_owned())));
+        }
         if let Some(entries) = ctx.imported_bindings.get(name) {
             for (mod_name, sym_opt) in entries {
                 if is_tracked_ref_module(mod_name) {
@@ -776,6 +795,9 @@ pub fn parse_python_file(
     let mut tracked_import_bindings: BTreeMap<String, Vec<(String, Option<String>)>> =
         BTreeMap::new();
     let mut all_external_imports_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    if all_symbol_refs.contains("__import__") || preamble_referenced_names.contains("__import__") {
+        all_external_imports_set.insert(("builtins".to_owned(), Some("__import__".to_owned())));
+    }
     for (bound, entries) in &ctx.imported_bindings {
         let mut tracked_for_bound: Vec<(String, Option<String>)> = Vec::new();
         for (mod_name, sym_opt) in entries {
@@ -4201,13 +4223,30 @@ fn is_literal_string_or_seq(expr: &Expr) -> bool {
     }
 }
 
+fn is_tracked_ref_module(mod_name: &str) -> bool {
+    if mod_name == "pytest" || mod_name.starts_with("_pytest") {
+        return false;
+    }
+    let root = mod_name.split('.').next().unwrap_or(mod_name);
+    if matches!(root, "importlib" | "runpy" | "pkgutil" | "builtins") {
+        return true;
+    }
+    !is_pure_stdlib_module(mod_name)
+}
+
+fn is_dynamic_import_module(mod_name: &str, sym: Option<&str>) -> bool {
+    let root = mod_name.split('.').next().unwrap_or(mod_name);
+    if matches!(root, "importlib" | "runpy" | "pkgutil" | "builtins") {
+        return true;
+    }
+    mod_name == "django.utils.module_loading"
+        || sym.is_some_and(|s| s == "import_string" || s == "import_module")
+}
+
 fn collect_tracked_import_ref(imp: &ImportRef, out: &mut BTreeSet<(String, Option<String>)>) {
-    let is_tracked = |mod_name: &str| -> bool {
-        !is_pure_stdlib_module(mod_name) && mod_name != "pytest" && !mod_name.starts_with("_pytest")
-    };
     if imp.is_whole_module {
         for mod_name in &imp.names {
-            if is_tracked(mod_name) {
+            if is_tracked_ref_module(mod_name) {
                 out.insert((mod_name.clone(), None));
             }
         }
@@ -4223,7 +4262,7 @@ fn collect_tracked_import_ref(imp: &ImportRef, out: &mut BTreeSet<(String, Optio
         } else {
             return;
         };
-        if is_tracked(&mod_key) {
+        if is_tracked_ref_module(&mod_key) {
             for name in &imp.names {
                 if name == "*" {
                     out.insert((mod_key.clone(), None));
