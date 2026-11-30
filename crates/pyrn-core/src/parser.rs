@@ -1832,10 +1832,8 @@ impl ExtractCtx<'_> {
                         }
                     }
                 }
-                if matches!(
-                    mod_name,
-                    "pytest" | "_pytest.mark" | "_pytest.mark.structures" | "_pytest.fixtures"
-                ) {
+                if mod_name == "pytest" || mod_name == "_pytest" || mod_name.starts_with("_pytest.")
+                {
                     self.imports_pytest = true;
                     for alias in &imp.names {
                         let name = alias.name.as_str();
@@ -1845,7 +1843,7 @@ impl ExtractCtx<'_> {
                             .map(|s| s.to_string())
                             .unwrap_or_else(|| name.to_owned());
                         match name {
-                            "*" => {
+                            "*" | "importorskip" | "register_fixture" => {
                                 self.uses_dynamic_markers = true;
                             }
                             "mark" | "MARK_GEN" => {
@@ -3098,6 +3096,22 @@ impl ExtractCtx<'_> {
                 {
                     self.uses_dynamic_markers = true;
                 }
+                if callee == "importorskip"
+                    || callee.ends_with(".importorskip")
+                    || callee == "register_fixture"
+                    || callee.ends_with(".register_fixture")
+                {
+                    self.uses_dynamic_markers = true;
+                }
+                if (callee == "hookimpl" || callee.ends_with(".hookimpl"))
+                    && call
+                        .keywords
+                        .iter()
+                        .any(|k| k.arg.is_none() || k.arg.as_deref() == Some("specname"))
+                {
+                    self.has_pytest_hook = true;
+                    self.uses_dynamic_markers = true;
+                }
                 if callee == "tag" || callee.ends_with(".tag") {
                     let mut all_literal_strs = !call.args.is_empty() && call.keywords.is_empty();
                     for arg in &call.args {
@@ -3198,6 +3212,8 @@ impl ExtractCtx<'_> {
                             | "MarkDecorator"
                             | "MarkGenerator"
                             | "store_mark"
+                            | "importorskip"
+                            | "register_fixture"
                             | "__dict__"
                             | "__getattribute__"
                     ) {
@@ -3530,6 +3546,22 @@ impl ExtractCtx<'_> {
                 {
                     self.uses_dynamic_markers = true;
                 }
+                if callee == "importorskip"
+                    || callee.ends_with(".importorskip")
+                    || callee == "register_fixture"
+                    || callee.ends_with(".register_fixture")
+                {
+                    self.uses_dynamic_markers = true;
+                }
+                if (callee == "hookimpl" || callee.ends_with(".hookimpl"))
+                    && call
+                        .keywords
+                        .iter()
+                        .any(|k| k.arg.is_none() || k.arg.as_deref() == Some("specname"))
+                {
+                    self.has_pytest_hook = true;
+                    self.uses_dynamic_markers = true;
+                }
                 if callee == "tag" || callee.ends_with(".tag") {
                     let mut all_literal_strs = !call.args.is_empty() && call.keywords.is_empty();
                     for arg in &call.args {
@@ -3578,6 +3610,8 @@ impl ExtractCtx<'_> {
                             | "MarkDecorator"
                             | "MarkGenerator"
                             | "store_mark"
+                            | "importorskip"
+                            | "register_fixture"
                             | "__dict__"
                             | "__getattribute__"
                     ) {

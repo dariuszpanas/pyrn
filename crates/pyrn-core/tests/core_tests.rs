@@ -2810,12 +2810,24 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
         b"import sys\n\n@sys.modules['pytest'].mark.selected\ndef test_sm():\n    assert False\n"
             .to_vec(),
     );
+    refl_tree.insert(
+        "tests/test_importorskip.py",
+        b"import pytest\n\nsupport = pytest.importorskip('shared_support')\n\n@support.selected\ndef test_ios():\n    assert False\n"
+            .to_vec(),
+    );
+    refl_tree.insert(
+        "tests/test_hookimpl_specname.py",
+        b"import pytest\n\n@pytest.hookimpl(specname='pytest_collection_modifyitems')\ndef custom_hook(items):\n    pass\n\ndef test_hs():\n    assert False\n"
+            .to_vec(),
+    );
     let refl_cands = vec![
         "tests/test_normal_pytest.py".to_owned(),
         "tests/test_getattr_mark.py".to_owned(),
         "tests/test_alias_rebind.py".to_owned(),
         "tests/test_dunder_dict.py".to_owned(),
         "tests/test_sys_modules.py".to_owned(),
+        "tests/test_importorskip.py".to_owned(),
+        "tests/test_hookimpl_specname.py".to_owned(),
     ];
     let refl_graph = DependencyGraph::build(&refl_tree, None, GraphConfig::default());
     assert_eq!(
@@ -2829,6 +2841,8 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "tests/test_alias_rebind.py".to_owned(),
             "tests/test_dunder_dict.py".to_owned(),
             "tests/test_sys_modules.py".to_owned(),
+            "tests/test_importorskip.py".to_owned(),
+            "tests/test_hookimpl_specname.py".to_owned(),
         ])
     );
 }

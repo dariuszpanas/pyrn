@@ -2076,4 +2076,48 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j26: serde_json::Value = serde_json::from_slice(&out_ml_ini.stdout).expect("json");
     assert_eq!(j26["receipt"]["tests_failed"], 1, "{j26}");
+
+    // 18. `support = pytest.importorskip("shared_test_support")` + `@support.selected` must
+    //     retain and execute the marked failing test even when another file is retained.
+    fs::remove_file(repo.path().join("pytest.ini")).unwrap();
+    fs::remove_file(tests_dir.join("test_ml_ini.py")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_importorskip_carrier.py"),
+        "import pytest\n\nsupport = pytest.importorskip('shared_test_support')\n\n@support.selected\ndef test_importorskip_failure():\n    assert False, 'pytest.importorskip carrier must not be dropped'\n",
+    )
+    .unwrap();
+    let out_ios = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r15_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with pytest.importorskip carrier");
+    assert_eq!(
+        out_ios.status.code(),
+        Some(1),
+        "pytest.importorskip carrier must run and fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ios.stdout),
+        String::from_utf8_lossy(&out_ios.stderr),
+    );
+    let j27: serde_json::Value = serde_json::from_slice(&out_ios.stdout).expect("json");
+    assert_eq!(j27["receipt"]["tests_failed"], 1, "{j27}");
 }
