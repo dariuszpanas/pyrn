@@ -2029,6 +2029,11 @@ impl ExtractCtx<'_> {
                 }
             }
         }
+        for kw in &c.keywords {
+            extract_markers_from_expr(&kw.value, &mut class_markers);
+            record_carrier_root_expr(&kw.value, &mut self.decorator_or_base_roots);
+            self.visit_expr(&kw.value, &mut Vec::new());
+        }
         if is_django_testcase {
             self.uses_django_db_module = true;
         }
@@ -2040,6 +2045,9 @@ impl ExtractCtx<'_> {
             }
             for base in &c.bases {
                 record_carrier_root_expr(base, &mut self.test_carrier_roots);
+            }
+            for kw in &c.keywords {
+                record_carrier_root_expr(&kw.value, &mut self.test_carrier_roots);
             }
         }
 
@@ -2348,6 +2356,13 @@ impl ExtractCtx<'_> {
                     }
                     self.visit_expr(b, taints);
                 }
+                for kw in &c.keywords {
+                    record_carrier_root_expr(&kw.value, &mut self.decorator_or_base_roots);
+                    if is_collectable {
+                        record_carrier_root_expr(&kw.value, &mut self.test_carrier_roots);
+                    }
+                    self.visit_expr(&kw.value, taints);
+                }
                 for s in &c.body {
                     self.visit_stmt_deep(
                         s,
@@ -2461,6 +2476,10 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::For(f) => {
+                if is_pytestmark_target(&f.target) {
+                    self.uses_dynamic_markers = true;
+                }
+                self.visit_expr(&f.target, taints);
                 self.visit_expr(&f.iter, taints);
                 for s in &f.body {
                     self.visit_stmt_deep(
@@ -2484,6 +2503,10 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::AsyncFor(f) => {
+                if is_pytestmark_target(&f.target) {
+                    self.uses_dynamic_markers = true;
+                }
+                self.visit_expr(&f.target, taints);
                 self.visit_expr(&f.iter, taints);
                 for s in &f.body {
                     self.visit_stmt_deep(
@@ -2567,6 +2590,12 @@ impl ExtractCtx<'_> {
             Stmt::With(w) => {
                 for item in &w.items {
                     self.visit_expr(&item.context_expr, taints);
+                    if let Some(ov) = &item.optional_vars {
+                        if is_pytestmark_target(ov) {
+                            self.uses_dynamic_markers = true;
+                        }
+                        self.visit_expr(ov, taints);
+                    }
                 }
                 for s in &w.body {
                     self.visit_stmt_deep(
@@ -2582,6 +2611,12 @@ impl ExtractCtx<'_> {
             Stmt::AsyncWith(w) => {
                 for item in &w.items {
                     self.visit_expr(&item.context_expr, taints);
+                    if let Some(ov) = &item.optional_vars {
+                        if is_pytestmark_target(ov) {
+                            self.uses_dynamic_markers = true;
+                        }
+                        self.visit_expr(ov, taints);
+                    }
                 }
                 for s in &w.body {
                     self.visit_stmt_deep(
@@ -2607,6 +2642,9 @@ impl ExtractCtx<'_> {
                 }
                 for h in &t.handlers {
                     let ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ty) = &eh.type_ {
+                        self.visit_expr(ty, taints);
+                    }
                     for s in &eh.body {
                         self.visit_stmt_deep(
                             s,
@@ -2652,6 +2690,9 @@ impl ExtractCtx<'_> {
                 }
                 for h in &t.handlers {
                     let ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ty) = &eh.type_ {
+                        self.visit_expr(ty, taints);
+                    }
                     for s in &eh.body {
                         self.visit_stmt_deep(
                             s,
@@ -3076,6 +3117,23 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::NamedExpr(n) => {
+                if is_pytestmark_target(&n.target) {
+                    let mut marks = Vec::new();
+                    extract_markers_from_expr(&n.value, &mut marks);
+                    self.static_markers.extend(marks);
+                    collect_expr_name_refs(&n.value, &mut self.test_carrier_roots);
+                    collect_expr_name_refs(&n.value, &mut self.decorator_or_base_roots);
+                }
+                if let Expr::Name(tgt) = n.target.as_ref() {
+                    let rhs_entry = self
+                        .local_assign_rhs_refs
+                        .entry(tgt.id.to_string())
+                        .or_default();
+                    collect_expr_name_refs(&n.value, rhs_entry);
+                    if is_collectable_test_binding(tgt.id.as_str(), self.config) {
+                        self.test_carrier_roots.insert(tgt.id.to_string());
+                    }
+                }
                 self.visit_expr(&n.target, taints);
                 self.visit_expr(&n.value, taints);
             }

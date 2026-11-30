@@ -2505,4 +2505,40 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "tests/test_dunder_import_carrier.py".to_owned(),
         ])
     );
+
+    // 16. Class keyword arguments (`class TestGroup(MarkerBase, marker=pytest.mark.selected)`
+    //     and nested classes / external metaclass keywords) extract markers and carriers.
+    let mut cls_kw_tree = tree.clone();
+    cls_kw_tree.insert(
+        "tests/test_class_kw_static.py",
+        b"import pytest\n\nclass MarkerBase:\n    def __init_subclass__(cls, marker=None, **kwargs):\n        super().__init_subclass__(**kwargs)\n        if marker is not None:\n            cls.pytestmark = marker\n\nclass TestGroup(MarkerBase, marker=pytest.mark.selected):\n    def test_one(self):\n        assert True\n"
+            .to_vec(),
+    );
+    cls_kw_tree.insert(
+        "tests/test_nested_class_kw.py",
+        b"import pytest\n\nclass MarkerBase:\n    def __init_subclass__(cls, marker=None, **kwargs):\n        super().__init_subclass__(**kwargs)\n        if marker is not None:\n            cls.pytestmark = marker\n\nclass TestOuter:\n    class TestInner(MarkerBase, marker=pytest.mark.selected):\n        def test_two(self):\n            assert True\n"
+            .to_vec(),
+    );
+    cls_kw_tree.insert(
+        "tests/test_class_kw_ext.py",
+        b"from shared_support import ExtMeta\n\nclass TestMetaGroup(metaclass=ExtMeta):\n    def test_three(self):\n        assert True\n"
+            .to_vec(),
+    );
+    let cls_kw_cands = vec![
+        "tests/test_class_kw_static.py".to_owned(),
+        "tests/test_nested_class_kw.py".to_owned(),
+        "tests/test_class_kw_ext.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let cls_kw_graph = DependencyGraph::build(&cls_kw_tree, None, GraphConfig::default());
+    assert_eq!(
+        cls_kw_graph
+            .prefilter_files_for_marker_expr(&cls_kw_tree, &cls_kw_cands, "selected", &[])
+            .expect("class keyword markers and external metaclass keywords must be retained"),
+        BTreeSet::from([
+            "tests/test_class_kw_static.py".to_owned(),
+            "tests/test_nested_class_kw.py".to_owned(),
+            "tests/test_class_kw_ext.py".to_owned(),
+        ])
+    );
 }

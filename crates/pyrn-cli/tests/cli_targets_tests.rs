@@ -1417,4 +1417,42 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j11: serde_json::Value = serde_json::from_slice(&out_r7.stdout).expect("json");
     assert_eq!(j11["receipt"]["tests_failed"], 2, "{j11}");
+
+    // 9. Class keyword arguments (`class TestGroup(MarkerBase, marker=pytest.mark.r8_selected)`
+    //    and nested class keyword arguments) via `__init_subclass__`.
+    fs::remove_file(tests_dir.join("test_dyn_importlib.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_dyn_dunder.py")).unwrap();
+    fs::write(
+        tests_dir.join("test_class_kw.py"),
+        "import pytest\n\nclass MarkerBase:\n    def __init_subclass__(cls, marker=None, **kwargs):\n        super().__init_subclass__(**kwargs)\n        if marker is not None:\n            cls.pytestmark = marker\n\nclass TestGroup(MarkerBase, marker=pytest.mark.r8_selected):\n    def test_top_kw(self):\n        assert False, 'class keyword marker must run'\n\nclass TestOuter:\n    class TestInner(MarkerBase, marker=pytest.mark.r8_selected):\n        def test_nested_kw(self):\n            assert False, 'nested class keyword marker must run'\n",
+    )
+    .unwrap();
+    let out_r8 = Command::new(bin)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r8_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with class keyword markers");
+    assert_eq!(
+        out_r8.status.code(),
+        Some(1),
+        "class keyword markers must execute and fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_r8.stdout),
+        String::from_utf8_lossy(&out_r8.stderr),
+    );
+    let j12: serde_json::Value = serde_json::from_slice(&out_r8.stdout).expect("json");
+    assert_eq!(j12["receipt"]["tests_failed"], 2, "{j12}");
 }
