@@ -1800,6 +1800,22 @@ fn compute_collection_env_fingerprint(
         h.update(b"\0");
     }
 
+    h.update(b"\0pure_hooks=");
+    let mut pure_hooks: Vec<&str> = graph
+        .config
+        .project
+        .pure_collection_hooks
+        .iter()
+        .map(String::as_str)
+        .collect();
+    pure_hooks.sort_unstable();
+    pure_hooks.dedup();
+    h.update(&(pure_hooks.len() as u32).to_le_bytes());
+    for hook in pure_hooks {
+        h.update(hook.as_bytes());
+        h.update(b"\0");
+    }
+
     // Explicit config files (`run_cfg.config_file` + any `-c` / `--config-file` in extra args)
     // and explicit `-p <plugin>` modules.
     let (mut explicit_configs, mut explicit_plugins) =

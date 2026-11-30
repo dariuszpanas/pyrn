@@ -2390,7 +2390,7 @@ class _WorkerPlugin:
         self.collection_errors: list[str] = []
         self.skipped_files: set[str] = set()
         self.file_collect_caps: dict[str, _CollectCapture] = {}
-        self._active_file_stack: list[tuple[str, _CollectCapture]] = []
+        self._active_file_stack: list[tuple[str, _CollectCapture, Any]] = []
         self._known_plugin_ids: set[int] = set()
         self.dynamic_plugin_registered: bool = False
 
@@ -2444,7 +2444,7 @@ class _WorkerPlugin:
             rel = _normalize_repo_rel(cpath, self._tracer.root_str, self._tracer.root_lower)
             if rel:
                 cap = self.file_collect_caps.setdefault(rel, _CollectCapture())
-                self._active_file_stack.append((rel, cap))
+                self._active_file_stack.append((rel, cap, collector))
                 if self._tracer.collect_cap is not None:
                     self._tracer.file_collect_cap = cap
 
@@ -2459,9 +2459,15 @@ class _WorkerPlugin:
                 self.skipped_files.add(self._active_file_stack[-1][0])
         if self._active_file_stack:
             nid = getattr(report, "nodeid", "").replace("\\", "/")
-            top_rel, top_cap = self._active_file_stack[-1]
+            top_rel, top_cap, top_collector = self._active_file_stack[-1]
             if nid == top_rel:
-                if self.check_dynamic_plugins():
+                mod_obj = getattr(top_collector, "_obj", None)
+                has_mod_hook = False
+                if _is_module_object(mod_obj):
+                    m_dict = object.__getattribute__(mod_obj, "__dict__")
+                    if isinstance(m_dict, dict):
+                        has_mod_hook = any(h in m_dict for h in _PYTEST_COLLECTION_HOOK_NAMES)
+                if self.check_dynamic_plugins() or has_mod_hook:
                     top_cap.tainted = True
                     if self._tracer.collect_cap is not None:
                         self._tracer.collect_cap.tainted = True
@@ -2512,8 +2518,92 @@ _SESSION_BOOKKEEPING_KEYS = frozenset(
 )
 
 
+_PYTEST_COLLECTION_HOOK_NAMES = (
+    "pytest_collection",
+    "pytest_collection_modifyitems",
+    "pytest_collection_finish",
+    "pytest_generate_tests",
+    "pytest_collect_directory",
+    "pytest_collect_file",
+    "pytest_pycollect_makemodule",
+    "pytest_pycollect_makeitem",
+    "pytest_itemcollected",
+    "pytest_make_collect_report",
+    "pytest_ignore_collect",
+    "pytest_collectstart",
+    "pytest_collectreport",
+    "pytest_deselected",
+)
+_TRUSTED_CORE_COLLECTION_PKGS = frozenset({"_pytest", "pytest", "pluggy", "pytest_django"})
+
+
+def _resolve_hookimpl_module_and_file(impl: Any) -> tuple[str, str | None]:
+    """Return `(module_name, module_file)` for a pluggy HookImpl."""
+    fn = getattr(impl, "function", None)
+    fn_mod_name = getattr(fn, "__module__", "") or ""
+    mod = sys.modules.get(fn_mod_name) if fn_mod_name else None
+    if not _is_module_object(mod):
+        plugin = getattr(impl, "plugin", None)
+        if _is_module_object(plugin):
+            mod = plugin
+        elif plugin is not None:
+            mod = sys.modules.get(type(plugin).__module__)
+    if _is_module_object(mod):
+        m_dict = object.__getattribute__(mod, "__dict__")
+        if isinstance(m_dict, dict):
+            m_name = m_dict.get("__name__", fn_mod_name)
+            m_file = m_dict.get("__file__")
+            return (
+                str(m_name) if m_name else fn_mod_name,
+                m_file if isinstance(m_file, str) and m_file else None,
+            )
+    return fn_mod_name, None
+
+
+def _is_trusted_core_collection_impl(impl: Any, tracer: _WorkerTracer, worker_plugin: Any) -> bool:
+    """Return True iff `impl` belongs to `_WorkerPlugin` or verified core pytest/pytest-django."""
+    if getattr(impl, "plugin", None) is worker_plugin:
+        return True
+    _, mod_file = _resolve_hookimpl_module_and_file(impl)
+    if not mod_file:
+        return False
+    abs_p = os.path.abspath(mod_file)
+    norm = abs_p.lower() if sys.platform == "win32" else abs_p
+    info = _site_package_top_name_and_prefix(norm, tracer.site_packages_prefixes)
+    return info is not None and info[0] in _TRUSTED_CORE_COLLECTION_PKGS
+
+
+def _has_unverified_collection_hooks(
+    py_config: Any,
+    tracer: _WorkerTracer,
+    worker_plugin: Any,
+    pure_collection_hooks: frozenset[str],
+) -> bool:
+    """Return True iff any non-core collection/item-generation hook is not explicitly allowlisted."""
+    pm = py_config.pluginmanager
+    for hook_name in _PYTEST_COLLECTION_HOOK_NAMES:
+        hook = getattr(pm.hook, hook_name, None)
+        if hook is None:
+            continue
+        for impl in hook.get_hookimpls():
+            if _is_trusted_core_collection_impl(impl, tracer, worker_plugin):
+                continue
+            mod_name, mod_file = _resolve_hookimpl_module_and_file(impl)
+            mod_rel = (
+                _normalize_repo_rel(mod_file, tracer.root_str, tracer.root_lower)
+                if mod_file
+                else None
+            )
+            if mod_name in pure_collection_hooks or (
+                mod_rel is not None and mod_rel in pure_collection_hooks
+            ):
+                continue
+            return True
+    return False
+
+
 def _discover_collection_hook_targets(
-    py_config: Any, tracer: _WorkerTracer
+    py_config: Any, tracer: _WorkerTracer, worker_plugin: Any
 ) -> tuple[list[Any], list[Any]]:
     """Return `(targets, hook_fns)` for non-core plugins implementing collection hooks."""
     targets: list[Any] = []
@@ -2521,26 +2611,15 @@ def _discover_collection_hook_targets(
     seen_ids: set[int] = set()
     seen_fn_ids: set[int] = set()
     pm = py_config.pluginmanager
-    for hook_name in ("pytest_collection_modifyitems", "pytest_collection_finish", "pytest_collection"):
+    for hook_name in _PYTEST_COLLECTION_HOOK_NAMES:
         hook = getattr(pm.hook, hook_name, None)
         if hook is None:
             continue
         for impl in hook.get_hookimpls():
             plugin = getattr(impl, "plugin", None)
-            if plugin is None:
+            if plugin is None or _is_trusted_core_collection_impl(impl, tracer, worker_plugin):
                 continue
             fn = getattr(impl, "function", None)
-            fn_mod_name = getattr(fn, "__module__", "") or ""
-            if (
-                fn_mod_name.startswith("_pytest.")
-                or fn_mod_name == "_pytest"
-                or fn_mod_name.startswith("pluggy.")
-                or fn_mod_name == "pluggy"
-                or fn_mod_name.startswith("pytest_django.")
-                or fn_mod_name == "pytest_django"
-                or fn_mod_name == "__main__"
-            ):
-                continue
             if fn is not None and id(fn) not in seen_fn_ids:
                 seen_fn_ids.add(id(fn))
                 hook_fns.append(fn)
@@ -3388,6 +3467,11 @@ def main() -> int:
     sqlite_template_path: str = cfg.get("sqlite_template_path") or ""
     extra_pytest_args: list[str] = list(cfg.get("extra_pytest_args") or [])
     pure_autouse_guards: frozenset[str] = frozenset(cfg.get("pure_autouse_guards") or ())
+    pure_collection_hooks: frozenset[str] = frozenset(
+        str(entry).strip().replace("\\", "/")
+        for entry in (cfg.get("pure_collection_hooks") or ())
+        if isinstance(entry, str) and entry.strip()
+    )
     raw_tainted_markers = cfg.get("tainted_markers")
     tainted_markers: frozenset[str] = (
         frozenset(m.strip() for m in raw_tainted_markers if isinstance(m, str) and m.strip())
@@ -3523,8 +3607,11 @@ def main() -> int:
         if p_dep is not None:
             bootstrap_cap.merge_from(p_dep)
 
-    collection_hook_targets = _discover_collection_hook_targets(py_config, tracer)
+    collection_hook_targets = _discover_collection_hook_targets(py_config, tracer, worker_plugin)
     known_conftest_count = len(getattr(py_config.pluginmanager, "_conftest_plugins", ()) or ())
+    worker_has_unverified_collection_hooks = _has_unverified_collection_hooks(
+        py_config, tracer, worker_plugin, pure_collection_hooks
+    )
     worker_collection_state_mutated = False
 
     keepalive_sentinel = _make_keepalive_item(session)
@@ -3675,10 +3762,13 @@ def main() -> int:
             for raw_p, norm_p in zip(paths, norm_unit_paths):
                 _prepare_fixturemanager_for_unit(session, py_config)
                 prev_hook_targets = collection_hook_targets
-                has_hook_targets = bool(prev_hook_targets[0] or prev_hook_targets[1])
                 hook_state_before = (
                     _snapshot_collection_hook_state(prev_hook_targets, py_config, session)
-                    if (trace_enabled and has_hook_targets and not worker_collection_state_mutated)
+                    if (
+                        trace_enabled
+                        and not worker_has_unverified_collection_hooks
+                        and not worker_collection_state_mutated
+                    )
                     else None
                 )
                 if trace_enabled:
@@ -3706,7 +3796,13 @@ def main() -> int:
                 )
                 if cur_conftest_count != known_conftest_count:
                     known_conftest_count = cur_conftest_count
-                    collection_hook_targets = _discover_collection_hook_targets(py_config, tracer)
+                    collection_hook_targets = _discover_collection_hook_targets(
+                        py_config, tracer, worker_plugin
+                    )
+                    if not worker_has_unverified_collection_hooks and _has_unverified_collection_hooks(
+                        py_config, tracer, worker_plugin, pure_collection_hooks
+                    ):
+                        worker_has_unverified_collection_hooks = True
                 if file_collect_cap is not None:
                     per_file_collect_caps[norm_p] = file_collect_cap
                 if collect_error or worker_plugin.collection_errors:
@@ -3746,6 +3842,7 @@ def main() -> int:
                 and _WORKER_HAS_STABLE_HASH_SEED
                 and not worker_had_untraced_collection
                 and not worker_plugin.dynamic_plugin_registered
+                and not worker_has_unverified_collection_hooks
                 and not worker_collection_state_mutated
                 and not bootstrap_cap.tainted
                 and explicit_nodeids is None

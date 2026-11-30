@@ -2850,4 +2850,256 @@ fn cli_empty_collection_cache_round5_soundness_and_security_guards() {
             "mutable hook default argument mutation must block empty caching so Run 2 fails: {r2:?}"
         );
     }
+
+    // Case 9: Security — custom `conftest.py::pytest_collection_modifyitems` storing opaque
+    // cross-file state in `builtins` or another module fails closed by default.
+    {
+        let repo = tempfile::tempdir().expect("temp repo opaque builtins hook");
+        let cache = tempfile::tempdir().expect("temp cache opaque builtins hook");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import builtins, pytest\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    for it in items:\n",
+                "        if it.name == 'test_gate':\n",
+                "            builtins._pyrn_test_gate_seen = True\n",
+                "    if not getattr(builtins, '_pyrn_test_gate_seen', False):\n",
+                "        for it in items:\n",
+                "            if it.name == 'test_opaque_boom':\n",
+                "                it.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a_gate.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_gate():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_z_sibling.py"),
+            "def test_opaque_boom():\n    assert False, 'opaque builtins state hid failure'\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "--role",
+            "verify",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("opaque builtins run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        // Edit gate so it no longer triggers `_pyrn_test_gate_seen`, leaving test_z_sibling unchanged.
+        fs::write(
+            tests_dir.join("test_a_gate.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_renamed():\n    assert True\n",
+        )
+        .unwrap();
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("opaque builtins run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "unverified custom collection hook mutating builtins must fail closed so Run 2 fails: {r2:?}"
+        );
+    }
+
+    // Case 10: `conftest.py::pytest_generate_tests` mutating global state fails closed by default.
+    {
+        let repo = tempfile::tempdir().expect("temp repo generate_tests");
+        let cache = tempfile::tempdir().expect("temp cache generate_tests");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "USED = False\n\n",
+                "def pytest_generate_tests(metafunc):\n",
+                "    global USED\n",
+                "    if 'val' in metafunc.fixturenames:\n",
+                "        marks = [pytest.mark.selected] if not USED else []\n",
+                "        USED = True\n",
+                "        metafunc.parametrize('val', [pytest.param(1, marks=marks)])\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a_first.py"),
+            "def test_first(val):\n    assert val == 1\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_b_second.py"),
+            "def test_second(val):\n    assert False, 'second file must fail when collected in clean worker'\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("generate_tests run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("generate_tests run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "conftest pytest_generate_tests must fail closed by default so Run 2 fails: {r2:?}"
+        );
+    }
+
+    // Case 11: opting in a verified pure per-item hook via `[runner].pure_collection_hooks` unlocks
+    // empty-collection caching (`workers_selected=0`) and still invalidates on conftest edits.
+    {
+        let repo = tempfile::tempdir().expect("temp repo pure_collection_hooks");
+        let cache = tempfile::tempdir().expect("temp cache pure_collection_hooks");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join(".pyrn.toml"),
+            "[runner]\npure_collection_hooks = [\"tests/conftest.py\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    for item in items:\n",
+                "        if item.name == 'test_ok':\n",
+                "            item.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_empty.py"),
+            "def test_later_boom():\n    assert False\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("pure hook run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("pure hook run 2");
+        assert_eq!(r2.status.code(), Some(0), "{r2:?}");
+        let j2: serde_json::Value = serde_json::from_slice(&r2.stdout).expect("parse pure hook r2");
+        assert!(
+            j2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "allowlisted pure_collection_hooks should unlock warm empty-cache hit: {j2}"
+        );
+
+        // Editing tests/conftest.py to also mark test_later_boom invalidates the cache immediately!
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    for item in items:\n",
+                "        item.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        let r3 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("pure hook run 3");
+        assert_eq!(
+            r3.status.code(),
+            Some(1),
+            "editing allowlisted conftest hook must invalidate empty-collection cache: {r3:?}"
+        );
+    }
 }

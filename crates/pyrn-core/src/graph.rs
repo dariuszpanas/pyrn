@@ -309,6 +309,9 @@ impl DependencyGraph {
         if config.project.pure_autouse_guards.is_empty() {
             config.project.pure_autouse_guards = detected_proj.pure_autouse_guards;
         }
+        if config.project.pure_collection_hooks.is_empty() {
+            config.project.pure_collection_hooks = detected_proj.pure_collection_hooks;
+        }
         let default_proj = PyrnConfig::default();
         if config.project.serial_markers == default_proj.serial_markers {
             config.project.serial_markers = detected_proj.serial_markers;
