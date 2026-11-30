@@ -622,6 +622,7 @@ pub async fn execute_unified_run_with_env(
                         .explicit_nodeids_by_file
                         .as_ref()
                         .is_none_or(|m| !m.contains_key(*f))
+                    && !is_session_wide_collection_candidate(f, &tree, &graph)
             })
             .cloned()
             .collect();
@@ -962,6 +963,7 @@ pub async fn execute_unified_run_with_env(
                             .explicit_nodeids_by_file
                             .as_ref()
                             .is_none_or(|m| !m.contains_key(&ecf.file_path))
+                        && !is_session_wide_collection_candidate(&ecf.file_path, &tree, &graph)
                 })
                 .collect();
 

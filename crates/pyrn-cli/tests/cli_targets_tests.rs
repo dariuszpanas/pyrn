@@ -1366,4 +1366,204 @@ fn cli_empty_collection_cache_captures_bootstrap_and_shared_import_dynamic_env_d
             "collection-time external file read must prevent stale empty-collection skip: {r2:?}"
         );
     }
+
+    // Case 5: filesystem existence checks (`Path('flag.txt').exists()` / `os.path.exists()`) on
+    // absent files during collection must taint empty-collection caching so creating the flag runs
+    // the newly eligible failing test.
+    {
+        let repo = tempfile::tempdir().expect("temp repo exists");
+        let cache = tempfile::tempdir().expect("temp cache exists");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_exists_flag.py"),
+            concat!(
+                "from pathlib import Path\n",
+                "import os, pytest\n\n",
+                "if Path('flag.txt').exists() or os.path.exists('flag2.txt'):\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_exists_boom():\n",
+                "    assert False, 'flag file created'\n",
+            ),
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin).args(args).output().expect("exists run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        fs::write(repo.path().join("flag.txt"), "1").unwrap();
+        let r2 = Command::new(bin).args(args).output().expect("exists run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "Path.exists() on absent file must prevent stale empty-collection skip: {r2:?}"
+        );
+    }
+
+    // Case 6: plugin-registering test module (`pytest_plugins = [...]`) whose own tests are
+    // deselected must be retained in collection when another test file runs and depends on the
+    // plugin's fixtures.
+    {
+        let repo = tempfile::tempdir().expect("temp repo plugin retain");
+        let cache = tempfile::tempdir().expect("temp cache plugin retain");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(tests_dir.join("__init__.py"), "").unwrap();
+        fs::write(
+            tests_dir.join("fixture_plugin.py"),
+            "import pytest\n\n@pytest.fixture\ndef provided_value():\n    return 42\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a_plugin_owner.py"),
+            "pytest_plugins = ['tests.fixture_plugin']\n\ndef test_deselected():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_b_consumer.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_uses_plugin_fixture(provided_value):\n    assert provided_value == 42\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("plugin retain run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        // Edit only `test_b_consumer.py` so `test_b_consumer.py` misses test_cache and runs in
+        // a fresh worker while `test_a_plugin_owner.py` is unchanged: `test_a_plugin_owner.py`
+        // MUST NOT be skipped by `collection_empty_cache` so `provided_value` stays registered!
+        fs::write(
+            tests_dir.join("test_b_consumer.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_uses_plugin_fixture(provided_value):\n    assert provided_value + 1 == 43\n",
+        )
+        .unwrap();
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("plugin retain run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(0),
+            "plugin-registering test file must be retained so dependent fixtures remain available: {r2:?}"
+        );
+    }
+
+    // Case 7: iterating `os.environ` (`for k in os.environ`) during collection must taint
+    // empty-collection caching even without direct `__getitem__`.
+    {
+        let repo = tempfile::tempdir().expect("temp repo env iter");
+        let cache = tempfile::tempdir().expect("temp cache env iter");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_env_iter.py"),
+            concat!(
+                "import os, pytest\n",
+                "if any(k == 'ITER_TOGGLE' for k in os.environ):\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_iter_boom():\n",
+                "    assert False, 'iter toggle set'\n",
+            ),
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .env_remove("ITER_TOGGLE")
+            .output()
+            .expect("iter run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .env("ITER_TOGGLE", "1")
+            .output()
+            .expect("iter run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "iterating os.environ during collection must prevent stale empty-collection skip: {r2:?}"
+        );
+    }
 }
