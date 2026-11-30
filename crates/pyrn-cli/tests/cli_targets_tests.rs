@@ -1234,4 +1234,136 @@ fn cli_empty_collection_cache_captures_bootstrap_and_shared_import_dynamic_env_d
             "shared helper dynamic env dep must propagate across sys.modules hit to second file: {r2:?}"
         );
     }
+
+    // Case 3: directory listing (`os.listdir` / `Path.glob`) during collection must taint
+    // empty-collection caching so adding a file to an initially empty directory runs failing tests.
+    {
+        let repo = tempfile::tempdir().expect("temp repo listdir");
+        let cache = tempfile::tempdir().expect("temp cache listdir");
+        let tests_dir = repo.path().join("tests");
+        let data_dir = repo.path().join("data");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_dir_listed.py"),
+            concat!(
+                "import os, pytest\n",
+                "if os.listdir('data'):\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_dir_boom():\n",
+                "    assert False, 'data directory became non-empty'\n",
+            ),
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("listdir run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        fs::write(data_dir.join("item.txt"), "hello").unwrap();
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("listdir run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "collection-time os.listdir must prevent stale empty-collection skip: {r2:?}"
+        );
+    }
+
+    // Case 4: user-originated read of an external file outside the repo (via `Path.read_text()`)
+    // during collection must taint empty-collection caching so changing that external file runs
+    // newly eligible failing tests.
+    {
+        let repo = tempfile::tempdir().expect("temp repo ext file");
+        let cache = tempfile::tempdir().expect("temp cache ext file");
+        let ext_dir = tempfile::tempdir().expect("temp ext dir");
+        let ext_flag = ext_dir.path().join("flag.txt");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(&ext_flag, "off").unwrap();
+        let ext_flag_escaped = ext_flag.to_string_lossy().replace('\\', "/");
+
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_ext_flag.py"),
+            format!(
+                "from pathlib import Path\nimport pytest\n\n\
+                 if Path('{ext_flag_escaped}').read_text().strip() == 'on':\n\
+                 \x20   pytestmark = pytest.mark.selected\n\n\
+                 def test_ext_boom():\n\
+                 \x20   assert False, 'external flag enabled'\n"
+            ),
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin).args(args).output().expect("ext run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        fs::write(&ext_flag, "on").unwrap();
+        let r2 = Command::new(bin).args(args).output().expect("ext run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "collection-time external file read must prevent stale empty-collection skip: {r2:?}"
+        );
+    }
 }

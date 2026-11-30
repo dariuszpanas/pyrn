@@ -326,14 +326,15 @@ impl DependencyGraph {
 }
 
 fn lookup_env_value<'a>(env_values: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
-    if let Some(v) = env_values.get(key) {
-        return Some(v.as_str());
-    }
     #[cfg(windows)]
     {
-        if let Some(v) = env_values.get(&key.to_ascii_uppercase()) {
-            return Some(v.as_str());
-        }
+        env_values
+            .get(key)
+            .or_else(|| env_values.get(&key.to_ascii_uppercase()))
+            .map(String::as_str)
     }
-    None
+    #[cfg(not(windows))]
+    {
+        env_values.get(key).map(String::as_str)
+    }
 }

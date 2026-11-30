@@ -83,7 +83,16 @@ _UNSAFE_FAST_PATH_MODULE_TOKENS = (
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
 _AUDIT_EVENTS = frozenset(
-    {"open", "os.listdir", "os.scandir", "subprocess.Popen", "socket.connect"}
+    {
+        "open",
+        "os.listdir",
+        "os.scandir",
+        "subprocess.Popen",
+        "socket.connect",
+        "os.system",
+        "os.posix_spawn",
+        "os.exec",
+    }
 )
 
 # Ephemeral per-worker isolation env vars MUST be excluded from `env_vars_read` so two workers
@@ -229,27 +238,53 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
             if "w" not in mode and "x" not in mode and "a" not in mode:
                 rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
-                if rel is not None and not rel.endswith((".pyc", ".pyo")):
-                    stack_mods = _collect_user_stack_modules(tracer, start_depth=1)
-                    if tracer.in_bootstrap:
-                        inner = _innermost_user_caller(tracer, start_depth=1)
-                        if inner is None:
-                            return
-                        if rel.endswith(".py") and not inner.endswith(f"{os.sep}conftest.py"):
-                            return
-                    if rel.endswith(".py"):
-                        col.opened_py_files.add(rel)
-                        for sm in stack_mods:
-                            tracer.module_collect_deps.setdefault(
-                                sm, _CollectCapture()
-                            ).opened_py_files.add(rel)
-                    else:
-                        col.read_assets.add(rel)
-                        for sm in stack_mods:
-                            tracer.module_collect_deps.setdefault(
-                                sm, _CollectCapture()
-                            ).read_assets.add(rel)
-        elif event in ("subprocess.Popen", "socket.connect"):
+                if rel is not None:
+                    if not rel.endswith((".pyc", ".pyo")):
+                        stack_mods = _collect_user_stack_modules(tracer, start_depth=1)
+                        if tracer.in_bootstrap:
+                            inner = _innermost_user_fs_caller(tracer, start_depth=1)
+                            if inner is None:
+                                return
+                            if rel.endswith(".py") and not inner.endswith(f"{os.sep}conftest.py"):
+                                return
+                        if rel.endswith(".py"):
+                            col.opened_py_files.add(rel)
+                            for sm in stack_mods:
+                                tracer.module_collect_deps.setdefault(
+                                    sm, _CollectCapture()
+                                ).opened_py_files.add(rel)
+                        else:
+                            col.read_assets.add(rel)
+                            for sm in stack_mods:
+                                tracer.module_collect_deps.setdefault(
+                                    sm, _CollectCapture()
+                                ).read_assets.add(rel)
+                elif isinstance(path_arg, (str, bytes, os.PathLike)):
+                    if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
+                        try:
+                            raw_p = os.fspath(path_arg)
+                            if isinstance(raw_p, bytes):
+                                raw_p = raw_p.decode("utf-8", errors="ignore")
+                        except TypeError:
+                            raw_p = ""
+                        if raw_p and not raw_p.startswith("<"):
+                            abs_p = os.path.abspath(raw_p)
+                            norm_p = abs_p.lower() if sys.platform == "win32" else abs_p
+                            is_pythonpath_py = norm_p.endswith(
+                                (".py", ".pyc", ".pyo", ".pth")
+                            ) and norm_p.startswith(tracer.pythonpath_prefixes)
+                            if not norm_p.startswith(tracer.stdlib_prefixes) and not is_pythonpath_py:
+                                col.tainted = True
+                                for sm in _collect_user_stack_modules(tracer, start_depth=1):
+                                    tracer.module_collect_deps.setdefault(
+                                        sm, _CollectCapture()
+                                    ).tainted = True
+        elif event in ("os.listdir", "os.scandir"):
+            if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
+                col.tainted = True
+                for sm in _collect_user_stack_modules(tracer, start_depth=1):
+                    tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
+        elif event in ("subprocess.Popen", "socket.connect", "os.system", "os.posix_spawn", "os.exec"):
             col.tainted = True
             for sm in _collect_user_stack_modules(tracer, start_depth=1):
                 tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
@@ -277,6 +312,24 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     cap.read_assets.add(rel)
     elif event == "socket.connect":
         cap.taint_reasons.add("dynamic:socket.connect")
+    elif event in ("os.system", "os.posix_spawn", "os.exec"):
+        cap.taint_reasons.add(f"dynamic:{event}")
+
+
+def _build_pythonpath_prefixes(root: Path) -> tuple[str, ...]:
+    """Return normalized directory prefixes from `PYTHONPATH`."""
+    raw = os.environ.get("PYTHONPATH", "")
+    if not raw:
+        return ()
+    prefixes: set[str] = set()
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            continue
+        p = os.path.abspath(entry if os.path.isabs(entry) else str(root / entry))
+        if not p.endswith(os.sep):
+            p += os.sep
+        prefixes.add(p.lower() if sys.platform == "win32" else p)
+    return tuple(sorted(prefixes))
 
 
 def _build_stdlib_and_site_prefixes(root_str: str, root_lower: str) -> tuple[str, ...]:
@@ -321,6 +374,69 @@ _OS_FILE_NORM = (
     if sys.platform == "win32"
     else os.path.abspath(os.__file__)
 )
+_STDLIB_DIR_NORM = (
+    os.path.abspath(os.path.dirname(os.__file__)).lower()
+    if sys.platform == "win32"
+    else os.path.abspath(os.path.dirname(os.__file__))
+)
+_STDLIB_FS_WRAPPER_NAMES = frozenset(
+    {
+        "os.py",
+        "pathlib.py",
+        "glob.py",
+        "io.py",
+        "codecs.py",
+        "ntpath.py",
+        "posixpath.py",
+        "genericpath.py",
+        "shutil.py",
+        "tempfile.py",
+        "linecache.py",
+        "tokenize.py",
+    }
+)
+
+
+def _is_stdlib_fs_wrapper(norm: str) -> bool:
+    prefix = _STDLIB_DIR_NORM + os.sep
+    if not norm.startswith(prefix):
+        return False
+    rel = norm[len(prefix) :]
+    if rel in _STDLIB_FS_WRAPPER_NAMES:
+        return True
+    return (
+        rel.startswith(f"pathlib{os.sep}")
+        or rel.startswith(f"json{os.sep}")
+        or rel.startswith(f"tomllib{os.sep}")
+    )
+
+
+def _innermost_user_fs_caller(tracer: _WorkerTracer, start_depth: int = 2) -> str | None:
+    """Return innermost user caller for FS audit events, unwrapping stdlib `pathlib`/`glob`/`io`."""
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except (ValueError, AttributeError):
+        return None
+    for _ in range(12):
+        if frame is None:
+            return None
+        fname = frame.f_code.co_filename
+        frame = frame.f_back
+        if not fname:
+            continue
+        if fname.startswith("<frozen importlib"):
+            return None
+        if fname.startswith("<"):
+            continue
+        norm = os.path.abspath(fname)
+        if sys.platform == "win32":
+            norm = norm.lower()
+        if norm == _WORKER_FILE_NORM or _is_stdlib_fs_wrapper(norm):
+            continue
+        if norm.startswith(tracer.stdlib_prefixes):
+            return None
+        return norm
+    return None
 
 
 def _collect_user_stack_modules(tracer: _WorkerTracer, start_depth: int = 2) -> list[str]:
@@ -560,6 +676,7 @@ class _WorkerTracer:
         self.root_str = root_s
         self.root_lower = root_s.lower()
         self.stdlib_prefixes = _build_stdlib_and_site_prefixes(self.root_str, self.root_lower)
+        self.pythonpath_prefixes = _build_pythonpath_prefixes(self.root)
         self.granularity = granularity
         self.capture_symbols = capture_symbols
         self.tainted_markers = tainted_markers

@@ -1282,29 +1282,27 @@ struct CollectionEnvFingerprint {
 }
 
 fn env_lookup<'a>(env_map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
-    if let Some(v) = env_map.get(key) {
-        return Some(v.as_str());
-    }
     #[cfg(windows)]
     {
-        if let Some(v) = env_map.get(&key.to_ascii_uppercase()) {
-            return Some(v.as_str());
-        }
-    }
-    None
-}
-
-fn env_key_in_set(set: &BTreeSet<String>, key: &str) -> bool {
-    if set.contains(key) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        set.iter().any(|k| k.eq_ignore_ascii_case(key))
+        env_map
+            .get(key)
+            .or_else(|| env_map.get(&key.to_ascii_uppercase()))
+            .map(String::as_str)
     }
     #[cfg(not(windows))]
     {
-        false
+        env_map.get(key).map(String::as_str)
+    }
+}
+
+fn env_key_in_set(set: &BTreeSet<String>, key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        set.contains(key) || set.iter().any(|k| k.eq_ignore_ascii_case(key))
+    }
+    #[cfg(not(windows))]
+    {
+        set.contains(key)
     }
 }
 
