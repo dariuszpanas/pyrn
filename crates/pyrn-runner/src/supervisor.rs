@@ -19,9 +19,9 @@ use crate::isolation::{
 };
 use crate::progress::LiveProgress;
 use crate::protocol::{
-    ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, ExecVerdict, LastFailedNoFailures,
-    ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord, WorkerCommand,
-    WorkerEvent, WorkerStats,
+    ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile, ExecVerdict,
+    LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord,
+    WorkerCommand, WorkerEvent, WorkerStats,
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{
@@ -30,7 +30,7 @@ use crate::scheduler::{
 use anyhow::{Context, Result, anyhow};
 use pyrn_core::config::PyrnConfig;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -915,6 +915,7 @@ pub async fn execute_on_pool(
     let shared_queue = Arc::new(Mutex::new(queue));
     let shared_results = Arc::new(Mutex::new(Vec::<TestRecord>::new()));
     let shared_collected = Arc::new(Mutex::new(Vec::<String>::new()));
+    let shared_empty_collected = Arc::new(Mutex::new(Vec::<EmptyCollectedFile>::new()));
     let shared_traces = Arc::new(Mutex::new(Vec::<DynamicTestTrace>::new()));
     let shared_collect_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let shared_deselected = Arc::new(AtomicUsize::new(0));
@@ -946,6 +947,7 @@ pub async fn execute_on_pool(
         let q = Arc::clone(&shared_queue);
         let res_store = Arc::clone(&shared_results);
         let collected_store = Arc::clone(&shared_collected);
+        let empty_collected_store = Arc::clone(&shared_empty_collected);
         let trace_store = Arc::clone(&shared_traces);
         let col_errs = Arc::clone(&shared_collect_errors);
         let desel = Arc::clone(&shared_deselected);
@@ -997,6 +999,7 @@ pub async fn execute_on_pool(
                 q,
                 res_store,
                 collected_store,
+                empty_collected_store,
                 trace_store,
                 col_errs,
                 desel,
@@ -1246,6 +1249,45 @@ pub async fn execute_on_pool(
     };
     collected_nodeids.sort();
     collected_nodeids.dedup();
+    let empty_collected_files: Vec<EmptyCollectedFile> = {
+        let mut g = shared_empty_collected.lock().await;
+        let raw = std::mem::take(&mut *g);
+        let mut by_file: BTreeMap<String, EmptyCollectedFile> = BTreeMap::new();
+        for item in raw {
+            let entry =
+                by_file
+                    .entry(item.file_path.clone())
+                    .or_insert_with(|| EmptyCollectedFile {
+                        file_path: item.file_path.clone(),
+                        deselected: 0,
+                        collection_env_vars: Vec::new(),
+                        collection_read_assets: Vec::new(),
+                        collection_py_files: Vec::new(),
+                    });
+            entry.deselected = entry.deselected.max(item.deselected);
+            for v in item.collection_env_vars {
+                if !entry.collection_env_vars.contains(&v) {
+                    entry.collection_env_vars.push(v);
+                }
+            }
+            for v in item.collection_read_assets {
+                if !entry.collection_read_assets.contains(&v) {
+                    entry.collection_read_assets.push(v);
+                }
+            }
+            for v in item.collection_py_files {
+                if !entry.collection_py_files.contains(&v) {
+                    entry.collection_py_files.push(v);
+                }
+            }
+        }
+        for entry in by_file.values_mut() {
+            entry.collection_env_vars.sort();
+            entry.collection_read_assets.sort();
+            entry.collection_py_files.sort();
+        }
+        by_file.into_values().collect()
+    };
     let total_collected = if cfg.collect_only {
         collected_nodeids.len()
     } else {
@@ -1297,6 +1339,7 @@ pub async fn execute_on_pool(
         } else {
             Vec::new()
         },
+        empty_collected_files,
         traces: all_traces,
     };
 
@@ -1334,6 +1377,7 @@ async fn run_worker_loop(
     queue: Arc<Mutex<AffinityWorkQueue>>,
     results: Arc<Mutex<Vec<TestRecord>>>,
     collected_store: Arc<Mutex<Vec<String>>>,
+    empty_collected_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     collect_errors: Arc<Mutex<Vec<String>>>,
     deselected_counter: Arc<AtomicUsize>,
@@ -1442,6 +1486,8 @@ async fn run_worker_loop(
         }
 
         let mut collected_nodeids: Vec<String> = Vec::new();
+        let mut unit_collected_ok = false;
+        let mut unit_empty_files: Vec<EmptyCollectedFile> = Vec::new();
         let mut completed_nodeids: HashSet<String> = HashSet::new();
         let mut unit_failures_to_verify: Vec<String> = Vec::new();
         let mut current_test: Option<String> = None;
@@ -1464,6 +1510,7 @@ async fn run_worker_loop(
                         nodeids,
                         deselected,
                         collect_ms,
+                        empty_files,
                         ..
                     } => {
                         stats.collect_ms += collect_ms;
@@ -1472,6 +1519,8 @@ async fn run_worker_loop(
                         if collect_only && !nodeids.is_empty() {
                             collected_store.lock().await.extend(nodeids.iter().cloned());
                         }
+                        unit_collected_ok = true;
+                        unit_empty_files = empty_files;
                         collected_nodeids = nodeids;
                     }
                     WorkerEvent::UnitCollectError {
@@ -1551,6 +1600,49 @@ async fn run_worker_loop(
                     } => {
                         for p in &unit.paths {
                             worker.warm_files.insert(p.clone());
+                        }
+                        if unit_collected_ok
+                            && unit.explicit_nodeids.is_none()
+                            && unit.shard_index == 0
+                            && !unit_empty_files.is_empty()
+                        {
+                            let unit_path_set: BTreeSet<String> = unit
+                                .paths
+                                .iter()
+                                .map(|p| pyrn_core::normalize_rel_path(p))
+                                .collect();
+                            let collected_files: BTreeSet<String> = collected_nodeids
+                                .iter()
+                                .map(|nid| {
+                                    pyrn_core::normalize_rel_path(
+                                        nid.split("::").next().unwrap_or(nid),
+                                    )
+                                })
+                                .collect();
+                            let excluded_files: BTreeSet<String> = unit
+                                .exclude_nodeids
+                                .as_deref()
+                                .unwrap_or(&[])
+                                .iter()
+                                .map(|nid| {
+                                    pyrn_core::normalize_rel_path(
+                                        nid.split("::").next().unwrap_or(nid),
+                                    )
+                                })
+                                .collect();
+                            let mut verified: Vec<EmptyCollectedFile> = Vec::new();
+                            for mut ecf in std::mem::take(&mut unit_empty_files) {
+                                ecf.file_path = pyrn_core::normalize_rel_path(&ecf.file_path);
+                                if unit_path_set.contains(&ecf.file_path)
+                                    && !collected_files.contains(&ecf.file_path)
+                                    && !excluded_files.contains(&ecf.file_path)
+                                {
+                                    verified.push(ecf);
+                                }
+                            }
+                            if !verified.is_empty() {
+                                empty_collected_store.lock().await.extend(verified);
+                            }
                         }
                         stats.units_run += 1;
                         stats.db_setup_ms += db_setup_ms;
@@ -2014,6 +2106,7 @@ pub fn empty_report(
         worker_stats: Vec::new(),
         results: Vec::new(),
         collected_nodeids: Vec::new(),
+        empty_collected_files: Vec::new(),
         traces: Vec::new(),
     }
 }

@@ -3609,3 +3609,457 @@ async fn serial_only_suite_spawns_single_serial_worker_with_zero_idle_parallel_w
         "positive serial-marker expression must route inherited file to single serial worker: {pg_run:?}"
     );
 }
+
+#[tokio::test]
+async fn cas_empty_collection_cache_skips_verified_empty_files_and_invalidates_soundly() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\n  \"selected: selected tests\",\n  \"excluded: excluded tests\",\n]\n",
+    )
+    .unwrap();
+    fs::write(tests_dir.join("__init__.py"), "").unwrap();
+    fs::write(tests_dir.join("conftest.py"), "# baseline conftest\n").unwrap();
+    fs::write(
+        tests_dir.join("helper.py"),
+        "import pytest\n\ndef decorate(fn):\n    return fn\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_selected.py"),
+        "import pytest\n\n@pytest.mark.selected\ndef test_match_me():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_other.py"),
+        "import pytest\nfrom tests.helper import decorate\n\n@pytest.mark.excluded\n@decorate\ndef test_not_selected():\n    assert False, 'should only fail when selected'\n",
+    )
+    .unwrap();
+
+    let make_opts =
+        |markers: Option<&str>, keyword: Option<&str>, extra: Vec<String>| UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.path().to_path_buf(),
+                python_exe: python.clone(),
+                markers: markers.map(str::to_owned),
+                keyword: keyword.map(str::to_owned),
+                extra_pytest_args: extra,
+                workers: Some(2),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::FullVerified,
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            daemon: false,
+            tia: false,
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+
+    // 1. Positive `-m selected`: Run 1 seeds both `test_cache` and `collection_empty_cache`;
+    //    Run 2 boots 0 Python workers while preserving exact deselected count!
+    let opts_m = make_opts(Some("selected"), None, Vec::new());
+    let r1 = execute_unified_run(&opts_m)
+        .await
+        .expect("run 1 -m selected");
+    assert_eq!(r1.report.exit_code, 0, "{:?}", r1.report);
+    assert_eq!(r1.report.passed, 1);
+    assert_eq!(r1.report.deselected, 1);
+    assert!(r1.report.workers_requested >= 1);
+
+    let r2 = execute_unified_run(&opts_m)
+        .await
+        .expect("run 2 -m selected");
+    assert_eq!(r2.report.exit_code, 0, "{:?}", r2.report);
+    assert_eq!(r2.report.tests_cached, 1);
+    assert_eq!(r2.report.deselected, 1);
+    assert_eq!(
+        r2.report.workers_requested, 0,
+        "Run 2 must boot 0 workers when matching tests hit test_cache and empty files hit collection_empty_cache: {:?}",
+        r2.report
+    );
+
+    // 2. Negative `-m "not excluded"` AND `-k match_me` also achieve 0-worker Run 2!
+    let opts_neg = make_opts(Some("not excluded"), None, Vec::new());
+    let n1 = execute_unified_run(&opts_neg)
+        .await
+        .expect("run 1 -m not excluded");
+    assert_eq!(n1.report.exit_code, 0);
+    assert_eq!(n1.report.passed, 1);
+    assert_eq!(n1.report.deselected, 1);
+    let n2 = execute_unified_run(&opts_neg)
+        .await
+        .expect("run 2 -m not excluded");
+    assert_eq!(n2.report.exit_code, 0);
+    assert_eq!(n2.report.tests_cached, 1);
+    assert_eq!(n2.report.deselected, 1);
+    assert_eq!(n2.report.workers_requested, 0);
+
+    let opts_k = make_opts(None, Some("match_me"), Vec::new());
+    let k1 = execute_unified_run(&opts_k)
+        .await
+        .expect("run 1 -k match_me");
+    assert_eq!(k1.report.exit_code, 0);
+    assert_eq!(k1.report.passed, 1);
+    assert_eq!(k1.report.deselected, 1);
+    let k2 = execute_unified_run(&opts_k)
+        .await
+        .expect("run 2 -k match_me");
+    assert_eq!(k2.report.exit_code, 0);
+    assert_eq!(k2.report.tests_cached, 1);
+    assert_eq!(k2.report.deselected, 1);
+    assert_eq!(k2.report.workers_requested, 0);
+
+    // 3. Invalidation via transitive helper edit (`tests/helper.py` now attaches `selected`!).
+    fs::write(
+        tests_dir.join("helper.py"),
+        "import pytest\n\ndef decorate(fn):\n    return pytest.mark.selected(fn)\n",
+    )
+    .unwrap();
+    let r_helper = execute_unified_run(&opts_m)
+        .await
+        .expect("run after helper edit");
+    assert_eq!(
+        r_helper.report.failed, 1,
+        "editing transitive helper must invalidate collection_empty_cache and run failing test: {:?}",
+        r_helper.report
+    );
+    // Restore helper.py and confirm 0-worker cache hit returns.
+    fs::write(
+        tests_dir.join("helper.py"),
+        "import pytest\n\ndef decorate(fn):\n    return fn\n",
+    )
+    .unwrap();
+    let r_restored = execute_unified_run(&opts_m)
+        .await
+        .expect("run after restoring helper");
+    assert_eq!(r_restored.report.exit_code, 0);
+    assert_eq!(r_restored.report.workers_requested, 0);
+
+    // 4. Invalidation via `conftest.py` dynamic marker hook.
+    fs::write(
+        tests_dir.join("conftest.py"),
+        "import pytest\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker(pytest.mark.selected)\n",
+    )
+    .unwrap();
+    let r_conftest = execute_unified_run(&opts_m)
+        .await
+        .expect("run after conftest edit");
+    assert_eq!(
+        r_conftest.report.failed, 1,
+        "editing conftest.py must invalidate collection_empty_cache: {:?}",
+        r_conftest.report
+    );
+    fs::write(tests_dir.join("conftest.py"), "# baseline conftest\n").unwrap();
+
+    // 5a. Adding a test file declaring `pytest_plugins` (even via tuple unpack) must invalidate
+    //     `collection_empty_cache` so previously empty `test_other.py` is re-collected.
+    fs::write(
+        tests_dir.join("dyn_plugin.py"),
+        "import pytest\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker(pytest.mark.selected)\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_plugin_loader.py"),
+        "pytest_plugins, = ['tests.dyn_plugin']\n\ndef test_dummy():\n    assert True\n",
+    )
+    .unwrap();
+    let r_plugin = execute_unified_run(&opts_m)
+        .await
+        .expect("run after adding pytest_plugins test file");
+    let units_run: usize = r_plugin
+        .report
+        .worker_stats
+        .iter()
+        .map(|s| s.units_run)
+        .sum();
+    assert_eq!(
+        units_run, 2,
+        "adding a test file with pytest_plugins must invalidate collection_empty_cache and re-collect test_other.py: {:?}",
+        r_plugin.report
+    );
+    fs::remove_file(tests_dir.join("test_plugin_loader.py")).unwrap();
+
+    // 5b. Editing an in-repo `pytest_plugins` module referenced by `tests/conftest.py` must
+    //     invalidate `collection_empty_cache` and execute the newly marked failing test.
+    fs::write(tests_dir.join("dyn_plugin.py"), "# inactive plugin\n").unwrap();
+    fs::write(
+        tests_dir.join("conftest.py"),
+        "pytest_plugins = ('tests.dyn_plugin',)\n",
+    )
+    .unwrap();
+    let r_plug_seed = execute_unified_run(&opts_m)
+        .await
+        .expect("seed with inactive conftest pytest_plugins");
+    assert_eq!(r_plug_seed.report.exit_code, 0);
+    let r_plug_hit = execute_unified_run(&opts_m)
+        .await
+        .expect("hit with inactive conftest pytest_plugins");
+    assert_eq!(r_plug_hit.report.workers_requested, 0);
+
+    fs::write(
+        tests_dir.join("dyn_plugin.py"),
+        "import pytest\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker(pytest.mark.selected)\n",
+    )
+    .unwrap();
+    let r_plug_edit = execute_unified_run(&opts_m)
+        .await
+        .expect("run after editing conftest pytest_plugins target module");
+    assert_eq!(
+        r_plug_edit.report.failed, 1,
+        "editing an in-repo pytest_plugins module must invalidate collection_empty_cache: {:?}",
+        r_plug_edit.report
+    );
+    fs::write(tests_dir.join("conftest.py"), "# baseline conftest\n").unwrap();
+    fs::remove_file(tests_dir.join("dyn_plugin.py")).unwrap();
+
+    // 6. Invalidation via `extra_pytest_args` (e.g. adding `--strict-markers`).
+    let opts_strict = make_opts(Some("selected"), None, vec!["--strict-markers".to_owned()]);
+    let r_strict = execute_unified_run(&opts_strict)
+        .await
+        .expect("run with --strict-markers");
+    assert_eq!(r_strict.report.exit_code, 0);
+    assert!(
+        r_strict.report.workers_requested >= 1,
+        "changing extra_pytest_args must invalidate collection_empty_cache: {:?}",
+        r_strict.report
+    );
+
+    // 7. Invalidation via direct edit to previously empty file `test_other.py`.
+    fs::write(
+        tests_dir.join("test_other.py"),
+        "import pytest\n\n@pytest.mark.selected\ndef test_now_selected():\n    assert False, 'newly selected'\n",
+    )
+    .unwrap();
+    let r_direct = execute_unified_run(&opts_m)
+        .await
+        .expect("run after editing test_other.py");
+    assert_eq!(
+        r_direct.report.failed, 1,
+        "direct edit to previously empty file must invalidate cache and run failing test: {:?}",
+        r_direct.report
+    );
+}
+
+#[tokio::test]
+async fn cas_empty_collection_cache_monotonic_cross_tier_probe_coverage_and_dynamic_guards() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_selected.py"),
+        "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_plain.py"),
+        "def test_unmarked():\n    assert True\n",
+    )
+    .unwrap();
+
+    let run_tier = |tier: ConfidenceTier,
+                    cdir: &std::path::Path,
+                    markers: &str,
+                    extra: Vec<String>,
+                    cov: bool| {
+        UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.path().to_path_buf(),
+                python_exe: python.clone(),
+                markers: Some(markers.to_owned()),
+                extra_pytest_args: extra,
+                workers: Some(2),
+                role: SlotRole::Verify,
+                tier,
+                cache_dir: Some(cdir.to_path_buf()),
+                cov_sysmon: cov,
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            daemon: false,
+            tia: false,
+            cache: true,
+            allow_partial_cov: cov,
+            ..UnifiedRunOptions::default()
+        }
+    };
+
+    // 1. Monotonic cross-tier dual-seeding: `--tier full` seeds `--tier strict` -> 0 workers!
+    let r_full = execute_unified_run(&run_tier(
+        ConfidenceTier::FullVerified,
+        cache_dir.path(),
+        "selected",
+        Vec::new(),
+        false,
+    ))
+    .await
+    .expect("full seed run");
+    assert_eq!(r_full.report.exit_code, 0);
+    assert_eq!(r_full.report.passed, 1);
+    assert_eq!(r_full.report.deselected, 1);
+
+    let r_strict_hit = execute_unified_run(&run_tier(
+        ConfidenceTier::StrictImpacted,
+        cache_dir.path(),
+        "selected",
+        Vec::new(),
+        false,
+    ))
+    .await
+    .expect("strict lookup after full seed");
+    assert_eq!(r_strict_hit.report.exit_code, 0);
+    assert_eq!(r_strict_hit.report.tests_cached, 1);
+    assert_eq!(r_strict_hit.report.deselected, 1);
+    assert_eq!(
+        r_strict_hit.report.workers_requested, 0,
+        "FullVerified must monotonically dual-seed StrictImpacted empty-collection cache"
+    );
+
+    // 2. Non-promotion: `--tier strict` into a fresh DB MUST NOT satisfy `--tier full`!
+    let strict_only_cache = tempfile::tempdir().expect("strict cache");
+    let r_s1 = execute_unified_run(&run_tier(
+        ConfidenceTier::StrictImpacted,
+        strict_only_cache.path(),
+        "selected",
+        Vec::new(),
+        false,
+    ))
+    .await
+    .expect("strict-only seed");
+    assert_eq!(r_s1.report.exit_code, 0);
+
+    let r_f2 = execute_unified_run(&run_tier(
+        ConfidenceTier::FullVerified,
+        strict_only_cache.path(),
+        "selected",
+        Vec::new(),
+        false,
+    ))
+    .await
+    .expect("full after strict-only");
+    assert_eq!(r_f2.report.exit_code, 0);
+    assert!(
+        r_f2.report.workers_requested >= 1,
+        "StrictImpacted must NEVER satisfy FullVerified lookup"
+    );
+
+    // 3. Zero-match probe safety: when ALL files match empty cache and 0 tests hit test_cache,
+    //    at least 1 probe file still executes so malformed / strict-marker expressions fail!
+    let probe_cache = tempfile::tempdir().expect("probe cache");
+    let p1 = execute_unified_run(&run_tier(
+        ConfidenceTier::FullVerified,
+        probe_cache.path(),
+        "nonexistent_marker",
+        Vec::new(),
+        false,
+    ))
+    .await
+    .expect("probe run 1");
+    assert_eq!(p1.report.total_collected, 0);
+    assert_eq!(p1.report.deselected, 2);
+
+    let p2 = execute_unified_run(&run_tier(
+        ConfidenceTier::FullVerified,
+        probe_cache.path(),
+        "nonexistent_marker",
+        Vec::new(),
+        false,
+    ))
+    .await
+    .expect("probe run 2");
+    assert_eq!(p2.report.total_collected, 0);
+    assert_eq!(p2.report.deselected, 2);
+    assert!(
+        p2.report.workers_requested >= 1,
+        "zero-match run must keep 1 probe file so pytest validates markers and exit semantics"
+    );
+
+    let p_strict = execute_unified_run(&run_tier(
+        ConfidenceTier::FullVerified,
+        probe_cache.path(),
+        "nonexistent_marker",
+        vec!["--strict-markers".to_owned()],
+        false,
+    ))
+    .await
+    .expect("probe run with --strict-markers");
+    assert_ne!(
+        p_strict.report.exit_code, 0,
+        "--strict-markers with unregistered marker must fail collection"
+    );
+
+    // 4. Coverage guard: `--cov-sysmon --allow-partial-cov` must NEVER skip files via
+    //    `collection_empty_cache` even when the DB is already warm!
+    let cov_run = execute_unified_run(&run_tier(
+        ConfidenceTier::FullVerified,
+        cache_dir.path(),
+        "selected",
+        Vec::new(),
+        true,
+    ))
+    .await
+    .expect("cov run with warm cache");
+    assert_eq!(cov_run.report.exit_code, 0);
+    assert!(
+        cov_run.report.workers_requested >= 1,
+        "coverage-enabled runs must not skip empty files via collection_empty_cache"
+    );
+
+    // 5. Dynamic collection guards: files with module-level `pytest.skip(allow_module_level=True)`
+    //    or dynamic uncovered `os.environ` reads MUST NOT be cached in `collection_empty_cache`.
+    fs::write(
+        tests_dir.join("test_mod_skip.py"),
+        "import pytest\npytest.skip('optional runtime', allow_module_level=True)\n\n@pytest.mark.selected\ndef test_skipped():\n    assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_dyn_env.py"),
+        "import os, pytest\n_k = 'UNTRACKED_' + 'DYN_FLAG'\nif os.environ.get(_k) == '1':\n    pytestmark = pytest.mark.selected\n\ndef test_dyn():\n    assert False\n",
+    )
+    .unwrap();
+    let guard_cache = tempfile::tempdir().expect("guard cache");
+    let g1 = execute_unified_run(&run_tier(
+        ConfidenceTier::FullVerified,
+        guard_cache.path(),
+        "selected",
+        Vec::new(),
+        false,
+    ))
+    .await
+    .expect("guard run 1");
+    assert_eq!(g1.report.exit_code, 0);
+
+    // Run 2 must STILL run a worker because `test_mod_skip.py` and `test_dyn_env.py` were NOT cached!
+    let g2 = execute_unified_run(&run_tier(
+        ConfidenceTier::FullVerified,
+        guard_cache.path(),
+        "selected",
+        Vec::new(),
+        false,
+    ))
+    .await
+    .expect("guard run 2");
+    assert_eq!(g2.report.exit_code, 0);
+    assert!(
+        g2.report.workers_requested >= 1,
+        "module-level skipped and dynamic-env files must never be cached in collection_empty_cache"
+    );
+}

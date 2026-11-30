@@ -245,6 +245,8 @@ pub const DOMAIN_AST_SYMBOL: &str = "pyrn.symbol.ast.v1";
 pub const DOMAIN_AST_PREAMBLE: &str = "pyrn.preamble.ast.v1";
 /// Domain prefix for per-test content-addressed cache keys.
 pub const DOMAIN_TEST_KEY: &str = "pyrn.test-key.v1";
+/// Domain prefix for per-file verified empty-collection cache keys.
+pub const DOMAIN_COLLECTION_KEY: &str = "pyrn.collection-empty.v1";
 /// Domain prefix for environment fingerprint.
 pub const DOMAIN_ENV_FP: &str = "pyrn.env-fp.v1";
 /// Domain prefix for project fingerprint.

@@ -17,7 +17,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::graph::{CacheSafety, DependencyGraph, SymbolFilter};
 use crate::receipt::ConfidenceTier;
-use crate::tree::DOMAIN_TEST_KEY;
+use crate::tree::{DOMAIN_COLLECTION_KEY, DOMAIN_TEST_KEY};
+
+/// Per-file content-addressed key for caching verified empty pytest collections under a
+/// selector (`-m` / `-k`). Always uses raw file hashes across the full transitive dependency
+/// closure plus all closure `env_vars_read` and allowlisted environment variables.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileCollectionKeyRecord {
+    pub file_path: String,
+    pub file_key: String,
+    pub cacheable: bool,
+    pub closure_file_count: usize,
+    /// Repository-relative paths whose raw bytes were hashed into `file_key`.
+    #[serde(default)]
+    pub closure_files: BTreeSet<String>,
+    /// Environment variable keys whose values were hashed into `file_key` (allowlisted + closure reads).
+    #[serde(default)]
+    pub hashed_env_keys: BTreeSet<String>,
+}
 
 /// Per-test computed content-addressed cache key + safety + closure diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,7 +191,17 @@ impl DependencyGraph {
                     key_hasher.update(b"READ:");
                     key_hasher.update(k.as_bytes());
                     key_hasher.update(b"=");
-                    if let Some(v) = env_values.get(k) {
+                    let env_val = env_values.get(k).or_else(|| {
+                        #[cfg(windows)]
+                        {
+                            env_values.get(&k.to_ascii_uppercase())
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            None
+                        }
+                    });
+                    if let Some(v) = env_val {
                         key_hasher.update(b"SET:");
                         key_hasher.update(v.as_bytes());
                     } else {
@@ -195,5 +222,125 @@ impl DependencyGraph {
             });
         }
         records
+    }
+
+    /// Compute deterministic 64-hex BLAKE3 content-addressed keys for caching verified empty
+    /// pytest collection outcomes per test file.
+    ///
+    /// Uses raw file hashes across the full transitive forward dependency closure (never AST or
+    /// symbol-scoped digests) and hashes all `env_vars_read` across the entire closure plus
+    /// allowlisted environment prefixes so any change to source, comments, helper modules,
+    /// conftests, assets, or read environment variables invalidates the entry immediately.
+    #[must_use]
+    pub fn compute_file_collection_keys(
+        &self,
+        files: &BTreeSet<String>,
+        env_values: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, FileCollectionKeyRecord> {
+        let allowlisted_env: Vec<(&str, &str)> = env_values
+            .iter()
+            .filter(|(k, _)| {
+                self.config
+                    .project
+                    .env_allowlist_prefixes
+                    .iter()
+                    .any(|pref| k.starts_with(pref))
+            })
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        let file_vec: Vec<&String> = files.iter().collect();
+        file_vec
+            .par_iter()
+            .map(|&tf| {
+                let parsed_opt = self.py_files.get(tf);
+                let closure = self.transitive_deps_detailed(tf, false);
+                // Collection keys always hash raw file bytes across the full transitive closure,
+                // so `uses_source_introspection` is already safe; collection-time dynamic taints,
+                // skips, env reads, and file opens are verified at runtime by `pyrn_worker.py`.
+                let mut cacheable = parsed_opt
+                    .is_some_and(|p| !p.parse_fallback && p.module_taint_reasons.is_empty());
+
+                let mut closure_env_vars: BTreeSet<&str> = BTreeSet::new();
+                let mut key_hasher = blake3::Hasher::new();
+                key_hasher.update(DOMAIN_COLLECTION_KEY.as_bytes());
+                key_hasher.update(b"\0");
+                key_hasher.update(self.env_fingerprint.as_bytes());
+                key_hasher.update(b"\0");
+                key_hasher.update(tf.as_bytes());
+                key_hasher.update(b"\0");
+
+                for dep in closure.keys() {
+                    if let Some(dep_parsed) = self.py_files.get(dep) {
+                        if dep_parsed.parse_fallback {
+                            cacheable = false;
+                        }
+                        for ev in &dep_parsed.env_vars_read {
+                            closure_env_vars.insert(ev.as_str());
+                        }
+                    }
+                    let d = self
+                        .raw_hashes
+                        .get(dep)
+                        .map(String::as_str)
+                        .unwrap_or("MISSING");
+                    key_hasher.update(dep.as_bytes());
+                    key_hasher.update(b"=");
+                    key_hasher.update(d.as_bytes());
+                    key_hasher.update(b"\n");
+                }
+                key_hasher.update(b"\0");
+
+                let mut hashed_env_keys: BTreeSet<String> = BTreeSet::new();
+                for &(k, v) in &allowlisted_env {
+                    hashed_env_keys.insert(k.to_owned());
+                    key_hasher.update(b"ALLOW:");
+                    key_hasher.update(k.as_bytes());
+                    key_hasher.update(b"=");
+                    key_hasher.update(v.as_bytes());
+                    key_hasher.update(b"\n");
+                }
+                for k in closure_env_vars {
+                    if hashed_env_keys.contains(k) {
+                        continue;
+                    }
+                    hashed_env_keys.insert(k.to_owned());
+                    key_hasher.update(b"READ:");
+                    key_hasher.update(k.as_bytes());
+                    key_hasher.update(b"=");
+                    let env_val = env_values.get(k).or_else(|| {
+                        #[cfg(windows)]
+                        {
+                            env_values.get(&k.to_ascii_uppercase())
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            None
+                        }
+                    });
+                    if let Some(v) = env_val {
+                        key_hasher.update(b"SET:");
+                        key_hasher.update(v.as_bytes());
+                    } else {
+                        key_hasher.update(b"UNSET");
+                    }
+                    key_hasher.update(b"\n");
+                }
+
+                let closure_files: BTreeSet<String> = closure.keys().cloned().collect();
+                let closure_file_count = closure_files.len();
+                (
+                    tf.clone(),
+                    FileCollectionKeyRecord {
+                        file_path: tf.clone(),
+                        file_key: key_hasher.finalize().to_hex().to_string(),
+                        cacheable,
+                        closure_file_count,
+                        closure_files,
+                        hashed_env_keys,
+                    },
+                )
+            })
+            .collect()
     }
 }

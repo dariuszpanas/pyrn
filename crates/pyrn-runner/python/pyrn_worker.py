@@ -185,6 +185,14 @@ class _ActiveTestCapture:
     start_ns: int = 0
 
 
+@dataclass
+class _CollectCapture:
+    env_vars_read: set[str] = field(default_factory=set)
+    read_assets: set[str] = field(default_factory=set)
+    opened_py_files: set[str] = field(default_factory=set)
+    tainted: bool = False
+
+
 _ACTIVE_TRACER: _WorkerTracer | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
@@ -197,6 +205,21 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         return
     cap = tracer.active
     if cap is None:
+        col = tracer.file_collect_cap if tracer.file_collect_cap is not None else tracer.collect_cap
+        if col is None:
+            return
+        if event == "open":
+            path_arg = args[0] if args else None
+            mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
+            if "w" not in mode and "x" not in mode and "a" not in mode:
+                rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
+                if rel is not None and not rel.endswith((".pyc", ".pyo")):
+                    if rel.endswith(".py"):
+                        col.opened_py_files.add(rel)
+                    else:
+                        col.read_assets.add(rel)
+        elif event in ("subprocess.Popen", "socket.connect"):
+            col.tainted = True
         return
 
     if event == "open":
@@ -223,6 +246,77 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         cap.taint_reasons.add("dynamic:socket.connect")
 
 
+def _build_stdlib_and_site_prefixes(root_str: str, root_lower: str) -> tuple[str, ...]:
+    """Return normalized directory prefixes for stdlib and site-packages (excluding repo root)."""
+    import site
+
+    candidates: list[str] = [
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+        os.path.dirname(os.__file__),
+    ]
+    with contextlib.suppress(Exception):
+        candidates.extend(site.getsitepackages())
+    with contextlib.suppress(Exception):
+        user_site = site.getusersitepackages()
+        if user_site:
+            candidates.append(user_site)
+
+    prefixes: set[str] = set()
+    for raw in candidates:
+        if not raw:
+            continue
+        p = os.path.abspath(raw)
+        if not p.endswith(os.sep):
+            p += os.sep
+        norm = p.lower() if sys.platform == "win32" else p
+        repo_check = root_lower if sys.platform == "win32" else root_str
+        # Never classify the repo root itself (or an ancestor containing it) as stdlib/site!
+        if repo_check.startswith(norm):
+            continue
+        prefixes.add(norm)
+    return tuple(sorted(prefixes))
+
+
+_WORKER_FILE_NORM = (
+    os.path.abspath(__file__).lower() if sys.platform == "win32" else os.path.abspath(__file__)
+)
+_OS_FILE_NORM = (
+    os.path.abspath(os.__file__).lower()
+    if sys.platform == "win32"
+    else os.path.abspath(os.__file__)
+)
+
+
+def _is_collection_user_env_caller(tracer: _WorkerTracer) -> bool:
+    """Return True if the `os.environ` read during collection originates outside stdlib/site-packages."""
+    try:
+        frame: Any = sys._getframe(2)
+    except (ValueError, AttributeError):
+        return True
+    repo_prefix = tracer.root_lower if sys.platform == "win32" else tracer.root_str
+    for _ in range(8):
+        if frame is None:
+            return False
+        fname = frame.f_code.co_filename
+        frame = frame.f_back
+        if not fname or fname.startswith("<"):
+            continue
+        norm = os.path.abspath(fname)
+        if sys.platform == "win32":
+            norm = norm.lower()
+        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM:
+            continue
+        if norm.startswith(tracer.stdlib_prefixes):
+            return False
+        if norm.startswith(repo_prefix):
+            return True
+        return True
+    return True
+
+
 def _install_environ_read_proxy() -> None:
     """Wrap `os._Environ.__getitem__` in place without replacing `os.environ`.
 
@@ -242,7 +336,12 @@ def _install_environ_read_proxy() -> None:
         if tracer is None or self is not os.environ:
             return orig(self, key)
         cap = tracer.active
-        if cap is None:
+        col = (
+            (tracer.file_collect_cap if tracer.file_collect_cap is not None else tracer.collect_cap)
+            if cap is None
+            else None
+        )
+        if cap is None and col is None:
             return orig(self, key)
 
         if isinstance(key, str):
@@ -254,10 +353,16 @@ def _install_environ_read_proxy() -> None:
             val = orig(self, key)
         except KeyError:
             if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-                cap.env_vars_read.setdefault(norm_key, None)
+                if cap is not None:
+                    cap.env_vars_read.setdefault(norm_key, None)
+                elif col is not None and _is_collection_user_env_caller(tracer):
+                    col.env_vars_read.add(norm_key)
             raise
         if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-            cap.env_vars_read[norm_key] = val if isinstance(val, str) else str(val)
+            if cap is not None:
+                cap.env_vars_read[norm_key] = val if isinstance(val, str) else str(val)
+            elif col is not None and _is_collection_user_env_caller(tracer):
+                col.env_vars_read.add(norm_key)
         return val
 
     environ_cls.__getitem__ = _traced_getitem  # type: ignore[method-assign]
@@ -281,11 +386,14 @@ class _WorkerTracer:
             root_s = root_s + os.sep
         self.root_str = root_s
         self.root_lower = root_s.lower()
+        self.stdlib_prefixes = _build_stdlib_and_site_prefixes(self.root_str, self.root_lower)
         self.granularity = granularity
         self.capture_symbols = capture_symbols
         self.tainted_markers = tainted_markers
         self.tainted_fixtures = tainted_fixtures
         self.active: _ActiveTestCapture | None = None
+        self.collect_cap: _CollectCapture | None = None
+        self.file_collect_cap: _CollectCapture | None = None
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
@@ -335,8 +443,21 @@ class _WorkerTracer:
     def pause(self) -> None:
         global _ACTIVE_TRACER
         self.active = None
+        self.collect_cap = None
+        self.file_collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
+
+    def begin_collect(self) -> None:
+        self.active = None
+        self.file_collect_cap = None
+        self.collect_cap = _CollectCapture()
+
+    def end_collect(self) -> _CollectCapture | None:
+        cap = self.collect_cap
+        self.collect_cap = None
+        self.file_collect_cap = None
+        return cap
 
     def resume(self, granularity: str, capture_symbols: bool) -> None:
         global _ACTIVE_TRACER
@@ -353,6 +474,8 @@ class _WorkerTracer:
             return
         self._installed = False
         self.active = None
+        self.collect_cap = None
+        self.file_collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
         if self.tool_id is not None and hasattr(sys, "monitoring"):
@@ -763,22 +886,67 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 class _WorkerPlugin:
-    """Lightweight pytest plugin to track deselected items and collection errors."""
+    """Lightweight pytest plugin to track deselected items, skips, and per-file collection caps."""
 
-    def __init__(self) -> None:
+    def __init__(self, tracer: _WorkerTracer) -> None:
+        self._tracer = tracer
         self.deselected_count: int = 0
+        self.deselected_by_file: dict[str, int] = {}
         self.collection_errors: list[str] = []
+        self.skipped_files: set[str] = set()
+        self.file_collect_caps: dict[str, _CollectCapture] = {}
+        self._active_file_stack: list[tuple[str, _CollectCapture]] = []
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
+        self.deselected_by_file = {}
         self.collection_errors = []
+        self.skipped_files = set()
+        self.file_collect_caps = {}
+        self._active_file_stack = []
 
     def pytest_deselected(self, items: list[Any]) -> None:
         self.deselected_count += len(items)
+        for it in items:
+            rel = _normalize_repo_rel(
+                getattr(it, "path", None),
+                self._tracer.root_str,
+                self._tracer.root_lower,
+            )
+            if rel is None:
+                nid = getattr(it, "nodeid", "")
+                if nid:
+                    rel = nid.split("::", 1)[0].replace("\\", "/")
+            if rel:
+                self.deselected_by_file[rel] = self.deselected_by_file.get(rel, 0) + 1
+
+    def pytest_collectstart(self, collector: Any) -> None:
+        cpath = getattr(collector, "path", None)
+        if cpath is not None and type(collector).__name__ == "Module":
+            rel = _normalize_repo_rel(cpath, self._tracer.root_str, self._tracer.root_lower)
+            if rel:
+                cap = self.file_collect_caps.setdefault(rel, _CollectCapture())
+                self._active_file_stack.append((rel, cap))
+                if self._tracer.collect_cap is not None:
+                    self._tracer.file_collect_cap = cap
 
     def pytest_collectreport(self, report: Any) -> None:
         if report.failed:
             self.collection_errors.append(str(report.longrepr))
+        elif getattr(report, "skipped", False):
+            nid = getattr(report, "nodeid", "")
+            if nid:
+                self.skipped_files.add(nid.split("::", 1)[0].replace("\\", "/"))
+            if self._active_file_stack:
+                self.skipped_files.add(self._active_file_stack[-1][0])
+        if self._active_file_stack:
+            nid = getattr(report, "nodeid", "").replace("\\", "/")
+            top_rel, _ = self._active_file_stack[-1]
+            if nid == top_rel:
+                self._active_file_stack.pop()
+                self._tracer.file_collect_cap = (
+                    self._active_file_stack[-1][1] if self._active_file_stack else None
+                )
 
 
 def _make_keepalive_item(session: Any) -> Any:
@@ -1326,7 +1494,12 @@ def main() -> int:
     from _pytest.config import _prepareconfig
     from _pytest.main import Session
 
-    worker_plugin = _WorkerPlugin()
+    tracer = _WorkerTracer(
+        root=project_root,
+        tainted_markers=tainted_markers,
+        tainted_fixtures=tainted_fixtures,
+    )
+    worker_plugin = _WorkerPlugin(tracer)
 
     pytest_args: list[str] = [
         "-p",
@@ -1366,11 +1539,6 @@ def main() -> int:
 
     keepalive_sentinel = _make_keepalive_item(session)
     module_safe_cache: dict[Path, bool] = {}
-    tracer = _WorkerTracer(
-        root=project_root,
-        tainted_markers=tainted_markers,
-        tainted_fixtures=tainted_fixtures,
-    )
 
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 
@@ -1495,6 +1663,12 @@ def main() -> int:
             db_before_ms = float(db_stats["db_setup_ms"])
             hits_before = int(db_stats["db_template_hits"])
 
+            if trace_enabled:
+                tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)
+                tracer.begin_collect()
+            else:
+                tracer.pause()
+
             t_col0 = time.perf_counter()
             collect_error: str | None = None
             items: list[Any] = []
@@ -1506,9 +1680,12 @@ def main() -> int:
                 if isinstance(exc, KeyboardInterrupt):
                     raise
                 collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+            finally:
+                collect_cap = tracer.end_collect() if trace_enabled else None
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
             if collect_error or worker_plugin.collection_errors:
+                tracer.pause()
                 err_text = collect_error or "\n".join(worker_plugin.collection_errors)
                 chan.send(
                     {
@@ -1519,6 +1696,48 @@ def main() -> int:
                     }
                 )
                 continue
+
+            norm_unit_paths = [p.replace("\\", "/") for p in paths]
+            norm_unit_path_set = set(norm_unit_paths)
+            unfiltered_files: set[str] = set()
+            all_prefixes_in_unit = True
+            for it in items:
+                rel = _normalize_repo_rel(
+                    getattr(it, "path", None), tracer.root_str, tracer.root_lower
+                )
+                if rel is None:
+                    rel = it.nodeid.split("::", 1)[0].replace("\\", "/")
+                if rel not in norm_unit_path_set:
+                    all_prefixes_in_unit = False
+                unfiltered_files.add(rel)
+
+            empty_files_payload: list[dict[str, Any]] = []
+            if explicit_nodeids is None and shard_index == 0 and all_prefixes_in_unit:
+                unit_tainted = bool(collect_cap.tainted) if collect_cap is not None else False
+                unit_envs = collect_cap.env_vars_read if collect_cap is not None else set()
+                unit_assets = collect_cap.read_assets if collect_cap is not None else set()
+                unit_py = collect_cap.opened_py_files if collect_cap is not None else set()
+                if not unit_tainted:
+                    for norm_p in norm_unit_paths:
+                        if norm_p in unfiltered_files or norm_p in worker_plugin.skipped_files:
+                            continue
+                        fcap = worker_plugin.file_collect_caps.get(norm_p)
+                        if fcap is not None and fcap.tainted:
+                            continue
+                        entry: dict[str, Any] = {
+                            "file_path": norm_p,
+                            "deselected": worker_plugin.deselected_by_file.get(norm_p, 0),
+                        }
+                        merged_envs = unit_envs | (fcap.env_vars_read if fcap is not None else set())
+                        merged_assets = unit_assets | (fcap.read_assets if fcap is not None else set())
+                        merged_py = unit_py | (fcap.opened_py_files if fcap is not None else set())
+                        if merged_envs:
+                            entry["collection_env_vars"] = sorted(merged_envs)
+                        if merged_assets:
+                            entry["collection_read_assets"] = sorted(merged_assets)
+                        if merged_py:
+                            entry["collection_py_files"] = sorted(merged_py)
+                        empty_files_payload.append(entry)
 
             if exclude_nodeids:
                 excluded = set(exclude_nodeids)
@@ -1553,17 +1772,19 @@ def main() -> int:
                 else 0
             )
 
-            chan.send(
-                {
-                    "event": "unit_collected",
-                    "unit_id": unit_id,
-                    "nodeids": [it.nodeid for it in items],
-                    "deselected": reported_deselected,
-                    "collect_ms": collect_ms,
-                }
-            )
+            unit_collected_msg: dict[str, Any] = {
+                "event": "unit_collected",
+                "unit_id": unit_id,
+                "nodeids": [it.nodeid for it in items],
+                "deselected": reported_deselected,
+                "collect_ms": collect_ms,
+            }
+            if empty_files_payload:
+                unit_collected_msg["empty_files"] = empty_files_payload
+            chan.send(unit_collected_msg)
 
             if collect_only:
+                tracer.pause()
                 if active_cov is not None and cov_running and not continuous_cold_cov:
                     with contextlib.suppress(Exception):
                         active_cov.stop()

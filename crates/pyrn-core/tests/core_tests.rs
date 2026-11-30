@@ -1849,3 +1849,186 @@ fn logger_channel_names_do_not_create_false_string_module_ref_hubs() {
         "get_logger('pkg.worker') must not create a false StringModuleRef edge while importlib.import_module('pkg.worker') still does"
     );
 }
+
+#[test]
+fn file_collection_keys_raw_hash_closure_env_vars_and_parse_fallback() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"colkey\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/pkg/__init__.py", b"".to_vec());
+    base.insert(
+        "src/pkg/helper.py",
+        b"import os\nFLAG = os.environ.get('HELPER_FLAG')\nVAL = 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_sample.py",
+        b"from pkg.helper import VAL\ndef test_one():\n    assert VAL == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_broken.py",
+        b"def test_bad(:\n    pass\n".to_vec(),
+    );
+
+    let files = BTreeSet::from([
+        "tests/test_sample.py".to_owned(),
+        "tests/test_broken.py".to_owned(),
+    ]);
+    let graph_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let keys_base = graph_base.compute_file_collection_keys(&files, &BTreeMap::new());
+    let rec_sample = &keys_base["tests/test_sample.py"];
+    assert!(rec_sample.cacheable);
+    assert!(rec_sample.closure_files.contains("tests/test_sample.py"));
+    assert!(rec_sample.closure_files.contains("src/pkg/helper.py"));
+    assert!(rec_sample.hashed_env_keys.contains("HELPER_FLAG"));
+    assert!(
+        !keys_base["tests/test_broken.py"].cacheable,
+        "parse_fallback test file must not be cacheable"
+    );
+
+    // 1. Even a comment-only edit invalidates `file_key` because raw hashes are always used.
+    let mut comment_edit = base.clone();
+    comment_edit.insert(
+        "tests/test_sample.py",
+        b"# comment changed\nfrom pkg.helper import VAL\ndef test_one():\n    assert VAL == 1\n"
+            .to_vec(),
+    );
+    let graph_comment = DependencyGraph::build(&comment_edit, None, GraphConfig::default());
+    let keys_comment = graph_comment.compute_file_collection_keys(&files, &BTreeMap::new());
+    assert_ne!(
+        rec_sample.file_key, keys_comment["tests/test_sample.py"].file_key,
+        "raw-hash collection key must change on any byte edit"
+    );
+
+    // 2. Editing a transitive helper dependency invalidates `file_key`.
+    let mut helper_edit = base.clone();
+    helper_edit.insert(
+        "src/pkg/helper.py",
+        b"import os\nFLAG = os.environ.get('HELPER_FLAG')\nVAL = 2\n".to_vec(),
+    );
+    let graph_helper = DependencyGraph::build(&helper_edit, None, GraphConfig::default());
+    let keys_helper = graph_helper.compute_file_collection_keys(&files, &BTreeMap::new());
+    assert_ne!(
+        rec_sample.file_key, keys_helper["tests/test_sample.py"].file_key,
+        "editing a transitive dependency must invalidate file_key"
+    );
+
+    // 3. Changing an env var read in a transitive dependency invalidates `file_key`.
+    let env_set = BTreeMap::from([("HELPER_FLAG".to_owned(), "1".to_owned())]);
+    let keys_env = graph_base.compute_file_collection_keys(&files, &env_set);
+    assert_ne!(
+        rec_sample.file_key, keys_env["tests/test_sample.py"].file_key,
+        "changing closure env_vars_read must invalidate file_key"
+    );
+
+    // 4. Parse fallback in a transitive dependency marks dependent test file uncacheable.
+    let mut broken_dep = base.clone();
+    broken_dep.insert("src/pkg/helper.py", b"def broken(:\n".to_vec());
+    let graph_broken_dep = DependencyGraph::build(&broken_dep, None, GraphConfig::default());
+    let keys_broken_dep = graph_broken_dep.compute_file_collection_keys(&files, &BTreeMap::new());
+    assert!(
+        !keys_broken_dep["tests/test_sample.py"].cacheable,
+        "parse_fallback in transitive dependency must mark collection key uncacheable"
+    );
+}
+
+#[cfg(feature = "cache")]
+#[test]
+fn cas_empty_collection_cache_put_lookup_role_isolation_and_prune() {
+    use pyrn_core::{CachedEmptyCollectionEntry, CasTestCache};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("cas_empty_test.sqlite3");
+    let mut cas = CasTestCache::open(&db_path).expect("open cas");
+
+    let verify_entry = CachedEmptyCollectionEntry {
+        role: SlotRole::Verify,
+        project_fp: "proj_a".to_owned(),
+        env_fingerprint: "col_env_1".to_owned(),
+        file_key: "fkey_1".to_owned(),
+        file_path: "tests/test_other.py".to_owned(),
+        deselected: 7,
+        commit_sha: "abc123".to_owned(),
+        confidence_tier: ConfidenceTier::FullVerified.as_str().to_owned(),
+        created_at_epoch_s: 100,
+        hit_count: 0,
+    };
+    let agent_entry = CachedEmptyCollectionEntry {
+        role: SlotRole::Agent,
+        ..verify_entry.clone()
+    };
+
+    let inserted = cas
+        .put_empty_collection_batch(&[verify_entry.clone(), agent_entry])
+        .expect("put_empty_collection_batch");
+    assert_eq!(inserted, 2);
+
+    // Verify lookup returns exact entry and bumps hit_count.
+    let hits = cas
+        .lookup_empty_collection_hits(
+            SlotRole::Verify,
+            "proj_a",
+            "col_env_1",
+            &["fkey_1".to_owned()],
+            true,
+        )
+        .expect("lookup verify");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits["fkey_1"].file_path, "tests/test_other.py");
+    assert_eq!(hits["fkey_1"].deselected, 7);
+
+    let hits2 = cas
+        .lookup_empty_collection_hits(
+            SlotRole::Verify,
+            "proj_a",
+            "col_env_1",
+            &["fkey_1".to_owned()],
+            false,
+        )
+        .expect("lookup verify second time");
+    assert_eq!(hits2["fkey_1"].hit_count, 1);
+
+    // Different env_fingerprint / project_fp misses cleanly.
+    let miss_env = cas
+        .lookup_empty_collection_hits(
+            SlotRole::Verify,
+            "proj_a",
+            "col_env_2",
+            &["fkey_1".to_owned()],
+            false,
+        )
+        .expect("lookup different env");
+    assert!(miss_env.is_empty());
+
+    // Role-filtered prune removes ONLY Agent rows while keeping Verify rows intact.
+    let pruned_agent = cas
+        .prune_older_than_days(1, Some(SlotRole::Agent))
+        .expect("prune agent");
+    assert_eq!(pruned_agent, 1);
+    let agent_after = cas
+        .lookup_empty_collection_hits(
+            SlotRole::Agent,
+            "proj_a",
+            "col_env_1",
+            &["fkey_1".to_owned()],
+            false,
+        )
+        .expect("lookup agent after prune");
+    assert!(agent_after.is_empty());
+    let verify_after = cas
+        .lookup_empty_collection_hits(
+            SlotRole::Verify,
+            "proj_a",
+            "col_env_1",
+            &["fkey_1".to_owned()],
+            false,
+        )
+        .expect("lookup verify after agent prune");
+    assert_eq!(verify_after.len(), 1);
+
+    // Full prune (`0` days) removes remaining Verify row.
+    let pruned_all = cas.prune_older_than_days(0, None).expect("prune all");
+    assert_eq!(pruned_all, 1);
+}

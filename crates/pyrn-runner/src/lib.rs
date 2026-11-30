@@ -52,10 +52,10 @@ pub use progress::{
 };
 pub use protocol::{
     CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
-    DaemonRequest, DaemonResponse, DynamicTestTrace, DynamicTraceFile, ExecVerdict,
-    IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES,
-    ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord,
-    WorkerCommand, WorkerEvent, WorkerStats,
+    DaemonRequest, DaemonResponse, DynamicTestTrace, DynamicTraceFile, EmptyCollectedFile,
+    ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES,
+    MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome,
+    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
@@ -74,12 +74,12 @@ pub use supervisor::{
 };
 
 use anyhow::{Context, Result, bail};
-use pyrn_core::cache::{CachedTestEntry, CasTestCache};
+use pyrn_core::cache::{CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
 use pyrn_core::git_replay::git_changed_specs_against_base;
 use pyrn_core::graph::{ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
-use pyrn_core::key::TestCacheKeyRecord;
+use pyrn_core::key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -262,6 +262,16 @@ pub async fn execute_unified_run_with_env(
     let env_map = match env_override {
         Some(custom) => normalize_env_map(custom),
         None => collect_normalized_env(),
+    };
+    let collection_env_map = match env_override {
+        Some(custom) => {
+            let mut merged = collect_normalized_env();
+            for (k, v) in normalize_env_map(custom) {
+                merged.insert(k, v);
+            }
+            merged
+        }
+        None => env_map.clone(),
     };
 
     let mut base_graph_cfg = GraphConfig::from_project(pyrn_cfg.clone());
@@ -566,6 +576,96 @@ pub async fn execute_unified_run_with_env(
         files_to_run.push(file.clone());
     }
 
+    // 3b. Consult content-addressed verified empty-collection cache (`collection_empty_cache`)
+    //     for filtered `--cache` runs (`-m` / `-k`) without coverage capture or `--collect-only`.
+    //     Never skips a file with explicit nodeid selectors or partial `test_cache` exclusions,
+    //     and always retains at least 1 probe file if every selected file would be skipped with
+    //     zero cached test hits so pytest still validates `-m`/`-k` syntax, `--strict-markers`,
+    //     and exact empty-collection exit codes.
+    let has_selector = run_cfg
+        .markers
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty())
+        || run_cfg
+            .keyword
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+    let empty_cache_enabled =
+        opts.cache && !run_cfg.collect_only && !run_cfg.coverage_enabled() && has_selector;
+
+    let collection_env_fp_opt = if empty_cache_enabled {
+        compute_collection_env_fingerprint(
+            &project_root,
+            &tree,
+            &graph,
+            effective_tier,
+            &run_cfg,
+            &selected_files,
+            &collection_env_map,
+        )
+    } else {
+        None
+    };
+
+    let mut empty_cached_deselected = 0usize;
+    if empty_cache_enabled
+        && !bypass_cas_reads
+        && let (Some(cas), Some(col_env)) = (cas_opt.as_mut(), collection_env_fp_opt.as_ref())
+    {
+        let empty_candidates: BTreeSet<String> = files_to_run
+            .iter()
+            .filter(|f| {
+                static_cached_by_file.get(*f).copied().unwrap_or(0) == 0
+                    && !exclude_by_file.contains_key(*f)
+                    && !resolved_targets.explicit_nodeids_by_file.contains_key(*f)
+                    && run_cfg
+                        .explicit_nodeids_by_file
+                        .as_ref()
+                        .is_none_or(|m| !m.contains_key(*f))
+            })
+            .cloned()
+            .collect();
+
+        if !empty_candidates.is_empty() {
+            let file_keys =
+                graph.compute_file_collection_keys(&empty_candidates, &collection_env_map);
+            let lookup_keys: Vec<String> = file_keys
+                .values()
+                .filter(|r| r.cacheable)
+                .map(|r| r.file_key.clone())
+                .collect();
+            let empty_hits = cas.lookup_empty_collection_hits(
+                run_cfg.role,
+                &graph.project_fingerprint,
+                &col_env.fingerprint,
+                &lookup_keys,
+                true,
+            )?;
+
+            if !empty_hits.is_empty() {
+                let mut remaining: Vec<String> = Vec::with_capacity(files_to_run.len());
+                let mut skipped_empty: Vec<(String, usize)> = Vec::new();
+                for file in files_to_run {
+                    if let Some(rec) = file_keys.get(&file)
+                        && rec.cacheable
+                        && let Some(hit) = empty_hits.get(&rec.file_key)
+                    {
+                        empty_cached_deselected += hit.deselected;
+                        skipped_empty.push((file, hit.deselected));
+                        continue;
+                    }
+                    remaining.push(file);
+                }
+                if remaining.is_empty() && cached_records.is_empty() && !skipped_empty.is_empty() {
+                    let (probe_file, probe_desel) = skipped_empty.remove(0);
+                    empty_cached_deselected = empty_cached_deselected.saturating_sub(probe_desel);
+                    remaining.push(probe_file);
+                }
+                files_to_run = remaining;
+            }
+        }
+    }
+
     let cached_count = cached_records.len();
 
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
@@ -588,6 +688,7 @@ pub async fn execute_unified_run_with_env(
         rep.tests_selected = tests_selected;
         rep.tests_cached = cached_count;
         rep.tests_tainted = tests_tainted;
+        rep.deselected = empty_cached_deselected;
         rep.tia_parse_ms = tia_parse_ms;
         rep.tia_graph_ms = tia_graph_ms;
         rep.results = cached_records;
@@ -637,6 +738,7 @@ pub async fn execute_unified_run_with_env(
         rep.tests_selected = tests_selected.max(rep.total_collected + cached_count);
         rep.tests_cached = cached_count;
         rep.tests_tainted = tests_tainted;
+        rep.deselected += empty_cached_deselected;
         rep.tier = effective_tier;
 
         if !cached_records.is_empty() {
@@ -651,180 +753,333 @@ pub async fn execute_unified_run_with_env(
         rep
     };
 
-    // 5. Seed ONLY verified all-passing, non-tainted base nodeid families back into CasTestCache!
+    // 5. Seed ONLY verified all-passing, non-tainted base nodeid families and verified
+    //    empty-collected files back into CasTestCache!
     let mut cache_seeded = 0usize;
-    if let Some(ref mut cas) = cas_opt
-        && !report.results.is_empty()
-    {
-        let mut dynamic_taint_by_base: BTreeSet<String> = BTreeSet::new();
-        for tr in &report.traces {
-            if !tr.taint_reasons.is_empty() {
-                dynamic_taint_by_base.insert(base_nodeid(&tr.nodeid));
-            }
-        }
-
-        // If new traces discovered `env_vars_read` or `read_assets`, recompute keys using the
-        // EXACT same `base_graph_cfg` (preserving `django_settings_module`!) so lookup and seed
-        // `env_fingerprint`s always match 100%!
+    if let Some(ref mut cas) = cas_opt {
         let mut updated_graph_opt: Option<DependencyGraph> = None;
-        if !report.traces.is_empty() {
-            let new_trace_bundle = DynamicTraceFile {
-                schema_version: 1,
-                python_version: String::new(),
-                monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
-                total_wall_ms: report.wall_ms as f64,
-                tests: report.traces.clone(),
-            };
-            dynamic_idx.merge(new_trace_bundle);
+        let commit_sha = opts
+            .commit_sha
+            .clone()
+            .unwrap_or_else(|| "working-tree".to_owned());
 
-            let merged_list: Vec<DynamicTestTrace> =
-                dynamic_idx.by_nodeid.values().cloned().collect();
-            let _ = write_trace_file(&persisted_trace_path, &merged_list, report.wall_ms as f64);
-
-            let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
-            let updated_graph = DependencyGraph::build(&tree, Some(&dynamic_idx), re_cfg);
-            let updated_keys = updated_graph.compute_all_cache_keys(&env_map, effective_tier);
-            for rec in updated_keys {
-                if key_by_base_nodeid.contains_key(&rec.nodeid) {
-                    key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
+        if !report.results.is_empty() {
+            let mut dynamic_taint_by_base: BTreeSet<String> = BTreeSet::new();
+            for tr in &report.traces {
+                if !tr.taint_reasons.is_empty() {
+                    dynamic_taint_by_base.insert(base_nodeid(&tr.nodeid));
                 }
             }
-            updated_graph_opt = Some(updated_graph);
-        }
 
-        // Aggregate executed outcomes per base nodeid (handling parametrized families soundly).
-        let mut family_outcomes: BTreeMap<String, (usize, usize, f64)> = BTreeMap::new();
-        for r in &report.results {
-            if r.outcome == TestOutcome::Cached {
-                continue;
-            }
-            let base = base_nodeid(&r.nodeid);
-            let entry = family_outcomes.entry(base).or_insert((0, 0, 0.0));
-            if r.outcome == TestOutcome::Passed {
-                entry.0 += 1;
-            } else {
-                entry.1 += 1;
-            }
-            entry.2 += r.total_ms;
-        }
-
-        let eligible_families: Vec<(String, f64)> = family_outcomes
-            .into_iter()
-            .filter_map(|(base_nid, (passed_n, non_passed_n, dur_ms))| {
-                if passed_n == 0
-                    || non_passed_n > 0
-                    || dynamic_taint_by_base.contains(&base_nid)
-                    || !key_by_base_nodeid.contains_key(&base_nid)
-                {
-                    None
-                } else {
-                    Some((base_nid, dur_ms))
-                }
-            })
-            .collect();
-
-        if !eligible_families.is_empty() {
-            let commit_sha = opts
-                .commit_sha
-                .clone()
-                .unwrap_or_else(|| "working-tree".to_owned());
-            let mut to_seed = Vec::new();
-            let mut seeded_nodeids: BTreeSet<String> = BTreeSet::new();
-
-            for (base_nid, dur_ms) in &eligible_families {
-                let Some(key_rec) = key_by_base_nodeid.get(base_nid) else {
-                    continue;
+            // If new traces discovered `env_vars_read` or `read_assets`, recompute keys using the
+            // EXACT same `base_graph_cfg` (preserving `django_settings_module`!) so lookup and seed
+            // `env_fingerprint`s always match 100%!
+            if !report.traces.is_empty() {
+                let new_trace_bundle = DynamicTraceFile {
+                    schema_version: 1,
+                    python_version: String::new(),
+                    monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+                    total_wall_ms: report.wall_ms as f64,
+                    tests: report.traces.clone(),
                 };
-                if key_rec.safety.is_tainted() {
-                    continue;
+                dynamic_idx.merge(new_trace_bundle);
+
+                let merged_list: Vec<DynamicTestTrace> =
+                    dynamic_idx.by_nodeid.values().cloned().collect();
+                let _ =
+                    write_trace_file(&persisted_trace_path, &merged_list, report.wall_ms as f64);
+
+                let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
+                let updated_graph = DependencyGraph::build(&tree, Some(&dynamic_idx), re_cfg);
+                let updated_keys = updated_graph.compute_all_cache_keys(&env_map, effective_tier);
+                for rec in updated_keys {
+                    if key_by_base_nodeid.contains_key(&rec.nodeid) {
+                        key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
+                    }
                 }
-                seeded_nodeids.insert(base_nid.clone());
-                to_seed.push(CachedTestEntry {
-                    cache_key: key_rec.cache_key.clone(),
-                    role: run_cfg.role,
-                    project_fp: graph.project_fingerprint.clone(),
-                    env_fingerprint: cas_env_fp.clone(),
-                    nodeid: base_nid.clone(),
-                    outcome: "passed".to_owned(),
-                    duration_ms: *dur_ms,
-                    commit_sha: commit_sha.clone(),
-                    witness_128b: "pass".to_owned(),
-                    confidence_tier: effective_tier.as_str().to_owned(),
-                    created_at_epoch_s: 0,
-                    hit_count: 0,
-                });
+                updated_graph_opt = Some(updated_graph);
             }
 
-            // Monotonic cross-tier dual-seeding: a verified passing run at a stronger confidence
-            // tier (`FullVerified` > `TransitiveImpacted` > `StrictImpacted`) also seeds keys for
-            // strictly weaker tiers so PR runs (`--tier strict --tia --cache`) get hits from
-            // `main`-seeded `--tier full --cache` databases, while weaker runs never satisfy
-            // stronger tiers.
-            let lower_tiers = lower_tiers_to_dual_seed(effective_tier);
-            if !lower_tiers.is_empty() {
-                let eligible_set: BTreeSet<&str> = eligible_families
-                    .iter()
-                    .map(|(nid, _)| nid.as_str())
-                    .collect();
-                let current_graph = updated_graph_opt.as_ref().unwrap_or(&graph);
-                let dynamic_ref = (!dynamic_idx.is_empty()).then_some(&dynamic_idx);
+            // Aggregate executed outcomes per base nodeid (handling parametrized families soundly).
+            let mut family_outcomes: BTreeMap<String, (usize, usize, f64)> = BTreeMap::new();
+            for r in &report.results {
+                if r.outcome == TestOutcome::Cached {
+                    continue;
+                }
+                let base = base_nodeid(&r.nodeid);
+                let entry = family_outcomes.entry(base).or_insert((0, 0, 0.0));
+                if r.outcome == TestOutcome::Passed {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+                entry.2 += r.total_ms;
+            }
 
-                for &lower_tier in lower_tiers {
-                    let owned_graph;
-                    let tier_graph: &DependencyGraph = if effective_tier
-                        == ConfidenceTier::FullVerified
-                        && lower_tier == ConfidenceTier::TransitiveImpacted
+            let eligible_families: Vec<(String, f64)> = family_outcomes
+                .into_iter()
+                .filter_map(|(base_nid, (passed_n, non_passed_n, dur_ms))| {
+                    if passed_n == 0
+                        || non_passed_n > 0
+                        || dynamic_taint_by_base.contains(&base_nid)
+                        || !key_by_base_nodeid.contains_key(&base_nid)
                     {
-                        // Both `FullVerified` and `TransitiveImpacted` share the exact same
-                        // `effective_for_tier` graph configuration (`StrictAllImports`, raw hash).
-                        current_graph
+                        None
                     } else {
-                        let (lower_cfg, _) = base_graph_cfg.clone().effective_for_tier(lower_tier);
-                        owned_graph = DependencyGraph::build(&tree, dynamic_ref, lower_cfg);
-                        &owned_graph
+                        Some((base_nid, dur_ms))
+                    }
+                })
+                .collect();
+
+            if !eligible_families.is_empty() {
+                let mut to_seed = Vec::new();
+                let mut seeded_nodeids: BTreeSet<String> = BTreeSet::new();
+
+                for (base_nid, dur_ms) in &eligible_families {
+                    let Some(key_rec) = key_by_base_nodeid.get(base_nid) else {
+                        continue;
                     };
+                    if key_rec.safety.is_tainted() {
+                        continue;
+                    }
+                    seeded_nodeids.insert(base_nid.clone());
+                    to_seed.push(CachedTestEntry {
+                        cache_key: key_rec.cache_key.clone(),
+                        role: run_cfg.role,
+                        project_fp: graph.project_fingerprint.clone(),
+                        env_fingerprint: cas_env_fp.clone(),
+                        nodeid: base_nid.clone(),
+                        outcome: "passed".to_owned(),
+                        duration_ms: *dur_ms,
+                        commit_sha: commit_sha.clone(),
+                        witness_128b: "pass".to_owned(),
+                        confidence_tier: effective_tier.as_str().to_owned(),
+                        created_at_epoch_s: 0,
+                        hit_count: 0,
+                    });
+                }
 
-                    let tier_cas_env_fp = compute_cas_env_fingerprint(
-                        &tier_graph.env_fingerprint,
-                        run_cfg.markers.as_deref(),
-                        run_cfg.keyword.as_deref(),
-                    );
-                    let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_graph
-                        .compute_all_cache_keys(&env_map, lower_tier)
-                        .into_iter()
-                        .filter(|rec| eligible_set.contains(rec.nodeid.as_str()))
-                        .map(|rec| (rec.nodeid.clone(), rec))
+                // Monotonic cross-tier dual-seeding: a verified passing run at a stronger confidence
+                // tier (`FullVerified` > `TransitiveImpacted` > `StrictImpacted`) also seeds keys for
+                // strictly weaker tiers so PR runs (`--tier strict --tia --cache`) get hits from
+                // `main`-seeded `--tier full --cache` databases, while weaker runs never satisfy
+                // stronger tiers.
+                let lower_tiers = lower_tiers_to_dual_seed(effective_tier);
+                if !lower_tiers.is_empty() {
+                    let eligible_set: BTreeSet<&str> = eligible_families
+                        .iter()
+                        .map(|(nid, _)| nid.as_str())
                         .collect();
+                    let current_graph = updated_graph_opt.as_ref().unwrap_or(&graph);
+                    let dynamic_ref = (!dynamic_idx.is_empty()).then_some(&dynamic_idx);
 
-                    for (base_nid, dur_ms) in &eligible_families {
-                        let Some(key_rec) = tier_keys.get(base_nid) else {
+                    for &lower_tier in lower_tiers {
+                        let owned_graph;
+                        let tier_graph: &DependencyGraph = if effective_tier
+                            == ConfidenceTier::FullVerified
+                            && lower_tier == ConfidenceTier::TransitiveImpacted
+                        {
+                            // Both `FullVerified` and `TransitiveImpacted` share the exact same
+                            // `effective_for_tier` graph configuration (`StrictAllImports`, raw hash).
+                            current_graph
+                        } else {
+                            let (lower_cfg, _) =
+                                base_graph_cfg.clone().effective_for_tier(lower_tier);
+                            owned_graph = DependencyGraph::build(&tree, dynamic_ref, lower_cfg);
+                            &owned_graph
+                        };
+
+                        let tier_cas_env_fp = compute_cas_env_fingerprint(
+                            &tier_graph.env_fingerprint,
+                            run_cfg.markers.as_deref(),
+                            run_cfg.keyword.as_deref(),
+                        );
+                        let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_graph
+                            .compute_all_cache_keys(&env_map, lower_tier)
+                            .into_iter()
+                            .filter(|rec| eligible_set.contains(rec.nodeid.as_str()))
+                            .map(|rec| (rec.nodeid.clone(), rec))
+                            .collect();
+
+                        for (base_nid, dur_ms) in &eligible_families {
+                            let Some(key_rec) = tier_keys.get(base_nid) else {
+                                continue;
+                            };
+                            if key_rec.safety.is_tainted() {
+                                continue;
+                            }
+                            seeded_nodeids.insert(base_nid.clone());
+                            to_seed.push(CachedTestEntry {
+                                cache_key: key_rec.cache_key.clone(),
+                                role: run_cfg.role,
+                                project_fp: tier_graph.project_fingerprint.clone(),
+                                env_fingerprint: tier_cas_env_fp.clone(),
+                                nodeid: base_nid.clone(),
+                                outcome: "passed".to_owned(),
+                                duration_ms: *dur_ms,
+                                commit_sha: commit_sha.clone(),
+                                witness_128b: "pass".to_owned(),
+                                confidence_tier: lower_tier.as_str().to_owned(),
+                                created_at_epoch_s: 0,
+                                hit_count: 0,
+                            });
+                        }
+                    }
+                }
+
+                if !to_seed.is_empty() {
+                    cas.put_passing_batch(&to_seed)?;
+                    cache_seeded = seeded_nodeids.len();
+                }
+            }
+        }
+
+        // 5b. Seed verified empty-collected files (with monotonic cross-tier dual-seeding)
+        //     even when `report.results` is empty (e.g. a selector matching 0 tests in a unit).
+        if empty_cache_enabled
+            && !report.empty_collected_files.is_empty()
+            && report.collection_errors.is_empty()
+            && report.crashed == 0
+            && report.timed_out == 0
+        {
+            let executed_result_files: BTreeSet<String> = report
+                .results
+                .iter()
+                .filter(|r| r.outcome != TestOutcome::Cached)
+                .map(|r| normalize_rel_path(r.nodeid.split("::").next().unwrap_or(&r.nodeid)))
+                .collect();
+
+            let eligible_empty: Vec<&EmptyCollectedFile> = report
+                .empty_collected_files
+                .iter()
+                .filter(|ecf| {
+                    !executed_result_files.contains(&ecf.file_path)
+                        && !exclude_by_file.contains_key(&ecf.file_path)
+                        && !resolved_targets
+                            .explicit_nodeids_by_file
+                            .contains_key(&ecf.file_path)
+                        && run_cfg
+                            .explicit_nodeids_by_file
+                            .as_ref()
+                            .is_none_or(|m| !m.contains_key(&ecf.file_path))
+                })
+                .collect();
+
+            if !eligible_empty.is_empty() {
+                let current_graph = updated_graph_opt.as_ref().unwrap_or(&graph);
+                let seed_col_env_opt = if updated_graph_opt.is_some() {
+                    compute_collection_env_fingerprint(
+                        &project_root,
+                        &tree,
+                        current_graph,
+                        effective_tier,
+                        &run_cfg,
+                        &selected_files,
+                        &collection_env_map,
+                    )
+                } else {
+                    collection_env_fp_opt.clone()
+                };
+
+                if let Some(seed_col_env) = seed_col_env_opt {
+                    let candidate_paths: BTreeSet<String> =
+                        eligible_empty.iter().map(|e| e.file_path.clone()).collect();
+                    let seed_keys = current_graph
+                        .compute_file_collection_keys(&candidate_paths, &collection_env_map);
+
+                    let mut empty_to_seed: Vec<CachedEmptyCollectionEntry> = Vec::new();
+                    let mut sound_empty: Vec<&EmptyCollectedFile> = Vec::new();
+                    for ecf in &eligible_empty {
+                        let Some(key_rec) = seed_keys.get(&ecf.file_path) else {
                             continue;
                         };
-                        if key_rec.safety.is_tainted() {
+                        if !key_rec.cacheable
+                            || !collection_entry_is_sound(ecf, key_rec, &seed_col_env, &pyrn_cfg)
+                        {
                             continue;
                         }
-                        seeded_nodeids.insert(base_nid.clone());
-                        to_seed.push(CachedTestEntry {
-                            cache_key: key_rec.cache_key.clone(),
+                        sound_empty.push(*ecf);
+                        empty_to_seed.push(CachedEmptyCollectionEntry {
                             role: run_cfg.role,
-                            project_fp: tier_graph.project_fingerprint.clone(),
-                            env_fingerprint: tier_cas_env_fp.clone(),
-                            nodeid: base_nid.clone(),
-                            outcome: "passed".to_owned(),
-                            duration_ms: *dur_ms,
+                            project_fp: current_graph.project_fingerprint.clone(),
+                            env_fingerprint: seed_col_env.fingerprint.clone(),
+                            file_key: key_rec.file_key.clone(),
+                            file_path: ecf.file_path.clone(),
+                            deselected: ecf.deselected,
                             commit_sha: commit_sha.clone(),
-                            witness_128b: "pass".to_owned(),
-                            confidence_tier: lower_tier.as_str().to_owned(),
+                            confidence_tier: effective_tier.as_str().to_owned(),
                             created_at_epoch_s: 0,
                             hit_count: 0,
                         });
                     }
-                }
-            }
 
-            if !to_seed.is_empty() {
-                cas.put_passing_batch(&to_seed)?;
-                cache_seeded = seeded_nodeids.len();
+                    let lower_tiers = lower_tiers_to_dual_seed(effective_tier);
+                    if !sound_empty.is_empty() && !lower_tiers.is_empty() {
+                        let sound_paths: BTreeSet<String> =
+                            sound_empty.iter().map(|e| e.file_path.clone()).collect();
+                        let dynamic_ref = (!dynamic_idx.is_empty()).then_some(&dynamic_idx);
+
+                        for &lower_tier in lower_tiers {
+                            let owned_graph;
+                            let tier_graph: &DependencyGraph = if effective_tier
+                                == ConfidenceTier::FullVerified
+                                && lower_tier == ConfidenceTier::TransitiveImpacted
+                            {
+                                current_graph
+                            } else {
+                                let (lower_cfg, _) =
+                                    base_graph_cfg.clone().effective_for_tier(lower_tier);
+                                owned_graph = DependencyGraph::build(&tree, dynamic_ref, lower_cfg);
+                                &owned_graph
+                            };
+
+                            let Some(lower_col_env) = compute_collection_env_fingerprint(
+                                &project_root,
+                                &tree,
+                                tier_graph,
+                                lower_tier,
+                                &run_cfg,
+                                &selected_files,
+                                &collection_env_map,
+                            ) else {
+                                continue;
+                            };
+                            let lower_keys = tier_graph
+                                .compute_file_collection_keys(&sound_paths, &collection_env_map);
+                            for ecf in &sound_empty {
+                                let Some(key_rec) = lower_keys.get(&ecf.file_path) else {
+                                    continue;
+                                };
+                                if !key_rec.cacheable
+                                    || !collection_entry_is_sound(
+                                        ecf,
+                                        key_rec,
+                                        &lower_col_env,
+                                        &pyrn_cfg,
+                                    )
+                                {
+                                    continue;
+                                }
+                                empty_to_seed.push(CachedEmptyCollectionEntry {
+                                    role: run_cfg.role,
+                                    project_fp: tier_graph.project_fingerprint.clone(),
+                                    env_fingerprint: lower_col_env.fingerprint.clone(),
+                                    file_key: key_rec.file_key.clone(),
+                                    file_path: ecf.file_path.clone(),
+                                    deselected: ecf.deselected,
+                                    commit_sha: commit_sha.clone(),
+                                    confidence_tier: lower_tier.as_str().to_owned(),
+                                    created_at_epoch_s: 0,
+                                    hit_count: 0,
+                                });
+                            }
+                        }
+                    }
+
+                    if !empty_to_seed.is_empty() {
+                        cas.put_empty_collection_batch(&empty_to_seed)?;
+                    }
+                }
             }
         }
     }
@@ -973,6 +1228,733 @@ fn compute_cas_env_fingerprint(
         h.update(k.as_bytes());
     }
     h.finalize().to_hex().to_string()
+}
+
+const PYTEST_CONFIG_FILENAMES: &[&str] = &[
+    "pyproject.toml",
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+];
+
+const EXTRA_LOCKFILES: &[&str] = &[
+    "poetry.lock",
+    "pylock.toml",
+    "pdm.lock",
+    "Pipfile.lock",
+    "requirements.txt",
+    "requirements-dev.txt",
+];
+
+const COLLECTION_ENV_FP_KEYS: &[&str] = &[
+    "PYTEST_ADDOPTS",
+    "PYTEST_PLUGINS",
+    "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    "PY_IGNORE_IMPORTMISMATCH",
+];
+
+const COLLECTION_HARMLESS_ENV_KEYS: &[&str] = &[
+    "COLUMNS",
+    "LINES",
+    "TERM",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "PY_COLORS",
+    "COLORTERM",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "PYTEST_DEBUG",
+    "PYTEST_THEME",
+    "PYTEST_THEME_MODE",
+];
+
+const MAX_PYTHONPATH_FILES: usize = 512;
+const MAX_PYTHONPATH_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+struct CollectionEnvFingerprint {
+    fingerprint: String,
+    covered_files: BTreeSet<String>,
+    covered_env_keys: BTreeSet<String>,
+}
+
+fn env_lookup<'a>(env_map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(v) = env_map.get(key) {
+        return Some(v.as_str());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(v) = env_map.get(&key.to_ascii_uppercase()) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+fn env_key_in_set(set: &BTreeSet<String>, key: &str) -> bool {
+    if set.contains(key) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        set.iter().any(|k| k.eq_ignore_ascii_case(key))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn env_key_matches_prefix(prefixes: &[String], key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let upper = key.to_ascii_uppercase();
+        prefixes
+            .iter()
+            .any(|p| key.starts_with(p) || upper.starts_with(&p.to_ascii_uppercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        prefixes.iter().any(|p| key.starts_with(p))
+    }
+}
+
+fn collection_entry_is_sound(
+    ecf: &EmptyCollectedFile,
+    key_rec: &FileCollectionKeyRecord,
+    col_env: &CollectionEnvFingerprint,
+    pyrn_cfg: &PyrnConfig,
+) -> bool {
+    for ev in &ecf.collection_env_vars {
+        let harmless = COLLECTION_HARMLESS_ENV_KEYS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(ev));
+        let in_col_env = env_key_in_set(&col_env.covered_env_keys, ev);
+        let in_file_key = env_key_in_set(&key_rec.hashed_env_keys, ev);
+        let in_allowlist = env_key_matches_prefix(&pyrn_cfg.env_allowlist_prefixes, ev);
+        if !harmless && !in_col_env && !in_file_key && !in_allowlist {
+            return false;
+        }
+    }
+
+    for asset in &ecf.collection_read_assets {
+        let norm = normalize_rel_path(asset);
+        let in_file = key_rec.closure_files.contains(&norm);
+        let in_col = col_env.covered_files.contains(&norm);
+        if !in_file && !in_col {
+            return false;
+        }
+    }
+
+    for py in &ecf.collection_py_files {
+        let norm = normalize_rel_path(py);
+        let is_self = norm == ecf.file_path;
+        let in_file = key_rec.closure_files.contains(&norm);
+        let in_col = col_env.covered_files.contains(&norm);
+        if !is_self && !in_file && !in_col {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn parse_extra_pytest_config_files(extra_args: &[String]) -> Option<(Vec<PathBuf>, Vec<String>)> {
+    let mut configs = Vec::new();
+    let mut plugins = Vec::new();
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        let arg = &extra_args[i];
+        if arg == "--rootdir"
+            || arg.starts_with("--rootdir=")
+            || arg == "--confcutdir"
+            || arg.starts_with("--confcutdir=")
+        {
+            return None;
+        }
+        if arg == "-c" || arg == "--config-file" {
+            let next = extra_args.get(i + 1)?;
+            configs.push(PathBuf::from(next));
+            i += 2;
+            continue;
+        }
+        if arg == "-p" {
+            let next = extra_args.get(i + 1)?;
+            if !next.starts_with("no:") {
+                plugins.push(next.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--config-file=")
+            .or_else(|| arg.strip_prefix("-c="))
+        {
+            configs.push(PathBuf::from(val));
+        } else if arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--") {
+            configs.push(PathBuf::from(&arg[2..]));
+        } else if let Some(val) = arg.strip_prefix("-p=") {
+            if !val.starts_with("no:") {
+                plugins.push(val.to_owned());
+            }
+        } else if arg.starts_with("-p") && arg.len() > 2 && !arg.starts_with("--") {
+            let val = &arg[2..];
+            if !val.starts_with("no:") {
+                plugins.push(val.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Some((configs, plugins))
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn is_pytest_config_filename(name: &str) -> bool {
+    PYTEST_CONFIG_FILENAMES.contains(&name)
+}
+
+fn resolve_in_repo_plugin_module(
+    mod_name: &str,
+    raw_hashes: &BTreeMap<String, String>,
+) -> Option<String> {
+    let rel_base = mod_name.trim().replace('.', "/");
+    if rel_base.is_empty() {
+        return None;
+    }
+    [
+        format!("{rel_base}.py"),
+        format!("{rel_base}/__init__.py"),
+        format!("src/{rel_base}.py"),
+        format!("src/{rel_base}/__init__.py"),
+    ]
+    .into_iter()
+    .find(|cand| raw_hashes.contains_key(cand))
+}
+
+fn hash_closure_into_collection_env(
+    file: &str,
+    graph: &DependencyGraph,
+    env_map: &BTreeMap<String, String>,
+    hasher: &mut blake3::Hasher,
+    covered_files: &mut BTreeSet<String>,
+    covered_env_keys: &mut BTreeSet<String>,
+) {
+    let closure = graph.transitive_deps_detailed(file, false);
+    let mut env_keys: BTreeSet<&str> = BTreeSet::new();
+    for dep in closure.keys() {
+        covered_files.insert(dep.clone());
+        let h = graph
+            .raw_hashes
+            .get(dep)
+            .map(String::as_str)
+            .unwrap_or("MISSING");
+        hasher.update(b"DEP:");
+        hasher.update(dep.as_bytes());
+        hasher.update(b"=");
+        hasher.update(h.as_bytes());
+        hasher.update(b"\n");
+        if let Some(parsed) = graph.py_files.get(dep) {
+            for ev in &parsed.env_vars_read {
+                env_keys.insert(ev.as_str());
+            }
+        }
+    }
+    for ev in env_keys {
+        covered_env_keys.insert(ev.to_owned());
+        hasher.update(b"ENV:");
+        hasher.update(ev.as_bytes());
+        hasher.update(b"=");
+        if let Some(v) = env_lookup(env_map, ev) {
+            hasher.update(b"SET:");
+            hasher.update(v.as_bytes());
+        } else {
+            hasher.update(b"UNSET");
+        }
+        hasher.update(b"\n");
+    }
+}
+
+fn is_session_wide_collection_candidate(
+    file: &str,
+    tree: &InMemoryTree,
+    graph: &DependencyGraph,
+) -> bool {
+    let Some(parsed) = graph.py_files.get(file) else {
+        return true;
+    };
+    if parsed.parse_fallback
+        || !parsed.pytest_plugins.is_empty()
+        || parsed.imports.iter().any(|imp| imp.is_wildcard)
+    {
+        return true;
+    }
+    let Some(raw) = tree.get(file) else {
+        return true;
+    };
+    contains_subslice(raw, b"pytest_plugins")
+        || contains_subslice(raw, b"def pytest_")
+        || contains_subslice(raw, b"pytest_generate_tests")
+}
+
+fn collect_pythonpath_dir_files(
+    base_dir: &Path,
+    cur_dir: &Path,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf)>,
+    file_count: &mut usize,
+) -> Option<()> {
+    let canon = fs::canonicalize(cur_dir).ok()?;
+    if !visited_dirs.insert(canon) {
+        return None;
+    }
+    let entries = fs::read_dir(cur_dir).ok()?;
+    for entry_res in entries {
+        let entry = entry_res.ok()?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let meta = fs::metadata(&path).ok()?;
+        if meta.is_dir() {
+            if matches!(
+                name.as_ref(),
+                "__pycache__"
+                    | ".git"
+                    | ".venv"
+                    | "node_modules"
+                    | "target"
+                    | ".mypy_cache"
+                    | ".ruff_cache"
+                    | ".pytest_cache"
+            ) {
+                continue;
+            }
+            collect_pythonpath_dir_files(base_dir, &path, visited_dirs, out, file_count)?;
+        } else if meta.is_file() {
+            let relevant = name.ends_with(".py")
+                || name.ends_with(".pth")
+                || name.as_ref() == "entry_points.txt";
+            if !relevant {
+                continue;
+            }
+            *file_count += 1;
+            if *file_count > MAX_PYTHONPATH_FILES {
+                return None;
+            }
+            let rel = path.strip_prefix(base_dir).ok()?;
+            let rel_posix = normalize_rel_path(&rel.to_string_lossy());
+            out.push((rel_posix, path));
+        }
+    }
+    Some(())
+}
+
+fn hash_pythonpath_entries(
+    project_root: &Path,
+    raw_pythonpath: &str,
+    hasher: &mut blake3::Hasher,
+) -> Option<()> {
+    let mut total_files = 0usize;
+    let mut total_bytes = 0usize;
+
+    for (entry_idx, entry) in std::env::split_paths(raw_pythonpath).enumerate() {
+        let resolved = if entry.as_os_str().is_empty() {
+            project_root.to_path_buf()
+        } else if entry.is_absolute() {
+            entry
+        } else {
+            project_root.join(entry)
+        };
+
+        if !resolved.exists() && fs::symlink_metadata(&resolved).is_err() {
+            hasher.update(format!("PP:{entry_idx}:MISSING\n").as_bytes());
+            continue;
+        }
+
+        let canon = clean_canonical_path(fs::canonicalize(&resolved).ok()?);
+        if canon == project_root {
+            hasher.update(format!("PP:{entry_idx}:PROJECT_ROOT\n").as_bytes());
+            continue;
+        }
+
+        let meta = fs::metadata(&canon).ok()?;
+        if meta.is_file() {
+            total_files += 1;
+            if total_files > MAX_PYTHONPATH_FILES {
+                return None;
+            }
+            let bytes = fs::read(&canon).ok()?;
+            total_bytes = total_bytes.checked_add(bytes.len())?;
+            if total_bytes > MAX_PYTHONPATH_BYTES {
+                return None;
+            }
+            let fname = canon
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            hasher.update(format!("PP:{entry_idx}:FILE:{fname}={digest}\n").as_bytes());
+        } else if meta.is_dir() {
+            let mut visited_dirs = BTreeSet::new();
+            let mut files = Vec::new();
+            collect_pythonpath_dir_files(
+                &canon,
+                &canon,
+                &mut visited_dirs,
+                &mut files,
+                &mut total_files,
+            )?;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            hasher.update(format!("PP:{entry_idx}:DIR:{}\n", files.len()).as_bytes());
+            for (rel_posix, path) in files {
+                let bytes = fs::read(&path).ok()?;
+                total_bytes = total_bytes.checked_add(bytes.len())?;
+                if total_bytes > MAX_PYTHONPATH_BYTES {
+                    return None;
+                }
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                hasher.update(format!("PP:{entry_idx}:{rel_posix}={digest}\n").as_bytes());
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Compute a portable (zero absolute paths!) collection environment fingerprint for
+/// `collection_empty_cache`. Returns `None` (fail-closed, disabling empty-collection caching)
+/// if explicit config files or bounded `PYTHONPATH` entries cannot be read safely or if
+/// `--rootdir`/`--confcutdir` is overridden via `extra_pytest_args`.
+fn compute_collection_env_fingerprint(
+    project_root: &Path,
+    tree: &InMemoryTree,
+    graph: &DependencyGraph,
+    tier: ConfidenceTier,
+    run_cfg: &RunConfig,
+    selected_files: &BTreeSet<String>,
+    env_map: &BTreeMap<String, String>,
+) -> Option<CollectionEnvFingerprint> {
+    let mut h = blake3::Hasher::new();
+    let mut covered_files: BTreeSet<String> = BTreeSet::new();
+    let mut covered_env_keys: BTreeSet<String> = BTreeSet::new();
+
+    h.update(b"pyrn.collection-env-fp.v1\0");
+    h.update(graph.env_fingerprint.as_bytes());
+    h.update(b"\0tier=");
+    h.update(tier.as_str().as_bytes());
+
+    h.update(b"\0m=");
+    if let Some(ref m) = run_cfg.markers {
+        h.update(b"1:");
+        h.update(m.as_bytes());
+    } else {
+        h.update(b"0");
+    }
+
+    h.update(b"\0k=");
+    if let Some(ref k) = run_cfg.keyword {
+        h.update(b"1:");
+        h.update(k.as_bytes());
+    } else {
+        h.update(b"0");
+    }
+
+    h.update(b"\0extra=");
+    h.update(&(run_cfg.extra_pytest_args.len() as u32).to_le_bytes());
+    for arg in &run_cfg.extra_pytest_args {
+        h.update(arg.as_bytes());
+        h.update(b"\0");
+    }
+
+    // Explicit config files (`run_cfg.config_file` + any `-c` / `--config-file` in extra args)
+    // and explicit `-p <plugin>` modules.
+    let (mut explicit_configs, mut explicit_plugins) =
+        parse_extra_pytest_config_files(&run_cfg.extra_pytest_args)?;
+    if let Some(ref cfg_path) = run_cfg.config_file {
+        explicit_configs.insert(0, cfg_path.clone());
+    }
+    h.update(b"\0cfg=");
+    for cfg_path in explicit_configs {
+        let resolved = if cfg_path.is_absolute() {
+            cfg_path
+        } else {
+            project_root.join(cfg_path)
+        };
+        let bytes = fs::read(&resolved).ok()?;
+        let label = match resolved.strip_prefix(project_root) {
+            Ok(rel) => {
+                let norm = normalize_rel_path(&rel.to_string_lossy());
+                covered_files.insert(norm.clone());
+                format!("rel:{norm}")
+            }
+            Err(_) => {
+                let fname = resolved
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("ext:{fname}")
+            }
+        };
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        h.update(label.as_bytes());
+        h.update(b"=");
+        h.update(digest.as_bytes());
+        h.update(b"\n");
+    }
+
+    // Relevant pytest environment variables (`PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, etc.).
+    h.update(b"\0pytest_env=");
+    for &key in COLLECTION_ENV_FP_KEYS {
+        covered_env_keys.insert(key.to_owned());
+        h.update(key.as_bytes());
+        h.update(b"=");
+        if let Some(v) = env_lookup(env_map, key) {
+            h.update(b"SET:");
+            h.update(v.as_bytes());
+            if key == "PYTEST_PLUGINS" {
+                for mod_name in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    explicit_plugins.push(mod_name.to_owned());
+                }
+            }
+        } else {
+            h.update(b"UNSET");
+        }
+        h.update(b"\n");
+    }
+
+    h.update(b"\0explicit_plugins=");
+    explicit_plugins.sort();
+    explicit_plugins.dedup();
+    for plugin_mod in &explicit_plugins {
+        if let Some(resolved) = resolve_in_repo_plugin_module(plugin_mod, &graph.raw_hashes) {
+            hash_closure_into_collection_env(
+                &resolved,
+                graph,
+                env_map,
+                &mut h,
+                &mut covered_files,
+                &mut covered_env_keys,
+            );
+        }
+    }
+
+    // Bounded `PYTHONPATH` file contents (zero absolute paths).
+    covered_env_keys.insert("PYTHONPATH".to_owned());
+    h.update(b"\0pythonpath=");
+    if let Some(pp) = env_lookup(env_map, "PYTHONPATH")
+        && !pp.is_empty()
+    {
+        hash_pythonpath_entries(project_root, pp, &mut h)?;
+    }
+
+    // Additional repo dependency lockfiles + config files already in `graph.env_fingerprint`.
+    for key_file in [
+        "uv.lock",
+        "pyproject.toml",
+        ".python-version",
+        "pytest.ini",
+        ".pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+        ".pyrn.toml",
+        "pyrn.toml",
+        "tests/conftest.py",
+    ] {
+        if graph.raw_hashes.contains_key(key_file) {
+            covered_files.insert(key_file.to_owned());
+        }
+    }
+    h.update(b"\0locks=");
+    for &lf in EXTRA_LOCKFILES {
+        if let Some(hash) = graph.raw_hashes.get(lf) {
+            covered_files.insert(lf.to_owned());
+            h.update(lf.as_bytes());
+            h.update(b"=");
+            h.update(hash.as_bytes());
+            h.update(b"\n");
+        }
+    }
+
+    // All `conftest.py` files (with full transitive closures & resolved `pytest_plugins`) and all
+    // pytest config files present in `tree`.
+    h.update(b"\0tree_conftest_cfg=");
+    let mut conftest_paths: Vec<&String> = Vec::new();
+    for (rel, raw_hash) in &graph.raw_hashes {
+        let base = rel.rsplit('/').next().unwrap_or(rel.as_str());
+        if base == "conftest.py" || is_pytest_config_filename(base) {
+            covered_files.insert(rel.clone());
+            h.update(rel.as_bytes());
+            h.update(b"=");
+            h.update(raw_hash.as_bytes());
+            h.update(b"\n");
+            if base == "conftest.py" {
+                conftest_paths.push(rel);
+            }
+        }
+    }
+    for cf in conftest_paths {
+        hash_closure_into_collection_env(
+            cf,
+            graph,
+            env_map,
+            &mut h,
+            &mut covered_files,
+            &mut covered_env_keys,
+        );
+        if let Some(parsed) = graph.py_files.get(cf) {
+            for plugin_mod in &parsed.pytest_plugins {
+                if let Some(resolved) = resolve_in_repo_plugin_module(plugin_mod, &graph.raw_hashes)
+                {
+                    hash_closure_into_collection_env(
+                        &resolved,
+                        graph,
+                        env_map,
+                        &mut h,
+                        &mut covered_files,
+                        &mut covered_env_keys,
+                    );
+                }
+            }
+        }
+    }
+
+    // Unindexed / gitignored `conftest.py` and pytest config files on disk in `project_root`,
+    // `tests/`, and ancestor directories of `selected_files`.
+    let mut dirs_to_probe: BTreeSet<String> = BTreeSet::new();
+    dirs_to_probe.insert(String::new());
+    dirs_to_probe.insert("tests".to_owned());
+    for f in selected_files {
+        let mut cur = f.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if !dirs_to_probe.insert(parent.to_owned()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+
+    h.update(b"\0disk_unindexed=");
+    let mut has_root_config = false;
+    for rel_dir in &dirs_to_probe {
+        let dir_path = if rel_dir.is_empty() {
+            project_root.to_path_buf()
+        } else {
+            project_root.join(rel_dir)
+        };
+        if !dir_path.is_dir() {
+            continue;
+        }
+        for &fname in std::iter::once(&"conftest.py").chain(PYTEST_CONFIG_FILENAMES.iter()) {
+            let full = dir_path.join(fname);
+            if full.symlink_metadata().is_err() {
+                continue;
+            }
+            if rel_dir.is_empty() && is_pytest_config_filename(fname) {
+                has_root_config = true;
+            }
+            let rel_posix = if rel_dir.is_empty() {
+                fname.to_owned()
+            } else {
+                format!("{rel_dir}/{fname}")
+            };
+            if graph.raw_hashes.contains_key(&rel_posix) {
+                continue;
+            }
+            if fname == "conftest.py" {
+                // Fail closed when an unindexed/gitignored `conftest.py` exists on disk because
+                // its transitive imports are not indexed in `graph`.
+                return None;
+            }
+            let bytes = fs::read(&full).ok()?;
+            covered_files.insert(rel_posix.clone());
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            h.update(rel_posix.as_bytes());
+            h.update(b"=");
+            h.update(digest.as_bytes());
+            h.update(b"\n");
+        }
+    }
+
+    // When `project_root` has no root pytest config file, hash any ancestor pytest config files
+    // above `project_root` (portable depth + filename + content digest, zero absolute paths).
+    if !has_root_config {
+        h.update(b"\0upward_cfg=");
+        let mut cur = project_root.parent();
+        let mut depth = 1usize;
+        while let Some(dir) = cur {
+            for &fname in PYTEST_CONFIG_FILENAMES {
+                let full = dir.join(fname);
+                if full.symlink_metadata().is_ok() {
+                    let bytes = fs::read(&full).ok()?;
+                    let digest = blake3::hash(&bytes).to_hex().to_string();
+                    h.update(format!("UP:{depth}:{fname}={digest}\n").as_bytes());
+                }
+            }
+            cur = dir.parent();
+            depth += 1;
+        }
+    }
+
+    // Session-wide plugin/hook candidate guard across all repo test files + `selected_files`
+    // (scanning the full repo test set rather than only TIA-selected files keeps `collection_env_fp`
+    // invariant between `main` (`--tier full`) and PRs (`--tier strict --tia`) unless a plugin or
+    // hook file is actually added/modified!).
+    let mut candidate_pool: BTreeSet<&String> = BTreeSet::new();
+    candidate_pool.extend(graph.tests_by_file.keys());
+    candidate_pool.extend(selected_files.iter());
+
+    h.update(b"\0session_candidates=");
+    for f in candidate_pool {
+        if !is_session_wide_collection_candidate(f, tree, graph) {
+            continue;
+        }
+        covered_files.insert(f.clone());
+        let raw_h = graph
+            .raw_hashes
+            .get(f)
+            .map(String::as_str)
+            .unwrap_or("MISSING");
+        h.update(b"CAND:");
+        h.update(f.as_bytes());
+        h.update(b"=");
+        h.update(raw_h.as_bytes());
+        h.update(b"\n");
+        hash_closure_into_collection_env(
+            f,
+            graph,
+            env_map,
+            &mut h,
+            &mut covered_files,
+            &mut covered_env_keys,
+        );
+        if let Some(parsed) = graph.py_files.get(f) {
+            for plugin_mod in &parsed.pytest_plugins {
+                if let Some(resolved) = resolve_in_repo_plugin_module(plugin_mod, &graph.raw_hashes)
+                {
+                    hash_closure_into_collection_env(
+                        &resolved,
+                        graph,
+                        env_map,
+                        &mut h,
+                        &mut covered_files,
+                        &mut covered_env_keys,
+                    );
+                }
+            }
+        }
+    }
+
+    Some(CollectionEnvFingerprint {
+        fingerprint: h.finalize().to_hex().to_string(),
+        covered_files,
+        covered_env_keys,
+    })
 }
 
 fn write_trace_file(path: &Path, traces: &[DynamicTestTrace], total_wall_ms: f64) -> Result<()> {

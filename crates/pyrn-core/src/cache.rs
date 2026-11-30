@@ -35,6 +35,22 @@ pub struct CachedTestEntry {
     pub hit_count: i64,
 }
 
+/// Stored verification entry for one test file that pytest cleanly collected with `0` matching
+/// items under a specific selector (`-m` / `-k`) and collection environment fingerprint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedEmptyCollectionEntry {
+    pub file_key: String,
+    pub role: SlotRole,
+    pub project_fp: String,
+    pub env_fingerprint: String,
+    pub file_path: String,
+    pub deselected: usize,
+    pub commit_sha: String,
+    pub confidence_tier: String,
+    pub created_at_epoch_s: i64,
+    pub hit_count: i64,
+}
+
 /// Aggregate cache health statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStats {
@@ -101,6 +117,21 @@ impl CasTestCache {
                 ON test_cache (role, project_fp, nodeid);
             CREATE INDEX IF NOT EXISTS idx_test_cache_created
                 ON test_cache (created_at_epoch_s);
+            CREATE TABLE IF NOT EXISTS collection_empty_cache (
+                role TEXT NOT NULL,
+                project_fp TEXT NOT NULL,
+                env_fingerprint TEXT NOT NULL,
+                file_key TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                deselected INTEGER NOT NULL DEFAULT 0,
+                commit_sha TEXT NOT NULL,
+                confidence_tier TEXT NOT NULL,
+                created_at_epoch_s INTEGER NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (role, project_fp, env_fingerprint, file_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_collection_empty_created
+                ON collection_empty_cache (created_at_epoch_s);
             "#,
         )?;
         Ok(())
@@ -251,6 +282,112 @@ impl CasTestCache {
         Ok(found)
     }
 
+    /// Insert or update verified empty-collection file entries inside one ACID SQLite transaction.
+    pub fn put_empty_collection_batch(
+        &mut self,
+        entries: &[CachedEmptyCollectionEntry],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let now = now_epoch_s();
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO collection_empty_cache (
+                    role, project_fp, env_fingerprint, file_key, file_path,
+                    deselected, commit_sha, confidence_tier, created_at_epoch_s, hit_count
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(role, project_fp, env_fingerprint, file_key) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    deselected = excluded.deselected,
+                    commit_sha = excluded.commit_sha,
+                    confidence_tier = excluded.confidence_tier,
+                    created_at_epoch_s = excluded.created_at_epoch_s
+                "#,
+            )?;
+            for e in entries {
+                let ts = if e.created_at_epoch_s > 0 {
+                    e.created_at_epoch_s
+                } else {
+                    now
+                };
+                stmt.execute(params![
+                    e.role.as_str(),
+                    e.project_fp,
+                    e.env_fingerprint,
+                    e.file_key,
+                    e.file_path,
+                    e.deselected as i64,
+                    e.commit_sha,
+                    e.confidence_tier,
+                    ts,
+                    e.hit_count,
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Batch lookup of verified empty-collection file entries under
+    /// `(role, project_fp, env_fingerprint, file_key)`.
+    pub fn lookup_empty_collection_hits(
+        &mut self,
+        role: SlotRole,
+        project_fp: &str,
+        env_fingerprint: &str,
+        file_keys: &[String],
+        record_hits: bool,
+    ) -> Result<BTreeMap<String, CachedEmptyCollectionEntry>> {
+        let mut found = BTreeMap::new();
+        if file_keys.is_empty() {
+            return Ok(found);
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut select_stmt = tx.prepare_cached(
+                r#"
+                SELECT role, project_fp, env_fingerprint, file_key, file_path,
+                       deselected, commit_sha, confidence_tier, created_at_epoch_s, hit_count
+                FROM collection_empty_cache
+                WHERE role = ?1 AND project_fp = ?2 AND env_fingerprint = ?3 AND file_key = ?4
+                "#,
+            )?;
+            let mut bump_stmt = tx.prepare_cached(
+                r#"
+                UPDATE collection_empty_cache
+                SET hit_count = hit_count + 1
+                WHERE role = ?1 AND project_fp = ?2 AND env_fingerprint = ?3 AND file_key = ?4
+                "#,
+            )?;
+            for key in file_keys {
+                if let Some(entry) = select_stmt
+                    .query_row(
+                        params![role.as_str(), project_fp, env_fingerprint, key],
+                        row_to_empty_collection_entry,
+                    )
+                    .optional()?
+                {
+                    if record_hits {
+                        bump_stmt.execute(params![
+                            role.as_str(),
+                            project_fp,
+                            env_fingerprint,
+                            key
+                        ])?;
+                    }
+                    found.insert(key.clone(), entry);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(found)
+    }
+
     /// Delete cache entries older than `max_age_days` days (or all entries if `max_age_days == 0`).
     /// Returns the number of rows pruned.
     pub fn prune_older_than_days(
@@ -263,7 +400,7 @@ impl CasTestCache {
         } else {
             now_epoch_s().saturating_sub((max_age_days * 86_400) as i64)
         };
-        let removed = match role_filter {
+        let removed_tests = match role_filter {
             Some(role) => self.conn.execute(
                 "DELETE FROM test_cache WHERE created_at_epoch_s <= ?1 AND role = ?2",
                 params![cutoff, role.as_str()],
@@ -273,7 +410,17 @@ impl CasTestCache {
                 params![cutoff],
             )?,
         };
-        Ok(removed)
+        let removed_empty = match role_filter {
+            Some(role) => self.conn.execute(
+                "DELETE FROM collection_empty_cache WHERE created_at_epoch_s <= ?1 AND role = ?2",
+                params![cutoff, role.as_str()],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM collection_empty_cache WHERE created_at_epoch_s <= ?1",
+                params![cutoff],
+            )?,
+        };
+        Ok(removed_tests + removed_empty)
     }
 
     /// Return aggregate health statistics for `pyrn cache status`.
@@ -325,6 +472,26 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedTestEntry> {
         confidence_tier: r.get(9)?,
         created_at_epoch_s: r.get(10)?,
         hit_count: r.get(11)?,
+    })
+}
+
+fn row_to_empty_collection_entry(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<CachedEmptyCollectionEntry> {
+    let role_s: String = r.get(0)?;
+    let role = SlotRole::parse(&role_s).unwrap_or(SlotRole::Agent);
+    let deselected_i64: i64 = r.get(5)?;
+    Ok(CachedEmptyCollectionEntry {
+        role,
+        project_fp: r.get(1)?,
+        env_fingerprint: r.get(2)?,
+        file_key: r.get(3)?,
+        file_path: r.get(4)?,
+        deselected: deselected_i64.max(0) as usize,
+        commit_sha: r.get(6)?,
+        confidence_tier: r.get(7)?,
+        created_at_epoch_s: r.get(8)?,
+        hit_count: r.get(9)?,
     })
 }
 

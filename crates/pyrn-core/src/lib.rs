@@ -37,7 +37,7 @@ pub use graph::{
     BuildTimings, CacheSafety, ChangedFileSpec, DependencyGraph, EdgeDetail, EdgeKind, GraphConfig,
     ImpactResult, ImpactedTestFile, SymbolFilter,
 };
-pub use key::TestCacheKeyRecord;
+pub use key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 pub use parser::{
     ChangedSymbols, FixtureDef, ImportRef, ParsedPyFile, SymbolDef, SymbolKind, TestNode,
     diff_python_symbols, parse_python_file,
@@ -49,16 +49,16 @@ pub use receipt::{
     TestOutcome, first_useful_line, truncate_utf8_bytes,
 };
 pub use tree::{
-    DOMAIN_AST_BLOB, DOMAIN_AST_PREAMBLE, DOMAIN_AST_SYMBOL, DOMAIN_ENV_FP, DOMAIN_PROJECT_FP,
-    DOMAIN_RAW_BLOB, DOMAIN_TEST_KEY, InMemoryTree, TreeSource, blake3_domain_hex,
-    normalize_rel_path,
+    DOMAIN_AST_BLOB, DOMAIN_AST_PREAMBLE, DOMAIN_AST_SYMBOL, DOMAIN_COLLECTION_KEY, DOMAIN_ENV_FP,
+    DOMAIN_PROJECT_FP, DOMAIN_RAW_BLOB, DOMAIN_TEST_KEY, InMemoryTree, TreeSource,
+    blake3_domain_hex, normalize_rel_path,
 };
 
 #[cfg(feature = "fs")]
 pub use tree::FsTreeSource;
 
 #[cfg(feature = "cache")]
-pub use cache::{CacheStats, CachedTestEntry, CasTestCache};
+pub use cache::{CacheStats, CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache};
 
 #[cfg(feature = "process")]
 pub use git_replay::{

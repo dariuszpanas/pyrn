@@ -891,3 +891,161 @@ fn cli_interspersed_flags_quiet_durations_warnings_override_ini_and_live_stdout(
         .expect("-o filterwarnings");
     assert_eq!(warn_o.status.code(), Some(1), "{warn_o:?}");
 }
+
+#[test]
+fn cli_empty_collection_cache_invalidates_on_pythonpath_and_env_vars_and_preserves_fail_on_empty() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache = tempfile::tempdir().expect("temp cache");
+    let ext_pp = tempfile::tempdir().expect("external pythonpath");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ext_pp.path().join("ext_helper.py"),
+        "def mark(fn):\n    return fn\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_selected.py"),
+        "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_ext_and_env.py"),
+        concat!(
+            "import os, pytest\n",
+            "import ext_helper\n\n",
+            "if os.environ.get('ENABLE_SECRET_MARK') == '1':\n",
+            "    pytestmark = pytest.mark.selected\n\n",
+            "@ext_helper.mark\n",
+            "def test_guarded():\n",
+            "    assert False, 'guarded failure'\n",
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+    let pp_s = ext_pp.path().to_str().unwrap();
+
+    let base_args = [
+        "--plain",
+        "run",
+        "--repo",
+        repo_s,
+        "--python",
+        &python,
+        "--cache-dir",
+        cache_s,
+        "--cache",
+        "--tier",
+        "full",
+        "-m",
+        "selected",
+        "-w",
+        "2",
+        "--metrics-kv",
+    ];
+
+    // Run 1: cold seed.
+    let out1 = Command::new(bin)
+        .args(base_args)
+        .env("PYTHONPATH", pp_s)
+        .env_remove("ENABLE_SECRET_MARK")
+        .output()
+        .expect("cli run 1");
+    assert_eq!(out1.status.code(), Some(0), "{out1:?}");
+
+    // Run 2: warm hit -> 0 workers!
+    let out2 = Command::new(bin)
+        .args(base_args)
+        .env("PYTHONPATH", pp_s)
+        .env_remove("ENABLE_SECRET_MARK")
+        .output()
+        .expect("cli run 2");
+    assert_eq!(out2.status.code(), Some(0), "{out2:?}");
+    let out2_stdout = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        out2_stdout.contains("workers_selected=0"),
+        "expected 0-worker warm hit on Run 2, got:\n{out2_stdout}"
+    );
+
+    // Run 3: setting ENABLE_SECRET_MARK=1 invalidates `file_key` and executes failing test!
+    let out3 = Command::new(bin)
+        .args(base_args)
+        .env("PYTHONPATH", pp_s)
+        .env("ENABLE_SECRET_MARK", "1")
+        .output()
+        .expect("cli run 3 env invalidation");
+    assert_eq!(
+        out3.status.code(),
+        Some(1),
+        "changing read env var must invalidate empty-collection cache and fail: {out3:?}"
+    );
+
+    // Run 4: mutating external `PYTHONPATH` module invalidates `collection_env_fp` and fails!
+    fs::write(
+        ext_pp.path().join("ext_helper.py"),
+        "import pytest\ndef mark(fn):\n    return pytest.mark.selected(fn)\n",
+    )
+    .unwrap();
+    let out4 = Command::new(bin)
+        .args(base_args)
+        .env("PYTHONPATH", pp_s)
+        .env_remove("ENABLE_SECRET_MARK")
+        .output()
+        .expect("cli run 4 pythonpath invalidation");
+    assert_eq!(
+        out4.status.code(),
+        Some(1),
+        "mutating external PYTHONPATH module must invalidate empty-collection cache and fail: {out4:?}"
+    );
+
+    // Restore ext_helper.py and verify `--fail-on-empty` exits 5 on cached zero-match probe!
+    fs::write(
+        ext_pp.path().join("ext_helper.py"),
+        "def mark(fn):\n    return fn\n",
+    )
+    .unwrap();
+    let empty_args = [
+        "--plain",
+        "run",
+        "--repo",
+        repo_s,
+        "--python",
+        &python,
+        "--cache-dir",
+        cache_s,
+        "--cache",
+        "-m",
+        "no_such_marker",
+        "--fail-on-empty",
+        "-w",
+        "2",
+    ];
+    let e1 = Command::new(bin)
+        .args(empty_args)
+        .env("PYTHONPATH", pp_s)
+        .output()
+        .expect("empty run 1");
+    assert_eq!(e1.status.code(), Some(5), "{e1:?}");
+    let e2 = Command::new(bin)
+        .args(empty_args)
+        .env("PYTHONPATH", pp_s)
+        .output()
+        .expect("empty run 2");
+    assert_eq!(
+        e2.status.code(),
+        Some(5),
+        "cached zero-match run with --fail-on-empty must preserve exit code 5: {e2:?}"
+    );
+}

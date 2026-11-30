@@ -126,6 +126,8 @@ pub enum WorkerEvent {
         nodeids: Vec<String>,
         deselected: usize,
         collect_ms: f64,
+        #[serde(default)]
+        empty_files: Vec<EmptyCollectedFile>,
     },
     UnitCollectError {
         unit_id: String,
@@ -193,6 +195,22 @@ pub struct WorkerStats {
     pub restarts: u32,
 }
 
+/// Metadata for a test file that real pytest cleanly collected with `0` matching items.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmptyCollectedFile {
+    pub file_path: String,
+    pub deselected: usize,
+    /// Dynamic `os.environ` keys read during collection of this unit (when tracing is enabled).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_env_vars: Vec<String>,
+    /// In-repo non-Python assets opened during collection of this unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_read_assets: Vec<String>,
+    /// In-repo Python files opened during collection of this unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_py_files: Vec<String>,
+}
+
 /// Complete run report returned by cold execution, warm daemon execution, and unified TIA+CAS runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunReport {
@@ -240,6 +258,10 @@ pub struct RunReport {
     pub results: Vec<TestRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collected_nodeids: Vec<String>,
+    /// Files cleanly collected by pytest with `0` matching items (no explicit nodeid selectors,
+    /// exclusions, skips, taints, or collection errors), paired with collection metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty_collected_files: Vec<EmptyCollectedFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<DynamicTestTrace>,
 }
