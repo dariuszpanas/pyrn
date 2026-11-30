@@ -2434,4 +2434,46 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "tests/test_imported_test_cls.py".to_owned(),
         ])
     );
+
+    // 14. Imported parametrized fixtures (`from shared_support import value`), imported autouse
+    //     fixtures, `@pytest.mark.usefixtures("value")`, and aliased fixture decorators
+    //     (`import pytest as pt; @pt.fixture(params=CASES)` / `from pytest import fixture as fx`).
+    let mut r6_tree = tree.clone();
+    r6_tree.insert(
+        "tests/test_imported_fixture.py",
+        b"from shared_support import value\n\ndef test_one(value):\n    assert value\n".to_vec(),
+    );
+    r6_tree.insert(
+        "tests/test_imported_autouse_fixture.py",
+        b"from shared_support import autouse_value\n\ndef test_two():\n    assert True\n".to_vec(),
+    );
+    r6_tree.insert(
+        "tests/test_aliased_fixture_pt.py",
+        b"import pytest as pt\nfrom shared_support import CASES\n\n@pt.fixture(params=CASES)\ndef fx(request):\n    return request.param\n\ndef test_three(fx):\n    assert fx\n"
+            .to_vec(),
+    );
+    r6_tree.insert(
+        "tests/test_aliased_fixture_from.py",
+        b"from pytest import fixture as fx_dec\nfrom shared_support import CASES\n\n@fx_dec(params=CASES)\ndef fx(request):\n    return request.param\n\ndef test_four(fx):\n    assert fx\n"
+            .to_vec(),
+    );
+    let r6_cands = vec![
+        "tests/test_imported_fixture.py".to_owned(),
+        "tests/test_imported_autouse_fixture.py".to_owned(),
+        "tests/test_aliased_fixture_pt.py".to_owned(),
+        "tests/test_aliased_fixture_from.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let r6_graph = DependencyGraph::build(&r6_tree, None, GraphConfig::default());
+    assert_eq!(
+        r6_graph
+            .prefilter_files_for_marker_expr(&r6_tree, &r6_cands, "selected", &[])
+            .expect("imported fixtures and aliased fixture decorators must be retained"),
+        BTreeSet::from([
+            "tests/test_imported_fixture.py".to_owned(),
+            "tests/test_imported_autouse_fixture.py".to_owned(),
+            "tests/test_aliased_fixture_pt.py".to_owned(),
+            "tests/test_aliased_fixture_from.py".to_owned(),
+        ])
+    );
 }

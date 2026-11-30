@@ -500,6 +500,9 @@ pub fn parse_python_file(
 
     let mut pytest_aliases = BTreeSet::new();
     pytest_aliases.insert("pytest".to_owned());
+    let mut pytest_fixture_aliases = BTreeSet::new();
+    pytest_fixture_aliases.insert("fixture".to_owned());
+    pytest_fixture_aliases.insert("yield_fixture".to_owned());
 
     let mut ctx = ExtractCtx {
         rel_path: rel_path.to_string(),
@@ -532,6 +535,7 @@ pub fn parse_python_file(
         pytest_aliases,
         pytest_mark_aliases: BTreeSet::new(),
         pytest_mark_ctor_aliases: BTreeSet::new(),
+        pytest_fixture_aliases,
         imported_bindings: BTreeMap::new(),
         top_level_import_bindings: BTreeMap::new(),
         local_assign_rhs_refs: BTreeMap::new(),
@@ -539,6 +543,7 @@ pub fn parse_python_file(
         test_carrier_roots: BTreeSet::new(),
         decorator_or_base_roots: BTreeSet::new(),
         fixture_decorator_roots: BTreeSet::new(),
+        usefixtures_names: BTreeSet::new(),
         pytest_hook_classes: BTreeSet::new(),
         wildcard_import_modules: BTreeSet::new(),
         imported_pytest_hook_modules: BTreeSet::new(),
@@ -592,18 +597,36 @@ pub fn parse_python_file(
     };
 
     // Expand `test_carrier_roots` (including fixture decorators such as
-    // `@pytest.fixture(params=CASES)`) transitively through local symbol definitions and
-    // variable aliases so imported parametrization/marker helpers reached via local aliases
-    // or helper functions are retained.
+    // `@pytest.fixture(params=CASES)`, test/fixture parameter names, `@pytest.mark.usefixtures`,
+    // and unreferenced top-level imports such as imported autouse fixtures) transitively through
+    // local symbol definitions and variable aliases so imported parametrization/marker/fixture
+    // carriers are retained.
+    let mut all_symbol_refs: BTreeSet<&str> = BTreeSet::new();
+    for def in symbols.values() {
+        for r in &def.referenced_names {
+            all_symbol_refs.insert(r.as_str());
+        }
+    }
     let mut expanded_test_carrier_names: BTreeSet<String> = BTreeSet::new();
     let mut carrier_name_queue: VecDeque<String> = VecDeque::new();
     for root in ctx
         .test_carrier_roots
         .iter()
         .chain(ctx.fixture_decorator_roots.iter())
+        .chain(ctx.usefixtures_names.iter())
+        .chain(ctx.tests.iter().flat_map(|t| t.fixture_params.iter()))
+        .chain(ctx.fixtures.iter().flat_map(|f| f.params.iter()))
     {
         if expanded_test_carrier_names.insert(root.clone()) {
             carrier_name_queue.push_back(root.clone());
+        }
+    }
+    for bound in ctx.top_level_import_bindings.keys() {
+        if !all_symbol_refs.contains(bound.as_str())
+            && !preamble_referenced_names.contains(bound.as_str())
+            && expanded_test_carrier_names.insert(bound.clone())
+        {
+            carrier_name_queue.push_back(bound.clone());
         }
     }
     while let Some(name) = carrier_name_queue.pop_front() {
@@ -740,12 +763,6 @@ pub fn parse_python_file(
     }
     // Include top-level imports that are not referenced by any non-hook symbol (pure
     // import-time side-effect or re-export imports in conftest/plugin files).
-    let mut all_symbol_refs: BTreeSet<&str> = BTreeSet::new();
-    for def in symbols.values() {
-        for r in &def.referenced_names {
-            all_symbol_refs.insert(r.as_str());
-        }
-    }
     for (bound, entries) in &ctx.top_level_import_bindings {
         if !all_symbol_refs.contains(bound.as_str()) {
             for (mod_name, sym_opt) in entries {
@@ -1630,6 +1647,7 @@ struct ExtractCtx<'a> {
     pytest_aliases: BTreeSet<String>,
     pytest_mark_aliases: BTreeSet<String>,
     pytest_mark_ctor_aliases: BTreeSet<String>,
+    pytest_fixture_aliases: BTreeSet<String>,
     imported_bindings: BTreeMap<String, BTreeSet<(String, Option<String>)>>,
     top_level_import_bindings: BTreeMap<String, BTreeSet<(String, Option<String>)>>,
     local_assign_rhs_refs: BTreeMap<String, BTreeSet<String>>,
@@ -1637,6 +1655,7 @@ struct ExtractCtx<'a> {
     test_carrier_roots: BTreeSet<String>,
     decorator_or_base_roots: BTreeSet<String>,
     fixture_decorator_roots: BTreeSet<String>,
+    usefixtures_names: BTreeSet<String>,
     pytest_hook_classes: BTreeSet<String>,
     wildcard_import_modules: BTreeSet<String>,
     imported_pytest_hook_modules: BTreeSet<String>,
@@ -1669,7 +1688,10 @@ impl ExtractCtx<'_> {
                             self.test_carrier_roots.insert(bound.clone());
                         }
                     }
-                    if mod_name == "pytest" || mod_name == "_pytest.mark" {
+                    if mod_name == "pytest"
+                        || mod_name == "_pytest.mark"
+                        || mod_name == "_pytest.fixtures"
+                    {
                         self.imports_pytest = true;
                         let alias_name = alias
                             .asname
@@ -1761,7 +1783,7 @@ impl ExtractCtx<'_> {
                 }
                 if matches!(
                     mod_name,
-                    "pytest" | "_pytest.mark" | "_pytest.mark.structures"
+                    "pytest" | "_pytest.mark" | "_pytest.mark.structures" | "_pytest.fixtures"
                 ) {
                     self.imports_pytest = true;
                     for alias in &imp.names {
@@ -1780,6 +1802,9 @@ impl ExtractCtx<'_> {
                             }
                             "Mark" | "MarkDecorator" => {
                                 self.pytest_mark_ctor_aliases.insert(bound);
+                            }
+                            "fixture" | "yield_fixture" => {
+                                self.pytest_fixture_aliases.insert(bound);
                             }
                             _ => {}
                         }
@@ -2055,8 +2080,12 @@ impl ExtractCtx<'_> {
         for dec in decorators {
             extract_markers_from_expr(dec, &mut markers);
             record_carrier_root_expr(dec, &mut self.decorator_or_base_roots);
-            if let Some(meta) = extract_fixture_decorator(dec) {
+            if let Some(meta) =
+                extract_fixture_decorator(dec, &self.pytest_aliases, &self.pytest_fixture_aliases)
+            {
                 fixture_meta = Some(meta);
+                collect_expr_name_refs(dec, &mut self.fixture_decorator_roots);
+            } else if self.is_conftest {
                 collect_expr_name_refs(dec, &mut self.fixture_decorator_roots);
             }
             self.visit_expr(dec, &mut dec_taints);
@@ -2225,6 +2254,15 @@ impl ExtractCtx<'_> {
                     if is_collectable {
                         record_carrier_root_expr(d, &mut self.test_carrier_roots);
                     }
+                    if extract_fixture_decorator(
+                        d,
+                        &self.pytest_aliases,
+                        &self.pytest_fixture_aliases,
+                    )
+                    .is_some()
+                    {
+                        collect_expr_name_refs(d, &mut self.fixture_decorator_roots);
+                    }
                     self.visit_expr(d, taints);
                 }
                 self.visit_arg_defaults(&f.args, taints);
@@ -2248,6 +2286,15 @@ impl ExtractCtx<'_> {
                     record_carrier_root_expr(d, &mut self.decorator_or_base_roots);
                     if is_collectable {
                         record_carrier_root_expr(d, &mut self.test_carrier_roots);
+                    }
+                    if extract_fixture_decorator(
+                        d,
+                        &self.pytest_aliases,
+                        &self.pytest_fixture_aliases,
+                    )
+                    .is_some()
+                    {
+                        collect_expr_name_refs(d, &mut self.fixture_decorator_roots);
                     }
                     self.visit_expr(d, taints);
                 }
@@ -2880,6 +2927,17 @@ impl ExtractCtx<'_> {
                         self.uses_dynamic_markers = true;
                     }
                 }
+                if callee == "pytest.mark.usefixtures" || callee.ends_with(".usefixtures") {
+                    for arg in &call.args {
+                        if let Expr::Constant(c) = arg
+                            && let Constant::Str(ref s) = c.value
+                        {
+                            self.usefixtures_names.insert(s.clone());
+                        } else {
+                            collect_expr_name_refs(arg, &mut self.test_carrier_roots);
+                        }
+                    }
+                }
                 if callee == "pytestmark.append"
                     || callee == "pytestmark.extend"
                     || callee.ends_with(".pytestmark.append")
@@ -3363,18 +3421,39 @@ fn extract_markers_from_expr(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn extract_fixture_decorator(expr: &Expr) -> Option<(String, bool)> {
+fn is_fixture_decorator_name(
+    name: &str,
+    pytest_aliases: &BTreeSet<String>,
+    fixture_aliases: &BTreeSet<String>,
+) -> bool {
+    if fixture_aliases.contains(name) {
+        return true;
+    }
+    if let Some((prefix, attr)) = name.rsplit_once('.')
+        && matches!(attr, "fixture" | "yield_fixture")
+        && pytest_aliases.contains(prefix)
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_fixture_decorator(
+    expr: &Expr,
+    pytest_aliases: &BTreeSet<String>,
+    fixture_aliases: &BTreeSet<String>,
+) -> Option<(String, bool)> {
     match expr {
         Expr::Attribute(_) | Expr::Name(_) => {
             let name = dotted_expr_name(expr)?;
-            if name == "pytest.fixture" || name == "fixture" {
+            if is_fixture_decorator_name(&name, pytest_aliases, fixture_aliases) {
                 return Some(("function".to_string(), false));
             }
             None
         }
         Expr::Call(c) => {
             let name = dotted_expr_name(&c.func)?;
-            if name != "pytest.fixture" && name != "fixture" {
+            if !is_fixture_decorator_name(&name, pytest_aliases, fixture_aliases) {
                 return None;
             }
             let mut scope = "function".to_string();

@@ -1313,4 +1313,58 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j9: serde_json::Value = serde_json::from_slice(&out_r5.stdout).expect("json");
     assert_eq!(j9["receipt"]["tests_failed"], 3, "{j9}");
+
+    // 7. Imported parametrized fixture (`from shared_test_support import value`),
+    //    imported autouse fixture, and aliased `@pt.fixture(params=CASES)` decorator.
+    fs::remove_file(tests_dir.join("test_default_arg.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_gen_ext.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_reexport_fn.py")).unwrap();
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import pytest\nCASES = [pytest.param(1, marks=pytest.mark.r6_selected)]\n\n@pytest.fixture(params=CASES)\ndef ext_value(request):\n    return request.param\n\n@pytest.fixture(autouse=True, params=CASES)\ndef ext_autouse(request):\n    return request.param\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_imported_fx.py"),
+        "from shared_test_support import ext_value\n\ndef test_uses_ext_value(ext_value):\n    assert False, 'imported parametrized fixture must run'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_imported_autouse_fx.py"),
+        "from shared_test_support import ext_autouse\n\ndef test_uses_autouse():\n    assert False, 'imported autouse fixture must run'\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_aliased_pt_fx.py"),
+        "import pytest as pt\nfrom shared_test_support import CASES\n\n@pt.fixture(params=CASES)\ndef local_fx(request):\n    return request.param\n\ndef test_uses_pt_fx(local_fx):\n    assert False, 'aliased pt.fixture(params=CASES) must run'\n",
+    )
+    .unwrap();
+    let out_r6 = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r6_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with imported fixtures and aliased pt.fixture");
+    assert_eq!(
+        out_r6.status.code(),
+        Some(1),
+        "imported fixtures and aliased pt.fixture(params=CASES) must execute and fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_r6.stdout),
+        String::from_utf8_lossy(&out_r6.stderr),
+    );
+    let j10: serde_json::Value = serde_json::from_slice(&out_r6.stdout).expect("json");
+    assert_eq!(j10["receipt"]["tests_failed"], 3, "{j10}");
 }
