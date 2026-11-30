@@ -466,7 +466,7 @@ pub fn compute_interpreter_env_fingerprint(
 
     if user_site_enabled {
         let v = py_ver?;
-        let user_candidates = resolve_user_site_candidates(v, env_map)?;
+        let user_candidates = resolve_user_site_candidates(v, &project_canon, env_map)?;
         for cand in user_candidates {
             match fs::symlink_metadata(&cand) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -960,14 +960,23 @@ fn discover_site_dirs_under_prefix(
 
 fn resolve_user_site_candidates(
     v: PythonVersion,
+    project_canon: &Path,
     env_map: &BTreeMap<String, String>,
 ) -> Option<Vec<PathBuf>> {
     let t = if v.free_threaded { "t" } else { "" };
     let win_tag = format!("Python{}{}{t}", v.major, v.minor);
     let posix_tag = format!("python{}.{}{t}", v.major, v.minor);
+    let resolve_base = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            project_canon.join(p)
+        }
+    };
 
     if let Some(custom_base) = env_get(env_map, "PYTHONUSERBASE").filter(|s| !s.is_empty()) {
-        let base = PathBuf::from(custom_base);
+        let base = resolve_base(custom_base);
         if cfg!(windows) {
             return Some(vec![base.join(win_tag).join("site-packages")]);
         } else if cfg!(target_os = "macos") {
@@ -982,7 +991,7 @@ fn resolve_user_site_candidates(
     if cfg!(windows) {
         if let Some(appdata) = env_get(env_map, "APPDATA").filter(|s| !s.is_empty()) {
             return Some(vec![
-                PathBuf::from(appdata)
+                resolve_base(appdata)
                     .join("Python")
                     .join(win_tag)
                     .join("site-packages"),
@@ -990,7 +999,7 @@ fn resolve_user_site_candidates(
         }
         if let Some(up) = env_get(env_map, "USERPROFILE").filter(|s| !s.is_empty()) {
             return Some(vec![
-                PathBuf::from(up)
+                resolve_base(up)
                     .join("AppData")
                     .join("Roaming")
                     .join("Python")
@@ -1001,7 +1010,7 @@ fn resolve_user_site_candidates(
         return None;
     }
 
-    let home = PathBuf::from(env_get(env_map, "HOME").filter(|s| !s.is_empty())?);
+    let home = resolve_base(env_get(env_map, "HOME").filter(|s| !s.is_empty())?);
     if cfg!(target_os = "macos") {
         Some(vec![
             home.join("Library")
@@ -1295,19 +1304,28 @@ fn hash_site_dir(
         )?;
     }
 
-    // Pass 3: Walk the ENTIRE `site_dir` and content-hash all Python, extension, archive, and
-    // distribution metadata files in parallel so in-place submodule edits or unrecorded modules
-    // are always detected (never trusting install-time `RECORD` hashes alone).
+    // Pass 3: Walk the ENTIRE `site_dir` and content-hash all Python, sourceless bytecode,
+    // extension, archive, and distribution metadata files in parallel, while recording every
+    // logical directory name and symlink alias before deduplicating canonical traversal.
     let mut files_to_hash: Vec<PendingContentHash> = Vec::new();
-    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
+    let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(site_dir.to_path_buf(), String::new())];
     let mut site_file_budget = MAX_SITE_DIR_FILES;
 
     while let Some((dir, rel_prefix)) = stack.pop() {
         let canon_dir = clean_canonical_path(fs::canonicalize(&dir).ok()?);
-        if !visited_dirs.insert(canon_dir) {
+        if let Some(first_rel) = visited_dirs.get(&canon_dir) {
+            if !rel_prefix.is_empty() {
+                dir_records.push((rel_prefix, Some(first_rel.clone())));
+            }
             continue;
         }
+        visited_dirs.insert(canon_dir, rel_prefix.clone());
+        if !rel_prefix.is_empty() {
+            dir_records.push((rel_prefix.clone(), None));
+        }
+
         let mut children: Vec<(String, PathBuf)> = Vec::new();
         for entry_res in fs::read_dir(&dir).ok()? {
             let entry = entry_res.ok()?;
@@ -1318,14 +1336,14 @@ fn hash_site_dir(
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
         for (name, path) in children {
+            // Skip disposable PEP 3147 bytecode cache directories (`__pycache__/`), while still
+            // hashing importable sourceless `.pyc`/`.pyo` modules located outside `__pycache__/`.
             if name == "__pycache__" {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".pyc") || lower.ends_with(".pyo") {
-                continue;
-            }
             let rel = if rel_prefix.is_empty() {
                 name.clone()
             } else {
@@ -1333,7 +1351,7 @@ fn hash_site_dir(
             };
             let meta = fs::metadata(&path).ok()?;
             if meta.is_dir() {
-                stack.push((path, rel));
+                child_dirs.push((path, rel));
             } else if meta.is_file() {
                 let is_top_level = rel_prefix.is_empty();
                 // Top-level `.pth`/`.egg-link` and `*.dist-info/direct_url.json` are already
@@ -1360,6 +1378,8 @@ fn hash_site_dir(
                 let is_top_egg_info_file = is_top_level && lower.ends_with(".egg-info");
                 let is_code_or_ext = lower.ends_with(".py")
                     || lower.ends_with(".pyi")
+                    || lower.ends_with(".pyc")
+                    || lower.ends_with(".pyo")
                     || lower.ends_with(".so")
                     || lower.ends_with(".pyd")
                     || lower.ends_with(".dylib")
@@ -1386,6 +1406,24 @@ fn hash_site_dir(
                     });
                 }
             }
+        }
+        // Push in reverse so LIFO DFS visits logical directories in deterministic ascending order.
+        for item in child_dirs.into_iter().rev() {
+            stack.push(item);
+        }
+    }
+
+    dir_records.sort();
+    write_lp(hasher, b"site_dirs");
+    write_u64(hasher, dir_records.len() as u64);
+    for (rel, alias_of) in dir_records {
+        write_lp(hasher, rel.as_bytes());
+        match alias_of {
+            Some(target) => {
+                write_lp(hasher, b"alias");
+                write_lp(hasher, target.as_bytes());
+            }
+            None => write_lp(hasher, b"dir"),
         }
     }
 
@@ -1686,23 +1724,59 @@ fn hash_referenced_dir_target(
         Ok(_) => {}
     }
     let canon = clean_canonical_path(fs::canonicalize(target).ok()?);
-    if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
-        write_lp(hasher, b"target:project");
+    // 1. Inside `site_dir`: already fully content-hashed by `hash_site_dir` Pass 3.
+    if canon.is_dir()
+        && let Some(rel) = strip_prefix_portable(&canon, site_dir)
+    {
+        write_lp(hasher, b"target:site");
         write_lp(hasher, rel.as_bytes());
         return Some(());
     }
+    // 2. Inside `venv_canon` (but OUTSIDE `site_dir`, e.g. `<project>/.venv/src/<dep>`):
+    //    excluded from both `InMemoryTree` and `site_dir` walk, so ALWAYS content-hash it!
     if let Some(vroot) = venv_canon
         && let Some(rel) = strip_prefix_portable(&canon, vroot)
     {
         write_lp(hasher, b"target:venv");
         write_lp(hasher, rel.as_bytes());
-        return Some(());
+        if canon.is_dir() {
+            hash_external_code_dir(hasher, &canon, normalizer, walk_budget)?;
+            return Some(());
+        }
+        if canon.is_file() {
+            let len = fs::metadata(&canon).ok()?.len();
+            if len > MAX_PYTHONPATH_ARCHIVE_BYTES {
+                return None;
+            }
+            hash_file_streaming(hasher, &canon)?;
+            return Some(());
+        }
+        return None;
     }
-    if let Some(rel) = strip_prefix_portable(&canon, site_dir) {
-        write_lp(hasher, b"target:site");
+    // 3. Inside `project_canon`: tracked by `InMemoryTree` unless it is a file archive or sits
+    //    under a directory excluded from repository indexing (hidden dirs, build/dist/target, or
+    //    nested virtualenvs with `pyvenv.cfg`), in which case content-hash it directly.
+    if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
+        write_lp(hasher, b"target:project");
         write_lp(hasher, rel.as_bytes());
-        return Some(());
+        if canon.is_dir() {
+            if has_potentially_ignored_component(&rel) || has_pyvenv_ancestor(&canon, project_canon)
+            {
+                hash_external_code_dir(hasher, &canon, normalizer, walk_budget)?;
+            }
+            return Some(());
+        }
+        if canon.is_file() {
+            let len = fs::metadata(&canon).ok()?.len();
+            if len > MAX_PYTHONPATH_ARCHIVE_BYTES {
+                return None;
+            }
+            hash_file_streaming(hasher, &canon)?;
+            return Some(());
+        }
+        return None;
     }
+    // 4. External directory or archive outside `project_canon` / `venv_canon` / `site_dir`.
     if canon.is_dir() {
         write_lp(hasher, b"target:external_dir");
         hash_external_code_dir(hasher, &canon, normalizer, walk_budget)?;
@@ -1718,6 +1792,20 @@ fn hash_referenced_dir_target(
         return Some(());
     }
     None
+}
+
+fn has_pyvenv_ancestor(path: &Path, stop_at: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(dir) = cur {
+        if dir.join("pyvenv.cfg").is_file() {
+            return true;
+        }
+        if dir == stop_at {
+            break;
+        }
+        cur = dir.parent();
+    }
+    false
 }
 
 fn hash_pythonpath(
@@ -1751,8 +1839,17 @@ fn hash_pythonpath(
                 if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
                     write_lp(hasher, b"pp:project");
                     write_lp(hasher, rel.as_bytes());
-                    if canon.is_dir() && has_potentially_ignored_component(&rel) {
+                    if canon.is_dir()
+                        && (has_potentially_ignored_component(&rel)
+                            || has_pyvenv_ancestor(&canon, project_canon))
+                    {
                         hash_external_code_dir(hasher, &canon, &normalizer, walk_budget)?;
+                    } else if canon.is_file() {
+                        let len = fs::metadata(&canon).ok()?.len();
+                        if len > MAX_PYTHONPATH_ARCHIVE_BYTES {
+                            return None;
+                        }
+                        hash_file_streaming(hasher, &canon)?;
                     }
                 } else if canon.is_dir() {
                     write_lp(hasher, b"pp:external_dir");
@@ -1773,12 +1870,21 @@ fn hash_pythonpath(
     Some(())
 }
 
-fn has_potentially_ignored_component(rel_posix: &str) -> bool {
+pub(crate) fn has_potentially_ignored_component(rel_posix: &str) -> bool {
     rel_posix.split('/').any(|seg| {
         seg.starts_with('.')
             || matches!(
                 seg,
-                "__pycache__" | "build" | "dist" | "target" | "node_modules" | "venv"
+                "__pycache__"
+                    | "build"
+                    | "dist"
+                    | "target"
+                    | "node_modules"
+                    | "venv"
+                    | "env"
+                    | "site-packages"
+                    | "dist-packages"
+                    | "htmlcov"
             )
     })
 }
@@ -1790,14 +1896,23 @@ fn hash_external_code_dir(
     walk_budget: &mut usize,
 ) -> Option<()> {
     let mut files: Vec<PendingContentHash> = Vec::new();
-    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
+    let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
 
     while let Some((dir, rel_prefix)) = stack.pop() {
         let canon_dir = clean_canonical_path(fs::canonicalize(&dir).ok()?);
-        if !visited_dirs.insert(canon_dir) {
+        if let Some(first_rel) = visited_dirs.get(&canon_dir) {
+            if !rel_prefix.is_empty() {
+                dir_records.push((rel_prefix, Some(first_rel.clone())));
+            }
             continue;
         }
+        visited_dirs.insert(canon_dir, rel_prefix.clone());
+        if !rel_prefix.is_empty() {
+            dir_records.push((rel_prefix.clone(), None));
+        }
+
         let mut children: Vec<(String, PathBuf)> = Vec::new();
         for entry_res in fs::read_dir(&dir).ok()? {
             let entry = entry_res.ok()?;
@@ -1808,6 +1923,7 @@ fn hash_external_code_dir(
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
         for (name, path) in children {
             if name.starts_with('.')
                 || matches!(name.as_str(), "__pycache__" | "node_modules" | "htmlcov")
@@ -1830,11 +1946,13 @@ fn hash_external_code_dir(
                 {
                     continue;
                 }
-                stack.push((path, rel));
+                child_dirs.push((path, rel));
             } else if meta.is_file() {
                 let lower = name.to_ascii_lowercase();
                 if lower.ends_with(".py")
                     || lower.ends_with(".pyi")
+                    || lower.ends_with(".pyc")
+                    || lower.ends_with(".pyo")
                     || lower.ends_with(".pth")
                     || lower.ends_with(".egg-link")
                     || lower.ends_with(".so")
@@ -1857,6 +1975,23 @@ fn hash_external_code_dir(
                 }
             }
         }
+        for item in child_dirs.into_iter().rev() {
+            stack.push(item);
+        }
+    }
+
+    dir_records.sort();
+    write_lp(hasher, b"ext_dirs");
+    write_u64(hasher, dir_records.len() as u64);
+    for (rel, alias_of) in dir_records {
+        write_lp(hasher, rel.as_bytes());
+        match alias_of {
+            Some(target) => {
+                write_lp(hasher, b"alias");
+                write_lp(hasher, target.as_bytes());
+            }
+            None => write_lp(hasher, b"dir"),
+        }
     }
 
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -1870,7 +2005,7 @@ fn hash_external_code_dir(
     Some(())
 }
 
-fn strip_prefix_portable(path: &Path, base: &Path) -> Option<String> {
+pub(crate) fn strip_prefix_portable(path: &Path, base: &Path) -> Option<String> {
     let p_comps: Vec<String> = path.components().filter_map(component_to_str).collect();
     let b_comps: Vec<String> = base.components().filter_map(component_to_str).collect();
     if p_comps.len() < b_comps.len() {
@@ -2459,6 +2594,147 @@ mod tests {
         assert_ne!(
             fp_a.fingerprint, fp_b.fingerprint,
             "switching Python patch releases must invalidate CAS env fingerprint"
+        );
+    }
+
+    #[test]
+    fn editable_target_inside_venv_src_is_content_hashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let venv = repo.join(".venv");
+        let (exe, venv_site) = create_mock_venv(&venv, &base_dir, &repo, false, "3.12.8");
+        let venv_dep_src = venv.join("src").join("dep_pkg");
+        write_file(&venv_dep_src.join("dep.py"), b"V = 1\n");
+        write_file(
+            &venv_site.join("dep_pkg.pth"),
+            format!("{}\n", venv_dep_src.display()).as_bytes(),
+        );
+
+        let env = BTreeMap::new();
+        let fp1 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+
+        // Editing `<project>/.venv/src/dep_pkg/dep.py` MUST invalidate even though `.venv` is
+        // inside `project_root` and excluded from `InMemoryTree` and `site-packages` walks.
+        write_file(&venv_dep_src.join("dep.py"), b"V = 2\n");
+        let fp2 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp1.fingerprint, fp2.fingerprint,
+            "editing editable source under <project>/.venv/src must invalidate CAS fingerprint"
+        );
+    }
+
+    #[test]
+    fn relative_pythonuserbase_resolves_against_project_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let (exe, _) = create_mock_venv(&repo.join(".venv"), &base_dir, &repo, true, "3.12.8");
+        let mut env = BTreeMap::new();
+        env.insert("PYTHONUSERBASE".to_owned(), "build/userbase".to_owned());
+
+        let fp_before =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+
+        let user_site = if cfg!(windows) {
+            repo.join("build/userbase/Python312/site-packages")
+        } else {
+            repo.join("build/userbase/lib/python3.12/site-packages")
+        };
+        write_file(&user_site.join("rel_user_mod.py"), b"U = 1\n");
+
+        let fp_after =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp_before.fingerprint, fp_after.fingerprint,
+            "relative PYTHONUSERBASE must resolve against project_root"
+        );
+    }
+
+    #[test]
+    fn sourceless_pyc_outside_pycache_invalidates_while_pycache_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let (exe, venv_site) =
+            create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
+        write_file(&venv_site.join("compiled_only.pyc"), b"pyc-v1");
+        let env = BTreeMap::new();
+
+        let fp1 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+
+        // Disposable `__pycache__` entries must be ignored.
+        write_file(
+            &venv_site.join("__pycache__").join("pytest.cpython-312.pyc"),
+            b"cached-bytecode",
+        );
+        let fp_pycache =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_eq!(
+            fp1.fingerprint, fp_pycache.fingerprint,
+            "__pycache__ bytecode caches must not perturb the fingerprint"
+        );
+
+        // Replacing importable sourceless `.pyc` outside `__pycache__` MUST invalidate!
+        write_file(&venv_site.join("compiled_only.pyc"), b"pyc-v2");
+        let fp_edited =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp1.fingerprint, fp_edited.fingerprint,
+            "modifying sourceless .pyc outside __pycache__ must invalidate CAS fingerprint"
+        );
+
+        // Deleting sourceless `.pyc` MUST invalidate!
+        fs::remove_file(venv_site.join("compiled_only.pyc")).unwrap();
+        let fp_deleted =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp_edited.fingerprint, fp_deleted.fingerprint,
+            "deleting sourceless .pyc must invalidate CAS fingerprint"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_package_alias_removal_invalidates_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let (exe, venv_site) =
+            create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
+        let real_pkg = venv_site.join("z_real");
+        write_file(&real_pkg.join("__init__.py"), b"X = 1\n");
+        let alias_before = venv_site.join("b_alias");
+        let alias_after = venv_site.join("zz_alias");
+        std::os::unix::fs::symlink(&real_pkg, &alias_before).unwrap();
+        std::os::unix::fs::symlink(&real_pkg, &alias_after).unwrap();
+
+        let env = BTreeMap::new();
+        let fp_both =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+
+        fs::remove_file(&alias_after).unwrap();
+        let fp_no_after =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp_both.fingerprint, fp_no_after.fingerprint,
+            "removing a later-sorting package directory symlink alias must invalidate fingerprint"
+        );
+
+        fs::remove_file(&alias_before).unwrap();
+        let fp_none =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp_no_after.fingerprint, fp_none.fingerprint,
+            "removing an earlier-sorting package directory symlink alias must invalidate fingerprint"
         );
     }
 }

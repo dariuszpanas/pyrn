@@ -1072,17 +1072,46 @@ fn hash_explicit_pytest_configs(
         return (true, None);
     }
 
+    let project_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"pyrn.pytest-cfg.v1\0");
+    hasher.update(b"pyrn.pytest-cfg.v2\0");
     for raw in cfg_paths {
         let resolved = if raw.is_absolute() {
             raw
         } else {
-            project_root.join(raw)
+            project_canon.join(raw)
         };
-        let Ok(bytes) = fs::read(&resolved) else {
+        let Ok(canon_cfg) = fs::canonicalize(&resolved).map(clean_canonical_path) else {
             return (false, None);
         };
+        let Ok(bytes) = fs::read(&canon_cfg) else {
+            return (false, None);
+        };
+        // Include normalized config file location because pytest resolves relative settings such
+        // as `pythonpath` against the config file's parent directory.
+        let lower_text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        if let Some(rel) = env_fp::strip_prefix_portable(&canon_cfg, &project_canon) {
+            if lower_text.contains("pythonpath")
+                && (env_fp::has_potentially_ignored_component(&rel) || lower_text.contains(".."))
+            {
+                return (false, None);
+            }
+            hasher.update(b"loc:project\0");
+            hasher.update(&(rel.len() as u64).to_le_bytes());
+            hasher.update(rel.as_bytes());
+        } else {
+            // External config files specifying `pythonpath` can load modules outside the repo tree
+            // that `InMemoryTree` never hashes; fail closed rather than risking stale CAS hits.
+            if lower_text.contains("pythonpath") {
+                return (false, None);
+            }
+            let loc = canon_cfg.to_string_lossy().replace('\\', "/");
+            hasher.update(b"loc:external\0");
+            hasher.update(&(loc.len() as u64).to_le_bytes());
+            hasher.update(loc.as_bytes());
+        }
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
@@ -1170,4 +1199,63 @@ fn write_trace_file(path: &Path, traces: &[DynamicTestTrace], total_wall_ms: f64
     fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cas_config_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_config_location_distinguishes_dirs_preserves_portability_and_guards_external_pythonpath()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt1 = tmp.path().join("wt1");
+        let wt2 = tmp.path().join("wt2");
+        let ext_a = tmp.path().join("ext_a");
+        let ext_b = tmp.path().join("ext_b");
+        fs::create_dir_all(wt1.join("dir_a")).unwrap();
+        fs::create_dir_all(wt1.join("dir_b")).unwrap();
+        fs::create_dir_all(wt2.join("dir_a")).unwrap();
+        fs::create_dir_all(&ext_a).unwrap();
+        fs::create_dir_all(&ext_b).unwrap();
+
+        let ini_body = "[pytest]\npythonpath = lib\n";
+        fs::write(wt1.join("dir_a/custom.ini"), ini_body).unwrap();
+        fs::write(wt1.join("dir_b/custom.ini"), ini_body).unwrap();
+        fs::write(wt2.join("dir_a/custom.ini"), ini_body).unwrap();
+
+        let (ok_a, hash_a) =
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_a/custom.ini")), &[]);
+        let (ok_b, hash_b) =
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_b/custom.ini")), &[]);
+        let (ok_wt2, hash_wt2) =
+            hash_explicit_pytest_configs(&wt2, Some(Path::new("dir_a/custom.ini")), &[]);
+
+        assert!(ok_a && ok_b && ok_wt2);
+        assert_ne!(
+            hash_a, hash_b,
+            "identical config files in different directories must produce different hashes"
+        );
+        assert_eq!(
+            hash_a, hash_wt2,
+            "identical in-repo config files at the same relative path must stay worktree-portable"
+        );
+
+        // External configs without `pythonpath` in different dirs get distinct hashes.
+        let ext_ini = "[pytest]\naddopts = -q\n";
+        fs::write(ext_a.join("p.ini"), ext_ini).unwrap();
+        fs::write(ext_b.join("p.ini"), ext_ini).unwrap();
+        let (ok_ea, h_ea) = hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("p.ini")), &[]);
+        let (ok_eb, h_eb) = hash_explicit_pytest_configs(&wt1, Some(&ext_b.join("p.ini")), &[]);
+        assert!(ok_ea && ok_eb);
+        assert_ne!(
+            h_ea, h_eb,
+            "identical external config files in different dirs must not share a hash"
+        );
+
+        // External config specifying `pythonpath` fails closed.
+        fs::write(ext_a.join("pp.ini"), "[pytest]\npythonpath = lib\n").unwrap();
+        let (ok_pp, h_pp) = hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("pp.ini")), &[]);
+        assert!(!ok_pp && h_pp.is_none());
+    }
 }
