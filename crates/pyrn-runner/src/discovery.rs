@@ -475,6 +475,9 @@ pub fn discover_test_files_with_targets(
         }
     }
 
+    let expr_forces_serial = exclude_markers
+        .is_some_and(|expr| expr_requires_serial_marker(expr, &config.serial_markers));
+
     let mut out = Vec::with_capacity(seen.len());
     for (rel_path, abs_path) in seen {
         let content = fs::read_to_string(&abs_path)
@@ -485,12 +488,13 @@ pub fn discover_test_files_with_targets(
             .iter()
             .any(|pat| content.contains(pat));
 
-        let has_serial = config.serial_markers.iter().any(|marker| {
-            let m = marker.trim();
-            !m.is_empty()
-                && marker_used_in_source(&content, m)
-                && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
-        });
+        let has_serial = expr_forces_serial
+            || config.serial_markers.iter().any(|marker| {
+                let m = marker.trim();
+                !m.is_empty()
+                    && marker_used_in_source(&content, m)
+                    && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
+            });
         let has_db = DB_INDICATORS.iter().any(|pat| content.contains(pat));
 
         let lane = if has_serial {
@@ -529,6 +533,275 @@ pub fn discover_test_files(
 
 fn is_py_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+const MAX_MARKER_CNF_CLAUSES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MarkerToken {
+    Ident(String),
+    And,
+    Or,
+    Not,
+    LParen,
+    RParen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MarkerExpr {
+    Atom(String),
+    Not(Box<MarkerExpr>),
+    And(Box<MarkerExpr>, Box<MarkerExpr>),
+    Or(Box<MarkerExpr>, Box<MarkerExpr>),
+}
+
+/// Return `true` when pytest `-m <expr>` contains a positive CNF clause whose markers are all
+/// configured in `serial_markers`, proving every matching test requires `SerialExternal`.
+fn expr_requires_serial_marker(expr: &str, serial_markers: &[String]) -> bool {
+    if serial_markers.is_empty() {
+        return false;
+    }
+    let Some(clauses) = parse_positive_marker_cnf(expr) else {
+        return false;
+    };
+    clauses.iter().any(|clause| {
+        !clause.is_empty()
+            && clause
+                .iter()
+                .all(|m| serial_markers.iter().any(|sm| sm.trim() == m))
+    })
+}
+
+fn parse_positive_marker_cnf(expr: &str) -> Option<Vec<BTreeSet<String>>> {
+    let tokens = tokenize_marker_expr(expr)?;
+    if tokens.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut pos = 0usize;
+    let ast = parse_marker_or(&tokens, &mut pos)?;
+    if pos != tokens.len() {
+        return None;
+    }
+    Some(marker_expr_to_positive_cnf(&ast))
+}
+
+fn tokenize_marker_expr(input: &str) -> Option<Vec<MarkerToken>> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' {
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            out.push(MarkerToken::LParen);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            out.push(MarkerToken::RParen);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &input[start..i];
+            match word {
+                "and" => out.push(MarkerToken::And),
+                "or" => out.push(MarkerToken::Or),
+                "not" => out.push(MarkerToken::Not),
+                _ => {
+                    let mut j = i;
+                    while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'(' {
+                        i = validate_marker_kwargs(input, j)?;
+                    }
+                    out.push(MarkerToken::Ident(word.to_owned()));
+                }
+            }
+            continue;
+        }
+        return None;
+    }
+    Some(out)
+}
+
+fn validate_marker_kwargs(input: &str, open_idx: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut i = open_idx + 1;
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= len || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            return None;
+        }
+        let k_start = i;
+        i += 1;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let key = &input[k_start..i];
+        if !seen_keys.insert(key) {
+            return None;
+        }
+        while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            return None;
+        }
+        i += 1;
+        while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' {
+                    return None;
+                }
+                i += 1;
+                if c == quote {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return None;
+            }
+        } else {
+            let v_start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(
+                        bytes[i],
+                        b'_' | b':' | b'+' | b'-' | b'.' | b'[' | b']' | b'\\' | b'/'
+                    ))
+            {
+                i += 1;
+            }
+            let val = &input[v_start..i];
+            let is_int = !val.is_empty()
+                && (val.bytes().all(|c| c.is_ascii_digit())
+                    || (val.starts_with('-')
+                        && val.len() > 1
+                        && val[1..].bytes().all(|c| c.is_ascii_digit())));
+            if !is_int && !matches!(val, "True" | "False" | "None") {
+                return None;
+            }
+        }
+        while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b')') => return Some(i + 1),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_marker_or(tokens: &[MarkerToken], pos: &mut usize) -> Option<MarkerExpr> {
+    let mut lhs = parse_marker_and(tokens, pos)?;
+    while matches!(tokens.get(*pos), Some(MarkerToken::Or)) {
+        *pos += 1;
+        let rhs = parse_marker_and(tokens, pos)?;
+        lhs = MarkerExpr::Or(Box::new(lhs), Box::new(rhs));
+    }
+    Some(lhs)
+}
+
+fn parse_marker_and(tokens: &[MarkerToken], pos: &mut usize) -> Option<MarkerExpr> {
+    let mut lhs = parse_marker_not(tokens, pos)?;
+    while matches!(tokens.get(*pos), Some(MarkerToken::And)) {
+        *pos += 1;
+        let rhs = parse_marker_not(tokens, pos)?;
+        lhs = MarkerExpr::And(Box::new(lhs), Box::new(rhs));
+    }
+    Some(lhs)
+}
+
+fn parse_marker_not(tokens: &[MarkerToken], pos: &mut usize) -> Option<MarkerExpr> {
+    if matches!(tokens.get(*pos), Some(MarkerToken::Not)) {
+        *pos += 1;
+        let inner = parse_marker_not(tokens, pos)?;
+        return Some(MarkerExpr::Not(Box::new(inner)));
+    }
+    match tokens.get(*pos)? {
+        MarkerToken::LParen => {
+            *pos += 1;
+            let inner = parse_marker_or(tokens, pos)?;
+            if !matches!(tokens.get(*pos), Some(MarkerToken::RParen)) {
+                return None;
+            }
+            *pos += 1;
+            Some(inner)
+        }
+        MarkerToken::Ident(name) => {
+            let name = name.clone();
+            *pos += 1;
+            Some(MarkerExpr::Atom(name))
+        }
+        _ => None,
+    }
+}
+
+fn marker_expr_to_positive_cnf(expr: &MarkerExpr) -> Vec<BTreeSet<String>> {
+    match expr {
+        MarkerExpr::Atom(m) => {
+            let mut c = BTreeSet::new();
+            c.insert(m.clone());
+            vec![c]
+        }
+        MarkerExpr::Not(_) => Vec::new(),
+        MarkerExpr::And(lhs, rhs) => {
+            let mut out = marker_expr_to_positive_cnf(lhs);
+            out.extend(marker_expr_to_positive_cnf(rhs));
+            out.retain(|c| !c.is_empty());
+            out
+        }
+        MarkerExpr::Or(lhs, rhs) => {
+            let left = marker_expr_to_positive_cnf(lhs);
+            let right = marker_expr_to_positive_cnf(rhs);
+            if left.is_empty()
+                || right.is_empty()
+                || left.len().saturating_mul(right.len()) > MAX_MARKER_CNF_CLAUSES
+            {
+                return Vec::new();
+            }
+            let mut combined = Vec::with_capacity(left.len() * right.len());
+            for a in &left {
+                for b in &right {
+                    let mut u = a.clone();
+                    u.extend(b.iter().cloned());
+                    combined.push(u);
+                }
+            }
+            combined
+        }
+    }
 }
 
 fn marker_used_in_source(content: &str, marker: &str) -> bool {
@@ -1042,5 +1315,63 @@ mod tests {
         )
         .unwrap();
         assert!(excl_files.iter().all(|f| f.lane == ResourceLane::Hermetic));
+
+        // Positive marker expressions whose required markers are all in `serial_markers`
+        // route every candidate directly to `SerialExternal` (even when markers are inherited
+        // from helper base classes), whereas mixed `gpu or unit` and malformed expressions stay normal.
+        let forced_files = discover_test_files(
+            dir.path(),
+            &["tests".to_owned()],
+            Some("gpu and not slow"),
+            &custom_cfg,
+        )
+        .unwrap();
+        assert!(
+            forced_files
+                .iter()
+                .all(|f| f.lane == ResourceLane::SerialExternal)
+        );
+        let forced_or = discover_test_files(
+            dir.path(),
+            &["tests".to_owned()],
+            Some("gpu or live_hardware"),
+            &custom_cfg,
+        )
+        .unwrap();
+        assert!(
+            forced_or
+                .iter()
+                .all(|f| f.lane == ResourceLane::SerialExternal)
+        );
+        let mixed_or = discover_test_files(
+            dir.path(),
+            &["tests".to_owned()],
+            Some("gpu or unit"),
+            &custom_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed_or
+                .iter()
+                .find(|f| f.rel_path.ends_with("test_plain.py"))
+                .unwrap()
+                .lane,
+            ResourceLane::Hermetic
+        );
+        let malformed = discover_test_files(
+            dir.path(),
+            &["tests".to_owned()],
+            Some("gpu(broken)"),
+            &custom_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            malformed
+                .iter()
+                .find(|f| f.rel_path.ends_with("test_plain.py"))
+                .unwrap()
+                .lane,
+            ResourceLane::Hermetic
+        );
     }
 }

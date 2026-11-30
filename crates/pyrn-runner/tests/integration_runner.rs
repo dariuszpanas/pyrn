@@ -3529,3 +3529,83 @@ async fn full_and_transitive_runs_dual_seed_lower_tiers_one_way() {
     );
     assert_eq!(full_after_trans.report.passed, 1);
 }
+
+#[tokio::test]
+async fn serial_only_suite_spawns_single_serial_worker_with_zero_idle_parallel_workers() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("temp cache");
+    let tests_dir = repo.path().join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[project]\nname = \"serial-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"live_cluster: serial\", \"postgresql: serial\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join(".pyrn.toml"),
+        "serial_markers = [\"live_cluster\", \"postgresql\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("helpers.py"),
+        "import pytest\n\n@pytest.mark.postgresql\nclass PgBase:\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_live.py"),
+        "import pytest\n\n@pytest.mark.live_cluster\ndef test_live_only():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_pg_inherited.py"),
+        "from tests.helpers import PgBase\n\nclass TestChild(PgBase):\n    def test_pg(self):\n        assert True\n",
+    )
+    .unwrap();
+
+    // 1. Direct serial-only file with `-w 4` spawns strictly 1 SerialExternal worker (0 idle).
+    let live_run = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_live.py".to_owned()],
+        markers: Some("live_cluster".to_owned()),
+        workers: Some(4),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("live_cluster serial run");
+    assert_eq!(live_run.exit_code, 0, "{live_run:?}");
+    assert_eq!(live_run.passed, 1, "{live_run:?}");
+    assert_eq!(
+        live_run.workers_requested, 1,
+        "serial-only run must spawn strictly 1 worker with 0 idle parallel workers: {live_run:?}"
+    );
+
+    // 2. Positive `-m postgresql` with marker inherited from helper module still routes to
+    //    SerialExternal and spawns strictly 1 worker with `-w 4`.
+    let pg_run = execute_cold_run(&RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python,
+        targets: vec!["tests/test_pg_inherited.py".to_owned()],
+        markers: Some("postgresql".to_owned()),
+        workers: Some(4),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("postgresql inherited serial run");
+    assert_eq!(pg_run.exit_code, 0, "{pg_run:?}");
+    assert_eq!(pg_run.passed, 1, "{pg_run:?}");
+    assert_eq!(
+        pg_run.workers_requested, 1,
+        "positive serial-marker expression must route inherited file to single serial worker: {pg_run:?}"
+    );
+}

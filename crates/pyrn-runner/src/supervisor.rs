@@ -703,13 +703,23 @@ pub async fn execute_cold_run_with_exclusions(
     }
 
     // Re-resolve budget with exact scheduled unit cap so we never spawn idle interpreters.
-    let budget = detect_worker_budget(Some(&cfg.project_root), cfg.workers, Some(total_units));
-    let effective_workers = budget.selected_workers;
+    let parallel_units = herm_units + sqlite_units;
+    let budget = detect_worker_budget(
+        Some(&cfg.project_root),
+        cfg.workers,
+        Some(parallel_units.max(usize::from(has_serial))),
+    );
+    let effective_parallel_workers = if parallel_units == 0 {
+        0
+    } else {
+        detect_worker_budget(Some(&cfg.project_root), cfg.workers, Some(parallel_units))
+            .selected_workers
+    };
 
     let (herm_w, sqlite_w) = plan_worker_split(
         &files,
         &history,
-        effective_workers,
+        effective_parallel_workers,
         herm_units,
         sqlite_units,
     );
@@ -723,6 +733,9 @@ pub async fn execute_cold_run_with_exclusions(
     }
     if has_serial {
         lanes.push(ResourceLane::SerialExternal);
+    }
+    if lanes.is_empty() {
+        lanes.push(ResourceLane::Hermetic);
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
