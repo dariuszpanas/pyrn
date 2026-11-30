@@ -211,6 +211,10 @@ pub struct EmptyCollectedFile {
     /// In-repo Python files opened during collection of this unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collection_py_files: Vec<String>,
+    /// True iff this file was collected as the sole first test module on a fresh worker (zero
+    /// preceding test files imported or executed on that worker).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_clean_worker: bool,
 }
 
 /// Complete run report returned by cold execution, warm daemon execution, and unified TIA+CAS runs.

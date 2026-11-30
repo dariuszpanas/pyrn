@@ -98,6 +98,15 @@ pub struct TestNode {
     pub taint_reasons: Vec<String>,
 }
 
+/// Top-level runtime import specification (excluding `from __future__` and `if TYPE_CHECKING:` blocks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopLevelImportSpec {
+    pub module: Option<String>,
+    pub names: Vec<String>,
+    pub level: usize,
+    pub is_whole_module: bool,
+}
+
 /// Complete extracted AST metadata for one Python file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedPyFile {
@@ -130,6 +139,28 @@ pub struct ParsedPyFile {
     /// keeping `RepoAssetLiteral`/`RepoAssetDirPrefix` edges transitively expanded.
     #[serde(default)]
     pub uses_dynamic_file_exec: bool,
+    /// True when this module's AST has a strictly static collection surface (no top-level
+    /// dynamic control flow, calls, non-literal decorators/markers, wildcard or test-symbol
+    /// imports, or custom test base classes), guaranteeing sibling module mutations cannot
+    /// change its pytest collection result.
+    #[serde(default)]
+    pub has_pure_static_collection_surface: bool,
+    /// True when an imported helper/package module's AST has a strictly static import surface
+    /// (zero conditional control flow, arbitrary calls, custom base classes, or collection hooks).
+    #[serde(default)]
+    pub has_pure_static_import_surface: bool,
+    /// Top-level runtime imports (excluding `__future__` and `if TYPE_CHECKING:`/`__main__` guards).
+    #[serde(default)]
+    pub top_level_runtime_imports: Vec<TopLevelImportSpec>,
+    /// Top-level names bound at runtime (excluding bare uninitialized `x: T` annotations and
+    /// `if TYPE_CHECKING:`/`__main__` blocks).
+    #[serde(default)]
+    pub top_level_runtime_bound_names: BTreeSet<String>,
+    /// True when this module references frame introspection or pytest collection globals
+    /// (`_getframe`, `currentframe`, `pytestmark`, `pytest_plugins`), preventing downstream
+    /// pure-static test modules importing it from assuming import-time isolation.
+    #[serde(default)]
+    pub uses_collection_frame_introspection: bool,
     pub module_taint_reasons: Vec<String>,
 }
 
@@ -450,6 +481,22 @@ pub fn parse_python_file(
         t.taint_reasons.sort();
     }
 
+    let uses_collection_frame_introspection = source.contains("_getframe")
+        || source.contains("currentframe")
+        || source.contains("pytestmark")
+        || source.contains("pytest_plugins");
+    let (has_pure_static_collection_surface, top_level_runtime_imports, col_bound_names) =
+        compute_pure_static_surface(&suite, config, false);
+    let (raw_helper_surface, helper_imports, helper_bound_names) =
+        compute_pure_static_surface(&suite, config, true);
+    let has_pure_static_import_surface = raw_helper_surface && !uses_collection_frame_introspection;
+    let (top_level_runtime_imports, top_level_runtime_bound_names) =
+        if has_pure_static_collection_surface {
+            (top_level_runtime_imports, col_bound_names)
+        } else {
+            (helper_imports, helper_bound_names)
+        };
+
     ParsedPyFile {
         rel_path: rel_path.to_string(),
         raw_hash: raw_hash.to_string(),
@@ -474,6 +521,11 @@ pub fn parse_python_file(
         uses_django_tasks: ctx.uses_django_tasks,
         uses_source_introspection: ctx.uses_source_introspection,
         uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
+        has_pure_static_collection_surface,
+        has_pure_static_import_surface,
+        top_level_runtime_imports,
+        top_level_runtime_bound_names,
+        uses_collection_frame_introspection,
         module_taint_reasons: mod_taints,
     }
 }
@@ -703,7 +755,7 @@ fn insert_or_merge_symbol(
     }
 }
 
-fn is_pure_stdlib_module(mod_name: &str) -> bool {
+pub(crate) fn is_pure_stdlib_module(mod_name: &str) -> bool {
     let root = mod_name.split('.').next().unwrap_or(mod_name);
     PURE_STDLIB_ROOTS.contains(&root)
 }
@@ -1238,6 +1290,11 @@ fn fallback_parsed(
         uses_django_tasks: source.contains("django.tasks") || source.contains("task_backends"),
         uses_source_introspection: true,
         uses_dynamic_file_exec: true,
+        has_pure_static_collection_surface: false,
+        has_pure_static_import_surface: false,
+        top_level_runtime_imports: Vec::new(),
+        top_level_runtime_bound_names: BTreeSet::new(),
+        uses_collection_frame_introspection: true,
         module_taint_reasons: vec!["parse_fallback".to_string()],
     }
 }
@@ -2585,14 +2642,14 @@ fn is_db_conditional_fixture_body(body: &[Stmt]) -> bool {
     let mut has_early_return = false;
     for stmt in body {
         if let Stmt::Assign(a) = stmt {
-            let mut lits = Vec::new();
-            collect_string_literals(&a.value, &mut lits);
+            let mut literals = Vec::new();
+            collect_string_literals(&a.value, &mut literals);
             if let Expr::Set(s) = a.value.as_ref() {
                 for e in &s.elts {
-                    collect_string_literals(e, &mut lits);
+                    collect_string_literals(e, &mut literals);
                 }
             }
-            if lits
+            if literals
                 .iter()
                 .any(|s| s == "django_db" || s == "transactional_db")
             {
@@ -3230,4 +3287,1055 @@ fn hash_comp(h: &mut blake3::Hasher, g: &Comprehension) {
         hash_expr(h, cond);
     }
     h.update(&[u8::from(g.is_async)]);
+}
+
+const BUILTIN_HELPER_BASES: &[&str] = &[
+    "object",
+    "Exception",
+    "BaseException",
+    "RuntimeError",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "LookupError",
+    "OSError",
+    "AssertionError",
+    "AttributeError",
+];
+
+fn is_pure_type_annotation(expr: &Expr) -> bool {
+    // When `from __future__ import annotations` is NOT active, Python evaluates annotations at
+    // import time. Subscripts (`X[Y]`), unions (`X | Y`), and attribute lookups can execute
+    // arbitrary `__class_getitem__`, `__or__`, or `__getattr__` hooks, so only allow bare
+    // constants (string forward refs / `None`) and bare identifiers.
+    matches!(expr, Expr::Constant(_) | Expr::Name(_))
+}
+
+fn is_pure_literal_expr(
+    expr: &Expr,
+    pytest_imported: bool,
+    local_pure_consts: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Constant(_) => true,
+        Expr::Name(n) => local_pure_consts.contains(n.id.as_str()),
+        Expr::List(l) => l
+            .elts
+            .iter()
+            .all(|e| is_pure_literal_expr(e, pytest_imported, local_pure_consts)),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .all(|e| is_pure_literal_expr(e, pytest_imported, local_pure_consts)),
+        Expr::Set(s) => s
+            .elts
+            .iter()
+            .all(|e| is_pure_literal_expr(e, pytest_imported, local_pure_consts)),
+        Expr::Dict(d) => d.keys.iter().zip(d.values.iter()).all(|(k, v)| {
+            k.as_ref()
+                .is_some_and(|ke| is_pure_literal_expr(ke, pytest_imported, local_pure_consts))
+                && is_pure_literal_expr(v, pytest_imported, local_pure_consts)
+        }),
+        Expr::UnaryOp(u) => {
+            matches!(
+                u.op,
+                ast::UnaryOp::UAdd | ast::UnaryOp::USub | ast::UnaryOp::Not | ast::UnaryOp::Invert
+            ) && is_pure_literal_expr(&u.operand, pytest_imported, local_pure_consts)
+        }
+        Expr::BinOp(b) => {
+            matches!(
+                b.op,
+                Operator::Add
+                    | Operator::Sub
+                    | Operator::Mult
+                    | Operator::Div
+                    | Operator::FloorDiv
+                    | Operator::Mod
+                    | Operator::Pow
+                    | Operator::BitOr
+                    | Operator::BitAnd
+                    | Operator::BitXor
+                    | Operator::LShift
+                    | Operator::RShift
+            ) && is_pure_literal_expr(&b.left, pytest_imported, local_pure_consts)
+                && is_pure_literal_expr(&b.right, pytest_imported, local_pure_consts)
+        }
+        Expr::Call(c) if pytest_imported => {
+            // Allow `pytest.param(<pure_literals>, id=<literal>, marks=<pure_mark>)`.
+            if dotted_expr_name(&c.func).as_deref() != Some("pytest.param") {
+                return false;
+            }
+            c.args
+                .iter()
+                .all(|a| is_pure_literal_expr(a, pytest_imported, local_pure_consts))
+                && c.keywords.iter().all(|kw| match kw.arg.as_deref() {
+                    Some("marks") => {
+                        is_pure_mark_or_seq(&kw.value, pytest_imported, local_pure_consts)
+                    }
+                    Some(_) => is_pure_literal_expr(&kw.value, pytest_imported, local_pure_consts),
+                    None => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_pytest_mark(
+    expr: &Expr,
+    pytest_imported: bool,
+    local_pure_consts: &BTreeSet<String>,
+) -> bool {
+    if !pytest_imported {
+        return false;
+    }
+    match expr {
+        Expr::Attribute(a) => {
+            dotted_expr_name(&a.value).as_deref() == Some("pytest.mark") && !a.attr.starts_with('_')
+        }
+        Expr::Call(c) => {
+            is_pure_pytest_mark(&c.func, pytest_imported, local_pure_consts)
+                && c.args
+                    .iter()
+                    .all(|a| is_pure_literal_expr(a, pytest_imported, local_pure_consts))
+                && c.keywords.iter().all(|kw| {
+                    kw.arg.is_some()
+                        && is_pure_literal_expr(&kw.value, pytest_imported, local_pure_consts)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_mark_or_seq(
+    expr: &Expr,
+    pytest_imported: bool,
+    local_pure_consts: &BTreeSet<String>,
+) -> bool {
+    if is_pure_pytest_mark(expr, pytest_imported, local_pure_consts) {
+        return true;
+    }
+    match expr {
+        Expr::List(l) => l
+            .elts
+            .iter()
+            .all(|e| is_pure_pytest_mark(e, pytest_imported, local_pure_consts)),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .all(|e| is_pure_pytest_mark(e, pytest_imported, local_pure_consts)),
+        _ => false,
+    }
+}
+
+fn is_pure_path_file_expr(
+    expr: &Expr,
+    path_names: &BTreeSet<String>,
+    local_path_vars: &BTreeSet<String>,
+    local_pure_consts: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Name(n) => local_path_vars.contains(n.id.as_str()),
+        Expr::Call(c) => {
+            if let Expr::Name(n) = c.func.as_ref()
+                && path_names.contains(n.id.as_str())
+                && c.keywords.is_empty()
+                && c.args.len() == 1
+                && matches!(&c.args[0], Expr::Name(arg_n) if arg_n.id.as_str() == "__file__")
+            {
+                return true;
+            }
+            if let Expr::Attribute(a) = c.func.as_ref()
+                && a.attr.as_str() == "resolve"
+                && c.args.is_empty()
+                && c.keywords.is_empty()
+            {
+                return is_pure_path_file_expr(
+                    &a.value,
+                    path_names,
+                    local_path_vars,
+                    local_pure_consts,
+                );
+            }
+            false
+        }
+        Expr::Attribute(a) if a.attr.as_str() == "parent" || a.attr.as_str() == "parents" => {
+            is_pure_path_file_expr(&a.value, path_names, local_path_vars, local_pure_consts)
+        }
+        Expr::Subscript(s) => {
+            is_pure_path_file_expr(&s.value, path_names, local_path_vars, local_pure_consts)
+                && matches!(s.slice.as_ref(), Expr::Constant(c) if matches!(c.value, Constant::Int(_)))
+        }
+        Expr::BinOp(b) if matches!(b.op, Operator::Div) => {
+            is_pure_path_file_expr(&b.left, path_names, local_path_vars, local_pure_consts)
+                && is_pure_literal_expr(&b.right, false, local_pure_consts)
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_re_compile(
+    expr: &Expr,
+    re_imported: bool,
+    local_pure_consts: &BTreeSet<String>,
+) -> bool {
+    if !re_imported {
+        return false;
+    }
+    let Expr::Call(c) = expr else {
+        return false;
+    };
+    if dotted_expr_name(&c.func).as_deref() != Some("re.compile") {
+        return false;
+    }
+    c.keywords.is_empty()
+        && !c.args.is_empty()
+        && c.args
+            .iter()
+            .all(|a| is_pure_literal_expr(a, false, local_pure_consts))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_pure_decorator(
+    dec: &Expr,
+    pytest_imported: bool,
+    override_settings_names: &BTreeSet<String>,
+    dataclass_names: &BTreeSet<String>,
+    shadowed_builtin_decorators: &BTreeSet<String>,
+    local_pure_consts: &BTreeSet<String>,
+    allow_fixture: bool,
+    allow_dataclass: bool,
+) -> bool {
+    if is_pure_pytest_mark(dec, pytest_imported, local_pure_consts) {
+        return true;
+    }
+    if let Expr::Name(n) = dec {
+        if matches!(n.id.as_str(), "staticmethod" | "classmethod" | "property")
+            && !shadowed_builtin_decorators.contains(n.id.as_str())
+        {
+            return true;
+        }
+        if allow_dataclass && dataclass_names.contains(n.id.as_str()) {
+            return true;
+        }
+    }
+    if allow_fixture && pytest_imported {
+        if dotted_expr_name(dec).as_deref() == Some("pytest.fixture") {
+            return true;
+        }
+        if let Expr::Call(c) = dec
+            && dotted_expr_name(&c.func).as_deref() == Some("pytest.fixture")
+            && c.args
+                .iter()
+                .all(|a| is_pure_literal_expr(a, pytest_imported, local_pure_consts))
+            && c.keywords.iter().all(|kw| {
+                kw.arg.is_some()
+                    && is_pure_literal_expr(&kw.value, pytest_imported, local_pure_consts)
+            })
+        {
+            return true;
+        }
+    }
+    if allow_dataclass
+        && let Expr::Call(c) = dec
+        && let Expr::Name(n) = c.func.as_ref()
+        && dataclass_names.contains(n.id.as_str())
+        && c.args.is_empty()
+        && c.keywords
+            .iter()
+            .all(|kw| kw.arg.is_some() && is_pure_literal_expr(&kw.value, false, local_pure_consts))
+    {
+        return true;
+    }
+    if let Expr::Call(c) = dec
+        && let Expr::Name(n) = c.func.as_ref()
+        && override_settings_names.contains(n.id.as_str())
+        && c.args.is_empty()
+        && c.keywords
+            .iter()
+            .all(|kw| kw.arg.is_some() && is_pure_literal_expr(&kw.value, false, local_pure_consts))
+    {
+        return true;
+    }
+    false
+}
+
+fn check_pure_function_sig(
+    args: &Arguments,
+    returns: Option<&Expr>,
+    future_annotations: bool,
+    pytest_imported: bool,
+    local_pure_consts: &BTreeSet<String>,
+) -> bool {
+    let check_arg = |awd: &ArgWithDefault| -> bool {
+        if let Some(def) = &awd.default
+            && !is_pure_literal_expr(def, pytest_imported, local_pure_consts)
+        {
+            return false;
+        }
+        if !future_annotations
+            && let Some(ann) = &awd.def.annotation
+            && !is_pure_type_annotation(ann)
+        {
+            return false;
+        }
+        true
+    };
+    if !args.posonlyargs.iter().all(check_arg)
+        || !args.args.iter().all(check_arg)
+        || !args.kwonlyargs.iter().all(check_arg)
+    {
+        return false;
+    }
+    if !future_annotations {
+        if let Some(va) = &args.vararg
+            && let Some(ann) = &va.annotation
+            && !is_pure_type_annotation(ann)
+        {
+            return false;
+        }
+        if let Some(kw) = &args.kwarg
+            && let Some(ann) = &kw.annotation
+            && !is_pure_type_annotation(ann)
+        {
+            return false;
+        }
+        if let Some(ret) = returns
+            && !is_pure_type_annotation(ret)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_forbidden_surface_binding(name: &str, config: &PyrnConfig, is_helper_module: bool) -> bool {
+    if name == "pytest_plugins"
+        || name == "load_tests"
+        || name == "__getattr__"
+        || name == "__dir__"
+        || name.starts_with("pytest_")
+    {
+        return true;
+    }
+    if is_helper_module {
+        name == "pytestmark"
+    } else {
+        config.matches_test_function(name) || config.matches_test_class(name)
+    }
+}
+
+/// Conservatively prove from the Python AST that a module's pytest collection surface (or helper
+/// import surface when `is_helper_module == true`) is 100% static, returning
+/// `(ok, runtime_imports, runtime_bound_names)`.
+fn compute_pure_static_surface(
+    suite: &[Stmt],
+    config: &PyrnConfig,
+    is_helper_module: bool,
+) -> (bool, Vec<TopLevelImportSpec>, BTreeSet<String>) {
+    let mut runtime_imports = Vec::new();
+    let mut runtime_bound_names = BTreeSet::new();
+    if compute_pure_static_surface_inner(
+        suite,
+        config,
+        is_helper_module,
+        &mut runtime_imports,
+        &mut runtime_bound_names,
+    ) {
+        (true, runtime_imports, runtime_bound_names)
+    } else {
+        (false, Vec::new(), BTreeSet::new())
+    }
+}
+
+fn compute_pure_static_surface_inner(
+    suite: &[Stmt],
+    config: &PyrnConfig,
+    is_helper_module: bool,
+    runtime_imports: &mut Vec<TopLevelImportSpec>,
+    runtime_bound_names: &mut BTreeSet<String>,
+) -> bool {
+    let mut future_annotations = false;
+    let mut pytest_imported = false;
+    let mut re_imported = false;
+    let mut typing_imported = false;
+    let mut dunder_name_shadowed = false;
+    let mut override_settings_names: BTreeSet<String> = BTreeSet::new();
+    let mut dataclass_names: BTreeSet<String> = BTreeSet::new();
+    let mut path_names: BTreeSet<String> = BTreeSet::new();
+    let mut type_checking_names: BTreeSet<String> = BTreeSet::new();
+    let mut known_test_bases: BTreeSet<String> = BTreeSet::from(["object".to_owned()]);
+    let mut known_helper_bases: BTreeSet<String> = BUILTIN_HELPER_BASES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let mut shadowed_builtin_decorators: BTreeSet<String> = BTreeSet::new();
+    let mut local_pure_consts: BTreeSet<String> = BTreeSet::new();
+    let mut local_path_vars: BTreeSet<String> = BTreeSet::new();
+
+    let is_reserved_binding = |name: &str,
+                               ov: &BTreeSet<String>,
+                               dc: &BTreeSet<String>,
+                               path_set: &BTreeSet<String>,
+                               tc: &BTreeSet<String>|
+     -> bool {
+        name == "pytest"
+            || name == "re"
+            || name == "typing"
+            || ov.contains(name)
+            || dc.contains(name)
+            || path_set.contains(name)
+            || tc.contains(name)
+    };
+
+    let invalidate_bound_name = |bound: &str,
+                                 dunder_shadow: &mut bool,
+                                 test_bases: &mut BTreeSet<String>,
+                                 helper_bases: &mut BTreeSet<String>,
+                                 shadowed_decs: &mut BTreeSet<String>,
+                                 pure_consts: &mut BTreeSet<String>,
+                                 path_vars: &mut BTreeSet<String>| {
+        if bound == "__name__" {
+            *dunder_shadow = true;
+        }
+        test_bases.remove(bound);
+        helper_bases.remove(bound);
+        if bound == "unittest" {
+            test_bases.remove("unittest.TestCase");
+        } else if bound == "django" {
+            test_bases.remove("django.test.TestCase");
+            test_bases.remove("django.test.SimpleTestCase");
+            test_bases.remove("django.test.TransactionTestCase");
+            test_bases.remove("django.test.LiveServerTestCase");
+        } else if bound == "abc" {
+            helper_bases.remove("abc.ABC");
+        }
+        if matches!(bound, "staticmethod" | "classmethod" | "property") {
+            shadowed_decs.insert(bound.to_owned());
+        }
+        pure_consts.remove(bound);
+        path_vars.remove(bound);
+    };
+
+    for stmt in suite {
+        match stmt {
+            Stmt::Import(imp) => {
+                let mut spec_names = Vec::with_capacity(imp.names.len());
+                for alias in &imp.names {
+                    spec_names.push(alias.name.to_string());
+                    let bound = alias
+                        .asname
+                        .as_deref()
+                        .unwrap_or_else(|| alias.name.split('.').next().unwrap_or(&alias.name));
+                    if is_forbidden_surface_binding(bound, config, is_helper_module)
+                        || bound == "pytestmark"
+                    {
+                        return false;
+                    }
+                    runtime_bound_names.insert(bound.to_owned());
+                    if alias.name.as_str() == "pytest" && alias.asname.is_none() {
+                        pytest_imported = true;
+                    } else if alias.name.as_str() == "re" && alias.asname.is_none() {
+                        re_imported = true;
+                    } else if alias.name.as_str() == "typing" && alias.asname.is_none() {
+                        typing_imported = true;
+                    } else if alias.name.as_str() == "unittest" && alias.asname.is_none() {
+                        known_test_bases.insert("unittest.TestCase".to_owned());
+                    } else if alias.name.as_str() == "django.test" && alias.asname.is_none() {
+                        known_test_bases.insert("django.test.TestCase".to_owned());
+                        known_test_bases.insert("django.test.SimpleTestCase".to_owned());
+                        known_test_bases.insert("django.test.TransactionTestCase".to_owned());
+                        known_test_bases.insert("django.test.LiveServerTestCase".to_owned());
+                    } else if alias.name.as_str() == "abc" && alias.asname.is_none() {
+                        known_helper_bases.insert("abc.ABC".to_owned());
+                    } else if is_reserved_binding(
+                        bound,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &path_names,
+                        &type_checking_names,
+                    ) {
+                        return false;
+                    } else {
+                        invalidate_bound_name(
+                            bound,
+                            &mut dunder_name_shadowed,
+                            &mut known_test_bases,
+                            &mut known_helper_bases,
+                            &mut shadowed_builtin_decorators,
+                            &mut local_pure_consts,
+                            &mut local_path_vars,
+                        );
+                        continue;
+                    }
+                    local_pure_consts.remove(bound);
+                    local_path_vars.remove(bound);
+                }
+                if !spec_names.is_empty() {
+                    runtime_imports.push(TopLevelImportSpec {
+                        module: None,
+                        names: spec_names,
+                        level: 0,
+                        is_whole_module: true,
+                    });
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                let mod_name = imp.module.as_deref().unwrap_or("");
+                let level = imp.level.map(|l| l.to_usize()).unwrap_or(0);
+                let mut spec_names = Vec::with_capacity(imp.names.len());
+                for alias in &imp.names {
+                    if alias.name.as_str() == "*" {
+                        return false;
+                    }
+                    let bound = alias.asname.as_deref().unwrap_or(alias.name.as_str());
+                    if is_forbidden_surface_binding(bound, config, is_helper_module)
+                        || bound == "pytestmark"
+                    {
+                        return false;
+                    }
+                    if level == 0 && mod_name == "__future__" {
+                        if alias.name.as_str() == "annotations" {
+                            future_annotations = true;
+                        }
+                        continue;
+                    }
+                    runtime_bound_names.insert(bound.to_owned());
+                    spec_names.push(alias.name.to_string());
+                    if level == 0
+                        && matches!(mod_name, "django.test" | "django.test.utils")
+                        && alias.name.as_str() == "override_settings"
+                    {
+                        override_settings_names.insert(bound.to_owned());
+                    } else if level == 0
+                        && mod_name == "dataclasses"
+                        && alias.name.as_str() == "dataclass"
+                    {
+                        dataclass_names.insert(bound.to_owned());
+                    } else if level == 0 && mod_name == "pathlib" && alias.name.as_str() == "Path" {
+                        path_names.insert(bound.to_owned());
+                    } else if level == 0
+                        && mod_name == "typing"
+                        && alias.name.as_str() == "TYPE_CHECKING"
+                    {
+                        type_checking_names.insert(bound.to_owned());
+                    } else if level == 0
+                        && ((matches!(mod_name, "unittest" | "unittest.case")
+                            && alias.name.as_str() == "TestCase")
+                            || (matches!(mod_name, "django.test" | "django.test.testcases")
+                                && matches!(
+                                    alias.name.as_str(),
+                                    "TestCase"
+                                        | "SimpleTestCase"
+                                        | "TransactionTestCase"
+                                        | "LiveServerTestCase"
+                                )))
+                    {
+                        known_test_bases.insert(bound.to_owned());
+                    } else if level == 0
+                        && ((mod_name == "abc" && alias.name.as_str() == "ABC")
+                            || (mod_name == "enum"
+                                && matches!(alias.name.as_str(), "Enum" | "StrEnum" | "IntEnum"))
+                            || (mod_name == "typing"
+                                && matches!(
+                                    alias.name.as_str(),
+                                    "Protocol" | "TypedDict" | "NamedTuple"
+                                )))
+                    {
+                        known_helper_bases.insert(bound.to_owned());
+                    } else if is_reserved_binding(
+                        bound,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &path_names,
+                        &type_checking_names,
+                    ) {
+                        return false;
+                    } else {
+                        invalidate_bound_name(
+                            bound,
+                            &mut dunder_name_shadowed,
+                            &mut known_test_bases,
+                            &mut known_helper_bases,
+                            &mut shadowed_builtin_decorators,
+                            &mut local_pure_consts,
+                            &mut local_path_vars,
+                        );
+                        continue;
+                    }
+                    local_pure_consts.remove(bound);
+                    local_path_vars.remove(bound);
+                }
+                if !spec_names.is_empty() {
+                    runtime_imports.push(TopLevelImportSpec {
+                        module: imp.module.as_ref().map(ToString::to_string),
+                        names: spec_names,
+                        level,
+                        is_whole_module: false,
+                    });
+                }
+            }
+            Stmt::Expr(e) => {
+                if !matches!(e.value.as_ref(), Expr::Constant(_)) {
+                    return false;
+                }
+            }
+            Stmt::Pass(_) => {}
+            Stmt::If(i) => {
+                if !i.orelse.is_empty() {
+                    return false;
+                }
+                let is_tc = match i.test.as_ref() {
+                    Expr::Name(n) => type_checking_names.contains(n.id.as_str()),
+                    Expr::Attribute(a) => {
+                        typing_imported
+                            && a.attr.as_str() == "TYPE_CHECKING"
+                            && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == "typing")
+                    }
+                    Expr::Compare(c)
+                        if is_helper_module
+                            && !dunder_name_shadowed
+                            && c.ops.len() == 1
+                            && c.comparators.len() == 1
+                            && matches!(c.ops[0], ast::CmpOp::Eq) =>
+                    {
+                        let is_dunder_name =
+                            |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
+                        let is_dunder_main = |e: &Expr| {
+                            matches!(
+                                e,
+                                Expr::Constant(k)
+                                    if matches!(&k.value, Constant::Str(s) if s == "__main__")
+                            )
+                        };
+                        (is_dunder_name(&c.left) && is_dunder_main(&c.comparators[0]))
+                            || (is_dunder_main(&c.left) && is_dunder_name(&c.comparators[0]))
+                    }
+                    _ => false,
+                };
+                if !is_tc {
+                    return false;
+                }
+            }
+            Stmt::Assign(a) => {
+                for target in &a.targets {
+                    let Expr::Name(n) = target else {
+                        return false;
+                    };
+                    let name = n.id.as_str();
+                    if is_forbidden_surface_binding(name, config, is_helper_module)
+                        || is_reserved_binding(
+                            name,
+                            &override_settings_names,
+                            &dataclass_names,
+                            &path_names,
+                            &type_checking_names,
+                        )
+                    {
+                        return false;
+                    }
+                    invalidate_bound_name(
+                        name,
+                        &mut dunder_name_shadowed,
+                        &mut known_test_bases,
+                        &mut known_helper_bases,
+                        &mut shadowed_builtin_decorators,
+                        &mut local_pure_consts,
+                        &mut local_path_vars,
+                    );
+                    if name == "pytestmark" {
+                        if is_helper_module
+                            || !is_pure_mark_or_seq(&a.value, pytest_imported, &local_pure_consts)
+                        {
+                            return false;
+                        }
+                    } else if is_pure_literal_expr(&a.value, pytest_imported, &local_pure_consts) {
+                        local_pure_consts.insert(name.to_owned());
+                    } else if is_pure_path_file_expr(
+                        &a.value,
+                        &path_names,
+                        &local_path_vars,
+                        &local_pure_consts,
+                    ) {
+                        local_path_vars.insert(name.to_owned());
+                    } else if is_pure_re_compile(&a.value, re_imported, &local_pure_consts) {
+                        // Pure regex compilation has no side effects.
+                    } else {
+                        return false;
+                    }
+                    runtime_bound_names.insert(name.to_owned());
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                let Expr::Name(n) = a.target.as_ref() else {
+                    return false;
+                };
+                let name = n.id.as_str();
+                if is_forbidden_surface_binding(name, config, is_helper_module)
+                    || is_reserved_binding(
+                        name,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &path_names,
+                        &type_checking_names,
+                    )
+                {
+                    return false;
+                }
+                if !future_annotations && !is_pure_type_annotation(&a.annotation) {
+                    return false;
+                }
+                if let Some(val) = &a.value {
+                    invalidate_bound_name(
+                        name,
+                        &mut dunder_name_shadowed,
+                        &mut known_test_bases,
+                        &mut known_helper_bases,
+                        &mut shadowed_builtin_decorators,
+                        &mut local_pure_consts,
+                        &mut local_path_vars,
+                    );
+                    if name == "pytestmark" {
+                        if is_helper_module
+                            || !is_pure_mark_or_seq(val, pytest_imported, &local_pure_consts)
+                        {
+                            return false;
+                        }
+                    } else if is_pure_literal_expr(val, pytest_imported, &local_pure_consts) {
+                        local_pure_consts.insert(name.to_owned());
+                    } else if is_pure_path_file_expr(
+                        val,
+                        &path_names,
+                        &local_path_vars,
+                        &local_pure_consts,
+                    ) {
+                        local_path_vars.insert(name.to_owned());
+                    } else if is_pure_re_compile(val, re_imported, &local_pure_consts) {
+                        // Pure regex compilation has no side effects.
+                    } else {
+                        return false;
+                    }
+                    runtime_bound_names.insert(name.to_owned());
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                let name = f.name.as_str();
+                if !f.type_params.is_empty()
+                    || name.starts_with("pytest_")
+                    || name == "load_tests"
+                    || name == "__getattr__"
+                    || name == "__dir__"
+                    || name == "pytestmark"
+                    || is_reserved_binding(
+                        name,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &path_names,
+                        &type_checking_names,
+                    )
+                {
+                    return false;
+                }
+                if !f.decorator_list.iter().all(|d| {
+                    is_pure_decorator(
+                        d,
+                        pytest_imported,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &shadowed_builtin_decorators,
+                        &local_pure_consts,
+                        true,
+                        false,
+                    )
+                }) {
+                    return false;
+                }
+                if !check_pure_function_sig(
+                    &f.args,
+                    f.returns.as_deref(),
+                    future_annotations,
+                    pytest_imported,
+                    &local_pure_consts,
+                ) {
+                    return false;
+                }
+                invalidate_bound_name(
+                    name,
+                    &mut dunder_name_shadowed,
+                    &mut known_test_bases,
+                    &mut known_helper_bases,
+                    &mut shadowed_builtin_decorators,
+                    &mut local_pure_consts,
+                    &mut local_path_vars,
+                );
+                runtime_bound_names.insert(name.to_owned());
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                let name = f.name.as_str();
+                if !f.type_params.is_empty()
+                    || name.starts_with("pytest_")
+                    || name == "load_tests"
+                    || name == "__getattr__"
+                    || name == "__dir__"
+                    || name == "pytestmark"
+                    || is_reserved_binding(
+                        name,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &path_names,
+                        &type_checking_names,
+                    )
+                {
+                    return false;
+                }
+                if !f.decorator_list.iter().all(|d| {
+                    is_pure_decorator(
+                        d,
+                        pytest_imported,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &shadowed_builtin_decorators,
+                        &local_pure_consts,
+                        true,
+                        false,
+                    )
+                }) {
+                    return false;
+                }
+                if !check_pure_function_sig(
+                    &f.args,
+                    f.returns.as_deref(),
+                    future_annotations,
+                    pytest_imported,
+                    &local_pure_consts,
+                ) {
+                    return false;
+                }
+                invalidate_bound_name(
+                    name,
+                    &mut dunder_name_shadowed,
+                    &mut known_test_bases,
+                    &mut known_helper_bases,
+                    &mut shadowed_builtin_decorators,
+                    &mut local_pure_consts,
+                    &mut local_path_vars,
+                );
+                runtime_bound_names.insert(name.to_owned());
+            }
+            Stmt::ClassDef(c) => {
+                let cname = c.name.as_str();
+                if !c.type_params.is_empty()
+                    || cname.starts_with("pytest_")
+                    || cname == "pytestmark"
+                    || cname == "__getattr__"
+                    || cname == "__dir__"
+                    || is_reserved_binding(
+                        cname,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &path_names,
+                        &type_checking_names,
+                    )
+                    || !c.keywords.is_empty()
+                {
+                    return false;
+                }
+                let is_test_cls = !is_helper_module && config.matches_test_class(cname);
+                for b in &c.bases {
+                    let Some(bn) = dotted_expr_name(b) else {
+                        return false;
+                    };
+                    let base_ok = if is_helper_module {
+                        known_helper_bases.contains(bn.as_str())
+                            || known_test_bases.contains(bn.as_str())
+                    } else if is_test_cls {
+                        known_test_bases.contains(bn.as_str())
+                    } else {
+                        known_helper_bases.contains(bn.as_str())
+                    };
+                    if !base_ok {
+                        return false;
+                    }
+                }
+                if !c.decorator_list.iter().all(|d| {
+                    is_pure_decorator(
+                        d,
+                        pytest_imported,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &shadowed_builtin_decorators,
+                        &local_pure_consts,
+                        false,
+                        !is_test_cls,
+                    )
+                }) {
+                    return false;
+                }
+                let shadows_in_class_scope = |mname: &str| -> bool {
+                    is_reserved_binding(
+                        mname,
+                        &override_settings_names,
+                        &dataclass_names,
+                        &path_names,
+                        &type_checking_names,
+                    ) || matches!(mname, "staticmethod" | "classmethod" | "property")
+                        || local_pure_consts.contains(mname)
+                        || local_path_vars.contains(mname)
+                };
+                for item in &c.body {
+                    match item {
+                        Stmt::Pass(_) => {}
+                        Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::Constant(_)) => {}
+                        Stmt::FunctionDef(mf) => {
+                            let mname = mf.name.as_str();
+                            if !mf.type_params.is_empty()
+                                || mname.starts_with("pytest_")
+                                || mname == "pytestmark"
+                                || shadows_in_class_scope(mname)
+                            {
+                                return false;
+                            }
+                            if !mf.decorator_list.iter().all(|d| {
+                                is_pure_decorator(
+                                    d,
+                                    pytest_imported,
+                                    &override_settings_names,
+                                    &dataclass_names,
+                                    &shadowed_builtin_decorators,
+                                    &local_pure_consts,
+                                    true,
+                                    false,
+                                )
+                            }) {
+                                return false;
+                            }
+                            if !check_pure_function_sig(
+                                &mf.args,
+                                mf.returns.as_deref(),
+                                future_annotations,
+                                pytest_imported,
+                                &local_pure_consts,
+                            ) {
+                                return false;
+                            }
+                        }
+                        Stmt::AsyncFunctionDef(mf) => {
+                            let mname = mf.name.as_str();
+                            if !mf.type_params.is_empty()
+                                || mname.starts_with("pytest_")
+                                || mname == "pytestmark"
+                                || shadows_in_class_scope(mname)
+                            {
+                                return false;
+                            }
+                            if !mf.decorator_list.iter().all(|d| {
+                                is_pure_decorator(
+                                    d,
+                                    pytest_imported,
+                                    &override_settings_names,
+                                    &dataclass_names,
+                                    &shadowed_builtin_decorators,
+                                    &local_pure_consts,
+                                    true,
+                                    false,
+                                )
+                            }) {
+                                return false;
+                            }
+                            if !check_pure_function_sig(
+                                &mf.args,
+                                mf.returns.as_deref(),
+                                future_annotations,
+                                pytest_imported,
+                                &local_pure_consts,
+                            ) {
+                                return false;
+                            }
+                        }
+                        Stmt::Assign(ma) => {
+                            for target in &ma.targets {
+                                let Expr::Name(mn) = target else {
+                                    return false;
+                                };
+                                let mname = mn.id.as_str();
+                                if shadows_in_class_scope(mname) {
+                                    return false;
+                                }
+                                if mname == "pytestmark" {
+                                    if is_helper_module
+                                        || !is_pure_mark_or_seq(
+                                            &ma.value,
+                                            pytest_imported,
+                                            &local_pure_consts,
+                                        )
+                                    {
+                                        return false;
+                                    }
+                                } else if is_forbidden_surface_binding(
+                                    mname,
+                                    config,
+                                    is_helper_module,
+                                ) || !is_pure_literal_expr(
+                                    &ma.value,
+                                    pytest_imported,
+                                    &local_pure_consts,
+                                ) {
+                                    return false;
+                                }
+                            }
+                        }
+                        Stmt::AnnAssign(ma) => {
+                            let Expr::Name(mn) = ma.target.as_ref() else {
+                                return false;
+                            };
+                            let mname = mn.id.as_str();
+                            if shadows_in_class_scope(mname)
+                                || (!future_annotations && !is_pure_type_annotation(&ma.annotation))
+                            {
+                                return false;
+                            }
+                            if mname != "pytestmark"
+                                && is_forbidden_surface_binding(mname, config, is_helper_module)
+                            {
+                                return false;
+                            }
+                            if let Some(val) = &ma.value {
+                                if mname == "pytestmark" {
+                                    if is_helper_module
+                                        || !is_pure_mark_or_seq(
+                                            val,
+                                            pytest_imported,
+                                            &local_pure_consts,
+                                        )
+                                    {
+                                        return false;
+                                    }
+                                } else if !is_pure_literal_expr(
+                                    val,
+                                    pytest_imported,
+                                    &local_pure_consts,
+                                ) {
+                                    return false;
+                                }
+                            } else if mname == "pytestmark" {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                invalidate_bound_name(
+                    cname,
+                    &mut dunder_name_shadowed,
+                    &mut known_test_bases,
+                    &mut known_helper_bases,
+                    &mut shadowed_builtin_decorators,
+                    &mut local_pure_consts,
+                    &mut local_path_vars,
+                );
+                runtime_bound_names.insert(cname.to_owned());
+            }
+            _ => return false,
+        }
+    }
+    true
 }

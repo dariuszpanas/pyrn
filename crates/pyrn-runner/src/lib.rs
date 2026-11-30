@@ -590,8 +590,13 @@ pub async fn execute_unified_run_with_env(
             .keyword
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty());
-    let empty_cache_enabled =
-        opts.cache && !run_cfg.collect_only && !run_cfg.coverage_enabled() && has_selector;
+    let daemon_custom_cfg =
+        opts.daemon && (run_cfg.config_file.is_some() || !run_cfg.extra_pytest_args.is_empty());
+    let empty_cache_enabled = opts.cache
+        && !run_cfg.collect_only
+        && !run_cfg.coverage_enabled()
+        && has_selector
+        && !daemon_custom_cfg;
 
     let collection_env_fp_opt = if empty_cache_enabled {
         compute_collection_env_fingerprint(
@@ -669,7 +674,7 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
-    let cached_count = cached_records.len();
+    let mut cached_count = cached_records.len();
 
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
@@ -737,14 +742,15 @@ pub async fn execute_unified_run_with_env(
             supervisor::execute_cold_run_with_options(&exec_cfg, exclude_arg, opts.cache).await?
         };
 
-        if rep.dynamic_plugin_registered && !skipped_empty_files.is_empty() {
+        if rep.dynamic_plugin_registered
+            && (!skipped_empty_files.is_empty()
+                || !cached_records.is_empty()
+                || exclude_arg.is_some())
+        {
             // A module registered a non-conftest pytest plugin dynamically during collection
-            // (e.g. computed `pytest_plugins`); re-execute all uncached files including any
-            // empty-cache-skipped files so the runtime plugin cannot hide sibling failures.
-            let mut fallback_files = files_to_run.clone();
-            fallback_files.extend(skipped_empty_files.iter().cloned());
-            fallback_files.sort();
-            fallback_files.dedup();
+            // (e.g. computed `pytest_plugins`); re-execute all selected files without CAS
+            // exclusions or empty skips so the runtime plugin cannot hide sibling failures.
+            let fallback_files: Vec<String> = selected_files.iter().cloned().collect();
             exec_cfg.targets = fallback_files
                 .iter()
                 .flat_map(
@@ -763,14 +769,29 @@ pub async fn execute_unified_run_with_env(
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect()
                 });
+            cached_records.clear();
+            cached_count = 0;
             empty_cached_deselected = 0;
-            rep = if opts.daemon {
-                execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?
+            let initial_rep = rep;
+            let fallback_rep = if opts.daemon {
+                execute_via_daemon_with_exclusions(&exec_cfg, None).await?
             } else {
-                supervisor::execute_cold_run_with_options(&exec_cfg, exclude_arg, opts.cache)
-                    .await?
+                supervisor::execute_cold_run_with_options(&exec_cfg, None, opts.cache).await?
             };
+            rep = merge_fallback_run_reports(initial_rep, fallback_rep, run_cfg.reruns);
             rep.dynamic_plugin_registered = true;
+            if !run_cfg.collect_only {
+                let ran_partial_subset = !run_cfg.targets.is_empty()
+                    || run_cfg.markers.is_some()
+                    || run_cfg.keyword.is_some()
+                    || run_cfg.last_failed
+                    || run_cfg.maxfail.is_some_and(|n| n > 0)
+                    || run_cfg.explicit_nodeids_by_file.is_some();
+                let mut lf_store =
+                    LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+                lf_store.update_from_results(&rep.results, ran_partial_subset);
+                lf_store.save(&layout.last_failed_path);
+            }
         }
 
         rep.tia_parse_ms = tia_parse_ms;
@@ -803,7 +824,7 @@ pub async fn execute_unified_run_with_env(
             .clone()
             .unwrap_or_else(|| "working-tree".to_owned());
 
-        if !report.results.is_empty() {
+        if !report.results.is_empty() && !report.dynamic_plugin_registered {
             let mut dynamic_taint_by_base: BTreeSet<String> = BTreeSet::new();
             for tr in &report.traces {
                 if !tr.taint_reasons.is_empty() {
@@ -976,13 +997,18 @@ pub async fn execute_unified_run_with_env(
 
         // 5b. Seed verified empty-collected files (with monotonic cross-tier dual-seeding)
         //     even when `report.results` is empty (e.g. a selector matching 0 tests in a unit).
+        //     Only cold workers (`!opts.daemon`) spawned with this run's exact env/config/extra_args
+        //     may certify new empty-collection entries.
         if empty_cache_enabled
+            && !opts.daemon
             && !report.empty_collected_files.is_empty()
             && report.collection_errors.is_empty()
             && !report.dynamic_plugin_registered
             && report.crashed == 0
             && report.timed_out == 0
         {
+            let allow_pure_static_reuse =
+                !has_naming_config_override(&run_cfg, &collection_env_map);
             let executed_result_files: BTreeSet<String> = report
                 .results
                 .iter()
@@ -1036,7 +1062,13 @@ pub async fn execute_unified_run_with_env(
                             continue;
                         };
                         if !key_rec.cacheable
-                            || !collection_entry_is_sound(ecf, key_rec, &seed_col_env, &pyrn_cfg)
+                            || !collection_entry_is_sound(
+                                ecf,
+                                key_rec,
+                                &seed_col_env,
+                                &pyrn_cfg,
+                                allow_pure_static_reuse,
+                            )
                         {
                             continue;
                         }
@@ -1098,6 +1130,7 @@ pub async fn execute_unified_run_with_env(
                                         key_rec,
                                         &lower_col_env,
                                         &pyrn_cfg,
+                                        allow_pure_static_reuse,
                                     )
                                 {
                                     continue;
@@ -1141,6 +1174,129 @@ pub async fn execute_unified_run_with_env(
         cache_seeded,
         resource_budget,
     })
+}
+
+fn merge_fallback_run_reports(
+    initial: RunReport,
+    mut fallback: RunReport,
+    reruns: u32,
+) -> RunReport {
+    let mut initial_by_nodeid: BTreeMap<String, TestRecord> = BTreeMap::new();
+    for rec in initial.results {
+        initial_by_nodeid.insert(rec.nodeid.clone(), rec);
+    }
+
+    let mut merged_by_nodeid: BTreeMap<String, TestRecord> = BTreeMap::new();
+    for mut rec in fallback.results {
+        if let Some(prev) = initial_by_nodeid.remove(&rec.nodeid) {
+            if prev.outcome.is_failure() {
+                if reruns == 0
+                    || prev.outcome == TestOutcome::TimedOut
+                    || prev.attempts > reruns
+                    || !matches!(rec.outcome, TestOutcome::Passed | TestOutcome::Flaky)
+                {
+                    // Never discard an initial failure when reruns are disabled, timed out,
+                    // exhausted, or when Pass 2 did not actually pass (e.g. Skipped/Xfailed).
+                    merged_by_nodeid.insert(prev.nodeid.clone(), prev);
+                    continue;
+                }
+                rec.outcome = TestOutcome::Flaky;
+                rec.attempts = prev.attempts.saturating_add(rec.attempts.max(1));
+            } else if prev.outcome == TestOutcome::Flaky && !rec.outcome.is_failure() {
+                if matches!(rec.outcome, TestOutcome::Passed | TestOutcome::Flaky) {
+                    rec.outcome = TestOutcome::Flaky;
+                    rec.attempts = prev.attempts.saturating_add(rec.attempts.max(1));
+                } else {
+                    merged_by_nodeid.insert(prev.nodeid.clone(), prev);
+                    continue;
+                }
+            }
+        }
+        merged_by_nodeid.insert(rec.nodeid.clone(), rec);
+    }
+    for (nid, prev) in initial_by_nodeid {
+        merged_by_nodeid.insert(nid, prev);
+    }
+
+    let mut merged_errors = initial.collection_errors;
+    for err in fallback.collection_errors {
+        if !merged_errors.contains(&err) {
+            merged_errors.push(err);
+        }
+    }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut xfailed = 0usize;
+    let mut xpassed = 0usize;
+    let mut errors = 0usize;
+    let mut timed_out = 0usize;
+    let mut crashed = 0usize;
+    let mut flaky = 0usize;
+    let mut cached = 0usize;
+    let mut fast_path_tests = 0usize;
+    let mut full_pytest_tests = 0usize;
+
+    let merged_results: Vec<TestRecord> = merged_by_nodeid.into_values().collect();
+    for r in &merged_results {
+        match r.outcome {
+            TestOutcome::Passed => passed += 1,
+            TestOutcome::Failed => failed += 1,
+            TestOutcome::Skipped => skipped += 1,
+            TestOutcome::Xfailed => xfailed += 1,
+            TestOutcome::Xpassed => xpassed += 1,
+            TestOutcome::Error => errors += 1,
+            TestOutcome::TimedOut => timed_out += 1,
+            TestOutcome::Crashed => crashed += 1,
+            TestOutcome::Flaky => flaky += 1,
+            TestOutcome::Cached => cached += 1,
+        }
+        if r.fast_path {
+            fast_path_tests += 1;
+        } else {
+            full_pytest_tests += 1;
+        }
+    }
+
+    let verdict = compute_verdict(
+        failed,
+        errors,
+        timed_out,
+        crashed,
+        flaky,
+        !merged_errors.is_empty(),
+    );
+    fallback.exit_code = verdict.exit_code();
+    fallback.verdict = verdict;
+    fallback.collection_errors = merged_errors;
+    fallback.total_collected = merged_results.len();
+    fallback.tests_selected = merged_results.len();
+    fallback.tests_cached = cached;
+    fallback.passed = passed;
+    fallback.failed = failed;
+    fallback.skipped = skipped;
+    fallback.xfailed = xfailed;
+    fallback.xpassed = xpassed;
+    fallback.errors = errors;
+    fallback.timed_out = timed_out;
+    fallback.crashed = crashed;
+    fallback.flaky = flaky;
+    fallback.fast_path_tests = fast_path_tests;
+    fallback.full_pytest_tests = full_pytest_tests;
+    fallback.results = merged_results;
+    fallback.empty_collected_files.clear();
+    fallback.traces.extend(initial.traces);
+    fallback.wall_ms = fallback.wall_ms.saturating_add(initial.wall_ms);
+    fallback.collect_total_ms += initial.collect_total_ms;
+    fallback.db_setup_total_ms += initial.db_setup_total_ms;
+    fallback.db_template_hits = fallback
+        .db_template_hits
+        .saturating_add(initial.db_template_hits);
+    fallback.worker_restarts = fallback
+        .worker_restarts
+        .saturating_add(initial.worker_restarts);
+    fallback
 }
 
 fn lower_tiers_to_dual_seed(effective_tier: ConfidenceTier) -> &'static [ConfidenceTier] {
@@ -1356,12 +1512,50 @@ fn env_key_matches_prefix(prefixes: &[String], key: &str) -> bool {
     }
 }
 
+fn has_naming_config_override(run_cfg: &RunConfig, env_map: &BTreeMap<String, String>) -> bool {
+    if run_cfg.config_file.is_some() {
+        return true;
+    }
+    for arg in &run_cfg.extra_pytest_args {
+        if arg == "-c"
+            || arg == "--config-file"
+            || arg.starts_with("--config-file=")
+            || (arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--"))
+            || arg == "-o"
+            || arg == "--override-ini"
+            || arg.starts_with("--override-ini=")
+            || (arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--"))
+        {
+            return true;
+        }
+    }
+    if let Some(addopts) = env_lookup(env_map, "PYTEST_ADDOPTS") {
+        for tok in addopts.split_whitespace() {
+            if tok == "-o"
+                || tok == "--override-ini"
+                || tok.starts_with("--override-ini=")
+                || (tok.starts_with("-o") && tok.len() > 2 && !tok.starts_with("--"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collection_entry_is_sound(
     ecf: &EmptyCollectedFile,
     key_rec: &FileCollectionKeyRecord,
     col_env: &CollectionEnvFingerprint,
     pyrn_cfg: &PyrnConfig,
+    allow_pure_static_reuse: bool,
 ) -> bool {
+    if !ecf.isolated_clean_worker
+        && (!allow_pure_static_reuse || !key_rec.pure_static_collection_surface)
+    {
+        return false;
+    }
+
     for ev in &ecf.collection_env_vars {
         let in_col_env = env_key_in_set(&col_env.covered_env_keys, ev);
         let in_file_key = env_key_in_set(&key_rec.hashed_env_keys, ev);

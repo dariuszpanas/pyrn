@@ -3664,8 +3664,22 @@ async fn cas_empty_collection_cache_skips_verified_empty_files_and_invalidates_s
             ..UnifiedRunOptions::default()
         };
 
-    // 1. Positive `-m selected`: Run 1 seeds both `test_cache` and `collection_empty_cache`;
-    //    Run 2 boots 0 Python workers while preserving exact deselected count!
+    // 1. Positive `-m selected`: seed `test_other.py` (which uses custom `@decorate`) in an
+    //    isolated clean worker first so the test is deterministic regardless of worker scheduling,
+    //    then run the full suite; Run 2 boots 0 Python workers while preserving deselected count!
+    let mut opts_other_only = make_opts(Some("selected"), None, Vec::new());
+    opts_other_only.run.targets = vec!["tests/test_other.py".to_owned()];
+    opts_other_only.run.workers = Some(1);
+    let r_seed_other = execute_unified_run(&opts_other_only)
+        .await
+        .expect("isolated seed for non-static test_other.py");
+    assert_eq!(
+        r_seed_other.report.exit_code, 0,
+        "{:?}",
+        r_seed_other.report
+    );
+    assert_eq!(r_seed_other.report.deselected, 1);
+
     let opts_m = make_opts(Some("selected"), None, Vec::new());
     let r1 = execute_unified_run(&opts_m)
         .await
@@ -3688,6 +3702,12 @@ async fn cas_empty_collection_cache_skips_verified_empty_files_and_invalidates_s
     );
 
     // 2. Negative `-m "not excluded"` AND `-k match_me` also achieve 0-worker Run 2!
+    let mut opts_neg_other = make_opts(Some("not excluded"), None, Vec::new());
+    opts_neg_other.run.targets = vec!["tests/test_other.py".to_owned()];
+    opts_neg_other.run.workers = Some(1);
+    let _ = execute_unified_run(&opts_neg_other)
+        .await
+        .expect("isolated seed -m not excluded");
     let opts_neg = make_opts(Some("not excluded"), None, Vec::new());
     let n1 = execute_unified_run(&opts_neg)
         .await
@@ -3703,6 +3723,12 @@ async fn cas_empty_collection_cache_skips_verified_empty_files_and_invalidates_s
     assert_eq!(n2.report.deselected, 1);
     assert_eq!(n2.report.workers_requested, 0);
 
+    let mut opts_k_other = make_opts(None, Some("match_me"), Vec::new());
+    opts_k_other.run.targets = vec!["tests/test_other.py".to_owned()];
+    opts_k_other.run.workers = Some(1);
+    let _ = execute_unified_run(&opts_k_other)
+        .await
+        .expect("isolated seed -k match_me");
     let opts_k = make_opts(None, Some("match_me"), Vec::new());
     let k1 = execute_unified_run(&opts_k)
         .await
@@ -3782,10 +3808,12 @@ async fn cas_empty_collection_cache_skips_verified_empty_files_and_invalidates_s
         .map(|s| s.units_run)
         .sum();
     assert_eq!(
-        units_run, 2,
-        "adding a test file with pytest_plugins must invalidate collection_empty_cache and re-collect test_other.py: {:?}",
+        units_run, 3,
+        "adding a test file with pytest_plugins must invalidate collection_empty_cache and fallback-rerun all 3 files without test_cache skips: {:?}",
         r_plugin.report
     );
+    assert_eq!(r_plugin.report.tests_cached, 0);
+    assert_eq!(r_plugin.cache_seeded, 0);
     fs::remove_file(tests_dir.join("test_plugin_loader.py")).unwrap();
 
     // 5b. Editing an in-repo `pytest_plugins` module referenced by `tests/conftest.py` must

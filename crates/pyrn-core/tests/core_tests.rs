@@ -2032,3 +2032,173 @@ fn cas_empty_collection_cache_put_lookup_role_isolation_and_prune() {
     let pruned_all = cas.prune_older_than_days(0, None).expect("prune all");
     assert_eq!(pruned_all, 1);
 }
+
+#[test]
+fn pure_static_import_closure_and_ancestor_package_init_soundness() {
+    // 1. Sibling-suppressed import error in helper vs truly pure in-repo helper + missing import.
+    let mut tree = InMemoryTree::default();
+    tree.insert("state.py", b"ready = False\n".to_vec());
+    tree.insert(
+        "dep.py",
+        b"import state\nif not state.ready:\n    raise RuntimeError('boom')\n".to_vec(),
+    );
+    tree.insert(
+        "pure_helper.py",
+        b"from enum import Enum\n\nCONST = 42\n\nclass Color(Enum):\n    RED = 1\n\ndef helper_fn(x: int = CONST) -> int:\n    return x\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_bad_dep.py",
+        b"import dep, pytest\n\n@pytest.mark.other\ndef test_b():\n    assert True\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_missing_dep.py",
+        b"import missing_dep, pytest\n\n@pytest.mark.other\ndef test_m():\n    assert True\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_pure_dep.py",
+        b"import pure_helper, pytest\n\n@pytest.mark.other\ndef test_p():\n    assert pure_helper.helper_fn() == 42\n"
+            .to_vec(),
+    );
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+    let files: BTreeSet<String> = [
+        "tests/test_bad_dep.py".to_owned(),
+        "tests/test_missing_dep.py".to_owned(),
+        "tests/test_pure_dep.py".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let keys = graph.compute_file_collection_keys(&files, &BTreeMap::new());
+    assert!(
+        !keys["tests/test_bad_dep.py"].pure_static_collection_surface,
+        "helper with runtime top-level raise must reject pure_static_collection_surface"
+    );
+    assert!(
+        !keys["tests/test_missing_dep.py"].pure_static_collection_surface,
+        "unresolved external/missing import must reject pure_static_collection_surface"
+    );
+    assert!(
+        keys["tests/test_pure_dep.py"].pure_static_collection_surface,
+        "pure static in-repo helper should preserve pure_static_collection_surface"
+    );
+
+    // 2. Local `importmode=prepend` sibling shadowing an allowlisted stdlib module (`tests/enum.py`).
+    let mut tree_shadow = InMemoryTree::default();
+    tree_shadow.insert("tests/enum.py", b"raise RuntimeError('shadow')\n".to_vec());
+    tree_shadow.insert(
+        "tests/test_shadow.py",
+        b"import enum\n\ndef test_s():\n    assert enum is not None\n".to_vec(),
+    );
+    let graph_shadow = DependencyGraph::build(&tree_shadow, None, GraphConfig::default());
+    let shadow_set: BTreeSet<String> = ["tests/test_shadow.py".to_owned()].into_iter().collect();
+    let shadow_keys = graph_shadow.compute_file_collection_keys(&shadow_set, &BTreeMap::new());
+    assert!(
+        !shadow_keys["tests/test_shadow.py"].pure_static_collection_surface,
+        "local unpackaged sibling shadowing stdlib module must fail closed"
+    );
+
+    // 3. Ancestor `tests/pkg/__init__.py` edge inclusion + key invalidation + pytestmark detection.
+    let mut tree_pkg1 = InMemoryTree::default();
+    tree_pkg1.insert("tests/__init__.py", Vec::new());
+    tree_pkg1.insert("tests/pkg/__init__.py", Vec::new());
+    tree_pkg1.insert(
+        "tests/pkg/test_b.py",
+        b"def test_b():\n    assert False\n".to_vec(),
+    );
+    let graph_pkg1 = DependencyGraph::build(&tree_pkg1, None, GraphConfig::default());
+    let pkg_set: BTreeSet<String> = ["tests/pkg/test_b.py".to_owned()].into_iter().collect();
+    let k1 = graph_pkg1.compute_file_collection_keys(&pkg_set, &BTreeMap::new());
+    assert!(
+        k1["tests/pkg/test_b.py"]
+            .closure_files
+            .contains("tests/pkg/__init__.py")
+    );
+    assert!(
+        k1["tests/pkg/test_b.py"]
+            .closure_files
+            .contains("tests/__init__.py")
+    );
+    assert!(k1["tests/pkg/test_b.py"].pure_static_collection_surface);
+
+    let mut tree_pkg2 = tree_pkg1.clone();
+    tree_pkg2.insert(
+        "tests/pkg/__init__.py",
+        b"import pytest\npytestmark = pytest.mark.selected\n".to_vec(),
+    );
+    let graph_pkg2 = DependencyGraph::build(&tree_pkg2, None, GraphConfig::default());
+    let k2 = graph_pkg2.compute_file_collection_keys(&pkg_set, &BTreeMap::new());
+    assert_ne!(
+        k1["tests/pkg/test_b.py"].file_key, k2["tests/pkg/test_b.py"].file_key,
+        "editing ancestor __init__.py must invalidate child file_key"
+    );
+    assert!(
+        !k2["tests/pkg/test_b.py"].pure_static_collection_surface,
+        "ancestor __init__.py defining pytestmark must reject pure_static_collection_surface"
+    );
+
+    // 4. PEP 695 `type_params` and class-scope shadowing of reserved/const bindings.
+    let mut tree_pep = InMemoryTree::default();
+    tree_pep.insert(
+        "tests/test_pep695_fn.py",
+        b"def helper[T](x: T) -> T:\n    return x\n\ndef test_ok():\n    assert True\n".to_vec(),
+    );
+    tree_pep.insert(
+        "tests/test_pep695_cls.py",
+        b"import unittest\n\nclass TestGen[T](unittest.TestCase):\n    def test_ok(self):\n        pass\n"
+            .to_vec(),
+    );
+    tree_pep.insert(
+        "tests/test_cls_shadow.py",
+        b"import pytest, unittest\nMARK = 'slow'\n\nclass TestShadow(unittest.TestCase):\n    MARK = 'selected'\n    @pytest.mark.parametrize('x', [MARK])\n    def test_v(self, x):\n        pass\n"
+            .to_vec(),
+    );
+    let graph_pep = DependencyGraph::build(&tree_pep, None, GraphConfig::default());
+    let pep_set: BTreeSet<String> = [
+        "tests/test_pep695_fn.py".to_owned(),
+        "tests/test_pep695_cls.py".to_owned(),
+        "tests/test_cls_shadow.py".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let pep_keys = graph_pep.compute_file_collection_keys(&pep_set, &BTreeMap::new());
+    assert!(!pep_keys["tests/test_pep695_fn.py"].pure_static_collection_surface);
+    assert!(!pep_keys["tests/test_pep695_cls.py"].pure_static_collection_surface);
+    assert!(!pep_keys["tests/test_cls_shadow.py"].pure_static_collection_surface);
+
+    // 5. Bare uninitialized `AnnAssign` (`x: int`) must NOT satisfy `from helper import x`,
+    //    whereas initialized `y: int = 1` DOES satisfy `from helper import y`.
+    let mut tree_ann = InMemoryTree::default();
+    tree_ann.insert("helper.py", b"x: int\ny: int = 1\n".to_vec());
+    tree_ann.insert(
+        "tests/test_uninit_ann.py",
+        b"from helper import x\n\ndef test_u():\n    assert x == 1\n".to_vec(),
+    );
+    tree_ann.insert(
+        "tests/test_init_ann.py",
+        b"from helper import y\n\ndef test_i():\n    assert y == 1\n".to_vec(),
+    );
+    // Also include a `tests/conftest.py` declaring `pytest_plugins` to ensure `EdgeKind::Conftest`
+    // does NOT zero out `pure_static_collection_surface` on pure test modules!
+    tree_ann.insert(
+        "tests/conftest.py",
+        b"pytest_plugins = ('scripts.tax',)\n".to_vec(),
+    );
+    tree_ann.insert("scripts/tax.py", b"MARKER = 1\n".to_vec());
+    let graph_ann = DependencyGraph::build(&tree_ann, None, GraphConfig::default());
+    let ann_set: BTreeSet<String> = [
+        "tests/test_uninit_ann.py".to_owned(),
+        "tests/test_init_ann.py".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let ann_keys = graph_ann.compute_file_collection_keys(&ann_set, &BTreeMap::new());
+    assert!(
+        !ann_keys["tests/test_uninit_ann.py"].pure_static_collection_surface,
+        "uninitialized AnnAssign must not count as runtime-bound symbol"
+    );
+    assert!(
+        ann_keys["tests/test_init_ann.py"].pure_static_collection_surface,
+        "initialized AnnAssign should preserve pure_static_collection_surface even when conftest.py has pytest_plugins"
+    );
+}

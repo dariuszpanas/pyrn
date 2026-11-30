@@ -34,6 +34,11 @@ pub struct FileCollectionKeyRecord {
     /// Environment variable keys whose values were hashed into `file_key` (allowlisted + closure reads).
     #[serde(default)]
     pub hashed_env_keys: BTreeSet<String>,
+    /// True when the test module has a provably static collection surface (no top-level dynamic
+    /// control flow, arbitrary calls/decorators, wildcard/test-symbol imports, or closure frame
+    /// introspection), allowing safe empty-collection certification even on reused workers.
+    #[serde(default)]
+    pub pure_static_collection_surface: bool,
 }
 
 /// Per-test computed content-addressed cache key + safety + closure diagnostics.
@@ -250,6 +255,7 @@ impl DependencyGraph {
                 // skips, env reads, and file opens are verified at runtime by `pyrn_worker.py`.
                 let mut cacheable = parsed_opt
                     .is_some_and(|p| !p.parse_fallback && p.module_taint_reasons.is_empty());
+                let pure_static_collection_surface = self.has_pure_static_import_closure(tf);
 
                 let mut closure_env_vars: BTreeSet<&str> = BTreeSet::new();
                 let mut key_hasher = blake3::Hasher::new();
@@ -318,6 +324,7 @@ impl DependencyGraph {
                         closure_file_count,
                         closure_files,
                         hashed_env_keys,
+                        pure_static_collection_surface,
                     },
                 )
             })

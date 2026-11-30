@@ -225,6 +225,7 @@ class _CollectCapture:
 
 
 _ACTIVE_TRACER: _WorkerTracer | None = None
+_KNOWN_TRACER: _WorkerTracer | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
 _IMPORT_HOOK_INSTALLED = False
@@ -877,10 +878,151 @@ def _is_module_object(obj: Any) -> bool:
     return obj_type is types.ModuleType or issubclass(obj_type, types.ModuleType)
 
 
-def _propagate_imported_module(tracer: _WorkerTracer, mod: Any, col: _CollectCapture) -> None:
+def _is_valid_imported_module(mod: Any) -> bool:
+    if not _is_module_object(mod):
+        return False
+    mod_dict = object.__getattribute__(mod, "__dict__")
+    if not isinstance(mod_dict, dict):
+        return False
+    spec = mod_dict.get("__spec__")
+    if spec is None:
+        return False
+    return (
+        getattr(spec, "loader", None) is not None
+        or getattr(spec, "origin", None) in ("built-in", "frozen")
+        or getattr(spec, "submodule_search_locations", None) is not None
+    )
+
+
+def _non_submod_module_keys(mod_dict: dict[Any, Any]) -> frozenset[str]:
+    mod_name = mod_dict.get("__name__", "")
+    prefix = f"{mod_name}." if isinstance(mod_name, str) and mod_name else None
+    out: set[str] = set()
+    for k, v in dict.items(mod_dict):
+        if not isinstance(k, str):
+            continue
+        if (
+            prefix is not None
+            and _is_valid_imported_module(v)
+            and (object.__getattribute__(v, "__dict__").get("__name__", "") or "").startswith(
+                prefix
+            )
+        ):
+            continue
+        out.add(k)
+    return frozenset(out)
+
+
+def _is_mod_initializing(mod_dict: dict[Any, Any]) -> bool:
+    spec = mod_dict.get("__spec__")
+    return bool(spec is not None and getattr(spec, "_initializing", False))
+
+
+def _record_first_repo_module_import(tracer: _WorkerTracer, mod: Any) -> None:
     if not _is_module_object(mod):
         return
     mod_dict = object.__getattribute__(mod, "__dict__")
+    if not isinstance(mod_dict, dict):
+        return
+    actual_name = mod_dict.get("__name__")
+    if isinstance(actual_name, str) and "." in actual_name:
+        parts = actual_name.split(".")
+        for idx in range(1, len(parts)):
+            parent_mod = sys.modules.get(".".join(parts[:idx]))
+            if parent_mod is not None and parent_mod is not mod:
+                _record_first_repo_module_import(tracer, parent_mod)
+    if _is_mod_initializing(mod_dict):
+        return
+    mod_file = mod_dict.get("__file__")
+    if not isinstance(mod_file, str) or not mod_file:
+        return
+    rel = _normalize_repo_rel(mod_file, tracer.root_str, tracer.root_lower)
+    if rel is None or not rel.endswith(".py"):
+        return
+    norm_abs = os.path.abspath(mod_file)
+    norm_key = norm_abs.lower() if sys.platform == "win32" else norm_abs
+    if norm_key in tracer.repo_mod_init_keys:
+        return
+    tracer.repo_mod_init_keys[norm_key] = _non_submod_module_keys(mod_dict)
+    tracer.repo_mod_objs[norm_key] = mod
+    if tracer.active is not None:
+        # First-ever import happened inside test execution (potentially under monkeypatch or
+        # mutated globals); taint cached import-time collection reuse of this module.
+        tracer.module_collect_deps.setdefault(norm_key, _CollectCapture()).tainted = True
+        return
+    tracer.repo_mod_init_digests[norm_key] = _digest_module_user_dict(mod_dict)
+    if not tracer.in_bootstrap and tracer.active_collect_new_repo_mods is not None:
+        tracer.active_collect_new_repo_mods.append(norm_key)
+
+
+def _record_first_ext_module_import(tracer: _WorkerTracer, mod: Any) -> None:
+    if not _is_module_object(mod):
+        return
+    mod_dict = object.__getattribute__(mod, "__dict__")
+    if not isinstance(mod_dict, dict):
+        return
+    actual_name = mod_dict.get("__name__")
+    if isinstance(actual_name, str) and "." in actual_name:
+        parts = actual_name.split(".")
+        for idx in range(1, len(parts)):
+            parent_mod = sys.modules.get(".".join(parts[:idx]))
+            if parent_mod is not None and parent_mod is not mod:
+                _record_first_ext_module_import(tracer, parent_mod)
+    if _is_mod_initializing(mod_dict):
+        return
+    mod_file = mod_dict.get("__file__")
+    if isinstance(mod_file, str) and mod_file:
+        rel = _normalize_repo_rel(mod_file, tracer.root_str, tracer.root_lower)
+        if rel is not None and rel.endswith(".py"):
+            return
+    mid = id(mod)
+    if mid in tracer.ext_mod_init_keys or mid in tracer.tainted_ext_mod_ids:
+        return
+    if tracer.active is not None:
+        tracer.tainted_ext_mod_ids.add(mid)
+        return
+    tracer.ext_mod_init_keys[mid] = _non_submod_module_keys(mod_dict)
+
+
+def _propagate_imported_module(
+    tracer: _WorkerTracer,
+    mod: Any,
+    col: _CollectCapture,
+    expected_top_name: str | None = None,
+    propagate_parents: bool = True,
+    caller_depth: int = 3,
+) -> None:
+    has_user_or_module_collect = _innermost_user_caller(
+        tracer, start_depth=caller_depth
+    ) is not None or (not tracer.in_bootstrap and tracer.file_collect_cap is not None)
+    if not _is_valid_imported_module(mod):
+        if has_user_or_module_collect:
+            _taint_collection(tracer, col, start_depth=caller_depth)
+        return
+    mod_dict = object.__getattribute__(mod, "__dict__")
+    actual_name = mod_dict.get("__name__") if isinstance(mod_dict, dict) else None
+    if expected_top_name and expected_top_name != "os.path":
+        if (
+            isinstance(actual_name, str)
+            and actual_name != expected_top_name
+            and has_user_or_module_collect
+        ):
+            _taint_collection(tracer, col, start_depth=caller_depth)
+            return
+    if propagate_parents and isinstance(actual_name, str) and "." in actual_name:
+        parts = actual_name.split(".")
+        for idx in range(1, len(parts)):
+            parent_name = ".".join(parts[:idx])
+            parent_mod = sys.modules.get(parent_name)
+            if parent_mod is not None and parent_mod is not mod:
+                _propagate_imported_module(
+                    tracer,
+                    parent_mod,
+                    col,
+                    expected_top_name=None,
+                    propagate_parents=False,
+                    caller_depth=caller_depth + 1,
+                )
     mod_file = mod_dict.get("__file__") if isinstance(mod_dict, dict) else None
     if not isinstance(mod_file, str) or not mod_file:
         return
@@ -889,15 +1031,21 @@ def _propagate_imported_module(tracer: _WorkerTracer, mod: Any, col: _CollectCap
     if norm_key.startswith(tracer.stdlib_prefixes):
         return
     rel = _normalize_repo_rel(mod_file, tracer.root_str, tracer.root_lower)
+    if rel is not None and rel.endswith(".py") and not _is_mod_initializing(mod_dict):
+        init_keys = tracer.repo_mod_init_keys.get(norm_key)
+        if init_keys is not None:
+            cur_keys = _non_submod_module_keys(mod_dict)
+            if cur_keys != init_keys and has_user_or_module_collect:
+                _taint_collection(tracer, col, start_depth=caller_depth, extra_module=norm_key)
     dep_cap = tracer.module_collect_deps.get(norm_key)
     if rel is None and dep_cap is None:
         return
-    stack_mods = _collect_user_stack_modules(tracer, start_depth=3)
+    stack_mods = _collect_user_stack_modules(tracer, start_depth=caller_depth)
     if tracer.in_bootstrap:
-        inner = _innermost_user_caller(tracer, start_depth=3)
+        inner = _innermost_user_caller(tracer, start_depth=caller_depth)
         if inner is None and dep_cap is None:
             return
-        in_django_setup = _is_django_setup_bootstrap_call(tracer, start_depth=3)
+        in_django_setup = _is_django_setup_bootstrap_call(tracer, start_depth=caller_depth)
         if rel is not None and rel.endswith(".py") and inner is not None:
             if not in_django_setup:
                 col.opened_py_files.add(rel)
@@ -906,7 +1054,9 @@ def _propagate_imported_module(tracer: _WorkerTracer, mod: Any, col: _CollectCap
                         sm, _CollectCapture()
                     ).opened_py_files.add(rel)
             else:
-                for sm in _collect_user_stack_modules_until_django(tracer, start_depth=3):
+                for sm in _collect_user_stack_modules_until_django(
+                    tracer, start_depth=caller_depth
+                ):
                     tracer.module_collect_deps.setdefault(
                         sm, _CollectCapture()
                     ).opened_py_files.add(rel)
@@ -923,7 +1073,9 @@ def _propagate_imported_module(tracer: _WorkerTracer, mod: Any, col: _CollectCap
                 col.read_assets.update(dep_cap.read_assets)
                 if dep_cap.tainted:
                     col.tainted = True
-                for sm in _collect_user_stack_modules_until_django(tracer, start_depth=3):
+                for sm in _collect_user_stack_modules_until_django(
+                    tracer, start_depth=caller_depth
+                ):
                     if sm != norm_key:
                         tracer.module_collect_deps.setdefault(
                             sm, _CollectCapture()
@@ -973,25 +1125,85 @@ def _install_import_collect_proxy() -> None:
             _record_failed_import()
             raise
         tracer = _ACTIVE_TRACER
-        if tracer is None or tracer.active is not None:
+        if tracer is None:
+            return mod
+        _record_first_repo_module_import(tracer, mod)
+        _record_first_ext_module_import(tracer, mod)
+        if level == 0 and name:
+            target_init = sys.modules.get(name)
+            if target_init is not None and target_init is not mod:
+                _record_first_repo_module_import(tracer, target_init)
+                _record_first_ext_module_import(tracer, target_init)
+        if fromlist and _is_module_object(mod):
+            mod_dict_init = object.__getattribute__(mod, "__dict__")
+            mod_name_init = (
+                mod_dict_init.get("__name__", "") if isinstance(mod_dict_init, dict) else ""
+            )
+            for attr in fromlist:
+                if isinstance(attr, str) and attr != "*":
+                    sub_init = mod_dict_init.get(attr) if isinstance(mod_dict_init, dict) else None
+                    if sub_init is None and isinstance(mod_name_init, str) and mod_name_init:
+                        sub_init = sys.modules.get(f"{mod_name_init}.{attr}")
+                    if _is_module_object(sub_init):
+                        _record_first_repo_module_import(tracer, sub_init)
+                        _record_first_ext_module_import(tracer, sub_init)
+        _maybe_snapshot_django_test_on_import(tracer)
+        if tracer.active is not None:
             return mod
         col = tracer.file_collect_cap if tracer.file_collect_cap is not None else tracer.collect_cap
         if col is None:
             return mod
-        _propagate_imported_module(tracer, mod, col)
+        user_caller = _innermost_user_caller(tracer, start_depth=2)
+        if level == 0 and name:
+            if not fromlist:
+                top_expect: str | None = name.split(".", 1)[0]
+            elif user_caller is not None:
+                top_expect = name
+            else:
+                top_expect = None
+        else:
+            top_expect = None
+        _propagate_imported_module(tracer, mod, col, expected_top_name=top_expect)
         if level == 0 and name:
             target = sys.modules.get(name)
             if target is not None and target is not mod:
-                _propagate_imported_module(tracer, target, col)
+                _propagate_imported_module(tracer, target, col, expected_top_name=name)
         if fromlist and _is_module_object(mod):
             mod_dict = object.__getattribute__(mod, "__dict__")
             mod_name = mod_dict.get("__name__", "") if isinstance(mod_dict, dict) else ""
+            mid = id(mod)
+            ext_keys = tracer.ext_mod_init_keys.get(mid)
+            mod_initializing = isinstance(mod_dict, dict) and _is_mod_initializing(mod_dict)
+            if user_caller is not None and mid in tracer.tainted_ext_mod_ids:
+                _taint_collection(tracer, col, start_depth=2)
             for attr in fromlist:
                 if isinstance(attr, str) and attr != "*":
                     sub = mod_dict.get(attr) if isinstance(mod_dict, dict) else None
                     if sub is None and isinstance(mod_name, str) and mod_name:
                         sub = sys.modules.get(f"{mod_name}.{attr}")
-                    if _is_module_object(sub):
+                    if (
+                        user_caller is not None
+                        and ext_keys is not None
+                        and not mod_initializing
+                        and attr not in ext_keys
+                    ):
+                        expected_sub_name = f"{mod_name}.{attr}" if mod_name else attr
+                        is_legit_submod = (
+                            _is_valid_imported_module(sub)
+                            and (
+                                object.__getattribute__(sub, "__dict__").get("__name__")
+                                == expected_sub_name
+                            )
+                            and id(sub) not in tracer.tainted_ext_mod_ids
+                        )
+                        is_legit_lazy_ut = (
+                            mod_name == "unittest"
+                            and attr == "IsolatedAsyncioTestCase"
+                            and getattr(sub, "__module__", None) == "unittest.async_case"
+                        )
+                        if not is_legit_submod and not is_legit_lazy_ut:
+                            _taint_collection(tracer, col, start_depth=2)
+                    if sub is not None and (_is_module_object(sub) or f"{mod_name}.{attr}" in sys.modules):
                         _propagate_imported_module(tracer, sub, col)
         return mod
 
@@ -1002,12 +1214,18 @@ def _install_import_collect_proxy() -> None:
             _record_failed_import()
             raise
         tracer = _ACTIVE_TRACER
-        if tracer is None or tracer.active is not None:
+        if tracer is None:
+            return mod
+        _record_first_repo_module_import(tracer, mod)
+        _record_first_ext_module_import(tracer, mod)
+        _maybe_snapshot_django_test_on_import(tracer)
+        if tracer.active is not None:
             return mod
         col = tracer.file_collect_cap if tracer.file_collect_cap is not None else tracer.collect_cap
         if col is None:
             return mod
-        _propagate_imported_module(tracer, mod, col)
+        expected = name if (package is None and not name.startswith(".")) else None
+        _propagate_imported_module(tracer, mod, col, expected_top_name=expected)
         return mod
 
     builtins.__import__ = _traced_import  # type: ignore[assignment]
@@ -1667,6 +1885,15 @@ class _WorkerTracer:
         self.in_bootstrap: bool = False
         self.post_bootstrap_env: dict[str, str] | None = None
         self.module_collect_deps: dict[str, _CollectCapture] = {}
+        self.repo_mod_init_keys: dict[str, frozenset[str]] = {}
+        self.repo_mod_objs: dict[str, Any] = {}
+        self.repo_mod_init_digests: dict[str, bytes] = {}
+        self.any_repo_mod_mutated: bool = False
+        self.ext_mod_init_keys: dict[int, frozenset[str]] = {}
+        self.tainted_ext_mod_ids: set[int] = set()
+        self.known_django_test_invariants: dict[str, bytes] = {}
+        self.django_test_tampered: bool = False
+        self.active_collect_new_repo_mods: list[str] | None = None
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
@@ -1679,6 +1906,8 @@ class _WorkerTracer:
         self._profile_active: bool = False
         self._prev_profile: Any = None
         self._installed = False
+        global _KNOWN_TRACER
+        _KNOWN_TRACER = self
 
     def _rel_cached(self, filename: str) -> str | None:
         cached = self._filename_cache.get(filename, False)
@@ -1951,7 +2180,7 @@ class _WorkerTracer:
             _ACTIVE_TRACER = self
 
     def uninstall(self) -> None:
-        global _ACTIVE_TRACER
+        global _ACTIVE_TRACER, _KNOWN_TRACER
         self._clear_collect_call_monitoring()
         self._installed = False
         self.active = None
@@ -1959,6 +2188,8 @@ class _WorkerTracer:
         self.file_collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
+        if _KNOWN_TRACER is self:
+            _KNOWN_TRACER = None
         if self.tool_id is not None and hasattr(sys, "monitoring"):
             mon = sys.monitoring
             with contextlib.suppress(Exception):
@@ -2385,26 +2616,53 @@ class _WorkerPlugin:
     def __init__(self, tracer: _WorkerTracer) -> None:
         self._tracer = tracer
         self.pluginmanager: Any = None
+        self._module_cls: Any = None
+        self._package_cls: Any = None
+        self._on_conftest_registered: Any = None
         self.deselected_count: int = 0
         self.deselected_by_file: dict[str, int] = {}
         self.collection_errors: list[str] = []
         self.skipped_files: set[str] = set()
+        self.collected_modules: set[str] = set()
+        self.any_non_module_collect_skipped: bool = False
         self.file_collect_caps: dict[str, _CollectCapture] = {}
-        self._active_file_stack: list[tuple[str, _CollectCapture, Any]] = []
+        self._active_file_stack: list[
+            tuple[str, _CollectCapture, Any, list[str] | None]
+        ] = []
         self._known_plugin_ids: set[int] = set()
         self.dynamic_plugin_registered: bool = False
 
-    def bind_pluginmanager(self, pm: Any) -> None:
+    def bind_pluginmanager(
+        self,
+        pm: Any,
+        module_cls: Any = None,
+        package_cls: Any = None,
+        on_conftest_registered: Any = None,
+    ) -> None:
         self.pluginmanager = pm
+        self._module_cls = module_cls
+        self._package_cls = package_cls
+        self._on_conftest_registered = on_conftest_registered
         self._known_plugin_ids = {id(p) for p in pm.get_plugins()}
+
+    def pytest_plugin_registered(self, plugin: Any, manager: Any) -> None:
+        if self._tracer.in_bootstrap or self._on_conftest_registered is None:
+            return
+        conftest_plugins = getattr(manager, "_conftest_plugins", ()) or ()
+        if any(plugin is c for c in conftest_plugins):
+            self._known_plugin_ids.add(id(plugin))
+            self._on_conftest_registered(plugin)
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
         self.deselected_by_file = {}
         self.collection_errors = []
         self.skipped_files = set()
+        self.collected_modules = set()
+        self.any_non_module_collect_skipped = False
         self.file_collect_caps = {}
         self._active_file_stack = []
+        self._tracer.active_collect_new_repo_mods = None
 
     def check_dynamic_plugins(self) -> bool:
         """Detect any non-conftest plugin registered after worker bootstrap."""
@@ -2438,13 +2696,24 @@ class _WorkerPlugin:
             if rel:
                 self.deselected_by_file[rel] = self.deselected_by_file.get(rel, 0) + 1
 
+    def _is_module_collector(self, collector: Any) -> bool:
+        if self._module_cls is not None:
+            if not isinstance(collector, self._module_cls):
+                return False
+            if self._package_cls is not None and isinstance(collector, self._package_cls):
+                return False
+            return type(collector).__name__ != "Package"
+        return type(collector).__name__ == "Module"
+
     def pytest_collectstart(self, collector: Any) -> None:
         cpath = getattr(collector, "path", None)
-        if cpath is not None and type(collector).__name__ == "Module":
+        if cpath is not None and self._is_module_collector(collector):
             rel = _normalize_repo_rel(cpath, self._tracer.root_str, self._tracer.root_lower)
             if rel:
                 cap = self.file_collect_caps.setdefault(rel, _CollectCapture())
-                self._active_file_stack.append((rel, cap, collector))
+                prev_new_mods = self._tracer.active_collect_new_repo_mods
+                self._tracer.active_collect_new_repo_mods = []
+                self._active_file_stack.append((rel, cap, collector, prev_new_mods))
                 if self._tracer.collect_cap is not None:
                     self._tracer.file_collect_cap = cap
 
@@ -2457,10 +2726,41 @@ class _WorkerPlugin:
                 self.skipped_files.add(nid.split("::", 1)[0].replace("\\", "/"))
             if self._active_file_stack:
                 self.skipped_files.add(self._active_file_stack[-1][0])
+            else:
+                self.any_non_module_collect_skipped = True
         if self._active_file_stack:
-            nid = getattr(report, "nodeid", "").replace("\\", "/")
-            top_rel, top_cap, top_collector = self._active_file_stack[-1]
-            if nid == top_rel:
+            raw_nid = getattr(report, "nodeid", "")
+            nid = raw_nid.replace("\\", "/")
+            top_rel, top_cap, top_collector, prev_new_mods = self._active_file_stack[-1]
+            if nid == top_rel or raw_nid == getattr(top_collector, "nodeid", None):
+                if not report.failed and not getattr(report, "skipped", False):
+                    self.collected_modules.add(top_rel)
+                new_mods = self._tracer.active_collect_new_repo_mods or []
+                abs_top = os.path.abspath(str(self._tracer.root / top_rel))
+                top_mod_key = abs_top.lower() if sys.platform == "win32" else abs_top
+                helper_new_mods = [nm for nm in new_mods if nm != top_mod_key]
+                if helper_new_mods:
+                    if not self._tracer.any_repo_mod_mutated:
+                        new_mod_set = set(new_mods)
+                        for mkey, mobj in list(self._tracer.repo_mod_objs.items()):
+                            if mkey in new_mod_set or not _is_module_object(mobj):
+                                continue
+                            init_dig = self._tracer.repo_mod_init_digests.get(mkey)
+                            if init_dig is None:
+                                continue
+                            md = object.__getattribute__(mobj, "__dict__")
+                            if (
+                                isinstance(md, dict)
+                                and not _is_mod_initializing(md)
+                                and _digest_module_user_dict(md) != init_dig
+                            ):
+                                self._tracer.any_repo_mod_mutated = True
+                                break
+                    if self._tracer.any_repo_mod_mutated:
+                        for nm in helper_new_mods:
+                            self._tracer.module_collect_deps.setdefault(
+                                nm, _CollectCapture()
+                            ).tainted = True
                 mod_obj = getattr(top_collector, "_obj", None)
                 has_mod_hook = False
                 if _is_module_object(mod_obj):
@@ -2477,6 +2777,7 @@ class _WorkerPlugin:
                         mod_key, _CollectCapture()
                     ).tainted = True
                 self._active_file_stack.pop()
+                self._tracer.active_collect_new_repo_mods = prev_new_mods
                 self._tracer.file_collect_cap = (
                     self._active_file_stack[-1][1] if self._active_file_stack else None
                 )
@@ -2602,14 +2903,110 @@ def _has_unverified_collection_hooks(
     return False
 
 
+_DYNAMIC_GLOBAL_CODE_NAMES = frozenset(
+    {
+        "globals",
+        "vars",
+        "eval",
+        "exec",
+        "compile",
+        "_getframe",
+        "currentframe",
+        "sys",
+        "importlib",
+        "__import__",
+        "inspect",
+    }
+)
+_PRIMITIVE_IMMUTABLE_TYPES = (type(None), bool, int, float, str, bytes)
+
+
+def _is_tracked_user_module(mod: Any, tracer: _WorkerTracer) -> bool:
+    if not _is_module_object(mod):
+        return False
+    m_dict = object.__getattribute__(mod, "__dict__")
+    m_file = m_dict.get("__file__") if isinstance(m_dict, dict) else None
+    return isinstance(m_file, str) and bool(m_file) and tracer._is_user_code_file(m_file)
+
+
+def _collect_nested_code_names(code_obj: types.CodeType, out_names: set[str]) -> None:
+    stack: list[types.CodeType] = [code_obj]
+    seen_codes: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen_codes:
+            continue
+        seen_codes.add(cid)
+        for nm in cur.co_names:
+            if isinstance(nm, str):
+                out_names.add(nm)
+        for const in cur.co_consts:
+            if isinstance(const, types.CodeType):
+                stack.append(const)
+
+
+def _resolve_function_user_module(
+    fn: types.FunctionType, tracer: _WorkerTracer
+) -> tuple[Any | None, dict[Any, Any] | None]:
+    """Return `(user_module_or_none, custom_globals_dict_or_none)` for `fn`."""
+    fn_globals = getattr(fn, "__globals__", None)
+    fn_mod = sys.modules.get(getattr(fn, "__module__", "") or "")
+    if _is_tracked_user_module(fn_mod, tracer):
+        mod_dict = object.__getattribute__(fn_mod, "__dict__")
+        if type(fn_globals) is dict and fn_globals is not mod_dict:
+            g_file = fn_globals.get("__file__")
+            if isinstance(g_file, str) and g_file and not tracer._is_user_code_file(g_file):
+                # Stdlib-synthesized method (e.g. `@dataclass` `__init__`/`__eq__` whose
+                # `__globals__` is `dataclasses.__dict__` while `__module__` is the user class).
+                return fn_mod, None
+            return fn_mod, fn_globals
+        return fn_mod, None
+    if type(fn_globals) is dict:
+        g_file = fn_globals.get("__file__")
+        if isinstance(g_file, str) and g_file and tracer._is_user_code_file(g_file):
+            g_name = fn_globals.get("__name__")
+            cand = sys.modules.get(g_name) if isinstance(g_name, str) else None
+            if _is_module_object(cand) and object.__getattribute__(cand, "__dict__") is fn_globals:
+                return cand, None
+            return None, fn_globals
+    return None, None
+
+
 def _discover_collection_hook_targets(
     py_config: Any, tracer: _WorkerTracer, worker_plugin: Any
-) -> tuple[list[Any], list[Any]]:
-    """Return `(targets, hook_fns)` for non-core plugins implementing collection hooks."""
-    targets: list[Any] = []
+) -> tuple[list[tuple[Any, frozenset[str] | None]], list[Any]]:
+    """Return `([(target, allowed_keys_or_none)], hook_fns)` for non-core collection hooks.
+
+    Uses conservative bytecode `co_names` reachability from registered collection hooks so
+    unrelated fixture-execution state in `conftest.py` does not trigger false-positive worker
+    taints, while following cross-module `from helper import fn` references and failing closed to
+    `allowed_keys = None` (full `__dict__`) on dynamic global/frame primitives, self-aliases, or
+    imported module objects.
+    """
+    target_order: list[Any] = []
+    seen_target_ids: set[int] = set()
+    full_dict_ids: set[int] = set()
+    mod_allowed_keys: dict[int, set[str]] = {}
     hook_fns: list[Any] = []
-    seen_ids: set[int] = set()
     seen_fn_ids: set[int] = set()
+    visited_obj_ids: set[int] = set()
+    worklist: collections.deque[tuple[Any, Any]] = collections.deque()
+
+    def _add_target(obj: Any, force_full: bool) -> None:
+        oid = id(obj)
+        if oid not in seen_target_ids:
+            seen_target_ids.add(oid)
+            target_order.append(obj)
+            mod_allowed_keys.setdefault(oid, set())
+        if force_full:
+            full_dict_ids.add(oid)
+
+    def _enqueue(val: Any, owner_mod: Any) -> None:
+        if val is None or type(val) in _PRIMITIVE_IMMUTABLE_TYPES:
+            return
+        worklist.append((val, owner_mod))
+
     pm = py_config.pluginmanager
     for hook_name in _PYTEST_COLLECTION_HOOK_NAMES:
         hook = getattr(pm.hook, hook_name, None)
@@ -2623,15 +3020,199 @@ def _discover_collection_hook_targets(
             if fn is not None and id(fn) not in seen_fn_ids:
                 seen_fn_ids.add(id(fn))
                 hook_fns.append(fn)
-            if id(plugin) not in seen_ids:
-                seen_ids.add(id(plugin))
-                targets.append(plugin)
-            if not _is_module_object(plugin):
-                def_mod = sys.modules.get(type(plugin).__module__)
-                if _is_module_object(def_mod) and id(def_mod) not in seen_ids:
-                    seen_ids.add(id(def_mod))
-                    targets.append(def_mod)
-    frontier = [t for t in targets if _is_module_object(t)]
+            if _is_module_object(plugin):
+                _add_target(plugin, force_full=(fn is None))
+                if fn is not None:
+                    _enqueue(fn, plugin)
+            else:
+                _add_target(plugin, force_full=True)
+                _enqueue(plugin, None)
+                if fn is not None:
+                    _enqueue(fn, None)
+
+    while worklist:
+        obj, cur_mod = worklist.popleft()
+        oid = id(obj)
+        if oid in visited_obj_ids:
+            continue
+        visited_obj_ids.add(oid)
+        vt = type(obj)
+
+        if _is_module_object(obj):
+            if _is_tracked_user_module(obj, tracer):
+                _add_target(obj, force_full=True)
+                m_dict = object.__getattribute__(obj, "__dict__")
+                if isinstance(m_dict, dict):
+                    for mval in list(m_dict.values()):
+                        if _is_module_object(mval) and _is_tracked_user_module(mval, tracer):
+                            _enqueue(mval, obj)
+            continue
+
+        if vt is staticmethod or vt is classmethod:
+            _enqueue(obj.__func__, cur_mod)
+            continue
+
+        if vt is property:
+            for acc in (obj.fget, obj.fset, obj.fdel):
+                if acc is not None:
+                    _enqueue(acc, cur_mod)
+            continue
+
+        if vt is types.MethodType:
+            _enqueue(obj.__func__, cur_mod)
+            _enqueue(obj.__self__, cur_mod)
+            continue
+
+        if vt is functools.partial:
+            if oid not in seen_fn_ids:
+                seen_fn_ids.add(oid)
+                hook_fns.append(obj)
+            _enqueue(obj.func, cur_mod)
+            for a in obj.args:
+                _enqueue(a, cur_mod)
+            if obj.keywords:
+                for kv in obj.keywords.values():
+                    _enqueue(kv, cur_mod)
+            continue
+
+        if vt is types.FunctionType:
+            fn_mod, custom_globals = _resolve_function_user_module(obj, tracer)
+            if custom_globals is not None:
+                _add_target(custom_globals, force_full=True)
+            if fn_mod is not None:
+                _add_target(fn_mod, force_full=False)
+                if oid not in seen_fn_ids:
+                    seen_fn_ids.add(oid)
+                    hook_fns.append(obj)
+                fn_name = getattr(obj, "__name__", "")
+                if isinstance(fn_name, str) and fn_name and not fn_name.startswith("<"):
+                    mod_allowed_keys[id(fn_mod)].add(fn_name)
+                code_obj = getattr(obj, "__code__", None)
+                if not isinstance(code_obj, types.CodeType):
+                    _add_target(fn_mod, force_full=True)
+                else:
+                    code_names: set[str] = set()
+                    _collect_nested_code_names(code_obj, code_names)
+                    if code_names & _DYNAMIC_GLOBAL_CODE_NAMES:
+                        _add_target(fn_mod, force_full=True)
+                    fn_mod_dict = object.__getattribute__(fn_mod, "__dict__")
+                    if isinstance(fn_mod_dict, dict):
+                        for nm in code_names:
+                            mod_allowed_keys[id(fn_mod)].add(nm)
+                            if nm in fn_mod_dict:
+                                ref_val = fn_mod_dict[nm]
+                                if ref_val is fn_mod:
+                                    _add_target(fn_mod, force_full=True)
+                                else:
+                                    _enqueue(ref_val, fn_mod)
+                if obj.__defaults__:
+                    for dv in obj.__defaults__:
+                        _enqueue(dv, fn_mod)
+                if obj.__kwdefaults__:
+                    for kv in obj.__kwdefaults__.values():
+                        _enqueue(kv, fn_mod)
+                if obj.__closure__:
+                    for cell in obj.__closure__:
+                        with contextlib.suppress(ValueError):
+                            _enqueue(cell.cell_contents, fn_mod)
+                wrapped = getattr(obj, "__wrapped__", None)
+                if wrapped is not None:
+                    _enqueue(wrapped, fn_mod)
+                fdict = getattr(obj, "__dict__", None)
+                if type(fdict) is dict:
+                    for fv in fdict.values():
+                        _enqueue(fv, fn_mod)
+            continue
+
+        if issubclass(vt, type):
+            for base in obj.__mro__:
+                if base is object:
+                    continue
+                b_mod = sys.modules.get(getattr(base, "__module__", "") or "")
+                if _is_tracked_user_module(b_mod, tracer):
+                    _add_target(b_mod, force_full=False)
+                    b_name = getattr(base, "__name__", "")
+                    if isinstance(b_name, str) and b_name:
+                        mod_allowed_keys[id(b_mod)].add(b_name)
+                    b_dict = type.__getattribute__(base, "__dict__")
+                    for bk, bv in b_dict.items():
+                        if isinstance(bk, str) and bk in (
+                            "__dict__",
+                            "__weakref__",
+                            "__doc__",
+                            "__module__",
+                        ):
+                            continue
+                        _enqueue(bv, b_mod)
+            continue
+
+        if vt.__name__ == "_lru_cache_wrapper":
+            if oid not in seen_fn_ids:
+                seen_fn_ids.add(oid)
+                hook_fns.append(obj)
+            wrapped = getattr(obj, "__wrapped__", None)
+            if wrapped is not None:
+                _enqueue(wrapped, cur_mod)
+            elif cur_mod is not None:
+                _add_target(cur_mod, force_full=True)
+            continue
+
+        if vt is list or vt is tuple or vt is collections.deque:
+            seq_it = list.__iter__(obj) if vt is list else iter(obj)
+            for idx, elem in enumerate(seq_it):
+                if idx >= 128:
+                    break
+                _enqueue(elem, cur_mod)
+            continue
+
+        if vt is set or vt is frozenset:
+            set_it = set.__iter__(obj) if vt is set else frozenset.__iter__(obj)
+            for idx, elem in enumerate(set_it):
+                if idx >= 128:
+                    break
+                _enqueue(elem, cur_mod)
+            continue
+
+        if vt is dict:
+            for idx, (dk, dv) in enumerate(dict.items(obj)):
+                if idx >= 128:
+                    break
+                _enqueue(dk, cur_mod)
+                _enqueue(dv, cur_mod)
+            continue
+
+        if vt is types.SimpleNamespace:
+            ns_dict = object.__getattribute__(obj, "__dict__")
+            if type(ns_dict) is dict:
+                for nv in dict.values(ns_dict):
+                    _enqueue(nv, cur_mod)
+            continue
+
+        cls_mod = sys.modules.get(getattr(vt, "__module__", "") or "")
+        if _is_tracked_user_module(cls_mod, tracer):
+            _enqueue(vt, cls_mod)
+            try:
+                inst_dict = object.__getattribute__(obj, "__dict__")
+            except AttributeError:
+                inst_dict = None
+            if type(inst_dict) is dict:
+                for iv in dict.values(inst_dict):
+                    _enqueue(iv, cls_mod)
+            continue
+
+        wrapped_other = getattr(obj, "__wrapped__", None)
+        if wrapped_other is not None:
+            _enqueue(wrapped_other, cur_mod)
+            continue
+
+        if callable(obj) and vt not in _INSPECTABLE_CALLABLE_TYPES:
+            c_mod_name = getattr(obj, "__module__", "") or getattr(vt, "__module__", "") or ""
+            if _is_user_state_module(c_mod_name) and cur_mod is not None:
+                _add_target(cur_mod, force_full=True)
+
+    # For any module forced into full-dict mode, also traverse its imported user modules (2 hops)
+    # so cross-module references via dynamic primitives remain covered.
+    frontier = [t for t in target_order if _is_module_object(t) and id(t) in full_dict_ids]
     for _ in range(2):
         next_frontier: list[Any] = []
         for mod in frontier:
@@ -2639,57 +3220,428 @@ def _discover_collection_hook_targets(
             if not isinstance(mod_dict, dict):
                 continue
             for val in list(mod_dict.values()):
-                if not _is_module_object(val) or id(val) in seen_ids:
-                    continue
-                v_dict = object.__getattribute__(val, "__dict__")
-                vf = v_dict.get("__file__") if isinstance(v_dict, dict) else None
-                if isinstance(vf, str) and vf and tracer._is_user_code_file(vf):
-                    seen_ids.add(id(val))
-                    targets.append(val)
+                if _is_tracked_user_module(val, tracer) and id(val) not in full_dict_ids:
+                    _add_target(val, force_full=True)
                     next_frontier.append(val)
         frontier = next_frontier
-    return targets, hook_fns
+
+    scoped_targets: list[tuple[Any, frozenset[str] | None]] = []
+    for t in target_order:
+        tid = id(t)
+        if tid in full_dict_ids or not _is_module_object(t):
+            scoped_targets.append((t, None))
+        else:
+            scoped_targets.append((t, frozenset(mod_allowed_keys.get(tid, ()))))
+    return scoped_targets, hook_fns
 
 
-_NON_USER_STATE_MOD_PREFIXES = (
-    "builtins",
-    "django.",
-    "_pytest.",
-    "pluggy.",
-    "pytest_django.",
-    "importlib",
-    "typing",
-    "abc",
-    "collections",
-    "functools",
-    "itertools",
-    "pathlib",
-    "re",
-    "os",
-    "sys",
-    "logging",
-    "warnings",
-    "inspect",
-    "dataclasses",
-    "enum",
-    "types",
-    "datetime",
-    "json",
-    "pytest",
+_NON_USER_STATE_MOD_ROOTS = frozenset(
+    {
+        "builtins",
+        "django",
+        "_pytest",
+        "pluggy",
+        "pytest_django",
+        "importlib",
+        "typing",
+        "abc",
+        "collections",
+        "functools",
+        "itertools",
+        "pathlib",
+        "re",
+        "os",
+        "posix",
+        "nt",
+        "sys",
+        "logging",
+        "warnings",
+        "inspect",
+        "dataclasses",
+        "enum",
+        "types",
+        "datetime",
+        "json",
+        "pytest",
+    }
 )
-_INITIAL_BUILTINS_KEYS = frozenset(builtins.__dict__.keys())
-_INITIAL_SYS_KEYS = frozenset(sys.__dict__.keys())
+_SYS_BOOKKEEPING_KEYS = frozenset(
+    {
+        "modules",
+        "path_importer_cache",
+        "path",
+        "last_type",
+        "last_value",
+        "last_traceback",
+        "last_exc",
+        "exc_info",
+    }
+)
+_STD_SYS_STREAM_TYPES = frozenset(
+    {
+        ("_io", "TextIOWrapper"),
+        ("_io", "StringIO"),
+        ("_io", "FileIO"),
+        ("_io", "BufferedReader"),
+        ("_io", "BufferedWriter"),
+        ("_io", "BufferedRandom"),
+        ("_pytest.capture", "EncodedFile"),
+        ("_pytest.capture", "DontReadFromInput"),
+        ("builtins", "NoneType"),
+    }
+)
+
+
+def _digest_class_surface(
+    cls_obj: Any, h: Any, budget: list[int], seen: set[int]
+) -> None:
+    if cls_obj is None or not issubclass(type(cls_obj), type):
+        h.update(f"NOCLS:{id(cls_obj)};".encode("ascii"))
+        return
+    for base in cls_obj.__mro__:
+        if base is object:
+            continue
+        h.update(f"C:{id(base)}:{id(type(base))}:".encode("ascii"))
+        cdict = type.__getattribute__(base, "__dict__")
+        for k in sorted(k for k in cdict.keys() if isinstance(k, str)):
+            if k in ("__dict__", "__weakref__", "__doc__"):
+                continue
+            h.update(k.encode("utf-8", errors="ignore"))
+            h.update(b"=")
+            h.update(_digest_state_value(cdict[k], 2, budget, seen))
+            h.update(b";")
+
+
+def _snapshot_worker_global_invariants() -> bytes | None:
+    """Digest builtins, non-import sys attrs, raw os.environ, and pytest/stdlib bindings.
+
+    Returns `None` (fail-closed) on budget exhaustion or forbidden runtime state such as
+    `typing.TYPE_CHECKING == True`.
+    """
+    h = hashlib.blake2b(digest_size=16)
+    seen: set[int] = set()
+    budget = [32768]
+    # Digest the entire `builtins` namespace (both additions and overwrites such as
+    # `builtins.credits = False`).
+    h.update(b"\0BI:")
+    for k in sorted(k for k in builtins.__dict__.keys() if isinstance(k, str)):
+        h.update(k.encode("utf-8", errors="ignore"))
+        h.update(b"=")
+        h.update(_digest_state_value(builtins.__dict__[k], 3, budget, seen))
+        h.update(b";")
+    # Digest all non-import-bookkeeping `sys` attributes. Standard pytest-managed I/O streams
+    # (`stdin`/`stdout`/`stderr`) are normalized across CaptureManager stream rotation while
+    # custom user stream objects still hash by identity/structure.
+    h.update(b"\0SYS:")
+    for k in sorted(
+        k for k in sys.__dict__.keys() if isinstance(k, str) and k not in _SYS_BOOKKEEPING_KEYS
+    ):
+        sval = sys.__dict__[k]
+        h.update(k.encode("utf-8", errors="ignore"))
+        h.update(b"=")
+        if k in ("stdin", "stdout", "stderr") and (
+            type(sval).__module__,
+            type(sval).__qualname__,
+        ) in _STD_SYS_STREAM_TYPES:
+            h.update(b"STD_STREAM;")
+            continue
+        h.update(_digest_state_value(sval, 2, budget, seen))
+        h.update(b";")
+    # Digest raw `os.environ._data` without triggering env-read tracing proxies so in-process
+    # env mutations (e.g. `os.environ["FLAG"] = "0"`) invalidate worker cleanliness.
+    env_data = getattr(os.environ, "_data", None)
+    if type(env_data) is dict:
+        h.update(b"\0ENV:")
+        for ek in sorted(env_data.keys()):
+            ev = env_data[ek]
+            kb = ek if isinstance(ek, bytes) else str(ek).encode("utf-8", errors="surrogatepass")
+            vb = ev if isinstance(ev, bytes) else str(ev).encode("utf-8", errors="surrogatepass")
+            h.update(kb)
+            h.update(b"=")
+            h.update(vb)
+            h.update(b"\0")
+    # Digest core pytest / stdlib bindings relied on by pure-static collection modules, reading
+    # directly from `sys.modules` entries rather than `pyrn_worker`'s own local bindings.
+    h.update(b"\0FW:")
+    pytest_mod = sys.modules.get("pytest")
+    h.update(f"pm={id(pytest_mod)};".encode("ascii"))
+    if pytest_mod is not None:
+        mark_obj = getattr(pytest_mod, "mark", None)
+        h.update(f"mk={id(mark_obj)}:{id(type(mark_obj))};".encode("ascii"))
+        if mark_obj is not None:
+            try:
+                mk_dict = object.__getattribute__(mark_obj, "__dict__")
+            except AttributeError:
+                mk_dict = None
+            if type(mk_dict) is dict:
+                for k in sorted(k for k in mk_dict.keys() if isinstance(k, str) and k != "_markers"):
+                    h.update(k.encode("utf-8", errors="ignore"))
+                    h.update(b"=")
+                    h.update(_digest_state_value(mk_dict[k], 2, budget, seen))
+                    h.update(b";")
+            mk_cls_dict = type.__getattribute__(type(mark_obj), "__dict__")
+            for k in sorted(mk_cls_dict.keys()):
+                h.update(f"{k}={id(mk_cls_dict[k])};".encode("utf-8", errors="ignore"))
+        for attr in ("param", "fixture", "skip"):
+            h.update(f"{attr}={id(getattr(pytest_mod, attr, None))};".encode("ascii"))
+
+    for mod_name in (
+        "pathlib",
+        "re",
+        "unittest",
+        "unittest.case",
+        "dataclasses",
+        "typing",
+        "enum",
+        "abc",
+    ):
+        h.update(f"m:{mod_name}={id(sys.modules.get(mod_name))};".encode("ascii"))
+
+    pathlib_mod = sys.modules.get("pathlib")
+    path_cls = getattr(pathlib_mod, "Path", None) if pathlib_mod is not None else None
+    path_resolve = getattr(path_cls, "resolve", None) if path_cls is not None else None
+    re_mod = sys.modules.get("re")
+    re_compile = getattr(re_mod, "compile", None) if re_mod is not None else None
+    dc_mod = sys.modules.get("dataclasses")
+    dc_fn = getattr(dc_mod, "dataclass", None) if dc_mod is not None else None
+    typing_mod = sys.modules.get("typing")
+    if typing_mod is not None and getattr(typing_mod, "TYPE_CHECKING", False) is not False:
+        return None
+    tc_flag = getattr(typing_mod, "TYPE_CHECKING", False) if typing_mod is not None else False
+    proto_cls = getattr(typing_mod, "Protocol", None) if typing_mod is not None else None
+    tdict_cls = getattr(typing_mod, "TypedDict", None) if typing_mod is not None else None
+    ntup_cls = getattr(typing_mod, "NamedTuple", None) if typing_mod is not None else None
+    h.update(
+        (
+            f"Path={id(path_cls)}:{id(path_resolve)};re.compile={id(re_compile)};"
+            f"dc={id(dc_fn)};tc={bool(tc_flag)};"
+            f"tp={id(proto_cls)}:{id(tdict_cls)}:{id(ntup_cls)};"
+        ).encode("ascii")
+    )
+
+    ut_mod = sys.modules.get("unittest")
+    ut_case_mod = sys.modules.get("unittest.case")
+    abc_mod = sys.modules.get("abc")
+    enum_mod = sys.modules.get("enum")
+    for cls_cand in (
+        getattr(ut_mod, "TestCase", None) if ut_mod is not None else None,
+        getattr(ut_case_mod, "TestCase", None) if ut_case_mod is not None else None,
+        getattr(abc_mod, "ABC", None) if abc_mod is not None else None,
+        getattr(enum_mod, "Enum", None) if enum_mod is not None else None,
+        getattr(enum_mod, "StrEnum", None) if enum_mod is not None else None,
+        getattr(enum_mod, "IntEnum", None) if enum_mod is not None else None,
+    ):
+        _digest_class_surface(cls_cand, h, budget, seen)
+
+    if budget[0] < 0:
+        return None
+    return h.digest()
+
+
+_DJANGO_TEST_INVARIANT_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "django.test",
+        (
+            "override_settings",
+            "TestCase",
+            "SimpleTestCase",
+            "TransactionTestCase",
+            "LiveServerTestCase",
+        ),
+    ),
+    ("django.test.utils", ("override_settings",)),
+    (
+        "django.test.testcases",
+        ("TestCase", "SimpleTestCase", "TransactionTestCase", "LiveServerTestCase"),
+    ),
+)
+
+
+def _check_django_test_invariants(
+    known: dict[str, bytes],
+    tracer: _WorkerTracer,
+    skip_initializing: bool = False,
+) -> bool:
+    """Verify `django.test` / `utils` / `testcases` module origins, bindings, and class dicts."""
+    for mod_name, attrs in _DJANGO_TEST_INVARIANT_SPECS:
+        mod_obj = sys.modules.get(mod_name)
+        if mod_obj is None:
+            if mod_name in known:
+                return False
+            continue
+        if not _is_module_object(mod_obj):
+            return False
+        m_dict = object.__getattribute__(mod_obj, "__dict__")
+        if not isinstance(m_dict, dict):
+            return False
+        if _is_mod_initializing(m_dict):
+            if skip_initializing:
+                continue
+            return False
+        m_file = m_dict.get("__file__")
+        if not isinstance(m_file, str) or not m_file:
+            return False
+        abs_p = os.path.abspath(m_file)
+        norm_p = abs_p.lower() if sys.platform == "win32" else abs_p
+        if not norm_p.startswith(tracer.site_packages_prefixes):
+            return False
+        h = hashlib.blake2b(digest_size=16)
+        budget = [16384]
+        seen: set[int] = set()
+        h.update(f"m={id(mod_obj)};".encode("ascii"))
+        for attr in attrs:
+            try:
+                val = getattr(mod_obj, attr, None)
+            except Exception:
+                return False
+            vmod = getattr(val, "__module__", "") or ""
+            if val is None or not vmod.startswith("django."):
+                return False
+            h.update(f"{attr}={id(val)};".encode("ascii"))
+            if attr != "override_settings":
+                if not issubclass(type(val), type):
+                    return False
+                for base in val.__mro__:
+                    if base is object:
+                        continue
+                    bdict = type.__getattribute__(base, "__dict__")
+                    if bdict.get("__test__", True) is not True or "pytestmark" in bdict:
+                        return False
+                _digest_class_surface(val, h, budget, seen)
+        if budget[0] < 0:
+            return False
+        dig = h.digest()
+        prev = known.get(mod_name)
+        if prev is None:
+            known[mod_name] = dig
+        elif prev != dig:
+            return False
+    return True
+
+
+def _maybe_snapshot_django_test_on_import(tracer: _WorkerTracer) -> None:
+    """Capture clean `django.test*` invariants immediately on first import before caller runs."""
+    if tracer.django_test_tampered:
+        return
+    need_check = False
+    for mod_name, _ in _DJANGO_TEST_INVARIANT_SPECS:
+        if mod_name in tracer.known_django_test_invariants:
+            continue
+        mod_obj = sys.modules.get(mod_name)
+        if mod_obj is None:
+            continue
+        if not _is_module_object(mod_obj):
+            tracer.django_test_tampered = True
+            return
+        m_dict = object.__getattribute__(mod_obj, "__dict__")
+        if isinstance(m_dict, dict) and _is_mod_initializing(m_dict):
+            continue
+        need_check = True
+    if need_check and not _check_django_test_invariants(
+        tracer.known_django_test_invariants, tracer, skip_initializing=True
+    ):
+        tracer.django_test_tampered = True
+
+
+def _has_tampered_import_state(
+    bootstrap_sys_modules: dict[str, int],
+    bootstrap_sys_path: frozenset[str],
+    tracer: _WorkerTracer,
+) -> bool:
+    """Return True if `sys.modules` or `sys.path` has been tampered with outside clean imports."""
+    if type(sys.path) is not list:
+        return True
+    root_exact = (
+        tracer.root_lower.rstrip("\\/")
+        if sys.platform == "win32"
+        else tracer.root_str.rstrip("\\/")
+    )
+    for entry in list.__iter__(sys.path):
+        if not isinstance(entry, str):
+            return True
+        abs_e = os.path.abspath(entry) if entry else os.path.abspath(os.getcwd())
+        norm_e = abs_e.lower() if sys.platform == "win32" else abs_e
+        if norm_e in bootstrap_sys_path or norm_e == root_exact:
+            continue
+        rel_e = _normalize_repo_rel(abs_e, tracer.root_str, tracer.root_lower)
+        if rel_e is None:
+            return True
+        try:
+            st = _ORIG_OS_STAT(abs_e)
+            if not _stat_mod.S_ISDIR(st.st_mode):
+                return True
+        except OSError:
+            return True
+
+    for mname, orig_id in bootstrap_sys_modules.items():
+        cur_mod = sys.modules.get(mname)
+        if cur_mod is not None and id(cur_mod) != orig_id:
+            return True
+
+    for mname, mod in list(sys.modules.items()):
+        if mod is None or mname in bootstrap_sys_modules:
+            continue
+        if not _is_module_object(mod):
+            return True
+        mod_dict = object.__getattribute__(mod, "__dict__")
+        spec = mod_dict.get("__spec__") if isinstance(mod_dict, dict) else None
+        if spec is None:
+            return True
+        if (
+            getattr(spec, "origin", None) is None
+            and getattr(spec, "submodule_search_locations", None) is None
+            and getattr(spec, "loader", None) is None
+        ):
+            return True
+        if (
+            getattr(spec, "origin", None) is None
+            and getattr(spec, "submodule_search_locations", None) is None
+        ):
+            return True
+
+    return False
 
 
 def _is_user_state_module(mod_name: str) -> bool:
-    if not mod_name or mod_name.startswith("_"):
+    if not mod_name:
         return False
-    return not mod_name.startswith(_NON_USER_STATE_MOD_PREFIXES)
+    mod = sys.modules.get(mod_name)
+    if _is_module_object(mod):
+        m_dict = object.__getattribute__(mod, "__dict__")
+        m_file = m_dict.get("__file__") if isinstance(m_dict, dict) else None
+        if isinstance(m_file, str) and m_file and _KNOWN_TRACER is not None:
+            return _KNOWN_TRACER._is_user_code_file(m_file)
+    if mod_name.startswith("_") and not mod_name.startswith("__"):
+        # C-extension / private builtin modules without `__file__` (e.g. `_io`, `_sre`, `_abc`).
+        return False
+    return not any(
+        mod_name == root or mod_name.startswith(f"{root}.")
+        for root in _NON_USER_STATE_MOD_ROOTS
+    )
+
+
+def _digest_module_user_dict(mod_dict: dict[Any, Any]) -> bytes:
+    """Digest non-dunder, non-module user state entries in a module `__dict__`."""
+    h = hashlib.blake2b(digest_size=16)
+    budget = [8192]
+    seen: set[int] = set()
+    for k in sorted(k for k in dict.keys(mod_dict) if isinstance(k, str) and not k.startswith("__")):
+        val = mod_dict[k]
+        if _is_module_object(val):
+            continue
+        h.update(k.encode("utf-8", errors="ignore"))
+        h.update(b"=")
+        h.update(_digest_state_value(val, 3, budget, seen))
+        h.update(b";")
+    if budget[0] < 0:
+        return os.urandom(16)
+    return h.digest()
 
 
 def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int]) -> bytes:
     """Compute a safe, proxy-proof structural digest using C-level `type()` checks only."""
     if budget[0] <= 0:
+        budget[0] = -1
         return b"B"
     budget[0] -= 1
     vt = type(val)
@@ -2706,13 +3658,28 @@ def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int])
     if vt is bytes:
         return hashlib.blake2b(b"Y:" + val, digest_size=12).digest()
     if vt is bytearray:
-        return hashlib.blake2b(b"BA:" + bytes(val), digest_size=12).digest()
+        return hashlib.blake2b(b"BYTEARRAY:" + bytes(val), digest_size=12).digest()
+    if vt.__module__ == "array" and vt.__name__ == "array":
+        return hashlib.blake2b(
+            f"ARR:{val.typecode}:".encode("ascii") + val.tobytes(),
+            digest_size=12,
+        ).digest()
     if depth <= 0:
         return f"L:{vt.__qualname__}:{id(val)}".encode("utf-8", errors="ignore")
 
     vid = id(val)
     if vid in seen:
         return b"C"
+
+    if vt is types.SimpleNamespace:
+        seen.add(vid)
+        h = hashlib.blake2b(digest_size=12)
+        h.update(b"SNS:")
+        ns_dict = object.__getattribute__(val, "__dict__")
+        if type(ns_dict) is dict:
+            h.update(_digest_state_value(ns_dict, depth - 1, budget, seen))
+        seen.discard(vid)
+        return h.digest()
 
     if vt is list or vt is tuple or vt is collections.deque or (issubclass(vt, list) and _is_user_state_module(getattr(vt, "__module__", "") or "")):
         seen.add(vid)
@@ -2878,30 +3845,45 @@ def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int])
 
 
 def _snapshot_collection_hook_state(
-    targets_and_fns: tuple[list[Any], list[Any]], py_config: Any, session: Any
-) -> bytes:
-    """Compute a structural state digest across non-core collection hooks, defaults, closures, stash, and session."""
+    targets_and_fns: tuple[list[tuple[Any, frozenset[str] | None]], list[Any]], session: Any
+) -> bytes | None:
+    """Compute a structural state digest across non-core collection hooks, defaults, closures, and session."""
     targets, hook_fns = targets_and_fns
     h = hashlib.blake2b(digest_size=16)
-    budget = [4096]
+    budget = [32768]
     seen: set[int] = set()
-    for t in targets:
+    for t, allowed_keys in targets:
         h.update(b"\0T:")
-        try:
-            t_dict = object.__getattribute__(t, "__dict__")
-        except AttributeError:
-            t_dict = None
+        if type(t) is dict:
+            t_dict: Any = t
+        else:
+            try:
+                t_dict = object.__getattribute__(t, "__dict__")
+            except AttributeError:
+                t_dict = None
         if type(t_dict) is dict:
-            for k in sorted(k for k in t_dict.keys() if isinstance(k, str) and not k.startswith("__")):
-                h.update(k.encode("utf-8", errors="ignore"))
-                h.update(b"=")
-                h.update(_digest_state_value(t_dict[k], 4, budget, seen))
-                h.update(b"\n")
+            if allowed_keys is None:
+                for k in sorted(
+                    k for k in t_dict.keys() if isinstance(k, str) and not k.startswith("__")
+                ):
+                    h.update(k.encode("utf-8", errors="ignore"))
+                    h.update(b"=")
+                    h.update(_digest_state_value(t_dict[k], 4, budget, seen))
+                    h.update(b"\n")
+            else:
+                for k in sorted(allowed_keys):
+                    if not isinstance(k, str) or k.startswith("__"):
+                        continue
+                    h.update(k.encode("utf-8", errors="ignore"))
+                    if k in t_dict:
+                        h.update(b"=")
+                        h.update(_digest_state_value(t_dict[k], 4, budget, seen))
+                        h.update(b"\n")
+                    else:
+                        h.update(b"=\0ABSENT\n")
     for fn in hook_fns:
         h.update(b"\0HFN:")
         h.update(_digest_state_value(fn, 4, budget, seen))
-        # Always inspect defaults/kwdefaults/closure/dict directly on registered hook functions
-        # even if their defining module name starts with an underscore or special prefix.
         defaults = getattr(fn, "__defaults__", None)
         if defaults is not None:
             h.update(b"|DEF=")
@@ -2925,32 +3907,6 @@ def _snapshot_collection_hook_state(
         if type(fdict) is dict and fdict:
             h.update(b"|FD=")
             h.update(_digest_state_value(fdict, 4, budget, seen))
-    # Also detect any user-added attributes on `builtins` or `sys`.
-    extra_builtins = sorted(k for k in builtins.__dict__.keys() if k not in _INITIAL_BUILTINS_KEYS)
-    if extra_builtins:
-        h.update(b"\0BI:")
-        for k in extra_builtins:
-            h.update(k.encode("utf-8", errors="ignore"))
-            h.update(b"=")
-            h.update(_digest_state_value(builtins.__dict__[k], 3, budget, seen))
-            h.update(b";")
-    extra_sys = sorted(k for k in sys.__dict__.keys() if k not in _INITIAL_SYS_KEYS)
-    if extra_sys:
-        h.update(b"\0SYS:")
-        for k in extra_sys:
-            h.update(k.encode("utf-8", errors="ignore"))
-            h.update(b"=")
-            h.update(_digest_state_value(sys.__dict__[k], 3, budget, seen))
-            h.update(b";")
-    stash = getattr(py_config, "stash", None)
-    if stash is not None:
-        try:
-            storage = object.__getattribute__(stash, "_storage")
-        except AttributeError:
-            storage = None
-        if type(storage) is dict:
-            h.update(b"\0STASH:")
-            h.update(_digest_state_value(storage, 3, budget, seen))
     try:
         sess_dict = object.__getattribute__(session, "__dict__")
     except AttributeError:
@@ -2966,6 +3922,89 @@ def _snapshot_collection_hook_state(
             h.update(b"=")
             h.update(_digest_state_value(sess_dict[k], 3, budget, seen))
             h.update(b"\n")
+    if budget[0] < 0:
+        return None
+    return h.digest()
+
+
+def _collect_core_stash_key_ids(tracer: _WorkerTracer) -> set[int]:
+    """Collect object IDs of `StashKey` instances owned by core pytest / pytest-django modules."""
+    stash_mod = sys.modules.get("_pytest.stash")
+    stash_key_cls = getattr(stash_mod, "StashKey", None) if stash_mod is not None else None
+    if stash_key_cls is None:
+        return set()
+    ids: set[int] = set()
+    for mname, mod in list(sys.modules.items()):
+        if not _is_module_object(mod):
+            continue
+        is_core = mname == "pytest" or mname.startswith(
+            ("_pytest.", "pytest.", "pluggy.", "pytest_django.")
+        )
+        if not is_core:
+            continue
+        m_dict = object.__getattribute__(mod, "__dict__")
+        if not isinstance(m_dict, dict):
+            continue
+        m_file = m_dict.get("__file__")
+        if isinstance(m_file, str) and m_file:
+            abs_p = os.path.abspath(m_file)
+            norm = abs_p.lower() if sys.platform == "win32" else abs_p
+            info = _site_package_top_name_and_prefix(norm, tracer.site_packages_prefixes)
+            if info is None or info[0] not in _TRUSTED_CORE_COLLECTION_PKGS:
+                continue
+        for val in dict.values(m_dict):
+            if type(val) is stash_key_cls:
+                ids.add(id(val))
+    return ids
+
+
+def _snapshot_config_stash(py_config: Any) -> bytes | None:
+    """Digest full `py_config.stash._storage` before/after collection."""
+    h = hashlib.blake2b(digest_size=16)
+    budget = [16384]
+    stash = getattr(py_config, "stash", None)
+    if stash is not None:
+        try:
+            storage = object.__getattribute__(stash, "_storage")
+        except AttributeError:
+            storage = None
+        if type(storage) is dict:
+            h.update(_digest_state_value(storage, 3, budget, set()))
+    if budget[0] < 0:
+        return None
+    return h.digest()
+
+
+def _snapshot_user_config_stash(py_config: Any, tracer: _WorkerTracer) -> bytes | None:
+    """Digest non-core `py_config.stash._storage` entries across both test execution and collection."""
+    h = hashlib.blake2b(digest_size=16)
+    budget = [16384]
+    seen: set[int] = set()
+    stash = getattr(py_config, "stash", None)
+    if stash is not None:
+        try:
+            storage = object.__getattribute__(stash, "_storage")
+        except AttributeError:
+            storage = None
+        if type(storage) is dict and storage:
+            core_ids = _collect_core_stash_key_ids(tracer)
+            pairs = []
+            for k, v in dict.items(storage):
+                if id(k) in core_ids:
+                    continue
+                pairs.append(
+                    (
+                        _digest_state_value(k, 2, budget, seen),
+                        _digest_state_value(v, 3, budget, seen),
+                    )
+                )
+            for kd, vd in sorted(pairs):
+                h.update(b";")
+                h.update(kd)
+                h.update(b"=")
+                h.update(vd)
+    if budget[0] < 0:
+        return None
     return h.digest()
 
 
@@ -3365,7 +4404,8 @@ def _invalidate_changed_modules(
     changed_paths: list[str],
     project_root: Path,
     session: Any,
-    module_collect_deps: dict[str, _CollectCapture] | None = None,
+    tracer: _WorkerTracer | None = None,
+    bootstrap_sys_modules: dict[str, int] | None = None,
 ) -> None:
     """Purge modified or deleted test modules from sys.modules and pytest caches."""
     if not changed_paths:
@@ -3386,16 +4426,28 @@ def _invalidate_changed_modules(
         if resolved in normalized_targets:
             to_delete.append(mod_name)
     for mod_name in to_delete:
-        sys.modules.pop(mod_name, None)
+        popped = sys.modules.pop(mod_name, None)
+        if popped is not None and tracer is not None:
+            tracer.ext_mod_init_keys.pop(id(popped), None)
+            tracer.tainted_ext_mod_ids.discard(id(popped))
+        if bootstrap_sys_modules is not None:
+            bootstrap_sys_modules.pop(mod_name, None)
 
-    if module_collect_deps:
-        for key in list(module_collect_deps.keys()):
-            try:
-                resolved = str(Path(key).resolve()).lower()
-            except OSError:
-                resolved = key.lower()
-            if resolved in normalized_targets:
-                module_collect_deps.pop(key, None)
+    if tracer is not None:
+        tracer.any_repo_mod_mutated = False
+        for mapping in (
+            tracer.module_collect_deps,
+            tracer.repo_mod_init_keys,
+            tracer.repo_mod_objs,
+            tracer.repo_mod_init_digests,
+        ):
+            for key in list(mapping.keys()):
+                try:
+                    resolved = str(Path(key).resolve()).lower()
+                except OSError:
+                    resolved = key.lower()
+                if resolved in normalized_targets:
+                    mapping.pop(key, None)
 
     if hasattr(session, "_collection_cache"):
         session._collection_cache.clear()
@@ -3563,8 +4615,13 @@ def main() -> int:
         pytest_args.extend(["-m", initial_markers])
     pytest_args.extend(extra_pytest_args)
 
-    if conftest_seed_dir and Path(conftest_seed_dir).exists():
-        pytest_args.append(str(conftest_seed_dir))
+    resolved_seed_dir: Path | None = (
+        Path(conftest_seed_dir).resolve()
+        if conftest_seed_dir and Path(conftest_seed_dir).exists()
+        else None
+    )
+    if resolved_seed_dir is not None:
+        pytest_args.append(str(resolved_seed_dir))
 
     devnull_out = io.StringIO()
     tracer.install_collect_hooks()
@@ -3576,28 +4633,22 @@ def main() -> int:
             py_config._do_configure()
             session = Session.from_config(py_config)
             py_config.hook.pytest_sessionstart(session=session)
-            if conftest_seed_dir and Path(conftest_seed_dir).exists():
+            if resolved_seed_dir is not None:
                 with contextlib.suppress(Exception):
-                    py_config.pluginmanager._getconftestmodules(Path(conftest_seed_dir))
+                    py_config.pluginmanager._getconftestmodules(resolved_seed_dir)
     finally:
         tracer.in_bootstrap = False
         bootstrap_cap = tracer.end_collect() or _CollectCapture()
         tracer.pause()
 
-    worker_plugin.bind_pluginmanager(py_config.pluginmanager)
-    tracer.register_plugins_from_pluginmanager(py_config.pluginmanager, bootstrap_cap)
-    tracer.snapshot_post_bootstrap_env()
-
-    # Record every registered in-repo pytest plugin/conftest module (including defining modules of
-    # plugin instances) into `bootstrap_cap` so dynamic plugins are still verified.
-    for plugin in py_config.pluginmanager.get_plugins():
+    def _merge_plugin_into_bootstrap_cap(plugin: Any) -> None:
         p_mod = plugin if _is_module_object(plugin) else sys.modules.get(type(plugin).__module__)
         if not _is_module_object(p_mod):
-            continue
+            return
         p_dict = object.__getattribute__(p_mod, "__dict__")
         p_file = p_dict.get("__file__") if isinstance(p_dict, dict) else None
         if not isinstance(p_file, str) or not p_file:
-            continue
+            return
         p_rel = _normalize_repo_rel(p_file, tracer.root_str, tracer.root_lower)
         if p_rel is not None and p_rel.endswith(".py"):
             bootstrap_cap.opened_py_files.add(p_rel)
@@ -3607,12 +4658,123 @@ def main() -> int:
         if p_dep is not None:
             bootstrap_cap.merge_from(p_dep)
 
+    tracer.register_plugins_from_pluginmanager(py_config.pluginmanager, bootstrap_cap)
+    tracer.snapshot_post_bootstrap_env()
+
+    # Record every registered in-repo pytest plugin/conftest module (including defining modules of
+    # plugin instances) into `bootstrap_cap` so dynamic plugins are still verified.
+    for plugin in py_config.pluginmanager.get_plugins():
+        _merge_plugin_into_bootstrap_cap(plugin)
+
+    # Ensure all repo and external modules in `sys.modules` after bootstrap have post-bootstrap
+    # baseline keys/digests (after `django.setup()` and any bootstrap package initialization).
+    for boot_mod in list(sys.modules.values()):
+        if _is_module_object(boot_mod):
+            bm_dict = object.__getattribute__(boot_mod, "__dict__")
+            if isinstance(bm_dict, dict) and not _is_mod_initializing(bm_dict):
+                bm_file = bm_dict.get("__file__")
+                bm_rel = (
+                    _normalize_repo_rel(bm_file, tracer.root_str, tracer.root_lower)
+                    if isinstance(bm_file, str) and bm_file
+                    else None
+                )
+                if bm_rel is not None and bm_rel.endswith(".py"):
+                    bm_abs = os.path.abspath(bm_file)
+                    bm_key = bm_abs.lower() if sys.platform == "win32" else bm_abs
+                    tracer.repo_mod_objs[bm_key] = boot_mod
+                    tracer.repo_mod_init_keys[bm_key] = _non_submod_module_keys(bm_dict)
+                    tracer.repo_mod_init_digests[bm_key] = _digest_module_user_dict(bm_dict)
+                else:
+                    tracer.ext_mod_init_keys[id(boot_mod)] = _non_submod_module_keys(bm_dict)
+
+    bootstrap_sys_modules: dict[str, int] = {
+        mname: id(mobj) for mname, mobj in list(sys.modules.items()) if mobj is not None
+    }
+    bootstrap_sys_path: frozenset[str] = frozenset(
+        (os.path.abspath(p).lower() if sys.platform == "win32" else os.path.abspath(p))
+        for p in sys.path
+        if isinstance(p, str)
+    )
+
     collection_hook_targets = _discover_collection_hook_targets(py_config, tracer, worker_plugin)
     known_conftest_count = len(getattr(py_config.pluginmanager, "_conftest_plugins", ()) or ())
     worker_has_unverified_collection_hooks = _has_unverified_collection_hooks(
         py_config, tracer, worker_plugin, pure_collection_hooks
     )
-    worker_collection_state_mutated = False
+    bootstrap_global_invariants = _snapshot_worker_global_invariants()
+    tracer.known_django_test_invariants.clear()
+    tracer.django_test_tampered = False
+    django_test_boot_ok = _check_django_test_invariants(tracer.known_django_test_invariants, tracer)
+    last_clean_hook_state = _snapshot_collection_hook_state(collection_hook_targets, session)
+    last_clean_user_stash = _snapshot_user_config_stash(py_config, tracer)
+    worker_collection_state_mutated = (
+        bootstrap_global_invariants is None
+        or not django_test_boot_ok
+        or tracer.django_test_tampered
+        or last_clean_hook_state is None
+        or last_clean_user_stash is None
+    )
+    worker_prior_test_files = 0
+    active_collect_guard: dict[str, Any] = {
+        "prev_targets": collection_hook_targets,
+        "hook_before": None,
+        "stash_before": None,
+    }
+
+    def _on_conftest_registered(plugin: Any) -> None:
+        nonlocal collection_hook_targets, known_conftest_count
+        nonlocal worker_has_unverified_collection_hooks, worker_collection_state_mutated
+        nonlocal last_clean_hook_state, last_clean_user_stash
+        _merge_plugin_into_bootstrap_cap(plugin)
+        known_conftest_count = len(
+            getattr(py_config.pluginmanager, "_conftest_plugins", ()) or ()
+        )
+        if not worker_has_unverified_collection_hooks and _has_unverified_collection_hooks(
+            py_config, tracer, worker_plugin, pure_collection_hooks
+        ):
+            worker_has_unverified_collection_hooks = True
+        if worker_collection_state_mutated or worker_has_unverified_collection_hooks:
+            collection_hook_targets = _discover_collection_hook_targets(
+                py_config, tracer, worker_plugin
+            )
+            active_collect_guard["prev_targets"] = collection_hook_targets
+            return
+        prev_before = active_collect_guard.get("hook_before")
+        if prev_before is not None:
+            cur_prev_state = _snapshot_collection_hook_state(
+                active_collect_guard["prev_targets"], session
+            )
+            cur_user_stash = _snapshot_user_config_stash(py_config, tracer)
+            if (
+                cur_prev_state is None
+                or cur_prev_state != prev_before
+                or cur_user_stash is None
+                or cur_user_stash != last_clean_user_stash
+            ):
+                worker_collection_state_mutated = True
+                return
+        collection_hook_targets = _discover_collection_hook_targets(
+            py_config, tracer, worker_plugin
+        )
+        new_hook_state = _snapshot_collection_hook_state(collection_hook_targets, session)
+        new_user_stash = _snapshot_user_config_stash(py_config, tracer)
+        new_full_stash = _snapshot_config_stash(py_config)
+        if new_hook_state is None or new_user_stash is None or new_full_stash is None:
+            worker_collection_state_mutated = True
+            return
+        last_clean_hook_state = new_hook_state
+        last_clean_user_stash = new_user_stash
+        active_collect_guard["prev_targets"] = collection_hook_targets
+        if prev_before is not None:
+            active_collect_guard["hook_before"] = new_hook_state
+            active_collect_guard["stash_before"] = new_full_stash
+
+    worker_plugin.bind_pluginmanager(
+        py_config.pluginmanager,
+        module_cls=getattr(pytest, "Module", None),
+        package_cls=getattr(pytest, "Package", None),
+        on_conftest_registered=_on_conftest_registered,
+    )
 
     keepalive_sentinel = _make_keepalive_item(session)
     module_safe_cache: dict[Path, bool] = {}
@@ -3648,7 +4810,8 @@ def main() -> int:
                     msg.get("changed_paths") or [],
                     project_root,
                     session,
-                    tracer.module_collect_deps,
+                    tracer,
+                    bootstrap_sys_modules,
                 )
                 module_safe_cache.clear()
                 chan.send({"event": "invalidated", "worker_id": worker_id})
@@ -3682,7 +4845,7 @@ def main() -> int:
 
             if changed_paths:
                 _invalidate_changed_modules(
-                    changed_paths, project_root, session, tracer.module_collect_deps
+                    changed_paths, project_root, session, tracer, bootstrap_sys_modules
                 )
                 module_safe_cache.clear()
 
@@ -3755,70 +4918,119 @@ def main() -> int:
             collect_error: str | None = None
             items: list[Any] = []
             norm_unit_paths = [p.replace("\\", "/") for p in paths]
-            per_file_collect_caps: dict[str, _CollectCapture] = {}
-            per_file_all_in_self: dict[str, bool] = {}
-            per_file_has_items: set[str] = set()
+            unit_isolated_clean = worker_prior_test_files == 0 and len(paths) == 1
 
-            for raw_p, norm_p in zip(paths, norm_unit_paths):
-                _prepare_fixturemanager_for_unit(session, py_config)
-                prev_hook_targets = collection_hook_targets
-                hook_state_before = (
-                    _snapshot_collection_hook_state(prev_hook_targets, py_config, session)
+            _prepare_fixturemanager_for_unit(session, py_config)
+            active_collect_guard["prev_targets"] = collection_hook_targets
+            active_collect_guard["hook_before"] = None
+            active_collect_guard["stash_before"] = None
+            if (
+                trace_enabled
+                and not worker_has_unverified_collection_hooks
+                and not worker_collection_state_mutated
+            ):
+                cur_glob_before = _snapshot_worker_global_invariants()
+                if (
+                    cur_glob_before is None
+                    or cur_glob_before != bootstrap_global_invariants
+                    or tracer.django_test_tampered
+                    or _has_tampered_import_state(
+                        bootstrap_sys_modules, bootstrap_sys_path, tracer
+                    )
+                    or not _check_django_test_invariants(
+                        tracer.known_django_test_invariants, tracer
+                    )
+                ):
+                    worker_collection_state_mutated = True
+                if not worker_collection_state_mutated:
+                    hook_state_before = _snapshot_collection_hook_state(
+                        active_collect_guard["prev_targets"], session
+                    )
+                    stash_before = _snapshot_config_stash(py_config)
+                    user_stash_before = _snapshot_user_config_stash(py_config, tracer)
                     if (
-                        trace_enabled
-                        and not worker_has_unverified_collection_hooks
-                        and not worker_collection_state_mutated
-                    )
-                    else None
-                )
-                if trace_enabled:
-                    tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)
-                    tracer.begin_collect()
-                sub_items: list[Any] = []
-                try:
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        sub_items = list(session.perform_collect(args=[raw_p], genitems=True))
-                except BaseException as exc:
-                    if isinstance(exc, KeyboardInterrupt):
-                        raise
-                    collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
-                finally:
-                    file_collect_cap = tracer.end_collect() if trace_enabled else None
-                worker_plugin.check_dynamic_plugins()
-                if hook_state_before is not None and not worker_collection_state_mutated:
-                    hook_state_after = _snapshot_collection_hook_state(
-                        prev_hook_targets, py_config, session
-                    )
-                    if hook_state_after != hook_state_before:
-                        worker_collection_state_mutated = True
-                cur_conftest_count = len(
-                    getattr(py_config.pluginmanager, "_conftest_plugins", ()) or ()
-                )
-                if cur_conftest_count != known_conftest_count:
-                    known_conftest_count = cur_conftest_count
-                    collection_hook_targets = _discover_collection_hook_targets(
-                        py_config, tracer, worker_plugin
-                    )
-                    if not worker_has_unverified_collection_hooks and _has_unverified_collection_hooks(
-                        py_config, tracer, worker_plugin, pure_collection_hooks
+                        hook_state_before is None
+                        or stash_before is None
+                        or user_stash_before is None
+                        or hook_state_before != last_clean_hook_state
+                        or user_stash_before != last_clean_user_stash
                     ):
-                        worker_has_unverified_collection_hooks = True
-                if file_collect_cap is not None:
-                    per_file_collect_caps[norm_p] = file_collect_cap
-                if collect_error or worker_plugin.collection_errors:
-                    break
-                all_in_self = True
-                for it in sub_items:
-                    rel = _normalize_repo_rel(
-                        getattr(it, "path", None), tracer.root_str, tracer.root_lower
+                        worker_collection_state_mutated = True
+                    else:
+                        active_collect_guard["hook_before"] = hook_state_before
+                        active_collect_guard["stash_before"] = stash_before
+
+            if trace_enabled:
+                tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)
+                tracer.begin_collect()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    items = list(session.perform_collect(args=paths, genitems=True))
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+            finally:
+                collect_cap = tracer.end_collect() if trace_enabled else None
+                worker_prior_test_files += len(paths)
+
+            worker_plugin.check_dynamic_plugins()
+            guard_hook_before = active_collect_guard.get("hook_before")
+            guard_stash_before = active_collect_guard.get("stash_before")
+            if guard_hook_before is not None and not worker_collection_state_mutated:
+                cur_glob_after = _snapshot_worker_global_invariants()
+                if (
+                    cur_glob_after is None
+                    or cur_glob_after != bootstrap_global_invariants
+                    or tracer.django_test_tampered
+                    or _has_tampered_import_state(
+                        bootstrap_sys_modules, bootstrap_sys_path, tracer
                     )
-                    if rel is None:
-                        rel = it.nodeid.split("::", 1)[0].replace("\\", "/")
-                    if rel != norm_p:
-                        all_in_self = False
-                    per_file_has_items.add(rel)
-                per_file_all_in_self[norm_p] = all_in_self
-                items.extend(sub_items)
+                    or not _check_django_test_invariants(
+                        tracer.known_django_test_invariants, tracer
+                    )
+                ):
+                    worker_collection_state_mutated = True
+                if not worker_collection_state_mutated:
+                    hook_state_after = _snapshot_collection_hook_state(
+                        active_collect_guard["prev_targets"], session
+                    )
+                    stash_after = _snapshot_config_stash(py_config)
+                    user_stash_after = _snapshot_user_config_stash(py_config, tracer)
+                    if (
+                        hook_state_after is None
+                        or stash_after is None
+                        or user_stash_after is None
+                        or hook_state_after != guard_hook_before
+                        or stash_after != guard_stash_before
+                        or user_stash_after != last_clean_user_stash
+                    ):
+                        worker_collection_state_mutated = True
+
+            active_collect_guard["hook_before"] = None
+            active_collect_guard["stash_before"] = None
+            cur_conftest_count = len(
+                getattr(py_config.pluginmanager, "_conftest_plugins", ()) or ()
+            )
+            if cur_conftest_count != known_conftest_count:
+                known_conftest_count = cur_conftest_count
+                collection_hook_targets = _discover_collection_hook_targets(
+                    py_config, tracer, worker_plugin
+                )
+                if not worker_has_unverified_collection_hooks and _has_unverified_collection_hooks(
+                    py_config, tracer, worker_plugin, pure_collection_hooks
+                ):
+                    worker_has_unverified_collection_hooks = True
+                if not worker_collection_state_mutated and not worker_has_unverified_collection_hooks:
+                    next_hook_state = _snapshot_collection_hook_state(
+                        collection_hook_targets, session
+                    )
+                    next_user_stash = _snapshot_user_config_stash(py_config, tracer)
+                    if next_hook_state is None or next_user_stash is None:
+                        worker_collection_state_mutated = True
+                    else:
+                        last_clean_hook_state = next_hook_state
+                        last_clean_user_stash = next_user_stash
 
             session.items = items
             collect_ms = round((_ORIG_PERF_COUNTER() - t_col0) * 1000.0, 3)
@@ -3836,6 +5048,19 @@ def main() -> int:
                 )
                 continue
 
+            norm_unit_path_set = set(norm_unit_paths)
+            all_items_in_unit = True
+            unfiltered_files: set[str] = set()
+            for it in items:
+                rel = _normalize_repo_rel(
+                    getattr(it, "path", None), tracer.root_str, tracer.root_lower
+                )
+                if rel is None:
+                    rel = it.nodeid.split("::", 1)[0].replace("\\", "/")
+                if rel not in norm_unit_path_set:
+                    all_items_in_unit = False
+                unfiltered_files.add(rel)
+
             empty_files_payload: list[dict[str, Any]] = []
             if (
                 trace_enabled
@@ -3845,18 +5070,18 @@ def main() -> int:
                 and not worker_has_unverified_collection_hooks
                 and not worker_collection_state_mutated
                 and not bootstrap_cap.tainted
+                and not (collect_cap is not None and collect_cap.tainted)
+                and not worker_plugin.any_non_module_collect_skipped
                 and explicit_nodeids is None
                 and shard_index == 0
+                and all_items_in_unit
             ):
                 for norm_p in norm_unit_paths:
                     if (
-                        norm_p in per_file_has_items
+                        norm_p in unfiltered_files
                         or norm_p in worker_plugin.skipped_files
-                        or not per_file_all_in_self.get(norm_p, False)
+                        or norm_p not in worker_plugin.collected_modules
                     ):
-                        continue
-                    p_col_cap = per_file_collect_caps.get(norm_p)
-                    if p_col_cap is not None and p_col_cap.tainted:
                         continue
                     fcap = worker_plugin.file_collect_caps.get(norm_p)
                     abs_norm_p = os.path.abspath(str(project_root / norm_p))
@@ -3870,21 +5095,23 @@ def main() -> int:
                         "file_path": norm_p,
                         "deselected": worker_plugin.deselected_by_file.get(norm_p, 0),
                     }
+                    if unit_isolated_clean:
+                        entry["isolated_clean_worker"] = True
                     merged_envs = (
                         bootstrap_cap.env_vars_read
-                        | (p_col_cap.env_vars_read if p_col_cap is not None else set())
+                        | (collect_cap.env_vars_read if collect_cap is not None else set())
                         | (fcap.env_vars_read if fcap is not None else set())
                         | (cached_mod_dep.env_vars_read if cached_mod_dep is not None else set())
                     )
                     merged_assets = (
                         bootstrap_cap.read_assets
-                        | (p_col_cap.read_assets if p_col_cap is not None else set())
+                        | (collect_cap.read_assets if collect_cap is not None else set())
                         | (fcap.read_assets if fcap is not None else set())
                         | (cached_mod_dep.read_assets if cached_mod_dep is not None else set())
                     )
                     merged_py = (
                         bootstrap_cap.opened_py_files
-                        | (p_col_cap.opened_py_files if p_col_cap is not None else set())
+                        | (collect_cap.opened_py_files if collect_cap is not None else set())
                         | (fcap.opened_py_files if fcap is not None else set())
                         | (
                             cached_mod_dep.opened_py_files
@@ -3972,6 +5199,7 @@ def main() -> int:
             total_items = len(items)
             unit_failures = 0
             capture_disabled = getattr(py_config.option, "capture", None) == "no"
+            pre_exec_mod_names = set(sys.modules.keys())
             try:
                 for idx, item in enumerate(items):
                     chan.send(
@@ -4028,6 +5256,21 @@ def main() -> int:
                 # fixture-teardown paths are measured, while keeping session fixtures warm.
                 with contextlib.suppress(Exception):
                     session._setupstate.teardown_exact(keepalive_sentinel)
+                for added_name in set(sys.modules.keys()) - pre_exec_mod_names:
+                    added_mod = sys.modules.get(added_name)
+                    if _is_module_object(added_mod):
+                        ad_dict = object.__getattribute__(added_mod, "__dict__")
+                        ad_file = ad_dict.get("__file__") if isinstance(ad_dict, dict) else None
+                        if isinstance(ad_file, str) and ad_file:
+                            ad_rel = _normalize_repo_rel(
+                                ad_file, tracer.root_str, tracer.root_lower
+                            )
+                            if ad_rel is not None and ad_rel.endswith(".py"):
+                                ad_abs = os.path.abspath(ad_file)
+                                ad_key = ad_abs.lower() if sys.platform == "win32" else ad_abs
+                                tracer.module_collect_deps.setdefault(
+                                    ad_key, _CollectCapture()
+                                ).tainted = True
                 # Keep cold-run worker coverage running continuously until worker shutdown so
                 # we avoid hundreds of redundant SQLite shard saves and sys.monitoring resets.
                 if active_cov is not None and cov_running and not continuous_cold_cov:

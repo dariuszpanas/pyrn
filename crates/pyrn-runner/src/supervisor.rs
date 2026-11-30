@@ -1291,8 +1291,10 @@ pub async fn execute_on_pool(
                         collection_env_vars: Vec::new(),
                         collection_read_assets: Vec::new(),
                         collection_py_files: Vec::new(),
+                        isolated_clean_worker: item.isolated_clean_worker,
                     });
             entry.deselected = entry.deselected.max(item.deselected);
+            entry.isolated_clean_worker &= item.isolated_clean_worker;
             for v in item.collection_env_vars {
                 if !entry.collection_env_vars.contains(&v) {
                     entry.collection_env_vars.push(v);

@@ -491,6 +491,17 @@ impl DependencyGraph {
             let current_mod = path_to_module.get(rel).map(String::as_str).unwrap_or("");
             let is_pkg_init = rel.ends_with("/__init__.py") || rel == "__init__.py";
 
+            for init_path in package_init_ancestors(rel, &py_files) {
+                add_edge(
+                    &mut forward_deps,
+                    rel,
+                    &init_path,
+                    EdgeKind::PackageInit,
+                    SymbolFilter::PreambleOnly,
+                    None,
+                );
+            }
+
             // 5a. Static & lazy Python imports (with exact symbol filters!)
             for imp in &parsed.imports {
                 if is_cf
@@ -1664,6 +1675,182 @@ impl DependencyGraph {
     }
 }
 
+fn is_allowlisted_pure_external_module(mod_name: &str) -> bool {
+    crate::parser::is_pure_stdlib_module(mod_name)
+        || mod_name == "pytest"
+        || matches!(
+            mod_name,
+            "django.test" | "django.test.utils" | "django.test.testcases" | "django.conf"
+        )
+}
+
+impl DependencyGraph {
+    /// Return `true` iff `start_file`, all of its ancestor package `__init__.py` files, and its
+    /// entire transitive top-level runtime import closure have a provably static import/collection
+    /// surface (every import either resolves to a pure static in-repo module/symbol or is an
+    /// allowlisted pure stdlib/pytest/django module).
+    #[must_use]
+    pub(crate) fn has_pure_static_import_closure(&self, start_file: &str) -> bool {
+        let Some(start_parsed) = self.py_files.get(start_file) else {
+            return false;
+        };
+        if start_parsed.parse_fallback
+            || !start_parsed.has_pure_static_collection_surface
+            || !start_parsed.module_taint_reasons.is_empty()
+        {
+            return false;
+        }
+
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        visited.insert(start_file.to_owned());
+        queue.push_back(start_file.to_owned());
+        for init_path in package_init_ancestors(start_file, &self.py_files) {
+            if visited.insert(init_path.clone()) {
+                queue.push_back(init_path);
+            }
+        }
+
+        while let Some(cur) = queue.pop_front() {
+            let Some(cur_parsed) = self.py_files.get(&cur) else {
+                return false;
+            };
+            if cur != start_file
+                && (cur_parsed.parse_fallback
+                    || !cur_parsed.has_pure_static_import_surface
+                    || cur_parsed.uses_collection_frame_introspection
+                    || !cur_parsed.module_taint_reasons.is_empty())
+            {
+                return false;
+            }
+            for init_path in package_init_ancestors(&cur, &self.py_files) {
+                if visited.insert(init_path.clone()) {
+                    queue.push_back(init_path);
+                }
+            }
+
+            let current_mod = self
+                .path_to_module
+                .get(&cur)
+                .map(String::as_str)
+                .unwrap_or("");
+            let is_pkg_init = cur.ends_with("/__init__.py") || cur == "__init__.py";
+            let cur_dir = parent_dir(&cur);
+            let unpackaged_dir = !cur_dir.is_empty()
+                && !self
+                    .py_files
+                    .contains_key(&format!("{cur_dir}/__init__.py"));
+            let has_local_prepend_shadow = |dotted: &str| -> bool {
+                if !unpackaged_dir {
+                    return false;
+                }
+                let top_seg = dotted.split('.').next().unwrap_or(dotted);
+                self.py_files
+                    .contains_key(&format!("{cur_dir}/{top_seg}.py"))
+                    || self
+                        .py_files
+                        .contains_key(&format!("{cur_dir}/{top_seg}/__init__.py"))
+            };
+            for imp in &cur_parsed.top_level_runtime_imports {
+                if imp.level > 0 {
+                    let Some(base) = resolve_relative_module(
+                        current_mod,
+                        is_pkg_init,
+                        imp.level,
+                        imp.module.as_deref(),
+                    ) else {
+                        return false;
+                    };
+                    for name in &imp.names {
+                        let sub_cand = format!("{base}.{name}");
+                        if let Some(sub_path) = self.module_to_path.get(&sub_cand) {
+                            if visited.insert(sub_path.clone()) {
+                                queue.push_back(sub_path.clone());
+                            }
+                            if let Some(bp) = self.module_to_path.get(&base)
+                                && visited.insert(bp.clone())
+                            {
+                                queue.push_back(bp.clone());
+                            }
+                        } else if let Some(bp) = self.module_to_path.get(&base) {
+                            if !self
+                                .py_files
+                                .get(bp)
+                                .is_some_and(|p| p.top_level_runtime_bound_names.contains(name))
+                            {
+                                return false;
+                            }
+                            if visited.insert(bp.clone()) {
+                                queue.push_back(bp.clone());
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                } else if let Some(ref base) = imp.module {
+                    if has_local_prepend_shadow(base) {
+                        return false;
+                    }
+                    let has_repo_target =
+                        resolve_dotted_module_or_prefix(base, &self.module_to_path).is_some()
+                            || imp
+                                .names
+                                .iter()
+                                .any(|n| self.module_to_path.contains_key(&format!("{base}.{n}")));
+                    if !has_repo_target && is_allowlisted_pure_external_module(base) {
+                        continue;
+                    }
+                    for name in &imp.names {
+                        let sub_cand = format!("{base}.{name}");
+                        if let Some(sub_path) = self.module_to_path.get(&sub_cand) {
+                            if visited.insert(sub_path.clone()) {
+                                queue.push_back(sub_path.clone());
+                            }
+                            if let Some(bp) = self.module_to_path.get(base)
+                                && visited.insert(bp.clone())
+                            {
+                                queue.push_back(bp.clone());
+                            }
+                        } else if let Some(bp) = self.module_to_path.get(base) {
+                            if !self
+                                .py_files
+                                .get(bp)
+                                .is_some_and(|p| p.top_level_runtime_bound_names.contains(name))
+                            {
+                                return false;
+                            }
+                            if visited.insert(bp.clone()) {
+                                queue.push_back(bp.clone());
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                } else {
+                    for mod_name in &imp.names {
+                        if has_local_prepend_shadow(mod_name) {
+                            return false;
+                        }
+                        if let Some(target) = self.module_to_path.get(mod_name) {
+                            if visited.insert(target.clone()) {
+                                queue.push_back(target.clone());
+                            }
+                        } else if resolve_dotted_module_or_prefix(mod_name, &self.module_to_path)
+                            .is_none()
+                            && is_allowlisted_pure_external_module(mod_name)
+                        {
+                            continue;
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 fn detect_source_roots(
     project: &PyrnConfig,
     py_files: &BTreeMap<String, ParsedPyFile>,
@@ -1875,6 +2062,9 @@ fn package_init_ancestors(target: &str, py_files: &BTreeMap<String, ParsedPyFile
             out.push(candidate);
         }
         cur = parent_dir(&cur);
+    }
+    if target != "__init__.py" && py_files.contains_key("__init__.py") {
+        out.push("__init__.py".to_owned());
     }
     out
 }
