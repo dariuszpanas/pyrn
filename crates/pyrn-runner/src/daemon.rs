@@ -127,6 +127,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
         passthrough_stdout: false,
+        stable_hash_seed: true,
         host: "127.0.0.1".to_owned(),
         port: worker_port,
         auth_token: worker_token,

@@ -219,6 +219,18 @@ impl WorkerSandbox {
         cov_sysmon: bool,
         cov_branch: bool,
     ) {
+        self.apply_env_with_options(cmd, cov_sysmon, cov_branch, false);
+    }
+
+    /// Apply isolated environment variables to a Tokio child command with optional deterministic
+    /// `PYTHONHASHSEED=0` stabilization (only when the caller did not set `PYTHONHASHSEED`).
+    pub fn apply_env_with_options(
+        &self,
+        cmd: &mut tokio::process::Command,
+        cov_sysmon: bool,
+        cov_branch: bool,
+        stable_hash_seed: bool,
+    ) {
         let explicit_cov_core = std::env::var("COVERAGE_CORE")
             .ok()
             .map(|v| v.trim().to_owned())
@@ -233,6 +245,9 @@ impl WorkerSandbox {
         cmd.env("PYTHONFAULTHANDLER", "1");
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.env("PYTHONUTF8", "1");
+        if stable_hash_seed && std::env::var_os("PYTHONHASHSEED").is_none() {
+            cmd.env("PYTHONHASHSEED", "0");
+        }
         cmd.env("PYRN_WORKER_ID", &self.worker_id);
         cmd.env("PYRN_PORT_START", self.port_start.to_string());
         cmd.env("PYRN_PORT_END", self.port_end.to_string());

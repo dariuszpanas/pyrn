@@ -608,6 +608,7 @@ pub async fn execute_unified_run_with_env(
     };
 
     let mut empty_cached_deselected = 0usize;
+    let mut skipped_empty_files: Vec<String> = Vec::new();
     if empty_cache_enabled
         && !bypass_cas_reads
         && let (Some(cas), Some(col_env)) = (cas_opt.as_mut(), collection_env_fp_opt.as_ref())
@@ -662,6 +663,7 @@ pub async fn execute_unified_run_with_env(
                     empty_cached_deselected = empty_cached_deselected.saturating_sub(probe_desel);
                     remaining.push(probe_file);
                 }
+                skipped_empty_files = skipped_empty.into_iter().map(|(f, _)| f).collect();
                 files_to_run = remaining;
             }
         }
@@ -723,7 +725,8 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.trace = true;
         }
         let emit_ndjson_after = exec_cfg.ndjson;
-        if cached_count > 0 {
+        let defer_ndjson = cached_count > 0 || !skipped_empty_files.is_empty();
+        if defer_ndjson {
             exec_cfg.ndjson = false;
         }
 
@@ -731,8 +734,44 @@ pub async fn execute_unified_run_with_env(
         let mut rep = if opts.daemon {
             execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?
         } else {
-            execute_cold_run_with_exclusions(&exec_cfg, exclude_arg).await?
+            supervisor::execute_cold_run_with_options(&exec_cfg, exclude_arg, opts.cache).await?
         };
+
+        if rep.dynamic_plugin_registered && !skipped_empty_files.is_empty() {
+            // A module registered a non-conftest pytest plugin dynamically during collection
+            // (e.g. computed `pytest_plugins`); re-execute all uncached files including any
+            // empty-cache-skipped files so the runtime plugin cannot hide sibling failures.
+            let mut fallback_files = files_to_run.clone();
+            fallback_files.extend(skipped_empty_files.iter().cloned());
+            fallback_files.sort();
+            fallback_files.dedup();
+            exec_cfg.targets = fallback_files
+                .iter()
+                .flat_map(
+                    |file| match resolved_targets.explicit_nodeids_by_file.get(file) {
+                        Some(sels) if !sels.is_empty() => sels.clone(),
+                        _ => vec![file.clone()],
+                    },
+                )
+                .collect();
+            exec_cfg.explicit_nodeids_by_file =
+                run_cfg.explicit_nodeids_by_file.as_ref().map(|map| {
+                    let run_set: BTreeSet<&str> =
+                        fallback_files.iter().map(String::as_str).collect();
+                    map.iter()
+                        .filter(|(k, _)| run_set.contains(k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                });
+            empty_cached_deselected = 0;
+            rep = if opts.daemon {
+                execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?
+            } else {
+                supervisor::execute_cold_run_with_options(&exec_cfg, exclude_arg, opts.cache)
+                    .await?
+            };
+            rep.dynamic_plugin_registered = true;
+        }
 
         rep.tia_parse_ms = tia_parse_ms;
         rep.tia_graph_ms = tia_graph_ms;
@@ -747,7 +786,7 @@ pub async fn execute_unified_run_with_env(
             rep.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
         }
 
-        if emit_ndjson_after && (opts.daemon || cached_count > 0) {
+        if emit_ndjson_after && (opts.daemon || defer_ndjson) {
             emit_ndjson_from_report(&rep, &project_root);
         }
 
@@ -940,6 +979,7 @@ pub async fn execute_unified_run_with_env(
         if empty_cache_enabled
             && !report.empty_collected_files.is_empty()
             && report.collection_errors.is_empty()
+            && !report.dynamic_plugin_registered
             && report.crashed == 0
             && report.timed_out == 0
         {
@@ -1259,6 +1299,9 @@ const COLLECTION_ENV_FP_KEYS: &[&str] = &[
     "PYTHONOPTIMIZE",
     "PYTHONHASHSEED",
     "PYTHONUTF8",
+    "DJANGO_SETTINGS_MODULE",
+    "DJANGO_CONFIGURATION",
+    "FAIL_INVALID_TEMPLATE_VARS",
     "TZ",
     "LC_ALL",
     "LANG",
@@ -1441,6 +1484,10 @@ fn resolve_in_repo_plugin_module(
     ]
     .into_iter()
     .find(|cand| raw_hashes.contains_key(cand))
+}
+
+fn is_valid_numeric_hash_seed(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u32>().is_ok()
 }
 
 fn pytest_addopts_is_cache_safe(raw: &str) -> bool {
@@ -1813,7 +1860,21 @@ fn compute_collection_env_fingerprint(
         covered_env_keys.insert(key.to_owned());
         h.update(key.as_bytes());
         h.update(b"=");
-        if let Some(v) = env_lookup(env_map, key) {
+        if key == "PYTHONHASHSEED" {
+            match env_lookup(env_map, key) {
+                Some(v) => {
+                    if !is_valid_numeric_hash_seed(v) {
+                        return None;
+                    }
+                    h.update(b"SET:");
+                    h.update(v.as_bytes());
+                }
+                None => {
+                    // Cacheable workers receive deterministic `PYTHONHASHSEED=0` when unset.
+                    h.update(b"SET:0");
+                }
+            }
+        } else if let Some(v) = env_lookup(env_map, key) {
             if key == "PYTEST_ADDOPTS" && !pytest_addopts_is_cache_safe(v) {
                 return None;
             }

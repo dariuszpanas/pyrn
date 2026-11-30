@@ -1992,3 +1992,722 @@ fn cli_empty_collection_cache_rejects_clock_failed_imports_and_nondeterminism() 
         );
     }
 }
+
+#[test]
+fn cli_empty_collection_cache_round5_soundness_and_security_guards() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+
+    // Case 1: `PYTHONHASHSEED` stabilization for cacheable workers + fail-closed when set to `random`.
+    {
+        let repo = tempfile::tempdir().expect("temp repo hashseed");
+        let cache = tempfile::tempdir().expect("temp cache hashseed");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            concat!(
+                "import os, pytest\n\n",
+                "@pytest.mark.selected\n",
+                "def test_hashseed_present():\n",
+                "    assert os.environ.get('PYTHONHASHSEED') == '0'\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_hash_dep.py"),
+            concat!(
+                "import pytest\n",
+                "if hash('flag') == 1234567890123456789:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_never_with_seed_0():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ];
+
+        // Unset PYTHONHASHSEED -> cacheable worker runs with deterministic `PYTHONHASHSEED=0` and
+        // Repeat run hits empty-collection cache (workers_selected=0).
+        let r1 = Command::new(bin)
+            .args(args)
+            .env_remove("PYTHONHASHSEED")
+            .output()
+            .expect("hashseed unset run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .env_remove("PYTHONHASHSEED")
+            .output()
+            .expect("hashseed unset run 2");
+        assert_eq!(r2.status.code(), Some(0), "{r2:?}");
+        let j2: serde_json::Value =
+            serde_json::from_slice(&r2.stdout).expect("parse hashseed r2 json");
+        assert!(
+            j2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "deterministic PYTHONHASHSEED=0 should allow warm empty-cache hit: {j2}"
+        );
+
+        // Explicit `PYTHONHASHSEED=random` -> fails closed (never seeds/reuses empty-collection cache).
+        let repo_rand = tempfile::tempdir().expect("temp repo hashseed random");
+        let cache_rand = tempfile::tempdir().expect("temp cache hashseed random");
+        let tests_rand = repo_rand.path().join("tests");
+        fs::create_dir_all(&tests_rand).unwrap();
+        fs::write(
+            repo_rand.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_rand.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_rand.join("test_empty.py"),
+            "def test_deselected():\n    assert True\n",
+        )
+        .unwrap();
+        let rand_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_rand.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_rand.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ];
+        let rr1 = Command::new(bin)
+            .args(rand_args)
+            .env("PYTHONHASHSEED", "random")
+            .output()
+            .expect("hashseed random run 1");
+        assert_eq!(rr1.status.code(), Some(0), "{rr1:?}");
+        let rr2 = Command::new(bin)
+            .args(rand_args)
+            .env("PYTHONHASHSEED", "random")
+            .output()
+            .expect("hashseed random run 2");
+        assert_eq!(rr2.status.code(), Some(0), "{rr2:?}");
+        let jr2: serde_json::Value =
+            serde_json::from_slice(&rr2.stdout).expect("parse hashseed random json");
+        assert!(
+            !jr2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "PYTHONHASHSEED=random must fail closed and refuse empty-collection caching: {jr2}"
+        );
+    }
+
+    // Case 2a: cross-file `pytest_collection_modifyitems` (batched 8-file suite) collects per-file so
+    // a sibling `test_gate` cannot suppress `test_a.py` during batched collection.
+    {
+        let repo = tempfile::tempdir().expect("temp repo cross-file batch");
+        let cache = tempfile::tempdir().expect("temp cache cross-file batch");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    if not any(it.name == 'test_gate' for it in items):\n",
+                "        for it in items:\n",
+                "            if it.name == 'test_gated_fail':\n",
+                "                it.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a.py"),
+            "def test_gated_fail():\n    assert False, 'test_a must fail without cross-file suppression'\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_b.py"),
+            "def test_gate():\n    assert True\n",
+        )
+        .unwrap();
+        for idx in 1..=6 {
+            fs::write(
+                tests_dir.join(format!("test_pad_{idx}.py")),
+                "import pytest\n\n@pytest.mark.selected\ndef test_pad():\n    assert True\n",
+            )
+            .unwrap();
+        }
+        let r = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "--cache",
+                "--tier",
+                "full",
+                "-m",
+                "selected",
+                "-w",
+                "1",
+            ])
+            .output()
+            .expect("cross-file batch run");
+        assert_eq!(
+            r.status.code(),
+            Some(1),
+            "per-file collection must prevent batched sibling test_gate from hiding test_a failure: {r:?}"
+        );
+    }
+
+    // Case 2b: stateful `conftest.py::pytest_collection_modifyitems` mutating a module global across
+    // sequential per-file collections on the same worker must prevent caching stale empty entries.
+    {
+        let repo = tempfile::tempdir().expect("temp repo stateful hook");
+        let cache = tempfile::tempdir().expect("temp cache stateful hook");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "SEEN_GATES = set()\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    for it in items:\n",
+                "        if it.name == 'test_gate':\n",
+                "            SEEN_GATES.add(it.name)\n",
+                "    if not SEEN_GATES:\n",
+                "        for it in items:\n",
+                "            if it.name == 'test_stateful_boom':\n",
+                "                it.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_0_gate.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_gate():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_1_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_z_stateful.py"),
+            "def test_stateful_boom():\n    assert False, 'must run when collected without gate'\n",
+        )
+        .unwrap();
+
+        let base_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        // Run 1: test_0_gate.py mutates SEEN_GATES before test_z_stateful.py is collected, so
+        // test_z_stateful.py collects 0 items; hook-state mutation detection must refuse caching it.
+        let r1 = Command::new(bin)
+            .args(base_args)
+            .output()
+            .expect("stateful hook run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        // Run 2: request only test_1_selected.py (cached!) and test_z_stateful.py (no gate!).
+        let r2 = Command::new(bin)
+            .args(base_args)
+            .args(["tests/test_1_selected.py", "tests/test_z_stateful.py"])
+            .output()
+            .expect("stateful hook run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "stateful collection hook mutation must block empty caching so Run 2 fails: {r2:?}"
+        );
+    }
+
+    // Case 3: installed third-party `site-packages` pytest plugin reading `EXTERNAL_FEATURE` during
+    // `pytest_collection_modifyitems` must have its env read captured so toggling the env var fails.
+    {
+        let repo = tempfile::tempdir().expect("temp repo site plugin");
+        let cache = tempfile::tempdir().expect("temp cache site plugin");
+        let ext_root = tempfile::tempdir().expect("temp site-packages root");
+        let site_pkgs = ext_root.path().join("site-packages");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&site_pkgs).unwrap();
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            site_pkgs.join("ext_feature_plugin.py"),
+            concat!(
+                "import os, pytest\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    if os.environ.get('EXTERNAL_FEATURE') == '1':\n",
+                "        for it in items:\n",
+                "            if it.name == 'test_ext_boom':\n",
+                "                it.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_target.py"),
+            "def test_ext_boom():\n    assert False, 'EXTERNAL_FEATURE=1 enabled failing test'\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--",
+            "-p",
+            "ext_feature_plugin",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .env("PYTHONPATH", site_pkgs.to_str().unwrap())
+            .env("EXTERNAL_FEATURE", "0")
+            .output()
+            .expect("site plugin run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .env("PYTHONPATH", site_pkgs.to_str().unwrap())
+            .env("EXTERNAL_FEATURE", "1")
+            .output()
+            .expect("site plugin run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "site-packages third-party pytest plugin env read must block stale empty skip: {r2:?}"
+        );
+    }
+
+    // Case 4: wrapping `os.stat` preserves `os.supports_*` capability-set membership and does not
+    // break `shutil.copy2(..., follow_symlinks=False)` even without `--cache`.
+    {
+        let repo = tempfile::tempdir().expect("temp repo os supports");
+        let cache = tempfile::tempdir().expect("temp cache os supports");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_os_capabilities.py"),
+            concat!(
+                "import os, shutil\n\n",
+                "def test_os_stat_capability_sets_and_copy2(tmp_path):\n",
+                "    # Verify wrapped os.stat retains capability-set identity matching platform support.\n",
+                "    if os.name == 'posix':\n",
+                "        assert os.stat in os.supports_follow_symlinks\n",
+                "        assert os.stat in os.supports_dir_fd\n",
+                "        assert os.stat in os.supports_fd\n",
+                "    target = tmp_path / 'target.txt'\n",
+                "    target.write_text('hello')\n",
+                "    link = tmp_path / 'link.txt'\n",
+                "    dst = tmp_path / 'dst.txt'\n",
+                "    try:\n",
+                "        link.symlink_to(target)\n",
+                "    except OSError:\n",
+                "        return\n",
+                "    shutil.copy2(link, dst, follow_symlinks=False)\n",
+                "    assert dst.is_symlink()\n",
+            ),
+        )
+        .unwrap();
+
+        let r = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "-w",
+                "1",
+            ])
+            .output()
+            .expect("os capabilities test run");
+        assert_eq!(
+            r.status.code(),
+            Some(0),
+            "os.stat capability-set membership and shutil.copy2 must work in worker: {r:?}"
+        );
+    }
+
+    // Case 5: metadata reads (`Path(__file__).stat().st_mtime`) must taint collection while
+    // existence/resolve checks (`Path(__file__).resolve()`) on regular repo files remain cacheable.
+    {
+        let repo = tempfile::tempdir().expect("temp repo mtime");
+        let cache = tempfile::tempdir().expect("temp cache mtime");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        let mtime_file = tests_dir.join("test_mtime.py");
+        fs::write(
+            &mtime_file,
+            concat!(
+                "from pathlib import Path\n",
+                "import pytest\n\n",
+                "if Path(__file__).stat().st_mtime > 1_000_000_000:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_mtime_boom():\n",
+                "    assert False, 'mtime changed without content change'\n",
+            ),
+        )
+        .unwrap();
+        // Set old mtime (100s) before Run 1.
+        let utime_old = Command::new(&python)
+            .args([
+                "-c",
+                "import os, sys; os.utime(sys.argv[1], (100, 100))",
+                mtime_file.to_str().unwrap(),
+            ])
+            .status()
+            .expect("set old mtime");
+        assert!(utime_old.success());
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin).args(args).output().expect("mtime run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        // Change ONLY mtime (not bytes!) to 2_000_000_000s -> Run 2 MUST run and fail!
+        let utime_new = Command::new(&python)
+            .args([
+                "-c",
+                "import os, sys; os.utime(sys.argv[1], (2000000000, 2000000000))",
+                mtime_file.to_str().unwrap(),
+            ])
+            .status()
+            .expect("set new mtime");
+        assert!(utime_new.success());
+
+        let r2 = Command::new(bin).args(args).output().expect("mtime run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "Path.stat().st_mtime read must taint empty-collection caching: {r2:?}"
+        );
+
+        // Positive check: `Path(__file__).resolve()` + `Path(__file__).exists()` stay cacheable!
+        let repo_res = tempfile::tempdir().expect("temp repo resolve ok");
+        let cache_res = tempfile::tempdir().expect("temp cache resolve ok");
+        let tests_res = repo_res.path().join("tests");
+        fs::create_dir_all(&tests_res).unwrap();
+        fs::write(
+            repo_res.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_res.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_res.join("test_resolve_ok.py"),
+            concat!(
+                "from pathlib import Path\n",
+                "_HERE = Path(__file__).resolve()\n",
+                "assert _HERE.exists() and _HERE.is_file()\n\n",
+                "def test_deselected():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        let res_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_res.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_res.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ];
+        let rr1 = Command::new(bin)
+            .args(res_args)
+            .output()
+            .expect("resolve run 1");
+        assert_eq!(rr1.status.code(), Some(0), "{rr1:?}");
+        let rr2 = Command::new(bin)
+            .args(res_args)
+            .output()
+            .expect("resolve run 2");
+        assert_eq!(rr2.status.code(), Some(0), "{rr2:?}");
+        let jr2: serde_json::Value =
+            serde_json::from_slice(&rr2.stdout).expect("parse resolve json");
+        assert!(
+            jr2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "Path(__file__).resolve()/exists() on regular repo file should remain cacheable: {jr2}"
+        );
+    }
+
+    // Case 6: Security — dynamically computed `globals()["pytest_" + "plugins"]` in `test_a.py` must
+    // taint the entire run (blocking empty caching of sibling `test_b.py` AND triggering fallback
+    // re-execution if `test_b.py` was already cached empty from an earlier targeted run).
+    {
+        let repo = tempfile::tempdir().expect("temp repo dyn plugin sec");
+        let cache = tempfile::tempdir().expect("temp cache dyn plugin sec");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("dyn_plugin.py"),
+            concat!(
+                "import pytest\n",
+                "ENABLE = False\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    if ENABLE:\n",
+                "        for it in items:\n",
+                "            if it.name == 'test_sibling_boom':\n",
+                "                it.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a_reg.py"),
+            concat!(
+                "globals()['pytest_' + 'plugins'] = ['dyn_plugin']\n\n",
+                "def test_a_deselected():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_b_sibling.py"),
+            "def test_sibling_boom():\n    assert False, 'dynamic plugin activated sibling failure'\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_c_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "--role",
+            "verify",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        // Subcase 6a: Run 1 with ENABLE=False -> dynamic plugin registration taints whole run so
+        // test_b_sibling.py is NOT cached empty; editing only dyn_plugin.py makes Run 2 fail.
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("dyn plugin sec run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        fs::write(
+            repo.path().join("dyn_plugin.py"),
+            concat!(
+                "import pytest\n",
+                "ENABLE = True\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    if ENABLE:\n",
+                "        for it in items:\n",
+                "            if it.name == 'test_sibling_boom':\n",
+                "                it.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("dyn plugin sec run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "computed pytest_plugins registration must taint sibling empty caching so Run 2 fails: {r2:?}"
+        );
+
+        // Subcase 6b: 3-run attack — seed test_b_sibling.py alone in a fresh cache, then run whole
+        // repo with test_a_reg.py dynamically registering ENABLE=True plugin; fallback must run
+        // test_b_sibling.py and fail!
+        let cache2 = tempfile::tempdir().expect("temp cache dyn plugin 3run");
+        let args2 = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache2.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "--role",
+            "verify",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+        let s1 = Command::new(bin)
+            .args(args2)
+            .args(["tests/test_b_sibling.py", "tests/test_c_selected.py"])
+            .output()
+            .expect("dyn plugin 3run seed");
+        assert_eq!(s1.status.code(), Some(0), "{s1:?}");
+
+        let s2 = Command::new(bin)
+            .args(args2)
+            .output()
+            .expect("dyn plugin 3run full");
+        assert_eq!(
+            s2.status.code(),
+            Some(1),
+            "dynamic plugin registration during run must trigger fallback re-run of cached empty siblings: {s2:?}"
+        );
+    }
+}

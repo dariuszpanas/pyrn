@@ -128,6 +128,8 @@ pub enum WorkerEvent {
         collect_ms: f64,
         #[serde(default)]
         empty_files: Vec<EmptyCollectedFile>,
+        #[serde(default)]
+        dynamic_plugin_registered: bool,
     },
     UnitCollectError {
         unit_id: String,
@@ -262,6 +264,11 @@ pub struct RunReport {
     /// exclusions, skips, taints, or collection errors), paired with collection metadata.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub empty_collected_files: Vec<EmptyCollectedFile>,
+    /// True if any worker observed a non-conftest pytest plugin registered dynamically during
+    /// collection (e.g. computed `pytest_plugins` or runtime `pluginmanager.register`), which
+    /// conservatively disables empty-collection caching for the entire run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic_plugin_registered: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<DynamicTestTrace>,
 }

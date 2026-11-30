@@ -35,7 +35,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -247,6 +247,7 @@ pub struct WorkerSpawnSpec {
     pub tainted_fixtures: Vec<String>,
     pub extra_pytest_args: Vec<String>,
     pub passthrough_stdout: bool,
+    pub stable_hash_seed: bool,
     pub host: String,
     pub port: u16,
     pub auth_token: String,
@@ -279,7 +280,12 @@ pub async fn spawn_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
+    sandbox.apply_env_with_options(
+        &mut cmd,
+        spec.cov_sysmon,
+        spec.cov_branch,
+        spec.stable_hash_seed,
+    );
 
     let mut child = cmd
         .spawn()
@@ -407,7 +413,12 @@ pub async fn spawn_worker_pool(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
+        sandbox.apply_env_with_options(
+            &mut cmd,
+            spec.cov_sysmon,
+            spec.cov_branch,
+            spec.stable_hash_seed,
+        );
 
         let mut child = cmd
             .spawn()
@@ -557,6 +568,16 @@ pub async fn execute_cold_run(cfg: &RunConfig) -> Result<RunReport> {
 pub async fn execute_cold_run_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<RunReport> {
+    execute_cold_run_with_options(cfg, exclude_nodeids_by_file, false).await
+}
+
+/// Internal cold execution entry point allowing unified `--cache` runs to stabilize worker
+/// `PYTHONHASHSEED=0` when unset without changing public `RunConfig`.
+pub(crate) async fn execute_cold_run_with_options(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    stable_hash_seed: bool,
 ) -> Result<RunReport> {
     let t_start = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
@@ -784,6 +805,7 @@ pub async fn execute_cold_run_with_exclusions(
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
         passthrough_stdout: cfg.passthrough_stdout,
+        stable_hash_seed,
         host: "127.0.0.1".to_owned(),
         port,
         auth_token,
@@ -920,6 +942,7 @@ pub async fn execute_on_pool(
     let shared_collect_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let shared_deselected = Arc::new(AtomicUsize::new(0));
     let shared_failures = Arc::new(AtomicUsize::new(0));
+    let shared_dynamic_plugin_registered = Arc::new(AtomicBool::new(false));
     let next_recovery_id = Arc::new(AtomicUsize::new(1));
     let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
     let collect_only = cfg.collect_only;
@@ -952,6 +975,7 @@ pub async fn execute_on_pool(
         let col_errs = Arc::clone(&shared_collect_errors);
         let desel = Arc::clone(&shared_deselected);
         let fail_cnt = Arc::clone(&shared_failures);
+        let dyn_plugin_flag = Arc::clone(&shared_dynamic_plugin_registered);
         let rec_seq = Arc::clone(&next_recovery_id);
         let prog = Arc::clone(&progress);
         let spec = spawn_spec.clone();
@@ -1004,6 +1028,7 @@ pub async fn execute_on_pool(
                 col_errs,
                 desel,
                 fail_cnt,
+                dyn_plugin_flag,
                 effective_maxfail,
                 reruns,
                 collect_only,
@@ -1340,6 +1365,7 @@ pub async fn execute_on_pool(
             Vec::new()
         },
         empty_collected_files,
+        dynamic_plugin_registered: shared_dynamic_plugin_registered.load(Ordering::Acquire),
         traces: all_traces,
     };
 
@@ -1382,6 +1408,7 @@ async fn run_worker_loop(
     collect_errors: Arc<Mutex<Vec<String>>>,
     deselected_counter: Arc<AtomicUsize>,
     failure_count: Arc<AtomicUsize>,
+    dynamic_plugin_registered: Arc<AtomicBool>,
     maxfail: Option<usize>,
     reruns: u32,
     collect_only: bool,
@@ -1511,8 +1538,12 @@ async fn run_worker_loop(
                         deselected,
                         collect_ms,
                         empty_files,
+                        dynamic_plugin_registered: unit_dyn_plugin,
                         ..
                     } => {
+                        if unit_dyn_plugin {
+                            dynamic_plugin_registered.store(true, Ordering::Release);
+                        }
                         stats.collect_ms += collect_ms;
                         deselected_counter.fetch_add(deselected, Ordering::Relaxed);
                         progress.on_unit_collected(nodeids.len());
@@ -2107,6 +2138,7 @@ pub fn empty_report(
         results: Vec::new(),
         collected_nodeids: Vec::new(),
         empty_collected_files: Vec::new(),
+        dynamic_plugin_registered: false,
         traces: Vec::new(),
     }
 }

@@ -44,6 +44,7 @@ import socket
 import sqlite3
 import stat as _stat_mod
 import sys
+import threading
 import time
 import traceback
 import types
@@ -234,9 +235,38 @@ _ORIG_BUILTIN_IMPORT: Any = None
 _ORIG_IMPORTLIB_IMPORT_MODULE: Any = None
 _ORIG_OS_STAT: Any = os.stat
 _ORIG_OS_LSTAT: Any = os.lstat
+_ORIG_OS_PATH_REALPATH: Any = os.path.realpath
 _ORIG_PERF_COUNTER: Any = time.perf_counter
 _ORIG_PERF_COUNTER_NS: Any = time.perf_counter_ns
 _ORIG_TIME_NS: Any = time.time_ns
+_RAW_INITIAL_HASH_SEED = os.environ.get("PYTHONHASHSEED")
+_WORKER_HAS_STABLE_HASH_SEED = (
+    isinstance(_RAW_INITIAL_HASH_SEED, str)
+    and _RAW_INITIAL_HASH_SEED.isascii()
+    and _RAW_INITIAL_HASH_SEED.isdigit()
+    and 0 <= int(_RAW_INITIAL_HASH_SEED) <= 4294967295
+)
+_FS_PROBE_STATE = threading.local()
+_OS_CAPABILITY_SETS = (
+    "supports_follow_symlinks",
+    "supports_dir_fd",
+    "supports_fd",
+    "supports_effective_ids",
+)
+_CORE_HARNESS_SITE_PKGS = frozenset(
+    {
+        "_pytest",
+        "pytest",
+        "pluggy",
+        "iniconfig",
+        "packaging",
+        "colorama",
+        "execnet",
+        "coverage",
+        "py",
+        "_virtualenv",
+    }
+)
 _OS_OPEN_WRITE_FLAGS: int = (
     getattr(os, "O_WRONLY", 0)
     | getattr(os, "O_RDWR", 0)
@@ -302,7 +332,7 @@ def _collect_user_stack_modules_until_django(
         norm = os.path.abspath(fname)
         if sys.platform == "win32":
             norm = norm.lower()
-        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM:
+        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM or norm == _COLLECTIONS_ABC_FILE_NORM:
             continue
         if norm.startswith(tracer.stdlib_prefixes):
             if f"{os.sep}django{os.sep}" in norm:
@@ -373,7 +403,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                                 sm, _CollectCapture()
                             ).read_assets.add(rel)
             elif isinstance(path_arg, (str, bytes, os.PathLike)):
-                if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
+                caller = _innermost_user_fs_caller(tracer, start_depth=1)
+                bs_callers = (
+                    _bootstrap_site_callers(tracer, start_depth=1, unwrap_fs=True)
+                    if caller is None and tracer.in_bootstrap
+                    else []
+                )
+                if caller is not None or bs_callers:
                     try:
                         raw_p = os.fspath(path_arg)
                         if isinstance(raw_p, bytes):
@@ -387,21 +423,36 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                             tracer.pythonpath_prefixes
                         )
                         if not norm_p.startswith(tracer.stdlib_prefixes) and not is_pythonpath_py:
-                            _taint_collection(tracer, col, start_depth=1)
+                            if caller is not None:
+                                _taint_collection(tracer, col, start_depth=1)
+                            else:
+                                tracer.bootstrap_site_other_taints.update(bs_callers)
         elif event in ("os.listdir", "os.scandir"):
             if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
                 _taint_collection(tracer, col, start_depth=1)
+            elif tracer.in_bootstrap:
+                tracer.bootstrap_site_other_taints.update(
+                    _bootstrap_site_callers(tracer, start_depth=1, unwrap_fs=True)
+                )
         elif event == "sqlite3.connect":
             db_arg = args[0] if args else None
             if (
                 isinstance(db_arg, (str, bytes, os.PathLike))
                 and str(os.fspath(db_arg)) != ":memory:"
-                and _innermost_user_fs_caller(tracer, start_depth=1) is not None
             ):
-                _taint_collection(tracer, col, start_depth=1)
+                if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
+                    _taint_collection(tracer, col, start_depth=1)
+                elif tracer.in_bootstrap:
+                    tracer.bootstrap_site_other_taints.update(
+                        _bootstrap_site_callers(tracer, start_depth=1, unwrap_fs=True)
+                    )
         elif event in ("ctypes.dlopen", "ctypes.dlsym"):
             if _innermost_user_caller(tracer, start_depth=1) is not None:
                 _taint_collection(tracer, col, start_depth=1)
+            elif tracer.in_bootstrap:
+                tracer.bootstrap_site_other_taints.update(
+                    _bootstrap_site_callers(tracer, start_depth=1)
+                )
         elif event in ("subprocess.Popen", "socket.connect", "os.system", "os.posix_spawn", "os.exec"):
             _taint_collection(tracer, col, start_depth=1)
         return
@@ -448,6 +499,72 @@ def _build_pythonpath_prefixes(root: Path) -> tuple[str, ...]:
     return tuple(sorted(prefixes))
 
 
+def _build_site_packages_prefixes(root_str: str, root_lower: str) -> tuple[str, ...]:
+    """Return normalized directory prefixes for `site-packages` / `dist-packages`."""
+    import site
+
+    candidates: list[str] = []
+    with contextlib.suppress(Exception):
+        candidates.extend(site.getsitepackages())
+    with contextlib.suppress(Exception):
+        user_site = site.getusersitepackages()
+        if user_site:
+            candidates.append(user_site)
+    for sp in sys.path:
+        if not sp:
+            continue
+        base = os.path.basename(sp.rstrip("\\/")).lower()
+        if base in ("site-packages", "dist-packages"):
+            candidates.append(sp)
+
+    prefixes: set[str] = set()
+    repo_check = root_lower if sys.platform == "win32" else root_str
+    for raw in candidates:
+        if not raw:
+            continue
+        p = os.path.abspath(raw)
+        if not p.endswith(os.sep):
+            p += os.sep
+        norm = p.lower() if sys.platform == "win32" else p
+        if repo_check.startswith(norm):
+            continue
+        prefixes.add(norm)
+    # Longest prefixes first so nested site-packages match deterministically.
+    return tuple(sorted(prefixes, key=len, reverse=True))
+
+
+def _site_package_top_name_and_prefix(
+    norm: str, site_prefixes: tuple[str, ...]
+) -> tuple[str, str] | None:
+    """Return `(top_name, scope_prefix)` for a file inside `site-packages`, or `None`."""
+    for sp in site_prefixes:
+        if norm.startswith(sp):
+            rel = norm[len(sp) :]
+            if not rel:
+                return None
+            if os.sep in rel:
+                pkg = rel.split(os.sep, 1)[0]
+                return pkg, sp + pkg + os.sep
+            stem = os.path.splitext(rel)[0]
+            return stem, norm
+    return None
+
+
+def _is_core_harness_site_path(norm: str, site_prefixes: tuple[str, ...]) -> bool:
+    info = _site_package_top_name_and_prefix(norm, site_prefixes)
+    return info is not None and info[0] in _CORE_HARNESS_SITE_PKGS
+
+
+def _matches_plugin_prefixes(norm: str, prefixes: tuple[str, ...]) -> bool:
+    for pref in prefixes:
+        if pref.endswith(os.sep):
+            if norm.startswith(pref):
+                return True
+        elif norm == pref:
+            return True
+    return False
+
+
 def _build_stdlib_and_site_prefixes(root_str: str, root_lower: str) -> tuple[str, ...]:
     """Return normalized directory prefixes for stdlib and site-packages (excluding repo root)."""
     import site
@@ -490,6 +607,20 @@ _OS_FILE_NORM = (
     if sys.platform == "win32"
     else os.path.abspath(os.__file__)
 )
+try:
+    import _collections_abc as _cab_mod
+
+    _COLLECTIONS_ABC_FILE_NORM: str | None = (
+        (
+            os.path.abspath(_cab_mod.__file__).lower()
+            if sys.platform == "win32"
+            else os.path.abspath(_cab_mod.__file__)
+        )
+        if getattr(_cab_mod, "__file__", None)
+        else None
+    )
+except Exception:
+    _COLLECTIONS_ABC_FILE_NORM = None
 _STDLIB_DIR_NORM = (
     os.path.abspath(os.path.dirname(os.__file__)).lower()
     if sys.platform == "win32"
@@ -528,13 +659,73 @@ def _is_stdlib_fs_wrapper(norm: str) -> bool:
     )
 
 
+def _direct_caller_is_stdlib_fs(start_depth: int = 2) -> bool:
+    """Return True iff the direct frame at `start_depth` is worker or stdlib FS wrapper code."""
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except (ValueError, AttributeError):
+        return False
+    if frame is None:
+        return False
+    fname = frame.f_code.co_filename
+    if not fname or fname.startswith("<"):
+        return False
+    norm = os.path.abspath(fname)
+    if sys.platform == "win32":
+        norm = norm.lower()
+    return norm == _WORKER_FILE_NORM or _is_stdlib_fs_wrapper(norm)
+
+
+def _bootstrap_site_callers(
+    tracer: _WorkerTracer, start_depth: int = 2, unwrap_fs: bool = False
+) -> list[str]:
+    """During bootstrap, return non-core `site-packages` frames on the stack for deferred plugin check."""
+    if not tracer.in_bootstrap:
+        return []
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except (ValueError, AttributeError):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for _ in range(12):
+        if frame is None:
+            break
+        fname = frame.f_code.co_filename
+        frame = frame.f_back
+        if not fname:
+            continue
+        if fname.startswith("<frozen importlib"):
+            break
+        if fname.startswith("<"):
+            continue
+        norm = os.path.abspath(fname)
+        if sys.platform == "win32":
+            norm = norm.lower()
+        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM or norm == _COLLECTIONS_ABC_FILE_NORM:
+            continue
+        if unwrap_fs and _is_stdlib_fs_wrapper(norm):
+            continue
+        if norm.startswith(tracer.site_packages_prefixes):
+            if _is_core_harness_site_path(norm, tracer.site_packages_prefixes):
+                break
+            if norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+            continue
+        break
+    return out
+
+
 def _innermost_user_fs_caller(tracer: _WorkerTracer, start_depth: int = 2) -> str | None:
-    """Return innermost user caller for FS audit events, unwrapping stdlib `pathlib`/`glob`/`io`."""
+    """Return innermost user or monitored third-party plugin caller for FS events."""
     try:
         frame: Any = sys._getframe(start_depth)
     except (ValueError, AttributeError):
         return None
-    for _ in range(12):
+    plugin_prefixes = tracer.third_party_plugin_collect_prefixes
+    saw_non_plugin_site = False
+    for _ in range(14):
         if frame is None:
             return None
         fname = frame.f_code.co_filename
@@ -550,7 +741,18 @@ def _innermost_user_fs_caller(tracer: _WorkerTracer, start_depth: int = 2) -> st
             norm = norm.lower()
         if norm == _WORKER_FILE_NORM or _is_stdlib_fs_wrapper(norm):
             continue
+        if norm.startswith(tracer.site_packages_prefixes):
+            if _is_core_harness_site_path(norm, tracer.site_packages_prefixes):
+                return None
+            if plugin_prefixes and _matches_plugin_prefixes(norm, plugin_prefixes):
+                return norm
+            if plugin_prefixes:
+                saw_non_plugin_site = True
+                continue
+            return None
         if norm.startswith(tracer.stdlib_prefixes):
+            return None
+        if saw_non_plugin_site:
             return None
         return norm
     return None
@@ -574,7 +776,7 @@ def _collect_user_stack_modules(tracer: _WorkerTracer, start_depth: int = 2) -> 
         norm = os.path.abspath(fname)
         if sys.platform == "win32":
             norm = norm.lower()
-        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM:
+        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM or norm == _COLLECTIONS_ABC_FILE_NORM:
             continue
         if norm.startswith(tracer.stdlib_prefixes):
             continue
@@ -585,31 +787,48 @@ def _collect_user_stack_modules(tracer: _WorkerTracer, start_depth: int = 2) -> 
 
 
 def _innermost_user_caller(tracer: _WorkerTracer, start_depth: int = 2) -> str | None:
-    """Return normalized absolute path of the innermost non-wrapper frame if outside stdlib/site-packages."""
+    """Return normalized path of innermost user or monitored third-party pytest plugin caller."""
     try:
         frame: Any = sys._getframe(start_depth)
     except (ValueError, AttributeError):
         return None
-    for _ in range(8):
+    plugin_prefixes = tracer.third_party_plugin_env_prefixes
+    saw_non_plugin_site = False
+    for _ in range(12):
         if frame is None:
             return None
         fname = frame.f_code.co_filename
         frame = frame.f_back
-        if not fname or fname.startswith("<"):
+        if not fname:
+            continue
+        if fname.startswith("<frozen importlib"):
+            return None
+        if fname.startswith("<"):
             continue
         norm = os.path.abspath(fname)
         if sys.platform == "win32":
             norm = norm.lower()
-        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM:
+        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM or norm == _COLLECTIONS_ABC_FILE_NORM:
             continue
+        if norm.startswith(tracer.site_packages_prefixes):
+            if _is_core_harness_site_path(norm, tracer.site_packages_prefixes):
+                return None
+            if plugin_prefixes and _matches_plugin_prefixes(norm, plugin_prefixes):
+                return norm
+            if plugin_prefixes:
+                saw_non_plugin_site = True
+                continue
+            return None
         if norm.startswith(tracer.stdlib_prefixes):
+            return None
+        if saw_non_plugin_site:
             return None
         return norm
     return None
 
 
 def _is_collection_user_env_caller(tracer: _WorkerTracer) -> bool:
-    """Return True if the `os.environ` read during collection originates outside stdlib/site-packages."""
+    """Return True if the `os.environ` read originates in user code or a third-party plugin."""
     return _innermost_user_caller(tracer, start_depth=3) is not None
 
 
@@ -621,6 +840,9 @@ def _record_collection_env_var(
     has_observed: bool = False,
 ) -> None:
     if not _is_collection_user_env_caller(tracer):
+        if tracer.in_bootstrap:
+            for bs_caller in _bootstrap_site_callers(tracer, start_depth=3):
+                tracer.bootstrap_site_env_reads.append((bs_caller, norm_key))
         return
     col.env_vars_read.add(norm_key)
     for sm in _collect_user_stack_modules(tracer, start_depth=3):
@@ -783,12 +1005,47 @@ def _record_fs_stat_probe(
     col: _CollectCapture,
     path_arg: Any,
     dir_fd: Any = None,
+    metadata_taint: bool = False,
+    check_realpath: bool = False,
 ) -> None:
-    """Record or taint user-originated filesystem metadata/existence probes during collection."""
-    if _innermost_user_fs_caller(tracer, start_depth=2) is None:
+    """Record or taint user/plugin filesystem probes during collection.
+
+    Metadata-exposing calls (`os.stat`, `os.lstat`, `os.fstat`, `os.access`, `getmtime`,
+    `Path.stat`, etc.) always taint because timestamps, permissions, and inodes can change
+    without changing content hashes. Existence/size/resolve checks record existing regular
+    non-symlink repository files and taint absent, symlink, directory, or external paths.
+    """
+    if (
+        metadata_taint
+        and getattr(_FS_PROBE_STATE, "existence_depth", 0) > 0
+        and _direct_caller_is_stdlib_fs(start_depth=3)
+    ):
+        return
+    caller = _innermost_user_fs_caller(tracer, start_depth=3)
+    if caller is None:
+        if tracer.in_bootstrap:
+            bs_callers = _bootstrap_site_callers(tracer, start_depth=3, unwrap_fs=True)
+            if bs_callers:
+                if metadata_taint or dir_fd is not None or isinstance(path_arg, int):
+                    tracer.bootstrap_site_other_taints.update(bs_callers)
+                elif isinstance(path_arg, (str, bytes, os.PathLike)):
+                    try:
+                        raw_bs = os.fspath(path_arg)
+                        if isinstance(raw_bs, bytes):
+                            raw_bs = raw_bs.decode("utf-8", errors="ignore")
+                    except TypeError:
+                        raw_bs = ""
+                    if raw_bs and not raw_bs.startswith("<"):
+                        abs_bs = os.path.abspath(raw_bs)
+                        norm_bs = abs_bs.lower() if sys.platform == "win32" else abs_bs
+                        if not norm_bs.startswith(tracer.stdlib_prefixes):
+                            tracer.bootstrap_site_other_taints.update(bs_callers)
+        return
+    if metadata_taint:
+        _taint_collection(tracer, col, start_depth=3)
         return
     if dir_fd is not None or isinstance(path_arg, int):
-        _taint_collection(tracer, col, start_depth=2)
+        _taint_collection(tracer, col, start_depth=3)
         return
     if not isinstance(path_arg, (str, bytes, os.PathLike)):
         return
@@ -818,7 +1075,16 @@ def _record_fs_stat_probe(
     except OSError:
         is_existing_reg = False
 
-    stack_mods = _collect_user_stack_modules(tracer, start_depth=2)
+    if check_realpath and rel is not None and is_existing_reg and not is_symlink:
+        try:
+            real_p = _ORIG_OS_PATH_REALPATH(raw_p)
+            real_rel = _normalize_repo_rel(real_p, tracer.root_str, tracer.root_lower)
+            if real_rel != rel:
+                is_symlink = True
+        except OSError:
+            is_existing_reg = False
+
+    stack_mods = _collect_user_stack_modules(tracer, start_depth=3)
     if rel is not None and is_existing_reg and not is_symlink:
         if rel.endswith(".py"):
             col.opened_py_files.add(rel)
@@ -834,18 +1100,25 @@ def _record_fs_stat_probe(
 
     # Absent path (e.g. `Path('flag.txt').exists()` == False), symlink, directory probe, or path
     # outside the repository cannot be safely represented by an existing file hash -> taint!
-    _taint_collection(tracer, col, start_depth=2)
+    _taint_collection(tracer, col, start_depth=3)
 
 
 def _install_fs_stat_collect_proxy() -> None:
     """Wrap filesystem existence/metadata APIs so collection-time probes cannot be silently cached."""
-    global _FS_STAT_HOOK_INSTALLED, _ORIG_OS_STAT, _ORIG_OS_LSTAT
+    global _FS_STAT_HOOK_INSTALLED, _ORIG_OS_STAT, _ORIG_OS_LSTAT, _ORIG_OS_PATH_REALPATH
     if _FS_STAT_HOOK_INSTALLED:
         return
     _ORIG_OS_STAT = os.stat
     _ORIG_OS_LSTAT = os.lstat
+    _ORIG_OS_PATH_REALPATH = os.path.realpath
 
-    def _wrap_path_fn(orig_fn: Any, two_paths: bool = False) -> Any:
+    def _wrap_path_fn(
+        orig_fn: Any,
+        two_paths: bool = False,
+        metadata_taint: bool = False,
+        check_realpath: bool = False,
+    ) -> Any:
+        @functools.wraps(orig_fn)
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             tracer = _ACTIVE_TRACER
             if tracer is not None and tracer.active is None:
@@ -856,43 +1129,85 @@ def _install_fs_stat_collect_proxy() -> None:
                 )
                 if col is not None:
                     dir_fd = kwargs.get("dir_fd")
-                    first = args[0] if args else kwargs.get("path", kwargs.get("f1", kwargs.get("filename")))
+                    first = (
+                        args[0]
+                        if args
+                        else kwargs.get("path", kwargs.get("f1", kwargs.get("filename", kwargs.get("fd"))))
+                    )
                     if first is not None:
-                        _record_fs_stat_probe(tracer, col, first, dir_fd=dir_fd)
+                        _record_fs_stat_probe(
+                            tracer,
+                            col,
+                            first,
+                            dir_fd=dir_fd,
+                            metadata_taint=metadata_taint,
+                            check_realpath=check_realpath,
+                        )
                     if two_paths:
                         second = args[1] if len(args) > 1 else kwargs.get("f2")
                         if second is not None:
-                            _record_fs_stat_probe(tracer, col, second, dir_fd=dir_fd)
+                            _record_fs_stat_probe(
+                                tracer,
+                                col,
+                                second,
+                                dir_fd=dir_fd,
+                                metadata_taint=metadata_taint,
+                                check_realpath=check_realpath,
+                            )
+            if not metadata_taint:
+                depth = getattr(_FS_PROBE_STATE, "existence_depth", 0)
+                _FS_PROBE_STATE.existence_depth = depth + 1
+                try:
+                    return orig_fn(*args, **kwargs)
+                finally:
+                    _FS_PROBE_STATE.existence_depth = depth
             return orig_fn(*args, **kwargs)
 
         return _wrapped
 
-    for attr in ("stat", "lstat", "access", "readlink", "statvfs"):
+    for attr in ("stat", "lstat", "fstat", "access", "readlink", "statvfs", "fstatvfs"):
         orig_os_fn = getattr(os, attr, None)
         if callable(orig_os_fn):
-            setattr(os, attr, _wrap_path_fn(orig_os_fn))
+            wrapped_os_fn = _wrap_path_fn(orig_os_fn, metadata_taint=True)
+            setattr(os, attr, wrapped_os_fn)
+            for cap_name in _OS_CAPABILITY_SETS:
+                cap_set = getattr(os, cap_name, None)
+                if isinstance(cap_set, set) and orig_os_fn in cap_set:
+                    cap_set.add(wrapped_os_fn)
 
-    for attr in (
-        "exists",
-        "isfile",
-        "isdir",
-        "islink",
-        "lexists",
-        "getsize",
-        "getmtime",
-        "getctime",
-        "getatime",
-        "realpath",
-    ):
+    for attr in ("exists", "isfile", "isdir", "islink", "lexists", "getsize"):
         orig_path_fn = getattr(os.path, attr, None)
         if callable(orig_path_fn):
-            setattr(os.path, attr, _wrap_path_fn(orig_path_fn))
+            setattr(os.path, attr, _wrap_path_fn(orig_path_fn, metadata_taint=False))
+
+    orig_realpath = getattr(os.path, "realpath", None)
+    if callable(orig_realpath):
+        setattr(
+            os.path,
+            "realpath",
+            _wrap_path_fn(orig_realpath, metadata_taint=False, check_realpath=True),
+        )
+
+    for attr in ("getmtime", "getctime", "getatime"):
+        orig_path_fn = getattr(os.path, attr, None)
+        if callable(orig_path_fn):
+            setattr(os.path, attr, _wrap_path_fn(orig_path_fn, metadata_taint=True))
 
     orig_samefile = getattr(os.path, "samefile", None)
     if callable(orig_samefile):
-        setattr(os.path, "samefile", _wrap_path_fn(orig_samefile, two_paths=True))
+        setattr(
+            os.path,
+            "samefile",
+            _wrap_path_fn(orig_samefile, two_paths=True, metadata_taint=True),
+        )
 
-    def _wrap_path_method(orig_method: Any, second_path: bool = False) -> Any:
+    def _wrap_path_method(
+        orig_method: Any,
+        second_path: bool = False,
+        metadata_taint: bool = False,
+        check_realpath: bool = False,
+    ) -> Any:
+        @functools.wraps(orig_method)
         def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
             tracer = _ACTIVE_TRACER
             if tracer is not None and tracer.active is None:
@@ -902,24 +1217,53 @@ def _install_fs_stat_collect_proxy() -> None:
                     else tracer.collect_cap
                 )
                 if col is not None:
-                    _record_fs_stat_probe(tracer, col, self)
+                    _record_fs_stat_probe(
+                        tracer,
+                        col,
+                        self,
+                        metadata_taint=metadata_taint,
+                        check_realpath=check_realpath,
+                    )
                     if second_path:
                         other = args[0] if args else kwargs.get("other_path")
                         if other is not None:
-                            _record_fs_stat_probe(tracer, col, other)
+                            _record_fs_stat_probe(
+                                tracer,
+                                col,
+                                other,
+                                metadata_taint=metadata_taint,
+                                check_realpath=check_realpath,
+                            )
+            if not metadata_taint:
+                depth = getattr(_FS_PROBE_STATE, "existence_depth", 0)
+                _FS_PROBE_STATE.existence_depth = depth + 1
+                try:
+                    return orig_method(self, *args, **kwargs)
+                finally:
+                    _FS_PROBE_STATE.existence_depth = depth
             return orig_method(self, *args, **kwargs)
 
         return _wrapped
 
+    for attr in ("exists", "is_file", "is_dir", "is_symlink"):
+        orig_m = getattr(Path, attr, None)
+        if callable(orig_m):
+            setattr(Path, attr, _wrap_path_method(orig_m, metadata_taint=False))
+
+    orig_resolve = getattr(Path, "resolve", None)
+    if callable(orig_resolve):
+        setattr(
+            Path,
+            "resolve",
+            _wrap_path_method(orig_resolve, metadata_taint=False, check_realpath=True),
+        )
+
     for attr in (
         "stat",
         "lstat",
-        "exists",
-        "is_file",
-        "is_dir",
-        "is_symlink",
-        "resolve",
         "readlink",
+        "owner",
+        "group",
         "is_mount",
         "is_fifo",
         "is_socket",
@@ -929,11 +1273,15 @@ def _install_fs_stat_collect_proxy() -> None:
     ):
         orig_m = getattr(Path, attr, None)
         if callable(orig_m):
-            setattr(Path, attr, _wrap_path_method(orig_m))
+            setattr(Path, attr, _wrap_path_method(orig_m, metadata_taint=True))
 
     orig_path_samefile = getattr(Path, "samefile", None)
     if callable(orig_path_samefile):
-        setattr(Path, "samefile", _wrap_path_method(orig_path_samefile, second_path=True))
+        setattr(
+            Path,
+            "samefile",
+            _wrap_path_method(orig_path_samefile, second_path=True, metadata_taint=True),
+        )
 
     _FS_STAT_HOOK_INSTALLED = True
 
@@ -963,9 +1311,11 @@ _IMPURE_OS_CALL_NAMES = frozenset(
     {
         "stat",
         "lstat",
+        "fstat",
         "access",
         "readlink",
         "statvfs",
+        "fstatvfs",
         "scandir",
         "listdir",
         "open",
@@ -1066,11 +1416,13 @@ def _is_impure_collect_callable(obj: Any) -> bool:
 
 
 def _innermost_user_clock_caller(tracer: _WorkerTracer, start_depth: int = 2) -> str | None:
-    """Return user caller for stdlib-indirect `time.*` calls, ignoring pytest/importlib/logging."""
+    """Return user or monitored third-party plugin caller for `time.*` calls."""
     try:
         frame: Any = sys._getframe(start_depth)
     except (ValueError, AttributeError):
         return None
+    plugin_prefixes = tracer.third_party_plugin_collect_prefixes
+    saw_non_plugin_site = False
     for _ in range(16):
         if frame is None:
             return None
@@ -1081,7 +1433,7 @@ def _innermost_user_clock_caller(tracer: _WorkerTracer, start_depth: int = 2) ->
         if fname.startswith("<frozen"):
             return None
         if fname.startswith("<"):
-            if fname == "<string>":
+            if fname == "<string>" and not saw_non_plugin_site:
                 return fname
             continue
         norm = os.path.abspath(fname)
@@ -1091,10 +1443,17 @@ def _innermost_user_clock_caller(tracer: _WorkerTracer, start_depth: int = 2) ->
             continue
         if norm.startswith(_STDLIB_LOGGING_PREFIX):
             return None
-        if norm.startswith(tracer.stdlib_prefixes):
-            if f"{os.sep}_pytest{os.sep}" in norm or f"{os.sep}pluggy{os.sep}" in norm:
+        if norm.startswith(tracer.site_packages_prefixes):
+            if _is_core_harness_site_path(norm, tracer.site_packages_prefixes):
                 return None
+            if plugin_prefixes and _matches_plugin_prefixes(norm, plugin_prefixes):
+                return norm
+            saw_non_plugin_site = True
             continue
+        if norm.startswith(tracer.stdlib_prefixes):
+            continue
+        if saw_non_plugin_site:
+            return None
         return norm
     return None
 
@@ -1106,6 +1465,7 @@ def _install_time_collect_proxy() -> None:
         return
 
     def _wrap_time_fn(orig_fn: Any) -> Any:
+        @functools.wraps(orig_fn)
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             tracer = _ACTIVE_TRACER
             if tracer is not None and tracer.active is None:
@@ -1114,8 +1474,13 @@ def _install_time_collect_proxy() -> None:
                     if tracer.file_collect_cap is not None
                     else tracer.collect_cap
                 )
-                if col is not None and _innermost_user_clock_caller(tracer, start_depth=2) is not None:
-                    _taint_collection(tracer, col, start_depth=2)
+                if col is not None:
+                    if _innermost_user_clock_caller(tracer, start_depth=2) is not None:
+                        _taint_collection(tracer, col, start_depth=2)
+                    elif tracer.in_bootstrap:
+                        tracer.bootstrap_site_other_taints.update(
+                            _bootstrap_site_callers(tracer, start_depth=2)
+                        )
             return orig_fn(*args, **kwargs)
 
         return _wrapped
@@ -1210,8 +1575,13 @@ def _install_environ_read_proxy() -> None:
                 if tracer.file_collect_cap is not None
                 else tracer.collect_cap
             )
-            if col is not None and _innermost_user_caller(tracer, start_depth=3) is not None:
-                _taint_collection(tracer, col, start_depth=3)
+            if col is not None:
+                if _innermost_user_caller(tracer, start_depth=3) is not None:
+                    _taint_collection(tracer, col, start_depth=3)
+                elif tracer.in_bootstrap and not require_post_bootstrap:
+                    tracer.bootstrap_site_env_taints.update(
+                        _bootstrap_site_callers(tracer, start_depth=3)
+                    )
 
     def _traced_iter(self: Any) -> Any:
         _taint_if_user_collect(self)
@@ -1260,7 +1630,15 @@ class _WorkerTracer:
         self.root_str = root_s
         self.root_lower = root_s.lower()
         self.stdlib_prefixes = _build_stdlib_and_site_prefixes(self.root_str, self.root_lower)
+        self.site_packages_prefixes = _build_site_packages_prefixes(self.root_str, self.root_lower)
         self.pythonpath_prefixes = _build_pythonpath_prefixes(self.root)
+        self.third_party_plugin_env_prefixes: tuple[str, ...] = ()
+        self.third_party_plugin_collect_prefixes: tuple[str, ...] = ()
+        self.third_party_plugin_boot_strict_prefixes: tuple[str, ...] = ()
+        self.bootstrap_site_env_reads: list[tuple[str, str]] = []
+        self.bootstrap_site_env_taints: set[str] = set()
+        self.bootstrap_site_other_taints: set[str] = set()
+        self.dynamic_plugin_registered: bool = False
         self.granularity = granularity
         self.capture_symbols = capture_symbols
         self.tainted_markers = tainted_markers
@@ -1292,6 +1670,60 @@ class _WorkerTracer:
         self._filename_cache[filename] = rel
         return rel
 
+    def register_plugins_from_pluginmanager(
+        self, pm: Any, bootstrap_cap: _CollectCapture
+    ) -> None:
+        """Discover installed non-core third-party pytest plugins and flush bootstrap records."""
+        env_prefixes: set[str] = set()
+        collect_prefixes: set[str] = set()
+        boot_strict_prefixes: set[str] = set()
+        for plugin in pm.get_plugins():
+            mod_file: Any = None
+            if _is_module_object(plugin):
+                p_dict = object.__getattribute__(plugin, "__dict__")
+                mod_file = p_dict.get("__file__") if isinstance(p_dict, dict) else None
+            else:
+                mod = sys.modules.get(type(plugin).__module__)
+                if _is_module_object(mod):
+                    m_dict = object.__getattribute__(mod, "__dict__")
+                    mod_file = m_dict.get("__file__") if isinstance(m_dict, dict) else None
+            if not isinstance(mod_file, str) or not mod_file:
+                continue
+            abs_p = os.path.abspath(mod_file)
+            norm = abs_p.lower() if sys.platform == "win32" else abs_p
+            info = _site_package_top_name_and_prefix(norm, self.site_packages_prefixes)
+            if info is None:
+                continue
+            pkg_name, scope_prefix = info
+            if pkg_name in _CORE_HARNESS_SITE_PKGS:
+                continue
+            env_prefixes.add(scope_prefix)
+            collect_prefixes.add(scope_prefix)
+            if pkg_name != "pytest_django":
+                boot_strict_prefixes.add(scope_prefix)
+
+        self.third_party_plugin_env_prefixes = tuple(sorted(env_prefixes))
+        self.third_party_plugin_collect_prefixes = tuple(sorted(collect_prefixes))
+        self.third_party_plugin_boot_strict_prefixes = tuple(sorted(boot_strict_prefixes))
+        self._user_code_cache.clear()
+
+        if self.third_party_plugin_env_prefixes:
+            for caller_norm, env_key in self.bootstrap_site_env_reads:
+                if _matches_plugin_prefixes(caller_norm, self.third_party_plugin_env_prefixes):
+                    bootstrap_cap.env_vars_read.add(env_key)
+            for caller_norm in self.bootstrap_site_env_taints:
+                if _matches_plugin_prefixes(caller_norm, self.third_party_plugin_env_prefixes):
+                    bootstrap_cap.tainted = True
+        if self.third_party_plugin_boot_strict_prefixes:
+            for caller_norm in self.bootstrap_site_other_taints:
+                if _matches_plugin_prefixes(
+                    caller_norm, self.third_party_plugin_boot_strict_prefixes
+                ):
+                    bootstrap_cap.tainted = True
+        self.bootstrap_site_env_reads.clear()
+        self.bootstrap_site_env_taints.clear()
+        self.bootstrap_site_other_taints.clear()
+
     def _is_user_code_file(self, filename: str) -> bool:
         cached = self._user_code_cache.get(filename)
         if cached is not None:
@@ -1306,7 +1738,16 @@ class _WorkerTracer:
         norm = os.path.abspath(filename)
         if sys.platform == "win32":
             norm = norm.lower()
-        res = norm != _WORKER_FILE_NORM and not norm.startswith(self.stdlib_prefixes)
+        if norm == _WORKER_FILE_NORM:
+            res = False
+        elif not norm.startswith(self.stdlib_prefixes):
+            res = True
+        elif self.third_party_plugin_collect_prefixes and _matches_plugin_prefixes(
+            norm, self.third_party_plugin_collect_prefixes
+        ):
+            res = True
+        else:
+            res = False
         self._user_code_cache[filename] = res
         return res
 
@@ -1546,6 +1987,8 @@ class _WorkerTracer:
         for f in fixtures:
             if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
+        if self.dynamic_plugin_registered:
+            taints.add("dynamic:plugin_registered")
 
         should_restart = (
             self._restart_needed or self.granularity == "test" or rel_file != self.last_file_path
@@ -1929,7 +2372,13 @@ class _WorkerPlugin:
         self.collection_errors: list[str] = []
         self.skipped_files: set[str] = set()
         self.file_collect_caps: dict[str, _CollectCapture] = {}
-        self._active_file_stack: list[tuple[str, _CollectCapture, set[int]]] = []
+        self._active_file_stack: list[tuple[str, _CollectCapture]] = []
+        self._known_plugin_ids: set[int] = set()
+        self.dynamic_plugin_registered: bool = False
+
+    def bind_pluginmanager(self, pm: Any) -> None:
+        self.pluginmanager = pm
+        self._known_plugin_ids = {id(p) for p in pm.get_plugins()}
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
@@ -1939,10 +2388,22 @@ class _WorkerPlugin:
         self.file_collect_caps = {}
         self._active_file_stack = []
 
-    def _snapshot_plugin_ids(self) -> set[int]:
+    def check_dynamic_plugins(self) -> bool:
+        """Detect any non-conftest plugin registered after worker bootstrap."""
         if self.pluginmanager is None:
-            return set()
-        return {id(p) for p in self.pluginmanager.get_plugins()}
+            return self.dynamic_plugin_registered
+        conftest_plugins = getattr(self.pluginmanager, "_conftest_plugins", ()) or ()
+        conftest_ids = {id(c) for c in conftest_plugins}
+        for p in self.pluginmanager.get_plugins():
+            pid = id(p)
+            if pid in self._known_plugin_ids:
+                continue
+            self._known_plugin_ids.add(pid)
+            if pid in conftest_ids:
+                continue
+            self.dynamic_plugin_registered = True
+            self._tracer.dynamic_plugin_registered = True
+        return self.dynamic_plugin_registered
 
     def pytest_deselected(self, items: list[Any]) -> None:
         self.deselected_count += len(items)
@@ -1965,7 +2426,7 @@ class _WorkerPlugin:
             rel = _normalize_repo_rel(cpath, self._tracer.root_str, self._tracer.root_lower)
             if rel:
                 cap = self.file_collect_caps.setdefault(rel, _CollectCapture())
-                self._active_file_stack.append((rel, cap, self._snapshot_plugin_ids()))
+                self._active_file_stack.append((rel, cap))
                 if self._tracer.collect_cap is not None:
                     self._tracer.file_collect_cap = cap
 
@@ -1980,30 +2441,270 @@ class _WorkerPlugin:
                 self.skipped_files.add(self._active_file_stack[-1][0])
         if self._active_file_stack:
             nid = getattr(report, "nodeid", "").replace("\\", "/")
-            top_rel, top_cap, plugins_before = self._active_file_stack[-1]
+            top_rel, top_cap = self._active_file_stack[-1]
             if nid == top_rel:
-                if self.pluginmanager is not None:
-                    for p in self.pluginmanager.get_plugins():
-                        if id(p) in plugins_before:
-                            continue
-                        p_file = (
-                            object.__getattribute__(p, "__dict__").get("__file__", "")
-                            if _is_module_object(p)
-                            else ""
-                        )
-                        if isinstance(p_file, str) and p_file.endswith(f"{os.sep}conftest.py"):
-                            continue
-                        top_cap.tainted = True
-                        abs_p = os.path.abspath(str(self._tracer.root / top_rel))
-                        mod_key = abs_p.lower() if sys.platform == "win32" else abs_p
-                        self._tracer.module_collect_deps.setdefault(
-                            mod_key, _CollectCapture()
-                        ).tainted = True
-                        break
+                if self.check_dynamic_plugins():
+                    top_cap.tainted = True
+                    if self._tracer.collect_cap is not None:
+                        self._tracer.collect_cap.tainted = True
+                    abs_p = os.path.abspath(str(self._tracer.root / top_rel))
+                    mod_key = abs_p.lower() if sys.platform == "win32" else abs_p
+                    self._tracer.module_collect_deps.setdefault(
+                        mod_key, _CollectCapture()
+                    ).tainted = True
                 self._active_file_stack.pop()
                 self._tracer.file_collect_cap = (
                     self._active_file_stack[-1][1] if self._active_file_stack else None
                 )
+
+
+_SESSION_BOOKKEEPING_KEYS = frozenset(
+    {
+        "items",
+        "testscollected",
+        "testsfailed",
+        "shouldstop",
+        "shouldfail",
+        "exitstatus",
+        "_collection_cache",
+        "_bestrelpathcache",
+        "_initialpaths",
+        "_initialpaths_with_parents",
+        "_initial_parts",
+        "_notfound",
+        "_fixturemanager",
+        "_setupstate",
+        "_norecursepatterns",
+        "_shouldstop",
+        "_shouldfail",
+        "config",
+        "parent",
+        "session",
+        "own_markers",
+        "stash",
+        "name",
+        "path",
+        "_nodeid",
+        "_store",
+        "ihook",
+        "keywords",
+        "trace",
+        "startpath",
+    }
+)
+
+
+def _discover_collection_hook_targets(
+    py_config: Any, tracer: _WorkerTracer
+) -> tuple[list[Any], list[Any]]:
+    """Return `(targets, hook_fns)` for non-core plugins implementing collection hooks."""
+    targets: list[Any] = []
+    hook_fns: list[Any] = []
+    seen_ids: set[int] = set()
+    seen_fn_ids: set[int] = set()
+    pm = py_config.pluginmanager
+    for hook_name in ("pytest_collection_modifyitems", "pytest_collection_finish", "pytest_collection"):
+        hook = getattr(pm.hook, hook_name, None)
+        if hook is None:
+            continue
+        for impl in hook.get_hookimpls():
+            plugin = getattr(impl, "plugin", None)
+            if plugin is None:
+                continue
+            fn = getattr(impl, "function", None)
+            fn_mod_name = getattr(fn, "__module__", "") or ""
+            if (
+                fn_mod_name.startswith("_pytest.")
+                or fn_mod_name == "_pytest"
+                or fn_mod_name.startswith("pluggy.")
+                or fn_mod_name == "pluggy"
+                or fn_mod_name.startswith("pytest_django.")
+                or fn_mod_name == "pytest_django"
+                or fn_mod_name == "__main__"
+            ):
+                continue
+            if fn is not None and id(fn) not in seen_fn_ids:
+                seen_fn_ids.add(id(fn))
+                hook_fns.append(fn)
+            if id(plugin) not in seen_ids:
+                seen_ids.add(id(plugin))
+                targets.append(plugin)
+            if not _is_module_object(plugin):
+                def_mod = sys.modules.get(type(plugin).__module__)
+                if _is_module_object(def_mod) and id(def_mod) not in seen_ids:
+                    seen_ids.add(id(def_mod))
+                    targets.append(def_mod)
+    frontier = [t for t in targets if _is_module_object(t)]
+    for _ in range(2):
+        next_frontier: list[Any] = []
+        for mod in frontier:
+            mod_dict = object.__getattribute__(mod, "__dict__")
+            if not isinstance(mod_dict, dict):
+                continue
+            for val in list(mod_dict.values()):
+                if not _is_module_object(val) or id(val) in seen_ids:
+                    continue
+                v_dict = object.__getattribute__(val, "__dict__")
+                vf = v_dict.get("__file__") if isinstance(v_dict, dict) else None
+                if isinstance(vf, str) and vf and tracer._is_user_code_file(vf):
+                    seen_ids.add(id(val))
+                    targets.append(val)
+                    next_frontier.append(val)
+        frontier = next_frontier
+    return targets, hook_fns
+
+
+def _digest_state_value(val: Any, depth: int, budget: list[int], seen: set[int]) -> bytes:
+    """Compute a safe, proxy-proof structural digest using C-level `type()` checks only."""
+    if budget[0] <= 0:
+        return b"B"
+    budget[0] -= 1
+    vt = type(val)
+    if val is None:
+        return b"N"
+    if vt is bool:
+        return b"T" if val else b"F"
+    if vt is int:
+        return f"I:{val}".encode("ascii")
+    if vt is float:
+        return f"D:{val!r}".encode("ascii")
+    if vt is str:
+        return hashlib.blake2b(b"S:" + val.encode("utf-8", errors="surrogatepass"), digest_size=12).digest()
+    if vt is bytes:
+        return hashlib.blake2b(b"Y:" + val, digest_size=12).digest()
+    if depth <= 0:
+        return f"L:{vt.__qualname__}:{id(val)}".encode("utf-8", errors="ignore")
+
+    vid = id(val)
+    if vid in seen:
+        return b"C"
+
+    if vt is list or vt is tuple:
+        seen.add(vid)
+        h = hashlib.blake2b(digest_size=12)
+        h.update(b"LIST:" if vt is list else b"TUP:")
+        h.update(str(len(val)).encode("ascii"))
+        for elem in val[:128]:
+            h.update(b",")
+            h.update(_digest_state_value(elem, depth - 1, budget, seen))
+        seen.discard(vid)
+        return h.digest()
+    if vt is set or vt is frozenset:
+        seen.add(vid)
+        h = hashlib.blake2b(digest_size=12)
+        h.update(b"SET:" if vt is set else b"FSET:")
+        h.update(str(len(val)).encode("ascii"))
+        parts = sorted(
+            _digest_state_value(elem, depth - 1, budget, seen) for elem in list(val)[:128]
+        )
+        for part in parts:
+            h.update(b",")
+            h.update(part)
+        seen.discard(vid)
+        return h.digest()
+    if vt is dict:
+        seen.add(vid)
+        h = hashlib.blake2b(digest_size=12)
+        h.update(b"DICT:")
+        h.update(str(len(val)).encode("ascii"))
+        pairs = sorted(
+            (
+                _digest_state_value(k, depth - 1, budget, seen),
+                _digest_state_value(v, depth - 1, budget, seen),
+            )
+            for k, v in list(val.items())[:128]
+        )
+        for kd, vd in pairs:
+            h.update(b";")
+            h.update(kd)
+            h.update(b"=")
+            h.update(vd)
+        seen.discard(vid)
+        return h.digest()
+
+    if (
+        vt not in _INSPECTABLE_CALLABLE_TYPES
+        and not issubclass(vt, (type, types.ModuleType))
+    ):
+        vmod = getattr(vt, "__module__", "") or ""
+        if (
+            vmod
+            and not vmod.startswith(("builtins", "django.", "_pytest.", "pluggy.", "pytest_django."))
+            and not vmod.startswith("_")
+        ):
+            try:
+                inst_dict = object.__getattribute__(val, "__dict__")
+            except AttributeError:
+                inst_dict = None
+            if type(inst_dict) is dict:
+                seen.add(vid)
+                h = hashlib.blake2b(digest_size=12)
+                h.update(b"OBJ:")
+                h.update(vt.__qualname__.encode("utf-8", errors="ignore"))
+                h.update(_digest_state_value(inst_dict, depth - 1, budget, seen))
+                seen.discard(vid)
+                return h.digest()
+
+    return f"O:{vt.__qualname__}:{vid}".encode("utf-8", errors="ignore")
+
+
+def _snapshot_collection_hook_state(
+    targets_and_fns: tuple[list[Any], list[Any]], py_config: Any, session: Any
+) -> bytes:
+    """Compute a structural state digest across non-core collection hooks, closures, `config.stash`, and `session`."""
+    targets, hook_fns = targets_and_fns
+    h = hashlib.blake2b(digest_size=16)
+    budget = [2048]
+    seen: set[int] = set()
+    for t in targets:
+        h.update(b"\0T:")
+        try:
+            t_dict = object.__getattribute__(t, "__dict__")
+        except AttributeError:
+            t_dict = None
+        if type(t_dict) is dict:
+            for k in sorted(k for k in t_dict.keys() if isinstance(k, str) and not k.startswith("__")):
+                h.update(k.encode("utf-8", errors="ignore"))
+                h.update(b"=")
+                h.update(_digest_state_value(t_dict[k], 3, budget, seen))
+                h.update(b"\n")
+    for fn in hook_fns:
+        closure = getattr(fn, "__closure__", None)
+        if closure:
+            h.update(b"\0CL:")
+            for cell in closure:
+                try:
+                    cval = cell.cell_contents
+                except ValueError:
+                    h.update(b"EMPTY;")
+                else:
+                    h.update(_digest_state_value(cval, 3, budget, seen))
+                    h.update(b";")
+    stash = getattr(py_config, "stash", None)
+    if stash is not None:
+        try:
+            storage = object.__getattribute__(stash, "_storage")
+        except AttributeError:
+            storage = None
+        if type(storage) is dict:
+            h.update(b"\0STASH:")
+            h.update(_digest_state_value(storage, 3, budget, seen))
+    try:
+        sess_dict = object.__getattribute__(session, "__dict__")
+    except AttributeError:
+        sess_dict = None
+    if type(sess_dict) is dict:
+        h.update(b"\0SESS:")
+        for k in sorted(
+            k
+            for k in sess_dict.keys()
+            if isinstance(k, str) and k not in _SESSION_BOOKKEEPING_KEYS
+        ):
+            h.update(k.encode("utf-8", errors="ignore"))
+            h.update(b"=")
+            h.update(_digest_state_value(sess_dict[k], 3, budget, seen))
+            h.update(b"\n")
+    return h.digest()
 
 
 def _make_keepalive_item(session: Any) -> Any:
@@ -2616,15 +3317,17 @@ def main() -> int:
         bootstrap_cap = tracer.end_collect() or _CollectCapture()
         tracer.pause()
 
-    worker_plugin.pluginmanager = py_config.pluginmanager
+    worker_plugin.bind_pluginmanager(py_config.pluginmanager)
+    tracer.register_plugins_from_pluginmanager(py_config.pluginmanager, bootstrap_cap)
     tracer.snapshot_post_bootstrap_env()
 
-    # Record every registered in-repo pytest plugin/conftest module into `bootstrap_cap` so
-    # dynamically computed `pytest_plugins` (invisible to static AST) are still verified.
+    # Record every registered in-repo pytest plugin/conftest module (including defining modules of
+    # plugin instances) into `bootstrap_cap` so dynamic plugins are still verified.
     for plugin in py_config.pluginmanager.get_plugins():
-        if not _is_module_object(plugin):
+        p_mod = plugin if _is_module_object(plugin) else sys.modules.get(type(plugin).__module__)
+        if not _is_module_object(p_mod):
             continue
-        p_dict = object.__getattribute__(plugin, "__dict__")
+        p_dict = object.__getattribute__(p_mod, "__dict__")
         p_file = p_dict.get("__file__") if isinstance(p_dict, dict) else None
         if not isinstance(p_file, str) or not p_file:
             continue
@@ -2636,6 +3339,10 @@ def main() -> int:
         p_dep = tracer.module_collect_deps.get(p_key)
         if p_dep is not None:
             bootstrap_cap.merge_from(p_dep)
+
+    collection_hook_targets = _discover_collection_hook_targets(py_config, tracer)
+    known_conftest_count = len(getattr(py_config.pluginmanager, "_conftest_plugins", ()) or ())
+    worker_collection_state_mutated = False
 
     keepalive_sentinel = _make_keepalive_item(session)
     module_safe_cache: dict[Path, bool] = {}
@@ -2767,30 +3474,74 @@ def main() -> int:
                     cov_running = True
 
             worker_plugin.reset_unit()
-            _prepare_fixturemanager_for_unit(session, py_config)
             db_before_ms = float(db_stats["db_setup_ms"])
             hits_before = int(db_stats["db_template_hits"])
 
-            if trace_enabled:
-                tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)
-                tracer.begin_collect()
-            else:
+            if not trace_enabled:
                 worker_had_untraced_collection = True
                 tracer.pause()
 
             t_col0 = _ORIG_PERF_COUNTER()
             collect_error: str | None = None
             items: list[Any] = []
-            try:
-                with contextlib.redirect_stdout(io.StringIO()):
-                    collected = list(session.perform_collect(args=paths, genitems=True))
-                items = collected
-            except BaseException as exc:
-                if isinstance(exc, KeyboardInterrupt):
-                    raise
-                collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
-            finally:
-                collect_cap = tracer.end_collect() if trace_enabled else None
+            norm_unit_paths = [p.replace("\\", "/") for p in paths]
+            per_file_collect_caps: dict[str, _CollectCapture] = {}
+            per_file_all_in_self: dict[str, bool] = {}
+            per_file_has_items: set[str] = set()
+
+            for raw_p, norm_p in zip(paths, norm_unit_paths):
+                _prepare_fixturemanager_for_unit(session, py_config)
+                prev_hook_targets = collection_hook_targets
+                has_hook_targets = bool(prev_hook_targets[0] or prev_hook_targets[1])
+                hook_state_before = (
+                    _snapshot_collection_hook_state(prev_hook_targets, py_config, session)
+                    if (trace_enabled and has_hook_targets and not worker_collection_state_mutated)
+                    else None
+                )
+                if trace_enabled:
+                    tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)
+                    tracer.begin_collect()
+                sub_items: list[Any] = []
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        sub_items = list(session.perform_collect(args=[raw_p], genitems=True))
+                except BaseException as exc:
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                    collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+                finally:
+                    file_collect_cap = tracer.end_collect() if trace_enabled else None
+                worker_plugin.check_dynamic_plugins()
+                if hook_state_before is not None and not worker_collection_state_mutated:
+                    hook_state_after = _snapshot_collection_hook_state(
+                        prev_hook_targets, py_config, session
+                    )
+                    if hook_state_after != hook_state_before:
+                        worker_collection_state_mutated = True
+                cur_conftest_count = len(
+                    getattr(py_config.pluginmanager, "_conftest_plugins", ()) or ()
+                )
+                if cur_conftest_count != known_conftest_count:
+                    known_conftest_count = cur_conftest_count
+                    collection_hook_targets = _discover_collection_hook_targets(py_config, tracer)
+                if file_collect_cap is not None:
+                    per_file_collect_caps[norm_p] = file_collect_cap
+                if collect_error or worker_plugin.collection_errors:
+                    break
+                all_in_self = True
+                for it in sub_items:
+                    rel = _normalize_repo_rel(
+                        getattr(it, "path", None), tracer.root_str, tracer.root_lower
+                    )
+                    if rel is None:
+                        rel = it.nodeid.split("::", 1)[0].replace("\\", "/")
+                    if rel != norm_p:
+                        all_in_self = False
+                    per_file_has_items.add(rel)
+                per_file_all_in_self[norm_p] = all_in_self
+                items.extend(sub_items)
+
+            session.items = items
             collect_ms = round((_ORIG_PERF_COUNTER() - t_col0) * 1000.0, 3)
 
             if collect_error or worker_plugin.collection_errors:
@@ -2806,82 +3557,68 @@ def main() -> int:
                 )
                 continue
 
-            norm_unit_paths = [p.replace("\\", "/") for p in paths]
-            norm_unit_path_set = set(norm_unit_paths)
-            unfiltered_files: set[str] = set()
-            all_prefixes_in_unit = True
-            for it in items:
-                rel = _normalize_repo_rel(
-                    getattr(it, "path", None), tracer.root_str, tracer.root_lower
-                )
-                if rel is None:
-                    rel = it.nodeid.split("::", 1)[0].replace("\\", "/")
-                if rel not in norm_unit_path_set:
-                    all_prefixes_in_unit = False
-                unfiltered_files.add(rel)
-
             empty_files_payload: list[dict[str, Any]] = []
             if (
                 trace_enabled
+                and _WORKER_HAS_STABLE_HASH_SEED
                 and not worker_had_untraced_collection
+                and not worker_plugin.dynamic_plugin_registered
+                and not worker_collection_state_mutated
+                and not bootstrap_cap.tainted
                 and explicit_nodeids is None
                 and shard_index == 0
-                and all_prefixes_in_unit
             ):
-                unit_tainted = bootstrap_cap.tainted or (
-                    bool(collect_cap.tainted) if collect_cap is not None else False
-                )
-                unit_envs = bootstrap_cap.env_vars_read | (
-                    collect_cap.env_vars_read if collect_cap is not None else set()
-                )
-                unit_assets = bootstrap_cap.read_assets | (
-                    collect_cap.read_assets if collect_cap is not None else set()
-                )
-                unit_py = bootstrap_cap.opened_py_files | (
-                    collect_cap.opened_py_files if collect_cap is not None else set()
-                )
-                if not unit_tainted:
-                    for norm_p in norm_unit_paths:
-                        if norm_p in unfiltered_files or norm_p in worker_plugin.skipped_files:
-                            continue
-                        fcap = worker_plugin.file_collect_caps.get(norm_p)
-                        abs_norm_p = os.path.abspath(str(project_root / norm_p))
-                        mod_dep_key = abs_norm_p.lower() if sys.platform == "win32" else abs_norm_p
-                        cached_mod_dep = tracer.module_collect_deps.get(mod_dep_key)
-                        if (fcap is not None and fcap.tainted) or (
-                            cached_mod_dep is not None and cached_mod_dep.tainted
-                        ):
-                            continue
-                        entry: dict[str, Any] = {
-                            "file_path": norm_p,
-                            "deselected": worker_plugin.deselected_by_file.get(norm_p, 0),
-                        }
-                        merged_envs = (
-                            unit_envs
-                            | (fcap.env_vars_read if fcap is not None else set())
-                            | (cached_mod_dep.env_vars_read if cached_mod_dep is not None else set())
+                for norm_p in norm_unit_paths:
+                    if (
+                        norm_p in per_file_has_items
+                        or norm_p in worker_plugin.skipped_files
+                        or not per_file_all_in_self.get(norm_p, False)
+                    ):
+                        continue
+                    p_col_cap = per_file_collect_caps.get(norm_p)
+                    if p_col_cap is not None and p_col_cap.tainted:
+                        continue
+                    fcap = worker_plugin.file_collect_caps.get(norm_p)
+                    abs_norm_p = os.path.abspath(str(project_root / norm_p))
+                    mod_dep_key = abs_norm_p.lower() if sys.platform == "win32" else abs_norm_p
+                    cached_mod_dep = tracer.module_collect_deps.get(mod_dep_key)
+                    if (fcap is not None and fcap.tainted) or (
+                        cached_mod_dep is not None and cached_mod_dep.tainted
+                    ):
+                        continue
+                    entry: dict[str, Any] = {
+                        "file_path": norm_p,
+                        "deselected": worker_plugin.deselected_by_file.get(norm_p, 0),
+                    }
+                    merged_envs = (
+                        bootstrap_cap.env_vars_read
+                        | (p_col_cap.env_vars_read if p_col_cap is not None else set())
+                        | (fcap.env_vars_read if fcap is not None else set())
+                        | (cached_mod_dep.env_vars_read if cached_mod_dep is not None else set())
+                    )
+                    merged_assets = (
+                        bootstrap_cap.read_assets
+                        | (p_col_cap.read_assets if p_col_cap is not None else set())
+                        | (fcap.read_assets if fcap is not None else set())
+                        | (cached_mod_dep.read_assets if cached_mod_dep is not None else set())
+                    )
+                    merged_py = (
+                        bootstrap_cap.opened_py_files
+                        | (p_col_cap.opened_py_files if p_col_cap is not None else set())
+                        | (fcap.opened_py_files if fcap is not None else set())
+                        | (
+                            cached_mod_dep.opened_py_files
+                            if cached_mod_dep is not None
+                            else set()
                         )
-                        merged_assets = (
-                            unit_assets
-                            | (fcap.read_assets if fcap is not None else set())
-                            | (cached_mod_dep.read_assets if cached_mod_dep is not None else set())
-                        )
-                        merged_py = (
-                            unit_py
-                            | (fcap.opened_py_files if fcap is not None else set())
-                            | (
-                                cached_mod_dep.opened_py_files
-                                if cached_mod_dep is not None
-                                else set()
-                            )
-                        )
-                        if merged_envs:
-                            entry["collection_env_vars"] = sorted(merged_envs)
-                        if merged_assets:
-                            entry["collection_read_assets"] = sorted(merged_assets)
-                        if merged_py:
-                            entry["collection_py_files"] = sorted(merged_py)
-                        empty_files_payload.append(entry)
+                    )
+                    if merged_envs:
+                        entry["collection_env_vars"] = sorted(merged_envs)
+                    if merged_assets:
+                        entry["collection_read_assets"] = sorted(merged_assets)
+                    if merged_py:
+                        entry["collection_py_files"] = sorted(merged_py)
+                    empty_files_payload.append(entry)
 
             if exclude_nodeids:
                 excluded = set(exclude_nodeids)
@@ -2925,6 +3662,8 @@ def main() -> int:
             }
             if empty_files_payload:
                 unit_collected_msg["empty_files"] = empty_files_payload
+            if worker_plugin.dynamic_plugin_registered:
+                unit_collected_msg["dynamic_plugin_registered"] = True
             chan.send(unit_collected_msg)
 
             if collect_only:
