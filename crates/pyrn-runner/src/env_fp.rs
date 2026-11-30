@@ -16,6 +16,7 @@
 //!   unreadable `site-packages`, broken symlinks, or walks exceeding safety caps.
 
 use crate::isolation::clean_canonical_path;
+use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -309,6 +310,19 @@ pub fn compute_interpreter_env_fingerprint(
     python_exe: &str,
     env_map: &BTreeMap<String, String>,
 ) -> Option<InterpreterEnvFingerprint> {
+    compute_interpreter_env_fingerprint_with_indexed_files(project_root, python_exe, env_map, None)
+}
+
+/// Like [`compute_interpreter_env_fingerprint`], allowing callers that already loaded
+/// `InMemoryTree` to supply the indexed `.py` file set so in-project editable / `PYTHONPATH`
+/// coverage checks avoid re-walking the repository.
+#[must_use]
+pub fn compute_interpreter_env_fingerprint_with_indexed_files(
+    project_root: &Path,
+    python_exe: &str,
+    env_map: &BTreeMap<String, String>,
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+) -> Option<InterpreterEnvFingerprint> {
     if env_is_non_empty(env_map, "PYTHONHOME") {
         return None;
     }
@@ -316,6 +330,7 @@ pub fn compute_interpreter_env_fingerprint(
     let project_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
+    let mut repo_index = RepoIndexCache::new(&project_canon, indexed_repo_py_files);
     let mut project_roots: Vec<&Path> = vec![project_canon.as_path()];
     if project_root != project_canon.as_path() {
         project_roots.push(project_root);
@@ -449,6 +464,7 @@ pub fn compute_interpreter_env_fingerprint(
             venv_root.as_deref(),
             &venv_roots,
             env_map,
+            &mut repo_index,
             &mut external_walk_budget,
         )?;
         recorded_site_dirs.push(site_dir);
@@ -488,6 +504,7 @@ pub fn compute_interpreter_env_fingerprint(
                             venv_root.as_deref(),
                             &venv_roots,
                             env_map,
+                            &mut repo_index,
                             &mut external_walk_budget,
                         )?;
                         recorded_site_dirs.push(canon_user);
@@ -509,6 +526,7 @@ pub fn compute_interpreter_env_fingerprint(
             &project_canon,
             &project_roots,
             &venv_roots,
+            &mut repo_index,
             &mut external_walk_budget,
         )?;
     } else {
@@ -1220,6 +1238,49 @@ struct PendingContentHash {
     normalize_text: bool,
 }
 
+/// Lazy provider for the exact set of repository-relative `.py` paths indexed by
+/// `InMemoryTree::load_from_fs` (respecting `.gitignore`, Git exclude rules, and ignored dirs).
+struct RepoIndexCache<'a> {
+    project_canon: &'a Path,
+    provided: Option<&'a BTreeSet<String>>,
+    loaded: Option<BTreeSet<String>>,
+}
+
+impl<'a> RepoIndexCache<'a> {
+    fn new(project_canon: &'a Path, provided: Option<&'a BTreeSet<String>>) -> Self {
+        Self {
+            project_canon,
+            provided,
+            loaded: None,
+        }
+    }
+
+    fn indexed_py_files(&mut self) -> Option<&BTreeSet<String>> {
+        if let Some(p) = self.provided {
+            return Some(p);
+        }
+        if self.loaded.is_none() {
+            let tree = InMemoryTree::load_from_fs(self.project_canon).ok()?;
+            let set: BTreeSet<String> = tree
+                .paths()
+                .iter()
+                .filter(|p| p.ends_with(".py"))
+                .map(|p| normalize_rel_path(p))
+                .collect();
+            self.loaded = Some(set);
+        }
+        self.loaded.as_ref()
+    }
+}
+
+fn is_native_shared_lib(lower: &str) -> bool {
+    lower.ends_with(".so")
+        || lower.contains(".so.")
+        || lower.ends_with(".pyd")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".dylib")
+}
+
 /// Content-verify and hash an entire `site-packages` / `dist-packages` / user-site tree
 /// deterministically and portably without blindly trusting install-time `RECORD` hashes.
 #[allow(clippy::too_many_arguments)]
@@ -1231,6 +1292,7 @@ fn hash_site_dir(
     venv_canon: Option<&Path>,
     venv_roots: &[&Path],
     env_map: &BTreeMap<String, String>,
+    repo_index: &mut RepoIndexCache<'_>,
     external_walk_budget: &mut usize,
 ) -> Option<()> {
     let normalizer = PortableNormalizer::new(project_roots, venv_roots, &[site_dir]);
@@ -1270,6 +1332,7 @@ fn hash_site_dir(
                     venv_canon,
                     site_dir,
                     &normalizer,
+                    repo_index,
                     external_walk_budget,
                 )?;
                 has_editable_dist |= was_editable;
@@ -1300,6 +1363,7 @@ fn hash_site_dir(
             &normalizer,
             has_editable_dist,
             env_map,
+            repo_index,
             external_walk_budget,
         )?;
     }
@@ -1380,9 +1444,7 @@ fn hash_site_dir(
                     || lower.ends_with(".pyi")
                     || lower.ends_with(".pyc")
                     || lower.ends_with(".pyo")
-                    || lower.ends_with(".so")
-                    || lower.ends_with(".pyd")
-                    || lower.ends_with(".dylib")
+                    || is_native_shared_lib(&lower)
                     || lower.ends_with(".egg")
                     || lower.ends_with(".whl")
                     || lower.ends_with(".zip")
@@ -1504,6 +1566,7 @@ fn hash_files_parallel(
 }
 
 /// Returns `Some(is_editable)` on success or `None` on fail-closed error.
+#[allow(clippy::too_many_arguments)]
 fn hash_direct_url_json(
     hasher: &mut blake3::Hasher,
     raw: &str,
@@ -1511,6 +1574,7 @@ fn hash_direct_url_json(
     venv_canon: Option<&Path>,
     site_dir: &Path,
     normalizer: &PortableNormalizer,
+    repo_index: &mut RepoIndexCache<'_>,
     walk_budget: &mut usize,
 ) -> Option<bool> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -1547,10 +1611,11 @@ fn hash_direct_url_json(
             hash_referenced_dir_target(
                 hasher,
                 &local_dir,
-                site_dir,
+                Some(site_dir),
                 project_canon,
                 venv_canon,
                 normalizer,
+                repo_index,
                 walk_budget,
             )?;
             return Some(true);
@@ -1595,6 +1660,7 @@ fn hash_pth_file(
     normalizer: &PortableNormalizer,
     has_editable_dist: bool,
     env_map: &BTreeMap<String, String>,
+    repo_index: &mut RepoIndexCache<'_>,
     walk_budget: &mut usize,
 ) -> Option<()> {
     for line in text.lines() {
@@ -1620,10 +1686,11 @@ fn hash_pth_file(
         hash_referenced_dir_target(
             hasher,
             &target,
-            site_dir,
+            Some(site_dir),
             project_canon,
             venv_canon,
             normalizer,
+            repo_index,
             walk_budget,
         )?;
     }
@@ -1706,13 +1773,15 @@ fn is_safe_ascii_ident(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hash_referenced_dir_target(
     hasher: &mut blake3::Hasher,
     target: &Path,
-    site_dir: &Path,
+    site_dir: Option<&Path>,
     project_canon: &Path,
     venv_canon: Option<&Path>,
     normalizer: &PortableNormalizer,
+    repo_index: &mut RepoIndexCache<'_>,
     walk_budget: &mut usize,
 ) -> Option<()> {
     match fs::symlink_metadata(target) {
@@ -1725,8 +1794,9 @@ fn hash_referenced_dir_target(
     }
     let canon = clean_canonical_path(fs::canonicalize(target).ok()?);
     // 1. Inside `site_dir`: already fully content-hashed by `hash_site_dir` Pass 3.
-    if canon.is_dir()
-        && let Some(rel) = strip_prefix_portable(&canon, site_dir)
+    if let Some(sd) = site_dir
+        && canon.is_dir()
+        && let Some(rel) = strip_prefix_portable(&canon, sd)
     {
         write_lp(hasher, b"target:site");
         write_lp(hasher, rel.as_bytes());
@@ -1753,17 +1823,23 @@ fn hash_referenced_dir_target(
         }
         return None;
     }
-    // 3. Inside `project_canon`: tracked by `InMemoryTree` unless it is a file archive or sits
-    //    under a directory excluded from repository indexing (hidden dirs, build/dist/target, or
-    //    nested virtualenvs with `pyvenv.cfg`), in which case content-hash it directly.
+    // 3. Inside `project_canon`: verify actual coverage against `InMemoryTree::load_from_fs`
+    //    so `.gitignore`-excluded dirs (e.g. `vendor_dep`), hidden/venv/build dirs, and native
+    //    shared libraries/sourceless bytecode inside the repo are always content-hashed while
+    //    tracked `.py` files keep fine-grained per-test TIA/CAS invalidation!
     if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
         write_lp(hasher, b"target:project");
         write_lp(hasher, rel.as_bytes());
         if canon.is_dir() {
-            if has_potentially_ignored_component(&rel) || has_pyvenv_ancestor(&canon, project_canon)
-            {
-                hash_external_code_dir(hasher, &canon, normalizer, walk_budget)?;
-            }
+            let indexed = repo_index.indexed_py_files()?;
+            hash_uncovered_project_dir(
+                hasher,
+                &canon,
+                project_canon,
+                indexed,
+                normalizer,
+                walk_budget,
+            )?;
             return Some(());
         }
         if canon.is_file() {
@@ -1794,18 +1870,155 @@ fn hash_referenced_dir_target(
     None
 }
 
-fn has_pyvenv_ancestor(path: &Path, stop_at: &Path) -> bool {
-    let mut cur = Some(path);
-    while let Some(dir) = cur {
-        if dir.join("pyvenv.cfg").is_file() {
-            return true;
-        }
-        if dir == stop_at {
-            break;
-        }
-        cur = dir.parent();
+/// Fingerprint additional search-path directories (such as `pythonpath` entries from pytest
+/// config files or `-o pythonpath=...`) using the same coverage-aware hashing as `.pth`/`PYTHONPATH`.
+pub(crate) fn hash_extra_search_paths(
+    hasher: &mut blake3::Hasher,
+    paths: &[PathBuf],
+    project_canon: &Path,
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+) -> Option<()> {
+    let normalizer = PortableNormalizer::new(&[project_canon], &[], &[]);
+    let mut repo_index = RepoIndexCache::new(project_canon, indexed_repo_py_files);
+    let mut walk_budget = MAX_EXTERNAL_WALK_FILES;
+    write_lp(hasher, b"extra_search_paths");
+    write_u64(hasher, paths.len() as u64);
+    for target in paths {
+        hash_referenced_dir_target(
+            hasher,
+            target,
+            None,
+            project_canon,
+            None,
+            &normalizer,
+            &mut repo_index,
+            &mut walk_budget,
+        )?;
     }
-    false
+    Some(())
+}
+
+/// Walk an in-project referenced directory and hash EVERY relevant file NOT covered by
+/// `indexed_repo_py_files` (catching `.gitignore`d dirs like `vendor_dep/`, excluded subdirs like
+/// `.venv/src/dep` or `build/dep`, sourceless `.pyc`, and native `.dll`/`.so.*`/`.pyd` libraries),
+/// without folding tracked repository `.py` files into the global environment fingerprint.
+fn hash_uncovered_project_dir(
+    hasher: &mut blake3::Hasher,
+    root: &Path,
+    project_canon: &Path,
+    indexed_repo_py_files: &BTreeSet<String>,
+    normalizer: &PortableNormalizer,
+    walk_budget: &mut usize,
+) -> Option<()> {
+    let mut files: Vec<PendingContentHash> = Vec::new();
+    let mut alias_records: Vec<(String, String)> = Vec::new();
+    let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    let is_repo_root = root == project_canon;
+
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let canon_dir = clean_canonical_path(fs::canonicalize(&dir).ok()?);
+        if let Some(first_rel) = visited_dirs.get(&canon_dir) {
+            if !rel_prefix.is_empty() {
+                alias_records.push((rel_prefix, first_rel.clone()));
+            }
+            continue;
+        }
+        visited_dirs.insert(canon_dir, rel_prefix.clone());
+
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        for entry_res in fs::read_dir(&dir).ok()? {
+            let entry = entry_res.ok()?;
+            children.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
+        for (name, path) in children {
+            if name.starts_with('.')
+                || matches!(name.as_str(), "__pycache__" | "node_modules" | "htmlcov")
+            {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let meta = fs::metadata(&path).ok()?;
+            if meta.is_dir() {
+                if path.join("pyvenv.cfg").is_file() {
+                    continue;
+                }
+                if is_repo_root
+                    && rel_prefix.is_empty()
+                    && matches!(name.as_str(), "target" | "build" | "dist")
+                    && !path.join("__init__.py").is_file()
+                {
+                    continue;
+                }
+                child_dirs.push((path, rel));
+            } else if meta.is_file() {
+                let lower = name.to_ascii_lowercase();
+                let is_relevant = lower.ends_with(".py")
+                    || lower.ends_with(".pyi")
+                    || lower.ends_with(".pyc")
+                    || lower.ends_with(".pyo")
+                    || lower.ends_with(".pth")
+                    || lower.ends_with(".egg-link")
+                    || is_native_shared_lib(&lower)
+                    || lower == "entry_points.txt"
+                    || lower == "metadata"
+                    || lower == "pkg-info";
+                if !is_relevant {
+                    continue;
+                }
+                // Tracked `.py` files present in `InMemoryTree` are already hashed per-test with
+                // symbol-level granularity; only hash files NOT covered by `InMemoryTree`!
+                if lower.ends_with(".py")
+                    && let Ok(canon_file) = fs::canonicalize(&path).map(clean_canonical_path)
+                    && let Some(repo_rel) = strip_prefix_portable(&canon_file, project_canon)
+                    && indexed_repo_py_files.contains(&repo_rel)
+                {
+                    continue;
+                }
+                if *walk_budget == 0 {
+                    return None;
+                }
+                *walk_budget -= 1;
+                let normalize_text = lower.ends_with(".pth") || lower.ends_with(".egg-link");
+                files.push(PendingContentHash {
+                    rel,
+                    path,
+                    normalize_text,
+                });
+            }
+        }
+        for item in child_dirs.into_iter().rev() {
+            stack.push(item);
+        }
+    }
+
+    alias_records.sort();
+    write_lp(hasher, b"proj_uncovered");
+    write_u64(hasher, alias_records.len() as u64);
+    for (rel, target) in alias_records {
+        write_lp(hasher, rel.as_bytes());
+        write_lp(hasher, target.as_bytes());
+    }
+
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let digests = hash_files_parallel(&files, normalizer)?;
+    write_u64(hasher, files.len() as u64);
+    for (item, (len, digest)) in files.iter().zip(digests) {
+        write_lp(hasher, item.rel.as_bytes());
+        write_u64(hasher, len);
+        hasher.update(&digest);
+    }
+    Some(())
 }
 
 fn hash_pythonpath(
@@ -1814,6 +2027,7 @@ fn hash_pythonpath(
     project_canon: &Path,
     project_roots: &[&Path],
     venv_roots: &[&Path],
+    repo_index: &mut RepoIndexCache<'_>,
     walk_budget: &mut usize,
 ) -> Option<()> {
     let normalizer = PortableNormalizer::new(project_roots, venv_roots, &[]);
@@ -1839,11 +2053,16 @@ fn hash_pythonpath(
                 if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
                     write_lp(hasher, b"pp:project");
                     write_lp(hasher, rel.as_bytes());
-                    if canon.is_dir()
-                        && (has_potentially_ignored_component(&rel)
-                            || has_pyvenv_ancestor(&canon, project_canon))
-                    {
-                        hash_external_code_dir(hasher, &canon, &normalizer, walk_budget)?;
+                    if canon.is_dir() {
+                        let indexed = repo_index.indexed_py_files()?;
+                        hash_uncovered_project_dir(
+                            hasher,
+                            &canon,
+                            project_canon,
+                            indexed,
+                            &normalizer,
+                            walk_budget,
+                        )?;
                     } else if canon.is_file() {
                         let len = fs::metadata(&canon).ok()?.len();
                         if len > MAX_PYTHONPATH_ARCHIVE_BYTES {
@@ -1868,25 +2087,6 @@ fn hash_pythonpath(
         }
     }
     Some(())
-}
-
-pub(crate) fn has_potentially_ignored_component(rel_posix: &str) -> bool {
-    rel_posix.split('/').any(|seg| {
-        seg.starts_with('.')
-            || matches!(
-                seg,
-                "__pycache__"
-                    | "build"
-                    | "dist"
-                    | "target"
-                    | "node_modules"
-                    | "venv"
-                    | "env"
-                    | "site-packages"
-                    | "dist-packages"
-                    | "htmlcov"
-            )
-    })
 }
 
 fn hash_external_code_dir(
@@ -1955,9 +2155,7 @@ fn hash_external_code_dir(
                     || lower.ends_with(".pyo")
                     || lower.ends_with(".pth")
                     || lower.ends_with(".egg-link")
-                    || lower.ends_with(".so")
-                    || lower.ends_with(".pyd")
-                    || lower.ends_with(".dylib")
+                    || is_native_shared_lib(&lower)
                     || lower == "entry_points.txt"
                     || lower == "metadata"
                     || lower == "pkg-info"
@@ -2735,6 +2933,91 @@ mod tests {
         assert_ne!(
             fp_no_after.fingerprint, fp_none.fingerprint,
             "removing an earlier-sorting package directory symlink alias must invalidate fingerprint"
+        );
+    }
+
+    #[test]
+    fn gitignored_in_project_editable_and_pythonpath_targets_are_content_hashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        // Initialize `.git` + `.gitignore` so `InMemoryTree::load_from_fs` ignores `vendor_dep/`.
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(&repo.join(".gitignore"), b"vendor_dep/\n");
+        write_file(&repo.join("src/app.py"), b"APP = 1\n");
+        write_file(&repo.join("vendor_dep/mod.py"), b"V = 1\n");
+
+        let (exe, venv_site) =
+            create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
+        write_file(
+            &venv_site.join("vendor.pth"),
+            format!("{}\n", repo.join("vendor_dep").display()).as_bytes(),
+        );
+
+        let env = BTreeMap::new();
+        let fp1 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+
+        // Editing tracked `src/app.py` (indexed by `InMemoryTree`) must NOT change the global env fp.
+        write_file(&repo.join("src/app.py"), b"APP = 2\n");
+        let fp_tracked =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_eq!(
+            fp1.fingerprint, fp_tracked.fingerprint,
+            "tracked repo files covered by InMemoryTree should keep global env_fp stable"
+        );
+
+        // Editing `.gitignore`d `vendor_dep/mod.py` MUST invalidate the `.pth` fingerprint!
+        write_file(&repo.join("vendor_dep/mod.py"), b"V = 2\n");
+        let fp_ignored =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp1.fingerprint, fp_ignored.fingerprint,
+            "editing a gitignored in-project .pth target must invalidate CAS env fingerprint"
+        );
+
+        // Same check for `PYTHONPATH=vendor_dep` (without `.pth`).
+        fs::remove_file(venv_site.join("vendor.pth")).unwrap();
+        let mut env_pp = BTreeMap::new();
+        env_pp.insert("PYTHONPATH".to_owned(), "vendor_dep".to_owned());
+        let fp_pp1 =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env_pp).unwrap();
+        write_file(&repo.join("vendor_dep/mod.py"), b"V = 3\n");
+        let fp_pp2 =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env_pp).unwrap();
+        assert_ne!(
+            fp_pp1.fingerprint, fp_pp2.fingerprint,
+            "editing a gitignored in-project PYTHONPATH target must invalidate CAS env fingerprint"
+        );
+    }
+
+    #[test]
+    fn bundled_dll_and_versioned_so_libraries_invalidate_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let (exe, venv_site) =
+            create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
+        write_file(&venv_site.join("nativepkg/__init__.py"), b"pass\n");
+        write_file(&venv_site.join("nativepkg/libdep.so.1"), b"elf-v1");
+        write_file(&venv_site.join("nativepkg/helper.dll"), b"pe-v1");
+
+        let env = BTreeMap::new();
+        let fp1 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+
+        write_file(&venv_site.join("nativepkg/libdep.so.1"), b"elf-v2");
+        let fp2 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp1.fingerprint, fp2.fingerprint,
+            "replacing a versioned shared object (*.so.1) must invalidate CAS env fingerprint"
+        );
+
+        write_file(&venv_site.join("nativepkg/helper.dll"), b"pe-v2");
+        let fp3 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            fp2.fingerprint, fp3.fingerprint,
+            "replacing a bundled DLL (*.dll) must invalidate CAS env fingerprint"
         );
     }
 }

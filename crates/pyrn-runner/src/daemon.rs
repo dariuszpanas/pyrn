@@ -113,6 +113,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         cfg.config_file.as_deref(),
         &cfg.extra_pytest_args,
         &daemon_env,
+        None,
     );
     let resolved_python = initial_runtime_env
         .as_ref()
@@ -361,6 +362,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     cfg.config_file.as_deref(),
                     &cfg.extra_pytest_args,
                     &daemon_env,
+                    None,
                 );
                 let new_runtime_env_fp = new_runtime_env.as_ref().map(|(_, fp)| fp.clone());
                 let runtime_env_changed = new_runtime_env_fp != daemon_runtime_env_fp;

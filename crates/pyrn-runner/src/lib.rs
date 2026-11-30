@@ -418,12 +418,19 @@ pub async fn execute_unified_run_with_env(
     // CAS reads and seeding) when the interpreter environment or explicit config cannot be
     // fingerprinted soundly.
     let runtime_fp_opt = if opts.cache && !run_cfg.collect_only {
+        let indexed_repo_py_files: BTreeSet<String> = tree
+            .paths()
+            .iter()
+            .filter(|p| p.ends_with(".py"))
+            .map(|p| normalize_rel_path(p))
+            .collect();
         compute_runtime_env_fingerprint(
             &project_root,
             &run_cfg.python_exe,
             run_cfg.config_file.as_deref(),
             &run_cfg.extra_pytest_args,
             &effective_interp_env,
+            Some(&indexed_repo_py_files),
         )
     } else {
         None
@@ -1032,16 +1039,20 @@ fn merge_env_override(
 }
 
 /// Read and hash any explicit pytest config file specified via `run_cfg.config_file` or `-c`
-/// inside `extra_pytest_args`. Returns `(false, None)` (fail closed) if a referenced config file
-/// cannot be read.
+/// inside `extra_pytest_args`, AND validate/content-hash any `pythonpath` search-path entries
+/// configured in explicit configs, auto-detected pytest configs, or `-o pythonpath=...` overrides.
+/// Returns `(false, None)` (fail closed) if a referenced config file cannot be read or contains
+/// unparsable `pythonpath` syntax.
 fn hash_explicit_pytest_configs(
     project_root: &Path,
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
 ) -> (bool, Option<String>) {
-    let mut cfg_paths: Vec<PathBuf> = Vec::new();
+    let mut explicit_cfg_paths: Vec<PathBuf> = Vec::new();
+    let mut override_pythonpaths: Vec<String> = Vec::new();
     if let Some(p) = config_file {
-        cfg_paths.push(p.to_path_buf());
+        explicit_cfg_paths.push(p.to_path_buf());
     }
     let mut idx = 0usize;
     while idx < extra_pytest_args.len() {
@@ -1051,35 +1062,53 @@ fn hash_explicit_pytest_configs(
         }
         if arg == "-c" || arg == "--config-file" {
             if let Some(next) = extra_pytest_args.get(idx + 1) {
-                cfg_paths.push(PathBuf::from(next));
+                explicit_cfg_paths.push(PathBuf::from(next));
                 idx += 2;
                 continue;
             }
             return (false, None);
         } else if let Some(rest) = arg.strip_prefix("-c=") {
-            cfg_paths.push(PathBuf::from(rest));
+            explicit_cfg_paths.push(PathBuf::from(rest));
         } else if let Some(rest) = arg.strip_prefix("--config-file=") {
-            cfg_paths.push(PathBuf::from(rest));
+            explicit_cfg_paths.push(PathBuf::from(rest));
         } else if let Some(rest) = arg.strip_prefix("-c")
             && !rest.is_empty()
         {
-            cfg_paths.push(PathBuf::from(rest));
+            explicit_cfg_paths.push(PathBuf::from(rest));
+        } else if arg == "-o" || arg == "--override-ini" {
+            if let Some(next) = extra_pytest_args.get(idx + 1) {
+                if let Some(val) = extract_override_pythonpath(next) {
+                    override_pythonpaths.push(val);
+                }
+                idx += 2;
+                continue;
+            }
+            return (false, None);
+        } else if let Some(rest) = arg
+            .strip_prefix("-o=")
+            .or_else(|| arg.strip_prefix("--override-ini="))
+            && let Some(val) = extract_override_pythonpath(rest)
+        {
+            override_pythonpaths.push(val);
         }
         idx += 1;
-    }
-
-    if cfg_paths.is_empty() {
-        return (true, None);
     }
 
     let project_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
+
+    // Collect resolved `pythonpath` directories from explicit configs, auto-detected repo config
+    // (when no explicit `-c` was passed), and `-o pythonpath=...` CLI overrides.
+    let mut resolved_pythonpaths: Vec<PathBuf> = Vec::new();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"pyrn.pytest-cfg.v2\0");
-    for raw in cfg_paths {
+    hasher.update(b"pyrn.pytest-cfg.v3\0");
+    let mut has_any_payload = false;
+
+    for raw in &explicit_cfg_paths {
+        has_any_payload = true;
         let resolved = if raw.is_absolute() {
-            raw
+            raw.clone()
         } else {
             project_canon.join(raw)
         };
@@ -1089,24 +1118,23 @@ fn hash_explicit_pytest_configs(
         let Ok(bytes) = fs::read(&canon_cfg) else {
             return (false, None);
         };
-        // Include normalized config file location because pytest resolves relative settings such
-        // as `pythonpath` against the config file's parent directory.
-        let lower_text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        let cfg_dir = canon_cfg.parent().unwrap_or(&project_canon);
+        let text = String::from_utf8_lossy(&bytes);
+        let Some(entries) = parse_pytest_config_pythonpath(&canon_cfg, &text) else {
+            return (false, None);
+        };
+        for entry in entries {
+            let p = PathBuf::from(&entry);
+            resolved_pythonpaths.push(if p.is_absolute() { p } else { cfg_dir.join(p) });
+        }
+
+        // Include normalized config file location because pytest resolves relative settings
+        // against the config file's parent directory.
         if let Some(rel) = env_fp::strip_prefix_portable(&canon_cfg, &project_canon) {
-            if lower_text.contains("pythonpath")
-                && (env_fp::has_potentially_ignored_component(&rel) || lower_text.contains(".."))
-            {
-                return (false, None);
-            }
             hasher.update(b"loc:project\0");
             hasher.update(&(rel.len() as u64).to_le_bytes());
             hasher.update(rel.as_bytes());
         } else {
-            // External config files specifying `pythonpath` can load modules outside the repo tree
-            // that `InMemoryTree` never hashes; fail closed rather than risking stale CAS hits.
-            if lower_text.contains("pythonpath") {
-                return (false, None);
-            }
             let loc = canon_cfg.to_string_lossy().replace('\\', "/");
             hasher.update(b"loc:external\0");
             hasher.update(&(loc.len() as u64).to_le_bytes());
@@ -1115,7 +1143,243 @@ fn hash_explicit_pytest_configs(
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
+
+    // Even without an explicit `-c`, an auto-detected `pytest.ini`/`pyproject.toml`/`tox.ini`/`setup.cfg`
+    // may declare `pythonpath = .venv/src/dep` or a gitignored directory outside `InMemoryTree`.
+    if explicit_cfg_paths.is_empty()
+        && let Some(auto_cfg) = PyrnConfig::detect_pytest_config_in_dir(&project_canon)
+        && let Ok(bytes) = fs::read(&auto_cfg)
+    {
+        let text = String::from_utf8_lossy(&bytes);
+        let Some(entries) = parse_pytest_config_pythonpath(&auto_cfg, &text) else {
+            return (false, None);
+        };
+        let cfg_dir = auto_cfg.parent().unwrap_or(&project_canon);
+        for entry in entries {
+            let p = PathBuf::from(&entry);
+            resolved_pythonpaths.push(if p.is_absolute() { p } else { cfg_dir.join(p) });
+        }
+    }
+
+    for raw_val in override_pythonpaths {
+        let Some(entries) = split_simple_ini_pythonpath(&raw_val) else {
+            return (false, None);
+        };
+        for entry in entries {
+            let p = PathBuf::from(&entry);
+            resolved_pythonpaths.push(if p.is_absolute() {
+                p
+            } else {
+                project_canon.join(p)
+            });
+        }
+    }
+
+    if !resolved_pythonpaths.is_empty() {
+        has_any_payload = true;
+        if env_fp::hash_extra_search_paths(
+            &mut hasher,
+            &resolved_pythonpaths,
+            &project_canon,
+            indexed_repo_py_files,
+        )
+        .is_none()
+        {
+            return (false, None);
+        }
+    }
+
+    if !has_any_payload {
+        return (true, None);
+    }
     (true, Some(hasher.finalize().to_hex().to_string()))
+}
+
+fn extract_override_pythonpath(spec: &str) -> Option<String> {
+    let (k, v) = spec.split_once('=')?;
+    k.trim()
+        .eq_ignore_ascii_case("pythonpath")
+        .then(|| v.trim().to_owned())
+}
+
+fn split_simple_ini_pythonpath(raw: &str) -> Option<Vec<String>> {
+    // Reject configparser interpolation or quoted tokens we do not shell-unescape.
+    if raw.contains("%(") || raw.contains('"') || raw.contains('\'') {
+        return None;
+    }
+    Some(
+        raw.split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Extract `pythonpath` search-path entries from a pytest INI or TOML config file.
+/// Returns `Some(vec)` on clean parse (empty if `pythonpath` is not configured) or `None`
+/// (fail closed) if a `pythonpath` setting uses syntax that cannot be resolved reliably.
+fn parse_pytest_config_pythonpath(path: &Path, text: &str) -> Option<Vec<String>> {
+    let is_toml = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if is_toml {
+        parse_toml_pythonpath(text)
+    } else {
+        parse_ini_pythonpath(text)
+    }
+}
+
+fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut in_pytest_section = false;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            in_pytest_section = sec == "pytest" || sec == "tool:pytest";
+            i += 1;
+            continue;
+        }
+        if in_pytest_section
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && let Some(sep_idx) = line.find(['=', ':'])
+        {
+            let key = line[..sep_idx].trim();
+            if key.eq_ignore_ascii_case("pythonpath") {
+                let mut combined = line[sep_idx + 1..].trim().to_owned();
+                i += 1;
+                while i < lines.len() {
+                    let cont = lines[i];
+                    if cont.trim().is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    if cont.starts_with(' ') || cont.starts_with('\t') {
+                        let ct = cont.trim();
+                        if !ct.starts_with('#') && !ct.starts_with(';') {
+                            combined.push(' ');
+                            combined.push_str(ct);
+                        }
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let parsed = split_simple_ini_pythonpath(&combined)?;
+                entries.extend(parsed);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Some(entries)
+}
+
+fn parse_toml_pythonpath(text: &str) -> Option<Vec<String>> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut in_pytest_table = false;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") && trimmed.ends_with(']') {
+            let sec = trimmed[1..trimmed.len() - 1].trim();
+            in_pytest_table = sec == "tool.pytest.ini_options" || sec == "pytest";
+            i += 1;
+            continue;
+        }
+        if in_pytest_table
+            && let Some((raw_k, raw_v)) = trimmed.split_once('=')
+            && raw_k.trim() == "pythonpath"
+        {
+            let mut rhs = strip_toml_inline_comment(raw_v).trim().to_owned();
+            if rhs.starts_with('[') {
+                while !rhs.contains(']') {
+                    i += 1;
+                    if i >= lines.len() {
+                        return None;
+                    }
+                    rhs.push(' ');
+                    rhs.push_str(strip_toml_inline_comment(lines[i]).trim());
+                }
+                let inner = rhs.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
+                if !inner.is_empty() {
+                    for part in inner.split(',') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            continue;
+                        }
+                        let unquoted = unquote_simple_toml_string(p)?;
+                        entries.push(unquoted);
+                    }
+                }
+            } else {
+                let unquoted = unquote_simple_toml_string(&rhs)?;
+                entries.extend(unquoted.split_whitespace().map(str::to_owned));
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    Some(entries)
+}
+
+fn strip_toml_inline_comment(s: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+        } else if !in_double && ch == '\'' {
+            in_single = !in_single;
+        } else if !in_single && !in_double && ch == '#' {
+            return &s[..idx];
+        }
+    }
+    s
+}
+
+fn unquote_simple_toml_string(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|r| r.strip_suffix('\''))
+    {
+        if inner.contains('\'') {
+            return None;
+        }
+        return Some(inner.to_owned());
+    }
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        if inner.contains('\\') || inner.contains('"') {
+            return None;
+        }
+        return Some(inner.to_owned());
+    }
+    None
 }
 
 pub(crate) fn compute_runtime_env_fingerprint(
@@ -1124,13 +1388,23 @@ pub(crate) fn compute_runtime_env_fingerprint(
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
     env_map: &BTreeMap<String, String>,
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
 ) -> Option<(InterpreterEnvFingerprint, String)> {
-    let (config_file_fp_valid, config_file_hash) =
-        hash_explicit_pytest_configs(project_root, config_file, extra_pytest_args);
+    let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs(
+        project_root,
+        config_file,
+        extra_pytest_args,
+        indexed_repo_py_files,
+    );
     if !config_file_fp_valid {
         return None;
     }
-    let interp_fp = compute_interpreter_env_fingerprint(project_root, python_exe, env_map)?;
+    let interp_fp = env_fp::compute_interpreter_env_fingerprint_with_indexed_files(
+        project_root,
+        python_exe,
+        env_map,
+        indexed_repo_py_files,
+    )?;
     let mut h = blake3::Hasher::new();
     let write_lp = |hasher: &mut blake3::Hasher, data: &[u8]| {
         hasher.update(&(data.len() as u64).to_le_bytes());
@@ -1206,17 +1480,16 @@ mod cas_config_tests {
     use super::*;
 
     #[test]
-    fn explicit_config_location_distinguishes_dirs_preserves_portability_and_guards_external_pythonpath()
-     {
+    fn explicit_config_location_and_pythonpath_targets_are_fingerprinted_soundly() {
         let tmp = tempfile::tempdir().unwrap();
         let wt1 = tmp.path().join("wt1");
         let wt2 = tmp.path().join("wt2");
         let ext_a = tmp.path().join("ext_a");
         let ext_b = tmp.path().join("ext_b");
-        fs::create_dir_all(wt1.join("dir_a")).unwrap();
-        fs::create_dir_all(wt1.join("dir_b")).unwrap();
-        fs::create_dir_all(wt2.join("dir_a")).unwrap();
-        fs::create_dir_all(&ext_a).unwrap();
+        fs::create_dir_all(wt1.join("dir_a/lib")).unwrap();
+        fs::create_dir_all(wt1.join("dir_b/lib")).unwrap();
+        fs::create_dir_all(wt2.join("dir_a/lib")).unwrap();
+        fs::create_dir_all(ext_a.join("lib")).unwrap();
         fs::create_dir_all(&ext_b).unwrap();
 
         let ini_body = "[pytest]\npythonpath = lib\n";
@@ -1225,11 +1498,11 @@ mod cas_config_tests {
         fs::write(wt2.join("dir_a/custom.ini"), ini_body).unwrap();
 
         let (ok_a, hash_a) =
-            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_a/custom.ini")), &[]);
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_a/custom.ini")), &[], None);
         let (ok_b, hash_b) =
-            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_b/custom.ini")), &[]);
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_b/custom.ini")), &[], None);
         let (ok_wt2, hash_wt2) =
-            hash_explicit_pytest_configs(&wt2, Some(Path::new("dir_a/custom.ini")), &[]);
+            hash_explicit_pytest_configs(&wt2, Some(Path::new("dir_a/custom.ini")), &[], None);
 
         assert!(ok_a && ok_b && ok_wt2);
         assert_ne!(
@@ -1241,21 +1514,48 @@ mod cas_config_tests {
             "identical in-repo config files at the same relative path must stay worktree-portable"
         );
 
-        // External configs without `pythonpath` in different dirs get distinct hashes.
-        let ext_ini = "[pytest]\naddopts = -q\n";
-        fs::write(ext_a.join("p.ini"), ext_ini).unwrap();
-        fs::write(ext_b.join("p.ini"), ext_ini).unwrap();
-        let (ok_ea, h_ea) = hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("p.ini")), &[]);
-        let (ok_eb, h_eb) = hash_explicit_pytest_configs(&wt1, Some(&ext_b.join("p.ini")), &[]);
-        assert!(ok_ea && ok_eb);
+        // Root-level `pytest.ini` pointing `pythonpath` at `.venv/src/dep` MUST content-hash it!
+        let venv_dep = wt1.join(".venv/src/dep");
+        fs::create_dir_all(&venv_dep).unwrap();
+        fs::write(venv_dep.join("mod.py"), "X = 1\n").unwrap();
+        fs::write(
+            wt1.join("pytest.ini"),
+            "[pytest]\npythonpath = .venv/src/dep\n",
+        )
+        .unwrap();
+        let (ok_v1, h_v1) =
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("pytest.ini")), &[], None);
+        fs::write(venv_dep.join("mod.py"), "X = 2\n").unwrap();
+        let (ok_v2, h_v2) =
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("pytest.ini")), &[], None);
+        assert!(ok_v1 && ok_v2);
         assert_ne!(
-            h_ea, h_eb,
-            "identical external config files in different dirs must not share a hash"
+            h_v1, h_v2,
+            "editing pythonpath = .venv/src/dep target must invalidate config hash"
         );
 
-        // External config specifying `pythonpath` fails closed.
+        // External config specifying `pythonpath = lib` resolves against config dir and content-hashes `lib`.
+        fs::write(ext_a.join("lib/helper.py"), "V = 1\n").unwrap();
         fs::write(ext_a.join("pp.ini"), "[pytest]\npythonpath = lib\n").unwrap();
-        let (ok_pp, h_pp) = hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("pp.ini")), &[]);
-        assert!(!ok_pp && h_pp.is_none());
+        let (ok_ep1, h_ep1) =
+            hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("pp.ini")), &[], None);
+        fs::write(ext_a.join("lib/helper.py"), "V = 2\n").unwrap();
+        let (ok_ep2, h_ep2) =
+            hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("pp.ini")), &[], None);
+        assert!(ok_ep1 && ok_ep2);
+        assert_ne!(
+            h_ep1, h_ep2,
+            "editing external config's pythonpath target must invalidate config hash"
+        );
+
+        // Unparsable pythonpath syntax (interpolation) fails closed.
+        fs::write(
+            ext_b.join("bad.ini"),
+            "[pytest]\npythonpath = %(here)s/lib\n",
+        )
+        .unwrap();
+        let (ok_bad, h_bad) =
+            hash_explicit_pytest_configs(&wt1, Some(&ext_b.join("bad.ini")), &[], None);
+        assert!(!ok_bad && h_bad.is_none());
     }
 }
