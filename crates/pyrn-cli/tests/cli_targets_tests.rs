@@ -1716,4 +1716,49 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j18: serde_json::Value = serde_json::from_slice(&out_pt_toml.stdout).expect("json");
     assert_eq!(j18["receipt"]["tests_failed"], 1, "{j18}");
+
+    // 13. Nested `tests/conftest.py` + `tests/pytest.ini` (with no root pytest config):
+    //     worker seed dir selects `tests/pytest.ini`, so pre-filter must fail closed and run
+    //     `check_from_nested_ini`.
+    fs::remove_file(repo.path().join("pytest.toml")).unwrap();
+    fs::write(tests_dir.join("conftest.py"), "").unwrap();
+    fs::write(
+        tests_dir.join("pytest.ini"),
+        "[pytest]\npython_functions = check_*\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_custom_fn.py"),
+        "from shared_test_support import selected\n\n@selected\ndef check_from_nested_ini():\n    assert False, 'nested tests/pytest.ini must not drop check_from_nested_ini'\n",
+    )
+    .unwrap();
+    let out_nested_ini = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "custom_ini_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with nested tests/pytest.ini");
+    assert_eq!(
+        out_nested_ini.status.code(),
+        Some(1),
+        "nested tests/pytest.ini must fail closed and run check_from_nested_ini: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_nested_ini.stdout),
+        String::from_utf8_lossy(&out_nested_ini.stderr),
+    );
+    let j19: serde_json::Value = serde_json::from_slice(&out_nested_ini.stdout).expect("json");
+    assert_eq!(j19["receipt"]["tests_failed"], 1, "{j19}");
 }

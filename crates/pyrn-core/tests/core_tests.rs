@@ -2650,4 +2650,30 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
         None,
         "-o python_functions=test* is wider than test_* and must fail closed globally"
     );
+
+    // 20. Nested pytest config in `tests/pytest.ini` (selected via worker seed dir when no
+    //     root config exists) must fail closed globally.
+    let mut nested_ini_tree = InMemoryTree::default();
+    nested_ini_tree.insert("tests/conftest.py", b"".to_vec());
+    nested_ini_tree.insert(
+        "tests/pytest.ini",
+        b"[pytest]\npython_functions = check_*\n".to_vec(),
+    );
+    nested_ini_tree.insert(
+        "tests/test_nested_cfg.py",
+        b"from shared_support import selected\n\n@selected\ndef check_one():\n    assert True\n"
+            .to_vec(),
+    );
+    let nested_cands = vec!["tests/test_nested_cfg.py".to_owned()];
+    let nested_graph = DependencyGraph::build(&nested_ini_tree, None, GraphConfig::default());
+    assert_eq!(
+        nested_graph.prefilter_files_for_marker_expr(
+            &nested_ini_tree,
+            &nested_cands,
+            "selected",
+            &[],
+        ),
+        None,
+        "nested tests/pytest.ini must fail closed globally"
+    );
 }

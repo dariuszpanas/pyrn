@@ -969,6 +969,36 @@ impl DependencyGraph {
         }
 
         let mut guards = inspect_marker_config_guards(tree, extra_pytest_args);
+        // Fail closed if any nested pytest configuration file exists in `tests/` or any
+        // ancestor directory of a candidate test file (pytest workers seed `_prepareconfig`
+        // from `find_conftest_seed_dir`, which can select a nested INI/TOML config).
+        let mut nested_dirs: BTreeSet<String> = BTreeSet::new();
+        nested_dirs.insert("tests".to_owned());
+        for raw_candidate in candidate_files {
+            let norm = normalize_rel_path(raw_candidate);
+            let mut cur = norm.as_str();
+            while let Some((dir, _)) = cur.rsplit_once('/') {
+                if !nested_dirs.insert(dir.to_owned()) {
+                    break;
+                }
+                cur = dir;
+            }
+        }
+        for dir in &nested_dirs {
+            for cfg in [
+                "pyproject.toml",
+                "pytest.toml",
+                ".pytest.toml",
+                "pytest.ini",
+                ".pytest.ini",
+                "tox.ini",
+                "setup.cfg",
+            ] {
+                if tree.contains(&format!("{dir}/{cfg}")) {
+                    return None;
+                }
+            }
+        }
         if let Some(ref addopts_env) = env.pytest_addopts_env {
             scan_pytest_arg_tokens(&split_shell_like(addopts_env), &mut guards);
         }

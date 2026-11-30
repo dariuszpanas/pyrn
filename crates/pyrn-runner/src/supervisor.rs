@@ -831,6 +831,7 @@ pub(crate) fn has_unindexed_conftest_or_pytest_config(
 
     let mut checked_dirs: HashSet<String> = HashSet::new();
     checked_dirs.insert(String::new());
+    checked_dirs.insert("tests".to_owned());
     for raw in candidate_files {
         let norm = normalize_rel_path(raw);
         let mut cur = norm.as_str();
@@ -852,6 +853,21 @@ pub(crate) fn has_unindexed_conftest_or_pytest_config(
             && (!tree.contains(&cf_rel) || !graph.py_files.contains_key(&cf_rel))
         {
             return true;
+        }
+        if !dir.is_empty() {
+            for cfg in [
+                "pyproject.toml",
+                "pytest.toml",
+                ".pytest.toml",
+                "pytest.ini",
+                ".pytest.ini",
+                "tox.ini",
+                "setup.cfg",
+            ] {
+                if project_root.join(format!("{dir}/{cfg}")).is_file() {
+                    return true;
+                }
+            }
         }
     }
     false
