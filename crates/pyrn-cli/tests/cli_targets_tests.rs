@@ -1076,7 +1076,9 @@ fn cli_empty_collection_cache_captures_bootstrap_and_shared_import_dynamic_env_d
                 "class _LazyProxy:\n",
                 "    @property\n",
                 "    def __class__(self):\n",
-                "        raise RuntimeError('must not evaluate __class__ during import hook')\n\n",
+                "        raise RuntimeError('must not evaluate __class__ during import or call hook')\n\n",
+                "    def configure(self):\n",
+                "        return None\n\n",
                 "lazy_obj = _LazyProxy()\n",
             ),
         )
@@ -1085,7 +1087,8 @@ fn cli_empty_collection_cache_captures_bootstrap_and_shared_import_dynamic_env_d
             tests_dir.join("conftest.py"),
             concat!(
                 "import os, pytest\n",
-                "from tests.lazy_mod import lazy_obj  # noqa: F401\n",
+                "from tests.lazy_mod import lazy_obj\n",
+                "lazy_obj.configure()\n",
                 "_BOOT_KEY = 'BOOT_' + 'TOGGLE'\n",
                 "_BOOT_ENABLED = os.environ.get(_BOOT_KEY) == '1'\n\n",
                 "def pytest_collection_modifyitems(items):\n",
@@ -1564,6 +1567,428 @@ fn cli_empty_collection_cache_captures_bootstrap_and_shared_import_dynamic_env_d
             r2.status.code(),
             Some(1),
             "iterating os.environ during collection must prevent stale empty-collection skip: {r2:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_empty_collection_cache_rejects_clock_failed_imports_and_nondeterminism() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+
+    // Case 1: clock-dependent (`time.time()` and `datetime.now()`) and random-dependent
+    // (`random.random()`) collection must NEVER be seeded into `collection_empty_cache`, so a
+    // repeat run still invokes a worker even when the sibling selected test hits `test_cache`.
+    for (label, file_body) in [
+        (
+            "time.time",
+            concat!(
+                "import time, pytest\n",
+                "if time.time() >= 9_999_999_999:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_clock():\n",
+                "    assert False\n",
+            ),
+        ),
+        (
+            "datetime.now",
+            concat!(
+                "from datetime import datetime, timezone\n",
+                "import pytest\n",
+                "if datetime.now(timezone.utc).year >= 9999:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_dt_clock():\n",
+                "    assert False\n",
+            ),
+        ),
+        (
+            "random.random",
+            concat!(
+                "import random, pytest\n",
+                "if random.random() > 2.0:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_rng():\n",
+                "    assert False\n",
+            ),
+        ),
+        (
+            "len(os.environ)",
+            concat!(
+                "import os, pytest\n",
+                "if len(os.environ) > 999999:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_env_len():\n",
+                "    assert False\n",
+            ),
+        ),
+        (
+            "Path.resolve",
+            concat!(
+                "from pathlib import Path\n",
+                "import pytest\n",
+                "try:\n",
+                "    Path('absent_resolve_flag.txt').resolve(strict=True)\n",
+                "    pytestmark = pytest.mark.selected\n",
+                "except FileNotFoundError:\n",
+                "    pass\n\n",
+                "def test_resolve_absent():\n",
+                "    assert False\n",
+            ),
+        ),
+    ] {
+        let repo = tempfile::tempdir().expect("temp repo nondet");
+        let cache = tempfile::tempdir().expect("temp cache nondet");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(tests_dir.join("test_nondet.py"), file_body).unwrap();
+
+        let args = [
+            "run",
+            "--json",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin).args(args).output().expect("nondet run 1");
+        assert_eq!(r1.status.code(), Some(0), "{label} run 1 failed: {r1:?}");
+
+        let r2 = Command::new(bin).args(args).output().expect("nondet run 2");
+        assert_eq!(r2.status.code(), Some(0), "{label} run 2 failed: {r2:?}");
+        let json2: serde_json::Value =
+            serde_json::from_slice(&r2.stdout).expect("valid json run 2");
+        let summary = json2["receipt"]["summary"].as_str().unwrap_or("");
+        assert!(
+            !summary.contains("all_cached") && !summary.contains("mode=cold+cas"),
+            "{label} collection must never be cached as empty: {json2}"
+        );
+        assert!(
+            json2["resource_budget"]["selected_workers"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "{label} repeat run must still re-collect in a worker: {json2}"
+        );
+    }
+
+    // Case 2: failed dynamic import (`ModuleNotFoundError` via `importlib.import_module`) and
+    // `importlib.util.find_spec` must taint empty-collection caching so adding the optional repo
+    // module later runs the newly selected failing test.
+    for (label, body) in [
+        (
+            "importlib.import_module",
+            concat!(
+                "import importlib, pytest\n",
+                "try:\n",
+                "    importlib.import_module('optional_gate')\n",
+                "    pytestmark = pytest.mark.selected\n",
+                "except ModuleNotFoundError:\n",
+                "    pass\n\n",
+                "def test_optional_boom():\n",
+                "    assert False, 'optional_gate appeared'\n",
+            ),
+        ),
+        (
+            "importlib.util.find_spec",
+            concat!(
+                "import importlib.util, pytest\n",
+                "if importlib.util.find_spec('optional_gate') is not None:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_spec_boom():\n",
+                "    assert False, 'optional_gate spec appeared'\n",
+            ),
+        ),
+    ] {
+        let repo = tempfile::tempdir().expect("temp repo optmod");
+        let cache = tempfile::tempdir().expect("temp cache optmod");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(tests_dir.join("test_optional.py"), body).unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin).args(args).output().expect("optmod run 1");
+        assert_eq!(r1.status.code(), Some(0), "{label} run 1 failed: {r1:?}");
+
+        fs::write(repo.path().join("optional_gate.py"), "ENABLED = True\n").unwrap();
+        let r2 = Command::new(bin).args(args).output().expect("optmod run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "{label} must reject empty caching so newly created optional_gate.py runs failing test: {r2:?}"
+        );
+    }
+
+    // Case 3: bootstrap `conftest.py -> helper.py -> dynamic_cfg.py` dynamic import must be
+    // captured in `bootstrap_cap` and rejected if uncovered by static closure.
+    {
+        let repo = tempfile::tempdir().expect("temp repo boot helper");
+        let cache = tempfile::tempdir().expect("temp cache boot helper");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("dynamic_cfg.py"), "ENABLE_ALL = False\n").unwrap();
+        fs::write(
+            repo.path().join("boot_helper.py"),
+            concat!(
+                "import importlib\n",
+                "def load_flag():\n",
+                "    mod = importlib.import_module('dynamic_' + 'cfg')\n",
+                "    return bool(mod.ENABLE_ALL)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import pytest\n",
+                "from boot_helper import load_flag\n",
+                "FLAG = load_flag()\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    if FLAG:\n",
+                "        for it in items:\n",
+                "            it.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_hidden.py"),
+            "def test_hidden_boom():\n    assert False, 'boot helper flag flipped'\n",
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("boot helper run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        fs::write(repo.path().join("dynamic_cfg.py"), "ENABLE_ALL = True\n").unwrap();
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("boot helper run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "conftest -> helper dynamic import must invalidate/reject empty-collection cache: {r2:?}"
+        );
+    }
+
+    // Case 4: explicit `-c external.ini` passed via extra pytest args must hash the external
+    // config bytes so editing `external.ini` invalidates `collection_empty_cache` and runs the
+    // newly matched failing test.
+    {
+        let repo = tempfile::tempdir().expect("temp repo ext ini");
+        let cache = tempfile::tempdir().expect("temp cache ext ini");
+        let ext_dir = tempfile::tempdir().expect("temp ext ini dir");
+        let ext_ini = ext_dir.path().join("custom.ini");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            &ext_ini,
+            "[pytest]\nmarkers =\n    selected: selected\npython_functions = test_ok\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_other.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef check_other():\n    assert False, 'enabled by custom.ini'\n",
+        )
+        .unwrap();
+
+        let ext_ini_str = ext_ini.to_string_lossy().into_owned();
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--",
+            "-c",
+            &ext_ini_str,
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("ext ini run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        fs::write(
+            &ext_ini,
+            "[pytest]\nmarkers =\n    selected: selected\npython_functions = test_* check_*\n",
+        )
+        .unwrap();
+        let r2 = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("ext ini run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "editing external -c config must invalidate empty-collection cache and fail: {r2:?}"
+        );
+    }
+
+    // Case 5: leaked `os.environ` mutation from an earlier test in the same worker must taint
+    // subsequent collection reads of that mutated env var so Run 2 cannot reuse a stale empty hit.
+    {
+        let repo = tempfile::tempdir().expect("temp repo env leak");
+        let cache = tempfile::tempdir().expect("temp cache env leak");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: selected\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a_leaker.py"),
+            concat!(
+                "import os, pytest\n",
+                "os.environ['PYRN_LEAKED_COLLECT_VAR'] = '1'\n\n",
+                "@pytest.mark.selected\n",
+                "def test_leaks_env():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_z_reader.py"),
+            concat!(
+                "import os, pytest\n",
+                "if os.environ.get('PYRN_LEAKED_COLLECT_VAR') != '1':\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_reader_boom():\n",
+                "    assert False, 'leaked var was not set in clean run'\n",
+            ),
+        )
+        .unwrap();
+
+        let args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+
+        let r1 = Command::new(bin)
+            .args(args)
+            .env_remove("PYRN_LEAKED_COLLECT_VAR")
+            .output()
+            .expect("env leak run 1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        let r2 = Command::new(bin)
+            .args(args)
+            .env_remove("PYRN_LEAKED_COLLECT_VAR")
+            .output()
+            .expect("env leak run 2");
+        assert_eq!(
+            r2.status.code(),
+            Some(1),
+            "mutated os.environ observed during collection must prevent caching empty under parent env: {r2:?}"
         );
     }
 }

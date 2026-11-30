@@ -28,8 +28,11 @@ Key capabilities:
 
 from __future__ import annotations
 
+import _random
 import builtins
 import contextlib
+import datetime
+import functools
 import hashlib
 import importlib
 import inspect
@@ -94,6 +97,8 @@ _AUDIT_EVENTS = frozenset(
         "os.posix_spawn",
         "os.exec",
         "sqlite3.connect",
+        "ctypes.dlopen",
+        "ctypes.dlsym",
     }
 )
 
@@ -222,11 +227,91 @@ _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
 _IMPORT_HOOK_INSTALLED = False
 _FS_STAT_HOOK_INSTALLED = False
+_TIME_HOOK_INSTALLED = False
 _ORIG_ENVIRON_GETITEM: Any = None
 _ORIG_ENVIRON_ITER: Any = None
 _ORIG_BUILTIN_IMPORT: Any = None
 _ORIG_IMPORTLIB_IMPORT_MODULE: Any = None
 _ORIG_OS_STAT: Any = os.stat
+_ORIG_OS_LSTAT: Any = os.lstat
+_ORIG_PERF_COUNTER: Any = time.perf_counter
+_ORIG_PERF_COUNTER_NS: Any = time.perf_counter_ns
+_ORIG_TIME_NS: Any = time.time_ns
+_OS_OPEN_WRITE_FLAGS: int = (
+    getattr(os, "O_WRONLY", 0)
+    | getattr(os, "O_RDWR", 0)
+    | getattr(os, "O_CREAT", 0)
+    | getattr(os, "O_APPEND", 0)
+    | getattr(os, "O_TRUNC", 0)
+)
+
+
+def _taint_collection(
+    tracer: _WorkerTracer,
+    col: _CollectCapture,
+    start_depth: int = 2,
+    extra_module: str | None = None,
+) -> None:
+    col.tainted = True
+    if extra_module:
+        tracer.module_collect_deps.setdefault(extra_module, _CollectCapture()).tainted = True
+    for sm in _collect_user_stack_modules(tracer, start_depth=start_depth):
+        tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
+
+
+def _is_django_setup_bootstrap_call(tracer: _WorkerTracer, start_depth: int = 2) -> bool:
+    """Return True iff the innermost bootstrap framework caller is Django app/admin loading."""
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except (ValueError, AttributeError):
+        return False
+    seen = 0
+    while frame is not None and seen < 128:
+        fname = frame.f_code.co_filename
+        frame = frame.f_back
+        if not fname or fname.startswith("<"):
+            continue
+        seen += 1
+        norm = os.path.abspath(fname)
+        if sys.platform == "win32":
+            norm = norm.lower()
+        if norm.startswith(tracer.stdlib_prefixes) and f"{os.sep}django{os.sep}" in norm:
+            return True
+        if norm.endswith(f"{os.sep}conftest.py"):
+            return False
+    return False
+
+
+def _collect_user_stack_modules_until_django(
+    tracer: _WorkerTracer, start_depth: int = 2
+) -> list[str]:
+    """Return user modules on the stack strictly below Django framework frames."""
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except (ValueError, AttributeError):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    hops = 0
+    while frame is not None and hops < 128:
+        fname = frame.f_code.co_filename
+        frame = frame.f_back
+        if not fname or fname.startswith("<"):
+            continue
+        hops += 1
+        norm = os.path.abspath(fname)
+        if sys.platform == "win32":
+            norm = norm.lower()
+        if norm == _WORKER_FILE_NORM or norm == _OS_FILE_NORM:
+            continue
+        if norm.startswith(tracer.stdlib_prefixes):
+            if f"{os.sep}django{os.sep}" in norm:
+                break
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -241,54 +326,71 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if event == "open":
             path_arg = args[0] if args else None
             mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
-            if "w" not in mode and "x" not in mode and "a" not in mode:
-                rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
-                if rel is not None:
-                    if not rel.endswith((".pyc", ".pyo")):
-                        stack_mods = _collect_user_stack_modules(tracer, start_depth=1)
-                        if tracer.in_bootstrap:
-                            inner = _innermost_user_fs_caller(tracer, start_depth=1)
-                            if inner is None:
-                                return
-                            if rel.endswith(".py") and not inner.endswith(f"{os.sep}conftest.py"):
-                                return
-                        if rel.endswith(".py"):
-                            col.opened_py_files.add(rel)
-                            for sm in stack_mods:
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            is_write = (
+                "w" in mode
+                or "x" in mode
+                or "a" in mode
+                or "+" in mode
+                or bool(flags & _OS_OPEN_WRITE_FLAGS)
+            )
+            if isinstance(path_arg, int):
+                if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
+                    _taint_collection(tracer, col, start_depth=1)
+                return
+            if is_write:
+                if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
+                    _taint_collection(tracer, col, start_depth=1)
+                return
+            rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
+            if rel is not None:
+                if not rel.endswith((".pyc", ".pyo")):
+                    stack_mods = _collect_user_stack_modules(tracer, start_depth=1)
+                    if tracer.in_bootstrap:
+                        inner = _innermost_user_fs_caller(tracer, start_depth=1)
+                        if inner is None:
+                            return
+                        if rel.endswith(".py") and _is_django_setup_bootstrap_call(
+                            tracer, start_depth=2
+                        ):
+                            for sm in _collect_user_stack_modules_until_django(
+                                tracer, start_depth=2
+                            ):
                                 tracer.module_collect_deps.setdefault(
                                     sm, _CollectCapture()
                                 ).opened_py_files.add(rel)
-                        else:
-                            col.read_assets.add(rel)
-                            for sm in stack_mods:
-                                tracer.module_collect_deps.setdefault(
-                                    sm, _CollectCapture()
-                                ).read_assets.add(rel)
-                elif isinstance(path_arg, (str, bytes, os.PathLike)):
-                    if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
-                        try:
-                            raw_p = os.fspath(path_arg)
-                            if isinstance(raw_p, bytes):
-                                raw_p = raw_p.decode("utf-8", errors="ignore")
-                        except TypeError:
-                            raw_p = ""
-                        if raw_p and not raw_p.startswith("<"):
-                            abs_p = os.path.abspath(raw_p)
-                            norm_p = abs_p.lower() if sys.platform == "win32" else abs_p
-                            is_pythonpath_py = norm_p.endswith(
-                                (".py", ".pyc", ".pyo", ".pth")
-                            ) and norm_p.startswith(tracer.pythonpath_prefixes)
-                            if not norm_p.startswith(tracer.stdlib_prefixes) and not is_pythonpath_py:
-                                col.tainted = True
-                                for sm in _collect_user_stack_modules(tracer, start_depth=1):
-                                    tracer.module_collect_deps.setdefault(
-                                        sm, _CollectCapture()
-                                    ).tainted = True
+                            return
+                    if rel.endswith(".py"):
+                        col.opened_py_files.add(rel)
+                        for sm in stack_mods:
+                            tracer.module_collect_deps.setdefault(
+                                sm, _CollectCapture()
+                            ).opened_py_files.add(rel)
+                    else:
+                        col.read_assets.add(rel)
+                        for sm in stack_mods:
+                            tracer.module_collect_deps.setdefault(
+                                sm, _CollectCapture()
+                            ).read_assets.add(rel)
+            elif isinstance(path_arg, (str, bytes, os.PathLike)):
+                if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
+                    try:
+                        raw_p = os.fspath(path_arg)
+                        if isinstance(raw_p, bytes):
+                            raw_p = raw_p.decode("utf-8", errors="ignore")
+                    except TypeError:
+                        raw_p = ""
+                    if raw_p and not raw_p.startswith("<"):
+                        abs_p = os.path.abspath(raw_p)
+                        norm_p = abs_p.lower() if sys.platform == "win32" else abs_p
+                        is_pythonpath_py = norm_p.endswith((".py", ".pth")) and norm_p.startswith(
+                            tracer.pythonpath_prefixes
+                        )
+                        if not norm_p.startswith(tracer.stdlib_prefixes) and not is_pythonpath_py:
+                            _taint_collection(tracer, col, start_depth=1)
         elif event in ("os.listdir", "os.scandir"):
             if _innermost_user_fs_caller(tracer, start_depth=1) is not None:
-                col.tainted = True
-                for sm in _collect_user_stack_modules(tracer, start_depth=1):
-                    tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
+                _taint_collection(tracer, col, start_depth=1)
         elif event == "sqlite3.connect":
             db_arg = args[0] if args else None
             if (
@@ -296,13 +398,12 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 and str(os.fspath(db_arg)) != ":memory:"
                 and _innermost_user_fs_caller(tracer, start_depth=1) is not None
             ):
-                col.tainted = True
-                for sm in _collect_user_stack_modules(tracer, start_depth=1):
-                    tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
+                _taint_collection(tracer, col, start_depth=1)
+        elif event in ("ctypes.dlopen", "ctypes.dlsym"):
+            if _innermost_user_caller(tracer, start_depth=1) is not None:
+                _taint_collection(tracer, col, start_depth=1)
         elif event in ("subprocess.Popen", "socket.connect", "os.system", "os.posix_spawn", "os.exec"):
-            col.tainted = True
-            for sm in _collect_user_stack_modules(tracer, start_depth=1):
-                tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
+            _taint_collection(tracer, col, start_depth=1)
         return
 
     if event == "open":
@@ -513,13 +614,24 @@ def _is_collection_user_env_caller(tracer: _WorkerTracer) -> bool:
 
 
 def _record_collection_env_var(
-    tracer: _WorkerTracer, col: _CollectCapture, norm_key: str
+    tracer: _WorkerTracer,
+    col: _CollectCapture,
+    norm_key: str,
+    observed_val: str | None = None,
+    has_observed: bool = False,
 ) -> None:
     if not _is_collection_user_env_caller(tracer):
         return
     col.env_vars_read.add(norm_key)
     for sm in _collect_user_stack_modules(tracer, start_depth=3):
         tracer.module_collect_deps.setdefault(sm, _CollectCapture()).env_vars_read.add(norm_key)
+    if (
+        has_observed
+        and not tracer.in_bootstrap
+        and tracer.post_bootstrap_env is not None
+        and tracer.post_bootstrap_env.get(norm_key) != observed_val
+    ):
+        _taint_collection(tracer, col, start_depth=3)
 
 
 def _is_module_object(obj: Any) -> bool:
@@ -548,13 +660,39 @@ def _propagate_imported_module(tracer: _WorkerTracer, mod: Any, col: _CollectCap
         inner = _innermost_user_caller(tracer, start_depth=3)
         if inner is None and dep_cap is None:
             return
-        if rel is not None and rel.endswith(".py") and inner is not None and inner.endswith(f"{os.sep}conftest.py"):
-            col.opened_py_files.add(rel)
-            for sm in stack_mods:
-                tracer.module_collect_deps.setdefault(sm, _CollectCapture()).opened_py_files.add(
-                    rel
-                )
-    elif rel is not None and rel.endswith(".py"):
+        in_django_setup = _is_django_setup_bootstrap_call(tracer, start_depth=3)
+        if rel is not None and rel.endswith(".py") and inner is not None:
+            if not in_django_setup:
+                col.opened_py_files.add(rel)
+                for sm in stack_mods:
+                    tracer.module_collect_deps.setdefault(
+                        sm, _CollectCapture()
+                    ).opened_py_files.add(rel)
+            else:
+                for sm in _collect_user_stack_modules_until_django(tracer, start_depth=3):
+                    tracer.module_collect_deps.setdefault(
+                        sm, _CollectCapture()
+                    ).opened_py_files.add(rel)
+        if dep_cap is not None:
+            if not in_django_setup:
+                col.merge_from(dep_cap)
+                for sm in stack_mods:
+                    if sm != norm_key:
+                        tracer.module_collect_deps.setdefault(
+                            sm, _CollectCapture()
+                        ).merge_from(dep_cap)
+            else:
+                col.env_vars_read.update(dep_cap.env_vars_read)
+                col.read_assets.update(dep_cap.read_assets)
+                if dep_cap.tainted:
+                    col.tainted = True
+                for sm in _collect_user_stack_modules_until_django(tracer, start_depth=3):
+                    if sm != norm_key:
+                        tracer.module_collect_deps.setdefault(
+                            sm, _CollectCapture()
+                        ).merge_from(dep_cap)
+        return
+    if rel is not None and rel.endswith(".py"):
         col.opened_py_files.add(rel)
         for sm in stack_mods:
             tracer.module_collect_deps.setdefault(sm, _CollectCapture()).opened_py_files.add(rel)
@@ -566,7 +704,7 @@ def _propagate_imported_module(tracer: _WorkerTracer, mod: Any, col: _CollectCap
 
 
 def _install_import_collect_proxy() -> None:
-    """Propagate cached import-time collection deps even across `sys.modules` cache hits."""
+    """Propagate cached import-time collection deps and taint failed user imports."""
     global _IMPORT_HOOK_INSTALLED, _ORIG_BUILTIN_IMPORT, _ORIG_IMPORTLIB_IMPORT_MODULE
     if _IMPORT_HOOK_INSTALLED:
         return
@@ -575,6 +713,16 @@ def _install_import_collect_proxy() -> None:
     _ORIG_BUILTIN_IMPORT = orig_import
     _ORIG_IMPORTLIB_IMPORT_MODULE = orig_import_module
 
+    def _record_failed_import() -> None:
+        tracer = _ACTIVE_TRACER
+        if tracer is None or tracer.active is not None:
+            return
+        col = tracer.file_collect_cap if tracer.file_collect_cap is not None else tracer.collect_cap
+        if col is None:
+            return
+        if _innermost_user_caller(tracer, start_depth=3) is not None:
+            _taint_collection(tracer, col, start_depth=3)
+
     def _traced_import(
         name: str,
         globals: Any = None,
@@ -582,7 +730,11 @@ def _install_import_collect_proxy() -> None:
         fromlist: Any = (),
         level: int = 0,
     ) -> Any:
-        mod = orig_import(name, globals, locals, fromlist, level)
+        try:
+            mod = orig_import(name, globals, locals, fromlist, level)
+        except ImportError:
+            _record_failed_import()
+            raise
         tracer = _ACTIVE_TRACER
         if tracer is None or tracer.active is not None:
             return mod
@@ -607,7 +759,11 @@ def _install_import_collect_proxy() -> None:
         return mod
 
     def _traced_import_module(name: str, package: str | None = None) -> Any:
-        mod = orig_import_module(name, package)
+        try:
+            mod = orig_import_module(name, package)
+        except ImportError:
+            _record_failed_import()
+            raise
         tracer = _ACTIVE_TRACER
         if tracer is None or tracer.active is not None:
             return mod
@@ -622,11 +778,19 @@ def _install_import_collect_proxy() -> None:
     _IMPORT_HOOK_INSTALLED = True
 
 
-def _record_fs_stat_probe(tracer: _WorkerTracer, col: _CollectCapture, path_arg: Any) -> None:
+def _record_fs_stat_probe(
+    tracer: _WorkerTracer,
+    col: _CollectCapture,
+    path_arg: Any,
+    dir_fd: Any = None,
+) -> None:
     """Record or taint user-originated filesystem metadata/existence probes during collection."""
-    if not isinstance(path_arg, (str, bytes, os.PathLike)):
-        return
     if _innermost_user_fs_caller(tracer, start_depth=2) is None:
+        return
+    if dir_fd is not None or isinstance(path_arg, int):
+        _taint_collection(tracer, col, start_depth=2)
+        return
+    if not isinstance(path_arg, (str, bytes, os.PathLike)):
         return
     try:
         raw_p = os.fspath(path_arg)
@@ -644,14 +808,18 @@ def _record_fs_stat_probe(tracer: _WorkerTracer, col: _CollectCapture, path_arg:
 
     rel = _normalize_repo_rel(raw_p, tracer.root_str, tracer.root_lower)
     is_existing_reg = False
+    is_symlink = False
     try:
-        st = _ORIG_OS_STAT(raw_p)
-        is_existing_reg = _stat_mod.S_ISREG(st.st_mode)
+        lst = _ORIG_OS_LSTAT(raw_p)
+        is_symlink = _stat_mod.S_ISLNK(lst.st_mode)
+        if not is_symlink:
+            st = _ORIG_OS_STAT(raw_p)
+            is_existing_reg = _stat_mod.S_ISREG(st.st_mode)
     except OSError:
         is_existing_reg = False
 
     stack_mods = _collect_user_stack_modules(tracer, start_depth=2)
-    if rel is not None and is_existing_reg:
+    if rel is not None and is_existing_reg and not is_symlink:
         if rel.endswith(".py"):
             col.opened_py_files.add(rel)
             for sm in stack_mods:
@@ -664,22 +832,21 @@ def _record_fs_stat_probe(tracer: _WorkerTracer, col: _CollectCapture, path_arg:
                 tracer.module_collect_deps.setdefault(sm, _CollectCapture()).read_assets.add(rel)
         return
 
-    # Absent path (e.g. `Path('flag.txt').exists()` == False), directory probe, or path outside
-    # the repository cannot be safely represented by an existing file hash -> taint collection!
-    col.tainted = True
-    for sm in stack_mods:
-        tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
+    # Absent path (e.g. `Path('flag.txt').exists()` == False), symlink, directory probe, or path
+    # outside the repository cannot be safely represented by an existing file hash -> taint!
+    _taint_collection(tracer, col, start_depth=2)
 
 
 def _install_fs_stat_collect_proxy() -> None:
     """Wrap filesystem existence/metadata APIs so collection-time probes cannot be silently cached."""
-    global _FS_STAT_HOOK_INSTALLED, _ORIG_OS_STAT
+    global _FS_STAT_HOOK_INSTALLED, _ORIG_OS_STAT, _ORIG_OS_LSTAT
     if _FS_STAT_HOOK_INSTALLED:
         return
     _ORIG_OS_STAT = os.stat
+    _ORIG_OS_LSTAT = os.lstat
 
-    def _wrap_path_fn(orig_fn: Any) -> Any:
-        def _wrapped(path: Any, *args: Any, **kwargs: Any) -> Any:
+    def _wrap_path_fn(orig_fn: Any, two_paths: bool = False) -> Any:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
             tracer = _ACTIVE_TRACER
             if tracer is not None and tracer.active is None:
                 col = (
@@ -688,12 +855,19 @@ def _install_fs_stat_collect_proxy() -> None:
                     else tracer.collect_cap
                 )
                 if col is not None:
-                    _record_fs_stat_probe(tracer, col, path)
-            return orig_fn(path, *args, **kwargs)
+                    dir_fd = kwargs.get("dir_fd")
+                    first = args[0] if args else kwargs.get("path", kwargs.get("f1", kwargs.get("filename")))
+                    if first is not None:
+                        _record_fs_stat_probe(tracer, col, first, dir_fd=dir_fd)
+                    if two_paths:
+                        second = args[1] if len(args) > 1 else kwargs.get("f2")
+                        if second is not None:
+                            _record_fs_stat_probe(tracer, col, second, dir_fd=dir_fd)
+            return orig_fn(*args, **kwargs)
 
         return _wrapped
 
-    for attr in ("stat", "lstat", "access", "readlink"):
+    for attr in ("stat", "lstat", "access", "readlink", "statvfs"):
         orig_os_fn = getattr(os, attr, None)
         if callable(orig_os_fn):
             setattr(os, attr, _wrap_path_fn(orig_os_fn))
@@ -708,12 +882,17 @@ def _install_fs_stat_collect_proxy() -> None:
         "getmtime",
         "getctime",
         "getatime",
+        "realpath",
     ):
         orig_path_fn = getattr(os.path, attr, None)
         if callable(orig_path_fn):
             setattr(os.path, attr, _wrap_path_fn(orig_path_fn))
 
-    def _wrap_path_method(orig_method: Any) -> Any:
+    orig_samefile = getattr(os.path, "samefile", None)
+    if callable(orig_samefile):
+        setattr(os.path, "samefile", _wrap_path_fn(orig_samefile, two_paths=True))
+
+    def _wrap_path_method(orig_method: Any, second_path: bool = False) -> Any:
         def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
             tracer = _ACTIVE_TRACER
             if tracer is not None and tracer.active is None:
@@ -724,24 +903,237 @@ def _install_fs_stat_collect_proxy() -> None:
                 )
                 if col is not None:
                     _record_fs_stat_probe(tracer, col, self)
+                    if second_path:
+                        other = args[0] if args else kwargs.get("other_path")
+                        if other is not None:
+                            _record_fs_stat_probe(tracer, col, other)
             return orig_method(self, *args, **kwargs)
 
         return _wrapped
 
-    for attr in ("stat", "lstat", "exists", "is_file", "is_dir", "is_symlink"):
+    for attr in (
+        "stat",
+        "lstat",
+        "exists",
+        "is_file",
+        "is_dir",
+        "is_symlink",
+        "resolve",
+        "readlink",
+        "is_mount",
+        "is_fifo",
+        "is_socket",
+        "is_char_device",
+        "is_block_device",
+        "is_junction",
+    ):
         orig_m = getattr(Path, attr, None)
         if callable(orig_m):
             setattr(Path, attr, _wrap_path_method(orig_m))
 
+    orig_path_samefile = getattr(Path, "samefile", None)
+    if callable(orig_path_samefile):
+        setattr(Path, "samefile", _wrap_path_method(orig_path_samefile, second_path=True))
+
     _FS_STAT_HOOK_INSTALLED = True
 
 
+_IMPURE_TIME_NAMES = frozenset(
+    {
+        "time",
+        "time_ns",
+        "monotonic",
+        "monotonic_ns",
+        "perf_counter",
+        "perf_counter_ns",
+        "process_time",
+        "process_time_ns",
+        "thread_time",
+        "thread_time_ns",
+        "clock_gettime",
+        "clock_gettime_ns",
+        "localtime",
+        "gmtime",
+        "ctime",
+        "strftime",
+    }
+)
+_IMPURE_DT_NAMES = frozenset({"now", "utcnow", "today"})
+_IMPURE_OS_CALL_NAMES = frozenset(
+    {
+        "stat",
+        "lstat",
+        "access",
+        "readlink",
+        "statvfs",
+        "scandir",
+        "listdir",
+        "open",
+        "_path_exists",
+        "_path_isfile",
+        "_path_isdir",
+        "_path_islink",
+        "urandom",
+        "getcwd",
+        "getcwdb",
+        "getpid",
+        "getppid",
+        "getuid",
+        "geteuid",
+        "getgid",
+        "getegid",
+        "getgroups",
+        "getlogin",
+        "cpu_count",
+        "times",
+        "uname",
+    }
+)
+_IMPURE_PROBE_NAMES = frozenset(
+    {"find_spec", "find_loader", "get_loader", "iter_modules", "walk_packages"}
+)
+_IMPURE_WHOLE_MODS = frozenset({"secrets", "ctypes", "dbm", "shelve", "mmap", "importlib.metadata"})
+_STDLIB_LOGGING_PREFIX = (
+    os.path.abspath(os.path.join(os.path.dirname(os.__file__), "logging")).lower()
+    if sys.platform == "win32"
+    else os.path.abspath(os.path.join(os.path.dirname(os.__file__), "logging"))
+)
+
+
+_INSPECTABLE_CALLABLE_TYPES = (
+    types.FunctionType,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+    types.MethodType,
+    types.MethodWrapperType,
+    types.WrapperDescriptorType,
+    types.ClassMethodDescriptorType,
+    types.MethodDescriptorType,
+    type,
+)
+
+
+def _is_impure_collect_callable(obj: Any) -> bool:
+    """Return True if `obj` is a nondeterministic, clock, entropy, or untracked-state callable.
+
+    Uses C-level `type()` checks exclusively so lazy proxies (e.g. Django `LazySettings`)
+    are never evaluated prematurely via `__class__` or `__getattr__`.
+    """
+    while type(obj) is functools.partial or (
+        type(obj) is types.MethodWrapperType and getattr(obj, "__name__", None) == "__call__"
+    ):
+        obj = obj.func if type(obj) is functools.partial else obj.__self__
+    obj_type = type(obj)
+    if obj_type not in _INSPECTABLE_CALLABLE_TYPES and not issubclass(obj_type, type):
+        return False
+    mod = getattr(obj, "__module__", None)
+    name = getattr(obj, "__name__", None)
+    if mod in _IMPURE_WHOLE_MODS:
+        return True
+    if mod == "time" and name in _IMPURE_TIME_NAMES:
+        return True
+    self_obj = getattr(obj, "__self__", None)
+    if self_obj is not None:
+        self_type = type(self_obj)
+        if issubclass(self_type, type):
+            if name in _IMPURE_DT_NAMES and issubclass(self_obj, datetime.date):
+                return True
+            if name in ("cwd", "home") and issubclass(self_obj, Path):
+                return True
+        if issubclass(self_type, _random.Random) and name != "seed":
+            return True
+    if mod in ("random", "_random") and name not in ("seed", "Random"):
+        return True
+    if mod == "django.utils.timezone" and name in ("now", "localdate", "localtime"):
+        return True
+    if mod in ("os", "posix", "nt") and name in _IMPURE_OS_CALL_NAMES:
+        return True
+    if mod == "uuid" and name in ("uuid1", "uuid4"):
+        return True
+    if mod in ("socket", "_socket") and name in ("gethostname", "getfqdn"):
+        return True
+    if mod == "platform" and name in ("node", "uname"):
+        return True
+    if mod == "getpass" and name == "getuser":
+        return True
+    if mod == "locale" and name in ("getlocale", "getdefaultlocale", "getpreferredencoding"):
+        return True
+    if mod in ("importlib.util", "importlib.machinery", "pkgutil") and name in _IMPURE_PROBE_NAMES:
+        return True
+    if mod == "_pytest.outcomes" and name == "importorskip":
+        return True
+    return False
+
+
+def _innermost_user_clock_caller(tracer: _WorkerTracer, start_depth: int = 2) -> str | None:
+    """Return user caller for stdlib-indirect `time.*` calls, ignoring pytest/importlib/logging."""
+    try:
+        frame: Any = sys._getframe(start_depth)
+    except (ValueError, AttributeError):
+        return None
+    for _ in range(16):
+        if frame is None:
+            return None
+        fname = frame.f_code.co_filename
+        frame = frame.f_back
+        if not fname:
+            continue
+        if fname.startswith("<frozen"):
+            return None
+        if fname.startswith("<"):
+            if fname == "<string>":
+                return fname
+            continue
+        norm = os.path.abspath(fname)
+        if sys.platform == "win32":
+            norm = norm.lower()
+        if norm == _WORKER_FILE_NORM:
+            continue
+        if norm.startswith(_STDLIB_LOGGING_PREFIX):
+            return None
+        if norm.startswith(tracer.stdlib_prefixes):
+            if f"{os.sep}_pytest{os.sep}" in norm or f"{os.sep}pluggy{os.sep}" in norm:
+                return None
+            continue
+        return norm
+    return None
+
+
+def _install_time_collect_proxy() -> None:
+    """Wrap `time.*` clock APIs so even stdlib-indirect clock reads taint collection."""
+    global _TIME_HOOK_INSTALLED
+    if _TIME_HOOK_INSTALLED:
+        return
+
+    def _wrap_time_fn(orig_fn: Any) -> Any:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            tracer = _ACTIVE_TRACER
+            if tracer is not None and tracer.active is None:
+                col = (
+                    tracer.file_collect_cap
+                    if tracer.file_collect_cap is not None
+                    else tracer.collect_cap
+                )
+                if col is not None and _innermost_user_clock_caller(tracer, start_depth=2) is not None:
+                    _taint_collection(tracer, col, start_depth=2)
+            return orig_fn(*args, **kwargs)
+
+        return _wrapped
+
+    for attr in sorted(_IMPURE_TIME_NAMES):
+        orig_fn = getattr(time, attr, None)
+        if callable(orig_fn):
+            setattr(time, attr, _wrap_time_fn(orig_fn))
+
+    _TIME_HOOK_INSTALLED = True
+
+
 def _install_environ_read_proxy() -> None:
-    """Wrap `os._Environ.__getitem__` and `__iter__` in place without replacing `os.environ`.
+    """Wrap `os._Environ` read/iteration/mutation hooks in place without replacing `os.environ`.
 
     Preserves `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`
     while transparently capturing `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`,
-    `k in os.environ`, `os.environb`, and user iteration (`list(os.environ)` / `for k in os.environ`).
+    `k in os.environ`, `os.environb`, user iteration/len/repr, and post-bootstrap mutations.
     """
     global _ENVIRON_HOOK_INSTALLED, _ORIG_ENVIRON_GETITEM, _ORIG_ENVIRON_ITER
     if _ENVIRON_HOOK_INSTALLED:
@@ -749,6 +1141,10 @@ def _install_environ_read_proxy() -> None:
     environ_cls = type(os.environ)
     orig = environ_cls.__getitem__
     orig_iter = environ_cls.__iter__
+    orig_len = environ_cls.__len__
+    orig_repr = environ_cls.__repr__
+    orig_setitem = environ_cls.__setitem__
+    orig_delitem = environ_cls.__delitem__
     _ORIG_ENVIRON_GETITEM = orig
     _ORIG_ENVIRON_ITER = orig_iter
     environb_obj = getattr(os, "environb", None)
@@ -781,40 +1177,73 @@ def _install_environ_read_proxy() -> None:
                 if cap is not None:
                     cap.env_vars_read.setdefault(norm_key, None)
                 elif col is not None:
-                    _record_collection_env_var(tracer, col, norm_key)
+                    _record_collection_env_var(
+                        tracer, col, norm_key, observed_val=None, has_observed=True
+                    )
             raise
         if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
+            val_str = (
+                val
+                if isinstance(val, str)
+                else val.decode("utf-8", errors="surrogateescape")
+                if isinstance(val, bytes)
+                else str(val)
+            )
             if cap is not None:
-                cap.env_vars_read[norm_key] = val if isinstance(val, str) else str(val)
+                cap.env_vars_read[norm_key] = val_str
             elif col is not None:
-                _record_collection_env_var(tracer, col, norm_key)
+                _record_collection_env_var(
+                    tracer, col, norm_key, observed_val=val_str, has_observed=True
+                )
         return val
 
-    def _traced_iter(self: Any) -> Any:
+    def _taint_if_user_collect(self: Any, require_post_bootstrap: bool = False) -> None:
         tracer = _ACTIVE_TRACER
         if (
             tracer is not None
             and tracer.active is None
             and (self is os.environ or self is environb_obj)
+            and (not require_post_bootstrap or not tracer.in_bootstrap)
         ):
             col = (
                 tracer.file_collect_cap
                 if tracer.file_collect_cap is not None
                 else tracer.collect_cap
             )
-            if col is not None and _innermost_user_caller(tracer, start_depth=2) is not None:
-                col.tainted = True
-                for sm in _collect_user_stack_modules(tracer, start_depth=2):
-                    tracer.module_collect_deps.setdefault(sm, _CollectCapture()).tainted = True
+            if col is not None and _innermost_user_caller(tracer, start_depth=3) is not None:
+                _taint_collection(tracer, col, start_depth=3)
+
+    def _traced_iter(self: Any) -> Any:
+        _taint_if_user_collect(self)
         return orig_iter(self)
+
+    def _traced_len(self: Any) -> int:
+        _taint_if_user_collect(self)
+        return orig_len(self)
+
+    def _traced_repr(self: Any) -> str:
+        _taint_if_user_collect(self)
+        return orig_repr(self)
+
+    def _traced_setitem(self: Any, key: Any, value: Any) -> Any:
+        _taint_if_user_collect(self, require_post_bootstrap=True)
+        return orig_setitem(self, key, value)
+
+    def _traced_delitem(self: Any, key: Any) -> Any:
+        _taint_if_user_collect(self, require_post_bootstrap=True)
+        return orig_delitem(self, key)
 
     environ_cls.__getitem__ = _traced_getitem  # type: ignore[method-assign]
     environ_cls.__iter__ = _traced_iter  # type: ignore[method-assign]
+    environ_cls.__len__ = _traced_len  # type: ignore[method-assign]
+    environ_cls.__repr__ = _traced_repr  # type: ignore[method-assign]
+    environ_cls.__setitem__ = _traced_setitem  # type: ignore[method-assign]
+    environ_cls.__delitem__ = _traced_delitem  # type: ignore[method-assign]
     _ENVIRON_HOOK_INSTALLED = True
 
 
 class _WorkerTracer:
-    """Zero-monkeypatch PEP 669 + PEP 578 + os.environ dynamic tracer for `pyrn_worker.py`."""
+    """PEP 669 + PEP 578 + collection/environ dynamic tracer for `pyrn_worker.py`."""
 
     def __init__(
         self,
@@ -840,6 +1269,7 @@ class _WorkerTracer:
         self.collect_cap: _CollectCapture | None = None
         self.file_collect_cap: _CollectCapture | None = None
         self.in_bootstrap: bool = False
+        self.post_bootstrap_env: dict[str, str] | None = None
         self.module_collect_deps: dict[str, _CollectCapture] = {}
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
@@ -847,6 +1277,11 @@ class _WorkerTracer:
         self.tool_id: int | None = None
         self.backend = "none"
         self._filename_cache: dict[str, str | None] = {}
+        self._user_code_cache: dict[str, bool] = {}
+        self._collect_call_codes: set[Any] = set()
+        self._restart_needed: bool = False
+        self._profile_active: bool = False
+        self._prev_profile: Any = None
         self._installed = False
 
     def _rel_cached(self, filename: str) -> str | None:
@@ -857,16 +1292,144 @@ class _WorkerTracer:
         self._filename_cache[filename] = rel
         return rel
 
+    def _is_user_code_file(self, filename: str) -> bool:
+        cached = self._user_code_cache.get(filename)
+        if cached is not None:
+            return cached
+        if not filename:
+            self._user_code_cache[filename] = False
+            return False
+        if filename.startswith("<"):
+            res = filename == "<string>"
+            self._user_code_cache[filename] = res
+            return res
+        norm = os.path.abspath(filename)
+        if sys.platform == "win32":
+            norm = norm.lower()
+        res = norm != _WORKER_FILE_NORM and not norm.startswith(self.stdlib_prefixes)
+        self._user_code_cache[filename] = res
+        return res
+
+    def snapshot_post_bootstrap_env(self) -> None:
+        """Capture effective post-bootstrap env values without triggering read hooks."""
+        snap: dict[str, str] = {}
+        orig_iter = _ORIG_ENVIRON_ITER or type(os.environ).__iter__
+        orig_get = _ORIG_ENVIRON_GETITEM or type(os.environ).__getitem__
+        for k in orig_iter(os.environ):
+            norm_k = k.upper() if sys.platform == "win32" else k
+            if norm_k in _IGNORED_TRACE_ENV_KEYS:
+                continue
+            with contextlib.suppress(KeyError):
+                snap[norm_k] = orig_get(os.environ, k)
+        self.post_bootstrap_env = snap
+
+    def _ensure_monitoring(self) -> None:
+        if self.tool_id is not None or not hasattr(sys, "monitoring"):
+            return
+        mon = sys.monitoring
+        for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
+            try:
+                mon.use_tool_id(candidate, "pyrn-worker-tia")
+                self.tool_id = candidate
+                break
+            except ValueError:
+                continue
+        if self.tool_id is not None:
+            self.backend = f"sys.monitoring.PY_START+DISABLE({self.granularity})+audit+environ"
+            mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
+            mon.register_callback(self.tool_id, mon.events.CALL, self._on_collect_call)
+            mon.set_events(self.tool_id, mon.events.PY_START)
+
+    def _clear_collect_call_monitoring(self) -> None:
+        if self._collect_call_codes and self.tool_id is not None and hasattr(sys, "monitoring"):
+            mon = sys.monitoring
+            for code in self._collect_call_codes:
+                with contextlib.suppress(Exception):
+                    mon.set_local_events(self.tool_id, code, 0)
+            self._collect_call_codes.clear()
+        if self._profile_active:
+            sys.setprofile(self._prev_profile)
+            self._prev_profile = None
+            self._profile_active = False
+
+    def _on_collect_call(
+        self, code: Any, instruction_offset: int, callable_obj: Any, arg0: Any
+    ) -> None:
+        del instruction_offset, arg0
+        if self.active is not None:
+            return
+        col = self.file_collect_cap if self.file_collect_cap is not None else self.collect_cap
+        if col is None:
+            return
+        if _is_impure_collect_callable(callable_obj):
+            fname = code.co_filename
+            extra: str | None = None
+            if fname and not fname.startswith("<"):
+                abs_p = os.path.abspath(fname)
+                extra = abs_p.lower() if sys.platform == "win32" else abs_p
+            _taint_collection(self, col, start_depth=1, extra_module=extra)
+
+    def _on_profile_collect(self, frame: Any, event: str, arg: Any) -> None:
+        if self.active is not None:
+            return
+        col = self.file_collect_cap if self.file_collect_cap is not None else self.collect_cap
+        if col is None:
+            return
+        if event == "c_call":
+            if self._is_user_code_file(frame.f_code.co_filename) and _is_impure_collect_callable(
+                arg
+            ):
+                fname = frame.f_code.co_filename
+                extra: str | None = None
+                if fname and not fname.startswith("<"):
+                    abs_p = os.path.abspath(fname)
+                    extra = abs_p.lower() if sys.platform == "win32" else abs_p
+                _taint_collection(self, col, start_depth=1, extra_module=extra)
+        elif event == "call":
+            caller = frame.f_back
+            if caller is None or not self._is_user_code_file(caller.f_code.co_filename):
+                return
+            callee_mod = frame.f_globals.get("__name__")
+            callee_name = frame.f_code.co_name
+            if (
+                callee_mod in _IMPURE_WHOLE_MODS
+                or (callee_mod in ("random", "_random") and callee_name not in ("seed", "Random"))
+                or (callee_mod == "uuid" and callee_name in ("uuid1", "uuid4"))
+                or (callee_mod == "getpass" and callee_name == "getuser")
+                or (callee_mod == "platform" and callee_name in ("node", "uname"))
+                or (
+                    callee_mod == "locale"
+                    and callee_name in ("getlocale", "getdefaultlocale", "getpreferredencoding")
+                )
+                or (
+                    callee_mod == "django.utils.timezone"
+                    and callee_name in ("now", "localdate", "localtime")
+                )
+                or (
+                    callee_mod in ("importlib.util", "importlib.machinery", "pkgutil")
+                    and callee_name in _IMPURE_PROBE_NAMES
+                )
+                or (callee_mod == "_pytest.outcomes" and callee_name == "importorskip")
+            ):
+                fname = caller.f_code.co_filename
+                extra_py: str | None = None
+                if fname and not fname.startswith("<"):
+                    abs_p = os.path.abspath(fname)
+                    extra_py = abs_p.lower() if sys.platform == "win32" else abs_p
+                _taint_collection(self, col, start_depth=1, extra_module=extra_py)
+
     def install_collect_hooks(self) -> None:
-        """Install lightweight audit, environ, and import hooks for collection/bootstrap tracing."""
+        """Install lightweight audit, environ, import, FS, time, and call hooks for collection tracing."""
         global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
         _ACTIVE_TRACER = self
+        self._ensure_monitoring()
         if not _AUDIT_HOOK_INSTALLED:
             sys.addaudithook(_audit_hook)
             _AUDIT_HOOK_INSTALLED = True
         _install_environ_read_proxy()
         _install_import_collect_proxy()
         _install_fs_stat_collect_proxy()
+        _install_time_collect_proxy()
 
     def install(self) -> None:
         global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
@@ -875,22 +1438,7 @@ class _WorkerTracer:
             return
         self._installed = True
         _ACTIVE_TRACER = self
-
-        # Prefer OPTIMIZER_ID (5) and 4, 3, 2 — avoid COVERAGE_ID (1) so `--cov-sysmon`
-        # can run concurrently without sys.monitoring tool ID collision!
-        if hasattr(sys, "monitoring"):
-            mon = sys.monitoring
-            for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
-                try:
-                    mon.use_tool_id(candidate, "pyrn-worker-tia")
-                    self.tool_id = candidate
-                    break
-                except ValueError:
-                    continue
-            if self.tool_id is not None:
-                self.backend = f"sys.monitoring.PY_START+DISABLE({self.granularity})+audit+environ"
-                mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
-                mon.set_events(self.tool_id, mon.events.PY_START)
+        self._ensure_monitoring()
 
         if not _AUDIT_HOOK_INSTALLED:
             sys.addaudithook(_audit_hook)
@@ -899,9 +1447,11 @@ class _WorkerTracer:
         _install_environ_read_proxy()
         _install_import_collect_proxy()
         _install_fs_stat_collect_proxy()
+        _install_time_collect_proxy()
 
     def pause(self) -> None:
         global _ACTIVE_TRACER
+        self._clear_collect_call_monitoring()
         self.active = None
         self.collect_cap = None
         self.file_collect_cap = None
@@ -909,11 +1459,24 @@ class _WorkerTracer:
             _ACTIVE_TRACER = None
 
     def begin_collect(self) -> None:
+        global _ACTIVE_TRACER
+        _ACTIVE_TRACER = self
         self.active = None
         self.file_collect_cap = None
         self.collect_cap = _CollectCapture()
+        self._ensure_monitoring()
+        if self.tool_id is not None and hasattr(sys, "monitoring"):
+            mon = sys.monitoring
+            mon.set_events(self.tool_id, mon.events.PY_START)
+            mon.restart_events()
+        else:
+            self._prev_profile = sys.getprofile()
+            sys.setprofile(self._on_profile_collect)
+            self._profile_active = True
 
     def end_collect(self) -> _CollectCapture | None:
+        self._clear_collect_call_monitoring()
+        self._restart_needed = True
         cap = self.collect_cap
         self.collect_cap = None
         self.file_collect_cap = None
@@ -930,8 +1493,7 @@ class _WorkerTracer:
 
     def uninstall(self) -> None:
         global _ACTIVE_TRACER
-        if not self._installed:
-            return
+        self._clear_collect_call_monitoring()
         self._installed = False
         self.active = None
         self.collect_cap = None
@@ -943,6 +1505,7 @@ class _WorkerTracer:
             with contextlib.suppress(Exception):
                 mon.set_events(self.tool_id, 0)
                 mon.register_callback(self.tool_id, mon.events.PY_START, None)
+                mon.register_callback(self.tool_id, mon.events.CALL, None)
                 mon.free_tool_id(self.tool_id)
             self.tool_id = None
 
@@ -950,6 +1513,13 @@ class _WorkerTracer:
         del instruction_offset
         cap = self.active
         if cap is None:
+            if (
+                (self.file_collect_cap is not None or self.collect_cap is not None)
+                and self.tool_id is not None
+                and self._is_user_code_file(code.co_filename)
+            ):
+                self._collect_call_codes.add(code)
+                sys.monitoring.set_local_events(self.tool_id, code, sys.monitoring.events.CALL)
             return sys.monitoring.DISABLE
         rel = self._rel_cached(code.co_filename)
         if rel is not None:
@@ -977,7 +1547,10 @@ class _WorkerTracer:
             if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
 
-        should_restart = self.granularity == "test" or rel_file != self.last_file_path
+        should_restart = (
+            self._restart_needed or self.granularity == "test" or rel_file != self.last_file_path
+        )
+        self._restart_needed = False
         if rel_file != self.last_file_path:
             self.last_file_path = rel_file
             self.file_py_accum.clear()
@@ -989,7 +1562,7 @@ class _WorkerTracer:
             fixtures=fixtures,
             markers=markers,
             taint_reasons=taints,
-            start_ns=time.perf_counter_ns(),
+            start_ns=_ORIG_PERF_COUNTER_NS(),
         )
 
         if should_restart and self.tool_id is not None and hasattr(sys, "monitoring"):
@@ -1000,7 +1573,7 @@ class _WorkerTracer:
         self.active = None
         if cap is None:
             return None
-        duration_ms = (time.perf_counter_ns() - cap.start_ns) / 1_000_000.0
+        duration_ms = (_ORIG_PERF_COUNTER_NS() - cap.start_ns) / 1_000_000.0
         exec_py = (
             sorted(self.file_py_accum | cap.executed_py_files)
             if self.granularity == "file"
@@ -1350,12 +1923,13 @@ class _WorkerPlugin:
 
     def __init__(self, tracer: _WorkerTracer) -> None:
         self._tracer = tracer
+        self.pluginmanager: Any = None
         self.deselected_count: int = 0
         self.deselected_by_file: dict[str, int] = {}
         self.collection_errors: list[str] = []
         self.skipped_files: set[str] = set()
         self.file_collect_caps: dict[str, _CollectCapture] = {}
-        self._active_file_stack: list[tuple[str, _CollectCapture]] = []
+        self._active_file_stack: list[tuple[str, _CollectCapture, set[int]]] = []
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
@@ -1364,6 +1938,11 @@ class _WorkerPlugin:
         self.skipped_files = set()
         self.file_collect_caps = {}
         self._active_file_stack = []
+
+    def _snapshot_plugin_ids(self) -> set[int]:
+        if self.pluginmanager is None:
+            return set()
+        return {id(p) for p in self.pluginmanager.get_plugins()}
 
     def pytest_deselected(self, items: list[Any]) -> None:
         self.deselected_count += len(items)
@@ -1386,7 +1965,7 @@ class _WorkerPlugin:
             rel = _normalize_repo_rel(cpath, self._tracer.root_str, self._tracer.root_lower)
             if rel:
                 cap = self.file_collect_caps.setdefault(rel, _CollectCapture())
-                self._active_file_stack.append((rel, cap))
+                self._active_file_stack.append((rel, cap, self._snapshot_plugin_ids()))
                 if self._tracer.collect_cap is not None:
                     self._tracer.file_collect_cap = cap
 
@@ -1401,8 +1980,26 @@ class _WorkerPlugin:
                 self.skipped_files.add(self._active_file_stack[-1][0])
         if self._active_file_stack:
             nid = getattr(report, "nodeid", "").replace("\\", "/")
-            top_rel, _ = self._active_file_stack[-1]
+            top_rel, top_cap, plugins_before = self._active_file_stack[-1]
             if nid == top_rel:
+                if self.pluginmanager is not None:
+                    for p in self.pluginmanager.get_plugins():
+                        if id(p) in plugins_before:
+                            continue
+                        p_file = (
+                            object.__getattribute__(p, "__dict__").get("__file__", "")
+                            if _is_module_object(p)
+                            else ""
+                        )
+                        if isinstance(p_file, str) and p_file.endswith(f"{os.sep}conftest.py"):
+                            continue
+                        top_cap.tainted = True
+                        abs_p = os.path.abspath(str(self._tracer.root / top_rel))
+                        mod_key = abs_p.lower() if sys.platform == "win32" else abs_p
+                        self._tracer.module_collect_deps.setdefault(
+                            mod_key, _CollectCapture()
+                        ).tainted = True
+                        break
                 self._active_file_stack.pop()
                 self._tracer.file_collect_cap = (
                     self._active_file_stack[-1][1] if self._active_file_stack else None
@@ -2019,6 +2616,9 @@ def main() -> int:
         bootstrap_cap = tracer.end_collect() or _CollectCapture()
         tracer.pause()
 
+    worker_plugin.pluginmanager = py_config.pluginmanager
+    tracer.snapshot_post_bootstrap_env()
+
     # Record every registered in-repo pytest plugin/conftest module into `bootstrap_cap` so
     # dynamically computed `pytest_plugins` (invisible to static AST) are still verified.
     for plugin in py_config.pluginmanager.get_plugins():
@@ -2041,7 +2641,7 @@ def main() -> int:
     module_safe_cache: dict[Path, bool] = {}
     worker_had_untraced_collection = False
 
-    boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
+    boot_ms = round((_ORIG_PERF_COUNTER() - t_boot0) * 1000.0, 3)
 
     chan = _JsonChannel(host, port)
     chan.send(
@@ -2178,7 +2778,7 @@ def main() -> int:
                 worker_had_untraced_collection = True
                 tracer.pause()
 
-            t_col0 = time.perf_counter()
+            t_col0 = _ORIG_PERF_COUNTER()
             collect_error: str | None = None
             items: list[Any] = []
             try:
@@ -2191,7 +2791,7 @@ def main() -> int:
                 collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
             finally:
                 collect_cap = tracer.end_collect() if trace_enabled else None
-            collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
+            collect_ms = round((_ORIG_PERF_COUNTER() - t_col0) * 1000.0, 3)
 
             if collect_error or worker_plugin.collection_errors:
                 tracer.pause()
@@ -2245,15 +2845,36 @@ def main() -> int:
                         if norm_p in unfiltered_files or norm_p in worker_plugin.skipped_files:
                             continue
                         fcap = worker_plugin.file_collect_caps.get(norm_p)
-                        if fcap is not None and fcap.tainted:
+                        abs_norm_p = os.path.abspath(str(project_root / norm_p))
+                        mod_dep_key = abs_norm_p.lower() if sys.platform == "win32" else abs_norm_p
+                        cached_mod_dep = tracer.module_collect_deps.get(mod_dep_key)
+                        if (fcap is not None and fcap.tainted) or (
+                            cached_mod_dep is not None and cached_mod_dep.tainted
+                        ):
                             continue
                         entry: dict[str, Any] = {
                             "file_path": norm_p,
                             "deselected": worker_plugin.deselected_by_file.get(norm_p, 0),
                         }
-                        merged_envs = unit_envs | (fcap.env_vars_read if fcap is not None else set())
-                        merged_assets = unit_assets | (fcap.read_assets if fcap is not None else set())
-                        merged_py = unit_py | (fcap.opened_py_files if fcap is not None else set())
+                        merged_envs = (
+                            unit_envs
+                            | (fcap.env_vars_read if fcap is not None else set())
+                            | (cached_mod_dep.env_vars_read if cached_mod_dep is not None else set())
+                        )
+                        merged_assets = (
+                            unit_assets
+                            | (fcap.read_assets if fcap is not None else set())
+                            | (cached_mod_dep.read_assets if cached_mod_dep is not None else set())
+                        )
+                        merged_py = (
+                            unit_py
+                            | (fcap.opened_py_files if fcap is not None else set())
+                            | (
+                                cached_mod_dep.opened_py_files
+                                if cached_mod_dep is not None
+                                else set()
+                            )
+                        )
                         if merged_envs:
                             entry["collection_env_vars"] = sorted(merged_envs)
                         if merged_assets:

@@ -1256,6 +1256,12 @@ const COLLECTION_ENV_FP_KEYS: &[&str] = &[
     "PYTEST_PLUGINS",
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
     "PY_IGNORE_IMPORTMISMATCH",
+    "PYTHONOPTIMIZE",
+    "PYTHONHASHSEED",
+    "PYTHONUTF8",
+    "TZ",
+    "LC_ALL",
+    "LANG",
 ];
 
 const COLLECTION_HARMLESS_ENV_KEYS: &[&str] = &[
@@ -1437,6 +1443,55 @@ fn resolve_in_repo_plugin_module(
     .find(|cand| raw_hashes.contains_key(cand))
 }
 
+fn pytest_addopts_is_cache_safe(raw: &str) -> bool {
+    if raw.trim().is_empty() {
+        return true;
+    }
+    if raw.contains('"') || raw.contains('\'') || raw.contains('\\') {
+        return false;
+    }
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "-c"
+            || tok == "--config-file"
+            || tok.starts_with("--config-file=")
+            || tok.starts_with("-c=")
+            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+            || tok == "--rootdir"
+            || tok.starts_with("--rootdir=")
+            || tok == "--confcutdir"
+            || tok.starts_with("--confcutdir=")
+        {
+            return false;
+        }
+        if tok == "-p" {
+            let Some(next) = tokens.get(i + 1) else {
+                return false;
+            };
+            if !next.starts_with("no:") {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("-p=") {
+            if !val.starts_with("no:") {
+                return false;
+            }
+        } else if tok.starts_with("-p")
+            && tok.len() > 2
+            && !tok.starts_with("--")
+            && !tok[2..].starts_with("no:")
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn hash_closure_into_collection_env(
     file: &str,
     graph: &DependencyGraph,
@@ -1444,7 +1499,8 @@ fn hash_closure_into_collection_env(
     hasher: &mut blake3::Hasher,
     covered_files: &mut BTreeSet<String>,
     covered_env_keys: &mut BTreeSet<String>,
-) {
+    fail_on_parse_fallback: bool,
+) -> Option<()> {
     let closure = graph.transitive_deps_detailed(file, false);
     let mut env_keys: BTreeSet<&str> = BTreeSet::new();
     for dep in closure.keys() {
@@ -1460,6 +1516,9 @@ fn hash_closure_into_collection_env(
         hasher.update(h.as_bytes());
         hasher.update(b"\n");
         if let Some(parsed) = graph.py_files.get(dep) {
+            if fail_on_parse_fallback && parsed.parse_fallback {
+                return None;
+            }
             for ev in &parsed.env_vars_read {
                 env_keys.insert(ev.as_str());
             }
@@ -1478,6 +1537,44 @@ fn hash_closure_into_collection_env(
         }
         hasher.update(b"\n");
     }
+    Some(())
+}
+
+fn hash_module_and_plugins_into_collection_env(
+    root_file: &str,
+    graph: &DependencyGraph,
+    env_map: &BTreeMap<String, String>,
+    hasher: &mut blake3::Hasher,
+    covered_files: &mut BTreeSet<String>,
+    covered_env_keys: &mut BTreeSet<String>,
+    fail_on_parse_fallback: bool,
+) -> Option<()> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    visited.insert(root_file.to_owned());
+    queue.push_back(root_file.to_owned());
+
+    while let Some(cur) = queue.pop_front() {
+        hash_closure_into_collection_env(
+            &cur,
+            graph,
+            env_map,
+            hasher,
+            covered_files,
+            covered_env_keys,
+            fail_on_parse_fallback,
+        )?;
+        if let Some(parsed) = graph.py_files.get(&cur) {
+            for plugin_mod in &parsed.pytest_plugins {
+                if let Some(resolved) = resolve_in_repo_plugin_module(plugin_mod, &graph.raw_hashes)
+                    && visited.insert(resolved.clone())
+                {
+                    queue.push_back(resolved);
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 fn is_session_wide_collection_candidate(
@@ -1500,6 +1597,8 @@ fn is_session_wide_collection_candidate(
     contains_subslice(raw, b"pytest_plugins")
         || contains_subslice(raw, b"def pytest_")
         || contains_subslice(raw, b"pytest_generate_tests")
+        || contains_subslice(raw, b"hookimpl")
+        || contains_subslice(raw, b"pluginmanager")
 }
 
 fn collect_pythonpath_dir_files(
@@ -1708,13 +1807,16 @@ fn compute_collection_env_fingerprint(
         h.update(b"\n");
     }
 
-    // Relevant pytest environment variables (`PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, etc.).
+    // Relevant pytest & Python environment variables (`PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, etc.).
     h.update(b"\0pytest_env=");
     for &key in COLLECTION_ENV_FP_KEYS {
         covered_env_keys.insert(key.to_owned());
         h.update(key.as_bytes());
         h.update(b"=");
         if let Some(v) = env_lookup(env_map, key) {
+            if key == "PYTEST_ADDOPTS" && !pytest_addopts_is_cache_safe(v) {
+                return None;
+            }
             h.update(b"SET:");
             h.update(v.as_bytes());
             if key == "PYTEST_PLUGINS" {
@@ -1733,14 +1835,15 @@ fn compute_collection_env_fingerprint(
     explicit_plugins.dedup();
     for plugin_mod in &explicit_plugins {
         if let Some(resolved) = resolve_in_repo_plugin_module(plugin_mod, &graph.raw_hashes) {
-            hash_closure_into_collection_env(
+            hash_module_and_plugins_into_collection_env(
                 &resolved,
                 graph,
                 env_map,
                 &mut h,
                 &mut covered_files,
                 &mut covered_env_keys,
-            );
+                true,
+            )?;
         }
     }
 
@@ -1799,29 +1902,15 @@ fn compute_collection_env_fingerprint(
         }
     }
     for cf in conftest_paths {
-        hash_closure_into_collection_env(
+        hash_module_and_plugins_into_collection_env(
             cf,
             graph,
             env_map,
             &mut h,
             &mut covered_files,
             &mut covered_env_keys,
-        );
-        if let Some(parsed) = graph.py_files.get(cf) {
-            for plugin_mod in &parsed.pytest_plugins {
-                if let Some(resolved) = resolve_in_repo_plugin_module(plugin_mod, &graph.raw_hashes)
-                {
-                    hash_closure_into_collection_env(
-                        &resolved,
-                        graph,
-                        env_map,
-                        &mut h,
-                        &mut covered_files,
-                        &mut covered_env_keys,
-                    );
-                }
-            }
-        }
+            true,
+        )?;
     }
 
     // Unindexed / gitignored `conftest.py` and pytest config files on disk in `project_root`,
@@ -1925,29 +2014,15 @@ fn compute_collection_env_fingerprint(
         h.update(b"=");
         h.update(raw_h.as_bytes());
         h.update(b"\n");
-        hash_closure_into_collection_env(
+        hash_module_and_plugins_into_collection_env(
             f,
             graph,
             env_map,
             &mut h,
             &mut covered_files,
             &mut covered_env_keys,
-        );
-        if let Some(parsed) = graph.py_files.get(f) {
-            for plugin_mod in &parsed.pytest_plugins {
-                if let Some(resolved) = resolve_in_repo_plugin_module(plugin_mod, &graph.raw_hashes)
-                {
-                    hash_closure_into_collection_env(
-                        &resolved,
-                        graph,
-                        env_map,
-                        &mut h,
-                        &mut covered_files,
-                        &mut covered_env_keys,
-                    );
-                }
-            }
-        }
+            false,
+        )?;
     }
 
     Some(CollectionEnvFingerprint {
