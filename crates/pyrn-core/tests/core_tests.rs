@@ -2310,4 +2310,80 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             .expect("relative class-level pytestmark carrier should be retained"),
         BTreeSet::from(["tests/test_rel_class_pm.py".to_owned()])
     );
+
+    // 11. Imported parametrization arguments (`@pytest.mark.parametrize("x", CASES)`,
+    //     local alias `LOCAL_CASES = CASES`, `@pytest.fixture(params=CASES)`) and symbol-scoped
+    //     in-repo helper traversal: external carrier retains its caller while unrelated safe
+    //     symbols in the same helper module do NOT falsely retain unrelated tests.
+    let mut param_tree = tree.clone();
+    param_tree.insert(
+        "tests/param_helpers.py",
+        b"from shared_test_support import CASES as EXT_CASES\nCASES = EXT_CASES\nSAFE_VALUES = [1, 2, 3]\n"
+            .to_vec(),
+    );
+    param_tree.insert(
+        "tests/test_param_direct_ext.py",
+        b"import pytest\nfrom shared_test_support import CASES\n\n@pytest.mark.parametrize('x', CASES)\ndef test_direct(x):\n    assert x\n"
+            .to_vec(),
+    );
+    param_tree.insert(
+        "tests/test_param_local_alias.py",
+        b"import pytest\nfrom shared_test_support import CASES\nLOCAL_CASES = CASES\n\n@pytest.mark.parametrize('x', LOCAL_CASES)\ndef test_alias(x):\n    assert x\n"
+            .to_vec(),
+    );
+    param_tree.insert(
+        "tests/test_param_fixture.py",
+        b"import pytest\nfrom shared_test_support import CASES\n\n@pytest.fixture(params=CASES)\ndef fx(request):\n    return request.param\n\ndef test_fx(fx):\n    assert fx\n"
+            .to_vec(),
+    );
+    param_tree.insert(
+        "tests/test_param_via_helper.py",
+        b"import pytest\nfrom tests.param_helpers import CASES\n\n@pytest.mark.parametrize('x', CASES)\ndef test_helper(x):\n    assert x\n"
+            .to_vec(),
+    );
+    param_tree.insert(
+        "tests/test_param_safe_helper.py",
+        b"import pytest\nfrom tests.param_helpers import SAFE_VALUES\n\n@pytest.mark.parametrize('x', SAFE_VALUES)\ndef test_safe(x):\n    assert x\n"
+            .to_vec(),
+    );
+    let param_cands = vec![
+        "tests/test_param_direct_ext.py".to_owned(),
+        "tests/test_param_local_alias.py".to_owned(),
+        "tests/test_param_fixture.py".to_owned(),
+        "tests/test_param_via_helper.py".to_owned(),
+        "tests/test_param_safe_helper.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let param_graph = DependencyGraph::build(&param_tree, None, GraphConfig::default());
+    assert_eq!(
+        param_graph
+            .prefilter_files_for_marker_expr(&param_tree, &param_cands, "selected", &[])
+            .expect(
+                "external parametrize/fixture carriers must be retained while safe symbols drop"
+            ),
+        BTreeSet::from([
+            "tests/test_param_direct_ext.py".to_owned(),
+            "tests/test_param_local_alias.py".to_owned(),
+            "tests/test_param_fixture.py".to_owned(),
+            "tests/test_param_via_helper.py".to_owned(),
+        ])
+    );
+
+    // 12. Effective disabled plugin extraction only honors CLI `-p no:<name>` tokens before `--`,
+    //     normalizes `pytest_` prefixes, and respects later `-p <name>` re-enables.
+    let disabled = pyrn_core::disabled_pytest_plugins_from_args(&[
+        "-p".to_owned(),
+        "no:cov".to_owned(),
+        "-p".to_owned(),
+        "no:demo".to_owned(),
+        "-p".to_owned(),
+        "demo".to_owned(),
+        "--".to_owned(),
+        "-p".to_owned(),
+        "no:after_dd".to_owned(),
+    ]);
+    assert!(disabled.contains("cov"));
+    assert!(disabled.contains("pytest_cov"));
+    assert!(!disabled.contains("demo"));
+    assert!(!disabled.contains("after_dd"));
 }

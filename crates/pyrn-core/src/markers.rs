@@ -292,18 +292,16 @@ struct MarkerConfigGuards {
     dynamic_markers: BTreeSet<String>,
 }
 
-/// Extract plugin names disabled via `-p no:<name>` across pytest config `addopts`,
-/// `PYTEST_ADDOPTS`, and CLI `extra_pytest_args`.
+/// Extract plugin names effectively disabled via CLI `-p no:<name>` tokens in
+/// `extra_pytest_args`, honoring pytest's `foo` <-> `pytest_foo` alias normalization and
+/// later `-p <name>` re-enables.
+///
+/// Intentionally ignores ambient `PYTEST_ADDOPTS` (stripped by `WorkerSandbox`) and
+/// config-file `addopts` (overridden by `pyrn_worker.py`'s `-o addopts=`).
 #[must_use]
-pub fn disabled_pytest_plugins_from_config(
-    tree: &dyn TreeSource,
-    extra_pytest_args: &[String],
-    pytest_addopts_env: Option<&str>,
-) -> BTreeSet<String> {
-    let mut guards = inspect_marker_config_guards(tree, extra_pytest_args);
-    if let Some(addopts) = pytest_addopts_env {
-        scan_pytest_arg_tokens(&split_shell_like(addopts), &mut guards);
-    }
+pub fn disabled_pytest_plugins_from_args(extra_pytest_args: &[String]) -> BTreeSet<String> {
+    let mut guards = MarkerConfigGuards::default();
+    scan_pytest_arg_tokens(extra_pytest_args, &mut guards);
     guards.disabled_plugins
 }
 
@@ -442,6 +440,9 @@ fn scan_pytest_arg_tokens(tokens: &[String], guards: &mut MarkerConfigGuards) {
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i].trim();
+        if tok == "--" {
+            break;
+        }
         if tok == "-p" {
             if let Some(next) = tokens.get(i + 1) {
                 record_plugin_flag_value(next, guards);
@@ -479,6 +480,18 @@ fn scan_pytest_arg_tokens(tokens: &[String], guards: &mut MarkerConfigGuards) {
     }
 }
 
+fn plugin_name_variants(name: &str) -> Vec<String> {
+    let mut out = vec![name.to_owned()];
+    if let Some(stripped) = name.strip_prefix("pytest_")
+        && !stripped.is_empty()
+    {
+        out.push(stripped.to_owned());
+    } else if !name.contains('.') {
+        out.push(format!("pytest_{name}"));
+    }
+    out
+}
+
 fn record_plugin_flag_value(val: &str, guards: &mut MarkerConfigGuards) {
     let trimmed = val.trim();
     if trimmed.is_empty() {
@@ -487,19 +500,35 @@ fn record_plugin_flag_value(val: &str, guards: &mut MarkerConfigGuards) {
     if let Some(disabled) = trimmed.strip_prefix("no:") {
         let name = disabled.trim();
         if !name.is_empty() {
-            guards.disabled_plugins.insert(name.to_owned());
+            for variant in plugin_name_variants(name) {
+                guards.disabled_plugins.insert(variant);
+            }
         }
         return;
+    }
+    for variant in plugin_name_variants(trimmed) {
+        guards.disabled_plugins.remove(&variant);
     }
     guards.extra_plugin_modules.insert(trimmed.to_owned());
 }
 
 fn record_override_ini_value(val: &str, guards: &mut MarkerConfigGuards) {
-    if let Some((k, v)) = val.split_once('=')
-        && k.trim().eq_ignore_ascii_case("asyncio_mode")
-        && v.trim().eq_ignore_ascii_case("auto")
-    {
-        guards.dynamic_markers.insert("asyncio".to_owned());
+    if let Some((k, v)) = val.split_once('=') {
+        let key = k.trim();
+        let value = v.trim();
+        if key.eq_ignore_ascii_case("asyncio_mode") && value.eq_ignore_ascii_case("auto") {
+            guards.dynamic_markers.insert("asyncio".to_owned());
+        } else if key.eq_ignore_ascii_case("addopts") && !value.is_empty() {
+            // Conservatively scan overridden `addopts` for newly enabled plugins/doctests,
+            // without letting `-o addopts=-p no:...` suppress plugin inspection.
+            let mut sub_guards = MarkerConfigGuards::default();
+            scan_pytest_arg_tokens(&split_shell_like(value), &mut sub_guards);
+            guards.fail_closed_all |= sub_guards.fail_closed_all;
+            guards
+                .extra_plugin_modules
+                .extend(sub_guards.extra_plugin_modules);
+            guards.dynamic_markers.extend(sub_guards.dynamic_markers);
+        }
     }
 }
 
@@ -752,7 +781,10 @@ const STDLIB_NON_MARKER_ROOTS: &[&str] = &[
     "zoneinfo",
 ];
 
-fn is_known_non_marker_external_carrier(module: &str, symbol: Option<&str>) -> bool {
+/// Return `true` when `module` belongs to Python's standard library or a known non-marker
+/// framework (`django`, `ray`, `typing_extensions`) that never attaches pytest markers.
+#[must_use]
+pub fn is_known_non_marker_external_carrier(module: &str, symbol: Option<&str>) -> bool {
     let _ = symbol;
     if module.starts_with('.') {
         return false;
@@ -777,17 +809,18 @@ enum HookVisitMode {
 
 impl DependencyGraph {
     /// Resolve an absolute or leading-dot relative `(module_name, optional_symbol)` import
-    /// reference from `curr_path` to an in-repo Python file path when present.
+    /// reference from `curr_path` to `(target_file_path, remaining_symbol_inside_target)` when
+    /// present in-repo. When `sym_opt` itself resolves to a submodule file, `remaining_symbol`
+    /// is `None` (whole submodule).
     fn resolve_carrier_ref(
         &self,
         curr_path: &str,
         mod_name: &str,
         sym_opt: Option<&str>,
-    ) -> Option<String> {
-        if let Some(rest_after_dots) = mod_name.strip_prefix('.') {
+    ) -> Option<(String, Option<String>)> {
+        if mod_name.starts_with('.') {
             let level = mod_name.bytes().take_while(|&b| b == b'.').count();
             let remainder = &mod_name[level..];
-            let _ = rest_after_dots;
             let mut base_parts: Vec<&str> = curr_path.split('/').collect();
             // Drop current file name (`mod.py` or `__init__.py`) to get current package dir.
             base_parts.pop()?;
@@ -816,15 +849,19 @@ impl DependencyGraph {
                 let mut with_sym = base_parts.clone();
                 with_sym.push(sym);
                 if let Some(found) = try_path(&with_sym) {
-                    return Some(found);
+                    return Some((found, None));
                 }
             }
-            return try_path(&base_parts);
+            return try_path(&base_parts).map(|p| (p, sym_opt.map(ToOwned::to_owned)));
         }
-        sym_opt
-            .and_then(|s| self.module_to_path.get(&format!("{mod_name}.{s}")))
-            .or_else(|| self.module_to_path.get(mod_name))
-            .cloned()
+        if let Some(sym) = sym_opt
+            && let Some(sub_path) = self.module_to_path.get(&format!("{mod_name}.{sym}"))
+        {
+            return Some((sub_path.clone(), None));
+        }
+        self.module_to_path
+            .get(mod_name)
+            .map(|p| (p.clone(), sym_opt.map(ToOwned::to_owned)))
     }
     /// Fail-closed static pre-filter for positive pytest `-m <expr>` expressions.
     ///
@@ -960,7 +997,7 @@ impl DependencyGraph {
                 HookVisitMode::HookHelper => &parsed.all_external_imports,
             };
             for (m, sym) in external_refs {
-                if let Some(target_path) = self.resolve_carrier_ref(&curr, m, sym.as_deref()) {
+                if let Some((target_path, _)) = self.resolve_carrier_ref(&curr, m, sym.as_deref()) {
                     let next_mode = if hook_roots.contains(&target_path) {
                         HookVisitMode::RootHook
                     } else {
@@ -1076,17 +1113,17 @@ impl DependencyGraph {
                 }
             }
 
-            // Carrier BFS: inspect imports specifically used as test decorators, test-class bases,
-            // or `pytestmark` expressions (and transitively through in-repo helper modules used as
-            // decorators/bases). If any carrier originates from an unresolved external package
-            // outside known non-marker frameworks, conservatively retain `candidate`!
+            // Carrier BFS: inspect imports referenced by test decorators (including parametrize
+            // and fixture parameter arguments), test-class bases, or `pytestmark` expressions,
+            // traversing in-repo helper modules symbol-by-symbol (falling back to all module
+            // imports whenever a symbol is dynamic/unresolved or imported as a whole module).
             if !must_keep {
-                let mut carrier_visited: BTreeSet<String> = BTreeSet::new();
-                let mut carrier_queue: VecDeque<(String, bool)> = VecDeque::new();
-                carrier_visited.insert(candidate.clone());
-                carrier_queue.push_back((candidate.clone(), true));
+                let mut carrier_visited: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+                let mut carrier_queue: VecDeque<(String, Option<String>, bool)> = VecDeque::new();
+                carrier_visited.insert((candidate.clone(), None));
+                carrier_queue.push_back((candidate.clone(), None, true));
 
-                while let Some((curr, is_root)) = carrier_queue.pop_front() {
+                while let Some((curr, sym_filter, is_root)) = carrier_queue.pop_front() {
                     let Some(parsed) = self.py_files.get(&curr) else {
                         must_keep = true;
                         break;
@@ -1099,17 +1136,26 @@ impl DependencyGraph {
                         must_keep = true;
                         break;
                     }
-                    let refs = if is_root {
+                    let owned_sym_refs: Option<Vec<(String, Option<String>)>> = if is_root {
+                        None
+                    } else if let Some(ref sym) = sym_filter {
+                        parsed.external_refs_for_symbol(sym)
+                    } else {
+                        None
+                    };
+                    let refs: &[(String, Option<String>)] = if is_root {
                         &parsed.test_carrier_refs
+                    } else if let Some(ref sym_refs) = owned_sym_refs {
+                        sym_refs
                     } else {
                         &parsed.all_external_imports
                     };
                     for (mod_name, sym_opt) in refs {
-                        if let Some(target_path) =
+                        if let Some((target_path, next_sym)) =
                             self.resolve_carrier_ref(&curr, mod_name, sym_opt.as_deref())
                         {
-                            if carrier_visited.insert(target_path.clone()) {
-                                carrier_queue.push_back((target_path, false));
+                            if carrier_visited.insert((target_path.clone(), next_sym.clone())) {
+                                carrier_queue.push_back((target_path, next_sym, false));
                             }
                         } else if !is_known_non_marker_external_carrier(
                             mod_name,

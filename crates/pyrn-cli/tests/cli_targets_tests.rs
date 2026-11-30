@@ -1117,4 +1117,148 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     assert_eq!(out_hook.status.code(), Some(1), "{out_hook:?}");
     let j5: serde_json::Value = serde_json::from_slice(&out_hook.stdout).expect("json");
     assert_eq!(j5["receipt"]["tests_failed"], 1, "{j5}");
+
+    // 5. Parametrize argument carrier (`@pytest.mark.parametrize("x", CASES)`),
+    //    ambient `PYTEST_ADDOPTS=-p no:...` + config `addopts = "-p no:..."` NOT suppressing
+    //    autoloaded pytest11 inspection, and autoloaded pytest11 plugin delegating to an
+    //    external helper module (`from shared_helper import mark_items`).
+    fs::remove_file(tests_dir.join("conftest.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_hook_target.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_ext_dec.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_exec_mark.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_class_pm.py")).unwrap();
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import pytest\nCASES = [pytest.param(1, marks=pytest.mark.param_selected)]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_param_carrier.py"),
+        "import pytest\nfrom shared_test_support import CASES\n\n@pytest.mark.parametrize('x', CASES)\ndef test_from_param(x):\n    assert False, 'external parametrize mark must run'\n",
+    )
+    .unwrap();
+    let out_param = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "param_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with external parametrize carrier");
+    assert_eq!(out_param.status.code(), Some(1), "{out_param:?}");
+    let j6: serde_json::Value = serde_json::from_slice(&out_param.stdout).expect("json");
+    assert_eq!(j6["receipt"]["tests_failed"], 1, "{j6}");
+
+    // Ambient `PYTEST_ADDOPTS='-p no:ep_marker'` and config-file `addopts = "-p no:ep_marker"`
+    // do NOT take effect in workers (`WorkerSandbox` strips `PYTEST_ADDOPTS` and `pyrn_worker.py`
+    // passes `-o addopts=`), so the autoloaded `ep_marker` plugin must NOT be skipped!
+    fs::remove_file(tests_dir.join("test_param_carrier.py")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\naddopts = \"-p no:ep_marker\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_unmarked.py"),
+        "def test_ambient_addopts_cannot_hide_plugin():\n    assert False, 'ep_marker still runs in worker'\n",
+    )
+    .unwrap();
+    let out_addopts = Command::new(bin)
+        .env("PYTHONPATH", site_dir.path())
+        .env("PYTEST_ADDOPTS", "-p no:ep_marker")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "ep_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with ambient PYTEST_ADDOPTS=-p no:ep_marker");
+    assert_eq!(
+        out_addopts.status.code(),
+        Some(1),
+        "ambient PYTEST_ADDOPTS / config addopts must not hide autoloaded pytest11 plugin: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_addopts.stdout),
+        String::from_utf8_lossy(&out_addopts.stderr),
+    );
+    let j7: serde_json::Value = serde_json::from_slice(&out_addopts.stdout).expect("json");
+    assert_eq!(j7["receipt"]["tests_failed"], 1, "{j7}");
+
+    // Autoloaded pytest11 plugin delegating `pytest_collection_modifyitems` to an external helper.
+    let helper_site = tempfile::tempdir().expect("helper site dir");
+    let helper_dist = helper_site.path().join("ep_helper_plug-0.1.0.dist-info");
+    fs::create_dir_all(&helper_dist).unwrap();
+    fs::write(
+        helper_dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: ep-helper-plug\nVersion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        helper_dist.join("entry_points.txt"),
+        "[pytest11]\nep_helper = ep_helper_plug\n",
+    )
+    .unwrap();
+    fs::write(
+        helper_site.path().join("shared_helper.py"),
+        "def mark_items(items):\n    for item in items:\n        item.add_marker('delegated_ep')\n",
+    )
+    .unwrap();
+    fs::write(
+        helper_site.path().join("ep_helper_plug.py"),
+        "from shared_helper import mark_items\n\ndef pytest_collection_modifyitems(items):\n    mark_items(items)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    let out_helper_ep = Command::new(bin)
+        .env("PYTHONPATH", helper_site.path())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "delegated_ep",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with pytest11 delegating to external helper");
+    assert_eq!(
+        out_helper_ep.status.code(),
+        Some(1),
+        "autoloaded pytest11 plugin delegating to external helper must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_helper_ep.stdout),
+        String::from_utf8_lossy(&out_helper_ep.stderr),
+    );
+    let j8: serde_json::Value = serde_json::from_slice(&out_helper_ep.stdout).expect("json");
+    assert_eq!(j8["receipt"]["tests_failed"], 1, "{j8}");
 }

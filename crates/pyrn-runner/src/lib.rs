@@ -385,7 +385,6 @@ pub async fn execute_unified_run_with_env(
         let marker_env = supervisor::inspect_worker_marker_env(
             &project_root,
             &run_cfg.python_exe,
-            &tree,
             &run_cfg.extra_pytest_args,
             env_override,
         );

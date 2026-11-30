@@ -169,6 +169,17 @@ pub struct ParsedPyFile {
     /// reached from hooks or test marker carriers.
     #[serde(default)]
     pub all_external_imports: Vec<(String, Option<String>)>,
+    /// Map from locally bound identifier name to its tracked non-stdlib, non-pytest
+    /// `(module_name, optional_symbol)` import targets.
+    #[serde(default)]
+    pub tracked_import_bindings: BTreeMap<String, Vec<(String, Option<String>)>>,
+    /// Map from assigned local/module/class identifier name to identifier names referenced
+    /// on its right-hand side (used to trace marker/parametrization carriers through aliases).
+    #[serde(default)]
+    pub local_assign_rhs_refs: BTreeMap<String, BTreeSet<String>>,
+    /// True when this file contains a relative wildcard import (`from .pkg import *`).
+    #[serde(default)]
+    pub has_relative_wildcard: bool,
     /// Non-stdlib absolute (`level == 0`) wildcard import module names (`from mod import *`).
     #[serde(default)]
     pub wildcard_import_modules: Vec<String>,
@@ -200,6 +211,61 @@ impl ParsedPyFile {
             }
         }
         visited
+    }
+
+    /// Resolve tracked import references reachable from a single named symbol `sym` in this
+    /// file (handling direct re-exports, local variable/constant aliases, functions, classes,
+    /// and local imports inside that symbol's closure).
+    ///
+    /// Returns `None` if `sym` is not statically defined or bound in this file (or when a
+    /// relative wildcard import is present), so callers fail closed to `all_external_imports`.
+    #[must_use]
+    pub fn external_refs_for_symbol(&self, sym: &str) -> Option<Vec<(String, Option<String>)>> {
+        if self.has_relative_wildcard {
+            return None;
+        }
+        if !self.tracked_import_bindings.contains_key(sym)
+            && !self.symbols.contains_key(sym)
+            && !self.local_assign_rhs_refs.contains_key(sym)
+        {
+            return None;
+        }
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        visited.insert(sym.to_owned());
+        queue.push_back(sym.to_owned());
+
+        let mut refs: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+        while let Some(name) = queue.pop_front() {
+            if let Some(entries) = self.tracked_import_bindings.get(&name) {
+                for entry in entries {
+                    refs.insert(entry.clone());
+                }
+            }
+            if let Some(def) = self.symbols.get(&name) {
+                for r in &def.referenced_names {
+                    if visited.insert(r.clone()) {
+                        queue.push_back(r.clone());
+                    }
+                }
+            }
+            if let Some(rhs_refs) = self.local_assign_rhs_refs.get(&name) {
+                for r in rhs_refs {
+                    if visited.insert(r.clone()) {
+                        queue.push_back(r.clone());
+                    }
+                }
+            }
+        }
+        for imp in &self.imports {
+            let Some(ref enc) = imp.enclosing_symbol else {
+                continue;
+            };
+            if visited.contains(enc) {
+                collect_tracked_import_ref(imp, &mut refs);
+            }
+        }
+        Some(refs.into_iter().collect())
     }
 
     /// Compute the intra-file reverse symbol closure of `changed_syms`:
@@ -464,6 +530,7 @@ pub fn parse_python_file(
         pytest_mark_ctor_aliases: BTreeSet::new(),
         imported_bindings: BTreeMap::new(),
         top_level_import_bindings: BTreeMap::new(),
+        local_assign_rhs_refs: BTreeMap::new(),
         relative_wildcard_modules: BTreeSet::new(),
         test_carrier_roots: BTreeSet::new(),
         decorator_or_base_roots: BTreeSet::new(),
@@ -520,14 +587,54 @@ pub fn parse_python_file(
         !is_pure_stdlib_module(mod_name) && mod_name != "pytest" && !mod_name.starts_with("_pytest")
     };
 
+    // Expand `test_carrier_roots` (including fixture decorators such as
+    // `@pytest.fixture(params=CASES)`) transitively through local symbol definitions and
+    // variable aliases so imported parametrization/marker helpers reached via local aliases
+    // or helper functions are retained.
+    let mut expanded_test_carrier_names: BTreeSet<String> = BTreeSet::new();
+    let mut carrier_name_queue: VecDeque<String> = VecDeque::new();
+    for root in ctx
+        .test_carrier_roots
+        .iter()
+        .chain(ctx.fixture_decorator_roots.iter())
+    {
+        if expanded_test_carrier_names.insert(root.clone()) {
+            carrier_name_queue.push_back(root.clone());
+        }
+    }
+    while let Some(name) = carrier_name_queue.pop_front() {
+        if let Some(def) = symbols.get(&name) {
+            for r in &def.referenced_names {
+                if expanded_test_carrier_names.insert(r.clone()) {
+                    carrier_name_queue.push_back(r.clone());
+                }
+            }
+        }
+        if let Some(rhs_refs) = ctx.local_assign_rhs_refs.get(&name) {
+            for r in rhs_refs {
+                if expanded_test_carrier_names.insert(r.clone()) {
+                    carrier_name_queue.push_back(r.clone());
+                }
+            }
+        }
+    }
+
     let mut test_carrier_refs_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    for root in &ctx.test_carrier_roots {
+    for root in &expanded_test_carrier_names {
         if let Some(entries) = ctx.imported_bindings.get(root) {
             for (mod_name, sym_opt) in entries {
                 if is_tracked_ref_module(mod_name) {
                     test_carrier_refs_set.insert((mod_name.clone(), sym_opt.clone()));
                 }
             }
+        }
+    }
+    for imp in &ctx.imports {
+        let Some(ref enc) = imp.enclosing_symbol else {
+            continue;
+        };
+        if expanded_test_carrier_names.contains(enc) {
+            collect_tracked_import_ref(imp, &mut test_carrier_refs_set);
         }
     }
     let mut marker_carrier_refs_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
@@ -645,14 +752,22 @@ pub fn parse_python_file(
         }
     }
 
+    let mut tracked_import_bindings: BTreeMap<String, Vec<(String, Option<String>)>> =
+        BTreeMap::new();
     let mut all_external_imports_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    for entries in ctx.imported_bindings.values() {
+    for (bound, entries) in &ctx.imported_bindings {
+        let mut tracked_for_bound: Vec<(String, Option<String>)> = Vec::new();
         for (mod_name, sym_opt) in entries {
             if is_tracked_ref_module(mod_name) {
                 all_external_imports_set.insert((mod_name.clone(), sym_opt.clone()));
+                tracked_for_bound.push((mod_name.clone(), sym_opt.clone()));
             }
         }
+        if !tracked_for_bound.is_empty() {
+            tracked_import_bindings.insert(bound.clone(), tracked_for_bound);
+        }
     }
+    let has_relative_wildcard = !ctx.relative_wildcard_modules.is_empty();
     for rel_wc in &ctx.relative_wildcard_modules {
         test_carrier_refs_set.insert((rel_wc.clone(), None));
         marker_carrier_refs_set.insert((rel_wc.clone(), None));
@@ -692,6 +807,9 @@ pub fn parse_python_file(
         hook_external_refs: hook_external_refs_set.into_iter().collect(),
         hook_active_symbols,
         all_external_imports: all_external_imports_set.into_iter().collect(),
+        tracked_import_bindings,
+        local_assign_rhs_refs: ctx.local_assign_rhs_refs,
+        has_relative_wildcard,
         wildcard_import_modules: ctx.wildcard_import_modules.into_iter().collect(),
         imported_pytest_hook_modules: ctx.imported_pytest_hook_modules.into_iter().collect(),
         module_taint_reasons: mod_taints,
@@ -1466,6 +1584,9 @@ fn fallback_parsed(
         hook_external_refs: Vec::new(),
         hook_active_symbols: BTreeSet::new(),
         all_external_imports: Vec::new(),
+        tracked_import_bindings: BTreeMap::new(),
+        local_assign_rhs_refs: BTreeMap::new(),
+        has_relative_wildcard: false,
         wildcard_import_modules: Vec::new(),
         imported_pytest_hook_modules: Vec::new(),
         module_taint_reasons: vec!["parse_fallback".to_string()],
@@ -1505,6 +1626,7 @@ struct ExtractCtx<'a> {
     pytest_mark_ctor_aliases: BTreeSet<String>,
     imported_bindings: BTreeMap<String, BTreeSet<(String, Option<String>)>>,
     top_level_import_bindings: BTreeMap<String, BTreeSet<(String, Option<String>)>>,
+    local_assign_rhs_refs: BTreeMap<String, BTreeSet<String>>,
     relative_wildcard_modules: BTreeSet<String>,
     test_carrier_roots: BTreeSet<String>,
     decorator_or_base_roots: BTreeSet<String>,
@@ -1676,6 +1798,11 @@ impl ExtractCtx<'_> {
             Stmt::Assign(a) => {
                 for target in &a.targets {
                     if let Expr::Name(n) = target {
+                        let rhs_entry = self
+                            .local_assign_rhs_refs
+                            .entry(n.id.to_string())
+                            .or_default();
+                        collect_expr_name_refs(&a.value, rhs_entry);
                         match n.id.as_str() {
                             "pytest_plugins" => {
                                 if !is_literal_string_or_seq(&a.value) {
@@ -1700,6 +1827,11 @@ impl ExtractCtx<'_> {
                 if let Expr::Name(n) = a.target.as_ref()
                     && let Some(val) = &a.value
                 {
+                    let rhs_entry = self
+                        .local_assign_rhs_refs
+                        .entry(n.id.to_string())
+                        .or_default();
+                    collect_expr_name_refs(val, rhs_entry);
                     match n.id.as_str() {
                         "pytest_plugins" => {
                             if !is_literal_string_or_seq(val) {
@@ -2113,6 +2245,13 @@ impl ExtractCtx<'_> {
             Stmt::Assign(a) => {
                 let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
                 for t in &a.targets {
+                    if let Expr::Name(n) = t {
+                        let rhs_entry = self
+                            .local_assign_rhs_refs
+                            .entry(n.id.to_string())
+                            .or_default();
+                        collect_expr_name_refs(&a.value, rhs_entry);
+                    }
                     if target_mutates_markers(t, pytest_ctx) {
                         self.uses_dynamic_markers = true;
                     }
@@ -2134,6 +2273,13 @@ impl ExtractCtx<'_> {
             }
             Stmt::AugAssign(a) => {
                 let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
+                if let Expr::Name(n) = a.target.as_ref() {
+                    let rhs_entry = self
+                        .local_assign_rhs_refs
+                        .entry(n.id.to_string())
+                        .or_default();
+                    collect_expr_name_refs(&a.value, rhs_entry);
+                }
                 if target_mutates_markers(&a.target, pytest_ctx) {
                     self.uses_dynamic_markers = true;
                 }
@@ -2149,6 +2295,15 @@ impl ExtractCtx<'_> {
             }
             Stmt::AnnAssign(a) => {
                 let pytest_ctx = self.is_conftest || self.imports_pytest || self.has_pytest_hook;
+                if let Expr::Name(n) = a.target.as_ref()
+                    && let Some(v) = &a.value
+                {
+                    let rhs_entry = self
+                        .local_assign_rhs_refs
+                        .entry(n.id.to_string())
+                        .or_default();
+                    collect_expr_name_refs(v, rhs_entry);
+                }
                 if target_mutates_markers(&a.target, pytest_ctx) {
                     self.uses_dynamic_markers = true;
                 }
@@ -3887,33 +4042,42 @@ fn is_literal_string_or_seq(expr: &Expr) -> bool {
     }
 }
 
-fn record_carrier_root_expr(expr: &Expr, out: &mut BTreeSet<String>) {
-    let target = match expr {
-        Expr::Call(call) => &call.func,
-        other => other,
+fn collect_tracked_import_ref(imp: &ImportRef, out: &mut BTreeSet<(String, Option<String>)>) {
+    let is_tracked = |mod_name: &str| -> bool {
+        !is_pure_stdlib_module(mod_name) && mod_name != "pytest" && !mod_name.starts_with("_pytest")
     };
-    let mut cur = target;
-    loop {
-        match cur {
-            Expr::Name(n) => {
-                out.insert(n.id.to_string());
-                break;
+    if imp.is_whole_module {
+        for mod_name in &imp.names {
+            if is_tracked(mod_name) {
+                out.insert((mod_name.clone(), None));
             }
-            Expr::Attribute(a) => {
-                cur = &a.value;
+        }
+    } else {
+        let mod_key = if imp.level > 0 {
+            let prefix = ".".repeat(imp.level);
+            match imp.module.as_deref() {
+                Some(m) => format!("{prefix}{m}"),
+                None => prefix,
             }
-            Expr::Subscript(s) => {
-                cur = &s.value;
-            }
-            Expr::Call(c) => {
-                cur = &c.func;
-            }
-            _ => {
-                collect_expr_name_refs(target, out);
-                break;
+        } else if let Some(m) = imp.module.as_deref() {
+            m.to_owned()
+        } else {
+            return;
+        };
+        if is_tracked(&mod_key) {
+            for name in &imp.names {
+                if name == "*" {
+                    out.insert((mod_key.clone(), None));
+                } else {
+                    out.insert((mod_key.clone(), Some(name.clone())));
+                }
             }
         }
     }
+}
+
+fn record_carrier_root_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    collect_expr_name_refs(expr, out);
 }
 
 fn is_pytestmark_target(expr: &Expr) -> bool {

@@ -31,8 +31,8 @@ use anyhow::{Context, Result, anyhow};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::{
     DependencyGraph, GraphConfig, InMemoryTree, MarkerPrefilterEnv,
-    disabled_pytest_plugins_from_config, normalize_rel_path, parse_python_file,
-    parse_required_positive_marker_clauses,
+    disabled_pytest_plugins_from_args, is_known_non_marker_external_carrier, normalize_rel_path,
+    parse_python_file, parse_required_positive_marker_clauses,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -557,6 +557,9 @@ pub async fn kill_process_tree(pid: u32, child: &mut Child) {
 struct InspectedPytest11Entry {
     name: String,
     value: String,
+    root_pkg: String,
+    entry_file: Option<String>,
+    pkg_dir: Option<String>,
     files: Option<Vec<String>>,
 }
 
@@ -564,16 +567,19 @@ const PYTEST11_INSPECT_SCRIPT: &str = r#"import importlib.metadata, importlib.ut
 out = []
 for ep in importlib.metadata.entry_points(group="pytest11"):
     mod_name = ep.value.split(":")[0]
+    root_pkg = mod_name.split(".")[0]
     try:
         spec = importlib.util.find_spec(mod_name)
     except Exception:
         spec = None
     origin = getattr(spec, "origin", None) if spec else None
     files = None
+    entry_file = None
+    pkg_dir_str = None
     if origin and origin.endswith(".py"):
         p = pathlib.Path(origin)
         if p.is_file():
-            root_pkg = mod_name.split(".")[0]
+            entry_file = str(p)
             try:
                 root_spec = importlib.util.find_spec(root_pkg)
             except Exception:
@@ -584,19 +590,48 @@ for ep in importlib.metadata.entry_points(group="pytest11"):
                 py_files = sorted(str(f) for f in pkg_dir.rglob("*.py") if "__pycache__" not in f.parts)
                 if len(py_files) <= 64:
                     files = py_files
+                    pkg_dir_str = str(pkg_dir)
             else:
                 files = [str(p)]
-    out.append({"name": ep.name, "value": ep.value, "files": files})
+    out.append({
+        "name": ep.name,
+        "value": ep.value,
+        "root_pkg": root_pkg,
+        "entry_file": entry_file,
+        "pkg_dir": pkg_dir_str,
+        "files": files,
+    })
 print(json.dumps(out))
 "#;
 
-/// Inspect worker environment plugin sources (`PYTEST_PLUGINS`, `PYTEST_ADDOPTS`,
-/// `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, and installed `pytest11` entry points) so static `-m`
+fn plugin_module_is_internal(
+    mod_name: &str,
+    root_pkg: &str,
+    pkg_dir: Option<&str>,
+    file_path: &str,
+) -> bool {
+    let Some(pkg_root) = pkg_dir else {
+        return false;
+    };
+    if mod_name.starts_with('.') {
+        let level = mod_name.bytes().take_while(|&b| b == b'.').count();
+        let Ok(rel) = Path::new(file_path).strip_prefix(Path::new(pkg_root)) else {
+            return false;
+        };
+        // Depth inside `pkg_root`: `pkg_root/mod.py` -> 1 component -> `level == 1` stays inside.
+        let depth = rel.components().count();
+        return level > 0 && level <= depth;
+    }
+    mod_name == root_pkg || mod_name.starts_with(&format!("{root_pkg}."))
+}
+
+/// Inspect effective worker environment plugin sources (`PYTEST_PLUGINS`,
+/// `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, worker built-in `-p no:*` args, CLI `extra_pytest_args`,
+/// and installed `pytest11` entry points + their helper dependencies) so static `-m`
 /// pre-filtering fails closed whenever an environment-loaded plugin could attach markers.
 pub(crate) fn inspect_worker_marker_env(
     project_root: &Path,
     python_exe: &str,
-    tree: &InMemoryTree,
     extra_pytest_args: &[String],
     env_override: Option<&BTreeMap<String, String>>,
 ) -> MarkerPrefilterEnv {
@@ -611,13 +646,15 @@ pub(crate) fn inspect_worker_marker_env(
     };
 
     let pytest_plugins_env = lookup_env("PYTEST_PLUGINS").filter(|s| !s.trim().is_empty());
-    let pytest_addopts_env = lookup_env("PYTEST_ADDOPTS").filter(|s| !s.trim().is_empty());
     let disable_autoload =
         lookup_env("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_some_and(|v| !v.is_empty());
 
+    // `WorkerSandbox::apply_env_with_cov_branch` strips `PYTEST_ADDOPTS` and `pyrn_worker.py`
+    // explicitly passes `-o addopts=`, so ambient `PYTEST_ADDOPTS` and config-file `addopts`
+    // never disable autoloaded plugins in the worker.
     let mut env_ctx = MarkerPrefilterEnv {
         pytest_plugins_env,
-        pytest_addopts_env: pytest_addopts_env.clone(),
+        pytest_addopts_env: None,
         env_dynamic_markers: std::collections::BTreeSet::new(),
         env_plugins_fail_closed: false,
     };
@@ -626,15 +663,30 @@ pub(crate) fn inspect_worker_marker_env(
         return env_ctx;
     }
 
-    let disabled =
-        disabled_pytest_plugins_from_config(tree, extra_pytest_args, pytest_addopts_env.as_deref());
+    // Mirror the exact `-p no:*` flags `pyrn_worker.py` prepends before `extra_pytest_args`.
+    let mut effective_args = vec![
+        "-p".to_owned(),
+        "no:cacheprovider".to_owned(),
+        "-p".to_owned(),
+        "no:xdist".to_owned(),
+        "-p".to_owned(),
+        "no:cov".to_owned(),
+    ];
+    effective_args.extend(extra_pytest_args.iter().cloned());
+    let disabled = disabled_pytest_plugins_from_args(&effective_args);
+    let has_looponfail_flag = extra_pytest_args
+        .iter()
+        .any(|a| a == "-f" || a == "--looponfail");
 
     let mut cmd = std::process::Command::new(python_exe);
     cmd.args(["-c", PYTEST11_INSPECT_SCRIPT])
-        .current_dir(project_root);
+        .current_dir(project_root)
+        .env_remove("PYTEST_ADDOPTS");
     if let Some(map) = env_override {
         for (k, v) in map {
-            cmd.env(k, v);
+            if !k.eq_ignore_ascii_case("PYTEST_ADDOPTS") {
+                cmd.env(k, v);
+            }
         }
     }
     let Ok(output) = cmd.output() else {
@@ -664,6 +716,40 @@ pub(crate) fn inspect_worker_marker_env(
             env_ctx.env_dynamic_markers.insert("asyncio".to_owned());
             continue;
         }
+        let is_xdist_looponfail =
+            entry.name == "xdist.looponfail" && entry.value == "xdist.looponfail";
+        if is_xdist_looponfail && !has_looponfail_flag {
+            // `pyrn_worker.py` disables `xdist` (`-p no:xdist`), leaving only the
+            // `xdist.looponfail` entry-point module active. Verify `looponfail.py` itself
+            // defines only `pytest_addoption` and `pytest_cmdline_main` (a no-op without
+            // `-f`/`--looponfail`) with no markers or hook imports.
+            let Some(entry_path) = entry.entry_file.as_deref() else {
+                env_ctx.env_plugins_fail_closed = true;
+                return env_ctx;
+            };
+            let Ok(bytes) = std::fs::read(entry_path) else {
+                env_ctx.env_plugins_fail_closed = true;
+                return env_ctx;
+            };
+            let parsed = parse_python_file(entry_path, &bytes, "", &default_cfg);
+            let only_inert_looponfail = !parsed.parse_fallback
+                && !parsed.uses_dynamic_markers
+                && parsed.pytest_plugins.is_empty()
+                && parsed.dynamic_added_markers.is_empty()
+                && parsed.static_markers.is_empty()
+                && parsed.imported_pytest_hook_modules.is_empty()
+                && parsed.wildcard_import_modules.is_empty()
+                && parsed
+                    .symbols
+                    .keys()
+                    .filter(|s| s.starts_with("pytest_"))
+                    .all(|s| s == "pytest_addoption" || s == "pytest_cmdline_main");
+            if only_inert_looponfail {
+                continue;
+            }
+            env_ctx.env_plugins_fail_closed = true;
+            return env_ctx;
+        }
         let Some(files) = entry.files else {
             env_ctx.env_plugins_fail_closed = true;
             return env_ctx;
@@ -672,16 +758,40 @@ pub(crate) fn inspect_worker_marker_env(
             env_ctx.env_plugins_fail_closed = true;
             return env_ctx;
         }
-        for file_path in files {
-            let Ok(bytes) = std::fs::read(&file_path) else {
+        for file_path in &files {
+            let Ok(bytes) = std::fs::read(file_path) else {
                 env_ctx.env_plugins_fail_closed = true;
                 return env_ctx;
             };
-            let parsed = parse_python_file(&file_path, &bytes, "", &default_cfg);
+            let parsed = parse_python_file(file_path, &bytes, "", &default_cfg);
             if parsed.parse_fallback
                 || parsed.uses_dynamic_markers
                 || !parsed.pytest_plugins.is_empty()
             {
+                env_ctx.env_plugins_fail_closed = true;
+                return env_ctx;
+            }
+            if parsed.imported_pytest_hook_modules.iter().any(|m| {
+                !plugin_module_is_internal(m, &entry.root_pkg, entry.pkg_dir.as_deref(), file_path)
+            }) || parsed.wildcard_import_modules.iter().any(|m| {
+                !plugin_module_is_internal(m, &entry.root_pkg, entry.pkg_dir.as_deref(), file_path)
+            }) {
+                env_ctx.env_plugins_fail_closed = true;
+                return env_ctx;
+            }
+            let is_entry_file = entry
+                .entry_file
+                .as_deref()
+                .is_some_and(|ef| Path::new(ef) == Path::new(file_path));
+            let helper_refs = if is_entry_file {
+                &parsed.hook_external_refs
+            } else {
+                &parsed.all_external_imports
+            };
+            if helper_refs.iter().any(|(m, sym)| {
+                !plugin_module_is_internal(m, &entry.root_pkg, entry.pkg_dir.as_deref(), file_path)
+                    && !is_known_non_marker_external_carrier(m, sym.as_deref())
+            }) {
                 env_ctx.env_plugins_fail_closed = true;
                 return env_ctx;
             }
@@ -719,8 +829,7 @@ pub(crate) fn prefilter_discovered_files_for_markers(
     let Ok(tree) = InMemoryTree::load_from_fs(project_root) else {
         return;
     };
-    let env_ctx =
-        inspect_worker_marker_env(project_root, python_exe, &tree, extra_pytest_args, None);
+    let env_ctx = inspect_worker_marker_env(project_root, python_exe, extra_pytest_args, None);
     if env_ctx.env_plugins_fail_closed {
         return;
     }

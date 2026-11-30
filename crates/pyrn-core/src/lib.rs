@@ -40,7 +40,8 @@ pub use graph::{
 };
 pub use key::TestCacheKeyRecord;
 pub use markers::{
-    MarkerPrefilterEnv, disabled_pytest_plugins_from_config, parse_required_positive_marker_clauses,
+    MarkerPrefilterEnv, disabled_pytest_plugins_from_args, is_known_non_marker_external_carrier,
+    parse_required_positive_marker_clauses,
 };
 pub use parser::{
     ChangedSymbols, FixtureDef, ImportRef, ParsedPyFile, SymbolDef, SymbolKind, TestNode,
