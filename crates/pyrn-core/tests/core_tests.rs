@@ -2760,4 +2760,75 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "tests/test_var_ann.py".to_owned(),
         ])
     );
+
+    // 22. Multiline INI continuation lines in `python_functions` / `python_classes` /
+    //     `asyncio_mode` must be accumulated before validation, AND reflective access to the
+    //     `pytest` module (`getattr(pytest, "mark")`, `pt = pytest`, `pytest.__dict__`,
+    //     `sys.modules["pytest"]`) must set `uses_dynamic_markers` while normal
+    //     `pytest.raises(...)` still filters cleanly.
+    let mut ml_ini_tree = InMemoryTree::default();
+    ml_ini_tree.insert(
+        "pytest.ini",
+        b"[pytest]\npython_functions =\n    check_*\n".to_vec(),
+    );
+    ml_ini_tree.insert(
+        "tests/test_ml.py",
+        b"import shared_support\n\n@shared_support.selected\ndef check_failure():\n    assert False\n"
+            .to_vec(),
+    );
+    let ml_cands = vec!["tests/test_ml.py".to_owned()];
+    let ml_graph = DependencyGraph::build(&ml_ini_tree, None, GraphConfig::default());
+    assert_eq!(
+        ml_graph.prefilter_files_for_marker_expr(&ml_ini_tree, &ml_cands, "selected", &[]),
+        None,
+        "multiline python_functions continuation in pytest.ini must fail closed globally"
+    );
+
+    let mut refl_tree = InMemoryTree::default();
+    refl_tree.insert(
+        "tests/test_normal_pytest.py",
+        b"import pytest\n\ndef test_raises():\n    with pytest.raises(ValueError):\n        raise ValueError('ok')\n"
+            .to_vec(),
+    );
+    refl_tree.insert(
+        "tests/test_getattr_mark.py",
+        b"import pytest\n\n@getattr(pytest, 'mark').selected\ndef test_ga():\n    assert False\n"
+            .to_vec(),
+    );
+    refl_tree.insert(
+        "tests/test_alias_rebind.py",
+        b"import pytest\n\npt = pytest\n\n@pt.mark.selected\ndef test_rb():\n    assert False\n"
+            .to_vec(),
+    );
+    refl_tree.insert(
+        "tests/test_dunder_dict.py",
+        b"import pytest\n\n@pytest.__dict__['mark'].selected\ndef test_dd():\n    assert False\n"
+            .to_vec(),
+    );
+    refl_tree.insert(
+        "tests/test_sys_modules.py",
+        b"import sys\n\n@sys.modules['pytest'].mark.selected\ndef test_sm():\n    assert False\n"
+            .to_vec(),
+    );
+    let refl_cands = vec![
+        "tests/test_normal_pytest.py".to_owned(),
+        "tests/test_getattr_mark.py".to_owned(),
+        "tests/test_alias_rebind.py".to_owned(),
+        "tests/test_dunder_dict.py".to_owned(),
+        "tests/test_sys_modules.py".to_owned(),
+    ];
+    let refl_graph = DependencyGraph::build(&refl_tree, None, GraphConfig::default());
+    assert_eq!(
+        refl_graph
+            .prefilter_files_for_marker_expr(&refl_tree, &refl_cands, "selected", &[])
+            .expect(
+                "reflective pytest access files must be retained while normal pytest.raises drops"
+            ),
+        BTreeSet::from([
+            "tests/test_getattr_mark.py".to_owned(),
+            "tests/test_alias_rebind.py".to_owned(),
+            "tests/test_dunder_dict.py".to_owned(),
+            "tests/test_sys_modules.py".to_owned(),
+        ])
+    );
 }

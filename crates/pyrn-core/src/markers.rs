@@ -537,7 +537,27 @@ fn pyproject_declares_pytest11(val: &toml::Value) -> bool {
 fn inspect_ini_marker_guards(filename: &str, raw: &str, guards: &mut MarkerConfigGuards) {
     let mut section = String::new();
     let mut current_key = String::new();
+    let mut current_val = String::new();
     let mut addopts_buf = String::new();
+
+    let flush_entry =
+        |key: &str, val: &str, addopts_buf: &mut String, guards: &mut MarkerConfigGuards| {
+            if key.is_empty() {
+                return;
+            }
+            if key == "asyncio_mode" && val.trim().eq_ignore_ascii_case("auto") {
+                guards.dynamic_markers.insert("asyncio".to_owned());
+            } else if key == "addopts" {
+                addopts_buf.push(' ');
+                addopts_buf.push_str(val);
+            } else if (key == "python_functions"
+                && !val.split_whitespace().all(|p| p.starts_with("test_")))
+                || (key == "python_classes"
+                    && !val.split_whitespace().all(|p| p.starts_with("Test")))
+            {
+                guards.fail_closed_all = true;
+            }
+        };
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -545,8 +565,13 @@ fn inspect_ini_marker_guards(filename: &str, raw: &str, guards: &mut MarkerConfi
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            flush_entry(&current_key, &current_val, &mut addopts_buf, guards);
+            if guards.fail_closed_all {
+                return;
+            }
             section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
             current_key.clear();
+            current_val.clear();
             continue;
         }
         let is_continuation = line.starts_with(' ') || line.starts_with('\t');
@@ -566,29 +591,25 @@ fn inspect_ini_marker_guards(filename: &str, raw: &str, guards: &mut MarkerConfi
         if !in_pytest_section {
             continue;
         }
-        if is_continuation && current_key == "addopts" {
-            addopts_buf.push(' ');
-            addopts_buf.push_str(trimmed);
+        if is_continuation && !current_key.is_empty() {
+            current_val.push(' ');
+            current_val.push_str(trimmed);
             continue;
         }
         if let Some((k, v)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            current_key = key.clone();
-            if key == "asyncio_mode" && val.eq_ignore_ascii_case("auto") {
-                guards.dynamic_markers.insert("asyncio".to_owned());
-            } else if key == "addopts" {
-                addopts_buf.push(' ');
-                addopts_buf.push_str(val);
-            } else if (key == "python_functions"
-                && !val.split_whitespace().all(|p| p.starts_with("test_")))
-                || (key == "python_classes"
-                    && !val.split_whitespace().all(|p| p.starts_with("Test")))
-            {
-                guards.fail_closed_all = true;
+            flush_entry(&current_key, &current_val, &mut addopts_buf, guards);
+            if guards.fail_closed_all {
                 return;
             }
+            current_key = k.trim().to_ascii_lowercase();
+            current_val.clear();
+            current_val.push_str(v.trim());
         }
+    }
+
+    flush_entry(&current_key, &current_val, &mut addopts_buf, guards);
+    if guards.fail_closed_all {
+        return;
     }
 
     if !addopts_buf.trim().is_empty() {

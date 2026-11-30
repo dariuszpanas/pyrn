@@ -1987,4 +1987,93 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
             .is_some_and(|s| s.contains("UsageError") && s.contains("Unknown marker")),
         "--strict-markers unknown marker must record pytest UsageError in crash_capsule: {j24}"
     );
+
+    // 17. Reflective `@getattr(pytest, "mark").r15_selected` AND multiline INI
+    //     `python_functions =\n    check_*` must both retain and fail the marked tests even
+    //     when another file is retained under `-m r15_selected`.
+    fs::write(
+        tests_dir.join("test_kept_peer.py"),
+        "import pytest\n\n@pytest.mark.r15_selected\ndef test_peer_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_getattr_mark.py"),
+        "import pytest\n\n@getattr(pytest, 'mark').r15_selected\ndef test_getattr_failure():\n    assert False, 'getattr(pytest, mark) must not be dropped'\n",
+    )
+    .unwrap();
+    let out_ga = Command::new(bin)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r15_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with getattr(pytest, mark)");
+    assert_eq!(
+        out_ga.status.code(),
+        Some(1),
+        "getattr(pytest, 'mark').r15_selected must run and fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ga.stdout),
+        String::from_utf8_lossy(&out_ga.stderr),
+    );
+    let j25: serde_json::Value = serde_json::from_slice(&out_ga.stdout).expect("json");
+    assert_eq!(j25["receipt"]["tests_failed"], 1, "{j25}");
+
+    fs::remove_file(tests_dir.join("test_getattr_mark.py")).unwrap();
+    fs::remove_file(repo.path().join("pyproject.toml")).unwrap();
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\npython_functions =\n    check_*\n",
+    )
+    .unwrap();
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import pytest\nselected = pytest.mark.r15_selected\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_ml_ini.py"),
+        "import shared_test_support\n\n@shared_test_support.selected\ndef check_multiline_ini_failure():\n    assert False, 'multiline python_functions must not be dropped'\n",
+    )
+    .unwrap();
+    let out_ml_ini = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "r15_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with multiline python_functions in pytest.ini");
+    assert_eq!(
+        out_ml_ini.status.code(),
+        Some(1),
+        "multiline python_functions in pytest.ini must fail closed and run check_multiline_ini_failure: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ml_ini.stdout),
+        String::from_utf8_lossy(&out_ml_ini.stderr),
+    );
+    let j26: serde_json::Value = serde_json::from_slice(&out_ml_ini.stdout).expect("json");
+    assert_eq!(j26["receipt"]["tests_failed"], 1, "{j26}");
 }
