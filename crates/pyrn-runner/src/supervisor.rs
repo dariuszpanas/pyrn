@@ -863,11 +863,12 @@ pub(crate) fn prefilter_discovered_files_for_markers(
     project_root: &Path,
     python_exe: &str,
     pyrn_cfg: &PyrnConfig,
+    config_file: Option<&Path>,
     markers: Option<&str>,
     extra_pytest_args: &[String],
     files: &mut Vec<DiscoveredFile>,
 ) {
-    if files.is_empty() {
+    if files.is_empty() || config_file.is_some() {
         return;
     }
     let Some(expr) = markers else {
@@ -981,6 +982,7 @@ pub(crate) async fn execute_cold_run_with_options(
             &cfg.project_root,
             &cfg.python_exe,
             &pyrn_cfg,
+            cfg.config_file.as_deref(),
             cfg.markers.as_deref(),
             &cfg.extra_pytest_args,
             &mut files,

@@ -2168,19 +2168,29 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
     let ext_cands = vec![
         "tests/test_ext_decorator.py".to_owned(),
         "tests/test_ext_base.py".to_owned(),
-        "tests/test_exec_marker.py".to_owned(),
         "tests/test_stdlib_decorator.py".to_owned(),
     ];
     let ext_graph = DependencyGraph::build(&ext_tree, None, GraphConfig::default());
     assert_eq!(
         ext_graph
             .prefilter_files_for_marker_expr(&ext_tree, &ext_cands, "selected", &[])
-            .expect("selected should retain external carriers and exec while dropping stdlib mock"),
+            .expect("selected should retain external carriers while dropping stdlib mock"),
         BTreeSet::from([
             "tests/test_ext_decorator.py".to_owned(),
             "tests/test_ext_base.py".to_owned(),
-            "tests/test_exec_marker.py".to_owned(),
         ])
+    );
+
+    // Top-level `exec(...)` in a candidate test module can declare session-wide `pytest_plugins`,
+    // so it fails closed globally (`None`).
+    let exec_cands = vec![
+        "tests/test_exec_marker.py".to_owned(),
+        "tests/test_stdlib_decorator.py".to_owned(),
+    ];
+    assert_eq!(
+        ext_graph.prefilter_files_for_marker_expr(&ext_tree, &exec_cands, "selected", &[]),
+        None,
+        "top-level exec() inside a candidate test module must fail closed globally"
     );
 
     // `exec(...)` inside `conftest.py` fails closed for the entire suite.
@@ -2575,5 +2585,40 @@ fn marker_expression_cnf_and_fail_closed_prefilter() {
             "tests/test_mark_gen_attr.py".to_owned(),
             "tests/test_store_mark.py".to_owned(),
         ])
+    );
+
+    // 18. Dynamic `pytest_plugins = get_plugins()` in ANY candidate test file must fail closed
+    //     globally (`None`) because pytest loads `pytest_plugins` session-wide; explicit `-c`
+    //     config flag in extra pytest args must also fail closed globally.
+    let mut dyn_plug_tree = tree.clone();
+    dyn_plug_tree.insert(
+        "tests/test_dyn_plugins.py",
+        b"def get_plugins():\n    return ['mark_plugin']\n\npytest_plugins = get_plugins()\n\ndef test_a():\n    assert True\n"
+            .to_vec(),
+    );
+    let dyn_plug_cands = vec![
+        "tests/test_dyn_plugins.py".to_owned(),
+        "tests/test_plain_unit.py".to_owned(),
+    ];
+    let dyn_plug_graph = DependencyGraph::build(&dyn_plug_tree, None, GraphConfig::default());
+    assert_eq!(
+        dyn_plug_graph.prefilter_files_for_marker_expr(
+            &dyn_plug_tree,
+            &dyn_plug_cands,
+            "selected",
+            &[],
+        ),
+        None,
+        "dynamic pytest_plugins in any candidate test module must bypass pre-filtering globally"
+    );
+    assert_eq!(
+        graph.prefilter_files_for_marker_expr(
+            &tree,
+            &candidates,
+            "postgresql",
+            &["-c".to_owned(), "custom.ini".to_owned()],
+        ),
+        None,
+        "explicit -c config file in extra pytest args must fail closed globally"
     );
 }

@@ -442,6 +442,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     &cfg.project_root,
                     &cfg.python_exe,
                     &effective_pyrn_cfg,
+                    cfg.config_file.as_deref(),
                     markers.as_deref(),
                     &cfg.extra_pytest_args,
                     &mut files,

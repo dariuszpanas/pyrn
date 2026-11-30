@@ -184,6 +184,10 @@ pub struct ParsedPyFile {
     /// `pytest_*` hook method (e.g. `pytest_generate_tests` in a test module or class).
     #[serde(default)]
     pub has_pytest_hook: bool,
+    /// True when this file dynamically computes/mutates `pytest_plugins` (or calls
+    /// `exec`/`eval` in top-level module preamble), requiring global pre-filter bypass.
+    #[serde(default)]
+    pub has_dynamic_pytest_plugins: bool,
     /// Non-stdlib absolute (`level == 0`) wildcard import module names (`from mod import *`).
     #[serde(default)]
     pub wildcard_import_modules: Vec<String>,
@@ -535,6 +539,7 @@ pub fn parse_python_file(
         imports_pytest: false,
         imports_django_test: false,
         has_pytest_hook: false,
+        has_dynamic_pytest_plugins: false,
         pytest_aliases,
         pytest_mark_aliases: BTreeSet::new(),
         pytest_mark_ctor_aliases: BTreeSet::new(),
@@ -818,6 +823,10 @@ pub fn parse_python_file(
         all_external_imports_set.insert((rel_wc.clone(), None));
     }
 
+    let has_dynamic_pytest_plugins = ctx.has_dynamic_pytest_plugins
+        || preamble_referenced_names.contains("exec")
+        || preamble_referenced_names.contains("eval");
+
     ParsedPyFile {
         rel_path: rel_path.to_string(),
         raw_hash: raw_hash.to_string(),
@@ -854,6 +863,7 @@ pub fn parse_python_file(
         local_assign_rhs_refs: ctx.local_assign_rhs_refs,
         has_relative_wildcard,
         has_pytest_hook: ctx.has_pytest_hook,
+        has_dynamic_pytest_plugins,
         wildcard_import_modules: ctx.wildcard_import_modules.into_iter().collect(),
         imported_pytest_hook_modules: ctx.imported_pytest_hook_modules.into_iter().collect(),
         module_taint_reasons: mod_taints,
@@ -1632,6 +1642,7 @@ fn fallback_parsed(
         local_assign_rhs_refs: BTreeMap::new(),
         has_relative_wildcard: false,
         has_pytest_hook: true,
+        has_dynamic_pytest_plugins: true,
         wildcard_import_modules: Vec::new(),
         imported_pytest_hook_modules: Vec::new(),
         module_taint_reasons: vec!["parse_fallback".to_string()],
@@ -1666,6 +1677,7 @@ struct ExtractCtx<'a> {
     imports_pytest: bool,
     imports_django_test: bool,
     has_pytest_hook: bool,
+    has_dynamic_pytest_plugins: bool,
     pytest_aliases: BTreeSet<String>,
     pytest_mark_aliases: BTreeSet<String>,
     pytest_mark_ctor_aliases: BTreeSet<String>,
@@ -1873,6 +1885,7 @@ impl ExtractCtx<'_> {
                             "pytest_plugins" => {
                                 if !is_literal_string_or_seq(&a.value) {
                                     self.uses_dynamic_markers = true;
+                                    self.has_dynamic_pytest_plugins = true;
                                 }
                                 collect_string_literals(&a.value, &mut self.pytest_plugins);
                             }
@@ -1905,6 +1918,7 @@ impl ExtractCtx<'_> {
                         "pytest_plugins" => {
                             if !is_literal_string_or_seq(val) {
                                 self.uses_dynamic_markers = true;
+                                self.has_dynamic_pytest_plugins = true;
                             }
                             collect_string_literals(val, &mut self.pytest_plugins);
                         }
@@ -2408,6 +2422,13 @@ impl ExtractCtx<'_> {
                         collect_expr_name_refs(&a.value, &mut self.test_carrier_roots);
                         collect_expr_name_refs(&a.value, &mut self.decorator_or_base_roots);
                     }
+                    if matches!(t, Expr::Name(n) if n.id.as_str() == "pytest_plugins") {
+                        if !is_literal_string_or_seq(&a.value) {
+                            self.uses_dynamic_markers = true;
+                            self.has_dynamic_pytest_plugins = true;
+                        }
+                        collect_string_literals(&a.value, &mut self.pytest_plugins);
+                    }
                     if self.imports_django_test
                         && matches!(t, Expr::Name(n) if n.id.as_str() == "tags")
                     {
@@ -2435,6 +2456,10 @@ impl ExtractCtx<'_> {
                     self.static_markers.extend(marks);
                     collect_expr_name_refs(&a.value, &mut self.test_carrier_roots);
                     collect_expr_name_refs(&a.value, &mut self.decorator_or_base_roots);
+                }
+                if matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == "pytest_plugins") {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
                 }
                 self.visit_expr(&a.target, taints);
                 self.visit_expr(&a.value, taints);
@@ -2464,6 +2489,15 @@ impl ExtractCtx<'_> {
                     self.static_markers.extend(marks);
                     collect_expr_name_refs(v, &mut self.test_carrier_roots);
                     collect_expr_name_refs(v, &mut self.decorator_or_base_roots);
+                }
+                if matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == "pytest_plugins")
+                    && let Some(v) = &a.value
+                {
+                    if !is_literal_string_or_seq(v) {
+                        self.uses_dynamic_markers = true;
+                        self.has_dynamic_pytest_plugins = true;
+                    }
+                    collect_string_literals(v, &mut self.pytest_plugins);
                 }
                 if self.imports_django_test
                     && matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == "tags")
@@ -3015,12 +3049,21 @@ impl ExtractCtx<'_> {
                         collect_expr_name_refs(arg, &mut self.decorator_or_base_roots);
                     }
                 }
+                if callee == "pytest_plugins.append" || callee == "pytest_plugins.extend" {
+                    self.uses_dynamic_markers = true;
+                    self.has_dynamic_pytest_plugins = true;
+                }
                 if (callee == "setattr" || callee == "builtins.setattr")
                     && call.args.get(1).is_some_and(|a| {
-                        matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "pytestmark"))
+                        matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "pytestmark" || s == "pytest_plugins"))
                     })
                 {
                     self.uses_dynamic_markers = true;
+                    if call.args.get(1).is_some_and(|a| {
+                        matches!(a, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "pytest_plugins"))
+                    }) {
+                        self.has_dynamic_pytest_plugins = true;
+                    }
                 }
                 if callee == "tag" || callee.ends_with(".tag") {
                     let mut all_literal_strs = !call.args.is_empty() && call.keywords.is_empty();

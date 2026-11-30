@@ -1534,4 +1534,105 @@ fn cli_marker_prefilter_fails_closed_for_env_plugins_and_pytest11() {
     );
     let j14: serde_json::Value = serde_json::from_slice(&out_ignored_cf.stdout).expect("json");
     assert_eq!(j14["receipt"]["tests_failed"], 1, "{j14}");
+
+    // 11. Dynamic `pytest_plugins = get_plugins()` in `test_a.py` must bypass pre-filtering
+    //     globally so unmarked failing `test_b.py` still runs, AND explicit `-c custom.ini`
+    //     setting `python_functions = check_*` must bypass pre-filtering.
+    fs::remove_file(repo.path().join("conftest.py")).unwrap();
+    fs::remove_file(repo.path().join(".gitignore")).unwrap();
+    fs::remove_file(tests_dir.join("test_unmarked_ignored_cf.py")).unwrap();
+    fs::write(
+        ext_support_dir.path().join("mark_plugin.py"),
+        "def pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker('dyn_plug_selected')\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_a.py"),
+        "def get_plugins():\n    return ['mark_plugin']\n\npytest_plugins = get_plugins()\n\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_b.py"),
+        "def test_other_file_must_fail():\n    assert False, 'dynamic pytest_plugins from test_a must run test_b'\n",
+    )
+    .unwrap();
+    let out_dyn_plug = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-n",
+            "1",
+            "-m",
+            "dyn_plug_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with dynamic pytest_plugins in test_a.py");
+    assert_eq!(
+        out_dyn_plug.status.code(),
+        Some(1),
+        "dynamic pytest_plugins in test_a.py must fail closed globally and run test_b.py: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_dyn_plug.stdout),
+        String::from_utf8_lossy(&out_dyn_plug.stderr),
+    );
+    let j15: serde_json::Value = serde_json::from_slice(&out_dyn_plug.stdout).expect("json");
+    assert_eq!(j15["receipt"]["tests_failed"], 1, "{j15}");
+
+    // Explicit `-c custom.ini` setting `python_functions = check_*` with an external decorator.
+    fs::remove_file(tests_dir.join("test_a.py")).unwrap();
+    fs::remove_file(tests_dir.join("test_b.py")).unwrap();
+    fs::write(
+        ext_support_dir.path().join("shared_test_support.py"),
+        "import pytest\nselected = pytest.mark.custom_ini_selected\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("custom.ini"),
+        "[pytest]\ntestpaths = tests\npython_functions = check_*\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_custom_fn.py"),
+        "from shared_test_support import selected\n\n@selected\ndef check_one():\n    assert False, 'custom.ini python_functions must not be dropped'\n",
+    )
+    .unwrap();
+    let out_cfg = Command::new(bin)
+        .env("PYTHONPATH", ext_support_dir.path())
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-c",
+            "custom.ini",
+            "-n",
+            "1",
+            "-m",
+            "custom_ini_selected",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn with -c custom.ini");
+    assert_eq!(
+        out_cfg.status.code(),
+        Some(1),
+        "explicit -c custom.ini must bypass pre-filter and run check_one: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_cfg.stdout),
+        String::from_utf8_lossy(&out_cfg.stderr),
+    );
+    let j16: serde_json::Value = serde_json::from_slice(&out_cfg.stdout).expect("json");
+    assert_eq!(j16["receipt"]["tests_failed"], 1, "{j16}");
 }

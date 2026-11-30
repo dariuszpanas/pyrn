@@ -507,7 +507,17 @@ fn scan_pytest_arg_tokens(tokens: &[String], guards: &mut MarkerConfigGuards) {
             .or_else(|| tok.strip_prefix("--override-ini="))
         {
             record_override_ini_value(rest, guards);
-        } else if tok == "--doctest-modules" || tok.starts_with("--doctest-glob") {
+        } else if tok == "--doctest-modules"
+            || tok.starts_with("--doctest-glob")
+            || tok == "-c"
+            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+            || tok == "--config-file"
+            || tok.starts_with("--config-file=")
+            || tok == "--rootdir"
+            || tok.starts_with("--rootdir=")
+            || tok == "--confcutdir"
+            || tok.starts_with("--confcutdir=")
+        {
             guards.fail_closed_all = true;
             return;
         }
@@ -987,17 +997,21 @@ impl DependencyGraph {
             let resolved = self.module_to_path.get(plug_mod)?;
             hook_roots.insert(resolved.clone());
         }
-        // Fail closed if any candidate test file declares an unresolved external `pytest_plugins`
-        // module, since pytest loads module-level `pytest_plugins` into the session globally.
+        // Fail closed globally if any candidate test file has a parse fallback, dynamically
+        // computes/mutates `pytest_plugins`, or declares an unresolved external `pytest_plugins`
+        // module, since pytest loads module-level `pytest_plugins` into the session globally
+        // (affecting all other test files too). Also seed any statically resolved in-repo
+        // `pytest_plugins` declared by candidate test files into `hook_roots`.
         for raw_candidate in candidate_files {
             let norm = normalize_rel_path(raw_candidate);
-            if let Some(parsed) = self.py_files.get(&norm)
-                && parsed
-                    .pytest_plugins
-                    .iter()
-                    .any(|plug| !self.module_to_path.contains_key(plug))
-            {
-                return None;
+            if let Some(parsed) = self.py_files.get(&norm) {
+                if parsed.parse_fallback || parsed.has_dynamic_pytest_plugins {
+                    return None;
+                }
+                for plug in &parsed.pytest_plugins {
+                    let resolved = self.module_to_path.get(plug)?;
+                    hook_roots.insert(resolved.clone());
+                }
             }
         }
 

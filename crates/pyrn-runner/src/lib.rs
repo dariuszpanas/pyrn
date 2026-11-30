@@ -378,7 +378,8 @@ pub async fn execute_unified_run_with_env(
     // Fail-closed static marker pre-filter for positive `-m <expr>` expressions: avoids collecting
     // hundreds of unrelated test files when a targeted positive marker slice (e.g. `-m postgresql`)
     // is requested and no `conftest.py` / plugin can attach those markers dynamically.
-    if let Some(marker_expr) = run_cfg.markers.as_deref()
+    if run_cfg.config_file.is_none()
+        && let Some(marker_expr) = run_cfg.markers.as_deref()
         && !selected_files.is_empty()
         && parse_required_positive_marker_clauses(marker_expr).is_some_and(|c| !c.is_empty())
     {
