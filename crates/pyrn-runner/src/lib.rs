@@ -1456,6 +1456,7 @@ const COLLECTION_ENV_FP_KEYS: &[&str] = &[
     "PYTHONHASHSEED",
     "PYTHONUTF8",
     "PYTHONNOUSERSITE",
+    "PYTHONUSERBASE",
     "PYTHONSAFEPATH",
     "DJANGO_SETTINGS_MODULE",
     "DJANGO_CONFIGURATION",
@@ -1989,6 +1990,7 @@ fn replace_root_prefix_portable(haystack: &str, needle: &str, placeholder: &str)
 fn normalize_portable_site_bytes(
     project_root: &Path,
     venv_root: Option<&Path>,
+    user_base: Option<&Path>,
     raw: &[u8],
 ) -> Vec<u8> {
     let mut text = String::from_utf8_lossy(raw).into_owned();
@@ -2006,6 +2008,15 @@ fn normalize_portable_site_bytes(
             let cleaned = clean_canonical_path(canon_vr);
             if cleaned != vr {
                 roots.push((cleaned, "<VENV_ROOT>"));
+            }
+        }
+    }
+    if let Some(ub) = user_base {
+        roots.push((ub.to_path_buf(), "<USER_BASE>"));
+        if let Ok(canon_ub) = fs::canonicalize(ub) {
+            let cleaned = clean_canonical_path(canon_ub);
+            if cleaned != ub {
+                roots.push((cleaned, "<USER_BASE>"));
             }
         }
     }
@@ -2197,48 +2208,111 @@ fn collect_prefix_site_dirs(prefix: &Path, include_dist_packages: bool, out: &mu
     }
 }
 
-fn collect_user_site_dirs(env_map: &BTreeMap<String, String>, out: &mut Vec<PathBuf>) {
-    if let Some(ub) = env_lookup(env_map, "PYTHONUSERBASE")
-        && !ub.trim().is_empty()
-    {
-        let base = Path::new(ub.trim());
-        collect_prefix_site_dirs(base, false, out);
-        let py_win_dir = base.join("Python");
-        if let Ok(rd) = fs::read_dir(&py_win_dir) {
-            let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            subs.sort();
-            for sub in subs {
-                let sp = sub.join("site-packages");
-                if sp.is_dir() {
-                    out.push(sp);
+fn collect_windows_python_user_subdirs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("python") || lower.starts_with("pypy") {
+                let p = e.path();
+                if p.is_dir() {
+                    return Some((name, p));
                 }
             }
+            None
+        })
+        .collect();
+    subs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, sub) in subs {
+        let sp = sub.join("site-packages");
+        if sp.is_dir() {
+            out.push(sp);
         }
+    }
+}
+
+fn resolve_explicit_user_base(
+    project_root: &Path,
+    env_map: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let ub = env_lookup(env_map, "PYTHONUSERBASE")?;
+    if ub.is_empty() {
+        return None;
+    }
+    let raw = Path::new(ub);
+    if raw.is_absolute() {
+        Some(raw.to_path_buf())
+    } else {
+        Some(project_root.join(raw))
+    }
+}
+
+fn collect_user_site_dirs(
+    project_root: &Path,
+    env_map: &BTreeMap<String, String>,
+    out: &mut Vec<PathBuf>,
+) {
+    if let Some(base) = resolve_explicit_user_base(project_root, env_map) {
+        // Covers POSIX (`{userbase}/lib/pythonX.Y/site-packages`, `lib64`) and macOS Framework
+        // (`{userbase}/lib/python/site-packages`), plus Windows `nt_user`
+        // (`{userbase}/PythonXY/site-packages`).
+        collect_prefix_site_dirs(&base, false, out);
+        collect_windows_python_user_subdirs(&base, out);
+        collect_windows_python_user_subdirs(&base.join("Python"), out);
         return;
     }
     #[cfg(windows)]
     if let Some(appdata) = env_lookup(env_map, "APPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            env_lookup(env_map, "USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
     {
-        let py_dir = appdata.join("Python");
-        if let Ok(rd) = fs::read_dir(&py_dir) {
-            let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            subs.sort();
-            for sub in subs {
-                let sp = sub.join("site-packages");
-                if sp.is_dir() {
-                    out.push(sp);
-                }
-            }
-        }
+        collect_windows_python_user_subdirs(&appdata.join("Python"), out);
     }
     #[cfg(not(windows))]
     if let Some(home) = env_lookup(env_map, "HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
     {
         collect_prefix_site_dirs(&home.join(".local"), false, out);
+        let mac_fw_root = home.join("Library").join("Python");
+        if let Ok(rd) = fs::read_dir(&mac_fw_root) {
+            let mut vers: Vec<(String, PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    p.is_dir()
+                        .then(|| (e.file_name().to_string_lossy().into_owned(), p))
+                })
+                .collect();
+            vers.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, ver_dir) in vers {
+                collect_prefix_site_dirs(&ver_dir, false, out);
+            }
+        }
     }
 }
 
@@ -2253,7 +2327,7 @@ fn hash_interpreter_and_site_packages(
     env_map: &BTreeMap<String, String>,
     hasher: &mut blake3::Hasher,
 ) -> Option<()> {
-    if env_lookup(env_map, "PYTHONHOME").is_some_and(|v| !v.trim().is_empty()) {
+    if env_lookup(env_map, "PYTHONHOME").is_some_and(|v| !v.is_empty()) {
         return None;
     }
 
@@ -2389,11 +2463,9 @@ fn hash_interpreter_and_site_packages(
         allow_user_site = true;
     }
 
-    if allow_user_site
-        && env_lookup(env_map, "PYTHONNOUSERSITE").is_none_or(|v| v.trim().is_empty())
-        && env_lookup(env_map, "PYTHONSAFEPATH").is_none_or(|v| v.trim().is_empty())
-    {
-        collect_user_site_dirs(env_map, &mut raw_site_dirs);
+    let explicit_user_base = resolve_explicit_user_base(project_root, env_map);
+    if allow_user_site && env_lookup(env_map, "PYTHONNOUSERSITE").is_none_or(str::is_empty) {
+        collect_user_site_dirs(project_root, env_map, &mut raw_site_dirs);
     }
 
     let proj_canon = fs::canonicalize(project_root)
@@ -2461,6 +2533,7 @@ fn hash_interpreter_and_site_packages(
                     let norm = normalize_portable_site_bytes(
                         project_root,
                         venv_root_opt.as_deref(),
+                        explicit_user_base.as_deref(),
                         &durl_bytes,
                     );
                     let durl_dig = blake3::hash(&norm).to_hex().to_string();
@@ -2475,6 +2548,7 @@ fn hash_interpreter_and_site_packages(
                 let norm = normalize_portable_site_bytes(
                     project_root,
                     venv_root_opt.as_deref(),
+                    explicit_user_base.as_deref(),
                     &raw_bytes,
                 );
                 let dig = blake3::hash(&norm).to_hex().to_string();
@@ -2519,6 +2593,7 @@ fn hash_interpreter_and_site_packages(
                     let norm = normalize_portable_site_bytes(
                         project_root,
                         venv_root_opt.as_deref(),
+                        explicit_user_base.as_deref(),
                         &raw_bytes,
                     );
                     let dig = blake3::hash(&norm).to_hex().to_string();
@@ -2657,7 +2732,12 @@ fn compute_collection_env_fingerprint(
                 return None;
             }
             h.update(b"SET:");
-            h.update(v.as_bytes());
+            if key == "PYTHONUSERBASE" {
+                let norm_ub = normalize_portable_site_bytes(project_root, None, None, v.as_bytes());
+                h.update(&norm_ub);
+            } else {
+                h.update(v.as_bytes());
+            }
             if key == "PYTEST_PLUGINS" {
                 for mod_name in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     explicit_plugins.push(mod_name.to_owned());
@@ -3056,5 +3136,135 @@ mod collection_env_fp_tests {
             fp_missing_sp.is_none(),
             "missing site-packages must fail closed (return None)"
         );
+    }
+
+    #[test]
+    fn collection_env_fp_includes_user_site_under_pythonsafepath_and_respects_pythonnousersite() {
+        let wt = tempfile::tempdir().unwrap();
+        let ub = tempfile::tempdir().unwrap();
+        fs::create_dir_all(wt.path().join("tests")).unwrap();
+        fs::write(
+            wt.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            wt.path().join("tests/test_sample.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+
+        // Synthetic base interpreter (no pyvenv.cfg -> user-site enabled unless PYTHONNOUSERSITE).
+        let base_py_root = wt.path().join(".base_py");
+        let base_bin = base_py_root.join("bin");
+        let base_sp = base_py_root.join("lib/python3.14/site-packages");
+        fs::create_dir_all(&base_bin).unwrap();
+        fs::create_dir_all(&base_sp).unwrap();
+        let py_exe = if cfg!(windows) {
+            base_bin.join("python.exe")
+        } else {
+            base_bin.join("python")
+        };
+        fs::write(&py_exe, b"synthetic-base-python").unwrap();
+        let pytest_dist = base_sp.join("pytest-9.2.0.dist-info");
+        fs::create_dir_all(&pytest_dist).unwrap();
+        fs::write(pytest_dist.join("METADATA"), "Name: pytest\n").unwrap();
+
+        let tree = InMemoryTree::load_from_fs(wt.path()).unwrap();
+        let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+        let selected: BTreeSet<String> = ["tests/test_sample.py".to_owned()].into_iter().collect();
+        let cfg = RunConfig {
+            python_exe: py_exe.to_string_lossy().into_owned(),
+            markers: Some("selected".to_owned()),
+            ..RunConfig::default()
+        };
+
+        // Verify all three CPython user-site layouts (`posix_user`, `osx_framework_user`, `nt_user`)
+        // invalidate `collection_env_fp` even when `PYTHONSAFEPATH=1` is set!
+        for rel_sp in [
+            "lib/python3.14/site-packages",
+            "lib/python/site-packages",
+            "Python314/site-packages",
+        ] {
+            let case_ub = ub.path().join(rel_sp.replace('/', "_"));
+            fs::create_dir_all(&case_ub).unwrap();
+            let mut env_safe = BTreeMap::new();
+            env_safe.insert("PYTHONSAFEPATH".to_owned(), "1".to_owned());
+            env_safe.insert(
+                "PYTHONUSERBASE".to_owned(),
+                case_ub.to_string_lossy().into_owned(),
+            );
+            let env_safe_norm = normalize_env_map(&env_safe);
+
+            let fp_before = compute_collection_env_fingerprint(
+                wt.path(),
+                &tree,
+                &graph,
+                ConfidenceTier::default(),
+                &cfg,
+                &selected,
+                &env_safe_norm,
+            )
+            .expect("fp_before");
+            assert!(fp_before.covered_env_keys.contains("PYTHONUSERBASE"));
+
+            let user_sp = case_ub.join(rel_sp);
+            let dist = user_sp.join("user_plugin-0.1.0.dist-info");
+            fs::create_dir_all(&dist).unwrap();
+            fs::write(
+                dist.join("entry_points.txt"),
+                "[pytest11]\nuser_plugin = user_plugin_mod\n",
+            )
+            .unwrap();
+
+            let fp_after = compute_collection_env_fingerprint(
+                wt.path(),
+                &tree,
+                &graph,
+                ConfidenceTier::default(),
+                &cfg,
+                &selected,
+                &env_safe_norm,
+            )
+            .expect("fp_after");
+            assert_ne!(
+                fp_before.fingerprint, fp_after.fingerprint,
+                "user-site layout {rel_sp} must change collection_env_fp under PYTHONSAFEPATH=1"
+            );
+
+            // Modifying the user-site plugin with `PYTHONNOUSERSITE=1` must NOT affect user-site scan.
+            let mut env_nouser = env_safe.clone();
+            env_nouser.insert("PYTHONNOUSERSITE".to_owned(), "1".to_owned());
+            let env_nouser_norm = normalize_env_map(&env_nouser);
+            let fp_nouser_1 = compute_collection_env_fingerprint(
+                wt.path(),
+                &tree,
+                &graph,
+                ConfidenceTier::default(),
+                &cfg,
+                &selected,
+                &env_nouser_norm,
+            )
+            .expect("fp_nouser_1");
+            fs::write(
+                dist.join("entry_points.txt"),
+                "[pytest11]\nuser_plugin = user_plugin_mod_v2\n",
+            )
+            .unwrap();
+            let fp_nouser_2 = compute_collection_env_fingerprint(
+                wt.path(),
+                &tree,
+                &graph,
+                ConfidenceTier::default(),
+                &cfg,
+                &selected,
+                &env_nouser_norm,
+            )
+            .expect("fp_nouser_2");
+            assert_eq!(
+                fp_nouser_1.fingerprint, fp_nouser_2.fingerprint,
+                "PYTHONNOUSERSITE=1 must exclude user-site packages from fingerprinting"
+            );
+        }
     }
 }

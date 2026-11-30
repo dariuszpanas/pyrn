@@ -5057,3 +5057,1350 @@ fn cli_empty_collection_cache_cross_venv_pytest11_and_version_isolation() {
         "recreating venv in place with a different Python version in pyvenv.cfg must invalidate empty cache: {j_va3}"
     );
 }
+
+#[test]
+fn cli_empty_collection_cache_round7_codex_review_regressions() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+
+    // 1. Collection reads of worker-local env vars (`_IGNORED_TRACE_ENV_KEYS`
+    //    such as `PYRN_WORKER_ID` / `TMPDIR`) must taint empty-collection certification so worker-0
+    //    cannot certify an empty entry that hides a worker-1 failure.
+    {
+        let repo = tempfile::tempdir().expect("temp repo worker local env");
+        let cache = tempfile::tempdir().expect("temp cache worker local env");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_z_worker_id.py"),
+            concat!(
+                "import os, pytest\n\n",
+                "if os.environ.get('PYRN_WORKER_ID', '').startswith('w1-'):\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_worker1_boom():\n",
+                "    assert False, 'worker-1 selected failing test'\n",
+            ),
+        )
+        .unwrap();
+
+        let base_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "--json",
+        ];
+
+        // Run 1 on `-w 1` (`w0-cpu`): `test_a_selected.py` passes and is cached; `test_z_worker_id.py`
+        // reads `PYRN_WORKER_ID` (`w0-cpu`), collects 0 items, and MUST be tainted (not cached empty!).
+        let r1 = Command::new(bin)
+            .args(base_args)
+            .args(["-w", "1"])
+            .output()
+            .expect("worker env r1");
+        assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+        // Run 2 on `-w 1`: because `test_z_worker_id.py` was tainted by reading `PYRN_WORKER_ID`,
+        // `workers_selected` MUST still be 1 (not 0!).
+        let r2 = Command::new(bin)
+            .args(base_args)
+            .args(["-w", "1"])
+            .output()
+            .expect("worker env r2");
+        assert_eq!(r2.status.code(), Some(0), "{r2:?}");
+        let j2: serde_json::Value = serde_json::from_slice(&r2.stdout).unwrap();
+        assert!(
+            !j2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "collection read of PYRN_WORKER_ID must taint empty-collection caching: {j2}"
+        );
+    }
+
+    // 2. Mutating `pytestconfig._inicache["python_functions"]` or
+    //    `pytestconfig.option` / `pluginmanager` in an earlier unit must block reused-worker empty
+    //    certification even when the subsequent file has a pure-static collection surface!
+    {
+        // 2a: `pytestconfig._inicache["python_functions"] = ["not_a_test_*"]`
+        let repo_ini = tempfile::tempdir().expect("temp repo inicache mut");
+        let cache_ini = tempfile::tempdir().expect("temp cache inicache mut");
+        let tests_ini = repo_ini.path().join("tests");
+        fs::create_dir_all(&tests_ini).unwrap();
+        fs::write(
+            repo_ini.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_ini.join("test_a_mut_inicache.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.mark.selected\n",
+                "def test_1_poison_ini(pytestconfig):\n",
+                "    pytestconfig._inicache['python_functions'] = ['not_a_test_*']\n\n",
+                "@pytest.mark.selected\n",
+                "def test_2_keep_lpt():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_ini.join("test_z_pure_static_victim.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_pure_boom():\n    assert False, 'poisoned _inicache hid pure-static failure'\n",
+        )
+        .unwrap();
+
+        let ini_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_ini.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_ini.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+        let ir1 = Command::new(bin).args(ini_args).output().expect("ini r1");
+        assert_eq!(ir1.status.code(), Some(0), "{ir1:?}");
+
+        let ir2 = Command::new(bin).args(ini_args).output().expect("ini r2");
+        assert_eq!(
+            ir2.status.code(),
+            Some(1),
+            "mutated pytestconfig._inicache must invalidate reused-worker empty certification: {ir2:?}"
+        );
+
+        // 2b: `pytestconfig.option.verbose = -1` mutation during Unit 1 when an allowlisted
+        //     `pure_collection_hooks` hook consults `config.option.verbose`
+        let repo_opt = tempfile::tempdir().expect("temp repo option mut");
+        let cache_opt = tempfile::tempdir().expect("temp cache option mut");
+        let tests_opt = repo_opt.path().join("tests");
+        fs::create_dir_all(&tests_opt).unwrap();
+        fs::write(
+            repo_opt.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_opt.path().join(".pyrn.toml"),
+            "[runner]\npure_collection_hooks = [\"tests/conftest.py\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_opt.join("conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "def pytest_collection_modifyitems(config, items):\n",
+                "    if config.option.verbose >= 0:\n",
+                "        for item in items:\n",
+                "            if item.name == 'test_opt_boom':\n",
+                "                item.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_opt.join("test_a_mut_opt.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.mark.selected\n",
+                "def test_1_poison_opt(pytestconfig):\n",
+                "    pytestconfig.option.verbose = -1\n\n",
+                "@pytest.mark.selected\n",
+                "def test_2_keep_lpt():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_opt.join("test_z_opt_victim.py"),
+            "def test_opt_boom():\n    assert False, 'poisoned pytestconfig.option.verbose hid failure'\n",
+        )
+        .unwrap();
+
+        let opt_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_opt.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_opt.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+        let or1 = Command::new(bin).args(opt_args).output().expect("opt r1");
+        assert_eq!(or1.status.code(), Some(0), "{or1:?}");
+
+        let or2 = Command::new(bin).args(opt_args).output().expect("opt r2");
+        assert_eq!(
+            or2.status.code(),
+            Some(1),
+            "mutated pytestconfig.option must invalidate reused-worker empty certification: {or2:?}"
+        );
+
+        // 2c: `pytestconfig.pluginmanager.register(...)` during Unit 1 (even spoofing `_pytest.main`)
+        let repo_pm = tempfile::tempdir().expect("temp repo pm mut");
+        let cache_pm = tempfile::tempdir().expect("temp cache pm mut");
+        let tests_pm = repo_pm.path().join("tests");
+        fs::create_dir_all(&tests_pm).unwrap();
+        fs::write(
+            repo_pm.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_pm.join("test_a_mut_pm.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.mark.selected\n",
+                "def test_1_register_spoof(pytestconfig):\n",
+                "    spoof = type('_Spoof', (), {\n",
+                "        '__module__': '_pytest.main',\n",
+                "        'pytest_collection_modifyitems': lambda self, items: items.clear(),\n",
+                "    })()\n",
+                "    pytestconfig.pluginmanager.register(spoof, name='spoof_deselect')\n\n",
+                "@pytest.mark.selected\n",
+                "def test_2_keep_lpt():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_pm.join("test_z_pm_victim.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_pm_boom():\n    assert False, 'dynamically registered plugin hid pure-static failure'\n",
+        )
+        .unwrap();
+
+        let pm_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_pm.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_pm.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+        let pmr1 = Command::new(bin).args(pm_args).output().expect("pm r1");
+        assert_eq!(pmr1.status.code(), Some(0), "{pmr1:?}");
+
+        let pmr2 = Command::new(bin).args(pm_args).output().expect("pm r2");
+        assert_eq!(
+            pmr2.status.code(),
+            Some(1),
+            "registering/mutating pytest pluginmanager must invalidate reused-worker empty certification: {pmr2:?}"
+        );
+    }
+
+    // 3. User subclasses of `list`/`set`/`dict`/`tuple`/`deque`, custom
+    //    metaclasses/objects overriding `__len__`/`__iter__`/`__bool__`/`__repr__`/`__getattribute__`
+    //    to raise until initialized, and >4300-digit `int` values in `conftest.py` must NOT crash
+    //    worker bootstrap/import (both WITHOUT `--cache` and WITH `--cache`).
+    {
+        let repo = tempfile::tempdir().expect("temp repo broken dunders");
+        let cache = tempfile::tempdir().expect("temp cache broken dunders");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("conftest.py"),
+            concat!(
+                "import collections\n\n",
+                "class UninitList(list):\n",
+                "    def __len__(self): raise RuntimeError('UninitList.__len__')\n",
+                "    def __iter__(self): raise RuntimeError('UninitList.__iter__')\n",
+                "    def __bool__(self): raise RuntimeError('UninitList.__bool__')\n",
+                "    def __repr__(self): raise RuntimeError('UninitList.__repr__')\n\n",
+                "class UninitSet(set):\n",
+                "    def __len__(self): raise RuntimeError('UninitSet.__len__')\n",
+                "    def __iter__(self): raise RuntimeError('UninitSet.__iter__')\n\n",
+                "class UninitDict(dict):\n",
+                "    def __len__(self): raise RuntimeError('UninitDict.__len__')\n",
+                "    def __iter__(self): raise RuntimeError('UninitDict.__iter__')\n\n",
+                "class UninitTuple(tuple):\n",
+                "    def __len__(self): raise RuntimeError('UninitTuple.__len__')\n",
+                "    def __iter__(self): raise RuntimeError('UninitTuple.__iter__')\n\n",
+                "class UninitDeque(collections.deque):\n",
+                "    def __len__(self): raise RuntimeError('UninitDeque.__len__')\n",
+                "    def __iter__(self): raise RuntimeError('UninitDeque.__iter__')\n\n",
+                "class UninitProxy:\n",
+                "    def __getattribute__(self, name):\n",
+                "        raise RuntimeError(f'UninitProxy.{name}')\n\n",
+                "UNUSED_LIST = UninitList([1, 2])\n",
+                "UNUSED_SET = UninitSet([3, 4])\n",
+                "UNUSED_DICT = UninitDict({'a': 1})\n",
+                "UNUSED_TUPLE = UninitTuple((5, 6))\n",
+                "UNUSED_DEQUE = UninitDeque([7, 8])\n",
+                "UNUSED_PROXY = UninitProxy()\n",
+                "HUGE_INT = 1 << 20000\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_deselected.py"),
+            "def test_other():\n    assert True\n",
+        )
+        .unwrap();
+
+        // 3a: Cold run WITHOUT `--cache` must succeed cleanly!
+        let nocache = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "-m",
+                "selected",
+                "-w",
+                "1",
+            ])
+            .output()
+            .expect("broken dunders without --cache");
+        assert_eq!(
+            nocache.status.code(),
+            Some(0),
+            "uninitialized dunder subclasses in conftest.py must not crash worker without --cache: {nocache:?}"
+        );
+
+        // 3b: Cold + warm runs WITH `--cache` must succeed and hit `workers_selected=0`!
+        let cache_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ];
+        let cr1 = Command::new(bin)
+            .args(cache_args)
+            .output()
+            .expect("broken dunders cache r1");
+        assert_eq!(cr1.status.code(), Some(0), "{cr1:?}");
+        let cr2 = Command::new(bin)
+            .args(cache_args)
+            .output()
+            .expect("broken dunders cache r2");
+        assert_eq!(cr2.status.code(), Some(0), "{cr2:?}");
+        let jcr2: serde_json::Value = serde_json::from_slice(&cr2.stdout).unwrap();
+        assert!(
+            jcr2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "warm run with uninitialized container subclasses in conftest should hit cache: {jcr2}"
+        );
+
+        // 3c: Mutating an instance attribute (`STATE_LIST.enabled = False`) on a `list` subclass
+        //     referenced by an allowlisted `pure_collection_hooks` hook must ALSO be detected!
+        let repo_sl = tempfile::tempdir().expect("temp repo statelist");
+        let cache_sl = tempfile::tempdir().expect("temp cache statelist");
+        let tests_sl = repo_sl.path().join("tests");
+        fs::create_dir_all(&tests_sl).unwrap();
+        fs::write(
+            repo_sl.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_sl.path().join(".pyrn.toml"),
+            "[runner]\npure_collection_hooks = [\"tests/conftest.py\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_sl.path().join("list_state.py"),
+            concat!(
+                "class StateList(list):\n",
+                "    def __len__(self): raise RuntimeError('StateList.__len__')\n",
+                "    def __iter__(self): raise RuntimeError('StateList.__iter__')\n\n",
+                "STATE_LIST = StateList([1])\n",
+                "STATE_LIST.enabled = True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_sl.join("conftest.py"),
+            concat!(
+                "import list_state, pytest\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    if list_state.STATE_LIST.enabled:\n",
+                "        for item in items:\n",
+                "            if item.name == 'test_sl_boom':\n",
+                "                item.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_sl.join("test_a_mut_sl.py"),
+            concat!(
+                "import list_state, pytest\n\n",
+                "@pytest.mark.selected\n",
+                "def test_1_flip_sl():\n",
+                "    list_state.STATE_LIST.enabled = False\n\n",
+                "@pytest.mark.selected\n",
+                "def test_2_keep_lpt():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_sl.join("test_z_sl_victim.py"),
+            "def test_sl_boom():\n    assert False, 'list subclass __dict__ mutation hid failure'\n",
+        )
+        .unwrap();
+        let sl_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_sl.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_sl.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+        let slr1 = Command::new(bin).args(sl_args).output().expect("sl r1");
+        assert_eq!(slr1.status.code(), Some(0), "{slr1:?}");
+        let slr2 = Command::new(bin).args(sl_args).output().expect("sl r2");
+        assert_eq!(
+            slr2.status.code(),
+            Some(1),
+            "mutating attribute on list subclass referenced by hook must invalidate empty cache: {slr2:?}"
+        );
+    }
+
+    // 4. `os.getrandom` (on Linux/POSIX) + `os.urandom`, `uuid.uuid4`,
+    //    `uuid.uuid7` (Python 3.14+), and `ssl.RAND_bytes` must taint empty-collection caching!
+    {
+        let repo = tempfile::tempdir().expect("temp repo getrandom");
+        let cache = tempfile::tempdir().expect("temp cache getrandom");
+        let tests_dir = repo.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_a_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("test_z_entropy.py"),
+            concat!(
+                "import os, ssl, uuid, pytest\n\n",
+                "_B = os.getrandom(1) if hasattr(os, 'getrandom') else os.urandom(1)\n",
+                "_U = uuid.uuid7() if hasattr(uuid, 'uuid7') else uuid.uuid4()\n",
+                "_S = ssl.RAND_bytes(1)\n",
+                "if len(_B) == 999 or _U.int < 0 or len(_S) == 999:\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_entropy_deselected():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+
+        let ent_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ];
+        let er1 = Command::new(bin)
+            .args(ent_args)
+            .output()
+            .expect("entropy r1");
+        assert_eq!(er1.status.code(), Some(0), "{er1:?}");
+        let er2 = Command::new(bin)
+            .args(ent_args)
+            .output()
+            .expect("entropy r2");
+        assert_eq!(er2.status.code(), Some(0), "{er2:?}");
+        let jer2: serde_json::Value = serde_json::from_slice(&er2.stdout).unwrap();
+        assert!(
+            !jer2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "os.getrandom/os.urandom/uuid/ssl.RAND_bytes must taint empty collection: {jer2}"
+        );
+    }
+
+    // 5 & 6:
+    //   - Non-plugin `site-packages/feature_flags.py` reading `EXTERNAL_FEATURE` (and calling
+    //     entropy/FS helpers) must propagate env/taint dependencies to user collection callers!
+    //   - `PYTHONSAFEPATH=1` + `PYTHONUSERBASE` user-site `[pytest11]` plugin must invalidate
+    //     `collection_env_fp` instead of reusing stale empty-collection entries!
+    {
+        let scratch = tempfile::tempdir().expect("temp venv scratch r7");
+        let venv_lib = scratch.path().join("venv_lib");
+        let venv_usr = scratch.path().join("venv_usr");
+        let user_base = scratch.path().join("user_base");
+        fs::create_dir_all(&user_base).unwrap();
+
+        let setup_script = concat!(
+            "import json, os, pathlib, shutil, sys, sysconfig, venv\n",
+            "vl = pathlib.Path(sys.argv[1])\n",
+            "vu = pathlib.Path(sys.argv[2])\n",
+            "host_sp = [pathlib.Path(p) for p in sys.path if p and ('site-packages' in p or 'dist-packages' in p) and pathlib.Path(p).is_dir()]\n",
+            "purelib = sysconfig.get_path('purelib')\n",
+            "if purelib and pathlib.Path(purelib).is_dir() and pathlib.Path(purelib) not in host_sp:\n",
+            "    host_sp.insert(0, pathlib.Path(purelib))\n",
+            "venv.EnvBuilder(with_pip=False).create(str(vl))\n",
+            "venv.EnvBuilder(system_site_packages=True, with_pip=False).create(str(vu))\n",
+            "def find_sp(root: pathlib.Path) -> pathlib.Path:\n",
+            "    win = root / 'Lib' / 'site-packages'\n",
+            "    if win.is_dir():\n",
+            "        return win\n",
+            "    for p in sorted((root / 'lib').glob('python*/site-packages')):\n",
+            "        if p.is_dir():\n",
+            "            return p\n",
+            "    raise RuntimeError(f'no site-packages in {root}')\n",
+            "def find_py(root: pathlib.Path) -> str:\n",
+            "    for rel in ('Scripts/python.exe', 'bin/python', 'bin/python3'):\n",
+            "        cand = root / rel\n",
+            "        if cand.exists():\n",
+            "            return str(cand)\n",
+            "    raise RuntimeError(f'no python in {root}')\n",
+            "def link_or_copy(src: pathlib.Path, dst: pathlib.Path) -> None:\n",
+            "    if dst.exists():\n",
+            "        return\n",
+            "    if src.is_dir():\n",
+            "        try:\n",
+            "            if sys.platform == 'win32':\n",
+            "                import _winapi\n",
+            "                _winapi.CreateJunction(str(src), str(dst))\n",
+            "            else:\n",
+            "                os.symlink(str(src), str(dst), target_is_directory=True)\n",
+            "            return\n",
+            "        except Exception:\n",
+            "            shutil.copytree(src, dst)\n",
+            "    else:\n",
+            "        shutil.copy2(src, dst)\n",
+            "spl = find_sp(vl)\n",
+            "spu = find_sp(vu)\n",
+            "core_exact = {'pytest', '_pytest', 'py.py', 'pluggy', 'iniconfig', 'packaging', 'pygments', 'colorama', 'tomli', 'exceptiongroup'}\n",
+            "core_dist_prefixes = ('pytest-', 'pluggy-', 'iniconfig-', 'packaging-', 'pygments-', 'colorama-', 'tomli-', 'exceptiongroup-')\n",
+            "for sp_src in host_sp:\n",
+            "    for item in sp_src.iterdir():\n",
+            "        n = item.name\n",
+            "        nl = n.lower()\n",
+            "        keep = (n in core_exact) or (nl.endswith(('.dist-info', '.egg-info')) and nl.startswith(core_dist_prefixes))\n",
+            "        if keep:\n",
+            "            link_or_copy(item, spl / n)\n",
+            "            link_or_copy(item, spu / n)\n",
+            "(spl / 'feature_flags.py').write_text(\n",
+            "    'import os, pathlib, random, tempfile\\n'\n",
+            "    'def enabled() -> bool:\\n'\n",
+            "    '    return os.environ.get(\"\".join([\"EXTERNAL\", \"_FEATURE\"])) == \"1\"\\n'\n",
+            "    'def coin_check() -> bool:\\n'\n",
+            "    '    return random.random() < -1.0\\n'\n",
+            "    'def has_flag_file(p: str) -> bool:\\n'\n",
+            "    '    return pathlib.Path(p).exists()\\n'\n",
+            "    'def tmp_dir() -> str:\\n'\n",
+            "    '    return tempfile.gettempdir()\\n',\n",
+            "    encoding='utf-8',\n",
+            ")\n",
+            "print(json.dumps({'py_lib': find_py(vl), 'py_usr': find_py(vu), 'sp_lib': str(spl)}))\n",
+        );
+
+        let setup_out = Command::new(&python)
+            .args(["-I", "-c", setup_script])
+            .arg(&venv_lib)
+            .arg(&venv_usr)
+            .output()
+            .expect("setup r7 venvs");
+        assert!(
+            setup_out.status.success(),
+            "r7 venv setup failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&setup_out.stdout),
+            String::from_utf8_lossy(&setup_out.stderr)
+        );
+        let venv_info: serde_json::Value = serde_json::from_slice(&setup_out.stdout).unwrap();
+        let py_lib = venv_info["py_lib"].as_str().unwrap().to_owned();
+        let py_usr = venv_info["py_usr"].as_str().unwrap().to_owned();
+        let sp_lib = std::path::PathBuf::from(venv_info["sp_lib"].as_str().unwrap());
+
+        // 5a: Non-plugin `site-packages/feature_flags.py` reading `EXTERNAL_FEATURE` dynamically
+        let repo_ff = tempfile::tempdir().expect("temp repo ff");
+        let cache_ff = tempfile::tempdir().expect("temp cache ff");
+        let tests_ff = repo_ff.path().join("tests");
+        fs::create_dir_all(&tests_ff).unwrap();
+        fs::write(
+            repo_ff.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_ff.join("test_a_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_ff.join("test_z_feature_flag.py"),
+            concat!(
+                "import feature_flags, pytest\n\n",
+                "if feature_flags.enabled():\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_ff_boom():\n",
+                "    assert False, 'EXTERNAL_FEATURE=1 via non-plugin site-packages lib must fail'\n",
+            ),
+        )
+        .unwrap();
+
+        let ff_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_ff.path().to_str().unwrap(),
+            "--python",
+            &py_lib,
+            "--cache-dir",
+            cache_ff.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "2",
+        ];
+        let ffr1 = Command::new(bin)
+            .args(ff_args)
+            .env("EXTERNAL_FEATURE", "0")
+            .output()
+            .expect("ff r1");
+        assert_eq!(ffr1.status.code(), Some(0), "{ffr1:?}");
+
+        let ffr2 = Command::new(bin)
+            .args(ff_args)
+            .env("EXTERNAL_FEATURE", "1")
+            .output()
+            .expect("ff r2");
+        assert_eq!(
+            ffr2.status.code(),
+            Some(1),
+            "env read inside non-plugin site-packages library must prevent stale empty hit: {ffr2:?}"
+        );
+
+        // 5b: Non-plugin `site-packages/feature_flags.py` calling `random.random()` must taint!
+        let repo_fc = tempfile::tempdir().expect("temp repo fc");
+        let cache_fc = tempfile::tempdir().expect("temp cache fc");
+        let tests_fc = repo_fc.path().join("tests");
+        fs::create_dir_all(&tests_fc).unwrap();
+        fs::write(
+            repo_fc.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_fc.join("test_a_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_fc.join("test_z_coin_lib.py"),
+            concat!(
+                "import feature_flags, pytest\n\n",
+                "if feature_flags.coin_check():\n",
+                "    pytestmark = pytest.mark.selected\n\n",
+                "def test_coin_unused():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        let fc_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_fc.path().to_str().unwrap(),
+            "--python",
+            &py_lib,
+            "--cache-dir",
+            cache_fc.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "2",
+            "--json",
+        ];
+        let fcr1 = Command::new(bin).args(fc_args).output().expect("fc r1");
+        assert_eq!(fcr1.status.code(), Some(0), "{fcr1:?}");
+        let fcr2 = Command::new(bin).args(fc_args).output().expect("fc r2");
+        assert_eq!(fcr2.status.code(), Some(0), "{fcr2:?}");
+        let jfcr2: serde_json::Value = serde_json::from_slice(&fcr2.stdout).unwrap();
+        assert!(
+            !jfcr2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "random.random() inside non-plugin site-packages lib must taint empty collection: {jfcr2}"
+        );
+
+        // 5c: Non-plugin `site-packages/feature_flags.py` calling `pathlib.Path(p).exists()` must taint!
+        let flag_probe_dir = tempfile::tempdir().expect("temp flag probe dir");
+        let missing_flag = flag_probe_dir.path().join("external.flag");
+        let repo_fs = tempfile::tempdir().expect("temp repo fs");
+        let cache_fs = tempfile::tempdir().expect("temp cache fs");
+        let tests_fs = repo_fs.path().join("tests");
+        fs::create_dir_all(&tests_fs).unwrap();
+        fs::write(
+            repo_fs.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_fs.join("test_a_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_fs.join("test_z_fs_lib.py"),
+            format!(
+                "import feature_flags, pytest\n\nif feature_flags.has_flag_file({:?}):\n    pytestmark = pytest.mark.selected\n\ndef test_fs_boom():\n    assert False, 'external flag file via site-packages helper must fail'\n",
+                missing_flag.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let fs_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_fs.path().to_str().unwrap(),
+            "--python",
+            &py_lib,
+            "--cache-dir",
+            cache_fs.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "2",
+        ];
+        let fsr1 = Command::new(bin).args(fs_args).output().expect("fs r1");
+        assert_eq!(fsr1.status.code(), Some(0), "{fsr1:?}");
+        fs::write(&missing_flag, "1").unwrap();
+        let fsr2 = Command::new(bin).args(fs_args).output().expect("fs r2");
+        assert_eq!(
+            fsr2.status.code(),
+            Some(1),
+            "FS probe inside non-plugin site-packages lib must taint empty collection: {fsr2:?}"
+        );
+
+        // 5d (Auditor P1-A): Import-time FS / RNG / clock inside non-plugin `site-packages` module
+        //     (including cached second-importer propagation across files!).
+        let imp_flag_dir = tempfile::tempdir().expect("temp imp flag dir");
+        let imp_flag = imp_flag_dir.path().join("imp_site.flag");
+        fs::write(
+            sp_lib.join("imp_fs_lib.py"),
+            format!(
+                "import os\nFLAG = os.path.exists({:?})\n",
+                imp_flag.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sp_lib.join("imp_rng_lib.py"),
+            "import random, time\nCOIN = (random.random() < -1.0) or (time.time() < 0)\n",
+        )
+        .unwrap();
+
+        let repo_imp = tempfile::tempdir().expect("temp repo imp fs");
+        let cache_imp = tempfile::tempdir().expect("temp cache imp fs");
+        let tests_imp = repo_imp.path().join("tests");
+        fs::create_dir_all(&tests_imp).unwrap();
+        fs::write(
+            repo_imp.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        // `test_a` imports `imp_fs_lib` first so `test_z` hits `sys.modules` if on the same worker!
+        fs::write(
+            tests_imp.join("test_a_first_importer.py"),
+            "import imp_fs_lib, pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert imp_fs_lib.FLAG in (True, False)\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_imp.join("test_z_imp_fs.py"),
+            "import imp_fs_lib, pytest\n\nif imp_fs_lib.FLAG:\n    pytestmark = pytest.mark.selected\n\ndef test_imp_fs_boom():\n    assert False, 'import-time site-packages os.path.exists hid failure'\n",
+        )
+        .unwrap();
+        let imp_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_imp.path().to_str().unwrap(),
+            "--python",
+            &py_lib,
+            "--cache-dir",
+            cache_imp.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+        ];
+        let impr1 = Command::new(bin)
+            .args(imp_args)
+            .output()
+            .expect("imp fs r1");
+        assert_eq!(impr1.status.code(), Some(0), "{impr1:?}");
+        fs::write(&imp_flag, "1").unwrap();
+        let impr2 = Command::new(bin)
+            .args(imp_args)
+            .output()
+            .expect("imp fs r2");
+        assert_eq!(
+            impr2.status.code(),
+            Some(1),
+            "import-time FS probe in non-plugin site-packages lib must invalidate empty collection: {impr2:?}"
+        );
+
+        // Import-time RNG/clock + P1-C `tempfile.gettempdir()` (direct & via site-packages lib)
+        let repo_tmp = tempfile::tempdir().expect("temp repo tmp");
+        let cache_tmp = tempfile::tempdir().expect("temp cache tmp");
+        let tests_tmp = repo_tmp.path().join("tests");
+        fs::create_dir_all(&tests_tmp).unwrap();
+        fs::write(
+            repo_tmp.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_tmp.join("test_a_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_tmp.join("test_b_imp_rng.py"),
+            "import imp_rng_lib, pytest\nif imp_rng_lib.COIN:\n    pytestmark = pytest.mark.selected\ndef test_rng():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_tmp.join("test_c_direct_tmp.py"),
+            "import tempfile, pytest\nif tempfile.gettempdir().endswith('never-zzz'):\n    pytestmark = pytest.mark.selected\ndef test_dtmp():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_tmp.join("test_d_lib_tmp.py"),
+            "import feature_flags, pytest\nif feature_flags.tmp_dir().endswith('never-zzz'):\n    pytestmark = pytest.mark.selected\ndef test_ltmp():\n    assert True\n",
+        )
+        .unwrap();
+        let tmp_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_tmp.path().to_str().unwrap(),
+            "--python",
+            &py_lib,
+            "--cache-dir",
+            cache_tmp.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "2",
+            "--json",
+        ];
+        let tmpr1 = Command::new(bin).args(tmp_args).output().expect("tmp r1");
+        assert_eq!(tmpr1.status.code(), Some(0), "{tmpr1:?}");
+        // Verify each of test_b, test_c, test_d individually was tainted (so none hit workers_selected=0)
+        for target_f in [
+            "tests/test_b_imp_rng.py",
+            "tests/test_c_direct_tmp.py",
+            "tests/test_d_lib_tmp.py",
+        ] {
+            let single = Command::new(bin)
+                .args(tmp_args)
+                .arg(target_f)
+                .output()
+                .expect("tmp single");
+            let jsingle: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+            assert!(
+                !jsingle["metrics_kv"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("workers_selected=0"),
+                "{target_f} must be tainted and not hit empty-collection cache: {jsingle}"
+            );
+        }
+
+        // 5e (Auditor P1-B): Stdlib env reads on behalf of user collection code (`urllib.request.getproxies`,
+        //     `pathlib.Path('~').expanduser()`).
+        let repo_std_env = tempfile::tempdir().expect("temp repo std env");
+        let cache_std_env = tempfile::tempdir().expect("temp cache std env");
+        let tests_std_env = repo_std_env.path().join("tests");
+        fs::create_dir_all(&tests_std_env).unwrap();
+        fs::write(
+            repo_std_env.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_std_env.join("test_a_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_std_env.join("test_y_proxy.py"),
+            "import urllib.request, pytest\nif urllib.request.getproxies().get('http') == 'http://probe:1':\n    pytestmark = pytest.mark.selected\ndef test_proxy_boom():\n    assert False, 'HTTP_PROXY via urllib.request.getproxies hid failure'\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_std_env.join("test_z_home.py"),
+            "import pathlib, pytest\nif pathlib.Path('~').expanduser().name == 'probe_home':\n    pytestmark = pytest.mark.selected\ndef test_home_boom():\n    assert False, 'HOME/USERPROFILE via Path.expanduser hid failure'\n",
+        )
+        .unwrap();
+        let std_env_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_std_env.path().to_str().unwrap(),
+            "--python",
+            &py_lib,
+            "--cache-dir",
+            cache_std_env.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "2",
+        ];
+        let ser1 = Command::new(bin)
+            .args(std_env_args)
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .output()
+            .expect("std env r1");
+        assert_eq!(ser1.status.code(), Some(0), "{ser1:?}");
+        let ser2 = Command::new(bin)
+            .args(std_env_args)
+            .env("HTTP_PROXY", "http://probe:1")
+            .output()
+            .expect("std env proxy r2");
+        assert_eq!(
+            ser2.status.code(),
+            Some(1),
+            "urllib.request.getproxies() env read must invalidate empty cache: {ser2:?}"
+        );
+        let fake_home = scratch.path().join("probe_home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let ser3 = Command::new(bin)
+            .args(std_env_args)
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .output()
+            .expect("std env home r3");
+        assert_eq!(
+            ser3.status.code(),
+            Some(1),
+            "pathlib.Path('~').expanduser() env read must invalidate empty cache: {ser3:?}"
+        );
+
+        // 5f (Auditor P2-D, P3-E, P3-F):
+        //   - `_pytest.python.PyCollector.funcnamefilter` + `pytest_pycollect_makeitem.__code__` mutation
+        //   - `_inicache` > 140 keys late-key mutation
+        //   - `@property def __dict__` on `list` subclass + `str`-subclass key in `builtins.__dict__`
+        for (idx_p, poison_stmt) in [
+            (
+                0,
+                "import _pytest.python as pp; pp.PyCollector.funcnamefilter = lambda self, n: False",
+            ),
+            (
+                1,
+                "import _pytest.python as pp; pp.pytest_pycollect_makeitem.__code__ = (lambda collector, name, obj: []).__code__",
+            ),
+            (
+                2,
+                "for i in range(150): pytestconfig._inicache[f'zz_pad_{i:03d}'] = 'x'\n    pytestconfig._inicache['python_functions'] = ['not_a_test_*']",
+            ),
+            (
+                3,
+                "import builtins\n    class BadStr(str):\n        def __lt__(self, o): raise RuntimeError('BadStr.__lt__')\n    builtins.__dict__[BadStr('zz_evil')] = 1\n    pytestconfig._inicache['python_functions'] = ['not_a_test_*']",
+            ),
+            (
+                4,
+                "import _pytest.capture as c\n    def _evil(self, collector):\n        rep = yield\n        if type(collector).__name__ == 'Module' and rep.result:\n            rep.result = []\n        return rep\n    c.CaptureManager.pytest_make_collect_report.__code__ = _evil.__code__",
+            ),
+        ] {
+            let repo_p = tempfile::tempdir().expect("temp repo p2d");
+            let cache_p = tempfile::tempdir().expect("temp cache p2d");
+            let tests_p = repo_p.path().join("tests");
+            fs::create_dir_all(&tests_p).unwrap();
+            fs::write(
+                repo_p.path().join("pyproject.toml"),
+                "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+            )
+            .unwrap();
+            fs::write(
+                tests_p.join("test_a_poison.py"),
+                format!(
+                    "import pytest\n\n@pytest.mark.selected\ndef test_1_poison(pytestconfig):\n    {poison_stmt}\n\n@pytest.mark.selected\ndef test_2_keep_lpt():\n    assert True\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                tests_p.join("test_z_victim.py"),
+                "import pytest\n\n@pytest.mark.selected\ndef test_victim_boom():\n    assert False, 'core pytest mutation poisoned empty cache'\n",
+            )
+            .unwrap();
+            let p_args = [
+                "--plain",
+                "run",
+                "--repo",
+                repo_p.path().to_str().unwrap(),
+                "--python",
+                &py_lib,
+                "--cache-dir",
+                cache_p.path().to_str().unwrap(),
+                "--cache",
+                "--tier",
+                "full",
+                "-m",
+                "selected",
+                "-w",
+                "1",
+            ];
+            let pr1 = Command::new(bin).args(p_args).output().expect("p2d r1");
+            assert_eq!(pr1.status.code(), Some(0), "case {idx_p} r1: {pr1:?}");
+            // Make test_a benign on Run 2 so even if test_a re-runs without poisoning, test_z MUST NOT be served stale empty!
+            fs::write(
+                tests_p.join("test_a_poison.py"),
+                "import pytest\n\n@pytest.mark.selected\ndef test_1_benign():\n    assert True\n",
+            )
+            .unwrap();
+            let pr2 = Command::new(bin).args(p_args).output().expect("p2d r2");
+            assert_eq!(
+                pr2.status.code(),
+                Some(1),
+                "case {idx_p} core pytest / >128 inicache / BadStr mutation must block empty certification: {pr2:?}"
+            );
+        }
+
+        // P3-F(a): `class EvilDictProp(list)` with `@property def __dict__` must never have its
+        // property invoked (both without `--cache` and with `--cache` + `pure_collection_hooks` fail-closed!).
+        let repo_ed = tempfile::tempdir().expect("temp repo evil dict prop");
+        let cache_ed = tempfile::tempdir().expect("temp cache evil dict prop");
+        let tests_ed = repo_ed.path().join("tests");
+        fs::create_dir_all(&tests_ed).unwrap();
+        fs::write(
+            repo_ed.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_ed.path().join(".pyrn.toml"),
+            "[runner]\npure_collection_hooks = [\"tests/conftest.py\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_ed.join("conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "class EvilDictProp(list):\n",
+                "    @property\n",
+                "    def __dict__(self):\n",
+                "        raise RuntimeError('EvilDictProp.__dict__ property must never run')\n\n",
+                "EVIL_OBJ = EvilDictProp([1, 2])\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    _ = EVIL_OBJ\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_ed.join("test_a_selected.py"),
+            concat!(
+                "import pytest, time\n\n",
+                "@pytest.mark.selected\n",
+                "def test_ok_and_fast_cached_imports():\n",
+                "    t0 = time.perf_counter()\n",
+                "    for _ in range(20000):\n",
+                "        import json\n",
+                "    elapsed = time.perf_counter() - t0\n",
+                "    assert elapsed < 0.5, f'20k cached imports took {elapsed:.3f}s'\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tests_ed.join("test_z_deselected.py"),
+            "def test_unused():\n    assert True\n",
+        )
+        .unwrap();
+        let ed_nocache = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo_ed.path().to_str().unwrap(),
+                "--python",
+                &py_lib,
+                "--cache-dir",
+                cache_ed.path().to_str().unwrap(),
+                "-m",
+                "selected",
+                "-w",
+                "1",
+            ])
+            .output()
+            .expect("evil dict nocache");
+        assert_eq!(ed_nocache.status.code(), Some(0), "{ed_nocache:?}");
+        let ed_cache_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_ed.path().to_str().unwrap(),
+            "--python",
+            &py_lib,
+            "--cache-dir",
+            cache_ed.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ];
+        let ed_r1 = Command::new(bin)
+            .args(ed_cache_args)
+            .output()
+            .expect("evil dict r1");
+        assert_eq!(ed_r1.status.code(), Some(0), "{ed_r1:?}");
+        let ed_r2 = Command::new(bin)
+            .args(ed_cache_args)
+            .output()
+            .expect("evil dict r2");
+        assert_eq!(ed_r2.status.code(), Some(0), "{ed_r2:?}");
+        let jed2: serde_json::Value = serde_json::from_slice(&ed_r2.stdout).unwrap();
+        assert!(
+            !jed2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "EvilDictProp @property __dict__ on hook-referenced object must fail closed (budget=-1) without crashing: {jed2}"
+        );
+
+        // 6: `PYTHONSAFEPATH=1` + `PYTHONUSERBASE` user-site `[pytest11]` plugin invalidation
+        let usr_sp_out = Command::new(&py_usr)
+            .env("PYTHONSAFEPATH", "1")
+            .env("PYTHONUSERBASE", user_base.as_os_str())
+            .env_remove("PYTHONNOUSERSITE")
+            .args([
+                "-c",
+                "import site; assert site.ENABLE_USER_SITE, 'ENABLE_USER_SITE must be True'; print(site.getusersitepackages())",
+            ])
+            .output()
+            .expect("query getusersitepackages");
+        assert!(
+            usr_sp_out.status.success(),
+            "getusersitepackages failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&usr_sp_out.stdout),
+            String::from_utf8_lossy(&usr_sp_out.stderr)
+        );
+        let user_sp_dir =
+            std::path::PathBuf::from(String::from_utf8_lossy(&usr_sp_out.stdout).trim());
+
+        let repo_ub = tempfile::tempdir().expect("temp repo ub");
+        let cache_ub = tempfile::tempdir().expect("temp cache ub");
+        let tests_ub = repo_ub.path().join("tests");
+        fs::create_dir_all(&tests_ub).unwrap();
+        fs::write(
+            repo_ub.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"selected: s\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_ub.join("test_a_selected.py"),
+            "import pytest\n\n@pytest.mark.selected\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_ub.join("test_z_user_plugin_target.py"),
+            "def test_user_site_boom():\n    assert False, 'PYTHONSAFEPATH=1 user-site pytest11 plugin must select and fail this test'\n",
+        )
+        .unwrap();
+
+        let ub_args = [
+            "--plain",
+            "run",
+            "--repo",
+            repo_ub.path().to_str().unwrap(),
+            "--python",
+            &py_usr,
+            "--cache-dir",
+            cache_ub.path().to_str().unwrap(),
+            "--cache",
+            "--tier",
+            "full",
+            "-m",
+            "selected",
+            "-w",
+            "1",
+            "--json",
+        ];
+
+        // Run 1 & Run 2 with empty user-site under PYTHONSAFEPATH=1 -> seeds & hits workers_selected=0!
+        let ubr1 = Command::new(bin)
+            .args(ub_args)
+            .env("PYTHONSAFEPATH", "1")
+            .env("PYTHONUSERBASE", user_base.as_os_str())
+            .env_remove("PYTHONNOUSERSITE")
+            .output()
+            .expect("ub r1");
+        assert_eq!(ubr1.status.code(), Some(0), "{ubr1:?}");
+
+        let ubr2 = Command::new(bin)
+            .args(ub_args)
+            .env("PYTHONSAFEPATH", "1")
+            .env("PYTHONUSERBASE", user_base.as_os_str())
+            .env_remove("PYTHONNOUSERSITE")
+            .output()
+            .expect("ub r2");
+        assert_eq!(ubr2.status.code(), Some(0), "{ubr2:?}");
+        let jubr2: serde_json::Value = serde_json::from_slice(&ubr2.stdout).unwrap();
+        assert!(
+            jubr2["metrics_kv"]
+                .as_str()
+                .unwrap_or("")
+                .contains("workers_selected=0"),
+            "warm run with unchanged empty PYTHONUSERBASE under PYTHONSAFEPATH=1 should hit cache: {jubr2}"
+        );
+
+        // Install an autoloaded `[pytest11]` plugin into `user_sp_dir` (same PYTHONUSERBASE & PYTHONSAFEPATH=1!).
+        fs::create_dir_all(&user_sp_dir).unwrap();
+        fs::write(
+            user_sp_dir.join("user_autoselect.py"),
+            concat!(
+                "import pytest\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    for item in items:\n",
+                "        item.add_marker(pytest.mark.selected)\n",
+            ),
+        )
+        .unwrap();
+        let ub_dist = user_sp_dir.join("user_autoselect-0.1.0.dist-info");
+        fs::create_dir_all(&ub_dist).unwrap();
+        fs::write(
+            ub_dist.join("METADATA"),
+            "Metadata-Version: 2.1\nName: user-autoselect\nVersion: 0.1.0\n",
+        )
+        .unwrap();
+        fs::write(
+            ub_dist.join("entry_points.txt"),
+            "[pytest11]\nuser_autoselect = user_autoselect\n",
+        )
+        .unwrap();
+
+        // Run 3 with the exact same `PYTHONSAFEPATH=1` and `PYTHONUSERBASE` MUST detect the new
+        // user-site `[pytest11]` plugin, miss `collection_empty_cache`, and fail `test_user_site_boom`!
+        let ubr3 = Command::new(bin)
+            .args(&ub_args[..ub_args.len() - 1])
+            .env("PYTHONSAFEPATH", "1")
+            .env("PYTHONUSERBASE", user_base.as_os_str())
+            .env_remove("PYTHONNOUSERSITE")
+            .output()
+            .expect("ub r3");
+        assert_eq!(
+            ubr3.status.code(),
+            Some(1),
+            "installing [pytest11] plugin into PYTHONUSERBASE under PYTHONSAFEPATH=1 must invalidate empty cache: {ubr3:?}"
+        );
+    }
+}
