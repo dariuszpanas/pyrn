@@ -453,6 +453,9 @@ pub fn plan_worker_split(
     herm_units: usize,
     sqlite_units: usize,
 ) -> (usize, usize) {
+    if herm_units == 0 && sqlite_units == 0 {
+        return (0, 0);
+    }
     let w = total_workers.max(1);
     let mut herm_est = 0.0f64;
     let mut db_est = 0.0f64;
@@ -467,10 +470,10 @@ pub fn plan_worker_split(
     }
 
     if sqlite_units == 0 {
-        return (w.min(herm_units.max(1)), 0);
+        return (w.min(herm_units), 0);
     }
     if herm_units == 0 {
-        return (0, w.min(sqlite_units.max(1)));
+        return (0, w.min(sqlite_units));
     }
     if w == 1 {
         return (0, 1);
@@ -864,5 +867,21 @@ mod tests {
             .expect("first");
         assert_eq!(first.paths, vec!["tests/test_b.py".to_owned()]);
         assert!(first.priority);
+    }
+
+    #[test]
+    fn plan_worker_split_returns_zero_parallel_workers_for_serial_only_suites() {
+        let serial_files = vec![DiscoveredFile {
+            rel_path: "tests/test_live_cluster.py".to_owned(),
+            abs_path: PathBuf::from("tests/test_live_cluster.py"),
+            lane: ResourceLane::SerialExternal,
+            estimated_tests: 1,
+            line_count: 20,
+            has_module_fixture: false,
+        }];
+        assert_eq!(
+            plan_worker_split(&serial_files, &TimingHistory::default(), 4, 0, 0),
+            (0, 0)
+        );
     }
 }
