@@ -573,20 +573,20 @@ impl PyrnConfig {
             .any(|pat| simple_glob_match(pat, fname))
     }
 
-    /// Check whether a class name matches `python_classes` (default `Test*`).
+    /// Check whether a class name matches `python_classes` (pytest prefix or glob match, default `Test*`).
     #[must_use]
     pub fn matches_test_class(&self, class_name: &str) -> bool {
         self.python_classes
             .iter()
-            .any(|pat| simple_glob_match(pat, class_name))
+            .any(|pat| class_name.starts_with(pat) || simple_glob_match(pat, class_name))
     }
 
-    /// Check whether a function/method name matches `python_functions` (default `test_*`).
+    /// Check whether a function/method name matches `python_functions` (pytest prefix or glob match, default `test_*`).
     #[must_use]
     pub fn matches_test_function(&self, fn_name: &str) -> bool {
         self.python_functions
             .iter()
-            .any(|pat| simple_glob_match(pat, fn_name))
+            .any(|pat| fn_name.starts_with(pat) || simple_glob_match(pat, fn_name))
     }
 
     /// Append CLI or caller-supplied ignore paths and glob patterns without duplicates.
