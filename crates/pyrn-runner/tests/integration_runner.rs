@@ -4492,6 +4492,62 @@ async fn collection_empty_cache_respects_pure_collection_hooks_and_fails_closed_
         imp2.report.passed, 1,
         "test must still execute after import-time conftest env var flips"
     );
+
+    // 8. When a project root has no local pytest config and inherits a parent-directory
+    //    `pytest.ini` (or a nested `tests/pytest.ini`), empty-collection caching must fail closed
+    //    so edits to the inherited config can never leave stale empty hits behind!
+    let parent_tmp = tempfile::tempdir().expect("parent cfg dir");
+    let inherited_repo = parent_tmp.path().join("subproj");
+    fs::create_dir_all(inherited_repo.join("tests")).unwrap();
+    fs::write(
+        parent_tmp.path().join("pytest.ini"),
+        "[pytest]\npython_functions = disabled_*\n",
+    )
+    .unwrap();
+    fs::write(
+        inherited_repo.join("tests/test_inherited.py"),
+        "def test_must_not_be_skipped():\n    assert True\n",
+    )
+    .unwrap();
+    let inherited_cache = tempfile::tempdir().expect("inherited cache dir");
+    let inherited_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: inherited_repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_inherited.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(inherited_cache.path().to_path_buf()),
+            test_timeout_secs: 20,
+            extra_pytest_args: vec!["-p".to_owned(), "no:locust".to_owned()],
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let inherited1 = execute_unified_run(&inherited_opts)
+        .await
+        .expect("inherited cfg 1");
+    assert_eq!(inherited1.report.exit_code, 0, "{:?}", inherited1.report);
+    assert!(
+        inherited1.report.empty_collected_files.is_empty(),
+        "inherited parent pytest.ini must fail closed: {:?}",
+        inherited1.report.empty_collected_files
+    );
+    fs::write(
+        parent_tmp.path().join("pytest.ini"),
+        "[pytest]\npython_functions = test_*\n",
+    )
+    .unwrap();
+    let inherited2 = execute_unified_run(&inherited_opts)
+        .await
+        .expect("inherited cfg 2");
+    assert_eq!(inherited2.report.empty_collection_cached, 0);
+    assert_eq!(
+        inherited2.report.passed, 1,
+        "editing inherited parent pytest.ini must execute the newly matching test"
+    );
 }
 
 #[tokio::test]

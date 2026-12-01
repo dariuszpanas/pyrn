@@ -1733,6 +1733,26 @@ def main() -> int:
             dynamic_plugin_registered = _has_dynamic_plugin_registered()
             raw_hashseed = os.environ.get("PYTHONHASHSEED", "").strip()
             hashseed_ok = bool(raw_hashseed) and raw_hashseed.isdigit()
+            inipath = getattr(py_config, "inipath", None)
+            if inipath is None:
+                inipath_ok = True
+            else:
+                try:
+                    real_ini = os.path.realpath(os.fspath(inipath))
+                    real_root = os.path.realpath(str(project_root))
+                    ini_parent = os.path.dirname(real_ini)
+                    same_root = (
+                        ini_parent.lower() == real_root.lower()
+                        if sys.platform == "win32"
+                        else ini_parent == real_root
+                    )
+                    inipath_ok = (
+                        same_root
+                        and _normalize_repo_rel(inipath, root_str, root_lower) is not None
+                        and _normalize_repo_rel(real_ini, root_str, root_lower) is not None
+                    )
+                except Exception:
+                    inipath_ok = False
             all_unit_pure_static = (
                 all_unit_paths_valid
                 and bool(norm_unit_paths)
@@ -1762,6 +1782,7 @@ def main() -> int:
                 explicit_nodeids is None
                 and shard_index == 0
                 and hashseed_ok
+                and inipath_ok
                 and not has_unverified_hooks
                 and not dynamic_plugin_registered
                 and not worker_plugin.any_non_module_collect_skipped
