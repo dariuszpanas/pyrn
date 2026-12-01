@@ -768,6 +768,7 @@ _PYTEST_COLLECTION_HOOK_NAMES = (
     "pytest_collect_file",
     "pytest_pycollect_makemodule",
     "pytest_pycollect_makeitem",
+    "pytest_itemcollected",
     "pytest_generate_tests",
     "pytest_make_parametrize_id",
     "pytest_markeval_namespace",
@@ -800,11 +801,17 @@ def _has_unverified_collection_hooks(
     trusted_site_dirs: tuple[str, ...],
 ) -> bool:
     """Return True if any non-core/non-allowlisted plugin hooks pytest collection."""
+    hook_relay = getattr(py_config.pluginmanager, "hook", None)
+    if hook_relay is None:
+        return True
     for hname in _PYTEST_COLLECTION_HOOK_NAMES:
-        hook = getattr(py_config.hook, hname, None)
+        hook = getattr(hook_relay, hname, None)
         if hook is None:
             continue
-        for impl in hook.get_hookimpls():
+        get_hookimpls = getattr(hook, "get_hookimpls", None)
+        if not callable(get_hookimpls):
+            return True
+        for impl in get_hookimpls():
             if impl.plugin is worker_plugin:
                 continue
             fn = impl.function
@@ -1714,21 +1721,25 @@ def main() -> int:
                     raw_item_files.add(rel_it)
 
             dynamic_plugin_registered = _has_dynamic_plugin_registered()
-            has_unverified_hooks = _has_unverified_collection_hooks(
-                py_config,
-                worker_plugin,
-                pure_collection_hooks,
-                root_str,
-                root_lower,
-                trusted_pytest_dir,
-                trusted_site_dirs,
-            )
             raw_hashseed = os.environ.get("PYTHONHASHSEED", "").strip()
             hashseed_ok = bool(raw_hashseed) and raw_hashseed.isdigit()
             all_unit_pure_static = (
                 all_unit_paths_valid
                 and bool(norm_unit_paths)
                 and all(p in pure_static_collection_files for p in norm_unit_paths)
+            )
+            has_unverified_hooks = (
+                _has_unverified_collection_hooks(
+                    py_config,
+                    worker_plugin,
+                    pure_collection_hooks,
+                    root_str,
+                    root_lower,
+                    trusted_pytest_dir,
+                    trusted_site_dirs,
+                )
+                if all_unit_pure_static
+                else True
             )
             clean_worker_now = (
                 not worker_executed_any_test
