@@ -546,6 +546,13 @@ async fn django_settings_module_preserves_cas_hits_across_runs() {
     )
     .unwrap();
     fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::create_dir_all(repo.path().join("testproject")).unwrap();
+    fs::write(repo.path().join("testproject/__init__.py"), "").unwrap();
+    fs::write(
+        repo.path().join("testproject/settings.py"),
+        "SECRET_KEY = 'test'\nINSTALLED_APPS = []\nDATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}\n",
+    )
+    .unwrap();
     fs::write(
         repo.path().join("tests/test_env_cas.py"),
         "def test_one():\n    assert 2 + 2 == 4\n\ndef test_two():\n    assert 'ok'.upper() == 'OK'\n",
@@ -3608,4 +3615,452 @@ async fn serial_only_suite_spawns_single_serial_worker_with_zero_idle_parallel_w
         pg_run.workers_requested, 1,
         "positive serial-marker expression must route inherited file to single serial worker: {pg_run:?}"
     );
+}
+
+fn create_offline_child_venv(base_python: &str, venv_dir: &Path) -> (String, PathBuf) {
+    let status = std::process::Command::new(base_python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(venv_dir)
+        .status()
+        .expect("spawn python -m venv");
+    assert!(
+        status.success(),
+        "python -m venv --without-pip failed for {}",
+        venv_dir.display()
+    );
+
+    let venv_py = if cfg!(windows) {
+        venv_dir.join("Scripts").join("python.exe")
+    } else {
+        venv_dir.join("bin").join("python")
+    };
+    assert!(
+        venv_py.is_file(),
+        "expected venv interpreter at {}",
+        venv_py.display()
+    );
+    let venv_py_str = venv_py.to_string_lossy().into_owned();
+
+    let out = std::process::Command::new(&venv_py_str)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ])
+        .output()
+        .expect("query venv purelib");
+    assert!(out.status.success(), "query venv purelib failed");
+    let venv_site = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    fs::create_dir_all(&venv_site).unwrap();
+
+    // Copy pytest and its tiny transitive pure-Python dependencies directly into the child venv's
+    // own site-packages (100% offline, self-contained, zero executable `.pth` hooks).
+    let copy_script = r#"
+import importlib.metadata as md, pathlib, re, shutil, sys
+dst_root = pathlib.Path(sys.argv[1])
+seen = set()
+queue = ['pytest']
+while queue:
+    name = queue.pop(0)
+    norm = re.sub(r'[-_.]+', '-', name).lower()
+    if norm in seen:
+        continue
+    seen.add(norm)
+    try:
+        dist = md.distribution(name)
+    except md.PackageNotFoundError:
+        continue
+    for f in (dist.files or []):
+        parts = pathlib.Path(f).parts
+        if any(p == '..' or p == '__pycache__' for p in parts):
+            continue
+        if str(f).endswith(('.pyc', '.pyo')):
+            continue
+        src = pathlib.Path(dist.locate_file(f))
+        if not src.is_file():
+            continue
+        dst = dst_root / pathlib.Path(f)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    for req in (dist.requires or []):
+        if 'extra ==' in req or 'extra==' in req:
+            continue
+        m = re.match(r'^([A-Za-z0-9._-]+)', req.strip())
+        if m:
+            queue.append(m.group(1))
+"#;
+    let copy_out = std::process::Command::new(base_python)
+        .args(["-c", copy_script])
+        .arg(&venv_site)
+        .output()
+        .expect("copy pytest closure into child venv");
+    assert!(
+        copy_out.status.success(),
+        "copy pytest into child venv failed: {}",
+        String::from_utf8_lossy(&copy_out.stderr)
+    );
+
+    (venv_py_str, venv_site)
+}
+
+#[tokio::test]
+async fn cas_env_fingerprint_isolates_venvs_plugins_configs_and_fails_closed_on_pythonhome() {
+    let Some(base_python) = find_test_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().expect("temp workspace");
+    let repo = tmp.path().join("repo");
+    let tests_dir = repo.join("tests");
+    let cache_dir = tmp.path().join("shared-cas-cache");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_venv_cas.py"),
+        "import my_dep_pkg\n\ndef test_dep_value(monkeypatch):\n    assert my_dep_pkg.VALUE == 1\n",
+    )
+    .unwrap();
+
+    let (py_a, site_a) = create_offline_child_venv(&base_python, &tmp.path().join("venv-alpha"));
+    let (py_b, site_b) = create_offline_child_venv(&base_python, &tmp.path().join("venv-beta"));
+
+    fs::write(site_a.join("my_dep_pkg.py"), "VALUE = 1\n").unwrap();
+    fs::write(site_b.join("my_dep_pkg.py"), "VALUE = 1\n").unwrap();
+
+    let make_opts = |python_exe: String,
+                     config_file: Option<PathBuf>,
+                     extra_pytest_args: Vec<String>| UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe,
+            targets: vec!["tests/test_venv_cas.py".to_owned()],
+            config_file,
+            extra_pytest_args,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache_dir.clone()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // 1. Seed CAS using venv-alpha.
+    let run_a1 = execute_unified_run(&make_opts(py_a.clone(), None, Vec::new()))
+        .await
+        .expect("run alpha 1");
+    assert_eq!(run_a1.report.exit_code, 0, "{:?}", run_a1.report);
+    assert_eq!(run_a1.report.passed, 1);
+    assert_eq!(run_a1.cache_seeded, 1);
+
+    // 2. Identical venv-beta at a different path gets a portable 100% CAS hit (0 workers).
+    let run_b1 = execute_unified_run(&make_opts(py_b.clone(), None, Vec::new()))
+        .await
+        .expect("run beta 1");
+    assert_eq!(run_b1.report.exit_code, 0, "{:?}", run_b1.report);
+    assert_eq!(
+        run_b1.report.tests_cached, 1,
+        "equivalent venv at a different path must share portable CAS entries"
+    );
+    assert_eq!(run_b1.report.workers_requested, 0);
+
+    // 3. Modifying an installed package in venv-beta (without touching repo or uv.lock) must miss
+    //    CAS and execute Python, catching the failing assertion instead of serving a stale pass.
+    fs::write(site_b.join("my_dep_pkg.py"), "VALUE = 2\n").unwrap();
+    let run_b2 = execute_unified_run(&make_opts(py_b, None, Vec::new()))
+        .await
+        .expect("run beta 2");
+    assert_eq!(
+        run_b2.report.tests_cached, 0,
+        "installed package change must invalidate CAS env fingerprint"
+    );
+    assert_ne!(
+        run_b2.report.exit_code, 0,
+        "test must fail after venv-beta dependency broke"
+    );
+    assert_eq!(run_b2.report.failed, 1);
+
+    // 4. Adding a `[pytest11]` plugin in venv-alpha (without touching repo or uv.lock) must miss
+    //    CAS and execute the plugin hook.
+    let plug_dist = site_a.join("failplug-0.1.0.dist-info");
+    fs::create_dir_all(&plug_dist).unwrap();
+    fs::write(
+        plug_dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: failplug\nVersion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        plug_dist.join("entry_points.txt"),
+        "[pytest11]\nfailplug = failplug\n",
+    )
+    .unwrap();
+    fs::write(
+        site_a.join("failplug.py"),
+        "import pytest\n\ndef pytest_runtest_setup(item):\n    pytest.fail('pytest11 plugin active')\n",
+    )
+    .unwrap();
+
+    let run_a_plugin = execute_unified_run(&make_opts(py_a.clone(), None, Vec::new()))
+        .await
+        .expect("run alpha with pytest11 plugin");
+    assert_eq!(
+        run_a_plugin.report.tests_cached, 0,
+        "adding a [pytest11] plugin must invalidate CAS env fingerprint"
+    );
+    assert_ne!(
+        run_a_plugin.report.exit_code, 0,
+        "[pytest11] plugin must execute and fail test setup"
+    );
+
+    // Clean up the failing plugin so venv-alpha matches the clean seeded state again.
+    fs::remove_dir_all(&plug_dist).unwrap();
+    fs::remove_file(site_a.join("failplug.py")).unwrap();
+
+    // 5. Non-empty PYTHONHOME fails closed: skips CAS reads AND skips seeding.
+    // Use the real base prefix so Python boots cleanly when `env_override` is propagated to workers.
+    let base_prefix_out = std::process::Command::new(&base_python)
+        .args(["-c", "import sys; print(sys.base_prefix)"])
+        .output()
+        .expect("query base_prefix");
+    assert!(base_prefix_out.status.success());
+    let real_base_prefix = String::from_utf8_lossy(&base_prefix_out.stdout)
+        .trim()
+        .to_owned();
+    let mut env_home = BTreeMap::new();
+    env_home.insert("PYTHONHOME".to_owned(), real_base_prefix);
+    let run_home =
+        execute_unified_run_with_env(&make_opts(py_a.clone(), None, Vec::new()), Some(&env_home))
+            .await
+            .expect("run with PYTHONHOME fail-closed");
+    assert_eq!(run_home.report.exit_code, 0);
+    assert_eq!(
+        run_home.report.tests_cached, 0,
+        "PYTHONHOME must fail closed and bypass CAS reads"
+    );
+    assert_eq!(
+        run_home.cache_seeded, 0,
+        "PYTHONHOME must fail closed and avoid seeding CAS"
+    );
+
+    // 6. Explicit `-c custom.ini` content edits and `extra_pytest_args` changes invalidate CAS.
+    let custom_ini = repo.join("custom.ini");
+    fs::write(&custom_ini, "[pytest]\ntestpaths = tests\n").unwrap();
+    let run_cfg1 = execute_unified_run(&make_opts(
+        py_a.clone(),
+        Some(PathBuf::from("custom.ini")),
+        Vec::new(),
+    ))
+    .await
+    .expect("run custom.ini 1");
+    assert_eq!(run_cfg1.report.exit_code, 0);
+    assert_eq!(run_cfg1.report.tests_cached, 0);
+    assert_eq!(run_cfg1.cache_seeded, 1);
+
+    let run_cfg2 = execute_unified_run(&make_opts(
+        py_a.clone(),
+        Some(PathBuf::from("custom.ini")),
+        Vec::new(),
+    ))
+    .await
+    .expect("run custom.ini 2");
+    assert_eq!(
+        run_cfg2.report.tests_cached, 1,
+        "cfg1_fp={} cfg2_fp={} cfg1_traces={:?} cfg2={:?}",
+        run_cfg1.env_fingerprint, run_cfg2.env_fingerprint, run_cfg1.report.traces, run_cfg2.report
+    );
+    assert_eq!(run_cfg2.report.workers_requested, 0);
+
+    fs::write(&custom_ini, "[pytest]\ntestpaths = tests\naddopts = -v\n").unwrap();
+    let run_cfg3 = execute_unified_run(&make_opts(
+        py_a.clone(),
+        Some(PathBuf::from("custom.ini")),
+        Vec::new(),
+    ))
+    .await
+    .expect("run custom.ini 3 after edit");
+    assert_eq!(
+        run_cfg3.report.tests_cached, 0,
+        "editing explicit -c config file must invalidate CAS"
+    );
+
+    let run_extra = execute_unified_run(&make_opts(
+        py_a.clone(),
+        Some(PathBuf::from("custom.ini")),
+        vec!["-o".to_owned(), "log_cli=false".to_owned()],
+    ))
+    .await
+    .expect("run with extra_pytest_args");
+    assert_eq!(
+        run_extra.report.tests_cached, 0,
+        "changing extra_pytest_args must invalidate CAS"
+    );
+
+    // 7. Cold `execute_unified_run_with_env` propagates `PYTHONPATH` overrides to workers so the
+    //    fingerprinted dependency matches the actual module imported during execution.
+    let pp_bad = tmp.path().join("pp-bad");
+    fs::create_dir_all(&pp_bad).unwrap();
+    fs::write(pp_bad.join("my_dep_pkg.py"), "VALUE = 999\n").unwrap();
+    let mut env_pp_bad = BTreeMap::new();
+    env_pp_bad.insert(
+        "PYTHONPATH".to_owned(),
+        pp_bad.to_string_lossy().into_owned(),
+    );
+    let run_pp_bad =
+        execute_unified_run_with_env(&make_opts(py_a, None, Vec::new()), Some(&env_pp_bad))
+            .await
+            .expect("run with PYTHONPATH override");
+    assert_eq!(run_pp_bad.report.tests_cached, 0);
+    assert_ne!(
+        run_pp_bad.report.exit_code, 0,
+        "cold worker must inherit PYTHONPATH override (importing VALUE=999 and failing)"
+    );
+    assert_eq!(run_pp_bad.cache_seeded, 0);
+}
+
+#[tokio::test]
+async fn daemon_recycles_on_site_packages_change_and_blocks_mismatched_cas_seeding() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, daemon_status, daemon_stop, serve_daemon,
+    };
+
+    let Some(base_python) = find_test_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().expect("temp workspace");
+    let repo = tmp.path().join("repo");
+    let tests_dir = repo.join("tests");
+    let cache_dir = tmp.path().join("daemon-cas-cache");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tests_dir.join("test_daemon_dep.py"),
+        "import os\nimport dep_live\n\ndef test_live_dep():\n    assert dep_live.VAL == 1\n\ndef test_monkeypatch_env_still_seeds(monkeypatch):\n    monkeypatch.setenv('PYRN_TEMP_SETTING', 'temporary')\n    assert os.getenv('PYRN_TEMP_SETTING') == 'temporary'\n    assert os.getenv('PYRN_DAEMON_PARITY_PROBE') is None\n",
+    )
+    .unwrap();
+
+    let (py_a, site_a) = create_offline_child_venv(&base_python, &tmp.path().join("venv-daemon"));
+    fs::write(site_a.join("dep_live.py"), "VAL = 1\n").unwrap();
+
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: py_a.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache_dir.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) =
+            daemon_status(&repo, &py_a, SlotRole::Verify, Some(&cache_dir)).await
+            && workers_total >= 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    assert!(ready, "daemon failed to become ready");
+
+    let make_daemon_opts = || UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: py_a.clone(),
+            targets: vec!["tests/test_daemon_dep.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache_dir.clone()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: true,
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // 1. Seed CAS via warm daemon when dep_live.VAL == 1 (including a test that uses
+    //    `monkeypatch.setenv`, which must NOT falsely trigger a daemon env parity mismatch).
+    let d1 = execute_unified_run(&make_daemon_opts())
+        .await
+        .expect("daemon run 1");
+    assert_eq!(d1.report.exit_code, 0, "{:?}", d1.report);
+    assert_eq!(d1.report.passed, 2);
+    assert_eq!(
+        d1.cache_seeded, 2,
+        "matching daemon startup env must seed CAS even when a test uses monkeypatch.setenv"
+    );
+
+    let d1_hit = execute_unified_run(&make_daemon_opts())
+        .await
+        .expect("daemon run 1b CAS hit");
+    assert_eq!(d1_hit.report.exit_code, 0);
+    assert_eq!(d1_hit.report.tests_cached, 2);
+    assert_eq!(d1_hit.report.workers_requested, 0);
+
+    // 2. Edit site-packages/dep_live.py while the daemon stays running: daemon MUST recycle warm
+    //    workers, pick up VAL = 2, and fail instead of seeding a stale pass from sys.modules!
+    fs::write(site_a.join("dep_live.py"), "VAL = 2\n").unwrap();
+    let d2 = execute_unified_run(&make_daemon_opts())
+        .await
+        .expect("daemon run 2 after site-packages edit");
+    assert_eq!(
+        d2.report.tests_cached, 0,
+        "site-packages edit must invalidate CAS lookup"
+    );
+    assert_ne!(
+        d2.report.exit_code, 0,
+        "daemon must recycle warm workers when site-packages changes"
+    );
+    assert_eq!(d2.report.failed, 1);
+
+    // 3. Restore VAL = 1, then run with a mismatched client env (both runtime var PYTHONOPTIMIZE=1
+    //    AND observed test var PYRN_DAEMON_PARITY_PROBE=client_val vs daemon unset):
+    //    daemon execution passes, but CAS MUST refuse to seed under mismatched client envs!
+    fs::write(site_a.join("dep_live.py"), "VAL = 1\n").unwrap();
+    let mut mismatched_env = BTreeMap::new();
+    mismatched_env.insert("PYTHONOPTIMIZE".to_owned(), "1".to_owned());
+    let d3 = execute_unified_run_with_env(&make_daemon_opts(), Some(&mismatched_env))
+        .await
+        .expect("daemon run 3 with mismatched client env");
+    assert_eq!(d3.report.exit_code, 0, "{:?}", d3.report);
+    assert_eq!(d3.report.tests_cached, 0);
+    assert_eq!(
+        d3.cache_seeded, 0,
+        "mismatched client vs daemon runtime env must refuse CAS seeding"
+    );
+
+    let mut mismatched_observed_env = BTreeMap::new();
+    mismatched_observed_env.insert(
+        "PYRN_DAEMON_PARITY_PROBE".to_owned(),
+        "client_only".to_owned(),
+    );
+    let d4 = execute_unified_run_with_env(&make_daemon_opts(), Some(&mismatched_observed_env))
+        .await
+        .expect("daemon run 4 with mismatched observed startup env");
+    assert_eq!(d4.report.exit_code, 0, "{:?}", d4.report);
+    assert_eq!(
+        d4.cache_seeded, 0,
+        "mismatched daemon startup env for an observed variable must refuse CAS seeding"
+    );
+
+    let _ = daemon_stop(&repo, &py_a, SlotRole::Verify, Some(&cache_dir)).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), server_handle).await;
 }

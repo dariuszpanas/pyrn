@@ -21,6 +21,7 @@ pyrn-core = { workspace = true, features = ["fs", "cache", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]

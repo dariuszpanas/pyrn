@@ -14,6 +14,7 @@ use crate::discovery::{
     discover_test_files_with_targets, merge_explicit_allowlists, normalize_ignore_entries,
     resolve_targets, scan_repo_fingerprint,
 };
+use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
     CacheLayout, generate_auth_token, has_non_empty_cov_filters,
     merge_coverage_shards_with_options, resolve_cov_config, short_sandbox_root,
@@ -30,9 +31,11 @@ use crate::supervisor::{
     LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports, empty_report, execute_on_pool,
     find_conftest_seed_dir, spawn_worker, spawn_worker_pool,
 };
+use crate::{collect_normalized_env, compute_runtime_env_fingerprint};
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,9 +107,28 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         .clone()
         .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
 
+    let daemon_env = collect_normalized_env();
+    let initial_runtime_env = compute_runtime_env_fingerprint(
+        &cfg.project_root,
+        &cfg.python_exe,
+        cfg.config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        &daemon_env,
+        None,
+    );
+    let resolved_python = initial_runtime_env
+        .as_ref()
+        .map(|(fp, _)| fp.resolved_python_exe.to_string_lossy().into_owned())
+        .or_else(|| {
+            resolve_python_exe_for_project(&cfg.python_exe, &cfg.project_root, &daemon_env)
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| cfg.python_exe.clone());
+    let mut daemon_runtime_env_fp = initial_runtime_env.map(|(_, fp)| fp);
+
     let mut spawn_spec = WorkerSpawnSpec {
         project_root: cfg.project_root.clone(),
-        python_exe: cfg.python_exe.clone(),
+        python_exe: resolved_python,
         worker_script: cache.worker_script.clone(),
         config_file,
         conftest_seed_dir,
@@ -126,6 +148,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
+        env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),
         port: worker_port,
@@ -335,10 +358,29 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 let mut changed_tests = Vec::new();
                 let mut pool_ready_ms = 0u64;
 
-                // Soundness check: recycle entire warm pool if core code / conftest / settings changed!
-                if new_fp.core_epoch != repo_fp.core_epoch || pool.len() < lanes.len() {
+                let new_runtime_env = compute_runtime_env_fingerprint(
+                    &cfg.project_root,
+                    &cfg.python_exe,
+                    cfg.config_file.as_deref(),
+                    &cfg.extra_pytest_args,
+                    &daemon_env,
+                    None,
+                );
+                let new_runtime_env_fp = new_runtime_env.as_ref().map(|(_, fp)| fp.clone());
+                let runtime_env_changed = new_runtime_env_fp != daemon_runtime_env_fp;
+
+                // Soundness check: recycle entire warm pool if core code, conftest, settings, or
+                // interpreter / site-packages / explicit pytest config changed!
+                if new_fp.core_epoch != repo_fp.core_epoch
+                    || runtime_env_changed
+                    || pool.len() < lanes.len()
+                {
                     let t_rec = Instant::now();
                     shutdown_pool_parallel(&mut pool).await;
+                    if let Some((ref interp_fp, _)) = new_runtime_env {
+                        spawn_spec.python_exe =
+                            interp_fp.resolved_python_exe.to_string_lossy().into_owned();
+                    }
                     spawn_spec.pure_autouse_guards = pyrn_cfg.pure_autouse_guards.clone();
                     spawn_spec.tainted_markers = pyrn_cfg.tainted_markers.clone();
                     spawn_spec.tainted_fixtures = pyrn_cfg.tainted_fixtures.clone();
@@ -362,6 +404,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     }
                     pool = spawn_worker_pool(&spawn_spec, &worker_listener, &lanes).await?;
                     repo_fp = new_fp;
+                    daemon_runtime_env_fp = new_runtime_env_fp;
                     pool_ready_ms = t_rec.elapsed().as_millis() as u64;
                 } else {
                     changed_tests = diff_changed_test_files(&repo_fp, &new_fp);
@@ -571,6 +614,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     cov_report: Vec::new(),
                     cov_fail_under: None,
                     extra_pytest_args: cfg.extra_pytest_args.clone(),
+                    env_overrides: BTreeMap::new(),
                     explicit_nodeids_by_file: explicit_nodeids_by_file.map(|b| *b),
                 };
 
@@ -630,6 +674,21 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 }
 
                 report.wall_ms = t_run.elapsed().as_millis() as u64;
+                report.daemon_runtime_env_fp = daemon_runtime_env_fp.clone();
+                let mut startup_env: BTreeMap<String, Option<String>> = BTreeMap::new();
+                for tr in &report.traces {
+                    for k in tr.env_vars_read.keys() {
+                        startup_env
+                            .entry(k.clone())
+                            .or_insert_with(|| env_fp::env_get(&daemon_env, k).map(str::to_owned));
+                    }
+                }
+                startup_env
+                    .entry("DJANGO_SETTINGS_MODULE".to_owned())
+                    .or_insert_with(|| {
+                        env_fp::env_get(&daemon_env, "DJANGO_SETTINGS_MODULE").map(str::to_owned)
+                    });
+                report.daemon_startup_env = Some(startup_env);
                 if !collect_only {
                     history.update_and_save(&cache.timings_path, &report.results);
                     let ran_partial_subset = !run_cfg.targets.is_empty()
