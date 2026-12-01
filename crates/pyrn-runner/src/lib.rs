@@ -1909,16 +1909,42 @@ fn write_trace_file(path: &Path, traces: &[DynamicTestTrace], total_wall_ms: f64
 }
 
 fn extra_args_disallow_collection_empty_cache(extra_pytest_args: &[String]) -> bool {
-    for arg in extra_pytest_args {
+    let mut i = 0usize;
+    while i < extra_pytest_args.len() {
+        let arg = &extra_pytest_args[i];
         if arg == "--" {
             break;
+        }
+        if arg == "-p" {
+            let next_is_disable = extra_pytest_args
+                .get(i + 1)
+                .is_some_and(|v| v.starts_with("no:") && v.len() > 3);
+            if !next_is_disable {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-p=") {
+            if !rest.starts_with("no:") || rest.len() <= 3 {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("-p") && arg.len() > 2 && !arg.starts_with("--") {
+            let rest = &arg[2..];
+            if !rest.starts_with("no:") || rest.len() <= 3 {
+                return true;
+            }
+            i += 1;
+            continue;
         }
         if matches!(
             arg.as_str(),
             "-c" | "--config-file"
                 | "-o"
                 | "--override-ini"
-                | "-p"
                 | "--plugins"
                 | "--rootdir"
                 | "--confcutdir"
@@ -1943,8 +1969,6 @@ fn extra_args_disallow_collection_empty_cache(extra_pytest_args: &[String]) -> b
             || arg.starts_with("-o=")
             || arg.starts_with("--override-ini=")
             || (arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--"))
-            || arg.starts_with("-p=")
-            || (arg.starts_with("-p") && arg.len() > 2 && !arg.starts_with("--"))
             || arg.starts_with("--rootdir=")
             || arg.starts_with("--confcutdir=")
             || arg.starts_with("--import-mode=")
@@ -1955,6 +1979,7 @@ fn extra_args_disallow_collection_empty_cache(extra_pytest_args: &[String]) -> b
         {
             return true;
         }
+        i += 1;
     }
     false
 }
@@ -2061,12 +2086,20 @@ fn compute_collection_env_fingerprint(
         hook_seeds.insert(rel.clone());
     }
 
-    // Seed all indexed repo `conftest.py` files as well.
+    // Seed all indexed repo `conftest.py` files as well as the active Django settings module
+    // (loaded during startup by allowlisted `pytest_django.plugin`).
     for p in tree.paths() {
         let rel = normalize_rel_path(p);
         if rel == "conftest.py" || rel.ends_with("/conftest.py") {
             hook_seeds.insert(rel);
         }
+    }
+    if !graph.config.django_settings_module.is_empty()
+        && let Some(settings_path) = graph
+            .module_to_path
+            .get(&graph.config.django_settings_module)
+    {
+        hook_seeds.insert(settings_path.clone());
     }
 
     // Expand transitive `forward_deps` closure of every `conftest.py` and `pure_collection_hooks`
@@ -2136,11 +2169,11 @@ fn compute_collection_env_fingerprint(
                         for seg in &parts[..parts.len() - 1] {
                             prefix.push('/');
                             prefix.push_str(seg);
-                            let anc_init = format!("{prefix}/__init__.py");
-                            if tree.get(&anc_init).is_some()
-                                && hook_closure.insert(anc_init.clone())
+                            let ancestor_init = format!("{prefix}/__init__.py");
+                            if tree.get(&ancestor_init).is_some()
+                                && hook_closure.insert(ancestor_init.clone())
                             {
-                                queue.push_back(anc_init);
+                                queue.push_back(ancestor_init);
                             }
                         }
                     }
@@ -2602,7 +2635,12 @@ mod cas_config_tests {
             "-p".to_owned(),
             "myplugin".to_owned()
         ]));
+        assert!(extra_args_disallow_collection_empty_cache(&[
+            "-p=myplugin".to_owned()
+        ]));
         assert!(!extra_args_disallow_collection_empty_cache(&[
+            "-p".to_owned(),
+            "no:locust".to_owned(),
             "-q".to_owned(),
             "--tb=short".to_owned()
         ]));

@@ -763,6 +763,14 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 _PYTEST_COLLECTION_HOOK_NAMES = (
+    "pytest_addhooks",
+    "pytest_addoption",
+    "pytest_cmdline_parse",
+    "pytest_cmdline_main",
+    "pytest_load_initial_conftests",
+    "pytest_configure",
+    "pytest_sessionstart",
+    "pytest_plugin_registered",
     "pytest_collection",
     "pytest_collect_directory",
     "pytest_collect_file",
@@ -1474,6 +1482,8 @@ def main() -> int:
         "no:cacheprovider",
         "-p",
         "no:xdist",
+        "-p",
+        "no:xdist.looponfail",
         "-p",
         "no:cov",
         "--rootdir",
