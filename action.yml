@@ -200,9 +200,9 @@ inputs:
     required: false
     default: ""
   version:
-    description: Release version of pyrn to install and verify (e.g. 0.3.0)
+    description: Release version of pyrn to install and verify (e.g. 0.3.1)
     required: false
-    default: "0.3.0"
+    default: "0.3.1"
   step-summary:
     description: Append a structured Markdown summary table to GITHUB_STEP_SUMMARY (true/false)
     required: false

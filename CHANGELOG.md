@@ -8,6 +8,42 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-01
+
+### Added
+
+- **Fail-closed empty-collection caching (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
+  - Added `[runner].pure_collection_hooks` (and `[tool.pyrn.runner].pure_collection_hooks`) with
+    path normalization, deduplication, and traversal/absolute path rejection.
+  - Added `collection_empty_cache` SQLite WAL storage (`CasTestCache`), static collection-surface
+    and import-surface AST proving (handling PEP 563 annotations, `TestCase`/`Enum` hooks,
+    ancestor `__init__.py` packages, PEP 420 namespaces, PEP 562 `__getattr__`/`__path__`,
+    trusted-library shadowing, and pytest prepend-mode sibling imports), and
+    `compute_file_collection_keys` (`pyrn.collection-key.v1`).
+  - Integrated `collection_empty_cache` into `pyrn-runner` with fail-closed `collection_env_fp`
+    hashing, startup and collection hook verification in `pyrn_worker.py`, priority batching of
+    likely-empty candidates on clean unexecuted cold workers, monotonic cross-tier dual-seeding,
+    `deselected` and `--fail-on-empty` parity, and full fallback re-execution when dynamic
+    non-conftest plugins are registered.
+
+### Fixed
+
+- **Portable zero-subprocess CAS runtime environment fingerprinting (`crates/pyrn-runner`):**
+  - Fingerprinted the resolved Python interpreter binary, stdlib, `site-packages`, `[pytest11]`
+    entry points, user-site, `.pth`/editable targets, `PYTHONPATH`, and auto-discovered or
+    explicit pytest configs (including `pythonpath`) into `pyrn.cas-env.v2` and daemon worker
+    recycling, failing closed on `PYTHONHOME`, missing stdlib/`site-packages`, or unallowlisted
+    executable `.pth` lines.
+- **Monotonic cross-tier CAS dual-seeding (`crates/pyrn-runner`):**
+  - Dual-seeded strictly weaker confidence tiers (`FullVerified` -> `TransitiveImpacted` ->
+    `StrictImpacted`) when seeding `test_cache` and `collection_empty_cache` so PR `--tier strict`
+    runs reuse `main`-seeded `--tier full` caches without weakening stronger tiers.
+- **Graph precision and package indexing (`crates/pyrn-core`, `crates/pyrn-runner`):**
+  - Kept non-executable asset literal edges local instead of expanding transitively, pruned
+    `TYPE_CHECKING` and PEP 562 lazy `__init__.py` fanout, indexed Python packages named
+    `target`/`build`/`dist` with own-package ancestor `PackageInit` closures, and avoided spawning
+    idle parallel workers on serial-only suites.
+
 ## [0.3.0] - 2026-11-29
 
 ### Added

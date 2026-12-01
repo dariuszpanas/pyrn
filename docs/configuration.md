@@ -38,6 +38,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `norecursedirs` | pytest config / `[tool.pytest.ini_options]`, top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `[]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (applied alongside built-in VCS/build directory exclusions). |
 | `source_roots` | `[tool.hatch.build.targets.wheel].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` if `src/*/__init__.py` exists, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override Hatch-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
+| `pure_collection_hooks` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in repository-relative paths to deterministic `conftest.py` or pytest plugin modules whose collection/startup hooks are pure functions of the repository files and hashed environment. Required before `--cache` caches zero-item collection results (`collection_empty_cache`) when custom repository hooks or impure `conftest.py` modules are active. Paths outside the repository or using `..` traversal are rejected. |
 | `serial_markers` | top-level, `[runner]` | `list[str]` | `[]` | Pytest marker names whose test files route to the dedicated single-worker `serial_external` lane (unless excluded via `-m "not <marker>"`). |
 | `tainted_markers` | top-level, `[runner]`, `[tia]` | `list[str]` | `[]` | Pytest marker names whose tests are classified `TaintedAlwaysRun` and excluded from CAS cache hits and seeding. |
 | `tainted_fixtures` | top-level, `[runner]`, `[tia]` | `list[str]` | `["live_server"]` | Pytest fixture names whose requesting tests are classified `TaintedAlwaysRun` and excluded from CAS cache hits and seeding. |
@@ -74,6 +75,7 @@ tainted_fixtures = ["live_server", "external_cluster"]
 max_workers = 8
 worker_mem_mb = 350
 pure_autouse_guards = ["_reset_in_memory_registry"]
+pure_collection_hooks = ["tests/conftest.py"]
 serial_markers = ["live_cluster", "postgresql"]
 ```
 
