@@ -31,9 +31,17 @@ The closure automatically upgrades to **raw file hashing** (`raw_hash`, mode `ra
 - the test file has `uses_source_introspection = true` (`inspect.getsource`, `__doc__`, `ast.parse`, etc.), or
 - any file has `parse_fallback = true`.
 
-### Marker and keyword isolation (`cas_env_fp`)
+### Runtime environment, marker, and keyword isolation (`cas_env_fp`)
 
-When `pyrn run --cache` is invoked with `-m <markers>` or `-k <keyword>`, `pyrn-runner` derives a separate `cas_env_fp` (`pyrn.cas-env.v1` over `env_fingerprint`, `markers`, and `keyword`) before querying or seeding `CasTestCache`. Filtered runs and unfiltered runs therefore never collide in the cache table.
+When `pyrn run --cache` runs, `pyrn-runner` computes a zero-subprocess portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets, `PYTHONPATH`, active pytest config files and `pythonpath`, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v2`). Virtualenvs, plugin sets, explicit pytest configs, and filtered runs therefore never collide in the cache table, and unresolvable environments fail closed by disabling CAS reads and seeding.
+
+### Monotonic cross-tier dual-seeding
+
+A verified passing cold run at a stronger confidence tier (`full` > `transitive` > `strict`) automatically seeds cache entries for strictly weaker tiers as well (`FullVerified` seeds `TransitiveImpacted` and `StrictImpacted`; `TransitiveImpacted` seeds `StrictImpacted`). PR runs using `--tier strict --tia --cache` can therefore serve hits from a `main`-seeded `--tier full --cache` database, while weaker tiers never satisfy stronger-tier lookups.
+
+### Fail-closed empty-collection caching (`collection_empty_cache`)
+
+Under selector-filtered runs (for example `-m "not slow and not postgresql"`), pure-static test files that cleanly collect zero items are cached in `collection_empty_cache` (`pyrn.collection-key.v1`, hashed over the file's static collection/import closure and `collection_env_fp`) so repeat runs skip importing those modules while preserving exact `deselected` counts and `--fail-on-empty` exit-code parity. Empty-collection caching fails closed whenever a module or ancestor `conftest.py` has non-static import-time behavior, unallowlisted pytest startup or collection hooks are active (opt in verified repo hooks via `[runner].pure_collection_hooks`), dynamic non-conftest plugins are registered, `PYTHONHASHSEED` is non-numeric, or inherited/nested/explicit pytest config overrides are present. Warm `--daemon` runs never seed `collection_empty_cache`.
 
 ## SQLite WAL storage and concurrency
 
