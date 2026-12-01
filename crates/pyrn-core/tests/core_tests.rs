@@ -2651,6 +2651,14 @@ if __name__ == "__main__":
             "import unittest\nclass CustomBase(unittest.TestCase):\n    def __new__(cls, *a, **k):\n        return super().__new__(cls)\n    def test_x(self): pass\n",
         ),
         (
+            "tests/test_neg_testcase_hash.py",
+            "import unittest\nclass TestCustomHash(unittest.TestCase):\n    def __hash__(self):\n        return 1\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_testclass_eq.py",
+            "class TestCustomEq:\n    def __eq__(self, other):\n        return True\n    def test_x(self): pass\n",
+        ),
+        (
             "tests/test_neg_class_getattribute.py",
             "class TestAttr:\n    def __getattribute__(self, name):\n        return super().__getattribute__(name)\n    def test_x(self): pass\n",
         ),

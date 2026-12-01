@@ -4157,8 +4157,10 @@ fn is_forbidden_class_hook(name: &str, is_test_cls: bool, has_enum_base: bool) -
     ) {
         return true;
     }
-    if is_test_cls && matches!(name, "__new__" | "__init__") {
-        // Pytest instantiates `TestCase` subclasses (and inspects `Test*` classes) during collection.
+    if is_test_cls && name.starts_with("__") && name.ends_with("__") {
+        // Pytest instantiates `TestCase` and `Test*` classes during collection (calling
+        // `__new__`/`__init__`, inserting the instance into `_holderobjseen` via `__hash__`/`__eq__`,
+        // and inspecting attributes/repr), so reject all dunder overrides on test classes.
         return true;
     }
     if has_enum_base
