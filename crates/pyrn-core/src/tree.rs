@@ -88,32 +88,11 @@ impl InMemoryTree {
             .git_global(false)
             .git_exclude(true)
             .filter_entry(|entry| {
+                if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    return true;
+                }
                 let name = entry.file_name().to_string_lossy();
-                !(entry.depth() > 0
-                    && matches!(
-                        name.as_ref(),
-                        ".git"
-                            | ".venv"
-                            | ".venv-min"
-                            | "venv"
-                            | "node_modules"
-                            | "__pycache__"
-                            | ".pytest_cache"
-                            | ".ruff_cache"
-                            | ".mypy_cache"
-                            | ".tox"
-                            | "htmlcov"
-                            | "site"
-                            | "dist"
-                            | "build"
-                            | "target"
-                            | ".cache"
-                            | ".vault"
-                            | "tmp"
-                            | "artifacts"
-                            | ".idea"
-                            | ".vscode"
-                    ))
+                !should_skip_repo_dir(entry.path(), name.as_ref(), entry.depth())
             })
             .build();
 
@@ -145,6 +124,55 @@ impl InMemoryTree {
         }
         Ok(Self::from_map(blobs))
     }
+}
+
+/// Return `true` if a repository directory entry should be skipped when indexing or scanning.
+///
+/// Always skips VCS, virtualenv, editor, and tool cache directories at any depth `> 0`.
+/// Build-output directory names (`target`, `build`, `dist`, `site`, `tmp`, `artifacts`) are
+/// skipped ONLY at the repository root (`depth_from_repo_root == 1`, unless they are Python
+/// packages with `__init__.py`), so nested Python packages (`src/<pkg>/target/`), nested test
+/// directories (`tests/target/`, `tests/site/`), and directories next to candidate-added marker
+/// files (`mkdocs.yml`, `Cargo.toml`, etc.) are never silently pruned.
+#[cfg(feature = "fs")]
+#[must_use]
+pub fn should_skip_repo_dir(
+    path: &std::path::Path,
+    name: &str,
+    depth_from_repo_root: usize,
+) -> bool {
+    if depth_from_repo_root == 0 {
+        return false;
+    }
+    if matches!(
+        name,
+        ".git"
+            | ".venv"
+            | ".venv-min"
+            | "venv"
+            | "node_modules"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".ruff_cache"
+            | ".mypy_cache"
+            | ".tox"
+            | "htmlcov"
+            | ".cache"
+            | ".vault"
+            | ".idea"
+            | ".vscode"
+    ) {
+        return true;
+    }
+    if depth_from_repo_root == 1
+        && matches!(
+            name,
+            "site" | "dist" | "build" | "target" | "tmp" | "artifacts"
+        )
+    {
+        return !path.join("__init__.py").is_file();
+    }
+    false
 }
 
 /// Type alias matching the filesystem-loaded `TreeSource` name expected by host consumers.
