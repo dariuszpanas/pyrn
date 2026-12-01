@@ -1757,6 +1757,20 @@ impl DependencyGraph {
                 let base_target = self.module_to_path.get(&base_mod).cloned();
                 if let Some(ref base_path) = base_target {
                     enqueue_collection_dep(base_path, &mut closure, &mut queue, &self.py_files);
+                    // CPython's `importlib._bootstrap._handle_fromlist` always probes
+                    // `hasattr(module, "__path__")` first; for a non-package module defining
+                    // `__getattr__`, `__path__` is absent and `from helper import X` invokes
+                    // `helper.__getattr__("__path__")` even when `X` is statically bound.
+                    let base_is_pkg_init =
+                        base_path.ends_with("/__init__.py") || base_path == "__init__.py";
+                    if !base_is_pkg_init
+                        && self
+                            .py_files
+                            .get(base_path)
+                            .is_none_or(|bp| bp.defines_module_getattr)
+                    {
+                        pure = false;
+                    }
                 }
 
                 for name in &imp.names {

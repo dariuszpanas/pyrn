@@ -2415,6 +2415,21 @@ def noop_ctx():
         "src/pkg/impure_fstr_object.py",
         b"BAD_ID = f'{object()}'\n".to_vec(),
     );
+    // Non-package module defining `__getattr__`: even statically bound `from pkg.non_pkg_getattr import STATIC_VAL`
+    // triggers `__getattr__("__path__")` in CPython `_handle_fromlist` and must fail closed!
+    tree.insert(
+        "src/pkg/non_pkg_getattr.py",
+        b"STATIC_VAL = 1\ndef __getattr__(name):\n    raise AttributeError(name)\n".to_vec(),
+    );
+    // Imported Enum with custom `__new__` or `__init__` (runs at class creation time -> fail closed!)
+    tree.insert(
+        "src/pkg/enum_with_init.py",
+        b"import enum\nclass BadEnum(enum.Enum):\n    A = 1\n    def __init__(self, val):\n        self.v = val\n".to_vec(),
+    );
+    tree.insert(
+        "src/pkg/enum_with_new.py",
+        b"import enum\nclass BadStrEnum(enum.StrEnum):\n    A = 'a'\n    def __new__(cls, val):\n        return str.__new__(cls, val)\n".to_vec(),
+    );
     // PEP 420 namespace package (no `src/ns_pkg/__init__.py`)
     tree.insert("src/ns_pkg/existing.py", b"X = 1\n".to_vec());
 
@@ -2614,6 +2629,30 @@ if __name__ == "__main__":
         (
             "tests/test_neg_impure_fstr_obj.py",
             "from pkg.impure_fstr_object import BAD_ID\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_non_pkg_getattr_from_import.py",
+            "from pkg.non_pkg_getattr import STATIC_VAL\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_enum_init_in_dep.py",
+            "from pkg.enum_with_init import BadEnum\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_enum_new_in_dep.py",
+            "from pkg.enum_with_new import BadStrEnum\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_testcase_init.py",
+            "import unittest\nclass TestCustomInit(unittest.TestCase):\n    def __init__(self, methodName='runTest'):\n        super().__init__(methodName)\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_testcase_new.py",
+            "import unittest\nclass CustomBase(unittest.TestCase):\n    def __new__(cls, *a, **k):\n        return super().__new__(cls)\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_class_getattribute.py",
+            "class TestAttr:\n    def __getattribute__(self, name):\n        return super().__getattribute__(name)\n    def test_x(self): pass\n",
         ),
         (
             "tests/test_neg_syntax_error.py",

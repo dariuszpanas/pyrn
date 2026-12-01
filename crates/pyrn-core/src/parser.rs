@@ -3552,6 +3552,9 @@ fn compute_pure_static_surface(suite: &[Stmt], config: &PyrnConfig) -> PureStati
                         defines_module_getattr = true;
                         collection_ok = false;
                         import_ok = false;
+                    } else if bound == "__path__" {
+                        collection_ok = false;
+                        import_ok = false;
                     }
                     top_level_runtime_bound_names.insert(bound);
                 }
@@ -3591,6 +3594,9 @@ fn compute_pure_static_surface(suite: &[Stmt], config: &PyrnConfig) -> PureStati
                             defines_module_getattr = true;
                             collection_ok = false;
                             import_ok = false;
+                        } else if bound == "__path__" {
+                            collection_ok = false;
+                            import_ok = false;
                         }
                         top_level_runtime_bound_names.insert(bound);
                     }
@@ -3626,6 +3632,9 @@ fn compute_pure_static_surface(suite: &[Stmt], config: &PyrnConfig) -> PureStati
                     }
                     if matches!(bound.as_str(), "__getattr__" | "__dir__") {
                         defines_module_getattr = true;
+                        collection_ok = false;
+                        import_ok = false;
+                    } else if bound == "__path__" {
                         collection_ok = false;
                         import_ok = false;
                     }
@@ -3666,6 +3675,9 @@ fn compute_pure_static_surface(suite: &[Stmt], config: &PyrnConfig) -> PureStati
                             defines_module_getattr = true;
                             collection_ok = false;
                             import_ok = false;
+                        } else if name == "__path__" {
+                            collection_ok = false;
+                            import_ok = false;
                         } else if (name.starts_with("pytest_") && name != "pytestmark")
                             || name == "load_tests"
                             || config.matches_test_function(name)
@@ -3698,6 +3710,9 @@ fn compute_pure_static_surface(suite: &[Stmt], config: &PyrnConfig) -> PureStati
                         top_level_runtime_bound_names.insert(name.to_owned());
                         if matches!(name, "__getattr__" | "__dir__") {
                             defines_module_getattr = true;
+                            collection_ok = false;
+                            import_ok = false;
+                        } else if name == "__path__" {
                             collection_ok = false;
                             import_ok = false;
                         } else if (name.starts_with("pytest_") && name != "pytestmark")
@@ -3869,20 +3884,12 @@ fn validate_func_header(
     if !type_params.is_empty() {
         return (false, false, is_getattr);
     }
-    if class_bounds.is_none() && (name.starts_with("pytest_") || name == "load_tests") {
+    if class_bounds.is_none()
+        && (name.starts_with("pytest_") || matches!(name, "load_tests" | "__path__"))
+    {
         return (false, false, is_getattr);
     }
-    if class_bounds.is_some()
-        && matches!(
-            name,
-            "__init_subclass__"
-                | "__set_name__"
-                | "__prepare__"
-                | "__class_getitem__"
-                | "__getattr__"
-                | "__dir__"
-        )
-    {
+    if class_bounds.is_some() && is_forbidden_class_hook(name, false, false) {
         return (false, false, is_getattr);
     }
 
@@ -3943,12 +3950,21 @@ fn validate_class_def(
     prov: &TopLevelProvenance,
     config: &PyrnConfig,
 ) -> (bool, bool) {
-    if !c.type_params.is_empty() || !c.keywords.is_empty() {
+    if !c.type_params.is_empty()
+        || !c.keywords.is_empty()
+        || matches!(c.name.as_str(), "__getattr__" | "__dir__" | "__path__")
+    {
         return (false, false);
     }
     let has_test_case_base = c.bases.iter().any(|b| {
         prov.resolve_verified_qualname(b, None)
             .is_some_and(|(m, o)| is_verified_test_case_origin(&m, &o))
+    });
+    let has_enum_base = c.bases.iter().any(|b| {
+        prov.resolve_verified_qualname(b, None)
+            .is_some_and(|(m, o)| {
+                m == "enum" && matches!(o.as_str(), "Enum" | "IntEnum" | "StrEnum")
+            })
     });
     let is_test_cls = config.matches_test_class(c.name.as_str()) || has_test_case_base;
     let mut c_ok = c
@@ -4025,20 +4041,12 @@ fn validate_class_def(
                     return (false, false);
                 }
                 for t in &a.targets {
-                    if let Expr::Name(n) = t
-                        && is_forbidden_class_attr(n.id.as_str(), is_test_cls, config)
-                    {
-                        c_ok = false;
-                        if matches!(
-                            n.id.as_str(),
-                            "__init_subclass__"
-                                | "__set_name__"
-                                | "__prepare__"
-                                | "__class_getitem__"
-                                | "__getattr__"
-                                | "__dir__"
-                        ) {
+                    if let Expr::Name(n) = t {
+                        if is_forbidden_class_hook(n.id.as_str(), is_test_cls, has_enum_base) {
+                            c_ok = false;
                             i_ok = false;
+                        } else if is_test_cls && config.matches_test_function(n.id.as_str()) {
+                            c_ok = false;
                         }
                     }
                 }
@@ -4062,19 +4070,12 @@ fn validate_class_def(
                 let Expr::Name(n) = a.target.as_ref() else {
                     return (false, false);
                 };
-                if a.value.is_some() && is_forbidden_class_attr(n.id.as_str(), is_test_cls, config)
-                {
-                    c_ok = false;
-                    if matches!(
-                        n.id.as_str(),
-                        "__init_subclass__"
-                            | "__set_name__"
-                            | "__prepare__"
-                            | "__class_getitem__"
-                            | "__getattr__"
-                            | "__dir__"
-                    ) {
+                if a.value.is_some() {
+                    if is_forbidden_class_hook(n.id.as_str(), is_test_cls, has_enum_base) {
+                        c_ok = false;
                         i_ok = false;
+                    } else if is_test_cls && config.matches_test_function(n.id.as_str()) {
+                        c_ok = false;
                     }
                 }
                 if !is_safe_annotation_expr(
@@ -4102,6 +4103,9 @@ fn validate_class_def(
                 }
             }
             Stmt::FunctionDef(f) => {
+                if is_forbidden_class_hook(f.name.as_str(), is_test_cls, has_enum_base) {
+                    return (false, false);
+                }
                 let (fc, fi, _) = validate_func_header(
                     f.name.as_str(),
                     &f.args,
@@ -4116,6 +4120,9 @@ fn validate_class_def(
                 i_ok &= fi;
             }
             Stmt::AsyncFunctionDef(f) => {
+                if is_forbidden_class_hook(f.name.as_str(), is_test_cls, has_enum_base) {
+                    return (false, false);
+                }
                 let (fc, fi, _) = validate_func_header(
                     f.name.as_str(),
                     &f.args,
@@ -4136,7 +4143,7 @@ fn validate_class_def(
     (c_ok, i_ok)
 }
 
-fn is_forbidden_class_attr(name: &str, is_test_cls: bool, config: &PyrnConfig) -> bool {
+fn is_forbidden_class_hook(name: &str, is_test_cls: bool, has_enum_base: bool) -> bool {
     if matches!(
         name,
         "__init_subclass__"
@@ -4145,10 +4152,26 @@ fn is_forbidden_class_attr(name: &str, is_test_cls: bool, config: &PyrnConfig) -
             | "__class_getitem__"
             | "__getattr__"
             | "__dir__"
+            | "__getattribute__"
+            | "__del__"
     ) {
         return true;
     }
-    is_test_cls && config.matches_test_function(name)
+    if is_test_cls && matches!(name, "__new__" | "__init__") {
+        // Pytest instantiates `TestCase` subclasses (and inspects `Test*` classes) during collection.
+        return true;
+    }
+    if has_enum_base
+        && (matches!(
+            name,
+            "_generate_next_value_" | "_missing_" | "_ignore_" | "_order_"
+        ) || (name.starts_with("__") && name.ends_with("__")))
+    {
+        // `EnumType.__new__` executes member constructors (`__new__`/`__init__`) and hooks at class
+        // creation time.
+        return true;
+    }
+    false
 }
 
 fn is_safe_class_base(
