@@ -131,6 +131,25 @@ pub struct ParsedPyFile {
     #[serde(default)]
     pub uses_dynamic_file_exec: bool,
     pub module_taint_reasons: Vec<String>,
+    /// True when this module's top-level collection surface (as a pytest test module) is provably
+    /// static and side-effect-free (fail-closed for empty-collection caching).
+    #[serde(default)]
+    pub has_pure_static_collection_surface: bool,
+    /// True when importing this module as a dependency executes only provably pure top-level
+    /// statements (allowing PEP 562 `def __getattr__` only when checked by importers).
+    #[serde(default)]
+    pub has_pure_static_import_surface: bool,
+    /// True when the module defines or binds `__getattr__` or `__dir__` at top level.
+    #[serde(default)]
+    pub defines_module_getattr: bool,
+    /// Top-level runtime imports executed during module import (excluding `if TYPE_CHECKING:`,
+    /// `if __name__ == "__main__":`, and function/class-local imports).
+    #[serde(default)]
+    pub top_level_runtime_imports: Vec<ImportRef>,
+    /// Names bound at runtime at module top level (excluding bare uninitialized `AnnAssign`,
+    /// `if TYPE_CHECKING:`, and `if __name__ == "__main__":` bodies).
+    #[serde(default)]
+    pub top_level_runtime_bound_names: BTreeSet<String>,
 }
 
 impl ParsedPyFile {
@@ -382,6 +401,7 @@ pub fn parse_python_file(
 
     let ast_hash = compute_suite_ast_hash(&suite);
     let (module_preamble_hash, symbols, preamble_referenced_names) = extract_symbol_table(&suite);
+    let pure_surface = compute_pure_static_surface(&suite, config);
 
     let mut ctx = ExtractCtx {
         rel_path: rel_path.to_string(),
@@ -475,6 +495,11 @@ pub fn parse_python_file(
         uses_source_introspection: ctx.uses_source_introspection,
         uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
         module_taint_reasons: mod_taints,
+        has_pure_static_collection_surface: pure_surface.has_pure_static_collection_surface,
+        has_pure_static_import_surface: pure_surface.has_pure_static_import_surface,
+        defines_module_getattr: pure_surface.defines_module_getattr,
+        top_level_runtime_imports: pure_surface.top_level_runtime_imports,
+        top_level_runtime_bound_names: pure_surface.top_level_runtime_bound_names,
     }
 }
 
@@ -1239,6 +1264,11 @@ fn fallback_parsed(
         uses_source_introspection: true,
         uses_dynamic_file_exec: true,
         module_taint_reasons: vec!["parse_fallback".to_string()],
+        has_pure_static_collection_surface: false,
+        has_pure_static_import_surface: false,
+        defines_module_getattr: true,
+        top_level_runtime_imports: Vec::new(),
+        top_level_runtime_bound_names: BTreeSet::new(),
     }
 }
 
@@ -2583,14 +2613,14 @@ fn is_db_conditional_fixture_body(body: &[Stmt]) -> bool {
     let mut has_early_return = false;
     for stmt in body {
         if let Stmt::Assign(a) = stmt {
-            let mut lits = Vec::new();
-            collect_string_literals(&a.value, &mut lits);
+            let mut literals = Vec::new();
+            collect_string_literals(&a.value, &mut literals);
             if let Expr::Set(s) = a.value.as_ref() {
                 for e in &s.elts {
-                    collect_string_literals(e, &mut lits);
+                    collect_string_literals(e, &mut literals);
                 }
             }
-            if lits
+            if literals
                 .iter()
                 .any(|s| s == "django_db" || s == "transactional_db")
             {
@@ -3228,4 +3258,1349 @@ fn hash_comp(h: &mut blake3::Hasher, g: &Comprehension) {
         hash_expr(h, cond);
     }
     h.update(&[u8::from(g.is_async)]);
+}
+
+// ============================================================================
+// Fail-closed static collection-surface & import-surface prover
+// ============================================================================
+
+struct PureStaticSurface {
+    has_pure_static_collection_surface: bool,
+    has_pure_static_import_surface: bool,
+    defines_module_getattr: bool,
+    top_level_runtime_imports: Vec<ImportRef>,
+    top_level_runtime_bound_names: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+enum ImportOrigin {
+    WholeModule(String),
+    From { module: String, orig_name: String },
+}
+
+struct TopLevelProvenance {
+    /// Total top-level binding/deletion occurrences per identifier (to catch forward & backward shadowing).
+    binding_counts: BTreeMap<String, usize>,
+    /// Verified top-level `level == 0` import provenance for bound names.
+    imports: BTreeMap<String, ImportOrigin>,
+}
+
+impl TopLevelProvenance {
+    fn from_suite(suite: &[Stmt]) -> Self {
+        let mut binding_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut imports: BTreeMap<String, ImportOrigin> = BTreeMap::new();
+        let mut bump = |name: &str| {
+            *binding_counts.entry(name.to_owned()).or_insert(0) += 1;
+        };
+
+        for stmt in suite {
+            match stmt {
+                Stmt::Import(imp) => {
+                    for alias in &imp.names {
+                        let bound =
+                            alias
+                                .asname
+                                .as_ref()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| {
+                                    alias
+                                        .name
+                                        .as_str()
+                                        .split('.')
+                                        .next()
+                                        .unwrap_or(alias.name.as_str())
+                                        .to_owned()
+                                });
+                        bump(&bound);
+                        let mod_name = if alias.asname.is_some() {
+                            alias.name.to_string()
+                        } else {
+                            bound.clone()
+                        };
+                        imports.insert(bound, ImportOrigin::WholeModule(mod_name));
+                    }
+                }
+                Stmt::ImportFrom(imp) => {
+                    let level = imp.level.map(|l| l.to_usize()).unwrap_or(0);
+                    for alias in &imp.names {
+                        if alias.name.as_str() == "*" {
+                            continue;
+                        }
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| alias.name.to_string());
+                        bump(&bound);
+                        if level == 0
+                            && let Some(ref m) = imp.module
+                        {
+                            imports.insert(
+                                bound,
+                                ImportOrigin::From {
+                                    module: m.to_string(),
+                                    orig_name: alias.name.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+                Stmt::FunctionDef(f) => bump(f.name.as_str()),
+                Stmt::AsyncFunctionDef(f) => bump(f.name.as_str()),
+                Stmt::ClassDef(c) => bump(c.name.as_str()),
+                Stmt::Assign(a) => {
+                    for tgt in &a.targets {
+                        collect_target_bound_names(tgt, &mut bump);
+                    }
+                }
+                Stmt::AnnAssign(a) => {
+                    collect_target_bound_names(&a.target, &mut bump);
+                }
+                Stmt::AugAssign(a) => {
+                    collect_target_bound_names(&a.target, &mut bump);
+                }
+                Stmt::Delete(d) => {
+                    for tgt in &d.targets {
+                        collect_target_bound_names(tgt, &mut bump);
+                    }
+                }
+                Stmt::TypeAlias(ta) => {
+                    collect_target_bound_names(&ta.name, &mut bump);
+                }
+                Stmt::For(f) => collect_target_bound_names(&f.target, &mut bump),
+                Stmt::AsyncFor(f) => collect_target_bound_names(&f.target, &mut bump),
+                Stmt::With(w) => {
+                    for item in &w.items {
+                        if let Some(ref ov) = item.optional_vars {
+                            collect_target_bound_names(ov, &mut bump);
+                        }
+                    }
+                }
+                Stmt::AsyncWith(w) => {
+                    for item in &w.items {
+                        if let Some(ref ov) = item.optional_vars {
+                            collect_target_bound_names(ov, &mut bump);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            binding_counts,
+            imports,
+        }
+    }
+
+    fn is_unshadowed_builtin(&self, name: &str, class_bounds: Option<&BTreeSet<String>>) -> bool {
+        !self.binding_counts.contains_key(name) && !class_bounds.is_some_and(|cb| cb.contains(name))
+    }
+
+    fn is_module_origin(
+        &self,
+        ident: &str,
+        expected_mod: &str,
+        class_bounds: Option<&BTreeSet<String>>,
+    ) -> bool {
+        if class_bounds.is_some_and(|cb| cb.contains(ident)) {
+            return false;
+        }
+        self.binding_counts.get(ident) == Some(&1)
+            && matches!(
+                self.imports.get(ident),
+                Some(ImportOrigin::WholeModule(m)) if m == expected_mod
+            )
+    }
+
+    fn is_from_origin(
+        &self,
+        ident: &str,
+        expected_mods: &[&str],
+        expected_orig: &str,
+        class_bounds: Option<&BTreeSet<String>>,
+    ) -> bool {
+        if class_bounds.is_some_and(|cb| cb.contains(ident)) {
+            return false;
+        }
+        self.binding_counts.get(ident) == Some(&1)
+            && matches!(
+                self.imports.get(ident),
+                Some(ImportOrigin::From { module, orig_name })
+                    if orig_name == expected_orig && expected_mods.contains(&module.as_str())
+            )
+    }
+
+    /// Resolve a dotted name expression (`Foo` or `mod.Foo` or `mod.sub.Foo`) to verified
+    /// `(canonical_module, attr_name)` when its root has unique unshadowed import provenance.
+    fn resolve_verified_qualname(
+        &self,
+        expr: &Expr,
+        class_bounds: Option<&BTreeSet<String>>,
+    ) -> Option<(String, String)> {
+        let mut chain = Vec::new();
+        let mut cur = expr;
+        loop {
+            match cur {
+                Expr::Attribute(a) => {
+                    chain.push(a.attr.as_str());
+                    cur = &a.value;
+                }
+                Expr::Name(n) => {
+                    let root = n.id.as_str();
+                    if class_bounds.is_some_and(|cb| cb.contains(root))
+                        || self.binding_counts.get(root) != Some(&1)
+                    {
+                        return None;
+                    }
+                    let origin = self.imports.get(root)?;
+                    chain.reverse();
+                    return match origin {
+                        ImportOrigin::WholeModule(m) => {
+                            if chain.is_empty() {
+                                None
+                            } else {
+                                let last = chain.pop()?;
+                                let full_mod = if chain.is_empty() {
+                                    m.clone()
+                                } else {
+                                    format!("{m}.{}", chain.join("."))
+                                };
+                                Some((full_mod, last.to_owned()))
+                            }
+                        }
+                        ImportOrigin::From { module, orig_name } => {
+                            if chain.is_empty() {
+                                Some((module.clone(), orig_name.clone()))
+                            } else {
+                                let last = chain.pop()?;
+                                let mut full_mod = format!("{module}.{orig_name}");
+                                for seg in chain {
+                                    full_mod.push('.');
+                                    full_mod.push_str(seg);
+                                }
+                                Some((full_mod, last.to_owned()))
+                            }
+                        }
+                    };
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn collect_target_bound_names<F: FnMut(&str)>(expr: &Expr, out: &mut F) {
+    match expr {
+        Expr::Name(n) => out(n.id.as_str()),
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                collect_target_bound_names(e, out);
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                collect_target_bound_names(e, out);
+            }
+        }
+        Expr::Starred(s) => collect_target_bound_names(&s.value, out),
+        _ => {}
+    }
+}
+
+fn compute_pure_static_surface(suite: &[Stmt], config: &PyrnConfig) -> PureStaticSurface {
+    let prov = TopLevelProvenance::from_suite(suite);
+    let mut collection_ok = true;
+    let mut import_ok = true;
+    let mut defines_module_getattr = false;
+    let mut has_future_annotations = false;
+    let mut top_level_runtime_imports = Vec::new();
+    let mut top_level_runtime_bound_names = BTreeSet::new();
+
+    for stmt in suite {
+        match stmt {
+            Stmt::Pass(_) => {}
+            Stmt::Expr(e) => {
+                if !matches!(
+                    e.value.as_ref(),
+                    Expr::Constant(c) if matches!(c.value, Constant::Str(_))
+                ) {
+                    collection_ok = false;
+                    import_ok = false;
+                }
+            }
+            Stmt::Import(imp) => {
+                let mut names = Vec::with_capacity(imp.names.len());
+                for alias in &imp.names {
+                    names.push(alias.name.to_string());
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| {
+                            alias
+                                .name
+                                .as_str()
+                                .split('.')
+                                .next()
+                                .unwrap_or(alias.name.as_str())
+                                .to_owned()
+                        });
+                    if is_forbidden_collection_binding(&bound, config, None) {
+                        collection_ok = false;
+                    }
+                    if matches!(bound.as_str(), "__getattr__" | "__dir__") {
+                        defines_module_getattr = true;
+                        collection_ok = false;
+                        import_ok = false;
+                    } else if bound == "__path__" {
+                        collection_ok = false;
+                        import_ok = false;
+                    }
+                    top_level_runtime_bound_names.insert(bound);
+                }
+                top_level_runtime_imports.push(ImportRef {
+                    module: None,
+                    names,
+                    level: 0,
+                    is_local: false,
+                    is_whole_module: true,
+                    is_wildcard: false,
+                    is_cache_reset_only: false,
+                    in_fixture_scope_filtered: false,
+                    enclosing_symbol: None,
+                });
+            }
+            Stmt::ImportFrom(imp) => {
+                let level = imp.level.map(|l| l.to_usize()).unwrap_or(0);
+                if level == 0 && imp.module.as_deref() == Some("__future__") {
+                    for alias in &imp.names {
+                        if alias.name.as_str() == "annotations" {
+                            has_future_annotations = true;
+                        }
+                        if alias.name.as_str() == "*" {
+                            collection_ok = false;
+                            import_ok = false;
+                            continue;
+                        }
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| alias.name.to_string());
+                        if is_forbidden_collection_binding(&bound, config, None) {
+                            collection_ok = false;
+                        }
+                        if matches!(bound.as_str(), "__getattr__" | "__dir__") {
+                            defines_module_getattr = true;
+                            collection_ok = false;
+                            import_ok = false;
+                        } else if bound == "__path__" {
+                            collection_ok = false;
+                            import_ok = false;
+                        }
+                        top_level_runtime_bound_names.insert(bound);
+                    }
+                    continue;
+                }
+                let is_wildcard = imp.names.iter().any(|a| a.name.as_str() == "*");
+                if is_wildcard {
+                    collection_ok = false;
+                    import_ok = false;
+                }
+                let mut names = Vec::with_capacity(imp.names.len());
+                for alias in &imp.names {
+                    names.push(alias.name.to_string());
+                    if alias.name.as_str() == "*" {
+                        continue;
+                    }
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| alias.name.to_string());
+                    let allowed_base_cls = level == 0
+                        && imp
+                            .module
+                            .as_deref()
+                            .is_some_and(|m| is_verified_test_case_origin(m, alias.name.as_str()));
+                    if is_forbidden_collection_binding(
+                        &bound,
+                        config,
+                        allowed_base_cls.then_some(bound.as_str()),
+                    ) {
+                        collection_ok = false;
+                    }
+                    if matches!(bound.as_str(), "__getattr__" | "__dir__") {
+                        defines_module_getattr = true;
+                        collection_ok = false;
+                        import_ok = false;
+                    } else if bound == "__path__" {
+                        collection_ok = false;
+                        import_ok = false;
+                    }
+                    top_level_runtime_bound_names.insert(bound);
+                }
+                top_level_runtime_imports.push(ImportRef {
+                    module: imp.module.as_ref().map(|m| m.to_string()),
+                    names,
+                    level,
+                    is_local: false,
+                    is_whole_module: false,
+                    is_wildcard,
+                    is_cache_reset_only: false,
+                    in_fixture_scope_filtered: false,
+                    enclosing_symbol: None,
+                });
+            }
+            Stmt::If(if_stmt) => {
+                if !if_stmt.orelse.is_empty()
+                    || (!is_verified_type_checking_guard(&if_stmt.test, &prov)
+                        && !is_verified_dunder_main_guard(&if_stmt.test, &prov))
+                {
+                    collection_ok = false;
+                    import_ok = false;
+                }
+            }
+            Stmt::Assign(a) => {
+                let all_simple_names = a.targets.iter().all(|t| matches!(t, Expr::Name(_)));
+                if !all_simple_names {
+                    collection_ok = false;
+                    import_ok = false;
+                }
+                for tgt in &a.targets {
+                    if let Expr::Name(n) = tgt {
+                        let name = n.id.as_str();
+                        top_level_runtime_bound_names.insert(name.to_owned());
+                        if matches!(name, "__getattr__" | "__dir__") {
+                            defines_module_getattr = true;
+                            collection_ok = false;
+                            import_ok = false;
+                        } else if name == "__path__" {
+                            collection_ok = false;
+                            import_ok = false;
+                        } else if (name.starts_with("pytest_") && name != "pytestmark")
+                            || name == "load_tests"
+                            || config.matches_test_function(name)
+                            || config.matches_test_class(name)
+                        {
+                            collection_ok = false;
+                        }
+                    }
+                }
+                let is_pytestmark = a.targets.len() == 1
+                    && matches!(a.targets.first(), Some(Expr::Name(n)) if n.id.as_str() == "pytestmark");
+                if is_pytestmark {
+                    if !is_pure_pytestmark_value(&a.value, &prov, None) {
+                        collection_ok = false;
+                        import_ok = false;
+                    }
+                } else {
+                    if !is_pure_const_expr(&a.value, &prov, None, false) {
+                        collection_ok = false;
+                    }
+                    if !is_pure_const_expr(&a.value, &prov, None, true) {
+                        import_ok = false;
+                    }
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if let Expr::Name(n) = a.target.as_ref() {
+                    let name = n.id.as_str();
+                    if a.value.is_some() {
+                        top_level_runtime_bound_names.insert(name.to_owned());
+                        if matches!(name, "__getattr__" | "__dir__") {
+                            defines_module_getattr = true;
+                            collection_ok = false;
+                            import_ok = false;
+                        } else if name == "__path__" {
+                            collection_ok = false;
+                            import_ok = false;
+                        } else if (name.starts_with("pytest_") && name != "pytestmark")
+                            || name == "load_tests"
+                            || config.matches_test_function(name)
+                            || config.matches_test_class(name)
+                        {
+                            collection_ok = false;
+                        }
+                    }
+                    if !is_safe_annotation_expr(&a.annotation, has_future_annotations, &prov, None)
+                    {
+                        collection_ok = false;
+                        import_ok = false;
+                    }
+                    if let Some(ref val) = a.value {
+                        if name == "pytestmark" {
+                            if !is_pure_pytestmark_value(val, &prov, None) {
+                                collection_ok = false;
+                                import_ok = false;
+                            }
+                        } else {
+                            if !is_pure_const_expr(val, &prov, None, false) {
+                                collection_ok = false;
+                            }
+                            if !is_pure_const_expr(val, &prov, None, true) {
+                                import_ok = false;
+                            }
+                        }
+                    }
+                } else {
+                    collection_ok = false;
+                    import_ok = false;
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                let name = f.name.as_str();
+                top_level_runtime_bound_names.insert(name.to_owned());
+                let (c_ok, i_ok, is_getattr) = validate_func_header(
+                    name,
+                    &f.args,
+                    &f.decorator_list,
+                    f.returns.as_deref(),
+                    &f.type_params,
+                    has_future_annotations,
+                    &prov,
+                    None,
+                );
+                defines_module_getattr |= is_getattr;
+                collection_ok &= c_ok;
+                import_ok &= i_ok;
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                let name = f.name.as_str();
+                top_level_runtime_bound_names.insert(name.to_owned());
+                let (c_ok, i_ok, is_getattr) = validate_func_header(
+                    name,
+                    &f.args,
+                    &f.decorator_list,
+                    f.returns.as_deref(),
+                    &f.type_params,
+                    has_future_annotations,
+                    &prov,
+                    None,
+                );
+                defines_module_getattr |= is_getattr;
+                collection_ok &= c_ok;
+                import_ok &= i_ok;
+            }
+            Stmt::ClassDef(c) => {
+                let name = c.name.as_str();
+                top_level_runtime_bound_names.insert(name.to_owned());
+                let (c_ok, i_ok) = validate_class_def(c, has_future_annotations, &prov, config);
+                collection_ok &= c_ok;
+                import_ok &= i_ok;
+            }
+            _ => {
+                collection_ok = false;
+                import_ok = false;
+            }
+        }
+    }
+
+    PureStaticSurface {
+        has_pure_static_collection_surface: collection_ok,
+        has_pure_static_import_surface: import_ok,
+        defines_module_getattr,
+        top_level_runtime_imports,
+        top_level_runtime_bound_names,
+    }
+}
+
+fn is_forbidden_collection_binding(
+    bound: &str,
+    config: &PyrnConfig,
+    allowed_base_class: Option<&str>,
+) -> bool {
+    if (bound.starts_with("pytest_") && bound != "pytestmark")
+        || matches!(bound, "load_tests" | "__getattr__" | "__dir__")
+    {
+        return true;
+    }
+    if config.matches_test_function(bound) {
+        return true;
+    }
+    if config.matches_test_class(bound) && allowed_base_class != Some(bound) {
+        return true;
+    }
+    false
+}
+
+fn is_verified_test_case_origin(module: &str, orig_name: &str) -> bool {
+    (matches!(module, "unittest" | "unittest.case") && orig_name == "TestCase")
+        || (matches!(module, "django.test" | "django.test.testcases")
+            && matches!(
+                orig_name,
+                "TestCase" | "SimpleTestCase" | "TransactionTestCase" | "LiveServerTestCase"
+            ))
+}
+
+fn is_verified_type_checking_guard(test: &Expr, prov: &TopLevelProvenance) -> bool {
+    match test {
+        Expr::Name(n) => prov.is_from_origin(
+            n.id.as_str(),
+            &["typing", "typing_extensions"],
+            "TYPE_CHECKING",
+            None,
+        ),
+        Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING" => {
+            if let Expr::Name(n) = a.value.as_ref() {
+                prov.is_module_origin(n.id.as_str(), "typing", None)
+                    || prov.is_module_origin(n.id.as_str(), "typing_extensions", None)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_verified_dunder_main_guard(test: &Expr, prov: &TopLevelProvenance) -> bool {
+    if !prov.is_unshadowed_builtin("__name__", None) {
+        return false;
+    }
+    let Expr::Compare(cmp) = test else {
+        return false;
+    };
+    if cmp.ops.len() != 1 || cmp.comparators.len() != 1 || !matches!(cmp.ops[0], ast::CmpOp::Eq) {
+        return false;
+    }
+    let is_name_dunder = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
+    let is_main_lit = |e: &Expr| matches!(e, Expr::Constant(c) if matches!(&c.value, Constant::Str(s) if s == "__main__"));
+    (is_name_dunder(&cmp.left) && is_main_lit(&cmp.comparators[0]))
+        || (is_main_lit(&cmp.left) && is_name_dunder(&cmp.comparators[0]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_func_header(
+    name: &str,
+    args: &Arguments,
+    decorators: &[Expr],
+    returns: Option<&Expr>,
+    type_params: &[ast::TypeParam],
+    has_future_annotations: bool,
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+) -> (bool, bool, bool) {
+    let is_getattr = class_bounds.is_none() && matches!(name, "__getattr__" | "__dir__");
+    if !type_params.is_empty() {
+        return (false, false, is_getattr);
+    }
+    if name.starts_with("pytest_") || matches!(name, "pytestmark" | "load_tests" | "__path__") {
+        return (false, false, is_getattr);
+    }
+    if class_bounds.is_some() && is_forbidden_class_hook(name, false, false) {
+        return (false, false, is_getattr);
+    }
+
+    // Parameter defaults evaluate at `def` time -> MUST be pure constants.
+    for arg in args
+        .posonlyargs
+        .iter()
+        .chain(args.args.iter())
+        .chain(args.kwonlyargs.iter())
+    {
+        if let Some(ref def_expr) = arg.default
+            && !is_pure_const_expr(def_expr, prov, class_bounds, false)
+        {
+            return (false, false, is_getattr);
+        }
+        if let Some(ref ann) = arg.def.annotation
+            && !is_safe_annotation_expr(ann, has_future_annotations, prov, class_bounds)
+        {
+            return (false, false, is_getattr);
+        }
+    }
+    if let Some(ref vararg) = args.vararg
+        && let Some(ref ann) = vararg.annotation
+        && !is_safe_annotation_expr(ann, has_future_annotations, prov, class_bounds)
+    {
+        return (false, false, is_getattr);
+    }
+    if let Some(ref kwarg) = args.kwarg
+        && let Some(ref ann) = kwarg.annotation
+        && !is_safe_annotation_expr(ann, has_future_annotations, prov, class_bounds)
+    {
+        return (false, false, is_getattr);
+    }
+    if let Some(ret) = returns
+        && !is_safe_annotation_expr(ret, has_future_annotations, prov, class_bounds)
+    {
+        return (false, false, is_getattr);
+    }
+
+    if is_getattr {
+        // PEP 562 module `__getattr__`/`__dir__`: never pure for a test collection module,
+        // allowed for an imported module only when undecorated (and gated at import sites).
+        return (false, decorators.is_empty(), true);
+    }
+
+    let c_ok = decorators
+        .iter()
+        .all(|d| is_safe_collection_func_decorator(d, prov, class_bounds));
+    let i_ok = decorators
+        .iter()
+        .all(|d| is_safe_import_func_decorator(d, prov, class_bounds));
+    (c_ok, i_ok, false)
+}
+
+fn validate_class_def(
+    c: &ast::StmtClassDef,
+    has_future_annotations: bool,
+    prov: &TopLevelProvenance,
+    config: &PyrnConfig,
+) -> (bool, bool) {
+    if !c.type_params.is_empty()
+        || !c.keywords.is_empty()
+        || c.name.as_str().starts_with("pytest_")
+        || matches!(
+            c.name.as_str(),
+            "pytestmark" | "load_tests" | "__getattr__" | "__dir__" | "__path__"
+        )
+    {
+        return (false, false);
+    }
+    let has_test_case_base = c.bases.iter().any(|b| {
+        prov.resolve_verified_qualname(b, None)
+            .is_some_and(|(m, o)| is_verified_test_case_origin(&m, &o))
+    });
+    let has_enum_base = c.bases.iter().any(|b| {
+        prov.resolve_verified_qualname(b, None)
+            .is_some_and(|(m, o)| {
+                m == "enum" && matches!(o.as_str(), "Enum" | "IntEnum" | "StrEnum")
+            })
+    });
+    let is_test_cls = config.matches_test_class(c.name.as_str()) || has_test_case_base;
+    let mut c_ok = c
+        .decorator_list
+        .iter()
+        .all(|d| is_safe_collection_class_decorator(d, prov, is_test_cls));
+    let mut i_ok = c
+        .decorator_list
+        .iter()
+        .all(|d| is_safe_import_class_decorator(d, prov));
+
+    for base in &c.bases {
+        let base_c = is_safe_class_base(base, prov, is_test_cls, false);
+        let base_i = is_safe_class_base(base, prov, is_test_cls, true);
+        c_ok &= base_c;
+        i_ok &= base_i;
+    }
+
+    // Collect all class-scope bound/deleted names first so forward/backward shadowing inside
+    // the class body (e.g. `staticmethod = evil`) is always rejected.
+    let mut class_bounds = BTreeSet::new();
+    for stmt in &c.body {
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                class_bounds.insert(f.name.to_string());
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                class_bounds.insert(f.name.to_string());
+            }
+            Stmt::ClassDef(inner) => {
+                class_bounds.insert(inner.name.to_string());
+            }
+            Stmt::Assign(a) => {
+                for t in &a.targets {
+                    collect_target_bound_names(t, &mut |n| {
+                        class_bounds.insert(n.to_owned());
+                    });
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                collect_target_bound_names(&a.target, &mut |n| {
+                    class_bounds.insert(n.to_owned());
+                });
+            }
+            Stmt::AugAssign(a) => {
+                collect_target_bound_names(&a.target, &mut |n| {
+                    class_bounds.insert(n.to_owned());
+                });
+            }
+            Stmt::Delete(d) => {
+                for t in &d.targets {
+                    collect_target_bound_names(t, &mut |n| {
+                        class_bounds.insert(n.to_owned());
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for stmt in &c.body {
+        match stmt {
+            Stmt::Pass(_) => {}
+            Stmt::Expr(e) => {
+                if !matches!(
+                    e.value.as_ref(),
+                    Expr::Constant(ct) if matches!(ct.value, Constant::Str(_))
+                ) {
+                    return (false, false);
+                }
+            }
+            Stmt::Assign(a) => {
+                if !a.targets.iter().all(|t| matches!(t, Expr::Name(_))) {
+                    return (false, false);
+                }
+                for t in &a.targets {
+                    if let Expr::Name(n) = t {
+                        if is_forbidden_class_hook(n.id.as_str(), is_test_cls, has_enum_base) {
+                            c_ok = false;
+                            i_ok = false;
+                        } else if is_test_cls && config.matches_test_function(n.id.as_str()) {
+                            c_ok = false;
+                        }
+                    }
+                }
+                let is_class_pytestmark = a.targets.len() == 1
+                    && matches!(a.targets.first(), Some(Expr::Name(n)) if n.id.as_str() == "pytestmark");
+                if is_class_pytestmark {
+                    if !is_pure_pytestmark_value(&a.value, prov, Some(&class_bounds)) {
+                        c_ok = false;
+                        i_ok = false;
+                    }
+                } else {
+                    if !is_pure_const_expr(&a.value, prov, Some(&class_bounds), false) {
+                        c_ok = false;
+                    }
+                    if !is_pure_const_expr(&a.value, prov, Some(&class_bounds), true) {
+                        i_ok = false;
+                    }
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                let Expr::Name(n) = a.target.as_ref() else {
+                    return (false, false);
+                };
+                if a.value.is_some() {
+                    if is_forbidden_class_hook(n.id.as_str(), is_test_cls, has_enum_base) {
+                        c_ok = false;
+                        i_ok = false;
+                    } else if is_test_cls && config.matches_test_function(n.id.as_str()) {
+                        c_ok = false;
+                    }
+                }
+                if !is_safe_annotation_expr(
+                    &a.annotation,
+                    has_future_annotations,
+                    prov,
+                    Some(&class_bounds),
+                ) {
+                    return (false, false);
+                }
+                if let Some(ref val) = a.value {
+                    if n.id.as_str() == "pytestmark" {
+                        if !is_pure_pytestmark_value(val, prov, Some(&class_bounds)) {
+                            c_ok = false;
+                            i_ok = false;
+                        }
+                    } else {
+                        if !is_pure_const_expr(val, prov, Some(&class_bounds), false) {
+                            c_ok = false;
+                        }
+                        if !is_pure_const_expr(val, prov, Some(&class_bounds), true) {
+                            i_ok = false;
+                        }
+                    }
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                if is_forbidden_class_hook(f.name.as_str(), is_test_cls, has_enum_base) {
+                    return (false, false);
+                }
+                let (fc, fi, _) = validate_func_header(
+                    f.name.as_str(),
+                    &f.args,
+                    &f.decorator_list,
+                    f.returns.as_deref(),
+                    &f.type_params,
+                    has_future_annotations,
+                    prov,
+                    Some(&class_bounds),
+                );
+                c_ok &= fc;
+                i_ok &= fi;
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                if is_forbidden_class_hook(f.name.as_str(), is_test_cls, has_enum_base) {
+                    return (false, false);
+                }
+                let (fc, fi, _) = validate_func_header(
+                    f.name.as_str(),
+                    &f.args,
+                    &f.decorator_list,
+                    f.returns.as_deref(),
+                    &f.type_params,
+                    has_future_annotations,
+                    prov,
+                    Some(&class_bounds),
+                );
+                c_ok &= fc;
+                i_ok &= fi;
+            }
+            _ => return (false, false),
+        }
+    }
+
+    (c_ok, i_ok)
+}
+
+fn is_forbidden_class_hook(name: &str, is_test_cls: bool, has_enum_base: bool) -> bool {
+    if name.starts_with("pytest_")
+        || matches!(
+            name,
+            "load_tests"
+                | "__init_subclass__"
+                | "__set_name__"
+                | "__prepare__"
+                | "__class_getitem__"
+                | "__getattr__"
+                | "__dir__"
+                | "__getattribute__"
+                | "__del__"
+        )
+    {
+        return true;
+    }
+    if is_test_cls && name.starts_with("__") && name.ends_with("__") {
+        // Pytest instantiates `TestCase` and `Test*` classes during collection (calling
+        // `__new__`/`__init__`, inserting the instance into `_holderobjseen` via `__hash__`/`__eq__`,
+        // and inspecting attributes/repr), so reject all dunder overrides on test classes.
+        return true;
+    }
+    if has_enum_base
+        && (matches!(
+            name,
+            "_generate_next_value_" | "_missing_" | "_ignore_" | "_order_"
+        ) || (name.starts_with("__") && name.ends_with("__")))
+    {
+        // `EnumType.__new__` executes member constructors (`__new__`/`__init__`) and hooks at class
+        // creation time.
+        return true;
+    }
+    false
+}
+
+fn is_safe_class_base(
+    base: &Expr,
+    prov: &TopLevelProvenance,
+    is_test_cls: bool,
+    import_mode: bool,
+) -> bool {
+    if let Expr::Name(n) = base {
+        let id = n.id.as_str();
+        if id == "object" && prov.is_unshadowed_builtin("object", None) {
+            return true;
+        }
+        if !is_test_cls
+            && matches!(
+                id,
+                "Exception"
+                    | "RuntimeError"
+                    | "ValueError"
+                    | "TypeError"
+                    | "KeyError"
+                    | "LookupError"
+                    | "OSError"
+                    | "AttributeError"
+                    | "AssertionError"
+            )
+            && prov.is_unshadowed_builtin(id, None)
+        {
+            return true;
+        }
+    }
+    let Some((module, orig)) = prov.resolve_verified_qualname(base, None) else {
+        return false;
+    };
+    if is_verified_test_case_origin(&module, &orig) {
+        return true;
+    }
+    if !is_test_cls || import_mode {
+        if module == "abc" && orig == "ABC" {
+            return true;
+        }
+        if module == "enum" && matches!(orig.as_str(), "Enum" | "IntEnum" | "StrEnum") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pure_pytestmark_value(
+    expr: &Expr,
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+) -> bool {
+    if is_pure_pytest_mark_expr(expr, prov, class_bounds) {
+        return true;
+    }
+    match expr {
+        Expr::List(l) => {
+            !l.elts.is_empty()
+                && l.elts
+                    .iter()
+                    .all(|e| is_pure_pytest_mark_expr(e, prov, class_bounds))
+        }
+        Expr::Tuple(t) => {
+            !t.elts.is_empty()
+                && t.elts
+                    .iter()
+                    .all(|e| is_pure_pytest_mark_expr(e, prov, class_bounds))
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_pytest_mark_expr(
+    expr: &Expr,
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+) -> bool {
+    match expr {
+        Expr::Attribute(a) => {
+            matches!(
+                prov.resolve_verified_qualname(&Expr::Attribute(a.clone()), class_bounds),
+                Some((m, attr)) if m == "pytest.mark" && !attr.starts_with("__")
+            )
+        }
+        Expr::Call(call) => {
+            let Some((m, attr)) = prov.resolve_verified_qualname(&call.func, class_bounds) else {
+                return false;
+            };
+            if m != "pytest.mark" || attr.starts_with("__") {
+                return false;
+            }
+            if attr == "skipif" {
+                // Pytest evaluates string conditions in `skipif(*conditions, ...)` via `eval()`.
+                if !call
+                    .args
+                    .iter()
+                    .all(|a| matches!(a, Expr::Constant(c) if matches!(c.value, Constant::Bool(_))))
+                {
+                    return false;
+                }
+                if call.keywords.iter().any(|kw| {
+                    kw.arg.as_deref() == Some("condition")
+                        && !matches!(
+                            &kw.value,
+                            Expr::Constant(c) if matches!(c.value, Constant::Bool(_))
+                        )
+                }) {
+                    return false;
+                }
+            } else if attr == "xfail" {
+                // Pytest evaluates string conditions in `xfail(condition=..., ...)` via `eval()`.
+                if let Some(first) = call.args.first()
+                    && !matches!(first, Expr::Constant(c) if matches!(c.value, Constant::Bool(_)))
+                {
+                    return false;
+                }
+                if call.keywords.iter().any(|kw| {
+                    kw.arg.as_deref() == Some("condition")
+                        && !matches!(
+                            &kw.value,
+                            Expr::Constant(c) if matches!(c.value, Constant::Bool(_))
+                        )
+                }) {
+                    return false;
+                }
+            }
+            call_args_are_pure_const(call, prov, class_bounds, false)
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_collection_func_decorator(
+    dec: &Expr,
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+) -> bool {
+    if is_pure_pytest_mark_expr(dec, prov, class_bounds) {
+        return true;
+    }
+    if class_bounds.is_some()
+        && let Expr::Name(n) = dec
+        && matches!(n.id.as_str(), "staticmethod" | "classmethod" | "property")
+        && prov.is_unshadowed_builtin(n.id.as_str(), class_bounds)
+    {
+        return true;
+    }
+    let (target, call_opt) = match dec {
+        Expr::Call(c) => (c.func.as_ref(), Some(c)),
+        other => (other, None),
+    };
+    let Some((module, orig)) = prov.resolve_verified_qualname(target, class_bounds) else {
+        return false;
+    };
+    let allowed = (module == "pytest" && orig == "fixture")
+        || (module == "unittest" && matches!(orig.as_str(), "skip" | "expectedFailure"));
+    if !allowed {
+        return false;
+    }
+    call_opt.is_none_or(|c| call_args_are_pure_const(c, prov, class_bounds, false))
+}
+
+fn is_safe_import_func_decorator(
+    dec: &Expr,
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+) -> bool {
+    if class_bounds.is_some()
+        && let Expr::Name(n) = dec
+        && matches!(n.id.as_str(), "staticmethod" | "classmethod" | "property")
+        && prov.is_unshadowed_builtin(n.id.as_str(), class_bounds)
+    {
+        return true;
+    }
+    let (target, call_opt) = match dec {
+        Expr::Call(c) => (c.func.as_ref(), Some(c)),
+        other => (other, None),
+    };
+    let Some((module, orig)) = prov.resolve_verified_qualname(target, class_bounds) else {
+        return false;
+    };
+    let allowed = (module == "functools" && matches!(orig.as_str(), "lru_cache" | "cache"))
+        || (module == "contextlib" && orig == "contextmanager");
+    if !allowed {
+        return false;
+    }
+    call_opt.is_none_or(|c| call_args_are_pure_const(c, prov, class_bounds, false))
+}
+
+fn is_safe_collection_class_decorator(
+    dec: &Expr,
+    prov: &TopLevelProvenance,
+    is_test_cls: bool,
+) -> bool {
+    if is_pure_pytest_mark_expr(dec, prov, None) {
+        return true;
+    }
+    let (target, call_opt) = match dec {
+        Expr::Call(c) => (c.func.as_ref(), Some(c)),
+        other => (other, None),
+    };
+    let Some((module, orig)) = prov.resolve_verified_qualname(target, None) else {
+        return false;
+    };
+    let allowed = (module == "unittest" && orig == "skip")
+        || (!is_test_cls && module == "dataclasses" && orig == "dataclass");
+    if !allowed {
+        return false;
+    }
+    call_opt.is_none_or(|c| call_args_are_pure_const(c, prov, None, false))
+}
+
+fn is_safe_import_class_decorator(dec: &Expr, prov: &TopLevelProvenance) -> bool {
+    let (target, call_opt) = match dec {
+        Expr::Call(c) => (c.func.as_ref(), Some(c)),
+        other => (other, None),
+    };
+    let Some((module, orig)) = prov.resolve_verified_qualname(target, None) else {
+        return false;
+    };
+    module == "dataclasses"
+        && orig == "dataclass"
+        && call_opt.is_none_or(|c| call_args_are_pure_const(c, prov, None, false))
+}
+
+fn is_safe_annotation_expr(
+    expr: &Expr,
+    has_future_annotations: bool,
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+) -> bool {
+    if has_future_annotations {
+        return true;
+    }
+    match expr {
+        Expr::Constant(c) => matches!(c.value, Constant::None | Constant::Str(_)),
+        Expr::Name(n) => {
+            matches!(
+                n.id.as_str(),
+                "int"
+                    | "str"
+                    | "bool"
+                    | "float"
+                    | "bytes"
+                    | "object"
+                    | "list"
+                    | "dict"
+                    | "set"
+                    | "tuple"
+            ) && prov.is_unshadowed_builtin(n.id.as_str(), class_bounds)
+        }
+        _ => false,
+    }
+}
+
+fn call_args_are_pure_const(
+    call: &ast::ExprCall,
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+    import_mode: bool,
+) -> bool {
+    for arg in &call.args {
+        if matches!(arg, Expr::Starred(_))
+            || !is_pure_const_expr(arg, prov, class_bounds, import_mode)
+        {
+            return false;
+        }
+    }
+    for kw in &call.keywords {
+        if kw.arg.is_none() || !is_pure_const_expr(&kw.value, prov, class_bounds, import_mode) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_pure_const_expr(
+    expr: &Expr,
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+    import_mode: bool,
+) -> bool {
+    match expr {
+        Expr::Constant(c) => matches!(
+            c.value,
+            Constant::None
+                | Constant::Bool(_)
+                | Constant::Int(_)
+                | Constant::Float(_)
+                | Constant::Str(_)
+                | Constant::Bytes(_)
+                | Constant::Ellipsis
+        ),
+        Expr::Tuple(t) => t.elts.iter().all(|e| {
+            !matches!(e, Expr::Starred(_)) && is_pure_const_expr(e, prov, class_bounds, import_mode)
+        }),
+        Expr::List(l) => l.elts.iter().all(|e| {
+            !matches!(e, Expr::Starred(_)) && is_pure_const_expr(e, prov, class_bounds, import_mode)
+        }),
+        Expr::Set(s) => s.elts.iter().all(|e| {
+            !matches!(e, Expr::Starred(_)) && is_pure_const_expr(e, prov, class_bounds, import_mode)
+        }),
+        Expr::Dict(d) => d.keys.iter().zip(d.values.iter()).all(|(k, v)| {
+            k.as_ref()
+                .is_some_and(|ke| is_pure_const_expr(ke, prov, class_bounds, import_mode))
+                && is_pure_const_expr(v, prov, class_bounds, import_mode)
+        }),
+        Expr::UnaryOp(u) => is_pure_const_expr(&u.operand, prov, class_bounds, import_mode),
+        Expr::BinOp(b) => {
+            matches!(
+                b.op,
+                Operator::Add
+                    | Operator::Sub
+                    | Operator::Mult
+                    | Operator::Div
+                    | Operator::FloorDiv
+                    | Operator::Mod
+                    | Operator::BitOr
+                    | Operator::BitAnd
+                    | Operator::BitXor
+                    | Operator::LShift
+                    | Operator::RShift
+            ) && is_pure_const_expr(&b.left, prov, class_bounds, import_mode)
+                && is_pure_const_expr(&b.right, prov, class_bounds, import_mode)
+        }
+        Expr::JoinedStr(j) => j.values.iter().all(|v| match v {
+            Expr::Constant(c) => matches!(c.value, Constant::Str(_)),
+            Expr::FormattedValue(fv) => {
+                fv.format_spec.is_none() && is_pure_scalar_const_expr(&fv.value)
+            }
+            _ => false,
+        }),
+        Expr::Call(call) => {
+            // Pure builtin container constructors (`frozenset({...})`, `tuple(...)`, etc.).
+            if let Expr::Name(n) = call.func.as_ref() {
+                let id = n.id.as_str();
+                if matches!(id, "frozenset" | "set" | "tuple" | "list" | "dict")
+                    && prov.is_unshadowed_builtin(id, class_bounds)
+                {
+                    return call_args_are_pure_const(call, prov, class_bounds, import_mode);
+                }
+                if import_mode
+                    && id == "object"
+                    && call.args.is_empty()
+                    && call.keywords.is_empty()
+                    && prov.is_unshadowed_builtin("object", class_bounds)
+                {
+                    return true;
+                }
+            }
+            if !import_mode {
+                return false;
+            }
+            let Some((module, orig)) = prov.resolve_verified_qualname(&call.func, class_bounds)
+            else {
+                return false;
+            };
+            if module == "re" && orig == "compile" {
+                return call_args_are_pure_const(call, prov, class_bounds, true);
+            }
+            if matches!(module.as_str(), "typing" | "typing_extensions")
+                && matches!(orig.as_str(), "TypeVar" | "ParamSpec" | "NewType")
+            {
+                return call_args_are_pure_const(call, prov, class_bounds, true);
+            }
+            false
+        }
+        Expr::Attribute(_) | Expr::Name(_) if import_mode => {
+            matches!(
+                prov.resolve_verified_qualname(expr, class_bounds),
+                Some((m, attr))
+                    if m == "re"
+                        && matches!(
+                            attr.as_str(),
+                            "IGNORECASE"
+                                | "MULTILINE"
+                                | "DOTALL"
+                                | "ASCII"
+                                | "VERBOSE"
+                                | "UNICODE"
+                                | "I"
+                                | "M"
+                                | "S"
+                                | "A"
+                                | "X"
+                                | "U"
+                        )
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_scalar_const_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Constant(c) => matches!(
+            c.value,
+            Constant::None
+                | Constant::Bool(_)
+                | Constant::Int(_)
+                | Constant::Float(_)
+                | Constant::Str(_)
+        ),
+        Expr::UnaryOp(u) => is_pure_scalar_const_expr(&u.operand),
+        Expr::BinOp(b) => {
+            matches!(
+                b.op,
+                Operator::Add
+                    | Operator::Sub
+                    | Operator::Mult
+                    | Operator::Div
+                    | Operator::FloorDiv
+                    | Operator::Mod
+                    | Operator::BitOr
+                    | Operator::BitAnd
+                    | Operator::BitXor
+                    | Operator::LShift
+                    | Operator::RShift
+            ) && is_pure_scalar_const_expr(&b.left)
+                && is_pure_scalar_const_expr(&b.right)
+        }
+        _ => false,
+    }
 }
