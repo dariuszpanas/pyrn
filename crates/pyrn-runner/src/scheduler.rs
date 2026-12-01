@@ -254,9 +254,37 @@ impl AffinityWorkQueue {
         exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
         priority_files: Option<&BTreeSet<String>>,
     ) -> (Self, usize, usize) {
+        Self::build_with_nodeid_filters_priority_and_empty_candidates(
+            files,
+            history,
+            workers,
+            shard_heavy,
+            nodeid_filters_by_file,
+            exclude_nodeids_by_file,
+            priority_files,
+            None,
+        )
+    }
+
+    /// Build LPT-ordered work units with optional `--ff` priority files and optional pure-static
+    /// likely-empty collection candidates batched separately ahead of normal units so cold workers
+    /// collect and certify empty files before executing tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_nodeid_filters_priority_and_empty_candidates(
+        files: &[DiscoveredFile],
+        history: &TimingHistory,
+        workers: usize,
+        shard_heavy: bool,
+        nodeid_filters_by_file: &BTreeMap<String, Vec<String>>,
+        exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+        priority_files: Option<&BTreeSet<String>>,
+        empty_candidates: Option<&BTreeSet<String>>,
+    ) -> (Self, usize, usize) {
         let mut hermetic_units = Vec::new();
         let mut sqlite_units = Vec::new();
         let mut serial_units = Vec::new();
+        let mut empty_herm_units = Vec::new();
+        let mut empty_sqlite_units = Vec::new();
 
         let mut next_id = 1usize;
 
@@ -277,6 +305,11 @@ impl AffinityWorkQueue {
                 .filter(|v| !v.is_empty())
                 .cloned();
             let is_priority = priority_files.is_some_and(|pf| pf.contains(&f.rel_path));
+            let is_empty_cand = !is_priority
+                && explicit.is_none()
+                && excluded.is_none()
+                && f.lane != ResourceLane::SerialExternal
+                && empty_candidates.is_some_and(|ec| ec.contains(&f.rel_path));
 
             let est_ms = estimate_file_ms(f, history);
 
@@ -329,6 +362,28 @@ impl AffinityWorkQueue {
                 continue;
             }
 
+            if is_empty_cand {
+                let unit = WorkUnit {
+                    unit_id: format!("u{next_id:04}"),
+                    lane: f.lane,
+                    paths: vec![f.rel_path.clone()],
+                    shard_index: 0,
+                    shard_total: 1,
+                    explicit_nodeids: None,
+                    exclude_nodeids: None,
+                    estimated_ms: est_ms,
+                    retry_attempt: 0,
+                    priority: true,
+                };
+                next_id += 1;
+                match f.lane {
+                    ResourceLane::Hermetic => empty_herm_units.push(unit),
+                    ResourceLane::SqliteDjango => empty_sqlite_units.push(unit),
+                    ResourceLane::SerialExternal => serial_units.push(unit),
+                }
+                continue;
+            }
+
             let shards = if shard_heavy
                 && workers >= 2
                 && f.lane != ResourceLane::SerialExternal
@@ -365,6 +420,11 @@ impl AffinityWorkQueue {
         // collection and fixture-manager setup overhead while preserving LPT load balance.
         hermetic_units = batch_small_units(hermetic_units, workers, &mut next_id);
         sqlite_units = batch_small_units(sqlite_units, workers, &mut next_id);
+        hermetic_units.extend(batch_empty_candidate_units(empty_herm_units, &mut next_id));
+        sqlite_units.extend(batch_empty_candidate_units(
+            empty_sqlite_units,
+            &mut next_id,
+        ));
 
         // Priority-first then LPT ordering: `--ff` failed files start first, followed by longest
         // estimated duration first so heavy-tail items start at t=0.
@@ -588,6 +648,54 @@ fn batch_small_units(units: Vec<WorkUnit>, workers: usize, next_id: &mut usize) 
     );
 
     kept
+}
+
+fn batch_empty_candidate_units(mut units: Vec<WorkUnit>, next_id: &mut usize) -> Vec<WorkUnit> {
+    const EMPTY_BATCH_MAX_FILES: usize = 12;
+    if units.len() <= 1 {
+        return units;
+    }
+    units.sort_by(|a, b| a.paths.cmp(&b.paths));
+    let mut out = Vec::new();
+    let mut cur_paths = Vec::new();
+    let mut cur_ms = 0.0f64;
+    let lane = units[0].lane;
+    for u in units {
+        if !cur_paths.is_empty() && cur_paths.len() >= EMPTY_BATCH_MAX_FILES {
+            out.push(WorkUnit {
+                unit_id: format!("u{:04}", *next_id),
+                lane,
+                paths: std::mem::take(&mut cur_paths),
+                shard_index: 0,
+                shard_total: 1,
+                explicit_nodeids: None,
+                exclude_nodeids: None,
+                estimated_ms: cur_ms,
+                retry_attempt: 0,
+                priority: true,
+            });
+            *next_id += 1;
+            cur_ms = 0.0;
+        }
+        cur_paths.extend(u.paths);
+        cur_ms += u.estimated_ms;
+    }
+    if !cur_paths.is_empty() {
+        out.push(WorkUnit {
+            unit_id: format!("u{:04}", *next_id),
+            lane,
+            paths: cur_paths,
+            shard_index: 0,
+            shard_total: 1,
+            explicit_nodeids: None,
+            exclude_nodeids: None,
+            estimated_ms: cur_ms,
+            retry_attempt: 0,
+            priority: true,
+        });
+        *next_id += 1;
+    }
+    out
 }
 
 fn compute_shard_count(

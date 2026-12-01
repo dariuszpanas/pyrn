@@ -19,9 +19,9 @@ use crate::isolation::{
 };
 use crate::progress::LiveProgress;
 use crate::protocol::{
-    ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, ExecVerdict, LastFailedNoFailures,
-    ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord, WorkerCommand,
-    WorkerEvent, WorkerStats,
+    ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile, ExecVerdict,
+    LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord,
+    WorkerCommand, WorkerEvent, WorkerStats,
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{
@@ -30,12 +30,12 @@ use crate::scheduler::{
 use anyhow::{Context, Result, anyhow};
 use pyrn_core::config::PyrnConfig;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -102,6 +102,11 @@ pub struct RunConfig {
     pub env_overrides: BTreeMap<String, String>,
     /// Optional explicit per-file nodeid allowlist (internal recovery/rerun use).
     pub explicit_nodeids_by_file: Option<BTreeMap<String, Vec<String>>>,
+    /// Optional set of repo-relative test files proven pure-static for empty-collection caching.
+    pub pure_static_collection_files: Option<BTreeSet<String>>,
+    /// Optional subset of pure-static files likely to collect 0 items under the active selector,
+    /// scheduled ahead of normal units so cold workers certify them before executing tests.
+    pub priority_empty_candidates: Option<BTreeSet<String>>,
 }
 
 impl RunConfig {
@@ -163,6 +168,8 @@ impl Default for RunConfig {
             extra_pytest_args: Vec::new(),
             env_overrides: BTreeMap::new(),
             explicit_nodeids_by_file: None,
+            pure_static_collection_files: None,
+            priority_empty_candidates: None,
         }
     }
 }
@@ -246,6 +253,8 @@ pub struct WorkerSpawnSpec {
     pub cov_omit: Vec<String>,
     pub cov_config: Option<PathBuf>,
     pub pure_autouse_guards: Vec<String>,
+    pub pure_collection_hooks: Vec<String>,
+    pub pure_static_collection_files: Vec<String>,
     pub tainted_markers: Vec<String>,
     pub tainted_fixtures: Vec<String>,
     pub extra_pytest_args: Vec<String>,
@@ -254,6 +263,22 @@ pub struct WorkerSpawnSpec {
     pub host: String,
     pub port: u16,
     pub auth_token: String,
+}
+
+fn should_default_pythonhashseed(overrides: &BTreeMap<String, String>) -> bool {
+    let override_val = overrides.iter().find_map(|(k, v)| {
+        #[cfg(windows)]
+        let matched = k.eq_ignore_ascii_case("PYTHONHASHSEED");
+        #[cfg(not(windows))]
+        let matched = k == "PYTHONHASHSEED";
+        matched.then_some(v.as_str())
+    });
+    match override_val {
+        Some(v) => v.trim().is_empty(),
+        None => std::env::var("PYTHONHASHSEED")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true),
+    }
 }
 
 /// Spawn a single isolated Python worker and wait for its authenticated `Hello` handshake.
@@ -285,6 +310,9 @@ pub async fn spawn_worker(
 
     for (k, v) in &spec.env_overrides {
         cmd.env(k, v);
+    }
+    if should_default_pythonhashseed(&spec.env_overrides) {
+        cmd.env("PYTHONHASHSEED", "0");
     }
     sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
 
@@ -333,6 +361,8 @@ fn build_worker_boot_json(
         "markers": spec.markers,
         "sqlite_template_path": spec.sqlite_template_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "pure_autouse_guards": spec.pure_autouse_guards,
+        "pure_collection_hooks": spec.pure_collection_hooks,
+        "pure_static_collection_files": spec.pure_static_collection_files,
         "tainted_markers": spec.tainted_markers,
         "tainted_fixtures": spec.tainted_fixtures,
         "cov_data_file": sandbox.cov_data_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -416,6 +446,9 @@ pub async fn spawn_worker_pool(
             .kill_on_drop(true);
         for (k, v) in &spec.env_overrides {
             cmd.env(k, v);
+        }
+        if should_default_pythonhashseed(&spec.env_overrides) {
+            cmd.env("PYTHONHASHSEED", "0");
         }
         sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
 
@@ -665,7 +698,7 @@ pub async fn execute_cold_run_with_exclusions(
     }
 
     let (queue, herm_units, sqlite_units) =
-        AffinityWorkQueue::build_with_nodeid_filters_and_priority(
+        AffinityWorkQueue::build_with_nodeid_filters_priority_and_empty_candidates(
             &files,
             &history,
             initial_budget.selected_workers,
@@ -673,6 +706,7 @@ pub async fn execute_cold_run_with_exclusions(
             &nodeid_filters_by_file,
             exclude_nodeids_by_file,
             priority_files.as_ref(),
+            cfg.priority_empty_candidates.as_ref(),
         );
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();
@@ -790,6 +824,12 @@ pub async fn execute_cold_run_with_exclusions(
         cov_omit: cfg.cov_omit.clone(),
         cov_config: resolved_cov_config.clone(),
         pure_autouse_guards: pyrn_cfg.pure_autouse_guards.clone(),
+        pure_collection_hooks: pyrn_cfg.pure_collection_hooks.clone(),
+        pure_static_collection_files: cfg
+            .pure_static_collection_files
+            .as_ref()
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default(),
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
@@ -928,6 +968,8 @@ pub async fn execute_on_pool(
     let shared_collected = Arc::new(Mutex::new(Vec::<String>::new()));
     let shared_traces = Arc::new(Mutex::new(Vec::<DynamicTestTrace>::new()));
     let shared_collect_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let shared_empty_files = Arc::new(Mutex::new(Vec::<EmptyCollectedFile>::new()));
+    let shared_dynamic_plugin = Arc::new(AtomicBool::new(false));
     let shared_deselected = Arc::new(AtomicUsize::new(0));
     let shared_failures = Arc::new(AtomicUsize::new(0));
     let next_recovery_id = Arc::new(AtomicUsize::new(1));
@@ -959,6 +1001,8 @@ pub async fn execute_on_pool(
         let collected_store = Arc::clone(&shared_collected);
         let trace_store = Arc::clone(&shared_traces);
         let col_errs = Arc::clone(&shared_collect_errors);
+        let empty_files_store = Arc::clone(&shared_empty_files);
+        let dyn_plugin_flag = Arc::clone(&shared_dynamic_plugin);
         let desel = Arc::clone(&shared_deselected);
         let fail_cnt = Arc::clone(&shared_failures);
         let rec_seq = Arc::clone(&next_recovery_id);
@@ -1010,6 +1054,8 @@ pub async fn execute_on_pool(
                 collected_store,
                 trace_store,
                 col_errs,
+                empty_files_store,
+                dyn_plugin_flag,
                 desel,
                 fail_cnt,
                 effective_maxfail,
@@ -1263,6 +1309,24 @@ pub async fn execute_on_pool(
         all_results.len()
     };
 
+    let collected_empty_raw = {
+        let mut g = shared_empty_files.lock().await;
+        std::mem::take(&mut *g)
+    };
+    let mut empty_by_path: BTreeMap<String, EmptyCollectedFile> = BTreeMap::new();
+    for ecf in collected_empty_raw {
+        empty_by_path
+            .entry(ecf.file_path.clone())
+            .and_modify(|existing| {
+                existing.deselected = existing.deselected.max(ecf.deselected);
+                existing.clean_unexecuted_worker =
+                    existing.clean_unexecuted_worker && ecf.clean_unexecuted_worker;
+            })
+            .or_insert(ecf);
+    }
+    let empty_collected_files: Vec<EmptyCollectedFile> = empty_by_path.into_values().collect();
+    let dynamic_plugin_registered = shared_dynamic_plugin.load(Ordering::Acquire);
+
     let report = RunReport {
         mode: mode.to_owned(),
         role: cfg.role,
@@ -1311,6 +1375,9 @@ pub async fn execute_on_pool(
         traces: all_traces,
         daemon_runtime_env_fp: None,
         daemon_startup_env: None,
+        empty_collected_files,
+        empty_collection_cached: 0,
+        dynamic_plugin_registered,
     };
 
     Ok((report, surviving_workers))
@@ -1349,6 +1416,8 @@ async fn run_worker_loop(
     collected_store: Arc<Mutex<Vec<String>>>,
     traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     collect_errors: Arc<Mutex<Vec<String>>>,
+    empty_files_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
+    dynamic_plugin_flag: Arc<AtomicBool>,
     deselected_counter: Arc<AtomicUsize>,
     failure_count: Arc<AtomicUsize>,
     maxfail: Option<usize>,
@@ -1477,10 +1546,18 @@ async fn run_worker_loop(
                         nodeids,
                         deselected,
                         collect_ms,
+                        empty_files,
+                        dynamic_plugin_registered,
                         ..
                     } => {
                         stats.collect_ms += collect_ms;
                         deselected_counter.fetch_add(deselected, Ordering::Relaxed);
+                        if dynamic_plugin_registered {
+                            dynamic_plugin_flag.store(true, Ordering::Release);
+                        }
+                        if !empty_files.is_empty() {
+                            empty_files_store.lock().await.extend(empty_files);
+                        }
                         progress.on_unit_collected(nodeids.len());
                         if collect_only && !nodeids.is_empty() {
                             collected_store.lock().await.extend(nodeids.iter().cloned());
@@ -1488,9 +1565,15 @@ async fn run_worker_loop(
                         collected_nodeids = nodeids;
                     }
                     WorkerEvent::UnitCollectError {
-                        collect_ms, error, ..
+                        collect_ms,
+                        error,
+                        dynamic_plugin_registered,
+                        ..
                     } => {
                         stats.collect_ms += collect_ms;
+                        if dynamic_plugin_registered {
+                            dynamic_plugin_flag.store(true, Ordering::Release);
+                        }
                         collect_errors
                             .lock()
                             .await
@@ -1560,8 +1643,12 @@ async fn run_worker_loop(
                         db_setup_ms,
                         db_template_hit,
                         db_template_hits,
+                        dynamic_plugin_registered,
                         ..
                     } => {
+                        if dynamic_plugin_registered {
+                            dynamic_plugin_flag.store(true, Ordering::Release);
+                        }
                         for p in &unit.paths {
                             worker.warm_files.insert(p.clone());
                         }
@@ -2030,6 +2117,9 @@ pub fn empty_report(
         traces: Vec::new(),
         daemon_runtime_env_fp: None,
         daemon_startup_env: None,
+        empty_collected_files: Vec::new(),
+        empty_collection_cached: 0,
+        dynamic_plugin_registered: false,
     }
 }
 

@@ -56,10 +56,10 @@ pub use progress::{
 };
 pub use protocol::{
     CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
-    DaemonRequest, DaemonResponse, DynamicTestTrace, DynamicTraceFile, ExecVerdict,
-    IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES,
-    ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord,
-    WorkerCommand, WorkerEvent, WorkerStats,
+    DaemonRequest, DaemonResponse, DynamicTestTrace, DynamicTraceFile, EmptyCollectedFile,
+    ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES,
+    MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome,
+    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
@@ -78,14 +78,14 @@ pub use supervisor::{
 };
 
 use anyhow::{Context, Result, bail};
-use pyrn_core::cache::{CachedTestEntry, CasTestCache};
+use pyrn_core::cache::{CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
 use pyrn_core::git_replay::git_changed_specs_against_base;
-use pyrn_core::graph::{ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
-use pyrn_core::key::TestCacheKeyRecord;
+use pyrn_core::graph::{ChangedFileSpec, DependencyGraph, EdgeKind, GraphConfig, ImpactResult};
+use pyrn_core::key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -451,6 +451,48 @@ pub async fn execute_unified_run_with_env(
             run_cfg.keyword.as_deref(),
         )
     });
+    let collection_env_fp_opt = cas_env_fp_opt.as_deref().and_then(|cas_env_fp| {
+        if run_cfg.collect_only || run_cfg.last_failed {
+            return None;
+        }
+        compute_collection_env_fingerprint(
+            &project_root,
+            &tree,
+            &graph,
+            &pyrn_cfg,
+            cas_env_fp,
+            run_cfg.config_file.as_deref(),
+            &run_cfg.extra_pytest_args,
+            &env_map,
+            &selected_files,
+        )
+    });
+
+    let has_per_file_selector = |file: &str| -> bool {
+        resolved_targets
+            .explicit_nodeids_by_file
+            .get(file)
+            .is_some_and(|v| !v.is_empty())
+            || run_cfg
+                .explicit_nodeids_by_file
+                .as_ref()
+                .and_then(|m| m.get(file))
+                .is_some_and(|v| !v.is_empty())
+    };
+
+    let file_collection_keys: BTreeMap<String, FileCollectionKeyRecord> =
+        if collection_env_fp_opt.is_some() {
+            selected_files
+                .iter()
+                .map(|file| {
+                    let rec =
+                        graph.compute_file_collection_key_for_path(file, &env_map, effective_tier);
+                    (file.clone(), rec)
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
 
     // 3. Look up verified passing (`outcome == "passed"`) non-tainted cache hits and build a
     //    STRICT NEGATIVE SKIP-LIST (`exclude_by_file`) rather than a positive allowlist.
@@ -534,6 +576,47 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
+    // 3b. Look up verified file-level empty-collection hits (`collection_empty_cache`) for
+    //     pure-static files without per-file nodeid selectors or passing `test_cache` hits.
+    let mut empty_cached_by_file: BTreeMap<String, usize> = BTreeMap::new();
+    if let (Some(cas), Some(coll_env_fp)) = (cas_opt.as_mut(), collection_env_fp_opt.as_deref())
+        && !bypass_cas_reads
+        && !run_cfg.collect_only
+        && !run_cfg.last_failed
+    {
+        let mut lookup_keys: Vec<String> = Vec::new();
+        let mut key_to_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (file, rec) in &file_collection_keys {
+            if !rec.pure_static_collection_surface
+                || has_per_file_selector(file)
+                || static_cached_by_file.get(file).copied().unwrap_or(0) > 0
+            {
+                continue;
+            }
+            lookup_keys.push(rec.cache_key.clone());
+            key_to_files
+                .entry(rec.cache_key.clone())
+                .or_default()
+                .push(file.clone());
+        }
+        if !lookup_keys.is_empty() {
+            let empty_hits = cas.lookup_empty_collection_hits(
+                run_cfg.role,
+                &graph.project_fingerprint,
+                coll_env_fp,
+                &lookup_keys,
+                true,
+            )?;
+            for (k, entry) in empty_hits {
+                if let Some(files) = key_to_files.get(&k) {
+                    for f in files {
+                        empty_cached_by_file.insert(f.clone(), entry.deselected_count);
+                    }
+                }
+            }
+        }
+    }
+
     // Build dynamic base-nodeid inventory per file from persisted traces so mixed files with
     // inherited/generated items NEVER get skipped as "100% cached" on Run 2!
     let mut dynamic_bases_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -547,12 +630,15 @@ pub async fn execute_unified_run_with_env(
 
     // Decide which selected files STILL need pytest execution:
     // A file may only be skipped completely if:
-    //   (a) `--cache` is enabled, AND
-    //   (b) it has >= 1 static AST test node AND 100% of its static AST test nodes hit CAS, AND
-    //   (c) its source has no custom subclassed `Test*` classes or dynamic test generators, AND
-    //   (d) every dynamically observed base nodeid for this file (from prior runs) is in CAS hits!
+    //   (1) it has a verified `collection_empty_cache` hit (pure-static collection surface), OR
+    //   (2) `--cache` is enabled, AND it has >= 1 static AST test node AND 100% of its static AST
+    //       test nodes hit CAS, AND its source has no custom subclassed `Test*` classes or dynamic
+    //       test generators, AND every dynamically observed base nodeid for this file is in CAS hits!
     let mut files_to_run: Vec<String> = Vec::new();
     for file in &selected_files {
+        if empty_cached_by_file.contains_key(file) {
+            continue;
+        }
         let static_total = static_total_by_file.get(file).copied().unwrap_or(0);
         let static_cached = static_cached_by_file.get(file).copied().unwrap_or(0);
         let all_static_cached = opts.cache
@@ -607,6 +693,8 @@ pub async fn execute_unified_run_with_env(
     }
 
     let cached_count = cached_records.len();
+    let empty_cached_count = empty_cached_by_file.len();
+    let empty_cached_deselected: usize = empty_cached_by_file.values().sum();
 
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
@@ -628,6 +716,8 @@ pub async fn execute_unified_run_with_env(
         rep.tests_selected = tests_selected;
         rep.tests_cached = cached_count;
         rep.tests_tainted = tests_tainted;
+        rep.deselected = empty_cached_deselected;
+        rep.empty_collection_cached = empty_cached_count;
         rep.tia_parse_ms = tia_parse_ms;
         rep.tia_graph_ms = tia_graph_ms;
         rep.results = cached_records;
@@ -645,6 +735,38 @@ pub async fn execute_unified_run_with_env(
                 exec_cfg.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
             }
             exec_cfg.env_overrides = combined_overrides.clone();
+            if collection_env_fp_opt.is_some() {
+                let pure_set: BTreeSet<String> = files_to_run
+                    .iter()
+                    .filter(|f| {
+                        !has_per_file_selector(f)
+                            && file_collection_keys
+                                .get(*f)
+                                .is_some_and(|r| r.pure_static_collection_surface)
+                    })
+                    .cloned()
+                    .collect();
+                if !pure_set.is_empty() {
+                    if !run_cfg.failed_first {
+                        let empty_cands: BTreeSet<String> = pure_set
+                            .iter()
+                            .filter(|f| {
+                                likely_empty_under_selector(
+                                    &graph,
+                                    f,
+                                    run_cfg.markers.as_deref(),
+                                    run_cfg.keyword.as_deref(),
+                                )
+                            })
+                            .cloned()
+                            .collect();
+                        if !empty_cands.is_empty() {
+                            exec_cfg.priority_empty_candidates = Some(empty_cands);
+                        }
+                    }
+                    exec_cfg.pure_static_collection_files = Some(pure_set);
+                }
+            }
         }
         exec_cfg.targets = files_to_run
             .iter()
@@ -669,7 +791,7 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.trace = true;
         }
         let emit_ndjson_after = exec_cfg.ndjson;
-        if cached_count > 0 {
+        if cached_count > 0 || empty_cached_count > 0 {
             exec_cfg.ndjson = false;
         }
 
@@ -680,23 +802,77 @@ pub async fn execute_unified_run_with_env(
             execute_cold_run_with_exclusions(&exec_cfg, exclude_arg).await?
         };
 
-        rep.tia_parse_ms = tia_parse_ms;
-        rep.tia_graph_ms = tia_graph_ms;
-        rep.tests_selected = tests_selected.max(rep.total_collected + cached_count);
-        rep.tests_cached = cached_count;
-        rep.tests_tainted = tests_tainted;
-        rep.tier = effective_tier;
+        // Fail-closed dynamic-plugin fallback: if any worker observed a dynamic non-conftest
+        // plugin registration during collection while CAS or empty-collection hits skipped or
+        // excluded tests, re-run all selected files cleanly without cache exclusions and merge
+        // preserving Pass 1 failures.
+        if rep.dynamic_plugin_registered && (cached_count > 0 || empty_cached_count > 0) {
+            let mut fallback_cfg = exec_cfg.clone();
+            fallback_cfg.ndjson = false;
+            fallback_cfg.pure_static_collection_files = None;
+            fallback_cfg.priority_empty_candidates = None;
+            fallback_cfg.targets = selected_files
+                .iter()
+                .flat_map(
+                    |file| match resolved_targets.explicit_nodeids_by_file.get(file) {
+                        Some(sels) if !sels.is_empty() => sels.clone(),
+                        _ => vec![file.clone()],
+                    },
+                )
+                .collect();
+            fallback_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.clone();
 
-        if !cached_records.is_empty() {
-            rep.results.extend(cached_records);
-            rep.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
+            let pass2 = if opts.daemon {
+                execute_via_daemon_with_exclusions(&fallback_cfg, None).await?
+            } else {
+                execute_cold_run_with_exclusions(&fallback_cfg, None).await?
+            };
+            rep = merge_fallback_run_reports(rep, pass2, run_cfg.reruns);
+            rep.tia_parse_ms = tia_parse_ms;
+            rep.tia_graph_ms = tia_graph_ms;
+            rep.tests_selected = tests_selected.max(rep.total_collected);
+            rep.tests_cached = 0;
+            rep.empty_collection_cached = 0;
+            rep.tests_tainted = tests_tainted;
+            rep.tier = effective_tier;
+            if !run_cfg.collect_only {
+                let mut lf_store =
+                    LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+                let ran_partial_subset = opts.tia
+                    || !run_cfg.targets.is_empty()
+                    || run_cfg.markers.is_some()
+                    || run_cfg.keyword.is_some()
+                    || run_cfg.last_failed
+                    || run_cfg.maxfail.is_some_and(|n| n > 0)
+                    || run_cfg.explicit_nodeids_by_file.is_some();
+                lf_store.update_from_results(&rep.results, ran_partial_subset);
+                lf_store.save(&layout.last_failed_path);
+            }
+            if emit_ndjson_after {
+                emit_ndjson_from_report(&rep, &project_root);
+            }
+            rep
+        } else {
+            rep.tia_parse_ms = tia_parse_ms;
+            rep.tia_graph_ms = tia_graph_ms;
+            rep.tests_selected = tests_selected.max(rep.total_collected + cached_count);
+            rep.tests_cached = cached_count;
+            rep.tests_tainted = tests_tainted;
+            rep.deselected += empty_cached_deselected;
+            rep.empty_collection_cached = empty_cached_count;
+            rep.tier = effective_tier;
+
+            if !cached_records.is_empty() {
+                rep.results.extend(cached_records);
+                rep.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
+            }
+
+            if emit_ndjson_after && (opts.daemon || cached_count > 0 || empty_cached_count > 0) {
+                emit_ndjson_from_report(&rep, &project_root);
+            }
+
+            rep
         }
-
-        if emit_ndjson_after && (opts.daemon || cached_count > 0) {
-            emit_ndjson_from_report(&rep, &project_root);
-        }
-
-        rep
     };
 
     // 5. Seed ONLY verified all-passing, non-tainted base nodeid families back into CasTestCache!
@@ -724,6 +900,7 @@ pub async fn execute_unified_run_with_env(
         cas_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
     ) && daemon_env_matches
+        && !report.dynamic_plugin_registered
         && !report.results.is_empty()
     {
         let mut dynamic_taint_by_base: BTreeSet<String> = BTreeSet::new();
@@ -907,6 +1084,132 @@ pub async fn execute_unified_run_with_env(
             if !to_seed.is_empty() {
                 cas.put_passing_batch(&to_seed)?;
                 cache_seeded = seeded_nodeids.len();
+            }
+        }
+    }
+
+    // 5b. Seed ONLY verified pure-static empty-collection files from clean unexecuted cold workers
+    //     into `collection_empty_cache` (with monotonic cross-tier dual-seeding).
+    let maxfail_aborted = run_cfg.maxfail.is_some_and(|m| {
+        m > 0 && (report.failed + report.errors + report.timed_out + report.crashed) >= m
+    });
+    if let (Some(cas), Some(coll_env_fp), Some((_, client_rt_fp))) = (
+        cas_opt.as_mut(),
+        collection_env_fp_opt.as_deref(),
+        runtime_fp_opt.as_ref(),
+    ) && !opts.daemon
+        && !run_cfg.collect_only
+        && !run_cfg.last_failed
+        && !maxfail_aborted
+        && report.collection_errors.is_empty()
+        && !report.dynamic_plugin_registered
+        && !report.empty_collected_files.is_empty()
+    {
+        let files_with_results: BTreeSet<String> = report
+            .results
+            .iter()
+            .filter_map(|r| r.nodeid.split("::").next())
+            .map(normalize_rel_path)
+            .collect();
+        let eligible_empty: Vec<&EmptyCollectedFile> = report
+            .empty_collected_files
+            .iter()
+            .filter(|ecf| {
+                ecf.clean_unexecuted_worker
+                    && !has_per_file_selector(&ecf.file_path)
+                    && !files_with_results.contains(&ecf.file_path)
+                    && file_collection_keys
+                        .get(&ecf.file_path)
+                        .is_some_and(|rec| rec.pure_static_collection_surface)
+            })
+            .collect();
+
+        if !eligible_empty.is_empty() {
+            let commit_sha = opts
+                .commit_sha
+                .clone()
+                .unwrap_or_else(|| "working-tree".to_owned());
+            let mut empty_to_seed = Vec::new();
+            for ecf in &eligible_empty {
+                let Some(key_rec) = file_collection_keys.get(&ecf.file_path) else {
+                    continue;
+                };
+                empty_to_seed.push(CachedEmptyCollectionEntry {
+                    cache_key: key_rec.cache_key.clone(),
+                    role: run_cfg.role,
+                    project_fp: graph.project_fingerprint.clone(),
+                    collection_env_fp: coll_env_fp.to_owned(),
+                    file_path: ecf.file_path.clone(),
+                    deselected_count: ecf.deselected,
+                    commit_sha: commit_sha.clone(),
+                    confidence_tier: effective_tier.as_str().to_owned(),
+                    created_at_epoch_s: 0,
+                    hit_count: 0,
+                });
+            }
+
+            let lower_tiers = lower_tiers_to_dual_seed(effective_tier);
+            if !lower_tiers.is_empty() {
+                for &lower_tier in lower_tiers {
+                    let owned_graph;
+                    let tier_graph: &DependencyGraph = if effective_tier
+                        == ConfidenceTier::FullVerified
+                        && lower_tier == ConfidenceTier::TransitiveImpacted
+                    {
+                        &graph
+                    } else {
+                        let (lower_cfg, _) = base_graph_cfg.clone().effective_for_tier(lower_tier);
+                        owned_graph = DependencyGraph::build(&tree, None, lower_cfg);
+                        &owned_graph
+                    };
+
+                    let tier_cas_env_fp = compute_cas_env_fingerprint(
+                        &tier_graph.env_fingerprint,
+                        client_rt_fp,
+                        run_cfg.markers.as_deref(),
+                        run_cfg.keyword.as_deref(),
+                    );
+                    let Some(tier_coll_env_fp) = compute_collection_env_fingerprint(
+                        &project_root,
+                        &tree,
+                        tier_graph,
+                        &pyrn_cfg,
+                        &tier_cas_env_fp,
+                        run_cfg.config_file.as_deref(),
+                        &run_cfg.extra_pytest_args,
+                        &env_map,
+                        &selected_files,
+                    ) else {
+                        continue;
+                    };
+
+                    for ecf in &eligible_empty {
+                        let tier_key = tier_graph.compute_file_collection_key_for_path(
+                            &ecf.file_path,
+                            &env_map,
+                            lower_tier,
+                        );
+                        if !tier_key.pure_static_collection_surface {
+                            continue;
+                        }
+                        empty_to_seed.push(CachedEmptyCollectionEntry {
+                            cache_key: tier_key.cache_key,
+                            role: run_cfg.role,
+                            project_fp: tier_graph.project_fingerprint.clone(),
+                            collection_env_fp: tier_coll_env_fp.clone(),
+                            file_path: ecf.file_path.clone(),
+                            deselected_count: ecf.deselected,
+                            commit_sha: commit_sha.clone(),
+                            confidence_tier: lower_tier.as_str().to_owned(),
+                            created_at_epoch_s: 0,
+                            hit_count: 0,
+                        });
+                    }
+                }
+            }
+
+            if !empty_to_seed.is_empty() {
+                cas.put_empty_collection_batch(&empty_to_seed)?;
             }
         }
     }
@@ -1605,6 +1908,523 @@ fn write_trace_file(path: &Path, traces: &[DynamicTestTrace], total_wall_ms: f64
     Ok(())
 }
 
+fn extra_args_disallow_collection_empty_cache(extra_pytest_args: &[String]) -> bool {
+    for arg in extra_pytest_args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "-c" | "--config-file"
+                | "-o"
+                | "--override-ini"
+                | "-p"
+                | "--plugins"
+                | "--rootdir"
+                | "--confcutdir"
+                | "--import-mode"
+                | "--noconftest"
+                | "--ignore"
+                | "--ignore-glob"
+                | "--deselect"
+                | "--collect-only"
+                | "--co"
+                | "--lf"
+                | "--last-failed"
+                | "--sw"
+                | "--stepwise"
+                | "--doctest-modules"
+                | "--doctest-glob"
+                | "--pyargs"
+                | "--continue-on-collection-errors"
+        ) || arg.starts_with("-c=")
+            || arg.starts_with("--config-file=")
+            || (arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--"))
+            || arg.starts_with("-o=")
+            || arg.starts_with("--override-ini=")
+            || (arg.starts_with("-o") && arg.len() > 2 && !arg.starts_with("--"))
+            || arg.starts_with("-p=")
+            || (arg.starts_with("-p") && arg.len() > 2 && !arg.starts_with("--"))
+            || arg.starts_with("--rootdir=")
+            || arg.starts_with("--confcutdir=")
+            || arg.starts_with("--import-mode=")
+            || arg.starts_with("--ignore=")
+            || arg.starts_with("--ignore-glob=")
+            || arg.starts_with("--deselect=")
+            || arg.starts_with("--doctest-glob=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn pyproject_has_native_pytest9_table(project_canon: &Path) -> bool {
+    if project_canon.join("pytest.ini").is_file() || project_canon.join(".pytest.ini").is_file() {
+        return false;
+    }
+    let pyproject = project_canon.join("pyproject.toml");
+    if !pyproject.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&pyproject) else {
+        return true;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+        return true;
+    };
+    val.get("tool")
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("pytest"))
+        .and_then(toml::Value::as_table)
+        .is_some_and(|pt| pt.keys().any(|k| k != "ini_options"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_collection_env_fingerprint(
+    project_root: &Path,
+    tree: &InMemoryTree,
+    graph: &DependencyGraph,
+    pyrn_cfg: &PyrnConfig,
+    cas_env_fp: &str,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_map: &BTreeMap<String, String>,
+    selected_files: &BTreeSet<String>,
+) -> Option<String> {
+    if config_file.is_some() || extra_args_disallow_collection_empty_cache(extra_pytest_args) {
+        return None;
+    }
+    let project_canon = clean_canonical_path(fs::canonicalize(project_root).ok()?);
+    // Fail closed when pytest 9 native TOML config tables/files are active until PyrnConfig
+    // parses their `python_files`/`python_classes`/`python_functions` options directly.
+    if project_canon.join("pytest.toml").is_file()
+        || project_canon.join(".pytest.toml").is_file()
+        || pyproject_has_native_pytest9_table(&project_canon)
+    {
+        return None;
+    }
+
+    let raw_hashseed = env_fp::env_get(env_map, "PYTHONHASHSEED").map(str::trim);
+    let effective_hashseed = match raw_hashseed {
+        None | Some("") => "0",
+        Some(s) if s.chars().all(|c| c.is_ascii_digit()) => s,
+        Some(_) => return None,
+    };
+
+    // Fail closed if any ancestor directory of a selected test file (or repo root / `tests`)
+    // contains an on-disk `conftest.py` that is not indexed in `tree` (e.g. gitignored).
+    let mut check_dirs: BTreeSet<String> = BTreeSet::from([String::new(), "tests".to_owned()]);
+    for f in selected_files {
+        let mut cur = f.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if !check_dirs.insert(parent.to_owned()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    for dir in &check_dirs {
+        let rel_cf = if dir.is_empty() {
+            "conftest.py".to_owned()
+        } else {
+            format!("{dir}/conftest.py")
+        };
+        let disk_cf = project_canon.join(&rel_cf);
+        if disk_cf.is_file() && tree.get(&rel_cf).is_none() {
+            return None;
+        }
+    }
+
+    let mut h = blake3::Hasher::new();
+    let write_lp = |hasher: &mut blake3::Hasher, bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    write_lp(&mut h, b"pyrn.collection-env-fp.v1");
+    write_lp(&mut h, cas_env_fp.as_bytes());
+    write_lp(&mut h, b"hashseed");
+    write_lp(&mut h, effective_hashseed.as_bytes());
+
+    // Hash every configured `pure_collection_hooks` file strictly inside `project_canon`.
+    let mut hook_seeds: BTreeSet<String> = BTreeSet::new();
+    for rel in &pyrn_cfg.pure_collection_hooks {
+        let joined = project_canon.join(rel);
+        let canon = clean_canonical_path(fs::canonicalize(&joined).ok()?);
+        if !canon.is_file() || env_fp::strip_prefix_portable(&canon, &project_canon).is_none() {
+            return None;
+        }
+        let bytes = fs::read(&canon).ok()?;
+        write_lp(&mut h, b"pure_hook");
+        write_lp(&mut h, rel.as_bytes());
+        write_lp(&mut h, &bytes);
+        hook_seeds.insert(rel.clone());
+    }
+
+    // Seed all indexed repo `conftest.py` files as well.
+    for p in tree.paths() {
+        let rel = normalize_rel_path(p);
+        if rel == "conftest.py" || rel.ends_with("/conftest.py") {
+            hook_seeds.insert(rel);
+        }
+    }
+
+    // Expand transitive `forward_deps` closure of every `conftest.py` and `pure_collection_hooks`
+    // file so edits to helper modules imported by hooks also invalidate `collection_env_fp`.
+    let mut hook_closure: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for seed in hook_seeds {
+        if hook_closure.insert(seed.clone()) {
+            queue.push_back(seed);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        if let Some(deps) = graph.forward_deps.get(&curr) {
+            for (dep, detail) in deps {
+                let has_static_edge = detail
+                    .kinds
+                    .iter()
+                    .any(|k| !matches!(k, EdgeKind::DynamicTracePy | EdgeKind::DynamicTraceAsset));
+                if has_static_edge && hook_closure.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+        // Also cover pytest `--import-mode=prepend` sibling/ancestor bare imports from hooks.
+        if let Some(parsed) = graph.py_files.get(&curr) {
+            let mut ancestor_dirs: Vec<String> = Vec::new();
+            let mut cur_dir = curr.as_str();
+            while let Some((parent, _)) = cur_dir.rsplit_once('/') {
+                ancestor_dirs.push(parent.to_owned());
+                cur_dir = parent;
+            }
+            for imp in &parsed.imports {
+                if imp.level != 0 {
+                    continue;
+                }
+                let mut candidates: Vec<String> = Vec::new();
+                if let Some(m) = imp.module.as_deref().filter(|s| !s.is_empty()) {
+                    candidates.push(m.to_owned());
+                    for n in &imp.names {
+                        if !n.is_empty() && n != "*" {
+                            candidates.push(format!("{m}.{n}"));
+                        }
+                    }
+                } else {
+                    for n in &imp.names {
+                        if !n.is_empty() && n != "*" {
+                            candidates.push(n.clone());
+                        }
+                    }
+                }
+                for dotted in candidates {
+                    let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    let rel_mod = parts.join("/");
+                    for dir in &ancestor_dirs {
+                        let mod_file = format!("{dir}/{rel_mod}.py");
+                        let pkg_init = format!("{dir}/{rel_mod}/__init__.py");
+                        if tree.get(&mod_file).is_some() && hook_closure.insert(mod_file.clone()) {
+                            queue.push_back(mod_file);
+                        }
+                        if tree.get(&pkg_init).is_some() && hook_closure.insert(pkg_init.clone()) {
+                            queue.push_back(pkg_init);
+                        }
+                        let mut prefix = dir.clone();
+                        for seg in &parts[..parts.len() - 1] {
+                            prefix.push('/');
+                            prefix.push_str(seg);
+                            let anc_init = format!("{prefix}/__init__.py");
+                            if tree.get(&anc_init).is_some()
+                                && hook_closure.insert(anc_init.clone())
+                            {
+                                queue.push_back(anc_init);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut hook_env_keys: BTreeSet<String> = BTreeSet::new();
+    for dep in &hook_closure {
+        write_lp(&mut h, b"hook_dep");
+        write_lp(&mut h, dep.as_bytes());
+        if let Some(raw_h) = graph.raw_hashes.get(dep) {
+            write_lp(&mut h, raw_h.as_bytes());
+        } else {
+            let bytes = tree.get(dep)?;
+            let digest = blake3::hash(bytes).to_hex().to_string();
+            write_lp(&mut h, digest.as_bytes());
+        }
+        if let Some(parsed) = graph.py_files.get(dep) {
+            for k in &parsed.env_vars_read {
+                hook_env_keys.insert(k.clone());
+            }
+        }
+    }
+
+    let mut hashed_env_keys: BTreeSet<String> = BTreeSet::new();
+    for (k, v) in env_map {
+        if pyrn_cfg
+            .env_allowlist_prefixes
+            .iter()
+            .any(|pref| k.starts_with(pref))
+        {
+            hashed_env_keys.insert(k.clone());
+            write_lp(&mut h, b"env_allow");
+            write_lp(&mut h, k.as_bytes());
+            write_lp(&mut h, v.as_bytes());
+        }
+    }
+    for k in hook_env_keys {
+        if hashed_env_keys.contains(&k) {
+            continue;
+        }
+        write_lp(&mut h, b"env_read");
+        write_lp(&mut h, k.as_bytes());
+        if let Some(v) = env_fp::env_get(env_map, &k) {
+            write_lp(&mut h, b"SET");
+            write_lp(&mut h, v.as_bytes());
+        } else {
+            write_lp(&mut h, b"UNSET");
+        }
+    }
+
+    Some(h.finalize().to_hex().to_string())
+}
+
+/// Pure scheduling-order hint (never affects which files run): return `true` when `file` appears
+/// likely to have zero matching static tests under simple `-m` or `-k` selectors so cold workers
+/// collect and certify empty pure-static files before running tests.
+fn likely_empty_under_selector(
+    graph: &DependencyGraph,
+    file: &str,
+    markers: Option<&str>,
+    keyword: Option<&str>,
+) -> bool {
+    if markers.is_none() && keyword.is_none() {
+        return false;
+    }
+    let test_indices = graph.tests_by_file.get(file);
+    let Some(idxs) = test_indices else {
+        return true;
+    };
+    if idxs.is_empty() {
+        return true;
+    }
+
+    if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty())
+        && kw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        let kw_lower = kw.to_ascii_lowercase();
+        let file_matches = file.to_ascii_lowercase().contains(&kw_lower);
+        let any_test_matches = file_matches
+            || idxs.iter().any(|&i| {
+                graph.tests[i]
+                    .nodeid
+                    .to_ascii_lowercase()
+                    .contains(&kw_lower)
+            });
+        if !any_test_matches {
+            return true;
+        }
+    }
+
+    if let Some(mexpr) = markers.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_ident =
+            |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_ident(mexpr) && !matches!(mexpr, "and" | "or" | "not") {
+            let any_has = idxs
+                .iter()
+                .any(|&i| graph.tests[i].markers.iter().any(|m| m == mexpr));
+            if !any_has {
+                return true;
+            }
+        } else {
+            // Simple conjunction of negated markers: `not real_ray and not postgresql`.
+            let clauses: Vec<&str> = mexpr.split(" and ").map(str::trim).collect();
+            let mut negated = Vec::new();
+            let all_neg = !clauses.is_empty()
+                && clauses.iter().all(|c| {
+                    if let Some(rest) = c.strip_prefix("not ") {
+                        let tok = rest.trim();
+                        if is_ident(tok) && !matches!(tok, "and" | "or" | "not") {
+                            negated.push(tok);
+                            return true;
+                        }
+                    }
+                    false
+                });
+            if all_neg
+                && idxs.iter().all(|&i| {
+                    graph.tests[i]
+                        .markers
+                        .iter()
+                        .any(|m| negated.contains(&m.as_str()))
+                })
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Merge Pass 1 (with cache exclusions) and Pass 2 (full fallback without exclusions) after a
+/// dynamic plugin registration was detected. Preserves Pass 1 failures when `reruns == 0`,
+/// classifies Pass 1 failure -> Pass 2 pass as `Flaky` when `reruns > 0`, and recomputes all
+/// aggregate counts and verdicts cleanly.
+fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -> RunReport {
+    let mut by_nodeid: BTreeMap<String, TestRecord> = BTreeMap::new();
+    for rec in pass1.results {
+        if rec.outcome == TestOutcome::Cached {
+            continue;
+        }
+        by_nodeid.insert(rec.nodeid.clone(), rec);
+    }
+    for rec2 in pass2.results {
+        if rec2.outcome == TestOutcome::Cached {
+            continue;
+        }
+        match by_nodeid.get_mut(&rec2.nodeid) {
+            Some(rec1) => {
+                if rec1.outcome.is_failure() {
+                    let combined_attempts = rec1.attempts.saturating_add(rec2.attempts.max(1));
+                    if reruns > 0
+                        && rec1.outcome != TestOutcome::TimedOut
+                        && matches!(rec2.outcome, TestOutcome::Passed | TestOutcome::Flaky)
+                    {
+                        rec1.outcome = TestOutcome::Flaky;
+                        rec1.attempts = combined_attempts;
+                    } else if rec2.outcome.is_failure() {
+                        rec1.attempts = combined_attempts;
+                    }
+                    // When `reruns == 0` (or `TimedOut`), preserve Pass 1's failure record untouched.
+                } else if rec1.outcome == TestOutcome::Flaky
+                    && matches!(rec2.outcome, TestOutcome::Passed | TestOutcome::Flaky)
+                {
+                    rec1.attempts = rec1.attempts.saturating_add(rec2.attempts.max(1));
+                } else {
+                    *rec1 = rec2;
+                }
+            }
+            None => {
+                by_nodeid.insert(rec2.nodeid.clone(), rec2);
+            }
+        }
+    }
+
+    let results: Vec<TestRecord> = by_nodeid.into_values().collect();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut xfailed = 0usize;
+    let mut xpassed = 0usize;
+    let mut errors = 0usize;
+    let mut timed_out = 0usize;
+    let mut crashed = 0usize;
+    let mut flaky = 0usize;
+    let mut fast_path_tests = 0usize;
+    let mut full_pytest_tests = 0usize;
+    for r in &results {
+        match r.outcome {
+            TestOutcome::Passed => passed += 1,
+            TestOutcome::Failed => failed += 1,
+            TestOutcome::Skipped => skipped += 1,
+            TestOutcome::Xfailed => xfailed += 1,
+            TestOutcome::Xpassed => xpassed += 1,
+            TestOutcome::Error => errors += 1,
+            TestOutcome::TimedOut => timed_out += 1,
+            TestOutcome::Crashed => crashed += 1,
+            TestOutcome::Flaky => flaky += 1,
+            TestOutcome::Cached => {}
+        }
+        if r.fast_path {
+            fast_path_tests += 1;
+        } else {
+            full_pytest_tests += 1;
+        }
+    }
+
+    let mut collection_errors = pass1.collection_errors;
+    for e in pass2.collection_errors {
+        if !collection_errors.contains(&e) {
+            collection_errors.push(e);
+        }
+    }
+
+    let verdict = compute_verdict(
+        failed,
+        errors,
+        timed_out,
+        crashed,
+        flaky,
+        !collection_errors.is_empty(),
+    );
+    let exit_code = verdict.exit_code();
+
+    let mut worker_stats = pass1.worker_stats;
+    worker_stats.extend(pass2.worker_stats);
+    let mut traces = pass1.traces;
+    traces.extend(pass2.traces);
+
+    RunReport {
+        mode: pass2.mode,
+        role: pass2.role,
+        tier: pass2.tier,
+        workers_requested: pass1.workers_requested.max(pass2.workers_requested),
+        worker_limit_reason: pass2.worker_limit_reason,
+        wall_ms: pass1.wall_ms.saturating_add(pass2.wall_ms),
+        discovery_ms: pass1.discovery_ms.saturating_add(pass2.discovery_ms),
+        pool_ready_ms: pass1.pool_ready_ms.saturating_add(pass2.pool_ready_ms),
+        tia_parse_ms: pass1.tia_parse_ms,
+        tia_graph_ms: pass1.tia_graph_ms,
+        collect_total_ms: pass1.collect_total_ms + pass2.collect_total_ms,
+        db_setup_total_ms: pass1.db_setup_total_ms + pass2.db_setup_total_ms,
+        db_template_hits: pass1.db_template_hits + pass2.db_template_hits,
+        total_collected: results.len(),
+        tests_selected: results.len(),
+        tests_cached: 0,
+        tests_tainted: pass2.tests_tainted,
+        deselected: pass2.deselected,
+        passed,
+        failed,
+        skipped,
+        xfailed,
+        xpassed,
+        errors,
+        timed_out,
+        crashed,
+        flaky,
+        fast_path_tests,
+        full_pytest_tests,
+        worker_restarts: pass1.worker_restarts + pass2.worker_restarts,
+        coverage_file: pass2.coverage_file,
+        coverage_term_report: pass2.coverage_term_report,
+        coverage_reports: pass2.coverage_reports,
+        coverage_threshold_error: pass2.coverage_threshold_error,
+        collection_errors,
+        verdict,
+        exit_code,
+        worker_stats,
+        results,
+        collected_nodeids: pass2.collected_nodeids,
+        traces,
+        daemon_runtime_env_fp: pass2.daemon_runtime_env_fp,
+        daemon_startup_env: pass2.daemon_startup_env,
+        empty_collected_files: Vec::new(),
+        empty_collection_cached: 0,
+        dynamic_plugin_registered: true,
+    }
+}
+
 #[cfg(test)]
 mod cas_config_tests {
     use super::*;
@@ -1759,6 +2579,91 @@ mod cas_config_tests {
             fp_pt1.core_epoch, fp_pt2.core_epoch,
             "editing pytest.toml must invalidate daemon core_epoch"
         );
+    }
+
+    #[test]
+    fn collection_empty_cache_fail_closed_guards_and_fallback_merge() {
+        assert!(extra_args_disallow_collection_empty_cache(&[
+            "-o".to_owned(),
+            "python_classes=Suite*".to_owned()
+        ]));
+        assert!(extra_args_disallow_collection_empty_cache(&[
+            "--doctest-modules".to_owned()
+        ]));
+        assert!(extra_args_disallow_collection_empty_cache(&[
+            "-p".to_owned(),
+            "myplugin".to_owned()
+        ]));
+        assert!(!extra_args_disallow_collection_empty_cache(&[
+            "-q".to_owned(),
+            "--tb=short".to_owned()
+        ]));
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("pyproject.toml"),
+            "[tool.pytest.ini_options]\npython_files = [\"test_*.py\"]\n",
+        )
+        .unwrap();
+        assert!(!pyproject_has_native_pytest9_table(tmp.path()));
+
+        fs::write(
+            tmp.path().join("pyproject.toml"),
+            "[tool.pytest]\npython_classes = [\"Suite*\"]\n",
+        )
+        .unwrap();
+        assert!(pyproject_has_native_pytest9_table(tmp.path()));
+
+        fs::write(tmp.path().join("pytest.ini"), "[pytest]\n").unwrap();
+        assert!(
+            !pyproject_has_native_pytest9_table(tmp.path()),
+            "higher-precedence pytest.ini overrides pyproject.toml [tool.pytest]"
+        );
+
+        let make_rec = |nodeid: &str, outcome: TestOutcome, attempts: u32| TestRecord {
+            nodeid: nodeid.to_owned(),
+            outcome,
+            setup_ms: 1.0,
+            call_ms: 1.0,
+            teardown_ms: 1.0,
+            total_ms: 3.0,
+            worker_id: "w0".to_owned(),
+            lane: ResourceLane::Hermetic,
+            fast_path: false,
+            attempts,
+            longrepr: None,
+        };
+        let mut p1 = empty_report(
+            "cold",
+            SlotRole::Verify,
+            ConfidenceTier::FullVerified,
+            1,
+            "ok",
+            10,
+            1,
+        );
+        p1.results = vec![
+            make_rec("tests/t.py::test_timeout", TestOutcome::TimedOut, 1),
+            make_rec("tests/t.py::test_flaky_p1", TestOutcome::Flaky, 2),
+        ];
+        let mut p2 = empty_report(
+            "cold",
+            SlotRole::Verify,
+            ConfidenceTier::FullVerified,
+            1,
+            "ok",
+            10,
+            1,
+        );
+        p2.results = vec![
+            make_rec("tests/t.py::test_timeout", TestOutcome::Passed, 1),
+            make_rec("tests/t.py::test_flaky_p1", TestOutcome::Passed, 1),
+        ];
+        let merged = merge_fallback_run_reports(p1, p2, 1);
+        assert_eq!(merged.timed_out, 1);
+        assert_eq!(merged.flaky, 1);
+        assert_eq!(merged.passed, 0);
+        assert_ne!(merged.exit_code, 0);
     }
 
     #[cfg(unix)]
