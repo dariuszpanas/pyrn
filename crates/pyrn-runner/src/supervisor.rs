@@ -1168,6 +1168,9 @@ pub async fn execute_on_pool(
                             cfg.trace_symbols,
                         )
                         .await;
+                        if rerun.dynamic_plugin_registered {
+                            shared_dynamic_plugin.store(true, Ordering::Release);
+                        }
 
                         let mut handled: HashSet<String> = HashSet::new();
                         for (nid, out) in rerun.outcomes {
@@ -1842,6 +1845,9 @@ async fn run_worker_loop(
                             trace_symbols,
                         )
                         .await;
+                        if rerun.dynamic_plugin_registered {
+                            dynamic_plugin_flag.store(true, Ordering::Release);
+                        }
 
                         let mut handled: HashSet<String> = HashSet::new();
                         {
@@ -1952,6 +1958,7 @@ struct FlakeRerunResult {
     worker_faulted: bool,
     fault_kind: Option<&'static str>,
     blamed_nodeid: Option<String>,
+    dynamic_plugin_registered: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1972,6 +1979,7 @@ async fn run_single_unit_for_flake(
         worker_faulted: false,
         fault_kind: None,
         blamed_nodeid: None,
+        dynamic_plugin_registered: false,
     };
     let cmd = WorkerCommand::RunUnit {
         unit_id: unit.unit_id.clone(),
@@ -2002,6 +2010,14 @@ async fn run_single_unit_for_flake(
     loop {
         match tokio::time::timeout(deadline, worker.read_event()).await {
             Ok(Ok(Some(ev))) => match ev {
+                WorkerEvent::UnitCollected {
+                    dynamic_plugin_registered,
+                    ..
+                } => {
+                    if dynamic_plugin_registered {
+                        res.dynamic_plugin_registered = true;
+                    }
+                }
                 WorkerEvent::TestStart { nodeid, .. } => {
                     current_test = Some(nodeid);
                 }
@@ -2017,7 +2033,19 @@ async fn run_single_unit_for_flake(
                         res.traces.push(*tr);
                     }
                 }
-                WorkerEvent::UnitDone { .. } | WorkerEvent::UnitCollectError { .. } => break,
+                WorkerEvent::UnitDone {
+                    dynamic_plugin_registered,
+                    ..
+                }
+                | WorkerEvent::UnitCollectError {
+                    dynamic_plugin_registered,
+                    ..
+                } => {
+                    if dynamic_plugin_registered {
+                        res.dynamic_plugin_registered = true;
+                    }
+                    break;
+                }
                 _ => {}
             },
             Ok(Ok(None)) | Ok(Err(_)) => {

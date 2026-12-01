@@ -4886,4 +4886,35 @@ async fn dynamic_plugin_registration_triggers_fallback_preserves_failures_and_bl
         "expected Flaky outcome when reruns > 0: {:?}",
         fb1.report.results
     );
+
+    // 5. A dynamic plugin registered ONLY during a flake retry (attempt 2, with no plugin
+    //    registered on attempt 1) must still propagate `dynamic_plugin_registered`, trigger
+    //    the full fallback Pass 2 for cached files, and block CAS seeding!
+    let _ = fs::remove_file(&flake_flag);
+    fs::write(
+        repo.join("tests/test_dyn.py"),
+        format!(
+            "from pathlib import Path\n\nFLAG = Path({flag_repr})\n\nclass _RetryPlugin:\n    pass\n\ndef test_retry_only_plugin(request):\n    if not FLAG.exists():\n        FLAG.write_text('attempt1')\n        assert False, 'fail before retry plugin registration'\n    request.config.pluginmanager.register(_RetryPlugin())\n    assert True\n"
+        ),
+    )
+    .unwrap();
+    let fb_retry = execute_unified_run(&make_opts(1))
+        .await
+        .expect("fallback on retry-only plugin registration");
+    assert!(
+        fb_retry.report.dynamic_plugin_registered,
+        "plugin registered only during flake retry must propagate dynamic_plugin_registered"
+    );
+    assert_eq!(fb_retry.report.tests_cached, 0);
+    assert_eq!(fb_retry.report.empty_collection_cached, 0);
+    assert_eq!(fb_retry.cache_seeded, 0);
+    assert!(
+        fb_retry
+            .report
+            .results
+            .iter()
+            .any(|r| r.nodeid.ends_with("test_cached_ok") && r.outcome == TestOutcome::Passed),
+        "fallback Pass 2 must re-execute cached tests when retry registers a dynamic plugin: {:?}",
+        fb_retry.report.results
+    );
 }
