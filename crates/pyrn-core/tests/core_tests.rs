@@ -2076,3 +2076,802 @@ fn load_from_fs_indexes_python_packages_named_target_build_dist_and_skips_build_
         "TIA must track imports into src/demo/target/mod.py"
     );
 }
+
+#[test]
+fn pure_collection_hooks_config_normalizes_dedups_and_rejects_escape_paths() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        br#"
+[project]
+name = "demo"
+[tool.pyrn]
+pure_collection_hooks = ["scripts/legacy_hook.py"]
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        ".pyrn.toml",
+        br#"
+[runner]
+pure_collection_hooks = [
+    "./tests\\conftest.py",
+    "scripts//./pytest_taxonomy.py",
+    "tests/conftest.py",
+    "/etc/passwd",
+    "C:\\Windows\\hook.py",
+    "../outside.py",
+    "tests/../escape.py",
+    "   ",
+]
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/test_ok.py",
+        b"def test_ok():\n    assert True\n".to_vec(),
+    );
+
+    let cfg = PyrnConfig::from_tree(&tree);
+    assert_eq!(
+        cfg.pure_collection_hooks,
+        vec![
+            "scripts/pytest_taxonomy.py".to_owned(),
+            "tests/conftest.py".to_owned(),
+        ]
+    );
+
+    // Default GraphConfig inherits detected `pure_collection_hooks` from the tree.
+    let graph_default = DependencyGraph::build(&tree, None, GraphConfig::default());
+    assert_eq!(
+        graph_default.config.project.pure_collection_hooks,
+        vec![
+            "scripts/pytest_taxonomy.py".to_owned(),
+            "tests/conftest.py".to_owned(),
+        ]
+    );
+
+    // Explicit caller override on GraphConfig::project takes precedence over tree config.
+    let mut gcfg = GraphConfig::default();
+    gcfg.project.pure_collection_hooks = vec!["custom/hook.py".to_owned()];
+    let graph_override = DependencyGraph::build(&tree, None, gcfg);
+    assert_eq!(
+        graph_override.config.project.pure_collection_hooks,
+        vec!["custom/hook.py".to_owned()]
+    );
+}
+
+#[cfg(feature = "cache")]
+#[test]
+fn collection_empty_cache_roundtrip_isolation_prune_and_stats() {
+    use pyrn_core::{CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache};
+
+    let dir = tempfile::tempdir().expect("temp cache dir");
+    let db_path = dir.path().join("cas.sqlite");
+    let mut cache = CasTestCache::open(&db_path).expect("open cache");
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let old_s = now_s - (20 * 86_400);
+
+    let inserted = cache
+        .put_empty_collection_batch(&[
+            CachedEmptyCollectionEntry {
+                cache_key: "ck_fresh".to_owned(),
+                role: SlotRole::Agent,
+                project_fp: "proj_a".to_owned(),
+                collection_env_fp: "env_sel_1".to_owned(),
+                file_path: "tests/test_fresh.py".to_owned(),
+                deselected_count: 7,
+                commit_sha: "abc111".to_owned(),
+                confidence_tier: "strict-impacted".to_owned(),
+                created_at_epoch_s: now_s,
+                hit_count: 0,
+            },
+            CachedEmptyCollectionEntry {
+                cache_key: "ck_old".to_owned(),
+                role: SlotRole::Verify,
+                project_fp: "proj_a".to_owned(),
+                collection_env_fp: "env_sel_1".to_owned(),
+                file_path: "tests/test_old.py".to_owned(),
+                deselected_count: 2,
+                commit_sha: "abc000".to_owned(),
+                confidence_tier: "full-verified".to_owned(),
+                created_at_epoch_s: old_s,
+                hit_count: 0,
+            },
+        ])
+        .expect("put_empty_collection_batch");
+    assert_eq!(inserted, 2);
+
+    // Role, project_fp, and collection_env_fp must isolate lookups strictly.
+    let miss_role = cache
+        .lookup_empty_collection_hits(
+            SlotRole::Verify,
+            "proj_a",
+            "env_sel_1",
+            &["ck_fresh".to_owned()],
+            true,
+        )
+        .unwrap();
+    assert!(miss_role.is_empty());
+
+    let miss_env = cache
+        .lookup_empty_collection_hits(
+            SlotRole::Agent,
+            "proj_a",
+            "env_sel_2",
+            &["ck_fresh".to_owned()],
+            true,
+        )
+        .unwrap();
+    assert!(miss_env.is_empty());
+
+    let miss_proj = cache
+        .lookup_empty_collection_hits(
+            SlotRole::Agent,
+            "proj_b",
+            "env_sel_1",
+            &["ck_fresh".to_owned()],
+            true,
+        )
+        .unwrap();
+    assert!(miss_proj.is_empty());
+
+    // First lookup with record_hits=false does not bump hit_count.
+    let hit0 = cache
+        .lookup_empty_collection_hits(
+            SlotRole::Agent,
+            "proj_a",
+            "env_sel_1",
+            &["ck_fresh".to_owned()],
+            false,
+        )
+        .unwrap();
+    assert_eq!(hit0.len(), 1);
+    assert_eq!(hit0["ck_fresh"].deselected_count, 7);
+    assert_eq!(hit0["ck_fresh"].hit_count, 0);
+
+    // Two lookups with record_hits=true bump hit_count to 2.
+    let _ = cache
+        .lookup_empty_collection_hits(
+            SlotRole::Agent,
+            "proj_a",
+            "env_sel_1",
+            &["ck_fresh".to_owned()],
+            true,
+        )
+        .unwrap();
+    let _ = cache
+        .lookup_empty_collection_hits(
+            SlotRole::Agent,
+            "proj_a",
+            "env_sel_1",
+            &["ck_fresh".to_owned()],
+            true,
+        )
+        .unwrap();
+
+    // ON CONFLICT upsert must preserve hit_count while updating deselected_count & commit_sha.
+    cache
+        .put_empty_collection_batch(&[CachedEmptyCollectionEntry {
+            cache_key: "ck_fresh".to_owned(),
+            role: SlotRole::Agent,
+            project_fp: "proj_a".to_owned(),
+            collection_env_fp: "env_sel_1".to_owned(),
+            file_path: "tests/test_fresh.py".to_owned(),
+            deselected_count: 9,
+            commit_sha: "abc222".to_owned(),
+            confidence_tier: "full-verified".to_owned(),
+            created_at_epoch_s: now_s,
+            hit_count: 0,
+        }])
+        .unwrap();
+
+    let hit_after = cache
+        .lookup_empty_collection_hits(
+            SlotRole::Agent,
+            "proj_a",
+            "env_sel_1",
+            &["ck_fresh".to_owned()],
+            false,
+        )
+        .unwrap();
+    assert_eq!(hit_after["ck_fresh"].deselected_count, 9);
+    assert_eq!(hit_after["ck_fresh"].commit_sha, "abc222");
+    assert_eq!(hit_after["ck_fresh"].hit_count, 2);
+
+    // Also add an old test_cache row to confirm prune_older_than_days prunes BOTH tables.
+    cache
+        .put_batch(&[CachedTestEntry {
+            cache_key: "tk_old".to_owned(),
+            role: SlotRole::Verify,
+            project_fp: "proj_a".to_owned(),
+            env_fingerprint: "efp".to_owned(),
+            nodeid: "tests/test_old.py::test_x".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 5.0,
+            commit_sha: "abc000".to_owned(),
+            witness_128b: "w".to_owned(),
+            confidence_tier: "full-verified".to_owned(),
+            created_at_epoch_s: old_s,
+            hit_count: 0,
+        }])
+        .unwrap();
+
+    let stats_before = cache.stats().unwrap();
+    assert_eq!(stats_before.total_entries, 1);
+    assert_eq!(stats_before.empty_collection_entries, 2);
+    assert_eq!(stats_before.empty_collection_hits, 2);
+
+    // Role-filtered prune for Agent with 10-day cutoff must not delete Verify old entries.
+    let pruned_agent = cache
+        .prune_older_than_days(10, Some(SlotRole::Agent))
+        .unwrap();
+    assert_eq!(pruned_agent, 0);
+
+    // Role-filtered prune for Verify with 10-day cutoff must delete BOTH Verify old rows.
+    let pruned_verify = cache
+        .prune_older_than_days(10, Some(SlotRole::Verify))
+        .unwrap();
+    assert_eq!(pruned_verify, 2);
+
+    let stats_mid = cache.stats().unwrap();
+    assert_eq!(stats_mid.total_entries, 0);
+    assert_eq!(stats_mid.empty_collection_entries, 1);
+    assert_eq!(stats_mid.empty_collection_hits, 2);
+
+    // Global prune with max_age_days == 0 deletes remaining rows.
+    let pruned_all = cache.prune_older_than_days(0, None).unwrap();
+    assert_eq!(pruned_all, 1);
+    let stats_after = cache.stats().unwrap();
+    assert_eq!(stats_after.empty_collection_entries, 0);
+    assert_eq!(stats_after.empty_collection_hits, 0);
+}
+
+#[test]
+fn static_collection_surface_prover_positive_and_fail_closed_cases() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        br#"
+[project]
+name = "prover-demo"
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+"#
+        .to_vec(),
+    );
+
+    // Package with PEP 562 `__getattr__`, `from __future__ import annotations`, `if TYPE_CHECKING:`
+    tree.insert(
+        "src/pkg/__init__.py",
+        br#"
+from __future__ import annotations
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pkg.sub import LazyType
+
+__all__ = ["EXPORTED_CONST"]
+EXPORTED_CONST = frozenset({"a", "b"})
+
+def __getattr__(name: str):
+    raise AttributeError(name)
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "src/pkg/sub.py",
+        br#"
+from __future__ import annotations
+import dataclasses
+import enum
+import re
+from abc import ABC
+from functools import cache, lru_cache
+from contextlib import contextmanager
+from typing import TypeVar
+
+PATTERN = re.compile(r"^foo$", re.IGNORECASE | re.MULTILINE)
+SENTINEL = object()
+T = TypeVar("T")
+BARE_ANN_ONLY: int
+
+class BaseHelper(ABC):
+    @staticmethod
+    def static_fn() -> int:
+        return 1
+
+class Mode(enum.StrEnum):
+    FAST = "fast"
+
+@dataclasses.dataclass(frozen=True)
+class Payload:
+    name: str
+    count: int = 1
+
+@lru_cache(maxsize=8)
+def helper_fn(x: int = 1) -> int:
+    return x + 1
+
+@cache
+def cached_fn() -> str:
+    return "ok"
+
+@contextmanager
+def noop_ctx():
+    yield
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "src/pkg/impure_helper.py",
+        b"import os\nVALUE = os.getenv('DYNAMIC_FLAG')\n".to_vec(),
+    );
+    tree.insert(
+        "src/pkg/impure_fstr_object.py",
+        b"BAD_ID = f'{object()}'\n".to_vec(),
+    );
+    // Non-package module defining `__getattr__`: even statically bound `from pkg.non_pkg_getattr import STATIC_VAL`
+    // triggers `__getattr__("__path__")` in CPython `_handle_fromlist` and must fail closed!
+    tree.insert(
+        "src/pkg/non_pkg_getattr.py",
+        b"STATIC_VAL = 1\ndef __getattr__(name):\n    raise AttributeError(name)\n".to_vec(),
+    );
+    // Imported Enum with custom `__new__` or `__init__` (runs at class creation time -> fail closed!)
+    tree.insert(
+        "src/pkg/enum_with_init.py",
+        b"import enum\nclass BadEnum(enum.Enum):\n    A = 1\n    def __init__(self, val):\n        self.v = val\n".to_vec(),
+    );
+    tree.insert(
+        "src/pkg/enum_with_new.py",
+        b"import enum\nclass BadStrEnum(enum.StrEnum):\n    A = 'a'\n    def __new__(cls, val):\n        return str.__new__(cls, val)\n".to_vec(),
+    );
+    // PEP 420 namespace package (no `src/ns_pkg/__init__.py`)
+    tree.insert("src/ns_pkg/existing.py", b"X = 1\n".to_vec());
+
+    // Impure test package ancestor `__init__.py`
+    tree.insert(
+        "tests/impure_pkg/__init__.py",
+        b"import os\nFLAG = os.getenv('X')\n".to_vec(),
+    );
+    tree.insert(
+        "tests/impure_pkg/test_under_impure_init.py",
+        b"def test_ok():\n    assert True\n".to_vec(),
+    );
+
+    // Positive: comprehensive pure-static test module
+    tree.insert(
+        "tests/test_pure_positive.py",
+        br#"
+from __future__ import annotations
+import unittest
+from typing import TYPE_CHECKING
+import pytest
+from django.test import TestCase
+from pkg.sub import Payload, helper_fn
+
+if TYPE_CHECKING:
+    from pkg.impure_helper import VALUE
+
+pytestmark = [pytest.mark.real_ray, pytest.mark.skipif(True, reason="static bool")]
+
+CONST_TUPLE = (1, 2 + 3, f"v-{1 + 1}")
+
+@pytest.fixture(scope="module")
+def sample_fixture() -> dict[str, list[int]]:
+    return {"a": [1]}
+
+@pytest.mark.parametrize("x", [1, 2], ids=["one", "two"])
+@pytest.mark.xfail(False, reason="static bool")
+def test_param(x: int = 1) -> None:
+    assert helper_fn(x) > 0
+
+async def test_async() -> None:
+    assert Payload("ok").count == 1
+
+class TestSuite:
+    pytestmark = pytest.mark.postgresql
+    CLASS_CONST: int = 42
+
+    @staticmethod
+    def helper() -> int:
+        return 1
+
+    @classmethod
+    def cls_helper(cls) -> int:
+        return 2
+
+    @property
+    def prop(self) -> int:
+        return 3
+
+    def test_method(self) -> None:
+        assert self.CLASS_CONST == 42
+
+class TestDjangoCase(TestCase):
+    def test_django(self) -> None:
+        assert True
+
+class TestUnittestCase(unittest.TestCase):
+    @unittest.skip("always")
+    def test_ut(self) -> None:
+        assert True
+
+if __name__ == "__main__":
+    raise SystemExit(0)
+"#
+        .to_vec(),
+    );
+
+    // Fail-closed negatives
+    let negatives: &[(&str, &str)] = &[
+        (
+            "tests/test_neg_call.py",
+            "import os\nFLAG = os.getenv('LIVE')\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_module_skip.py",
+            "import pytest\npytest.skip('nope', allow_module_level=True)\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_star.py",
+            "from pkg.sub import *\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_custom_dec.py",
+            "def dec(fn): return fn\n@dec\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_skipif_str_eval.py",
+            "import pytest\n@pytest.mark.skipif(\"os.getenv('X')\", reason='eval')\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_xfail_str_eval.py",
+            "import pytest\n@pytest.mark.xfail(\"1 == 1\", reason='eval')\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_skipif_var.py",
+            "import pytest\nFLAG = True\n@pytest.mark.skipif(FLAG, reason='var')\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_nonconst_default.py",
+            "def mk(): return 1\ndef test_x(v=mk()): pass\n",
+        ),
+        (
+            "tests/test_neg_shadow_type_checking.py",
+            "from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n    import os\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_shadow_dunder_name.py",
+            "__name__ = '__main__'\nif __name__ == '__main__':\n    pass\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_shadow_staticmethod_mod.py",
+            "staticmethod = lambda f: f\nclass TestA:\n    @staticmethod\n    def f(): pass\n",
+        ),
+        (
+            "tests/test_neg_shadow_staticmethod_cls.py",
+            "class TestA:\n    staticmethod = 1\n    @staticmethod\n    def f(): pass\n",
+        ),
+        (
+            "tests/test_neg_type_checking_else.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n    X = 1\ndef test_x(): pass\n",
+        ),
+        ("tests/test_neg_pep695.py", "def test_x[T](a: T): pass\n"),
+        (
+            "tests/test_neg_complex_ann_no_future.py",
+            "def test_x(a: list[int]): pass\n",
+        ),
+        (
+            "tests/test_neg_metaclass.py",
+            "class TestA(metaclass=type):\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_init_subclass.py",
+            "class Helper:\n    def __init_subclass__(cls): pass\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_nested_class.py",
+            "class TestA:\n    class Inner:\n        pass\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_pytest_hook.py",
+            "def pytest_generate_tests(metafunc): pass\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_class_pytest_hook.py",
+            "class TestWithHook:\n    def pytest_generate_tests(self, metafunc): pass\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_pytest_plugins.py",
+            "pytest_plugins = ['some_plugin']\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_load_tests.py",
+            "def load_tests(loader, tests, pattern): return tests\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_test_getattr.py",
+            "def __getattr__(name): raise AttributeError(name)\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_future_alias_test.py",
+            "from __future__ import annotations as test_bad\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_pkg_lazy_getattr.py",
+            "from pkg import lazy_sym\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_pkg_submod_via_getattr.py",
+            "from pkg import sub\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_unresolved_relative.py",
+            "from . import nonexistent_sibling\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_partial_multi_import.py",
+            "import pkg.sub, pkg.missing_native_ext\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_namespace_missing.py",
+            "import ns_pkg.missing_sub\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_bare_ann_import.py",
+            "from pkg.sub import BARE_ANN_ONLY\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_impure_dep.py",
+            "from pkg.impure_helper import VALUE\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_impure_fstr_obj.py",
+            "from pkg.impure_fstr_object import BAD_ID\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_non_pkg_getattr_from_import.py",
+            "from pkg.non_pkg_getattr import STATIC_VAL\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_enum_init_in_dep.py",
+            "from pkg.enum_with_init import BadEnum\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_enum_new_in_dep.py",
+            "from pkg.enum_with_new import BadStrEnum\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/test_neg_testcase_init.py",
+            "import unittest\nclass TestCustomInit(unittest.TestCase):\n    def __init__(self, methodName='runTest'):\n        super().__init__(methodName)\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_testcase_new.py",
+            "import unittest\nclass CustomBase(unittest.TestCase):\n    def __new__(cls, *a, **k):\n        return super().__new__(cls)\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_testcase_hash.py",
+            "import unittest\nclass TestCustomHash(unittest.TestCase):\n    def __hash__(self):\n        return 1\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_testclass_eq.py",
+            "class TestCustomEq:\n    def __eq__(self, other):\n        return True\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_class_getattribute.py",
+            "class TestAttr:\n    def __getattribute__(self, name):\n        return super().__getattribute__(name)\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_syntax_error.py",
+            "def test_broken(:\n    pass\n",
+        ),
+    ];
+
+    for (path, src) in negatives {
+        tree.insert(*path, src.as_bytes().to_vec());
+    }
+
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+
+    assert!(
+        graph.has_pure_static_import_closure("tests/test_pure_positive.py"),
+        "expected tests/test_pure_positive.py to be provably pure-static"
+    );
+    assert!(
+        !graph.has_pure_static_import_closure("tests/impure_pkg/test_under_impure_init.py"),
+        "ancestor tests/impure_pkg/__init__.py side effect must fail closed"
+    );
+
+    for (path, _) in negatives {
+        assert!(
+            !graph.has_pure_static_import_closure(path),
+            "expected fail-closed negative case '{path}' to return false"
+        );
+    }
+}
+
+#[test]
+fn compute_file_collection_keys_invalidation_and_conftest_independence() {
+    let base_tree = |test_src: &[u8],
+                     helper_src: &[u8],
+                     init_src: &[u8],
+                     conftest_src: &[u8],
+                     local_dep_src: &[u8]| {
+        let mut tree = InMemoryTree::default();
+        tree.insert(
+            "pyproject.toml",
+            b"[project]\nname = \"demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+                .to_vec(),
+        );
+        tree.insert("src/demo/__init__.py", init_src.to_vec());
+        tree.insert("src/demo/helper.py", helper_src.to_vec());
+        tree.insert("src/demo/local_only.py", local_dep_src.to_vec());
+        tree.insert("tests/sub/conftest.py", conftest_src.to_vec());
+        tree.insert("tests/sub/test_sample.py", test_src.to_vec());
+        tree
+    };
+
+    let test_v1 = br#"
+import pytest
+from demo.helper import VALUE
+
+@pytest.mark.real_ray
+def test_one():
+    from demo.local_only import LOCAL_VAL
+    assert VALUE == LOCAL_VAL
+"#;
+    let helper_v1 = b"VALUE = 1\n";
+    let init_v1 = b"PKG = 'demo'\n";
+    let conftest_v1 = b"import pytest\n";
+    let local_v1 = b"LOCAL_VAL = 1\n";
+
+    let mut env_v1 = BTreeMap::new();
+    env_v1.insert("DJANGO_SETTINGS_MODULE".to_owned(), "settings.a".to_owned());
+
+    let g1 = DependencyGraph::build(
+        &base_tree(test_v1, helper_v1, init_v1, conftest_v1, local_v1),
+        None,
+        GraphConfig::default(),
+    );
+    let (pure1, closure1) = g1.collection_import_closure("tests/sub/test_sample.py");
+    assert!(pure1);
+    assert_eq!(
+        closure1,
+        BTreeSet::from([
+            "src/demo/__init__.py".to_owned(),
+            "src/demo/helper.py".to_owned(),
+            "tests/sub/test_sample.py".to_owned(),
+        ]),
+        "collection closure must include only top-level imports & ancestor __init__.py (not conftest.py or local imports)"
+    );
+
+    let all_keys = g1.compute_file_collection_keys(&env_v1, ConfidenceTier::FullVerified);
+    assert_eq!(all_keys.len(), 1);
+    let rec1 = g1.compute_file_collection_key_for_path(
+        "tests/sub/test_sample.py",
+        &env_v1,
+        ConfidenceTier::FullVerified,
+    );
+    assert_eq!(all_keys[0].cache_key, rec1.cache_key);
+    assert!(rec1.pure_static_collection_surface);
+    assert_eq!(rec1.cache_key.len(), 64);
+    assert_eq!(rec1.closure_file_count, 3);
+
+    // Subdirectory conftest edit and function-local import edit do NOT change
+    // collection_import_closure key (conftest.py is hashed separately in collection_env_fp).
+    let g_conftest_local = DependencyGraph::build(
+        &base_tree(
+            test_v1,
+            helper_v1,
+            init_v1,
+            b"import pytest\nX = 999\n",
+            b"LOCAL_VAL = 999\n",
+        ),
+        None,
+        GraphConfig::default(),
+    );
+    let rec_conftest_local = g_conftest_local.compute_file_collection_key_for_path(
+        "tests/sub/test_sample.py",
+        &env_v1,
+        ConfidenceTier::FullVerified,
+    );
+    assert_eq!(rec1.cache_key, rec_conftest_local.cache_key);
+
+    // Editing test file invalidates key.
+    let g_test = DependencyGraph::build(
+        &base_tree(
+            br#"
+import pytest
+from demo.helper import VALUE
+
+@pytest.mark.real_ray
+def test_one():
+    from demo.local_only import LOCAL_VAL
+    assert VALUE == LOCAL_VAL + 0
+"#,
+            helper_v1,
+            init_v1,
+            conftest_v1,
+            local_v1,
+        ),
+        None,
+        GraphConfig::default(),
+    );
+    assert_ne!(
+        rec1.cache_key,
+        g_test
+            .compute_file_collection_key_for_path(
+                "tests/sub/test_sample.py",
+                &env_v1,
+                ConfidenceTier::FullVerified
+            )
+            .cache_key
+    );
+
+    // Editing imported helper invalidates key.
+    let g_helper = DependencyGraph::build(
+        &base_tree(test_v1, b"VALUE = 2\n", init_v1, conftest_v1, local_v1),
+        None,
+        GraphConfig::default(),
+    );
+    assert_ne!(
+        rec1.cache_key,
+        g_helper
+            .compute_file_collection_key_for_path(
+                "tests/sub/test_sample.py",
+                &env_v1,
+                ConfidenceTier::FullVerified
+            )
+            .cache_key
+    );
+
+    // Editing ancestor `__init__.py` invalidates key.
+    let g_init = DependencyGraph::build(
+        &base_tree(
+            test_v1,
+            helper_v1,
+            b"PKG = 'demo2'\n",
+            conftest_v1,
+            local_v1,
+        ),
+        None,
+        GraphConfig::default(),
+    );
+    assert_ne!(
+        rec1.cache_key,
+        g_init
+            .compute_file_collection_key_for_path(
+                "tests/sub/test_sample.py",
+                &env_v1,
+                ConfidenceTier::FullVerified
+            )
+            .cache_key
+    );
+
+    // Changing allowlisted env var or confidence tier invalidates key.
+    let mut env_v2 = BTreeMap::new();
+    env_v2.insert("DJANGO_SETTINGS_MODULE".to_owned(), "settings.b".to_owned());
+    assert_ne!(
+        rec1.cache_key,
+        g1.compute_file_collection_key_for_path(
+            "tests/sub/test_sample.py",
+            &env_v2,
+            ConfidenceTier::FullVerified
+        )
+        .cache_key
+    );
+    assert_ne!(
+        rec1.cache_key,
+        g1.compute_file_collection_key_for_path(
+            "tests/sub/test_sample.py",
+            &env_v1,
+            ConfidenceTier::StrictImpacted
+        )
+        .cache_key
+    );
+}

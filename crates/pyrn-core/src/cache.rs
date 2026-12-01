@@ -35,6 +35,21 @@ pub struct CachedTestEntry {
     pub hit_count: i64,
 }
 
+/// Stored empty-collection certification for one test file under a specific selector/environment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedEmptyCollectionEntry {
+    pub cache_key: String,
+    pub role: SlotRole,
+    pub project_fp: String,
+    pub collection_env_fp: String,
+    pub file_path: String,
+    pub deselected_count: usize,
+    pub commit_sha: String,
+    pub confidence_tier: String,
+    pub created_at_epoch_s: i64,
+    pub hit_count: i64,
+}
+
 /// Aggregate cache health statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStats {
@@ -46,6 +61,10 @@ pub struct CacheStats {
     pub passed_entries: i64,
     pub failed_entries: i64,
     pub skipped_entries: i64,
+    #[serde(default)]
+    pub empty_collection_entries: i64,
+    #[serde(default)]
+    pub empty_collection_hits: i64,
 }
 
 /// SQLite WAL content-addressed test cache safe for concurrent multi-worktree access.
@@ -101,6 +120,23 @@ impl CasTestCache {
                 ON test_cache (role, project_fp, nodeid);
             CREATE INDEX IF NOT EXISTS idx_test_cache_created
                 ON test_cache (created_at_epoch_s);
+            CREATE TABLE IF NOT EXISTS collection_empty_cache (
+                role TEXT NOT NULL,
+                project_fp TEXT NOT NULL,
+                collection_env_fp TEXT NOT NULL,
+                cache_key TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                deselected_count INTEGER NOT NULL DEFAULT 0,
+                commit_sha TEXT NOT NULL,
+                confidence_tier TEXT NOT NULL,
+                created_at_epoch_s INTEGER NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (role, project_fp, collection_env_fp, cache_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_collection_empty_file
+                ON collection_empty_cache (role, project_fp, file_path);
+            CREATE INDEX IF NOT EXISTS idx_collection_empty_created
+                ON collection_empty_cache (created_at_epoch_s);
             "#,
         )?;
         Ok(())
@@ -251,8 +287,115 @@ impl CasTestCache {
         Ok(found)
     }
 
-    /// Delete cache entries older than `max_age_days` days (or all entries if `max_age_days == 0`).
-    /// Returns the number of rows pruned.
+    /// Insert or update a batch of verified empty-collection file entries inside one ACID transaction.
+    pub fn put_empty_collection_batch(
+        &mut self,
+        entries: &[CachedEmptyCollectionEntry],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let now = now_epoch_s();
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO collection_empty_cache (
+                    role, project_fp, collection_env_fp, cache_key, file_path,
+                    deselected_count, commit_sha, confidence_tier, created_at_epoch_s, hit_count
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(role, project_fp, collection_env_fp, cache_key) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    deselected_count = excluded.deselected_count,
+                    commit_sha = excluded.commit_sha,
+                    confidence_tier = excluded.confidence_tier,
+                    created_at_epoch_s = excluded.created_at_epoch_s
+                "#,
+            )?;
+            for e in entries {
+                let ts = if e.created_at_epoch_s > 0 {
+                    e.created_at_epoch_s
+                } else {
+                    now
+                };
+                let deselected = i64::try_from(e.deselected_count).unwrap_or(i64::MAX);
+                stmt.execute(params![
+                    e.role.as_str(),
+                    e.project_fp,
+                    e.collection_env_fp,
+                    e.cache_key,
+                    e.file_path,
+                    deselected,
+                    e.commit_sha,
+                    e.confidence_tier,
+                    ts,
+                    e.hit_count,
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Batch lookup returning verified empty-collection hits under
+    /// `(role, project_fp, collection_env_fp, cache_key)` and optionally bumping `hit_count`.
+    pub fn lookup_empty_collection_hits(
+        &mut self,
+        role: SlotRole,
+        project_fp: &str,
+        collection_env_fp: &str,
+        keys: &[String],
+        record_hits: bool,
+    ) -> Result<BTreeMap<String, CachedEmptyCollectionEntry>> {
+        let mut found = BTreeMap::new();
+        if keys.is_empty() {
+            return Ok(found);
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut select_stmt = tx.prepare_cached(
+                r#"
+                SELECT role, project_fp, collection_env_fp, cache_key, file_path,
+                       deselected_count, commit_sha, confidence_tier, created_at_epoch_s, hit_count
+                FROM collection_empty_cache
+                WHERE role = ?1 AND project_fp = ?2 AND collection_env_fp = ?3 AND cache_key = ?4
+                "#,
+            )?;
+            let mut bump_stmt = tx.prepare_cached(
+                r#"
+                UPDATE collection_empty_cache
+                SET hit_count = hit_count + 1
+                WHERE role = ?1 AND project_fp = ?2 AND collection_env_fp = ?3 AND cache_key = ?4
+                "#,
+            )?;
+            for key in keys {
+                if let Some(entry) = select_stmt
+                    .query_row(
+                        params![role.as_str(), project_fp, collection_env_fp, key],
+                        row_to_empty_collection_entry,
+                    )
+                    .optional()?
+                {
+                    if record_hits {
+                        bump_stmt.execute(params![
+                            role.as_str(),
+                            project_fp,
+                            collection_env_fp,
+                            key
+                        ])?;
+                    }
+                    found.insert(key.clone(), entry);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(found)
+    }
+
+    /// Delete cache entries older than `max_age_days` days (or all entries if `max_age_days == 0`)
+    /// across both `test_cache` and `collection_empty_cache`. Returns total rows pruned.
     pub fn prune_older_than_days(
         &mut self,
         max_age_days: u64,
@@ -261,23 +404,45 @@ impl CasTestCache {
         let cutoff = if max_age_days == 0 {
             i64::MAX
         } else {
-            now_epoch_s().saturating_sub((max_age_days * 86_400) as i64)
+            let delta = i64::try_from(max_age_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+            now_epoch_s().saturating_sub(delta)
         };
+        let tx = self.conn.transaction()?;
         let removed = match role_filter {
-            Some(role) => self.conn.execute(
-                "DELETE FROM test_cache WHERE created_at_epoch_s <= ?1 AND role = ?2",
-                params![cutoff, role.as_str()],
-            )?,
-            None => self.conn.execute(
-                "DELETE FROM test_cache WHERE created_at_epoch_s <= ?1",
-                params![cutoff],
-            )?,
+            Some(role) => {
+                let r1 = tx.execute(
+                    "DELETE FROM test_cache WHERE created_at_epoch_s <= ?1 AND role = ?2",
+                    params![cutoff, role.as_str()],
+                )?;
+                let r2 = tx.execute(
+                    "DELETE FROM collection_empty_cache WHERE created_at_epoch_s <= ?1 AND role = ?2",
+                    params![cutoff, role.as_str()],
+                )?;
+                r1 + r2
+            }
+            None => {
+                let r1 = tx.execute(
+                    "DELETE FROM test_cache WHERE created_at_epoch_s <= ?1",
+                    params![cutoff],
+                )?;
+                let r2 = tx.execute(
+                    "DELETE FROM collection_empty_cache WHERE created_at_epoch_s <= ?1",
+                    params![cutoff],
+                )?;
+                r1 + r2
+            }
         };
+        tx.commit()?;
         Ok(removed)
     }
 
     /// Return aggregate health statistics for `pyrn cache status`.
     pub fn stats(&self) -> Result<CacheStats> {
+        let (empty_entries, empty_hits): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(hit_count), 0) FROM collection_empty_cache",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let row = self.conn.query_row(
             r#"
             SELECT
@@ -302,11 +467,33 @@ impl CasTestCache {
                     passed_entries: r.get(5)?,
                     failed_entries: r.get(6)?,
                     skipped_entries: r.get(7)?,
+                    empty_collection_entries: empty_entries,
+                    empty_collection_hits: empty_hits,
                 })
             },
         )?;
         Ok(row)
     }
+}
+
+fn row_to_empty_collection_entry(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<CachedEmptyCollectionEntry> {
+    let role_s: String = r.get(0)?;
+    let role = SlotRole::parse(&role_s).unwrap_or(SlotRole::Agent);
+    let deselected_raw: i64 = r.get(5)?;
+    Ok(CachedEmptyCollectionEntry {
+        role,
+        project_fp: r.get(1)?,
+        collection_env_fp: r.get(2)?,
+        cache_key: r.get(3)?,
+        file_path: r.get(4)?,
+        deselected_count: usize::try_from(deselected_raw.max(0)).unwrap_or(0),
+        commit_sha: r.get(6)?,
+        confidence_tier: r.get(7)?,
+        created_at_epoch_s: r.get(8)?,
+        hit_count: r.get(9)?,
+    })
 }
 
 fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedTestEntry> {
