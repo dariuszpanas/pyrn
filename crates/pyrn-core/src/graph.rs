@@ -1720,6 +1720,17 @@ impl DependencyGraph {
                     pure = false;
                     continue;
                 }
+                if imp.level == 0
+                    && import_uses_shadowed_trusted_root(
+                        imp,
+                        file_path,
+                        &curr_path,
+                        &self.module_to_path,
+                        &self.py_files,
+                    )
+                {
+                    pure = false;
+                }
                 if imp.is_whole_module {
                     for name in &imp.names {
                         if let Some(target_path) = self.module_to_path.get(name) {
@@ -1856,6 +1867,98 @@ fn dotted_targets_indexed_repo_prefix(
         };
         cur = parent;
     }
+}
+
+/// External standard-library and framework root module names whose implementations are trusted
+/// by the static collection-surface prover (`parser.rs`). If any indexed repository module or
+/// non-package directory on pytest's `sys.path` shadows one of these roots, we must fail closed.
+const TRUSTED_STATIC_EXTERNAL_ROOTS: &[&str] = &[
+    "abc",
+    "contextlib",
+    "dataclasses",
+    "django",
+    "enum",
+    "functools",
+    "pytest",
+    "re",
+    "typing",
+    "typing_extensions",
+    "unittest",
+];
+
+fn import_uses_shadowed_trusted_root(
+    imp: &crate::parser::ImportRef,
+    root_test_path: &str,
+    curr_path: &str,
+    module_to_path: &BTreeMap<String, String>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> bool {
+    let check_root = |root: &str| -> bool {
+        if !TRUSTED_STATIC_EXTERNAL_ROOTS.contains(&root) {
+            return false;
+        }
+        if dotted_targets_indexed_repo_prefix(root, module_to_path) {
+            return true;
+        }
+        // Check repo root, `src/`, and any non-package ancestor directory of `root_test_path` or
+        // `curr_path` (which pytest `--import-mode=prepend` adds to `sys.path`).
+        dir_shadows_module_root("", root, py_files)
+            || dir_shadows_module_root("src", root, py_files)
+            || non_package_ancestors_shadow_root(root_test_path, root, py_files)
+            || non_package_ancestors_shadow_root(curr_path, root, py_files)
+    };
+
+    if let Some(ref m) = imp.module {
+        let root = m.split('.').next().unwrap_or(m);
+        return check_root(root);
+    }
+    imp.names.iter().any(|n| {
+        let root = n.split('.').next().unwrap_or(n);
+        check_root(root)
+    })
+}
+
+fn non_package_ancestors_shadow_root(
+    rel_path: &str,
+    root: &str,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> bool {
+    let mut cur = parent_dir(rel_path);
+    while !cur.is_empty() {
+        let has_init = py_files.contains_key(&format!("{cur}/__init__.py"));
+        if !has_init && dir_shadows_module_root(&cur, root, py_files) {
+            return true;
+        }
+        cur = parent_dir(&cur);
+    }
+    false
+}
+
+fn dir_shadows_module_root(
+    dir: &str,
+    root: &str,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> bool {
+    let (file_cand, init_cand, ns_prefix) = if dir.is_empty() {
+        (
+            format!("{root}.py"),
+            format!("{root}/__init__.py"),
+            format!("{root}/"),
+        )
+    } else {
+        (
+            format!("{dir}/{root}.py"),
+            format!("{dir}/{root}/__init__.py"),
+            format!("{dir}/{root}/"),
+        )
+    };
+    if py_files.contains_key(&file_cand) || py_files.contains_key(&init_cand) {
+        return true;
+    }
+    py_files
+        .range(ns_prefix.clone()..)
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(&ns_prefix))
 }
 
 fn detect_source_roots(
