@@ -2038,7 +2038,14 @@ fn compute_collection_env_fingerprint(
     };
 
     // Fail closed if any ancestor directory of a selected test file (or repo root / `tests`)
-    // contains an on-disk `conftest.py` that is not indexed in `tree` (e.g. gitignored).
+    // contains an on-disk `conftest.py` that is not indexed in `tree` (e.g. gitignored), or an
+    // indexed `conftest.py` that is neither explicitly allowlisted in `pure_collection_hooks`
+    // nor statically proved side-effect-free at import time (`collection_import_closure`).
+    let pure_hooks_set: BTreeSet<&str> = pyrn_cfg
+        .pure_collection_hooks
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut check_dirs: BTreeSet<String> = BTreeSet::from([String::new(), "tests".to_owned()]);
     for f in selected_files {
         let mut cur = f.as_str();
@@ -2057,6 +2064,12 @@ fn compute_collection_env_fingerprint(
         };
         let disk_cf = project_canon.join(&rel_cf);
         if disk_cf.is_file() && tree.get(&rel_cf).is_none() {
+            return None;
+        }
+        if tree.get(&rel_cf).is_some()
+            && !pure_hooks_set.contains(rel_cf.as_str())
+            && !graph.collection_import_closure(&rel_cf).0
+        {
             return None;
         }
     }
