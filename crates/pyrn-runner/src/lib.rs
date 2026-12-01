@@ -2360,7 +2360,7 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         }
     }
 
-    let verdict = compute_verdict(
+    let mut verdict = compute_verdict(
         failed,
         errors,
         timed_out,
@@ -2368,7 +2368,15 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         flaky,
         !collection_errors.is_empty(),
     );
-    let exit_code = verdict.exit_code();
+    let mut exit_code = verdict.exit_code();
+    if pass2.coverage_threshold_error.is_some() {
+        if exit_code == 0 {
+            exit_code = 1;
+        }
+        if matches!(verdict, ExecVerdict::Pass | ExecVerdict::Flaky) {
+            verdict = ExecVerdict::Failed;
+        }
+    }
 
     let mut worker_stats = pass1.worker_stats;
     worker_stats.extend(pass2.worker_stats);
@@ -2664,6 +2672,36 @@ mod cas_config_tests {
         assert_eq!(merged.flaky, 1);
         assert_eq!(merged.passed, 0);
         assert_ne!(merged.exit_code, 0);
+
+        // Pass 2 coverage-threshold failure must preserve Failed verdict and exit_code 1
+        // even when all tests pass or are flaky.
+        let mut cov_p1 = empty_report(
+            "cold",
+            SlotRole::Verify,
+            ConfidenceTier::FullVerified,
+            1,
+            "ok",
+            10,
+            1,
+        );
+        cov_p1.results = vec![make_rec("tests/t.py::test_ok", TestOutcome::Passed, 1)];
+        let mut cov_p2 = empty_report(
+            "cold",
+            SlotRole::Verify,
+            ConfidenceTier::FullVerified,
+            1,
+            "ok",
+            10,
+            1,
+        );
+        cov_p2.results = vec![make_rec("tests/t.py::test_ok", TestOutcome::Passed, 1)];
+        cov_p2.coverage_threshold_error =
+            Some("Coverage failure: total 50.0% is below --cov-fail-under=80".to_owned());
+        let cov_merged = merge_fallback_run_reports(cov_p1, cov_p2, 0);
+        assert_eq!(cov_merged.passed, 1);
+        assert_eq!(cov_merged.verdict, ExecVerdict::Failed);
+        assert_eq!(cov_merged.exit_code, 1);
+        assert!(cov_merged.coverage_threshold_error.is_some());
     }
 
     #[cfg(unix)]
