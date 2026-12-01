@@ -1166,6 +1166,7 @@ fn hash_explicit_pytest_configs(
             return (false, None);
         };
         if let Some(auto_cfg) = auto_cfg_opt {
+            has_any_payload = true;
             let Ok(bytes) = fs::read(&auto_cfg) else {
                 return (false, None);
             };
@@ -1179,6 +1180,18 @@ fn hash_explicit_pytest_configs(
                 let p = PathBuf::from(&entry);
                 resolved_pythonpaths.push(if p.is_absolute() { p } else { cfg_dir.join(p) });
             }
+            if let Some(rel) = env_fp::strip_prefix_portable(&auto_cfg, &project_canon) {
+                hasher.update(b"loc:auto\0");
+                hasher.update(&(rel.len() as u64).to_le_bytes());
+                hasher.update(rel.as_bytes());
+            } else {
+                let loc = auto_cfg.to_string_lossy().replace('\\', "/");
+                hasher.update(b"loc:auto_external\0");
+                hasher.update(&(loc.len() as u64).to_le_bytes());
+                hasher.update(loc.as_bytes());
+            }
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
         }
     }
 
@@ -1725,6 +1738,26 @@ mod cas_config_tests {
         assert_ne!(
             h_d1, h_d2,
             "dotted TOML tool.pytest.ini_options.pythonpath must be recognized and content-hashed"
+        );
+
+        // Auto-discovered `pytest.toml` / `.pytest.toml` location and bytes (e.g. `addopts`)
+        // must invalidate the runtime fingerprint and daemon `core_epoch` even without `pythonpath`.
+        let wt_pt = tmp.path().join("wt_pytest_toml");
+        fs::create_dir_all(&wt_pt).unwrap();
+        fs::write(wt_pt.join("pytest.toml"), "[pytest]\naddopts = [\"-v\"]\n").unwrap();
+        let (ok_pt1, h_pt1) = hash_explicit_pytest_configs(&wt_pt, None, &[], None);
+        let fp_pt1 = scan_repo_fingerprint(&wt_pt, &PyrnConfig::default());
+        fs::write(wt_pt.join("pytest.toml"), "[pytest]\naddopts = [\"-q\"]\n").unwrap();
+        let (ok_pt2, h_pt2) = hash_explicit_pytest_configs(&wt_pt, None, &[], None);
+        let fp_pt2 = scan_repo_fingerprint(&wt_pt, &PyrnConfig::default());
+        assert!(ok_pt1 && ok_pt2);
+        assert_ne!(
+            h_pt1, h_pt2,
+            "editing auto-discovered pytest.toml bytes must invalidate config fingerprint"
+        );
+        assert_ne!(
+            fp_pt1.core_epoch, fp_pt2.core_epoch,
+            "editing pytest.toml must invalidate daemon core_epoch"
         );
     }
 

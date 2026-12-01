@@ -3496,7 +3496,7 @@ mod tests {
             .expect("relative PATH entry must resolve against project_root");
         assert_eq!(
             clean_canonical_path(resolved),
-            clean_canonical_path(project_exe)
+            preserve_leaf_canonicalize_parent(&project_exe).unwrap()
         );
 
         // 2. Relative slash-containing python_exe and relative PATH entries missing from

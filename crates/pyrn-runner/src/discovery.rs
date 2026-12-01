@@ -962,6 +962,8 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
         let is_cfg = rel == "pyproject.toml"
             || rel == ".pyrn.toml"
             || rel == "pyrn.toml"
+            || rel == "pytest.toml"
+            || rel == ".pytest.toml"
             || rel == "pytest.ini"
             || rel == ".pytest.ini"
             || rel == "tox.ini"
