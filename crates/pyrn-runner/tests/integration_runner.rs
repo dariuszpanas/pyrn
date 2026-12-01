@@ -4342,10 +4342,11 @@ async fn collection_empty_cache_respects_pure_collection_hooks_and_fails_closed_
     assert_eq!(u2.report.exit_code, 0);
     assert_eq!(u2.report.empty_collection_cached, 0);
 
-    // 2. Opt in `scripts/tax_hook.py` via `[runner].pure_collection_hooks` -> seeds & hits!
+    // 2. Opt in `tests/conftest.py` and `scripts/tax_hook.py` via `[runner].pure_collection_hooks`
+    //    -> seeds & hits!
     fs::write(
         repo.join(".pyrn.toml"),
-        "[runner]\npure_collection_hooks = [\"scripts/tax_hook.py\"]\n",
+        "[runner]\npure_collection_hooks = [\"tests/conftest.py\", \"scripts/tax_hook.py\"]\n",
     )
     .unwrap();
     let v1 = execute_unified_run(&make_opts()).await.expect("verified 1");
@@ -4390,6 +4391,11 @@ async fn collection_empty_cache_respects_pure_collection_hooks_and_fails_closed_
 
     // 5. An unallowlisted conftest implementing only `pytest_itemcollected` (adding markers
     //    before deselection) must fail closed and never seed collection_empty_cache!
+    fs::write(
+        repo.join(".pyrn.toml"),
+        "[runner]\npure_collection_hooks = [\"scripts/tax_hook.py\"]\n",
+    )
+    .unwrap();
     fs::write(
         repo.join("tests/conftest.py"),
         "import pytest\n\ndef pytest_itemcollected(item):\n    item.add_marker(pytest.mark.slow)\n",
@@ -4457,6 +4463,34 @@ async fn collection_empty_cache_respects_pure_collection_hooks_and_fails_closed_
     assert_eq!(
         cf2.report.passed, 1,
         "test must still execute when unverified pytest_configure widens python_functions"
+    );
+
+    // 7. An unallowlisted conftest with ZERO pytest hooks that mutates `_pytest` collection at
+    //    import time based on a dynamically named env var must fail closed and never seed!
+    fs::write(repo.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "import os\nimport _pytest.python\n\nif not os.getenv(''.join(['PYRN_IMP', '_ALLOW'])):\n    _pytest.python.Module.collect = lambda self: []\n",
+    )
+    .unwrap();
+    let imp1 = execute_unified_run(&cfg_opts)
+        .await
+        .expect("import-time mutation 1");
+    assert_eq!(imp1.report.exit_code, 0, "{:?}", imp1.report);
+    assert!(
+        imp1.report.empty_collected_files.is_empty(),
+        "unallowlisted conftest with import-time side effects must fail closed: {:?}",
+        imp1.report.empty_collected_files
+    );
+    let mut imp_env = BTreeMap::new();
+    imp_env.insert("PYRN_IMP_ALLOW".to_owned(), "1".to_owned());
+    let imp2 = execute_unified_run_with_env(&cfg_opts, Some(&imp_env))
+        .await
+        .expect("import-time mutation 2 with env change");
+    assert_eq!(imp2.report.empty_collection_cached, 0);
+    assert_eq!(
+        imp2.report.passed, 1,
+        "test must still execute after import-time conftest env var flips"
     );
 }
 
