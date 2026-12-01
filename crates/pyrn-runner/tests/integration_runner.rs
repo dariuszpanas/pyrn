@@ -4112,6 +4112,7 @@ async fn collection_empty_cache_skips_pure_static_files_invalidates_and_dual_see
                 tier,
                 cache_dir: Some(cache_dir.path().to_path_buf()),
                 test_timeout_secs: 20,
+                extra_pytest_args: vec!["-p".to_owned(), "no:locust".to_owned()],
                 ..RunConfig::default()
             },
             cache: true,
@@ -4320,6 +4321,7 @@ async fn collection_empty_cache_respects_pure_collection_hooks_and_fails_closed_
             tier: ConfidenceTier::FullVerified,
             cache_dir: Some(cache_dir.path().to_path_buf()),
             test_timeout_secs: 20,
+            extra_pytest_args: vec!["-p".to_owned(), "no:locust".to_owned()],
             ..RunConfig::default()
         },
         cache: true,
@@ -4407,6 +4409,55 @@ async fn collection_empty_cache_respects_pure_collection_hooks_and_fails_closed_
         .await
         .expect("itemcollected 2");
     assert_eq!(ic2.report.empty_collection_cached, 0);
+
+    // 6. An unallowlisted conftest implementing `pytest_configure` (which can dynamically alter
+    //    `python_functions` or other collection rules) must fail closed and never seed!
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npython_functions = [\"disabled_*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "import os\n\ndef pytest_configure(config):\n    key = ''.join(['PYRN_CFG', '_PREFIX'])\n    config.addinivalue_line('python_functions', os.getenv(key, 'disabled_*'))\n",
+    )
+    .unwrap();
+    let cfg_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_tagged.py".to_owned()],
+            markers: None,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            extra_pytest_args: vec!["-p".to_owned(), "no:locust".to_owned()],
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let cf1 = execute_unified_run(&cfg_opts)
+        .await
+        .expect("pytest_configure 1");
+    assert_eq!(cf1.report.exit_code, 0, "{:?}", cf1.report);
+    assert!(
+        cf1.report.empty_collected_files.is_empty(),
+        "unverified pytest_configure startup hook must fail closed: {:?}",
+        cf1.report.empty_collected_files
+    );
+    let mut cfg_env = BTreeMap::new();
+    cfg_env.insert("PYRN_CFG_PREFIX".to_owned(), "test_*".to_owned());
+    let cf2 = execute_unified_run_with_env(&cfg_opts, Some(&cfg_env))
+        .await
+        .expect("pytest_configure 2 with env change");
+    assert_eq!(cf2.report.empty_collection_cached, 0);
+    assert_eq!(
+        cf2.report.passed, 1,
+        "test must still execute when unverified pytest_configure widens python_functions"
+    );
 }
 
 #[tokio::test]
@@ -4499,6 +4550,7 @@ async fn collection_empty_cache_fails_closed_on_parent_package_skip_daemon_and_k
             tier: ConfidenceTier::FullVerified,
             cache_dir: Some(cache_dir.path().to_path_buf()),
             test_timeout_secs: 20,
+            extra_pytest_args: vec!["-p".to_owned(), "no:locust".to_owned()],
             ..RunConfig::default()
         },
         cache: true,
@@ -4540,7 +4592,7 @@ async fn collection_empty_cache_fails_closed_on_parent_package_skip_daemon_and_k
         role: SlotRole::Verify,
         cache_dir: Some(d_cache.clone()),
         sqlite_template: false,
-        extra_pytest_args: Vec::new(),
+        extra_pytest_args: vec!["-p".to_owned(), "no:locust".to_owned()],
     };
     let server_handle = tokio::spawn(async move {
         let _ = pyrn_runner::serve_daemon(daemon_cfg).await;
@@ -4569,6 +4621,7 @@ async fn collection_empty_cache_fails_closed_on_parent_package_skip_daemon_and_k
             tier: ConfidenceTier::FullVerified,
             cache_dir: Some(d_cache.clone()),
             test_timeout_secs: 20,
+            extra_pytest_args: vec!["-p".to_owned(), "no:locust".to_owned()],
             ..RunConfig::default()
         },
         daemon,
@@ -4641,6 +4694,7 @@ async fn dynamic_plugin_registration_triggers_fallback_preserves_failures_and_bl
             cache_dir: Some(cache_dir.path().to_path_buf()),
             test_timeout_secs: 20,
             reruns,
+            extra_pytest_args: vec!["-p".to_owned(), "no:locust".to_owned()],
             ..RunConfig::default()
         },
         cache: true,
