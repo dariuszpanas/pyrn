@@ -2667,6 +2667,18 @@ if __name__ == "__main__":
             "class Helper:\n    __test__ = True\n    def __hash__(self):\n        return 1\n    def test_x(self): pass\n",
         ),
         (
+            "tests/test_neg_testcase_add_type_eq.py",
+            "import unittest\nclass TestTypeEq(unittest.TestCase):\n    def addTypeEqualityFunc(self, typeobj, fn):\n        pass\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_testcase_runtest_prop.py",
+            "import unittest\nclass TestRunProp(unittest.TestCase):\n    @property\n    def runTest(self):\n        return lambda: None\n    def test_x(self): pass\n",
+        ),
+        (
+            "tests/test_neg_classmethod_property_stack.py",
+            "class TestDesc:\n    @classmethod\n    @property\n    def boom(cls):\n        return 1\n    def test_x(self): pass\n",
+        ),
+        (
             "tests/test_neg_class_getattribute.py",
             "class TestAttr:\n    def __getattribute__(self, name):\n        return super().__getattribute__(name)\n    def test_x(self): pass\n",
         ),
@@ -2932,5 +2944,27 @@ fn trusted_external_module_shadow_fails_closed() {
     assert!(
         !g2.has_pure_static_import_closure("tests/test_re_shadow.py"),
         "non-package tests/re.py shadow must fail closed"
+    );
+
+    // Case 3: non-package sibling `tests/helper.py` imported as `import helper` via pytest's
+    // default `--import-mode=prepend` must fail closed rather than being treated as external.
+    let mut tree3 = InMemoryTree::default();
+    tree3.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"prepend-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    tree3.insert(
+        "tests/helper.py",
+        b"import os\nSIDE_EFFECT = os.getenv('X')\n".to_vec(),
+    );
+    tree3.insert(
+        "tests/test_sibling_prepend.py",
+        b"import helper\ndef test_ok():\n    assert helper\n".to_vec(),
+    );
+    let g3 = DependencyGraph::build(&tree3, None, GraphConfig::default());
+    assert!(
+        !g3.has_pure_static_import_closure("tests/test_sibling_prepend.py"),
+        "non-package sibling import via pytest prepend mode must fail closed"
     );
 }
