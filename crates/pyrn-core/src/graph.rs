@@ -488,6 +488,19 @@ impl DependencyGraph {
             let current_mod = path_to_module.get(rel).map(String::as_str).unwrap_or("");
             let is_pkg_init = rel.ends_with("/__init__.py") || rel == "__init__.py";
 
+            // 5. Own package ancestor `__init__.py` preamble dependencies (importing `a.b.c`
+            //    executes `a/__init__.py` and `a/b/__init__.py`, including test packages).
+            for init_path in package_init_ancestors(rel, &py_files) {
+                add_edge(
+                    &mut forward_deps,
+                    rel,
+                    &init_path,
+                    EdgeKind::PackageInit,
+                    SymbolFilter::PreambleOnly,
+                    None,
+                );
+            }
+
             // 5a. Static & lazy Python imports (with exact symbol filters!)
             for imp in &parsed.imports {
                 if is_cf

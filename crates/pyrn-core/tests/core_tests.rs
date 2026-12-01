@@ -1849,3 +1849,230 @@ fn logger_channel_names_do_not_create_false_string_module_ref_hubs() {
         "get_logger('pkg.worker') must not create a false StringModuleRef edge while importlib.import_module('pkg.worker') still does"
     );
 }
+
+#[test]
+fn own_package_init_ancestors_invalidate_tests_in_tia_and_cas() {
+    let make_tree = |pkg_init: &[u8]| {
+        let mut tree = InMemoryTree::default();
+        tree.insert(
+            "pyproject.toml",
+            b"[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n".to_vec(),
+        );
+        tree.insert("tests/__init__.py", b"ROOT_FLAG = 1\n".to_vec());
+        tree.insert("tests/pkg/__init__.py", pkg_init.to_vec());
+        tree.insert(
+            "tests/pkg/test_mod.py",
+            b"def test_plain():\n    assert 1 + 1 == 2\n".to_vec(),
+        );
+        tree.insert(
+            "tests/other/test_other.py",
+            b"def test_other():\n    assert True\n".to_vec(),
+        );
+        tree
+    };
+
+    let init_v1 = "def unused_helper():\n    return 1\n";
+    let tree_v1 = make_tree(init_v1.as_bytes());
+    let graph_v1 = DependencyGraph::build(&tree_v1, None, GraphConfig::default());
+    let cfg_v1 = PyrnConfig::default();
+    let parsed_v1 = parse_python_file("tests/pkg/__init__.py", init_v1.as_bytes(), "h1", &cfg_v1);
+
+    // 1. Editing top-level preamble in `tests/pkg/__init__.py` invalidates `tests/pkg/test_mod.py`
+    //    even though `test_mod.py` does not explicitly import `tests.pkg`.
+    let init_preamble_edit = "EXTRA = 2\ndef unused_helper():\n    return 1\n";
+    let parsed_preamble = parse_python_file(
+        "tests/pkg/__init__.py",
+        init_preamble_edit.as_bytes(),
+        "h2",
+        &cfg_v1,
+    );
+    let preamble_syms = diff_python_symbols(&parsed_v1, &parsed_preamble);
+    let impact_preamble = graph_v1.compute_impact_with_symbols(
+        &[ChangedFileSpec {
+            path: "tests/pkg/__init__.py".to_owned(),
+            symbols: preamble_syms,
+        }],
+        ConfidenceTier::StrictImpacted,
+    );
+    let impacted_files: BTreeSet<String> = impact_preamble
+        .impacted
+        .iter()
+        .map(|f| f.test_file.clone())
+        .collect();
+    assert_eq!(
+        impacted_files,
+        BTreeSet::from(["tests/pkg/test_mod.py".to_owned()]),
+        "preamble change in tests/pkg/__init__.py must impact tests/pkg/test_mod.py without hitting sibling packages"
+    );
+
+    // 2. Under StrictImpacted (AST-level CAS), a comment-only edit in `tests/pkg/__init__.py`
+    //    keeps `tests/pkg/test_mod.py::test_plain`'s key stable, whereas a preamble edit
+    //    invalidates it (while leaving `tests/other/test_other.py` untouched).
+    let env = BTreeMap::new();
+    let strict_keys = |t: &InMemoryTree| -> BTreeMap<String, String> {
+        let g = DependencyGraph::build(t, None, GraphConfig::default());
+        g.compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .map(|k| (k.nodeid, k.cache_key))
+            .collect()
+    };
+    let s_v1 = strict_keys(&tree_v1);
+    let tree_comment_only = make_tree(b"# comment only\ndef unused_helper():\n    return 1\n");
+    let s_comment = strict_keys(&tree_comment_only);
+    assert_eq!(
+        s_v1.get("tests/pkg/test_mod.py::test_plain"),
+        s_comment.get("tests/pkg/test_mod.py::test_plain"),
+        "comment-only edit in __init__.py should keep StrictImpacted CAS key stable"
+    );
+    let tree_preamble = make_tree(init_preamble_edit.as_bytes());
+    let s_preamble = strict_keys(&tree_preamble);
+    assert_ne!(
+        s_v1.get("tests/pkg/test_mod.py::test_plain"),
+        s_preamble.get("tests/pkg/test_mod.py::test_plain"),
+        "preamble edit in __init__.py must invalidate StrictImpacted CAS key"
+    );
+    assert_eq!(
+        s_v1.get("tests/other/test_other.py::test_other"),
+        s_preamble.get("tests/other/test_other.py::test_other"),
+        "unrelated package StrictImpacted CAS key must remain stable"
+    );
+
+    // 3. FullVerified CAS cache key for `tests/pkg/test_mod.py::test_plain` changes when
+    //    `tests/pkg/__init__.py` changes (e.g. adding `pytestmark`), while `tests/other/test_other.py`
+    //    keeps its identical key.
+    let keys_v1: BTreeMap<String, String> = graph_v1
+        .compute_all_cache_keys(&env, ConfidenceTier::FullVerified)
+        .into_iter()
+        .map(|k| (k.nodeid, k.cache_key))
+        .collect();
+
+    let tree_v2 = make_tree(
+        b"import pytest\npytestmark = pytest.mark.selected\ndef unused_helper():\n    return 1\n",
+    );
+    let graph_v2 = DependencyGraph::build(&tree_v2, None, GraphConfig::default());
+    let keys_v2: BTreeMap<String, String> = graph_v2
+        .compute_all_cache_keys(&env, ConfidenceTier::FullVerified)
+        .into_iter()
+        .map(|k| (k.nodeid, k.cache_key))
+        .collect();
+
+    assert_ne!(
+        keys_v1.get("tests/pkg/test_mod.py::test_plain"),
+        keys_v2.get("tests/pkg/test_mod.py::test_plain"),
+        "CAS key must invalidate when ancestor tests/pkg/__init__.py changes"
+    );
+    assert_eq!(
+        keys_v1.get("tests/other/test_other.py::test_other"),
+        keys_v2.get("tests/other/test_other.py::test_other"),
+        "unrelated package test CAS key must remain stable"
+    );
+}
+
+#[cfg(feature = "fs")]
+#[test]
+fn load_from_fs_indexes_python_packages_named_target_build_dist_and_skips_build_outputs() {
+    use pyrn_core::TreeSource;
+
+    let dir = tempfile::tempdir().expect("temp repo");
+    let root = dir.path();
+
+    let write = |rel: &str, body: &str| {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, body).unwrap();
+    };
+
+    write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    // Python packages with build-like names inside `src/demo/`
+    write("src/demo/__init__.py", "");
+    for pkg in ["target", "build", "dist", "site", "tmp", "artifacts"] {
+        write(&format!("src/demo/{pkg}/__init__.py"), "");
+        write(
+            &format!("src/demo/{pkg}/mod.py"),
+            "def value():\n    return 42\n",
+        );
+    }
+    // PEP 420 namespace subdir directly inside a Python package (`src/demo/`)
+    write("src/demo/ns_parent/__init__.py", "");
+    write("src/demo/ns_parent/target/helper.py", "FLAG = True\n");
+    // Top-level Python package literally named `target/`
+    write("target/__init__.py", "");
+    write("target/top_mod.py", "TOP = 1\n");
+    // Nested test directories named `tests/target/` and `tests/site/` (without `__init__.py`),
+    // even when candidate marker files like `tests/mkdocs.yml` or `tests/Cargo.toml` exist nearby.
+    write(
+        "tests/target/test_attestation.py",
+        "from demo.target.mod import value\n\ndef test_val():\n    assert value() == 42\n",
+    );
+    write("tests/mkdocs.yml", "site_name: candidate-marker\n");
+    write("tests/site/test_site_suite.py", "def test_site(): pass\n");
+
+    // Non-package root build/output & cache directories that MUST still be skipped:
+    write("build/lib/generated.py", "X = 1\n");
+    write("dist/pkg.py", "X = 1\n");
+    write("site/index.py", "X = 1\n");
+    write("tmp/scratch.py", "X = 1\n");
+    write("artifacts/dump.py", "X = 1\n");
+    write(".venv/lib/site.py", "X = 1\n");
+    write("src/demo/__pycache__/cached.py", "X = 1\n");
+
+    let tree = InMemoryTree::load_from_fs(root).expect("load_from_fs");
+    let paths: BTreeSet<&str> = tree.paths().iter().map(String::as_str).collect();
+
+    for expected in [
+        "src/demo/target/__init__.py",
+        "src/demo/target/mod.py",
+        "src/demo/build/mod.py",
+        "src/demo/dist/mod.py",
+        "src/demo/site/mod.py",
+        "src/demo/tmp/mod.py",
+        "src/demo/artifacts/mod.py",
+        "src/demo/ns_parent/target/helper.py",
+        "target/__init__.py",
+        "target/top_mod.py",
+        "tests/target/test_attestation.py",
+        "tests/site/test_site_suite.py",
+    ] {
+        assert!(
+            paths.contains(expected),
+            "expected Python package/test path '{expected}' to be indexed; got: {paths:?}"
+        );
+    }
+
+    for skipped in [
+        "build/lib/generated.py",
+        "dist/pkg.py",
+        "site/index.py",
+        "tmp/scratch.py",
+        "artifacts/dump.py",
+        ".venv/lib/site.py",
+        "src/demo/__pycache__/cached.py",
+    ] {
+        assert!(
+            !paths.contains(skipped),
+            "expected build/cache output path '{skipped}' to be skipped; got: {paths:?}"
+        );
+    }
+
+    // End-to-end TIA check: editing `src/demo/target/mod.py` must impact `tests/target/test_attestation.py`.
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+    let impact = graph.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("src/demo/target/mod.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let impacted: BTreeSet<String> = impact
+        .impacted
+        .iter()
+        .map(|f| f.test_file.clone())
+        .collect();
+    assert_eq!(
+        impacted,
+        BTreeSet::from(["tests/target/test_attestation.py".to_owned()]),
+        "TIA must track imports into src/demo/target/mod.py"
+    );
+}
