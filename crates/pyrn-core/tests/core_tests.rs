@@ -2879,3 +2879,58 @@ def test_one():
         .cache_key
     );
 }
+
+#[test]
+fn trusted_external_module_shadow_fails_closed() {
+    // Case 1: repo-root `typing_extensions.py` shadows `typing_extensions.NewType` used in helper.
+    let mut tree1 = InMemoryTree::default();
+    tree1.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"shadow-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    tree1.insert(
+        "typing_extensions.py",
+        b"def NewType(name, tp):\n    return name\n".to_vec(),
+    );
+    tree1.insert("src/pkg/__init__.py", b"".to_vec());
+    tree1.insert(
+        "src/pkg/helper.py",
+        b"from typing_extensions import NewType\nAlias = NewType('Alias', 'int')\n".to_vec(),
+    );
+    tree1.insert(
+        "tests/test_shadow.py",
+        b"from pkg.helper import Alias\ndef test_ok():\n    assert Alias\n".to_vec(),
+    );
+    let g1 = DependencyGraph::build(&tree1, None, GraphConfig::default());
+    assert!(
+        !g1.has_pure_static_import_closure("tests/test_shadow.py"),
+        "repo-root typing_extensions.py shadow must fail closed"
+    );
+
+    // Case 2: sibling `tests/re.py` in non-package `tests/` shadows `re.compile` in imported helper.
+    let mut tree2 = InMemoryTree::default();
+    tree2.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"shadow-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    tree2.insert(
+        "tests/re.py",
+        b"def compile(pat):\n    return pat\n".to_vec(),
+    );
+    tree2.insert("src/pkg/__init__.py", b"".to_vec());
+    tree2.insert(
+        "src/pkg/re_helper.py",
+        b"import re\nPAT = re.compile(r'abc')\n".to_vec(),
+    );
+    tree2.insert(
+        "tests/test_re_shadow.py",
+        b"from pkg.re_helper import PAT\ndef test_ok():\n    assert PAT\n".to_vec(),
+    );
+    let g2 = DependencyGraph::build(&tree2, None, GraphConfig::default());
+    assert!(
+        !g2.has_pure_static_import_closure("tests/test_re_shadow.py"),
+        "non-package tests/re.py shadow must fail closed"
+    );
+}
