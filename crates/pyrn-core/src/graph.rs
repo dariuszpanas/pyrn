@@ -1721,7 +1721,7 @@ impl DependencyGraph {
                     continue;
                 }
                 if imp.level == 0
-                    && import_uses_shadowed_trusted_root(
+                    && import_has_shadowed_or_prepended_root(
                         imp,
                         file_path,
                         &curr_path,
@@ -1740,7 +1740,9 @@ impl DependencyGraph {
                                 &mut queue,
                                 &self.py_files,
                             );
-                        } else if dotted_targets_indexed_repo_prefix(name, &self.module_to_path) {
+                        } else if dotted_targets_indexed_repo_prefix(name, &self.module_to_path)
+                            || unresolved_root_exists_in_repo_roots(name, &self.py_files)
+                        {
                             pure = false;
                         }
                     }
@@ -1811,6 +1813,7 @@ impl DependencyGraph {
                     } else if imp.level > 0
                         || dotted_targets_indexed_repo_prefix(&base_mod, &self.module_to_path)
                         || dotted_targets_indexed_repo_prefix(&sub_mod, &self.module_to_path)
+                        || unresolved_root_exists_in_repo_roots(&base_mod, &self.py_files)
                     {
                         pure = false;
                     }
@@ -1886,7 +1889,7 @@ const TRUSTED_STATIC_EXTERNAL_ROOTS: &[&str] = &[
     "unittest",
 ];
 
-fn import_uses_shadowed_trusted_root(
+fn import_has_shadowed_or_prepended_root(
     imp: &crate::parser::ImportRef,
     root_test_path: &str,
     curr_path: &str,
@@ -1894,18 +1897,20 @@ fn import_uses_shadowed_trusted_root(
     py_files: &BTreeMap<String, ParsedPyFile>,
 ) -> bool {
     let check_root = |root: &str| -> bool {
-        if !TRUSTED_STATIC_EXTERNAL_ROOTS.contains(&root) {
-            return false;
-        }
-        if dotted_targets_indexed_repo_prefix(root, module_to_path) {
+        // Pytest's default `--import-mode=prepend` prepends non-package ancestor directories
+        // of the test module onto `sys.path`, so any sibling/ancestor module matching `root`
+        // can satisfy or shadow `import <root>` outside `module_to_path`.
+        if non_package_ancestors_shadow_root(root_test_path, root, py_files)
+            || non_package_ancestors_shadow_root(curr_path, root, py_files)
+        {
             return true;
         }
-        // Check repo root, `src/`, and any non-package ancestor directory of `root_test_path` or
-        // `curr_path` (which pytest `--import-mode=prepend` adds to `sys.path`).
-        dir_shadows_module_root("", root, py_files)
-            || dir_shadows_module_root("src", root, py_files)
-            || non_package_ancestors_shadow_root(root_test_path, root, py_files)
-            || non_package_ancestors_shadow_root(curr_path, root, py_files)
+        if TRUSTED_STATIC_EXTERNAL_ROOTS.contains(&root) {
+            return dotted_targets_indexed_repo_prefix(root, module_to_path)
+                || dir_shadows_module_root("", root, py_files)
+                || dir_shadows_module_root("src", root, py_files);
+        }
+        false
     };
 
     if let Some(ref m) = imp.module {
@@ -1916,6 +1921,14 @@ fn import_uses_shadowed_trusted_root(
         let root = n.split('.').next().unwrap_or(n);
         check_root(root)
     })
+}
+
+fn unresolved_root_exists_in_repo_roots(
+    dotted: &str,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> bool {
+    let root = dotted.split('.').next().unwrap_or(dotted);
+    dir_shadows_module_root("", root, py_files) || dir_shadows_module_root("src", root, py_files)
 }
 
 fn non_package_ancestors_shadow_root(

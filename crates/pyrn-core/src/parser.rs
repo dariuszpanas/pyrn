@@ -3887,7 +3887,7 @@ fn validate_func_header(
     if name.starts_with("pytest_") || matches!(name, "pytestmark" | "load_tests" | "__path__") {
         return (false, false, is_getattr);
     }
-    if class_bounds.is_some() && is_forbidden_class_hook(name, false, false) {
+    if class_bounds.is_some() && is_forbidden_class_hook(name, false, false, false) {
         return (false, false, is_getattr);
     }
 
@@ -3933,6 +3933,10 @@ fn validate_func_header(
         return (false, decorators.is_empty(), true);
     }
 
+    if !has_safe_decorator_stack(decorators, prov, class_bounds) {
+        return (false, false, false);
+    }
+
     let c_ok = decorators
         .iter()
         .all(|d| is_safe_collection_func_decorator(d, prov, class_bounds));
@@ -3940,6 +3944,59 @@ fn validate_func_header(
         .iter()
         .all(|d| is_safe_import_func_decorator(d, prov, class_bounds));
     (c_ok, i_ok, false)
+}
+
+fn has_safe_decorator_stack(
+    decorators: &[Expr],
+    prov: &TopLevelProvenance,
+    class_bounds: Option<&BTreeSet<String>>,
+) -> bool {
+    if decorators.len() <= 1 {
+        return true;
+    }
+    let mut descriptor_count = 0usize;
+    for dec in decorators {
+        if let Expr::Name(n) = dec
+            && prov.is_unshadowed_builtin(n.id.as_str(), class_bounds)
+        {
+            match n.id.as_str() {
+                // Reject `@property` in any stacked decorator combination (e.g. `@classmethod`
+                // over `@property`, which executes the getter on class attribute access in
+                // Python 3.9-3.12).
+                "property" => return false,
+                "classmethod" | "staticmethod" => {
+                    descriptor_count += 1;
+                    if descriptor_count > 1 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if descriptor_count == 1 {
+        return decorators.iter().all(|d| {
+            if let Expr::Name(n) = d
+                && matches!(n.id.as_str(), "classmethod" | "staticmethod")
+                && prov.is_unshadowed_builtin(n.id.as_str(), class_bounds)
+            {
+                return true;
+            }
+            if is_pure_pytest_mark_expr(d, prov, class_bounds) {
+                return true;
+            }
+            let target = match d {
+                Expr::Call(c) => c.func.as_ref(),
+                other => other,
+            };
+            matches!(
+                prov.resolve_verified_qualname(target, class_bounds),
+                Some((m, orig))
+                    if m == "unittest" && matches!(orig.as_str(), "skip" | "expectedFailure")
+            )
+        });
+    }
+    true
 }
 
 fn validate_class_def(
@@ -4044,7 +4101,12 @@ fn validate_class_def(
                 }
                 for t in &a.targets {
                     if let Expr::Name(n) = t {
-                        if is_forbidden_class_hook(n.id.as_str(), is_test_cls, has_enum_base) {
+                        if is_forbidden_class_hook(
+                            n.id.as_str(),
+                            is_test_cls,
+                            has_test_case_base,
+                            has_enum_base,
+                        ) {
                             c_ok = false;
                             i_ok = false;
                         } else if is_test_cls && config.matches_test_function(n.id.as_str()) {
@@ -4073,7 +4135,12 @@ fn validate_class_def(
                     return (false, false);
                 };
                 if a.value.is_some() {
-                    if is_forbidden_class_hook(n.id.as_str(), is_test_cls, has_enum_base) {
+                    if is_forbidden_class_hook(
+                        n.id.as_str(),
+                        is_test_cls,
+                        has_test_case_base,
+                        has_enum_base,
+                    ) {
                         c_ok = false;
                         i_ok = false;
                     } else if is_test_cls && config.matches_test_function(n.id.as_str()) {
@@ -4105,7 +4172,12 @@ fn validate_class_def(
                 }
             }
             Stmt::FunctionDef(f) => {
-                if is_forbidden_class_hook(f.name.as_str(), is_test_cls, has_enum_base) {
+                if is_forbidden_class_hook(
+                    f.name.as_str(),
+                    is_test_cls,
+                    has_test_case_base,
+                    has_enum_base,
+                ) {
                     return (false, false);
                 }
                 let (fc, fi, _) = validate_func_header(
@@ -4122,7 +4194,12 @@ fn validate_class_def(
                 i_ok &= fi;
             }
             Stmt::AsyncFunctionDef(f) => {
-                if is_forbidden_class_hook(f.name.as_str(), is_test_cls, has_enum_base) {
+                if is_forbidden_class_hook(
+                    f.name.as_str(),
+                    is_test_cls,
+                    has_test_case_base,
+                    has_enum_base,
+                ) {
                     return (false, false);
                 }
                 let (fc, fi, _) = validate_func_header(
@@ -4145,7 +4222,12 @@ fn validate_class_def(
     (c_ok, i_ok)
 }
 
-fn is_forbidden_class_hook(name: &str, is_test_cls: bool, has_enum_base: bool) -> bool {
+fn is_forbidden_class_hook(
+    name: &str,
+    is_test_cls: bool,
+    has_test_case_base: bool,
+    has_enum_base: bool,
+) -> bool {
     if name.starts_with("pytest_")
         || matches!(
             name,
@@ -4167,6 +4249,23 @@ fn is_forbidden_class_hook(name: &str, is_test_cls: bool, has_enum_base: bool) -
         // Pytest instantiates `TestCase` and `Test*` classes during collection (calling
         // `__new__`/`__init__`, inserting the instance into `_holderobjseen` via `__hash__`/`__eq__`,
         // and inspecting attributes/repr), so reject all dunder overrides on test classes.
+        return true;
+    }
+    if has_test_case_base
+        && matches!(
+            name,
+            "addTypeEqualityFunc"
+                | "runTest"
+                | "_testMethodName"
+                | "_outcome"
+                | "_testMethodDoc"
+                | "_cleanups"
+                | "_subtest"
+                | "_type_equality_funcs"
+        )
+    {
+        // `unittest.TestCase.__init__(self, "runTest")` invokes `self.addTypeEqualityFunc(...)`,
+        // accesses `getattr(self, "runTest")`, and sets these internal attributes during collection.
         return true;
     }
     if has_enum_base
