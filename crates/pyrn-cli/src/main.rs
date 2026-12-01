@@ -930,6 +930,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             cov_report,
             cov_fail_under,
             extra_pytest_args,
+            env_overrides: Default::default(),
             explicit_nodeids_by_file: None,
         },
         daemon: args.daemon,

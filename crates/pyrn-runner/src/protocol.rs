@@ -12,6 +12,7 @@ pub use pyrn_core::receipt::{
     TestOutcome,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Behavior of `--lf` / `--last-failed` when no failures were recorded in the previous run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +243,15 @@ pub struct RunReport {
     pub collected_nodeids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traces: Vec<DynamicTestTrace>,
+    /// Runtime interpreter + site-packages + explicit pytest config fingerprint observed by the
+    /// daemon pool that executed this run (used to verify `--daemon --cache` seeding parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_runtime_env_fp: Option<String>,
+    /// Warm daemon startup values for environment variables observed via `traces[*].env_vars_read`
+    /// (plus `DJANGO_SETTINGS_MODULE`), captured before test execution so test-local mutations
+    /// like `monkeypatch.setenv` do not cause false parity mismatches. `None` for cold runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_startup_env: Option<BTreeMap<String, Option<String>>>,
 }
 
 /// Client -> Warm Daemon RPC requests.

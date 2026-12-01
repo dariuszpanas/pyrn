@@ -98,6 +98,8 @@ pub struct RunConfig {
     pub cov_report: Vec<String>,
     pub cov_fail_under: Option<f64>,
     pub extra_pytest_args: Vec<String>,
+    /// Optional environment variable overrides applied to cold worker subprocesses.
+    pub env_overrides: BTreeMap<String, String>,
     /// Optional explicit per-file nodeid allowlist (internal recovery/rerun use).
     pub explicit_nodeids_by_file: Option<BTreeMap<String, Vec<String>>>,
 }
@@ -159,6 +161,7 @@ impl Default for RunConfig {
             cov_report: Vec::new(),
             cov_fail_under: None,
             extra_pytest_args: Vec::new(),
+            env_overrides: BTreeMap::new(),
             explicit_nodeids_by_file: None,
         }
     }
@@ -246,6 +249,7 @@ pub struct WorkerSpawnSpec {
     pub tainted_markers: Vec<String>,
     pub tainted_fixtures: Vec<String>,
     pub extra_pytest_args: Vec<String>,
+    pub env_overrides: BTreeMap<String, String>,
     pub passthrough_stdout: bool,
     pub host: String,
     pub port: u16,
@@ -279,6 +283,9 @@ pub async fn spawn_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    for (k, v) in &spec.env_overrides {
+        cmd.env(k, v);
+    }
     sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
 
     let mut child = cmd
@@ -407,6 +414,9 @@ pub async fn spawn_worker_pool(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for (k, v) in &spec.env_overrides {
+            cmd.env(k, v);
+        }
         sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
 
         let mut child = cmd
@@ -783,6 +793,7 @@ pub async fn execute_cold_run_with_exclusions(
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
+        env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,
         host: "127.0.0.1".to_owned(),
         port,
@@ -1298,6 +1309,8 @@ pub async fn execute_on_pool(
             Vec::new()
         },
         traces: all_traces,
+        daemon_runtime_env_fp: None,
+        daemon_startup_env: None,
     };
 
     Ok((report, surviving_workers))
@@ -2015,6 +2028,8 @@ pub fn empty_report(
         results: Vec::new(),
         collected_nodeids: Vec::new(),
         traces: Vec::new(),
+        daemon_runtime_env_fp: None,
+        daemon_startup_env: None,
     }
 }
 
