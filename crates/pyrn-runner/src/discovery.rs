@@ -842,20 +842,25 @@ fn marker_excluded_by_expr(expr: &str, marker: &str) -> bool {
 }
 
 fn should_skip_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 || !entry.file_type().is_dir() {
+    if !entry.file_type().is_dir() {
         return false;
     }
-    let name = entry.file_name().to_str().unwrap_or("");
-    let depth_from_root = entry
-        .path()
-        .strip_prefix(root)
-        .map(|rel| {
-            rel.components()
-                .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                .count()
-        })
-        .unwrap_or_else(|_| entry.depth());
-    pyrn_core::tree::should_skip_repo_dir(entry.path(), name, depth_from_root)
+    let Ok(rel) = entry.path().strip_prefix(root) else {
+        return false;
+    };
+    let mut cur = root.to_path_buf();
+    let mut depth = 0usize;
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            depth += 1;
+            let name = seg.to_str().unwrap_or("");
+            if pyrn_core::tree::should_skip_repo_dir(&cur, name, depth) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn estimate_test_count(content: &str) -> usize {
@@ -1397,26 +1402,47 @@ mod tests {
             "tests/target/test_attestation.py",
             "def test_ok():\n    assert True\n",
         );
-        // Root build directory (no __init__.py) and nested Cargo target MUST be skipped.
-        write("target/debug/test_ignored.py", "def test_bad(): pass\n");
-        write("crates/ext/Cargo.toml", "[package]\nname = \"ext\"\n");
+        // Candidate-added doc/build markers MUST NOT hide nested `tests/site/` suites!
+        write("tests/mkdocs.yml", "site_name: marker\n");
+        write("tests/zensical.toml", "title = \"marker\"\n");
         write(
-            "crates/ext/target/test_cargo_ignored.py",
-            "def test_bad(): pass\n",
+            "tests/site/test_site.py",
+            "def test_site():\n    assert True\n",
         );
+        // Root build directories (without `__init__.py`) MUST be skipped everywhere, including
+        // when targeted explicitly at walk depth 0 (staying in sync with `scan_repo_fingerprint`).
+        write("target/debug/test_ignored.py", "def test_bad(): pass\n");
+        write("build/test_build_ignored.py", "def test_bad(): pass\n");
+        write("build/sub/test_sub_ignored.py", "def test_bad(): pass\n");
 
         let cfg = PyrnConfig::default();
-        for targets in [
-            vec!["tests".to_owned()],
-            vec![".".to_owned()],
-            vec!["tests/target".to_owned()],
-        ] {
+        for targets in [vec!["tests".to_owned()], vec![".".to_owned()]] {
             let files = discover_test_files(root, &targets, None, &cfg).unwrap();
             let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
             assert_eq!(
                 rels,
-                vec!["tests/target/test_attestation.py"],
-                "targets={targets:?} should discover tests/target/test_attestation.py and skip root/Cargo target dirs"
+                vec![
+                    "tests/site/test_site.py",
+                    "tests/target/test_attestation.py"
+                ],
+                "targets={targets:?} should discover tests/target and tests/site while skipping root build/target dirs"
+            );
+        }
+        let target_only =
+            discover_test_files(root, &["tests/target".to_owned()], None, &cfg).unwrap();
+        assert_eq!(
+            target_only
+                .iter()
+                .map(|f| f.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tests/target/test_attestation.py"]
+        );
+        for skipped_target in ["build", "build/sub", "target"] {
+            let skipped =
+                discover_test_files(root, &[skipped_target.to_owned()], None, &cfg).unwrap();
+            assert!(
+                skipped.is_empty(),
+                "explicit root build target '{skipped_target}' must stay skipped to match scan_repo_fingerprint"
             );
         }
 
@@ -1427,6 +1453,8 @@ mod tests {
                 .test_files
                 .contains_key("tests/target/test_attestation.py")
         );
+        assert!(fp_v1.test_files.contains_key("tests/site/test_site.py"));
+        assert!(!fp_v1.test_files.contains_key("build/test_build_ignored.py"));
 
         write(
             "src/demo/target/models.py",

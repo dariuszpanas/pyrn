@@ -2003,29 +2003,21 @@ fn load_from_fs_indexes_python_packages_named_target_build_dist_and_skips_build_
     // Top-level Python package literally named `target/`
     write("target/__init__.py", "");
     write("target/top_mod.py", "TOP = 1\n");
-    // Nested test directory named `tests/target/` (without `__init__.py`)
+    // Nested test directories named `tests/target/` and `tests/site/` (without `__init__.py`),
+    // even when candidate marker files like `tests/mkdocs.yml` or `tests/Cargo.toml` exist nearby.
     write(
         "tests/target/test_attestation.py",
         "from demo.target.mod import value\n\ndef test_val():\n    assert value() == 42\n",
     );
+    write("tests/mkdocs.yml", "site_name: candidate-marker\n");
+    write("tests/site/test_site_suite.py", "def test_site(): pass\n");
 
-    // Non-package build/output directories that MUST still be skipped:
+    // Non-package root build/output & cache directories that MUST still be skipped:
     write("build/lib/generated.py", "X = 1\n");
     write("dist/pkg.py", "X = 1\n");
     write("site/index.py", "X = 1\n");
     write("tmp/scratch.py", "X = 1\n");
     write("artifacts/dump.py", "X = 1\n");
-    write("crates/ext/Cargo.toml", "[package]\nname = \"ext\"\n");
-    write("crates/ext/target/debug/gen.py", "X = 1\n");
-    write(
-        "other/target/CACHEDIR.TAG",
-        "Signature: 8a477f597d28d172789f06886806bc55\n",
-    );
-    write("other/target/cached.py", "X = 1\n");
-    write("web/package.json", "{}\n");
-    write("web/dist/bundle.py", "X = 1\n");
-    write("docs/mkdocs.yml", "site_name: demo\n");
-    write("docs/site/out.py", "X = 1\n");
     write(".venv/lib/site.py", "X = 1\n");
     write("src/demo/__pycache__/cached.py", "X = 1\n");
 
@@ -2044,6 +2036,7 @@ fn load_from_fs_indexes_python_packages_named_target_build_dist_and_skips_build_
         "target/__init__.py",
         "target/top_mod.py",
         "tests/target/test_attestation.py",
+        "tests/site/test_site_suite.py",
     ] {
         assert!(
             paths.contains(expected),
@@ -2057,10 +2050,6 @@ fn load_from_fs_indexes_python_packages_named_target_build_dist_and_skips_build_
         "site/index.py",
         "tmp/scratch.py",
         "artifacts/dump.py",
-        "crates/ext/target/debug/gen.py",
-        "other/target/cached.py",
-        "web/dist/bundle.py",
-        "docs/site/out.py",
         ".venv/lib/site.py",
         "src/demo/__pycache__/cached.py",
     ] {

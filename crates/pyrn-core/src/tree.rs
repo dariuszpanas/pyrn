@@ -130,9 +130,10 @@ impl InMemoryTree {
 ///
 /// Always skips VCS, virtualenv, editor, and tool cache directories at any depth `> 0`.
 /// Build-output directory names (`target`, `build`, `dist`, `site`, `tmp`, `artifacts`) are
-/// skipped at the repository root (unless they are Python packages) or when accompanied by
-/// build-output markers, while preserving Python packages (e.g. `src/<pkg>/target/`) and
-/// nested test/source directories.
+/// skipped ONLY at the repository root (`depth_from_repo_root == 1`, unless they are Python
+/// packages with `__init__.py`), so nested Python packages (`src/<pkg>/target/`), nested test
+/// directories (`tests/target/`, `tests/site/`), and directories next to candidate-added marker
+/// files (`mkdocs.yml`, `Cargo.toml`, etc.) are never silently pruned.
 #[cfg(feature = "fs")]
 #[must_use]
 pub fn should_skip_repo_dir(
@@ -163,42 +164,13 @@ pub fn should_skip_repo_dir(
     ) {
         return true;
     }
-    if matches!(
-        name,
-        "site" | "dist" | "build" | "target" | "tmp" | "artifacts"
-    ) {
-        if path.join("__init__.py").is_file()
-            || path
-                .parent()
-                .is_some_and(|parent| parent.join("__init__.py").is_file())
-        {
-            return false;
-        }
-        if depth_from_repo_root == 1 {
-            return true;
-        }
-        if path.join("CACHEDIR.TAG").is_file() {
-            return true;
-        }
-        if let Some(parent) = path.parent() {
-            match name {
-                "target" if parent.join("Cargo.toml").is_file() => return true,
-                "dist" | "build"
-                    if parent.join("package.json").is_file()
-                        || parent.join("pyproject.toml").is_file()
-                        || parent.join("setup.py").is_file() =>
-                {
-                    return true;
-                }
-                "site"
-                    if parent.join("mkdocs.yml").is_file()
-                        || parent.join("zensical.toml").is_file() =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
+    if depth_from_repo_root == 1
+        && matches!(
+            name,
+            "site" | "dist" | "build" | "target" | "tmp" | "artifacts"
+        )
+    {
+        return !path.join("__init__.py").is_file();
     }
     false
 }
