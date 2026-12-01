@@ -4385,6 +4385,28 @@ async fn collection_empty_cache_respects_pure_collection_hooks_and_fails_closed_
         v5.report.empty_collection_cached, 0,
         "editing a sibling module imported by conftest.py must invalidate collection_empty_cache"
     );
+
+    // 5. An unallowlisted conftest implementing only `pytest_itemcollected` (adding markers
+    //    before deselection) must fail closed and never seed collection_empty_cache!
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "import pytest\n\ndef pytest_itemcollected(item):\n    item.add_marker(pytest.mark.slow)\n",
+    )
+    .unwrap();
+    let ic1 = execute_unified_run(&make_opts())
+        .await
+        .expect("itemcollected 1");
+    assert_eq!(ic1.report.exit_code, 0, "{:?}", ic1.report);
+    assert_eq!(ic1.report.deselected, 1);
+    assert!(
+        ic1.report.empty_collected_files.is_empty(),
+        "unverified pytest_itemcollected hook must fail closed: {:?}",
+        ic1.report.empty_collected_files
+    );
+    let ic2 = execute_unified_run(&make_opts())
+        .await
+        .expect("itemcollected 2");
+    assert_eq!(ic2.report.empty_collection_cached, 0);
 }
 
 #[tokio::test]
