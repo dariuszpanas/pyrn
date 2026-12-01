@@ -105,6 +105,15 @@ fn default_trace_granularity() -> String {
     "file".to_owned()
 }
 
+/// One test file observed by a worker to collect zero items cleanly under the active selector.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmptyCollectedFile {
+    pub file_path: String,
+    pub deselected: usize,
+    #[serde(default)]
+    pub clean_unexecuted_worker: bool,
+}
+
 /// Events streamed from Python worker -> Rust supervisor over loopback NDJSON.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -127,11 +136,17 @@ pub enum WorkerEvent {
         nodeids: Vec<String>,
         deselected: usize,
         collect_ms: f64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        empty_files: Vec<EmptyCollectedFile>,
+        #[serde(default)]
+        dynamic_plugin_registered: bool,
     },
     UnitCollectError {
         unit_id: String,
         collect_ms: f64,
         error: String,
+        #[serde(default)]
+        dynamic_plugin_registered: bool,
     },
     TestStart {
         unit_id: String,
@@ -155,6 +170,8 @@ pub enum WorkerEvent {
         db_template_hit: bool,
         #[serde(default)]
         db_template_hits: u32,
+        #[serde(default)]
+        dynamic_plugin_registered: bool,
     },
     WorkerError {
         message: String,
@@ -252,6 +269,15 @@ pub struct RunReport {
     /// like `monkeypatch.setenv` do not cause false parity mismatches. `None` for cold runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_startup_env: Option<BTreeMap<String, Option<String>>>,
+    /// Test files verified by workers to collect zero items cleanly during this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty_collected_files: Vec<EmptyCollectedFile>,
+    /// Number of test files skipped via verified `collection_empty_cache` hits.
+    #[serde(default)]
+    pub empty_collection_cached: usize,
+    /// True when any worker observed a dynamic non-conftest plugin registration during collection.
+    #[serde(default)]
+    pub dynamic_plugin_registered: bool,
 }
 
 /// Client -> Warm Daemon RPC requests.

@@ -932,6 +932,8 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             extra_pytest_args,
             env_overrides: Default::default(),
             explicit_nodeids_by_file: None,
+            pure_static_collection_files: None,
+            priority_empty_candidates: None,
         },
         daemon: args.daemon,
         tia: tia_enabled,

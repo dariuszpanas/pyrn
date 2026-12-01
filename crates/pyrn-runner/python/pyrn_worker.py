@@ -762,23 +762,130 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
 # Pytest session helpers, Hybrid Direct Fast-Path, and Sharding
 # ---------------------------------------------------------------------------
 
-class _WorkerPlugin:
-    """Lightweight pytest plugin to track deselected items and collection errors."""
+_PYTEST_COLLECTION_HOOK_NAMES = (
+    "pytest_collection",
+    "pytest_collect_directory",
+    "pytest_collect_file",
+    "pytest_pycollect_makemodule",
+    "pytest_pycollect_makeitem",
+    "pytest_generate_tests",
+    "pytest_make_parametrize_id",
+    "pytest_markeval_namespace",
+    "pytest_collection_modifyitems",
+    "pytest_collection_finish",
+    "pytest_ignore_collect",
+    "pytest_deselected",
+    "pytest_collectstart",
+    "pytest_make_collect_report",
+    "pytest_collectreport",
+)
 
-    def __init__(self) -> None:
+
+def _is_under_dir(path_str: str, dir_str: str) -> bool:
+    if not dir_str:
+        return False
+    prefix = dir_str if dir_str.endswith(os.sep) else dir_str + os.sep
+    if sys.platform == "win32":
+        return path_str.lower().startswith(prefix.lower())
+    return path_str.startswith(prefix)
+
+
+def _has_unverified_collection_hooks(
+    py_config: Any,
+    worker_plugin: Any,
+    pure_collection_hooks: frozenset[str],
+    root_str: str,
+    root_lower: str,
+    trusted_pytest_dir: str,
+    trusted_site_dirs: tuple[str, ...],
+) -> bool:
+    """Return True if any non-core/non-allowlisted plugin hooks pytest collection."""
+    for hname in _PYTEST_COLLECTION_HOOK_NAMES:
+        hook = getattr(py_config.hook, hname, None)
+        if hook is None:
+            continue
+        for impl in hook.get_hookimpls():
+            if impl.plugin is worker_plugin:
+                continue
+            fn = impl.function
+            if hasattr(fn, "__wrapped__"):
+                return True
+            mod = getattr(fn, "__module__", "") or ""
+            try:
+                src = inspect.getsourcefile(fn) or inspect.getfile(fn)
+            except Exception:
+                return True
+            if not src:
+                return True
+            real_src = os.path.realpath(src)
+            in_trusted_site = any(_is_under_dir(real_src, sd) for sd in trusted_site_dirs)
+            if mod.startswith("_pytest.") and in_trusted_site and _is_under_dir(real_src, trusted_pytest_dir):
+                continue
+            if mod == "pytest_django.plugin" and in_trusted_site:
+                continue
+            rel = _normalize_repo_rel(src, root_str, root_lower)
+            real_rel = _normalize_repo_rel(real_src, root_str, root_lower)
+            if (
+                rel is not None
+                and real_rel is not None
+                and rel in pure_collection_hooks
+                and real_rel in pure_collection_hooks
+            ):
+                continue
+            return True
+    return False
+
+
+class _WorkerPlugin:
+    """Lightweight pytest plugin to track deselected items, collected modules, and errors."""
+
+    def __init__(self, root_str: str, root_lower: str, module_cls: type[Any]) -> None:
+        self._root_str = root_str
+        self._root_lower = root_lower
+        self._module_cls = module_cls
         self.deselected_count: int = 0
+        self.deselected_by_file: dict[str, int] = {}
         self.collection_errors: list[str] = []
+        self.collected_modules: set[str] = set()
+        self.any_non_module_collect_skipped: bool = False
+        self._collectors_by_nodeid: dict[str, list[Any]] = {}
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
+        self.deselected_by_file = {}
         self.collection_errors = []
+        self.collected_modules = set()
+        self.any_non_module_collect_skipped = False
+        self._collectors_by_nodeid = {}
 
     def pytest_deselected(self, items: list[Any]) -> None:
         self.deselected_count += len(items)
+        for it in items:
+            rel = _normalize_repo_rel(getattr(it, "path", None), self._root_str, self._root_lower)
+            if rel is not None:
+                self.deselected_by_file[rel] = self.deselected_by_file.get(rel, 0) + 1
+
+    def pytest_collectstart(self, collector: Any) -> None:
+        nid = getattr(collector, "nodeid", None)
+        if isinstance(nid, str):
+            self._collectors_by_nodeid.setdefault(nid, []).append(collector)
 
     def pytest_collectreport(self, report: Any) -> None:
         if report.failed:
             self.collection_errors.append(str(report.longrepr))
+            return
+        nid = getattr(report, "nodeid", None)
+        stack = self._collectors_by_nodeid.get(nid) if isinstance(nid, str) else None
+        collector = stack.pop() if stack else None
+        is_plain_mod = collector is not None and type(collector) is self._module_cls
+        if getattr(report, "skipped", False):
+            if not is_plain_mod:
+                self.any_non_module_collect_skipped = True
+            return
+        if is_plain_mod:
+            rel = _normalize_repo_rel(getattr(collector, "path", None), self._root_str, self._root_lower)
+            if rel is not None:
+                self.collected_modules.add(rel)
 
 
 def _make_keepalive_item(session: Any) -> Any:
@@ -1265,6 +1372,10 @@ def main() -> int:
     sqlite_template_path: str = cfg.get("sqlite_template_path") or ""
     extra_pytest_args: list[str] = list(cfg.get("extra_pytest_args") or [])
     pure_autouse_guards: frozenset[str] = frozenset(cfg.get("pure_autouse_guards") or ())
+    pure_collection_hooks: frozenset[str] = frozenset(cfg.get("pure_collection_hooks") or ())
+    pure_static_collection_files: frozenset[str] = frozenset(
+        cfg.get("pure_static_collection_files") or ()
+    )
     raw_tainted_markers = cfg.get("tainted_markers")
     tainted_markers: frozenset[str] = (
         frozenset(m.strip() for m in raw_tainted_markers if isinstance(m, str) and m.strip())
@@ -1322,11 +1433,34 @@ def main() -> int:
     if sqlite_template_path:
         _install_sqlite_template_hook(sqlite_template_path, db_stats)
 
+    import _pytest
     import pytest
+    import site
+    import sysconfig
     from _pytest.config import _prepareconfig
     from _pytest.main import Session
 
-    worker_plugin = _WorkerPlugin()
+    trusted_pytest_dir = os.path.realpath(os.path.dirname(_pytest.__file__))
+    _sc_paths = sysconfig.get_paths()
+    _site_candidates: list[str] = [
+        p for k in ("purelib", "platlib") for p in (_sc_paths.get(k),) if p
+    ]
+    if hasattr(site, "getsitepackages"):
+        with contextlib.suppress(Exception):
+            _site_candidates.extend(site.getsitepackages())
+    if hasattr(site, "getusersitepackages"):
+        with contextlib.suppress(Exception):
+            _usp = site.getusersitepackages()
+            if isinstance(_usp, str):
+                _site_candidates.append(_usp)
+    trusted_site_dirs = tuple(sorted({os.path.realpath(p) for p in _site_candidates if p}))
+
+    root_s = str(project_root)
+    if not root_s.endswith(os.sep):
+        root_s = root_s + os.sep
+    root_str = root_s
+    root_lower = root_s.lower()
+    worker_plugin = _WorkerPlugin(root_str, root_lower, pytest.Module)
 
     pytest_args: list[str] = [
         "-p",
@@ -1364,6 +1498,41 @@ def main() -> int:
             with contextlib.suppress(Exception):
                 py_config.pluginmanager._getconftestmodules(Path(conftest_seed_dir))
 
+    baseline_plugins: set[int] = {id(p) for p in py_config.pluginmanager.get_plugins()}
+    saw_dynamic_plugin_register = [False]
+    orig_pm_register = py_config.pluginmanager.register
+
+    def _tracked_pm_register(plugin: Any, name: str | None = None) -> Any:
+        conftest_mods = getattr(py_config.pluginmanager, "_conftest_plugins", None) or ()
+        pfile = getattr(plugin, "__file__", None)
+        is_repo_conftest = bool(
+            inspect.ismodule(plugin)
+            and plugin in conftest_mods
+            and isinstance(pfile, str)
+            and Path(pfile).name == "conftest.py"
+            and _normalize_repo_rel(pfile, root_str, root_lower) is not None
+            and _normalize_repo_rel(os.path.realpath(pfile), root_str, root_lower) is not None
+        )
+        if not is_repo_conftest:
+            saw_dynamic_plugin_register[0] = True
+        return orig_pm_register(plugin, name=name)
+
+    py_config.pluginmanager.register = _tracked_pm_register  # type: ignore[method-assign]
+
+    def _has_dynamic_plugin_registered() -> bool:
+        if saw_dynamic_plugin_register[0]:
+            return True
+        conftest_ids = {
+            id(c)
+            for c in (getattr(py_config.pluginmanager, "_conftest_plugins", None) or ())
+        }
+        return any(
+            id(p) not in baseline_plugins and id(p) not in conftest_ids
+            for p in py_config.pluginmanager.get_plugins()
+        )
+
+    worker_executed_any_test = False
+    worker_prior_non_static_files = False
     keepalive_sentinel = _make_keepalive_item(session)
     module_safe_cache: dict[Path, bool] = {}
     tracer = _WorkerTracer(
@@ -1398,6 +1567,7 @@ def main() -> int:
             if cmd == "shutdown":
                 break
             if cmd == "invalidate":
+                worker_prior_non_static_files = True
                 _invalidate_changed_modules(msg.get("changed_paths") or [], project_root, session)
                 module_safe_cache.clear()
                 chan.send({"event": "invalidated", "worker_id": worker_id})
@@ -1509,16 +1679,92 @@ def main() -> int:
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
             if collect_error or worker_plugin.collection_errors:
+                worker_prior_non_static_files = True
                 err_text = collect_error or "\n".join(worker_plugin.collection_errors)
-                chan.send(
-                    {
-                        "event": "unit_collect_error",
-                        "unit_id": unit_id,
-                        "collect_ms": collect_ms,
-                        "error": err_text,
-                    }
-                )
+                err_payload: dict[str, Any] = {
+                    "event": "unit_collect_error",
+                    "unit_id": unit_id,
+                    "collect_ms": collect_ms,
+                    "error": err_text,
+                }
+                if _has_dynamic_plugin_registered():
+                    err_payload["dynamic_plugin_registered"] = True
+                chan.send(err_payload)
                 continue
+
+            # Evaluate empty-collection eligibility on raw `collected` BEFORE exclude/explicit/shard filtering.
+            norm_unit_paths: list[str] = []
+            all_unit_paths_valid = bool(paths)
+            for raw_p in paths:
+                cand = raw_p if os.path.isabs(raw_p) else str(project_root / raw_p)
+                rel_p = _normalize_repo_rel(cand, root_str, root_lower)
+                if rel_p is None:
+                    all_unit_paths_valid = False
+                else:
+                    norm_unit_paths.append(rel_p)
+            norm_unit_set = set(norm_unit_paths)
+
+            raw_item_files: set[str] = set()
+            all_items_in_unit = True
+            for it in collected:
+                rel_it = _normalize_repo_rel(getattr(it, "path", None), root_str, root_lower)
+                if rel_it is None or rel_it not in norm_unit_set:
+                    all_items_in_unit = False
+                else:
+                    raw_item_files.add(rel_it)
+
+            dynamic_plugin_registered = _has_dynamic_plugin_registered()
+            has_unverified_hooks = _has_unverified_collection_hooks(
+                py_config,
+                worker_plugin,
+                pure_collection_hooks,
+                root_str,
+                root_lower,
+                trusted_pytest_dir,
+                trusted_site_dirs,
+            )
+            raw_hashseed = os.environ.get("PYTHONHASHSEED", "").strip()
+            hashseed_ok = bool(raw_hashseed) and raw_hashseed.isdigit()
+            all_unit_pure_static = (
+                all_unit_paths_valid
+                and bool(norm_unit_paths)
+                and all(p in pure_static_collection_files for p in norm_unit_paths)
+            )
+            clean_worker_now = (
+                not worker_executed_any_test
+                and not worker_prior_non_static_files
+                and all_unit_pure_static
+            )
+
+            empty_files: list[dict[str, Any]] = []
+            if (
+                explicit_nodeids is None
+                and shard_index == 0
+                and hashseed_ok
+                and not has_unverified_hooks
+                and not dynamic_plugin_registered
+                and not worker_plugin.any_non_module_collect_skipped
+                and all_unit_paths_valid
+                and all_items_in_unit
+            ):
+                seen_empty: set[str] = set()
+                for norm_p in norm_unit_paths:
+                    if (
+                        norm_p not in seen_empty
+                        and norm_p not in raw_item_files
+                        and norm_p in worker_plugin.collected_modules
+                    ):
+                        seen_empty.add(norm_p)
+                        empty_files.append(
+                            {
+                                "file_path": norm_p,
+                                "deselected": int(worker_plugin.deselected_by_file.get(norm_p, 0)),
+                                "clean_unexecuted_worker": clean_worker_now,
+                            }
+                        )
+
+            if not all_unit_pure_static:
+                worker_prior_non_static_files = True
 
             if exclude_nodeids:
                 excluded = set(exclude_nodeids)
@@ -1553,15 +1799,18 @@ def main() -> int:
                 else 0
             )
 
-            chan.send(
-                {
-                    "event": "unit_collected",
-                    "unit_id": unit_id,
-                    "nodeids": [it.nodeid for it in items],
-                    "deselected": reported_deselected,
-                    "collect_ms": collect_ms,
-                }
-            )
+            unit_collected_payload: dict[str, Any] = {
+                "event": "unit_collected",
+                "unit_id": unit_id,
+                "nodeids": [it.nodeid for it in items],
+                "deselected": reported_deselected,
+                "collect_ms": collect_ms,
+            }
+            if empty_files:
+                unit_collected_payload["empty_files"] = empty_files
+            if dynamic_plugin_registered:
+                unit_collected_payload["dynamic_plugin_registered"] = True
+            chan.send(unit_collected_payload)
 
             if collect_only:
                 if active_cov is not None and cov_running and not continuous_cold_cov:
@@ -1569,15 +1818,16 @@ def main() -> int:
                         active_cov.stop()
                         active_cov.save()
                     cov_running = False
-                chan.send(
-                    {
-                        "event": "unit_done",
-                        "unit_id": unit_id,
-                        "db_setup_ms": 0.0,
-                        "db_template_hit": False,
-                        "db_template_hits": 0,
-                    }
-                )
+                done_co_payload: dict[str, Any] = {
+                    "event": "unit_done",
+                    "unit_id": unit_id,
+                    "db_setup_ms": 0.0,
+                    "db_template_hit": False,
+                    "db_template_hits": 0,
+                }
+                if _has_dynamic_plugin_registered():
+                    done_co_payload["dynamic_plugin_registered"] = True
+                chan.send(done_co_payload)
                 continue
 
             if trace_enabled:
@@ -1590,6 +1840,7 @@ def main() -> int:
             capture_disabled = getattr(py_config.option, "capture", None) == "no"
             try:
                 for idx, item in enumerate(items):
+                    worker_executed_any_test = True
                     chan.send(
                         {
                             "event": "test_start",
@@ -1657,15 +1908,16 @@ def main() -> int:
 
             db_delta_ms = round(max(0.0, float(db_stats["db_setup_ms"]) - db_before_ms), 3)
             hits_delta = max(0, int(db_stats["db_template_hits"]) - hits_before)
-            chan.send(
-                {
-                    "event": "unit_done",
-                    "unit_id": unit_id,
-                    "db_setup_ms": db_delta_ms,
-                    "db_template_hit": hits_delta > 0,
-                    "db_template_hits": hits_delta,
-                }
-            )
+            done_payload: dict[str, Any] = {
+                "event": "unit_done",
+                "unit_id": unit_id,
+                "db_setup_ms": db_delta_ms,
+                "db_template_hit": hits_delta > 0,
+                "db_template_hits": hits_delta,
+            }
+            if _has_dynamic_plugin_registered():
+                done_payload["dynamic_plugin_registered"] = True
+            chan.send(done_payload)
     finally:
         tracer.uninstall()
         if cov_ctrl is not None and cov_running:

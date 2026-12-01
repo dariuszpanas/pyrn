@@ -4064,3 +4064,660 @@ async fn daemon_recycles_on_site_packages_change_and_blocks_mismatched_cas_seedi
     let _ = daemon_stop(&repo, &py_a, SlotRole::Verify, Some(&cache_dir)).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), server_handle).await;
 }
+
+#[tokio::test]
+async fn collection_empty_cache_skips_pure_static_files_invalidates_and_dual_seeds_tiers() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests/pkg_a")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nmarkers = [\n    \"slow: slow tests\",\n]\n",
+    )
+    .unwrap();
+    fs::write(repo.join("pkg/__init__.py"), "VAL = 1\n").unwrap();
+    fs::write(repo.join("pkg/helper.py"), "TAG = 'v1'\n").unwrap();
+    fs::write(repo.join("tests/pkg_a/__init__.py"), "PKG_A = 1\n").unwrap();
+    fs::write(
+        repo.join("tests/pkg_a/test_slow_only.py"),
+        "import pytest\nfrom pkg.helper import TAG\n\n@pytest.mark.slow\ndef test_slow_one():\n    assert TAG == 'v1'\n\n@pytest.mark.slow\ndef test_slow_two():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_a/test_fast.py"),
+        "def test_fast_ok():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_non_static.py"),
+        "import os\nimport pytest\n\n_FLAG = os.getenv('PYRN_NON_STATIC_PROBE', '')\n\n@pytest.mark.slow\ndef test_non_static_slow():\n    assert _FLAG is not None\n",
+    )
+    .unwrap();
+
+    let make_opts =
+        |targets: Vec<&str>, markers: Option<&str>, tier: ConfidenceTier| UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.clone(),
+                python_exe: python.clone(),
+                targets: targets.into_iter().map(str::to_owned).collect(),
+                markers: markers.map(str::to_owned),
+                workers: Some(2),
+                role: SlotRole::Verify,
+                tier,
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+
+    // 1. Cold FullVerified run: seeds test_cache (test_fast_ok) and collection_empty_cache
+    //    (tests/pkg_a/test_slow_only.py), while failing closed on tests/test_non_static.py.
+    let r1 = execute_unified_run(&make_opts(
+        vec!["."],
+        Some("not slow"),
+        ConfidenceTier::FullVerified,
+    ))
+    .await
+    .expect("run 1");
+    assert_eq!(r1.report.exit_code, 0, "{:?}", r1.report);
+    assert_eq!(r1.report.passed, 1);
+    assert_eq!(r1.report.deselected, 3);
+    assert_eq!(r1.report.empty_collection_cached, 0);
+    assert!(
+        r1.report.empty_collected_files.iter().any(|e| {
+            e.file_path == "tests/pkg_a/test_slow_only.py"
+                && e.deselected == 2
+                && e.clean_unexecuted_worker
+        }),
+        "expected pure-static empty file from clean worker: {:?}",
+        r1.report.empty_collected_files
+    );
+
+    // 2. Second full run: pure-static empty file hits collection_empty_cache while non-static
+    //    file still collects normally and deselected count stays exact (3).
+    let r2 = execute_unified_run(&make_opts(
+        vec!["."],
+        Some("not slow"),
+        ConfidenceTier::FullVerified,
+    ))
+    .await
+    .expect("run 2");
+    assert_eq!(r2.report.exit_code, 0, "{:?}", r2.report);
+    assert_eq!(r2.report.tests_cached, 1);
+    assert_eq!(r2.report.empty_collection_cached, 1);
+    assert_eq!(r2.report.deselected, 3);
+
+    // 3. Pure-static subtree run: 100% cached across test_cache + collection_empty_cache -> 0 workers!
+    let r_zero = execute_unified_run(&make_opts(
+        vec!["tests/pkg_a"],
+        Some("not slow"),
+        ConfidenceTier::FullVerified,
+    ))
+    .await
+    .expect("run zero workers");
+    assert_eq!(r_zero.report.exit_code, 0);
+    assert_eq!(r_zero.report.workers_requested, 0);
+    assert_eq!(r_zero.report.tests_cached, 1);
+    assert_eq!(r_zero.report.empty_collection_cached, 1);
+    assert_eq!(r_zero.report.deselected, 2);
+
+    // 4. Monotonic cross-tier dual-seeding: FullVerified run must satisfy StrictImpacted lookup!
+    let r_strict = execute_unified_run(&make_opts(
+        vec!["tests/pkg_a"],
+        Some("not slow"),
+        ConfidenceTier::StrictImpacted,
+    ))
+    .await
+    .expect("run strict dual-seeded hit");
+    assert_eq!(r_strict.report.exit_code, 0);
+    assert_eq!(r_strict.report.workers_requested, 0);
+    assert_eq!(r_strict.report.tests_cached, 1);
+    assert_eq!(r_strict.report.empty_collection_cached, 1);
+    assert_eq!(r_strict.report.deselected, 2);
+
+    // 5. Changing selector (-m slow) misses collection_empty_cache and executes the 2 slow tests.
+    let r_slow = execute_unified_run(&make_opts(
+        vec!["tests/pkg_a/test_slow_only.py"],
+        Some("slow"),
+        ConfidenceTier::FullVerified,
+    ))
+    .await
+    .expect("run slow selector");
+    assert_eq!(r_slow.report.exit_code, 0);
+    assert_eq!(r_slow.report.empty_collection_cached, 0);
+    assert_eq!(r_slow.report.passed, 2);
+
+    // 6. Editing imported helper invalidates collection_empty_cache.
+    fs::write(repo.join("pkg/helper.py"), "TAG = 'v2'\n").unwrap();
+    let r_helper = execute_unified_run(&make_opts(
+        vec!["tests/pkg_a/test_slow_only.py"],
+        Some("not slow"),
+        ConfidenceTier::FullVerified,
+    ))
+    .await
+    .expect("run after helper edit");
+    assert_eq!(r_helper.report.exit_code, 0);
+    assert_eq!(r_helper.report.empty_collection_cached, 0);
+    assert_eq!(r_helper.report.deselected, 2);
+
+    // 7. Editing ancestor package __init__.py invalidates collection_empty_cache.
+    fs::write(repo.join("tests/pkg_a/__init__.py"), "PKG_A = 2\n").unwrap();
+    let r_init = execute_unified_run(&make_opts(
+        vec!["tests/pkg_a/test_slow_only.py"],
+        Some("not slow"),
+        ConfidenceTier::FullVerified,
+    ))
+    .await
+    .expect("run after ancestor __init__ edit");
+    assert_eq!(r_init.report.exit_code, 0);
+    assert_eq!(r_init.report.empty_collection_cached, 0);
+    assert_eq!(r_init.report.deselected, 2);
+
+    // 8. Editing the test file so one test now matches `-m "not slow"` invalidates and runs it.
+    fs::write(
+        repo.join("tests/pkg_a/test_slow_only.py"),
+        "import pytest\nfrom pkg.helper import TAG\n\ndef test_now_fast():\n    assert TAG == 'v2'\n\n@pytest.mark.slow\ndef test_slow_two():\n    assert True\n",
+    )
+    .unwrap();
+    let r_edit = execute_unified_run(&make_opts(
+        vec!["tests/pkg_a/test_slow_only.py"],
+        Some("not slow"),
+        ConfidenceTier::FullVerified,
+    ))
+    .await
+    .expect("run after test edit");
+    assert_eq!(r_edit.report.exit_code, 0);
+    assert_eq!(r_edit.report.empty_collection_cached, 0);
+    assert_eq!(r_edit.report.passed, 1);
+    assert_eq!(r_edit.report.deselected, 1);
+
+    // 9. PYTHONHASHSEED=random fails closed on empty-collection cache reads and seeding.
+    fs::write(
+        repo.join("tests/pkg_a/test_slow_only.py"),
+        "import pytest\nfrom pkg.helper import TAG\n\n@pytest.mark.slow\ndef test_slow_one():\n    assert TAG == 'v2'\n",
+    )
+    .unwrap();
+    let r_seed_again = execute_unified_run(&make_opts(
+        vec!["tests/pkg_a/test_slow_only.py"],
+        Some("not slow"),
+        ConfidenceTier::FullVerified,
+    ))
+    .await
+    .expect("re-seed");
+    assert_eq!(r_seed_again.report.exit_code, 0);
+
+    let mut rand_env = BTreeMap::new();
+    rand_env.insert("PYTHONHASHSEED".to_owned(), "random".to_owned());
+    let r_rand = execute_unified_run_with_env(
+        &make_opts(
+            vec!["tests/pkg_a/test_slow_only.py"],
+            Some("not slow"),
+            ConfidenceTier::FullVerified,
+        ),
+        Some(&rand_env),
+    )
+    .await
+    .expect("run with random hashseed");
+    assert_eq!(r_rand.report.exit_code, 0);
+    assert_eq!(
+        r_rand.report.empty_collection_cached, 0,
+        "PYTHONHASHSEED=random must fail closed on collection_empty_cache"
+    );
+}
+
+#[tokio::test]
+async fn collection_empty_cache_respects_pure_collection_hooks_and_fails_closed_on_unverified_hooks()
+ {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nmarkers = [\n    \"slow: slow tests\",\n]\n",
+    )
+    .unwrap();
+    fs::write(repo.join("scripts/__init__.py"), "").unwrap();
+    fs::write(repo.join("scripts/tax_helper.py"), "MARK_SLOW = True\n").unwrap();
+    fs::write(
+        repo.join("scripts/tax_hook.py"),
+        "import pytest\nfrom scripts.tax_helper import MARK_SLOW\n\ndef pytest_collection_modifyitems(items):\n    if MARK_SLOW:\n        for item in items:\n            item.add_marker(pytest.mark.slow)\n",
+    )
+    .unwrap();
+    fs::write(repo.join("tests/_cf_sibling.py"), "SIB = 1\n").unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "import _cf_sibling\npytest_plugins = ['scripts.tax_hook']\n_USED = _cf_sibling.SIB\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_tagged.py"),
+        "def test_tagged_one():\n    assert True\n",
+    )
+    .unwrap();
+
+    let make_opts = || UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_tagged.py".to_owned()],
+            markers: Some("not slow".to_owned()),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // 1. Without opt-in, `scripts/tax_hook.py` is unverified -> fails closed (never cached).
+    let u1 = execute_unified_run(&make_opts())
+        .await
+        .expect("unverified 1");
+    assert_eq!(u1.report.exit_code, 0, "{:?}", u1.report);
+    assert_eq!(u1.report.deselected, 1);
+    assert!(u1.report.empty_collected_files.is_empty());
+
+    let u2 = execute_unified_run(&make_opts())
+        .await
+        .expect("unverified 2");
+    assert_eq!(u2.report.exit_code, 0);
+    assert_eq!(u2.report.empty_collection_cached, 0);
+
+    // 2. Opt in `scripts/tax_hook.py` via `[runner].pure_collection_hooks` -> seeds & hits!
+    fs::write(
+        repo.join(".pyrn.toml"),
+        "[runner]\npure_collection_hooks = [\"scripts/tax_hook.py\"]\n",
+    )
+    .unwrap();
+    let v1 = execute_unified_run(&make_opts()).await.expect("verified 1");
+    assert_eq!(v1.report.exit_code, 0, "{:?}", v1.report);
+    assert_eq!(v1.report.deselected, 1);
+    assert_eq!(v1.report.empty_collected_files.len(), 1);
+
+    let v2 = execute_unified_run(&make_opts()).await.expect("verified 2");
+    assert_eq!(v2.report.exit_code, 0);
+    assert_eq!(v2.report.empty_collection_cached, 1);
+    assert_eq!(v2.report.workers_requested, 0);
+    assert_eq!(v2.report.deselected, 1);
+
+    // 3. Editing transitive dependency `scripts/tax_helper.py` invalidates collection_env_fp!
+    fs::write(repo.join("scripts/tax_helper.py"), "MARK_SLOW = False\n").unwrap();
+    let v3 = execute_unified_run(&make_opts())
+        .await
+        .expect("after helper edit");
+    assert_eq!(v3.report.exit_code, 0);
+    assert_eq!(v3.report.empty_collection_cached, 0);
+    assert_eq!(v3.report.passed, 1);
+
+    // 4. Restore `MARK_SLOW = True`, re-seed, then edit sibling `tests/_cf_sibling.py` imported
+    //    via pytest prepend mode from `tests/conftest.py` -> must invalidate collection_env_fp!
+    fs::write(repo.join("scripts/tax_helper.py"), "MARK_SLOW = True\n").unwrap();
+    let v4 = execute_unified_run(&make_opts()).await.expect("re-seed");
+    assert_eq!(v4.report.exit_code, 0);
+    let v4_hit = execute_unified_run(&make_opts())
+        .await
+        .expect("re-seed hit");
+    assert_eq!(v4_hit.report.empty_collection_cached, 1);
+
+    fs::write(repo.join("tests/_cf_sibling.py"), "SIB = 2\n").unwrap();
+    let v5 = execute_unified_run(&make_opts())
+        .await
+        .expect("after conftest sibling edit");
+    assert_eq!(v5.report.exit_code, 0);
+    assert_eq!(
+        v5.report.empty_collection_cached, 0,
+        "editing a sibling module imported by conftest.py must invalidate collection_empty_cache"
+    );
+}
+
+#[tokio::test]
+async fn collection_empty_cache_fails_closed_on_parent_package_skip_daemon_and_keeps_package_fixtures()
+ {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+
+    // Part A: parent package calling `pytest.skip(allow_module_level=True)` must fail closed.
+    fs::create_dir_all(repo.join("tests/skipped_pkg")).unwrap();
+    fs::write(
+        repo.join("tests/skipped_pkg/__init__.py"),
+        "import pytest\npytest.skip('skip whole package', allow_module_level=True)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/skipped_pkg/test_child.py"),
+        "def test_never_collected():\n    assert True\n",
+    )
+    .unwrap();
+
+    // Part B: package-scoped fixture parity alongside priority empty-candidate batching.
+    fs::create_dir_all(repo.join("tests/pkg_fix")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nmarkers = [\n    \"slow: slow tests\",\n]\n",
+    )
+    .unwrap();
+    fs::write(repo.join("tests/pkg_fix/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("tests/pkg_fix/conftest.py"),
+        "import pytest\n\n@pytest.fixture(scope='package')\ndef pkg_token():\n    return 'pkg-ok'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_fix/test_p1.py"),
+        "def test_uses_pkg_one(pkg_token):\n    assert pkg_token == 'pkg-ok'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_fix/test_p2.py"),
+        "def test_uses_pkg_two(pkg_token):\n    assert pkg_token == 'pkg-ok'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_fix/test_e1.py"),
+        "import pytest\n@pytest.mark.slow\ndef test_e1():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_fix/test_e2.py"),
+        "import pytest\n@pytest.mark.slow\ndef test_e2():\n    assert True\n",
+    )
+    .unwrap();
+
+    let skip_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/skipped_pkg/test_child.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let s1 = execute_unified_run(&skip_opts).await.expect("pkg skip 1");
+    assert_eq!(s1.report.exit_code, 0, "{:?}", s1.report);
+    assert!(s1.report.empty_collected_files.is_empty());
+    let s2 = execute_unified_run(&skip_opts).await.expect("pkg skip 2");
+    assert_eq!(s2.report.empty_collection_cached, 0);
+
+    // Package-scoped fixtures + empty-candidate batching run cleanly and cache both empty files.
+    let pkg_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/pkg_fix".to_owned()],
+            markers: Some("not slow".to_owned()),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let p1 = execute_unified_run(&pkg_opts).await.expect("pkg fix 1");
+    assert_eq!(p1.report.exit_code, 0, "{:?}", p1.report);
+    assert_eq!(p1.report.passed, 2);
+    assert_eq!(p1.report.deselected, 2);
+    let p2 = execute_unified_run(&pkg_opts).await.expect("pkg fix 2");
+    assert_eq!(p2.report.exit_code, 0);
+    assert_eq!(p2.report.workers_requested, 0);
+    assert_eq!(p2.report.tests_cached, 2);
+    assert_eq!(p2.report.empty_collection_cached, 2);
+    assert_eq!(p2.report.deselected, 2);
+
+    // Part C: Warm `--daemon` mode must NEVER seed `collection_empty_cache`.
+    let daemon_tmp = tempfile::tempdir().expect("daemon repo");
+    let d_repo = daemon_tmp.path().to_path_buf();
+    let d_cache = daemon_tmp.path().join(".cache");
+    fs::create_dir_all(d_repo.join("tests")).unwrap();
+    fs::write(
+        d_repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nmarkers = [\n    \"slow: slow tests\",\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        d_repo.join("tests/test_daemon_empty.py"),
+        "import pytest\n@pytest.mark.slow\ndef test_only_slow():\n    assert True\n",
+    )
+    .unwrap();
+
+    let daemon_cfg = pyrn_runner::DaemonServeConfig {
+        project_root: d_repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: Some("not slow".to_owned()),
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(d_cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = pyrn_runner::serve_daemon(daemon_cfg).await;
+    });
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(pyrn_runner::DaemonResponse::Status { workers_total, .. }) =
+            pyrn_runner::daemon_status(&d_repo, &python, SlotRole::Verify, Some(&d_cache)).await
+            && workers_total >= 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    assert!(ready, "daemon failed to become ready");
+
+    let d_opts = |daemon: bool| UnifiedRunOptions {
+        run: RunConfig {
+            project_root: d_repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_daemon_empty.py".to_owned()],
+            markers: Some("not slow".to_owned()),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(d_cache.clone()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon,
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let dm1 = execute_unified_run(&d_opts(true))
+        .await
+        .expect("daemon run");
+    assert_eq!(dm1.report.exit_code, 0, "{:?}", dm1.report);
+    let cold_check = execute_unified_run(&d_opts(false))
+        .await
+        .expect("cold after daemon");
+    assert_eq!(
+        cold_check.report.empty_collection_cached, 0,
+        "warm --daemon run must never seed collection_empty_cache"
+    );
+    let cold_hit = execute_unified_run(&d_opts(false))
+        .await
+        .expect("cold hit after cold seed");
+    assert_eq!(cold_hit.report.empty_collection_cached, 1);
+    assert_eq!(cold_hit.report.workers_requested, 0);
+
+    let _ = pyrn_runner::daemon_stop(&d_repo, &python, SlotRole::Verify, Some(&d_cache)).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), server_handle).await;
+}
+
+#[tokio::test]
+async fn dynamic_plugin_registration_triggers_fallback_preserves_failures_and_blocks_seeding() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let flake_flag = tmp.path().join("flake_once.flag");
+
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nmarkers = [\n    \"slow: slow tests\",\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("my_dyn_plugin.py"),
+        "def pytest_configure(config):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_cached_ok.py"),
+        "def test_cached_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_empty_pure.py"),
+        "import pytest\n@pytest.mark.slow\ndef test_only_slow():\n    assert True\n",
+    )
+    .unwrap();
+
+    let make_opts = |reruns: u32| UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec![".".to_owned()],
+            markers: Some("not slow".to_owned()),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            reruns,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // 1. Seed BOTH test_cache (test_cached_ok) and collection_empty_cache (test_empty_pure).
+    let seed = execute_unified_run(&make_opts(0)).await.expect("seed run");
+    assert_eq!(seed.report.exit_code, 0, "{:?}", seed.report);
+    assert_eq!(seed.cache_seeded, 1);
+
+    // 2. Add a test file registering a dynamic plugin (`pytest_plugins`) with a fail-once test.
+    let flag_repr = serde_json::to_string(&flake_flag.to_string_lossy().into_owned()).unwrap();
+    fs::write(
+        repo.join("tests/test_dyn.py"),
+        format!(
+            "from pathlib import Path\n\npytest_plugins = ['my_dyn_plugin']\nFLAG = Path({flag_repr})\n\ndef test_dyn_pass():\n    assert True\n\ndef test_fail_once():\n    if not FLAG.exists():\n        FLAG.write_text('seen')\n        assert False, 'pass1 deterministic failure'\n    assert True\n"
+        ),
+    )
+    .unwrap();
+
+    // 3. With `reruns == 0`, Pass 1 detects dynamic plugin registration, triggers full fallback
+    //    Pass 2 (running test_cached_ok without cache exclusions), preserves Pass 1's failure on
+    //    test_fail_once, and refuses to seed CAS.
+    let fb0 = execute_unified_run(&make_opts(0))
+        .await
+        .expect("fallback reruns=0");
+    assert!(fb0.report.dynamic_plugin_registered);
+    assert_eq!(fb0.report.tests_cached, 0);
+    assert_eq!(fb0.report.empty_collection_cached, 0);
+    assert_eq!(fb0.cache_seeded, 0);
+    assert_eq!(
+        fb0.report.failed, 1,
+        "Pass 1 failure must be preserved: {:?}",
+        fb0.report.results
+    );
+    assert_ne!(fb0.report.exit_code, 0);
+    assert!(
+        fb0.report
+            .results
+            .iter()
+            .any(|r| r.nodeid.ends_with("test_cached_ok") && r.outcome == TestOutcome::Passed),
+        "fallback Pass 2 must execute previously cached tests: {:?}",
+        fb0.report.results
+    );
+    assert!(
+        fb0.report
+            .results
+            .iter()
+            .any(|r| r.nodeid.ends_with("test_fail_once") && r.outcome == TestOutcome::Failed),
+        "test_fail_once must stay Failed when reruns==0: {:?}",
+        fb0.report.results
+    );
+
+    // Verify last_failed.json was re-synced with Pass 1's preserved failure.
+    let lf_check = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec![".".to_owned()],
+            markers: Some("not slow".to_owned()),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::FullVerified,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            last_failed: true,
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: false,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .expect("--lf check");
+    assert!(
+        lf_check
+            .report
+            .results
+            .iter()
+            .any(|r| r.nodeid.ends_with("test_fail_once")),
+        "last_failed.json must retain preserved Pass 1 failure: {:?}",
+        lf_check.report.results
+    );
+
+    // 4. Reset flag and run with `reruns == 1`: Pass 1 fail -> Pass 2 pass classifies as Flaky!
+    let _ = fs::remove_file(&flake_flag);
+    let fb1 = execute_unified_run(&make_opts(1))
+        .await
+        .expect("fallback reruns=1");
+    assert!(fb1.report.dynamic_plugin_registered);
+    assert_eq!(fb1.cache_seeded, 0);
+    assert_eq!(fb1.report.failed, 0, "{:?}", fb1.report.results);
+    assert_eq!(fb1.report.flaky, 1, "{:?}", fb1.report.results);
+    assert!(
+        fb1.report
+            .results
+            .iter()
+            .any(|r| r.nodeid.ends_with("test_fail_once") && r.outcome == TestOutcome::Flaky),
+        "expected Flaky outcome when reruns > 0: {:?}",
+        fb1.report.results
+    );
+}

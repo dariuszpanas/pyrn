@@ -145,6 +145,8 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         cov_omit: Vec::new(),
         cov_config: None,
         pure_autouse_guards: pyrn_cfg.pure_autouse_guards.clone(),
+        pure_collection_hooks: pyrn_cfg.pure_collection_hooks.clone(),
+        pure_static_collection_files: Vec::new(),
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: cfg.extra_pytest_args.clone(),
@@ -382,6 +384,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                             interp_fp.resolved_python_exe.to_string_lossy().into_owned();
                     }
                     spawn_spec.pure_autouse_guards = pyrn_cfg.pure_autouse_guards.clone();
+                    spawn_spec.pure_collection_hooks = pyrn_cfg.pure_collection_hooks.clone();
                     spawn_spec.tainted_markers = pyrn_cfg.tainted_markers.clone();
                     spawn_spec.tainted_fixtures = pyrn_cfg.tainted_fixtures.clone();
                     spawn_spec.config_file = cfg
@@ -616,6 +619,8 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     extra_pytest_args: cfg.extra_pytest_args.clone(),
                     env_overrides: BTreeMap::new(),
                     explicit_nodeids_by_file: explicit_nodeids_by_file.map(|b| *b),
+                    pure_static_collection_files: None,
+                    priority_empty_candidates: None,
                 };
 
                 if spawn_spec.conftest_seed_dir.is_none() {
