@@ -309,6 +309,9 @@ impl DependencyGraph {
         if config.project.pure_autouse_guards.is_empty() {
             config.project.pure_autouse_guards = detected_proj.pure_autouse_guards;
         }
+        if config.project.pure_collection_hooks.is_empty() {
+            config.project.pure_collection_hooks = detected_proj.pure_collection_hooks;
+        }
         let default_proj = PyrnConfig::default();
         if config.project.serial_markers == default_proj.serial_markers {
             config.project.serial_markers = detected_proj.serial_markers;
@@ -1671,6 +1674,173 @@ impl DependencyGraph {
             impacted,
             eval_ms: start.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+
+    /// Compute the collection-time import closure for `file_path` (walking ONLY top-level runtime
+    /// imports and ancestor `PackageInit` modules, NOT `conftest.py` or function-local imports)
+    /// and prove whether the entire collection surface is purely static and side-effect-free.
+    #[must_use]
+    pub fn collection_import_closure(&self, file_path: &str) -> (bool, BTreeSet<String>) {
+        let mut closure = BTreeSet::new();
+        let Some(root_parsed) = self.py_files.get(file_path) else {
+            return (false, closure);
+        };
+        closure.insert(file_path.to_owned());
+        let mut pure =
+            !root_parsed.parse_fallback && root_parsed.has_pure_static_collection_surface;
+
+        let mut queue = VecDeque::new();
+        queue.push_back((file_path.to_owned(), true));
+
+        // Seed own-package ancestor `__init__.py` modules executed before `file_path` itself loads.
+        for init_path in package_init_ancestors(file_path, &self.py_files) {
+            if closure.insert(init_path.clone()) {
+                queue.push_back((init_path, false));
+            }
+        }
+
+        while let Some((curr_path, is_root)) = queue.pop_front() {
+            let Some(parsed) = self.py_files.get(&curr_path) else {
+                pure = false;
+                continue;
+            };
+            if parsed.parse_fallback || (!is_root && !parsed.has_pure_static_import_surface) {
+                pure = false;
+            }
+
+            let curr_mod = self
+                .path_to_module
+                .get(&curr_path)
+                .map(String::as_str)
+                .unwrap_or("");
+            let is_pkg_init = curr_path.ends_with("/__init__.py") || curr_path == "__init__.py";
+
+            for imp in &parsed.top_level_runtime_imports {
+                if imp.is_wildcard {
+                    pure = false;
+                    continue;
+                }
+                if imp.is_whole_module {
+                    for name in &imp.names {
+                        if let Some(target_path) = self.module_to_path.get(name) {
+                            enqueue_collection_dep(
+                                target_path,
+                                &mut closure,
+                                &mut queue,
+                                &self.py_files,
+                            );
+                        } else if dotted_targets_indexed_repo_prefix(name, &self.module_to_path) {
+                            pure = false;
+                        }
+                    }
+                    continue;
+                }
+
+                let base_mod = if imp.level > 0 {
+                    let Some(resolved) = resolve_relative_module(
+                        curr_mod,
+                        is_pkg_init,
+                        imp.level,
+                        imp.module.as_deref(),
+                    ) else {
+                        pure = false;
+                        continue;
+                    };
+                    resolved
+                } else if let Some(ref m) = imp.module {
+                    m.clone()
+                } else {
+                    pure = false;
+                    continue;
+                };
+
+                let base_target = self.module_to_path.get(&base_mod).cloned();
+                if let Some(ref base_path) = base_target {
+                    enqueue_collection_dep(base_path, &mut closure, &mut queue, &self.py_files);
+                }
+
+                for name in &imp.names {
+                    let sub_mod = format!("{base_mod}.{name}");
+                    if let Some(sub_path) = self.module_to_path.get(&sub_mod) {
+                        // `from pkg import submod` calls `hasattr(pkg, submod)` before loading
+                        // the submodule, which invokes `pkg.__getattr__(submod)` when `__getattr__`
+                        // is defined and `submod` is not statically bound in `pkg/__init__.py`.
+                        if let Some(ref base_path) = base_target
+                            && let Some(base_parsed) = self.py_files.get(base_path)
+                            && base_parsed.defines_module_getattr
+                            && !base_parsed.top_level_runtime_bound_names.contains(name)
+                        {
+                            pure = false;
+                        }
+                        enqueue_collection_dep(sub_path, &mut closure, &mut queue, &self.py_files);
+                    } else if let Some(ref base_path) = base_target {
+                        let Some(base_parsed) = self.py_files.get(base_path) else {
+                            pure = false;
+                            continue;
+                        };
+                        // Unbound symbol on an indexed repo module may invoke `__getattr__` or
+                        // load an unindexed submodule (e.g. `.so`/`.pyd` or gitignored `.py`).
+                        if !base_parsed.top_level_runtime_bound_names.contains(name) {
+                            pure = false;
+                        }
+                    } else if imp.level > 0
+                        || dotted_targets_indexed_repo_prefix(&base_mod, &self.module_to_path)
+                        || dotted_targets_indexed_repo_prefix(&sub_mod, &self.module_to_path)
+                    {
+                        pure = false;
+                    }
+                }
+            }
+        }
+
+        (pure, closure)
+    }
+
+    /// Return `true` iff `file_path` and its entire transitive collection-time import closure
+    /// (including ancestor `__init__.py` packages) are provably pure-static.
+    #[must_use]
+    pub fn has_pure_static_import_closure(&self, file_path: &str) -> bool {
+        self.collection_import_closure(file_path).0
+    }
+}
+
+fn enqueue_collection_dep(
+    target_path: &str,
+    closure: &mut BTreeSet<String>,
+    queue: &mut VecDeque<(String, bool)>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) {
+    if closure.insert(target_path.to_owned()) {
+        queue.push_back((target_path.to_owned(), false));
+    }
+    for init_path in package_init_ancestors(target_path, py_files) {
+        if closure.insert(init_path.clone()) {
+            queue.push_back((init_path, false));
+        }
+    }
+}
+
+fn dotted_targets_indexed_repo_prefix(
+    dotted: &str,
+    module_to_path: &BTreeMap<String, String>,
+) -> bool {
+    let mut cur = dotted;
+    loop {
+        if module_to_path.contains_key(cur) {
+            return true;
+        }
+        // Also detect PEP 420 namespace packages whose submodules are indexed in `module_to_path`
+        // (e.g. `ns_pkg.real_sub` exists without `ns_pkg/__init__.py`).
+        let prefix = format!("{cur}.");
+        if let Some((first_key, _)) = module_to_path.range(prefix.clone()..).next()
+            && first_key.starts_with(&prefix)
+        {
+            return true;
+        }
+        let Some((parent, _)) = cur.rsplit_once('.') else {
+            return false;
+        };
+        cur = parent;
     }
 }
 

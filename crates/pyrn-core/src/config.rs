@@ -59,6 +59,10 @@ pub struct PyrnConfig {
     pub source_roots: Vec<String>,
     /// Opt-in project autouse fixtures verified to be pure/DB-conditional guards (zero hardcoding in engine!).
     pub pure_autouse_guards: Vec<String>,
+    /// Opt-in repository-relative paths to `conftest.py` or plugin modules whose collection hooks
+    /// are pure and deterministic under `collection_empty_cache` (default empty -> fail closed).
+    #[serde(default)]
+    pub pure_collection_hooks: Vec<String>,
     /// Pytest markers whose test files route to the dedicated `serial_external` worker lane
     /// (unless excluded via `-m "not <marker>"`).
     #[serde(default)]
@@ -101,6 +105,7 @@ impl Default for PyrnConfig {
             pytest_config_source: None,
             source_roots: Vec::new(),
             pure_autouse_guards: Vec::new(),
+            pure_collection_hooks: Vec::new(),
             serial_markers: Vec::new(),
             tainted_markers: Vec::new(),
             tainted_fixtures: vec!["live_server".to_string()],
@@ -133,6 +138,8 @@ struct PyrnTomlFile {
     source_roots: Option<Vec<String>>,
     #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
+    #[serde(default)]
+    pure_collection_hooks: Option<Vec<String>>,
     #[serde(default)]
     serial_markers: Option<Vec<String>>,
     #[serde(default)]
@@ -169,6 +176,8 @@ struct PyrnRunnerSection {
     norecursedirs: Option<Vec<String>>,
     #[serde(default)]
     pure_autouse_guards: Option<Vec<String>>,
+    #[serde(default)]
+    pure_collection_hooks: Option<Vec<String>>,
     #[serde(default)]
     serial_markers: Option<Vec<String>>,
     #[serde(default)]
@@ -456,6 +465,9 @@ impl PyrnConfig {
         if let Some(v) = parsed.pure_autouse_guards {
             self.pure_autouse_guards = v;
         }
+        if let Some(v) = parsed.pure_collection_hooks {
+            self.pure_collection_hooks = normalize_pure_collection_hooks(v);
+        }
         if let Some(v) = parsed.serial_markers {
             self.serial_markers = v;
         }
@@ -498,6 +510,9 @@ impl PyrnConfig {
             }
             if let Some(v) = runner.pure_autouse_guards {
                 self.pure_autouse_guards = v;
+            }
+            if let Some(v) = runner.pure_collection_hooks {
+                self.pure_collection_hooks = normalize_pure_collection_hooks(v);
             }
             if let Some(v) = runner.serial_markers {
                 self.serial_markers = v;
@@ -790,6 +805,37 @@ fn normalize_source_roots(raw: Vec<String>) -> Vec<String> {
             out.push(trimmed.to_owned());
         }
     }
+    out
+}
+
+fn normalize_pure_collection_hooks(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let norm = normalize_ignore_path(&item);
+        if norm.starts_with('/') || norm.contains(':') {
+            continue;
+        }
+        let mut parts = Vec::new();
+        let mut invalid = false;
+        for seg in norm.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                invalid = true;
+                break;
+            }
+            parts.push(seg);
+        }
+        if invalid || parts.is_empty() {
+            continue;
+        }
+        let clean = parts.join("/");
+        if !out.iter().any(|existing| existing == &clean) {
+            out.push(clean);
+        }
+    }
+    out.sort();
     out
 }
 
