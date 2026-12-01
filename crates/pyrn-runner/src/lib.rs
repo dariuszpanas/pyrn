@@ -1984,6 +1984,56 @@ fn extra_args_disallow_collection_empty_cache(extra_pytest_args: &[String]) -> b
     false
 }
 
+fn dir_has_any_pytest_config(dir: &Path) -> bool {
+    for direct in ["pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml"] {
+        if dir.join(direct).is_file() {
+            return true;
+        }
+    }
+    let pyproject = dir.join("pyproject.toml");
+    if pyproject.is_file() {
+        let Ok(text) = fs::read_to_string(&pyproject) else {
+            return true;
+        };
+        let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+            return true;
+        };
+        if val
+            .get("tool")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("pytest"))
+            .is_some()
+        {
+            return true;
+        }
+    }
+    let tox = dir.join("tox.ini");
+    if tox.is_file() {
+        let Ok(text) = fs::read_to_string(&tox) else {
+            return true;
+        };
+        if text
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("[pytest]"))
+        {
+            return true;
+        }
+    }
+    let setup = dir.join("setup.cfg");
+    if setup.is_file() {
+        let Ok(text) = fs::read_to_string(&setup) else {
+            return true;
+        };
+        if text
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("[tool:pytest]"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn pyproject_has_native_pytest9_table(project_canon: &Path) -> bool {
     if project_canon.join("pytest.ini").is_file() || project_canon.join(".pytest.ini").is_file() {
         return false;
@@ -2022,12 +2072,28 @@ fn compute_collection_env_fingerprint(
     }
     let project_canon = clean_canonical_path(fs::canonicalize(project_root).ok()?);
     // Fail closed when pytest 9 native TOML config tables/files are active until PyrnConfig
-    // parses their `python_files`/`python_classes`/`python_functions` options directly.
+    // parses their `python_files`/`python_classes`/`python_functions` options directly, or when
+    // the active root pytest config is unindexed (e.g. gitignored), or when no root config is
+    // present and an ancestor directory above `project_canon` supplies an inherited pytest config.
     if project_canon.join("pytest.toml").is_file()
         || project_canon.join(".pytest.toml").is_file()
         || pyproject_has_native_pytest9_table(&project_canon)
     {
         return None;
+    }
+    match pyrn_cfg.pytest_config_source.as_deref() {
+        Some(cfg_rel) => {
+            tree.get(cfg_rel)?;
+        }
+        None => {
+            if project_canon
+                .ancestors()
+                .skip(1)
+                .any(dir_has_any_pytest_config)
+            {
+                return None;
+            }
+        }
     }
 
     let raw_hashseed = env_fp::env_get(env_map, "PYTHONHASHSEED").map(str::trim);
@@ -2057,6 +2123,9 @@ fn compute_collection_env_fingerprint(
         }
     }
     for dir in &check_dirs {
+        if !dir.is_empty() && dir_has_any_pytest_config(&project_canon.join(dir)) {
+            return None;
+        }
         let rel_cf = if dir.is_empty() {
             "conftest.py".to_owned()
         } else {
