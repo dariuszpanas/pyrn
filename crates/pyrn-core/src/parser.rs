@@ -4150,6 +4150,7 @@ fn is_forbidden_class_hook(name: &str, is_test_cls: bool, has_enum_base: bool) -
         || matches!(
             name,
             "load_tests"
+                | "__test__"
                 | "__init_subclass__"
                 | "__set_name__"
                 | "__prepare__"
