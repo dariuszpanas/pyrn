@@ -2583,6 +2583,10 @@ if __name__ == "__main__":
             "def pytest_generate_tests(metafunc): pass\ndef test_x(): pass\n",
         ),
         (
+            "tests/test_neg_class_pytest_hook.py",
+            "class TestWithHook:\n    def pytest_generate_tests(self, metafunc): pass\n    def test_x(self): pass\n",
+        ),
+        (
             "tests/test_neg_pytest_plugins.py",
             "pytest_plugins = ['some_plugin']\ndef test_x(): pass\n",
         ),

@@ -3884,9 +3884,7 @@ fn validate_func_header(
     if !type_params.is_empty() {
         return (false, false, is_getattr);
     }
-    if class_bounds.is_none()
-        && (name.starts_with("pytest_") || matches!(name, "load_tests" | "__path__"))
-    {
+    if name.starts_with("pytest_") || matches!(name, "pytestmark" | "load_tests" | "__path__") {
         return (false, false, is_getattr);
     }
     if class_bounds.is_some() && is_forbidden_class_hook(name, false, false) {
@@ -3952,7 +3950,11 @@ fn validate_class_def(
 ) -> (bool, bool) {
     if !c.type_params.is_empty()
         || !c.keywords.is_empty()
-        || matches!(c.name.as_str(), "__getattr__" | "__dir__" | "__path__")
+        || c.name.as_str().starts_with("pytest_")
+        || matches!(
+            c.name.as_str(),
+            "pytestmark" | "load_tests" | "__getattr__" | "__dir__" | "__path__"
+        )
     {
         return (false, false);
     }
@@ -4144,17 +4146,20 @@ fn validate_class_def(
 }
 
 fn is_forbidden_class_hook(name: &str, is_test_cls: bool, has_enum_base: bool) -> bool {
-    if matches!(
-        name,
-        "__init_subclass__"
-            | "__set_name__"
-            | "__prepare__"
-            | "__class_getitem__"
-            | "__getattr__"
-            | "__dir__"
-            | "__getattribute__"
-            | "__del__"
-    ) {
+    if name.starts_with("pytest_")
+        || matches!(
+            name,
+            "load_tests"
+                | "__init_subclass__"
+                | "__set_name__"
+                | "__prepare__"
+                | "__class_getitem__"
+                | "__getattr__"
+                | "__dir__"
+                | "__getattribute__"
+                | "__del__"
+        )
+    {
         return true;
     }
     if is_test_cls && name.starts_with("__") && name.ends_with("__") {
