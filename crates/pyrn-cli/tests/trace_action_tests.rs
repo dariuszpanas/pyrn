@@ -1,0 +1,741 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn find_test_python() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
+        && !p.is_empty()
+    {
+        return Some(p);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        let base = PathBuf::from(venv);
+        for rel in [
+            Path::new("Scripts").join("python.exe"),
+            Path::new("bin").join("python"),
+        ] {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                candidates.push(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    candidates.push("python".to_owned());
+    candidates.push("python3".to_owned());
+    for cand in candidates {
+        if (cand.contains('\\') || cand.contains('/')) && !Path::new(&cand).is_file() {
+            continue;
+        }
+        let ok = Command::new(&cand)
+            .args(["-c", "import pytest"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn query_python_version(python: &str) -> String {
+    let out = Command::new(python)
+        .args([
+            "-c",
+            "import sys; print('.'.join(map(str, sys.version_info[:3])))",
+        ])
+        .output()
+        .expect("query python version");
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_sample_git_repo(root: &Path) {
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "__pycache__/\n*.pyc\n.pytest_cache/\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\".\"]\n",
+    )
+    .unwrap();
+    fs::write(root.join("mod_a.py"), "def fn_a():\n    return 'A'\n").unwrap();
+    fs::write(root.join("mod_b.py"), "def fn_b():\n    return 'B'\n").unwrap();
+    fs::write(
+        root.join("tests/test_a.py"),
+        "from mod_a import fn_a\n\ndef test_a():\n    assert fn_a() == 'A'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_b.py"),
+        "from mod_b import fn_b\n\ndef test_b():\n    assert fn_b() == 'B'\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "ci@example.com"][..],
+        &["config", "user.name", "CI"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {args:?} failed");
+    }
+}
+
+fn find_bash_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for cand in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ] {
+            let p = PathBuf::from(cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let p = PathBuf::from("/bin/bash");
+        p.is_file().then_some(p)
+    }
+}
+
+fn extract_execute_step_script(action_yml: &str) -> String {
+    let marker = "    - name: Execute pyrn\n";
+    let start = action_yml
+        .find(marker)
+        .expect("Execute pyrn step present in action.yml");
+    let after_step = &action_yml[start..];
+    let run_marker = "      run: |\n";
+    let run_start = after_step
+        .find(run_marker)
+        .expect("run block present in Execute pyrn step")
+        + run_marker.len();
+    let rest = &after_step[run_start..];
+    let mut lines = Vec::new();
+    for line in rest.lines() {
+        if let Some(stripped) = line.strip_prefix("        ") {
+            lines.push(stripped);
+        } else if line.is_empty() {
+            lines.push("");
+        } else {
+            break;
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+#[test]
+fn cli_trace_out_implies_trace_and_records_real_python_version() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let expected_py_ver = query_python_version(&python);
+    let repo = tempfile::tempdir().expect("temp repo");
+    let out_dir = tempfile::tempdir().expect("temp out");
+    init_sample_git_repo(repo.path());
+
+    let trace_out = out_dir.path().join("auto_trace.json");
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let out = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "-w",
+            "1",
+            "--trace-out",
+            trace_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run pyrn with --trace-out only");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        trace_out.is_file(),
+        "--trace-out must auto-enable --trace and write the JSON file"
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&trace_out).unwrap()).unwrap();
+    assert_eq!(
+        parsed["python_version"].as_str(),
+        Some(expected_py_ver.as_str()),
+        "python_version should match probed interpreter version, not hardcoded 3.12"
+    );
+    let tests = parsed["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2, "expected 2 traced tests, got: {tests:?}");
+}
+
+#[test]
+fn cli_trace_in_missing_errors_consistently_in_plan_and_run() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let out_dir = tempfile::tempdir().expect("temp out");
+    init_sample_git_repo(repo.path());
+
+    let missing = out_dir.path().join("does_not_exist.json");
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+
+    let plan_res = Command::new(bin)
+        .args([
+            "--plain",
+            "plan",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--changed",
+            "mod_a.py",
+            "--trace-in",
+            missing.to_str().unwrap(),
+        ])
+        .output()
+        .expect("plan with missing trace-in");
+    assert_eq!(plan_res.status.code(), Some(2));
+
+    let run_tia_res = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--tia",
+            "--changed",
+            "mod_a.py",
+            "--trace-in",
+            missing.to_str().unwrap(),
+            "-w",
+            "1",
+        ])
+        .output()
+        .expect("run --tia with missing trace-in");
+    assert_eq!(
+        run_tia_res.status.code(),
+        Some(2),
+        "run --tia must fail with exit 2 on missing --trace-in, got: {run_tia_res:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&run_tia_res.stderr).contains("load dynamic traces"),
+        "expected clear error message on stderr: {}",
+        String::from_utf8_lossy(&run_tia_res.stderr)
+    );
+
+    let run_plain_res = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--trace-in",
+            missing.to_str().unwrap(),
+            "-w",
+            "1",
+        ])
+        .output()
+        .expect("run with missing trace-in");
+    assert_eq!(run_plain_res.status.code(), Some(2));
+}
+
+#[test]
+fn cli_trace_granularity_validation_rejects_unknown_values() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_sample_git_repo(repo.path());
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+
+    let bad = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--trace",
+            "--trace-granularity",
+            "bogus",
+        ])
+        .output()
+        .expect("run with invalid trace-granularity");
+    assert_eq!(bad.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("invalid --trace-granularity") && stderr.contains("symbol"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn cli_trace_out_merges_trace_in_on_incremental_tia_and_cached_runs() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let out_dir = tempfile::tempdir().expect("temp out");
+    let cache_dir = tempfile::tempdir().expect("temp cache");
+    init_sample_git_repo(repo.path());
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let run1_trace = out_dir.path().join("run1.json");
+    let r1 = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache",
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "--trace-out",
+            run1_trace.to_str().unwrap(),
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("run 1");
+    assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+    let d1: serde_json::Value = serde_json::from_slice(&r1.stdout).unwrap();
+    assert!(run1_trace.is_file());
+    let t1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&run1_trace).unwrap()).unwrap();
+    assert_eq!(t1["tests"].as_array().unwrap().len(), 2);
+
+    // Run 2: repeat `--cache --trace-out` with no changes (100% cache hit when CAS is active).
+    let run2_trace = out_dir.path().join("run2_cached.json");
+    let r2 = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache",
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "--trace-out",
+            run2_trace.to_str().unwrap(),
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("run 2");
+    assert_eq!(r2.status.code(), Some(0), "{r2:?}");
+    assert!(
+        run2_trace.is_file(),
+        "--trace-out must still be written on 100% cached run"
+    );
+    let t2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&run2_trace).unwrap()).unwrap();
+    assert_eq!(
+        t2["tests"].as_array().unwrap().len(),
+        2,
+        "100% cached run must preserve all 2 traced tests (seeded={})",
+        d1["cache_seeded"]
+    );
+
+    // Edit only `mod_a.py`, run incremental `--tia --base HEAD --trace-in run1.json --trace-out inc.json`.
+    fs::write(
+        repo.path().join("mod_a.py"),
+        "def fn_a():\n    return 'A'\n\ndef helper_a():\n    return 1\n",
+    )
+    .unwrap();
+    let inc_trace = out_dir.path().join("inc.json");
+    let r_inc = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--tia",
+            "--base",
+            "HEAD",
+            "--cache",
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "--trace-in",
+            run1_trace.to_str().unwrap(),
+            "--trace-out",
+            inc_trace.to_str().unwrap(),
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("incremental tia run");
+    assert_eq!(r_inc.status.code(), Some(0), "{r_inc:?}");
+    assert!(inc_trace.is_file());
+    let t_inc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&inc_trace).unwrap()).unwrap();
+    let inc_nodeids: Vec<&str> = t_inc["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["nodeid"].as_str())
+        .collect();
+    assert!(
+        inc_nodeids.contains(&"tests/test_a.py::test_a")
+            && inc_nodeids.contains(&"tests/test_b.py::test_b"),
+        "incremental --trace-out must merge executed test_a with preserved test_b from --trace-in, got: {inc_nodeids:?}"
+    );
+}
+
+#[test]
+fn cli_cache_fail_closed_warns_on_stderr_without_breaking_json() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let base_prefix_out = Command::new(&python)
+        .args(["-c", "import sys; print(sys.base_prefix)"])
+        .output()
+        .expect("query sys.base_prefix");
+    assert!(base_prefix_out.status.success(), "{base_prefix_out:?}");
+    let base_prefix = String::from_utf8_lossy(&base_prefix_out.stdout)
+        .trim()
+        .to_owned();
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("temp cache");
+    init_sample_git_repo(repo.path());
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let out = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache",
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "-w",
+            "1",
+            "--json",
+        ])
+        .env("PYTHONHOME", &base_prefix)
+        .output()
+        .expect("run with PYTHONHOME fail-closed");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("pyrn warning: --cache disabled (fail-closed)"),
+        "expected diagnostic warning on stderr, got: {stderr}"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must remain valid JSON");
+    assert_eq!(parsed["cache_seeded"].as_u64(), Some(0));
+}
+
+#[test]
+fn cli_changed_trims_trailing_carriage_return() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_sample_git_repo(repo.path());
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+
+    let plan_out = Command::new(bin)
+        .args([
+            "--plain",
+            "plan",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--changed",
+            "mod_a.py\r",
+            "--json",
+        ])
+        .output()
+        .expect("plan with CR in --changed");
+    assert_eq!(plan_out.status.code(), Some(0), "{plan_out:?}");
+    let d: serde_json::Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(
+        d["impact"]["effective_tier"].as_str(),
+        Some("strict_impacted")
+    );
+    assert_eq!(
+        d["selected_files"].as_array().unwrap(),
+        &vec![serde_json::json!("tests/test_a.py")]
+    );
+}
+
+#[test]
+fn action_yml_schema_and_portability_invariants() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let action_text = fs::read_to_string(repo_root.join("action.yml")).expect("read action.yml");
+
+    assert!(
+        !action_text.starts_with('\u{feff}'),
+        "action.yml must be UTF-8 without BOM"
+    );
+    assert!(
+        !action_text.contains(",,"),
+        "action.yml must not use Bash 4+ ${{VAR,,}} syntax (breaks macOS Bash 3.2)"
+    );
+    for required_input in [
+        "  trace:",
+        "  trace-out:",
+        "  trace-in:",
+        "  trace-granularity:",
+        "  trace-symbols:",
+        "  no-cov:",
+        "  capture:",
+        "  pythonwarnings:",
+        "  last-failed:",
+        "  last-failed-no-failures:",
+        "  failed-first:",
+        "  commit-sha:",
+        "  show-failures:",
+        "  no-fast-path:",
+        "  no-shard-heavy:",
+        "  no-sqlite-template:",
+        "  all-files:",
+    ] {
+        assert!(
+            action_text.contains(required_input),
+            "action.yml missing input: {required_input}"
+        );
+    }
+    assert!(
+        action_text.contains("  trace-path:"),
+        "action.yml missing trace-path output"
+    );
+    assert!(
+        action_text.contains("5 no tests collected"),
+        "action.yml exit-code output description should document exit code 5"
+    );
+    assert!(
+        action_text.contains("executed = max(0, total - cached)"),
+        "action.yml fast-path-pct must divide by executed tests (total - cached)"
+    );
+    for path_var in [
+        "to_native_path \"$PYRN_INPUT_REPO\"",
+        "to_native_path \"$PYRN_INPUT_PYTHON\"",
+        "to_native_path \"$PYRN_INPUT_CONFIG_FILE\"",
+        "to_native_path \"$PYRN_INPUT_COV_OUT\"",
+        "to_native_path \"$PYRN_INPUT_COV_CONFIG\"",
+        "to_native_path \"$PYRN_INPUT_CACHE_DIR\"",
+        "to_native_path \"$PYRN_INPUT_JSON_OUT\"",
+        "to_native_path \"$PYRN_INPUT_JUNITXML\"",
+        "to_native_path \"$PYRN_INPUT_TRACE_OUT\"",
+        "to_native_path \"$PYRN_INPUT_TRACE_IN\"",
+        "to_native_path \"$RECEIPT_PATH\"",
+    ] {
+        assert!(
+            action_text.contains(path_var),
+            "action.yml missing to_native_path wrapper for {path_var}"
+        );
+    }
+}
+
+#[test]
+fn action_yml_execute_step_runs_end_to_end_with_trace_quoting_targets_and_crlf() {
+    let (Some(python), Some(bash)) = (find_test_python(), find_bash_exe()) else {
+        return;
+    };
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let action_text = fs::read_to_string(repo_root.join("action.yml")).expect("read action.yml");
+    let script = extract_execute_step_script(&action_text);
+
+    let repo = tempfile::tempdir().expect("temp repo");
+    let work = tempfile::tempdir().expect("temp work");
+    init_sample_git_repo(repo.path());
+    fs::write(
+        repo.path().join("tests/test_param.py"),
+        "import pytest\n\n@pytest.mark.parametrize('msg', ['hello world', 'other'])\ndef test_msg(msg):\n    assert len(msg) > 0\n",
+    )
+    .unwrap();
+
+    let script_file = work.path().join("execute.sh");
+    fs::write(&script_file, &script).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let py_posix = python.replace('\\', "/");
+    let bin_posix = bin.replace('\\', "/");
+    let repo_posix = repo.path().to_str().unwrap().replace('\\', "/");
+    let runner_temp = work.path().join("runner_temp");
+    fs::create_dir_all(&runner_temp).unwrap();
+    let runner_temp_posix = runner_temp.to_str().unwrap().replace('\\', "/");
+
+    let base_env = |cmd_name: &str, gh_out: &Path| -> Command {
+        let mut c = Command::new(&bash);
+        c.arg(&script_file)
+            .current_dir(work.path())
+            .env("PYRN_BIN", &bin_posix)
+            .env("RUNNER_TEMP", &runner_temp_posix)
+            .env("GITHUB_OUTPUT", gh_out.to_str().unwrap().replace('\\', "/"))
+            .env("PYRN_INPUT_COMMAND", cmd_name)
+            .env("PYRN_INPUT_REPO", &repo_posix)
+            .env("PYRN_INPUT_PYTHON", &py_posix)
+            .env("PYRN_INPUT_WORKERS", "1")
+            .env("PYRN_INPUT_ROLE", "verify")
+            .env("PYRN_INPUT_TIER", "strict")
+            .env("PYRN_INPUT_MARKERS", "")
+            .env("PYRN_INPUT_KEYWORD", "")
+            .env("PYRN_INPUT_CONFIG_FILE", "")
+            .env("PYRN_INPUT_IGNORE", "")
+            .env("PYRN_INPUT_IGNORE_GLOB", "")
+            .env("PYRN_INPUT_COLLECT_ONLY", "false")
+            .env("PYRN_INPUT_FAIL_ON_EMPTY", "false")
+            .env("PYRN_INPUT_NO_TESTS_EXIT_CODE", "")
+            .env("PYRN_INPUT_TARGETS", "")
+            .env("PYRN_INPUT_COV_SYSMON", "false")
+            .env("PYRN_INPUT_COV_BRANCH", "false")
+            .env("PYRN_INPUT_COV_APPEND", "false")
+            .env("PYRN_INPUT_COV_OUT", "")
+            .env("PYRN_INPUT_COV_SOURCE", "")
+            .env("PYRN_INPUT_COV_INCLUDE", "")
+            .env("PYRN_INPUT_COV_OMIT", "")
+            .env("PYRN_INPUT_COV_CONFIG", "")
+            .env("PYRN_INPUT_COV_REPORT", "")
+            .env("PYRN_INPUT_COV_FAIL_UNDER", "")
+            .env("PYRN_INPUT_ALLOW_PARTIAL_COV", "false")
+            .env("PYRN_INPUT_NO_COV", "false")
+            .env("PYRN_INPUT_TIA", "false")
+            .env("PYRN_INPUT_BASE", "")
+            .env("PYRN_INPUT_CHANGED", "")
+            .env("PYRN_INPUT_TRACE", "false")
+            .env("PYRN_INPUT_TRACE_OUT", "")
+            .env("PYRN_INPUT_TRACE_IN", "")
+            .env("PYRN_INPUT_TRACE_GRANULARITY", "")
+            .env("PYRN_INPUT_TRACE_SYMBOLS", "false")
+            .env("PYRN_INPUT_CACHE", "false")
+            .env("PYRN_INPUT_CACHE_DIR", "")
+            .env("PYRN_INPUT_COMMIT_SHA", "")
+            .env("PYRN_INPUT_RERUNS", "0")
+            .env("PYRN_INPUT_EXITFIRST", "false")
+            .env("PYRN_INPUT_MAXFAIL", "")
+            .env("PYRN_INPUT_LAST_FAILED", "false")
+            .env("PYRN_INPUT_LAST_FAILED_NO_FAILURES", "")
+            .env("PYRN_INPUT_FAILED_FIRST", "false")
+            .env("PYRN_INPUT_TEST_TIMEOUT", "60")
+            .env("PYRN_INPUT_METRICS_KV", "false")
+            .env("PYRN_INPUT_METRICS_PREFIX", "")
+            .env("PYRN_INPUT_RECEIPT_OUT", "")
+            .env("PYRN_INPUT_JSON_OUT", "")
+            .env("PYRN_INPUT_JUNITXML", "")
+            .env("PYRN_INPUT_JUNIT_SUITE_NAME", "")
+            .env("PYRN_INPUT_PLAIN", "true")
+            .env("PYRN_INPUT_TB", "")
+            .env("PYRN_INPUT_VERBOSE", "")
+            .env("PYRN_INPUT_QUIET", "false")
+            .env("PYRN_INPUT_NO_CAPTURE", "false")
+            .env("PYRN_INPUT_CAPTURE", "")
+            .env("PYRN_INPUT_OVERRIDE_INI", "")
+            .env("PYRN_INPUT_PYTHONWARNINGS", "")
+            .env("PYRN_INPUT_TOP_SLOW", "")
+            .env("PYRN_INPUT_SHOW_FAILURES", "")
+            .env("PYRN_INPUT_NO_FAST_PATH", "false")
+            .env("PYRN_INPUT_NO_SHARD_HEAVY", "false")
+            .env("PYRN_INPUT_NO_SQLITE_TEMPLATE", "false")
+            .env("PYRN_INPUT_ALL_FILES", "false")
+            .env("PYRN_INPUT_EXTRA_ARGS", "")
+            .env("PYRN_INPUT_STEP_SUMMARY", "false");
+        c
+    };
+
+    // 1. Run with `trace-out`, parametrized target containing a space, and multiline quoted `extra-args`.
+    let gh_out1 = work.path().join("gh_out1.txt");
+    let trace_path = work.path().join("action_trace.json");
+    let trace_posix = trace_path.to_str().unwrap().replace('\\', "/");
+    let res1 = base_env("run", &gh_out1)
+        .env("PYRN_INPUT_TRACE_OUT", &trace_posix)
+        .env(
+            "PYRN_INPUT_TARGETS",
+            "tests/test_param.py::test_msg[hello world]\r\n",
+        )
+        .env(
+            "PYRN_INPUT_EXTRA_ARGS",
+            "-v\r\n-k \"test_msg and not other\"\r\n",
+        )
+        .output()
+        .expect("execute action run step");
+    assert_eq!(
+        res1.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&res1.stdout),
+        String::from_utf8_lossy(&res1.stderr)
+    );
+    assert!(trace_path.is_file(), "action trace-out file must exist");
+    let out1_txt = fs::read_to_string(&gh_out1).unwrap();
+    assert!(
+        !out1_txt.contains('\r'),
+        "GITHUB_OUTPUT must not contain trailing carriage returns on Windows: {out1_txt:?}"
+    );
+    assert!(
+        out1_txt.contains("verdict=pass\n") && out1_txt.contains("passed=1\n"),
+        "parametrized space target + multiline extra-args must run exactly 1 test: {out1_txt}"
+    );
+    assert!(
+        out1_txt.contains(&format!("trace-path={trace_posix}\n")),
+        "trace-path output missing: {out1_txt}"
+    );
+    assert!(
+        out1_txt.contains("coverage-path=\n"),
+        "coverage-path must be empty when cov-out is unset: {out1_txt}"
+    );
+
+    // 2. Plan with CRLF `changed`, `trace-in`, and unrelated `cov-out` (coverage-path must stay empty!).
+    let gh_out2 = work.path().join("gh_out2.txt");
+    let res2 = base_env("plan", &gh_out2)
+        .env("PYRN_INPUT_CHANGED", "mod_a.py\r\n")
+        .env("PYRN_INPUT_TRACE_IN", &trace_posix)
+        .env("PYRN_INPUT_COV_OUT", ".coverage")
+        .output()
+        .expect("execute action plan step");
+    assert_eq!(
+        res2.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&res2.stdout),
+        String::from_utf8_lossy(&res2.stderr)
+    );
+    let out2_txt = fs::read_to_string(&gh_out2).unwrap();
+    assert!(
+        out2_txt.contains("coverage-path=\n"),
+        "command: plan must NOT emit non-empty coverage-path: {out2_txt}"
+    );
+    let stdout2 = String::from_utf8_lossy(&res2.stdout);
+    assert!(
+        stdout2.contains("strict_impacted"),
+        "CRLF in changed must not cause full_verified fallback: {stdout2}"
+    );
+}

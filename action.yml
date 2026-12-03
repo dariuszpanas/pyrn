@@ -107,6 +107,10 @@ inputs:
     description: Explicitly allow combining cache with coverage capture even though cached tests skip Python execution (--allow-partial-cov)
     required: false
     default: "false"
+  no-cov:
+    description: Disable coverage capture even when configured in pyproject.toml / pytest.ini (--no-cov; true/false)
+    required: false
+    default: "false"
   tia:
     description: Enable symbol-level Test Impact Analysis for run (true/false)
     required: false
@@ -116,15 +120,39 @@ inputs:
     required: false
     default: ""
   changed:
-    description: Explicit comma-separated repository-relative changed paths for TIA
+    description: Explicit comma- or newline-separated repository-relative changed paths for TIA
     required: false
     default: ""
+  trace:
+    description: Collect PEP 669 + PEP 578 + os.environ dynamic traces inside workers (--trace; true/false)
+    required: false
+    default: "false"
+  trace-out:
+    description: Path to write collected dynamic trace JSON (--trace-out; implies --trace)
+    required: false
+    default: ""
+  trace-in:
+    description: Pre-existing dynamic trace JSON path to refine TIA edges and cache keys (--trace-in; for run and plan)
+    required: false
+    default: ""
+  trace-granularity:
+    description: "Dynamic tracing granularity for run: file (default), test, or symbol (--trace-granularity)"
+    required: false
+    default: ""
+  trace-symbols:
+    description: Enable per-symbol rel_path::qualname tracing when tracing is active (--trace-symbols; true/false)
+    required: false
+    default: "false"
   cache:
     description: Enable role-segregated SQLite WAL CAS test cache for run (true/false)
     required: false
     default: "false"
   cache-dir:
     description: Override base directory for CAS DB, timings, and SQLite templates
+    required: false
+    default: ""
+  commit-sha:
+    description: Commit SHA metadata recorded when seeding CAS cache entries (--commit-sha)
     required: false
     default: ""
   reruns:
@@ -139,6 +167,18 @@ inputs:
     description: Stop execution after N deterministic failures (--maxfail; 0 disables)
     required: false
     default: ""
+  last-failed:
+    description: Re-run only the tests that failed on the previous run (--lf / --last-failed; true/false)
+    required: false
+    default: "false"
+  last-failed-no-failures:
+    description: "Behavior for --lf when no prior failures are recorded: all or none (--lfnf)"
+    required: false
+    default: ""
+  failed-first:
+    description: Run previously failed test files first, followed by the rest of the suite (--ff / --failed-first; true/false)
+    required: false
+    default: "false"
   test-timeout:
     description: Hard per-test watchdog timeout in seconds
     required: false
@@ -187,16 +227,44 @@ inputs:
     description: Disable pytest output capture and stream live worker stdout (-s / --no-capture)
     required: false
     default: "false"
+  capture:
+    description: "Pytest output capturing method for run: fd, sys, no, or tee-sys (--capture)"
+    required: false
+    default: ""
   override-ini:
     description: Optional newline-separated pytest ini overrides (-o KEY=VAL)
+    required: false
+    default: ""
+  pythonwarnings:
+    description: Optional newline-separated Python warning filters (-W SPEC / --pythonwarnings)
     required: false
     default: ""
   top-slow:
     description: Number of slowest tests/files to display in diagnostics (--top-slow / --durations; 0 disables)
     required: false
     default: ""
+  show-failures:
+    description: Maximum failures/flakes to display in human diagnostics (--show-failures)
+    required: false
+    default: ""
+  no-fast-path:
+    description: Disable direct fast-path execution (--no-fast-path; true/false)
+    required: false
+    default: "false"
+  no-shard-heavy:
+    description: Disable heavy-file sharding in the affinity LPT scheduler (--no-shard-heavy; true/false)
+    required: false
+    default: "false"
+  no-sqlite-template:
+    description: Disable SQLite migration template cloning (--no-sqlite-template; true/false)
+    required: false
+    default: "false"
+  all-files:
+    description: List every selected test file in plan output (--all-files; true/false)
+    required: false
+    default: "false"
   extra-args:
-    description: Optional whitespace-separated extra pytest arguments forwarded after --
+    description: Optional extra pytest arguments (supports multiline and quoted arguments) forwarded after --
     required: false
     default: ""
   version:
@@ -210,7 +278,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: Process exit code (0 pass/flaky, 1 test failure/timeout, 2 config/operational error)
+    description: Process exit code (0 pass/flaky, 1 test failure/timeout, 2 config/operational error, 5 no tests collected)
     value: ${{ steps.execute.outputs.exit-code }}
   verdict:
     description: Execution verdict from CompactReceipt (pass, flaky, failed, timed_out, config_error)
@@ -237,11 +305,14 @@ outputs:
     description: Path to the written CompactReceipt JSON file (when applicable)
     value: ${{ steps.execute.outputs.receipt-path }}
   coverage-path:
-    description: Path to the merged --cov-sysmon coverage file (when configured)
+    description: Path to the merged --cov-sysmon coverage file (when written)
     value: ${{ steps.execute.outputs.coverage-path }}
   junitxml-path:
     description: Path to the written JUnit XML report (when configured)
     value: ${{ steps.execute.outputs.junitxml-path }}
+  trace-path:
+    description: Path to the written dynamic trace JSON file (when trace-out is configured)
+    value: ${{ steps.execute.outputs.trace-path }}
 
 runs:
   using: composite
@@ -335,7 +406,9 @@ runs:
             exit 2
           fi
 
-          if [[ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]]; then
+          ACTUAL_SHA_LOWER="$(printf '%s' "$ACTUAL_SHA" | tr '[:upper:]' '[:lower:]')"
+          EXPECTED_SHA_LOWER="$(printf '%s' "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$ACTUAL_SHA_LOWER" != "$EXPECTED_SHA_LOWER" ]]; then
             printf '::error title=pyrn action::SHA-256 mismatch for %s (expected %s, got %s)\n' "$ARCHIVE_NAME" "$EXPECTED_SHA" "$ACTUAL_SHA" >&2
             exit 2
           fi
@@ -344,7 +417,12 @@ runs:
             if command -v unzip >/dev/null 2>&1; then
               unzip -o -q "${STAGE_DIR}/${ARCHIVE_NAME}" "$BIN_NAME" -d "$STAGE_DIR"
             else
-              python3 -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); z.extract(sys.argv[2], sys.argv[3])' "${STAGE_DIR}/${ARCHIVE_NAME}" "$BIN_NAME" "$STAGE_DIR"
+              PY_ZIP="$(command -v python3 || command -v python || true)"
+              if [[ -z "$PY_ZIP" ]]; then
+                printf '::error title=pyrn action::Neither unzip nor python3/python is available to extract %s\n' "$ARCHIVE_NAME" >&2
+                exit 2
+              fi
+              "$PY_ZIP" -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); z.extract(sys.argv[2], sys.argv[3])' "${STAGE_DIR}/${ARCHIVE_NAME}" "$BIN_NAME" "$STAGE_DIR"
             fi
           else
             tar -xzf "${STAGE_DIR}/${ARCHIVE_NAME}" -C "$STAGE_DIR" "$BIN_NAME"
@@ -389,14 +467,24 @@ runs:
         PYRN_INPUT_COV_REPORT: ${{ inputs.cov-report }}
         PYRN_INPUT_COV_FAIL_UNDER: ${{ inputs.cov-fail-under }}
         PYRN_INPUT_ALLOW_PARTIAL_COV: ${{ inputs.allow-partial-cov }}
+        PYRN_INPUT_NO_COV: ${{ inputs.no-cov }}
         PYRN_INPUT_TIA: ${{ inputs.tia }}
         PYRN_INPUT_BASE: ${{ inputs.base }}
         PYRN_INPUT_CHANGED: ${{ inputs.changed }}
+        PYRN_INPUT_TRACE: ${{ inputs.trace }}
+        PYRN_INPUT_TRACE_OUT: ${{ inputs.trace-out }}
+        PYRN_INPUT_TRACE_IN: ${{ inputs.trace-in }}
+        PYRN_INPUT_TRACE_GRANULARITY: ${{ inputs.trace-granularity }}
+        PYRN_INPUT_TRACE_SYMBOLS: ${{ inputs.trace-symbols }}
         PYRN_INPUT_CACHE: ${{ inputs.cache }}
         PYRN_INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
+        PYRN_INPUT_COMMIT_SHA: ${{ inputs.commit-sha }}
         PYRN_INPUT_RERUNS: ${{ inputs.reruns }}
         PYRN_INPUT_EXITFIRST: ${{ inputs.exitfirst }}
         PYRN_INPUT_MAXFAIL: ${{ inputs.maxfail }}
+        PYRN_INPUT_LAST_FAILED: ${{ inputs.last-failed }}
+        PYRN_INPUT_LAST_FAILED_NO_FAILURES: ${{ inputs.last-failed-no-failures }}
+        PYRN_INPUT_FAILED_FIRST: ${{ inputs.failed-first }}
         PYRN_INPUT_TEST_TIMEOUT: ${{ inputs.test-timeout }}
         PYRN_INPUT_METRICS_KV: ${{ inputs.metrics-kv }}
         PYRN_INPUT_METRICS_PREFIX: ${{ inputs.metrics-prefix }}
@@ -409,21 +497,61 @@ runs:
         PYRN_INPUT_VERBOSE: ${{ inputs.verbose }}
         PYRN_INPUT_QUIET: ${{ inputs.quiet }}
         PYRN_INPUT_NO_CAPTURE: ${{ inputs.no-capture }}
+        PYRN_INPUT_CAPTURE: ${{ inputs.capture }}
         PYRN_INPUT_OVERRIDE_INI: ${{ inputs.override-ini }}
+        PYRN_INPUT_PYTHONWARNINGS: ${{ inputs.pythonwarnings }}
         PYRN_INPUT_TOP_SLOW: ${{ inputs.top-slow }}
+        PYRN_INPUT_SHOW_FAILURES: ${{ inputs.show-failures }}
+        PYRN_INPUT_NO_FAST_PATH: ${{ inputs.no-fast-path }}
+        PYRN_INPUT_NO_SHARD_HEAVY: ${{ inputs.no-shard-heavy }}
+        PYRN_INPUT_NO_SQLITE_TEMPLATE: ${{ inputs.no-sqlite-template }}
+        PYRN_INPUT_ALL_FILES: ${{ inputs.all-files }}
         PYRN_INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
         PYRN_INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
         set -euo pipefail
         unset GITHUB_TOKEN GH_TOKEN
 
+        strip_cr() {
+          printf '%s' "${1//$'\r'/}"
+        }
+
         to_native_path() {
+          local clean
+          clean="$(strip_cr "$1")"
           if command -v cygpath >/dev/null 2>&1; then
-            cygpath -w "$1"
+            cygpath -w "$clean"
           else
-            printf '%s' "$1"
+            printf '%s' "$clean"
           fi
         }
+
+        PYRN_INPUT_COMMAND="$(strip_cr "${PYRN_INPUT_COMMAND:-run}")"
+        PYRN_INPUT_REPO="$(strip_cr "${PYRN_INPUT_REPO:-.}")"
+        PYRN_INPUT_PYTHON="$(strip_cr "${PYRN_INPUT_PYTHON:-}")"
+        if [[ -n "$PYRN_INPUT_PYTHON" && -x "$PYRN_INPUT_PYTHON" ]]; then
+          PY_EXE="$PYRN_INPUT_PYTHON"
+        else
+          PY_EXE="$(command -v python3 || command -v python || true)"
+        fi
+        PYRN_INPUT_WORKERS="$(strip_cr "${PYRN_INPUT_WORKERS:-auto}")"
+        PYRN_INPUT_ROLE="$(strip_cr "${PYRN_INPUT_ROLE:-verify}")"
+        PYRN_INPUT_TIER="$(strip_cr "${PYRN_INPUT_TIER:-strict}")"
+        PYRN_INPUT_CONFIG_FILE="$(strip_cr "${PYRN_INPUT_CONFIG_FILE:-}")"
+        PYRN_INPUT_COV_OUT="$(strip_cr "${PYRN_INPUT_COV_OUT:-}")"
+        PYRN_INPUT_COV_CONFIG="$(strip_cr "${PYRN_INPUT_COV_CONFIG:-}")"
+        PYRN_INPUT_BASE="$(strip_cr "${PYRN_INPUT_BASE:-}")"
+        PYRN_INPUT_TRACE_OUT="$(strip_cr "${PYRN_INPUT_TRACE_OUT:-}")"
+        PYRN_INPUT_TRACE_IN="$(strip_cr "${PYRN_INPUT_TRACE_IN:-}")"
+        PYRN_INPUT_TRACE_GRANULARITY="$(strip_cr "${PYRN_INPUT_TRACE_GRANULARITY:-}")"
+        PYRN_INPUT_CACHE_DIR="$(strip_cr "${PYRN_INPUT_CACHE_DIR:-}")"
+        PYRN_INPUT_COMMIT_SHA="$(strip_cr "${PYRN_INPUT_COMMIT_SHA:-}")"
+        PYRN_INPUT_RECEIPT_OUT="$(strip_cr "${PYRN_INPUT_RECEIPT_OUT:-}")"
+        PYRN_INPUT_JSON_OUT="$(strip_cr "${PYRN_INPUT_JSON_OUT:-}")"
+        PYRN_INPUT_JUNITXML="$(strip_cr "${PYRN_INPUT_JUNITXML:-}")"
+        PYRN_INPUT_CAPTURE="$(strip_cr "${PYRN_INPUT_CAPTURE:-}")"
+        PYRN_INPUT_LAST_FAILED_NO_FAILURES="$(strip_cr "${PYRN_INPUT_LAST_FAILED_NO_FAILURES:-}")"
+        PYRN_INPUT_SHOW_FAILURES="$(strip_cr "${PYRN_INPUT_SHOW_FAILURES:-}")"
 
         CMD=("$PYRN_BIN")
         if [[ "${PYRN_INPUT_PLAIN:-false}" == "true" ]]; then
@@ -435,73 +563,95 @@ runs:
 
         case "$PYRN_INPUT_COMMAND" in
           run)
-            CMD+=(run --repo "$PYRN_INPUT_REPO" --role "$PYRN_INPUT_ROLE" --tier "$PYRN_INPUT_TIER" --workers "$PYRN_INPUT_WORKERS")
-            if [[ -n "$PYRN_INPUT_PYTHON" ]]; then CMD+=(--python "$PYRN_INPUT_PYTHON"); fi
-            if [[ -n "$PYRN_INPUT_MARKERS" ]]; then CMD+=(-m "$PYRN_INPUT_MARKERS"); fi
-            if [[ -n "$PYRN_INPUT_KEYWORD" ]]; then CMD+=(-k "$PYRN_INPUT_KEYWORD"); fi
-            if [[ -n "$PYRN_INPUT_CONFIG_FILE" ]]; then CMD+=(-c "$PYRN_INPUT_CONFIG_FILE"); fi
+            CMD+=(run --repo "$(to_native_path "$PYRN_INPUT_REPO")" --role "$PYRN_INPUT_ROLE" --tier "$PYRN_INPUT_TIER" --workers "$PYRN_INPUT_WORKERS")
+            if [[ -n "$PYRN_INPUT_PYTHON" ]]; then CMD+=(--python "$(to_native_path "$PYRN_INPUT_PYTHON")"); fi
+            if [[ -n "$PYRN_INPUT_MARKERS" ]]; then CMD+=(-m "$(strip_cr "$PYRN_INPUT_MARKERS")"); fi
+            if [[ -n "$PYRN_INPUT_KEYWORD" ]]; then CMD+=(-k "$(strip_cr "$PYRN_INPUT_KEYWORD")"); fi
+            if [[ -n "$PYRN_INPUT_CONFIG_FILE" ]]; then CMD+=(-c "$(to_native_path "$PYRN_INPUT_CONFIG_FILE")"); fi
             if [[ -n "$PYRN_INPUT_IGNORE" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(--ignore "$line")
               done <<< "$PYRN_INPUT_IGNORE"
             fi
             if [[ -n "$PYRN_INPUT_IGNORE_GLOB" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(--ignore-glob "$line")
               done <<< "$PYRN_INPUT_IGNORE_GLOB"
             fi
             if [[ "$PYRN_INPUT_COLLECT_ONLY" == "true" ]]; then CMD+=(--collect-only); fi
             if [[ "$PYRN_INPUT_FAIL_ON_EMPTY" == "true" ]]; then CMD+=(--fail-on-empty); fi
-            if [[ -n "$PYRN_INPUT_NO_TESTS_EXIT_CODE" ]]; then CMD+=(--no-tests-exit-code "$PYRN_INPUT_NO_TESTS_EXIT_CODE"); fi
+            if [[ -n "$PYRN_INPUT_NO_TESTS_EXIT_CODE" ]]; then CMD+=(--no-tests-exit-code "$(strip_cr "$PYRN_INPUT_NO_TESTS_EXIT_CODE")"); fi
+            if [[ "$PYRN_INPUT_NO_COV" == "true" ]]; then CMD+=(--no-cov); fi
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
             if [[ "$PYRN_INPUT_COV_BRANCH" == "true" ]]; then CMD+=(--cov-branch); fi
             if [[ "$PYRN_INPUT_COV_APPEND" == "true" ]]; then CMD+=(--cov-append); fi
-            if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then CMD+=(--cov-out "$PYRN_INPUT_COV_OUT"); fi
+            if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then CMD+=(--cov-out "$(to_native_path "$PYRN_INPUT_COV_OUT")"); fi
             if [[ -n "$PYRN_INPUT_COV_SOURCE" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(--cov-source "$line")
               done <<< "$PYRN_INPUT_COV_SOURCE"
             fi
             if [[ -n "$PYRN_INPUT_COV_INCLUDE" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(--cov-include "$line")
               done <<< "$PYRN_INPUT_COV_INCLUDE"
             fi
             if [[ -n "$PYRN_INPUT_COV_OMIT" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(--cov-omit "$line")
               done <<< "$PYRN_INPUT_COV_OMIT"
             fi
-            if [[ -n "$PYRN_INPUT_COV_CONFIG" ]]; then CMD+=(--cov-config "$PYRN_INPUT_COV_CONFIG"); fi
+            if [[ -n "$PYRN_INPUT_COV_CONFIG" ]]; then CMD+=(--cov-config "$(to_native_path "$PYRN_INPUT_COV_CONFIG")"); fi
             if [[ -n "$PYRN_INPUT_COV_REPORT" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(--cov-report "$line")
               done <<< "$PYRN_INPUT_COV_REPORT"
             fi
-            if [[ -n "$PYRN_INPUT_COV_FAIL_UNDER" ]]; then CMD+=(--cov-fail-under "$PYRN_INPUT_COV_FAIL_UNDER"); fi
+            if [[ -n "$PYRN_INPUT_COV_FAIL_UNDER" ]]; then CMD+=(--cov-fail-under "$(strip_cr "$PYRN_INPUT_COV_FAIL_UNDER")"); fi
             if [[ "$PYRN_INPUT_ALLOW_PARTIAL_COV" == "true" ]]; then CMD+=(--allow-partial-cov); fi
             if [[ "$PYRN_INPUT_TIA" == "true" ]]; then CMD+=(--tia); fi
             if [[ -n "$PYRN_INPUT_BASE" ]]; then CMD+=(--base "$PYRN_INPUT_BASE"); fi
-            if [[ -n "$PYRN_INPUT_CHANGED" ]]; then CMD+=(--changed "$PYRN_INPUT_CHANGED"); fi
+            if [[ -n "$PYRN_INPUT_CHANGED" ]]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [[ -z "$line" ]] && continue
+                CMD+=(--changed "$line")
+              done <<< "$PYRN_INPUT_CHANGED"
+            fi
+            if [[ "$PYRN_INPUT_TRACE" == "true" ]]; then CMD+=(--trace); fi
+            if [[ -n "$PYRN_INPUT_TRACE_OUT" ]]; then CMD+=(--trace-out "$(to_native_path "$PYRN_INPUT_TRACE_OUT")"); fi
+            if [[ -n "$PYRN_INPUT_TRACE_IN" ]]; then CMD+=(--trace-in "$(to_native_path "$PYRN_INPUT_TRACE_IN")"); fi
+            if [[ -n "$PYRN_INPUT_TRACE_GRANULARITY" ]]; then CMD+=(--trace-granularity "$PYRN_INPUT_TRACE_GRANULARITY"); fi
+            if [[ "$PYRN_INPUT_TRACE_SYMBOLS" == "true" ]]; then CMD+=(--trace-symbols); fi
             if [[ "$PYRN_INPUT_CACHE" == "true" ]]; then CMD+=(--cache); fi
-            if [[ -n "$PYRN_INPUT_CACHE_DIR" ]]; then CMD+=(--cache-dir "$PYRN_INPUT_CACHE_DIR"); fi
-            if [[ -n "$PYRN_INPUT_RERUNS" && "$PYRN_INPUT_RERUNS" != "0" ]]; then CMD+=(--reruns "$PYRN_INPUT_RERUNS"); fi
+            if [[ -n "$PYRN_INPUT_CACHE_DIR" ]]; then CMD+=(--cache-dir "$(to_native_path "$PYRN_INPUT_CACHE_DIR")"); fi
+            if [[ -n "$PYRN_INPUT_COMMIT_SHA" ]]; then CMD+=(--commit-sha "$PYRN_INPUT_COMMIT_SHA"); fi
+            if [[ -n "$PYRN_INPUT_RERUNS" && "$PYRN_INPUT_RERUNS" != "0" ]]; then CMD+=(--reruns "$(strip_cr "$PYRN_INPUT_RERUNS")"); fi
             if [[ "$PYRN_INPUT_EXITFIRST" == "true" ]]; then CMD+=(-x); fi
-            if [[ -n "$PYRN_INPUT_MAXFAIL" && "$PYRN_INPUT_MAXFAIL" != "0" ]]; then CMD+=(--maxfail "$PYRN_INPUT_MAXFAIL"); fi
-            if [[ -n "$PYRN_INPUT_TEST_TIMEOUT" ]]; then CMD+=(--test-timeout "$PYRN_INPUT_TEST_TIMEOUT"); fi
+            if [[ -n "$PYRN_INPUT_MAXFAIL" && "$PYRN_INPUT_MAXFAIL" != "0" ]]; then CMD+=(--maxfail "$(strip_cr "$PYRN_INPUT_MAXFAIL")"); fi
+            if [[ "$PYRN_INPUT_LAST_FAILED" == "true" ]]; then CMD+=(--lf); fi
+            if [[ -n "$PYRN_INPUT_LAST_FAILED_NO_FAILURES" ]]; then CMD+=(--lfnf "$PYRN_INPUT_LAST_FAILED_NO_FAILURES"); fi
+            if [[ "$PYRN_INPUT_FAILED_FIRST" == "true" ]]; then CMD+=(--ff); fi
+            if [[ -n "$PYRN_INPUT_TEST_TIMEOUT" ]]; then CMD+=(--test-timeout "$(strip_cr "$PYRN_INPUT_TEST_TIMEOUT")"); fi
             if [[ "$PYRN_INPUT_METRICS_KV" == "true" ]]; then CMD+=(--metrics-kv); fi
-            if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$PYRN_INPUT_METRICS_PREFIX"); fi
-            if [[ -n "$PYRN_INPUT_JSON_OUT" ]]; then CMD+=(--json-out "$PYRN_INPUT_JSON_OUT"); fi
+            if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$(strip_cr "$PYRN_INPUT_METRICS_PREFIX")"); fi
+            if [[ -n "$PYRN_INPUT_JSON_OUT" ]]; then CMD+=(--json-out "$(to_native_path "$PYRN_INPUT_JSON_OUT")"); fi
             if [[ -n "$PYRN_INPUT_JUNITXML" ]]; then CMD+=(--junitxml "$(to_native_path "$PYRN_INPUT_JUNITXML")"); fi
-            if [[ -n "$PYRN_INPUT_JUNIT_SUITE_NAME" ]]; then CMD+=(--junit-suite-name "$PYRN_INPUT_JUNIT_SUITE_NAME"); fi
-            if [[ -n "$PYRN_INPUT_TB" ]]; then CMD+=(--tb "$PYRN_INPUT_TB"); fi
-            case "${PYRN_INPUT_VERBOSE:-}" in
+            if [[ -n "$PYRN_INPUT_JUNIT_SUITE_NAME" ]]; then CMD+=(--junit-suite-name "$(strip_cr "$PYRN_INPUT_JUNIT_SUITE_NAME")"); fi
+            if [[ -n "$PYRN_INPUT_TB" ]]; then CMD+=(--tb "$(strip_cr "$PYRN_INPUT_TB")"); fi
+            case "$(strip_cr "${PYRN_INPUT_VERBOSE:-}")" in
               ""|"0"|"false") ;;
               "1"|"true") CMD+=(-v) ;;
               "2") CMD+=(-vv) ;;
@@ -513,13 +663,26 @@ runs:
             esac
             if [[ "$PYRN_INPUT_QUIET" == "true" ]]; then CMD+=(-q); fi
             if [[ "$PYRN_INPUT_NO_CAPTURE" == "true" ]]; then CMD+=(-s); fi
+            if [[ -n "$PYRN_INPUT_CAPTURE" ]]; then CMD+=(--capture "$PYRN_INPUT_CAPTURE"); fi
             if [[ -n "$PYRN_INPUT_OVERRIDE_INI" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(-o "$line")
               done <<< "$PYRN_INPUT_OVERRIDE_INI"
             fi
-            if [[ -n "$PYRN_INPUT_TOP_SLOW" ]]; then CMD+=(--top-slow "$PYRN_INPUT_TOP_SLOW"); fi
+            if [[ -n "$PYRN_INPUT_PYTHONWARNINGS" ]]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [[ -z "$line" ]] && continue
+                CMD+=(-W "$line")
+              done <<< "$PYRN_INPUT_PYTHONWARNINGS"
+            fi
+            if [[ -n "$PYRN_INPUT_TOP_SLOW" ]]; then CMD+=(--top-slow "$(strip_cr "$PYRN_INPUT_TOP_SLOW")"); fi
+            if [[ -n "$PYRN_INPUT_SHOW_FAILURES" ]]; then CMD+=(--show-failures "$PYRN_INPUT_SHOW_FAILURES"); fi
+            if [[ "$PYRN_INPUT_NO_FAST_PATH" == "true" ]]; then CMD+=(--no-fast-path); fi
+            if [[ "$PYRN_INPUT_NO_SHARD_HEAVY" == "true" ]]; then CMD+=(--no-shard-heavy); fi
+            if [[ "$PYRN_INPUT_NO_SQLITE_TEMPLATE" == "true" ]]; then CMD+=(--no-sqlite-template); fi
 
             if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
               RECEIPT_PATH="$PYRN_INPUT_RECEIPT_OUT"
@@ -530,18 +693,76 @@ runs:
             CMD+=(--receipt-out "$(to_native_path "$RECEIPT_PATH")")
 
             if [[ -n "$PYRN_INPUT_TARGETS" ]]; then
-              set -f
-              while IFS= read -r line; do
-                [[ -z "$line" ]] && continue
-                read -r -a line_parts <<< "$line"
-                CMD+=("${line_parts[@]}")
-              done <<< "$PYRN_INPUT_TARGETS"
-              set +f
+              if [[ -n "$PY_EXE" ]]; then
+                while IFS= read -r -d '' tok; do
+                  CMD+=("$tok")
+                done < <("$PY_EXE" -c '
+        import os, sys
+        raw = os.environ.get("PYRN_INPUT_TARGETS", "").replace("\r\n", "\n").replace("\r", "\n")
+        tokens, cur = [], []
+        quote = None
+        bracket = 0
+        for ch in raw:
+            if quote:
+                if ch == quote:
+                    quote = None
+                else:
+                    cur.append(ch)
+            elif ch in ("\"", chr(39)) and bracket == 0:
+                quote = ch
+            elif ch == "[":
+                bracket += 1
+                cur.append(ch)
+            elif ch == "]" and bracket > 0:
+                bracket -= 1
+                cur.append(ch)
+            elif ch.isspace() and bracket == 0:
+                if cur:
+                    tokens.append("".join(cur))
+                    cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            tokens.append("".join(cur))
+        for tok in tokens:
+            sys.stdout.buffer.write(tok.encode("utf-8") + b"\0")
+        ')
+              else
+                set -f
+                while IFS= read -r line; do
+                  line="${line%$'\r'}"
+                  [[ -z "$line" ]] && continue
+                  if [[ "$line" == *"["* ]]; then
+                    CMD+=("$line")
+                  else
+                    read -r -a line_parts <<< "$line"
+                    CMD+=("${line_parts[@]}")
+                  fi
+                done <<< "$PYRN_INPUT_TARGETS"
+                set +f
+              fi
             fi
             if [[ -n "$PYRN_INPUT_EXTRA_ARGS" ]]; then
-              set -f
-              read -r -a extra_parts <<< "$PYRN_INPUT_EXTRA_ARGS"
-              set +f
+              extra_parts=()
+              if [[ -n "$PY_EXE" ]]; then
+                while IFS= read -r -d '' tok; do
+                  extra_parts+=("$tok")
+                done < <("$PY_EXE" -c '
+        import os, shlex, sys
+        raw = os.environ.get("PYRN_INPUT_EXTRA_ARGS", "").replace("\r\n", "\n").replace("\r", "\n")
+        for tok in shlex.split(raw):
+            sys.stdout.buffer.write(tok.encode("utf-8") + b"\0")
+        ')
+              else
+                set -f
+                while IFS= read -r line; do
+                  line="${line%$'\r'}"
+                  [[ -z "$line" ]] && continue
+                  read -r -a line_parts <<< "$line"
+                  extra_parts+=("${line_parts[@]}")
+                done <<< "$PYRN_INPUT_EXTRA_ARGS"
+                set +f
+              fi
               if [[ ${#extra_parts[@]} -gt 0 ]]; then
                 CMD+=(-- "${extra_parts[@]}")
               fi
@@ -549,23 +770,33 @@ runs:
             ;;
 
           plan)
-            CMD+=(plan --repo "$PYRN_INPUT_REPO" --role "$PYRN_INPUT_ROLE" --tier "$PYRN_INPUT_TIER")
+            CMD+=(plan --repo "$(to_native_path "$PYRN_INPUT_REPO")" --role "$PYRN_INPUT_ROLE" --tier "$PYRN_INPUT_TIER")
             if [[ -n "$PYRN_INPUT_BASE" ]]; then CMD+=(--base "$PYRN_INPUT_BASE"); fi
-            if [[ -n "$PYRN_INPUT_CHANGED" ]]; then CMD+=(--changed "$PYRN_INPUT_CHANGED"); fi
+            if [[ -n "$PYRN_INPUT_CHANGED" ]]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [[ -z "$line" ]] && continue
+                CMD+=(--changed "$line")
+              done <<< "$PYRN_INPUT_CHANGED"
+            fi
+            if [[ -n "$PYRN_INPUT_TRACE_IN" ]]; then CMD+=(--trace-in "$(to_native_path "$PYRN_INPUT_TRACE_IN")"); fi
             if [[ -n "$PYRN_INPUT_IGNORE" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(--ignore "$line")
               done <<< "$PYRN_INPUT_IGNORE"
             fi
             if [[ -n "$PYRN_INPUT_IGNORE_GLOB" ]]; then
               while IFS= read -r line; do
+                line="${line%$'\r'}"
                 [[ -z "$line" ]] && continue
                 CMD+=(--ignore-glob "$line")
               done <<< "$PYRN_INPUT_IGNORE_GLOB"
             fi
+            if [[ "$PYRN_INPUT_ALL_FILES" == "true" ]]; then CMD+=(--all-files); fi
             if [[ "$PYRN_INPUT_METRICS_KV" == "true" ]]; then CMD+=(--metrics-kv); fi
-            if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$PYRN_INPUT_METRICS_PREFIX"); fi
+            if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$(strip_cr "$PYRN_INPUT_METRICS_PREFIX")"); fi
 
             if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
               RECEIPT_PATH="$PYRN_INPUT_RECEIPT_OUT"
@@ -577,13 +808,13 @@ runs:
             ;;
 
           doctor)
-            CMD+=(doctor --repo "$PYRN_INPUT_REPO" --role "$PYRN_INPUT_ROLE")
-            if [[ -n "$PYRN_INPUT_PYTHON" ]]; then CMD+=(--python "$PYRN_INPUT_PYTHON"); fi
-            if [[ -n "$PYRN_INPUT_CACHE_DIR" ]]; then CMD+=(--cache-dir "$PYRN_INPUT_CACHE_DIR"); fi
+            CMD+=(doctor --repo "$(to_native_path "$PYRN_INPUT_REPO")" --role "$PYRN_INPUT_ROLE")
+            if [[ -n "$PYRN_INPUT_PYTHON" ]]; then CMD+=(--python "$(to_native_path "$PYRN_INPUT_PYTHON")"); fi
+            if [[ -n "$PYRN_INPUT_CACHE_DIR" ]]; then CMD+=(--cache-dir "$(to_native_path "$PYRN_INPUT_CACHE_DIR")"); fi
             ;;
 
           config)
-            CMD+=(config show --repo "$PYRN_INPUT_REPO")
+            CMD+=(config show --repo "$(to_native_path "$PYRN_INPUT_REPO")")
             ;;
 
           *)
@@ -599,7 +830,15 @@ runs:
         set -e
 
         printf 'exit-code=%s\n' "$STATUS" >> "$GITHUB_OUTPUT"
-        printf 'coverage-path=%s\n' "$PYRN_INPUT_COV_OUT" >> "$GITHUB_OUTPUT"
+        COV_PATH_OUT=""
+        if [[ "$PYRN_INPUT_COMMAND" == "run" && -n "$PYRN_INPUT_COV_OUT" ]]; then
+          if [[ -f "$PYRN_INPUT_COV_OUT" ]]; then
+            COV_PATH_OUT="$PYRN_INPUT_COV_OUT"
+          elif [[ -f "${PYRN_INPUT_REPO%/}/${PYRN_INPUT_COV_OUT}" ]]; then
+            COV_PATH_OUT="${PYRN_INPUT_REPO%/}/${PYRN_INPUT_COV_OUT}"
+          fi
+        fi
+        printf 'coverage-path=%s\n' "$COV_PATH_OUT" >> "$GITHUB_OUTPUT"
         if [[ -n "$PYRN_INPUT_JUNITXML" && -f "$PYRN_INPUT_JUNITXML" ]]; then
           printf 'junitxml-path=%s\n' "$PYRN_INPUT_JUNITXML" >> "$GITHUB_OUTPUT"
         else
@@ -610,12 +849,17 @@ runs:
         else
           printf 'receipt-path=\n' >> "$GITHUB_OUTPUT"
         fi
+        if [[ -n "$PYRN_INPUT_TRACE_OUT" && -f "$PYRN_INPUT_TRACE_OUT" ]]; then
+          printf 'trace-path=%s\n' "$PYRN_INPUT_TRACE_OUT" >> "$GITHUB_OUTPUT"
+        else
+          printf 'trace-path=\n' >> "$GITHUB_OUTPUT"
+        fi
 
         VERDICT="" PASSED="" FAILED="" CACHED="" SKIPPED="" WALL_MS="" FP_PCT=""
         if [[ -n "$RECEIPT_PATH" && -f "$RECEIPT_PATH" ]]; then
-          PY_EXE="$(command -v python3 || command -v python || true)"
           if [[ -n "$PY_EXE" ]]; then
             while IFS='=' read -r k v; do
+              v="${v%$'\r'}"
               case "$k" in
                 VERDICT) VERDICT="$v" ;;
                 PASSED)  PASSED="$v" ;;
@@ -631,13 +875,15 @@ runs:
             with open(sys.argv[1], "r", encoding="utf-8") as fh:
                 d = json.load(fh)
             total = int(d.get("tests_total", 0) or 0)
+            cached = int(d.get("tests_cached", 0) or 0)
+            executed = max(0, total - cached)
             fp = int(d.get("fast_path_tests", 0) or 0)
-            fp_pct = f"{(fp / total) * 100.0:.1f}" if total > 0 else "0.0"
+            fp_pct = f"{(fp / executed) * 100.0:.1f}" if executed > 0 else "0.0"
             for k, v in (
                 ("VERDICT", str(d.get("verdict", ""))),
                 ("PASSED", str(d.get("tests_passed", 0))),
                 ("FAILED", str(d.get("tests_failed", 0))),
-                ("CACHED", str(d.get("tests_cached", 0))),
+                ("CACHED", str(cached)),
                 ("SKIPPED", str(d.get("tests_skipped", 0))),
                 ("WALL_MS", str(d.get("wall_ms", 0))),
                 ("FP_PCT", fp_pct),
