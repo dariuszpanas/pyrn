@@ -619,7 +619,8 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
                 continue;
             }
         }
-        if !entry.file_type().is_file() {
+        let is_symlink = entry.file_type().is_symlink();
+        if !entry.file_type().is_file() && !is_symlink {
             continue;
         }
         let path = entry.path();
@@ -634,8 +635,16 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
             continue;
         };
         let rel = rel_path.to_string_lossy().replace('\\', "/");
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        let meta = if is_symlink {
+            match fs::metadata(path) {
+                Ok(m) if m.is_file() => m,
+                _ => continue,
+            }
+        } else {
+            let Ok(m) = entry.metadata() else {
+                continue;
+            };
+            m
         };
         let size = meta.len();
         let (mtime_secs, mtime_nanos) = file_mtime_parts(&meta);
@@ -645,7 +654,10 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
             || now_ns.saturating_sub(mtime_ns) < PYCACHE_RACY_WINDOW_NS;
 
         let prev_entry = prev.get(&rel);
-        let stat_clean = !is_racy
+        // Always content-hash symlinked `.py` files so target edits or retargeted symlinks never
+        // bypass invalidation even when target size/mtime appear unchanged.
+        let stat_clean = !is_symlink
+            && !is_racy
             && prev_entry.is_some_and(|p| {
                 !p.racily_clean
                     && p.size == size
