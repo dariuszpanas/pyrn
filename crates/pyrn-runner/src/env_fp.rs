@@ -16,13 +16,37 @@
 //!   unreadable `site-packages`, broken symlinks, or walks exceeding safety caps.
 
 use crate::isolation::clean_canonical_path;
+use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DOMAIN_INTERP_ENV_FP: &[u8] = b"pyrn.interp-env.v3";
+
+/// Binary magic header for the persistent stat cache (`stat_<kind>_<hash>.bin`).
+const ENV_FP_STAT_CACHE_MAGIC: &[u8; 8] = b"PYRNFP01";
+
+/// Maximum entries accepted when loading a stat cache file from disk.
+const MAX_STAT_CACHE_ENTRIES: usize = 250_000;
+
+/// Minimum age (2 seconds) before a file's `(size, mtime_ns)` stat entry may be trusted or
+/// persisted, preventing same-second mtime aliasing on coarse or fast edits.
+const MTIME_RECENCY_GUARD_NS: i128 = 2_000_000_000;
+
+/// Cap on in-process cached stat tables to keep daemon/test memory bounded.
+const MAX_MEM_STAT_CACHE_ROOTS: usize = 32;
+
+/// Cap on in-process cached interpreter probe entries.
+const MAX_MEM_PROBE_CACHE_ENTRIES: usize = 32;
+
+/// Schema version for persistent interpreter layout probe cache files.
+const PROBE_CACHE_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum files hashed inside a single `site-packages` / `dist-packages` tree.
 const MAX_SITE_DIR_FILES: usize = 200_000;
@@ -193,6 +217,25 @@ impl PortableNormalizer {
         }
         s
     }
+
+    /// Stable non-zero tag identifying this normalizer's replacement rules so stat-cached
+    /// `normalize_text` entries never collide across differing project/venv/site roots.
+    fn cache_tag(&self) -> u64 {
+        let mut h = blake3::Hasher::new();
+        write_lp(&mut h, b"pyrn.normalizer-tag.v1");
+        write_u64(&mut h, self.replacements.len() as u64);
+        for (needle, search_key, replacement) in &self.replacements {
+            write_lp(&mut h, needle.as_bytes());
+            write_lp(&mut h, search_key.as_bytes());
+            write_lp(&mut h, replacement.as_bytes());
+        }
+        let digest = h.finalize();
+        let bytes = digest.as_bytes();
+        let tag = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        if tag == 0 { 1 } else { tag }
+    }
 }
 
 fn replace_path_prefix_indexed(
@@ -352,10 +395,32 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
 ) -> Option<InterpreterEnvFingerprint> {
+    let cache_dir = default_env_fp_cache_dir();
+    compute_interpreter_env_fingerprint_with_cache_dir(
+        project_root,
+        python_exe,
+        env_map,
+        indexed_repo_py_files,
+        Some(&cache_dir),
+    )
+}
+
+/// Like [`compute_interpreter_env_fingerprint_with_indexed_files`], allowing callers or tests to
+/// direct the persistent stat and interpreter-probe cache to an explicit directory, or pass `None`
+/// to compute a purely uncached reference digest.
+#[must_use]
+pub fn compute_interpreter_env_fingerprint_with_cache_dir(
+    project_root: &Path,
+    python_exe: &str,
+    env_map: &BTreeMap<String, String>,
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+    stat_cache_dir: Option<&Path>,
+) -> Option<InterpreterEnvFingerprint> {
     if env_is_non_empty(env_map, "PYTHONHOME") {
         return None;
     }
 
+    let cache_ctx = StatCacheContext::new(stat_cache_dir);
     let project_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
@@ -366,23 +431,86 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
     }
 
     let exe_path = resolve_python_exe_for_project(python_exe, &project_canon, env_map)?;
-    let canon_exe = clean_canonical_path(fs::canonicalize(&exe_path).ok()?);
-    let (venv_root, venv_raw_root, pyvenv_cfg) = match locate_pyvenv_cfg(&exe_path)? {
-        Some((canon_root, raw_root, cfg)) => (Some(canon_root), Some(raw_root), Some(cfg)),
-        None => (None, None, None),
+    let exe_is_app_exec_alias = is_windows_app_exec_alias(&exe_path);
+    let canon_exe = if exe_is_app_exec_alias {
+        exe_path.clone()
+    } else {
+        clean_canonical_path(fs::canonicalize(&exe_path).ok()?)
     };
+    let (venv_root, venv_raw_root, pyvenv_cfg, pyvenv_cfg_hash) =
+        match locate_pyvenv_cfg(&exe_path)? {
+            Some(located) => (
+                Some(located.canon_root),
+                Some(located.raw_root),
+                Some(located.cfg),
+                Some(located.cfg_hash),
+            ),
+            None => (None, None, None, None),
+        };
 
     let is_venv = venv_root.is_some();
     let include_system_site = pyvenv_cfg
         .as_ref()
         .is_some_and(|c| c.include_system_site_packages);
 
-    let py_ver = detect_python_version(
+    let mut py_ver = detect_python_version(
         &exe_path,
         &canon_exe,
         venv_root.as_deref(),
         pyvenv_cfg.as_ref(),
     );
+
+    let static_base_prefixes = collect_base_prefixes(&exe_path, &canon_exe, pyvenv_cfg.as_ref());
+    let home_has_app_exec_alias = pyvenv_cfg
+        .as_ref()
+        .and_then(|c| c.home.as_deref())
+        .is_some_and(dir_has_windows_app_exec_alias);
+
+    // Zero-subprocess fast path for normal interpreters; fall back to a cached isolated interpreter
+    // probe only when the executable or `pyvenv.cfg` `home` is a Windows Store AppExecAlias or when
+    // static prefix inspection finds no stdlib (unless an embedded `._pth` override already forces
+    // fail-closed).
+    let static_has_embedded_pth = {
+        let mut pfx = static_base_prefixes.clone();
+        if pyvenv_cfg.is_some()
+            && let Some(ref vroot) = venv_root
+        {
+            pfx.retain(|p| p != vroot);
+        }
+        has_embedded_pth_override(&exe_path, &canon_exe, &pfx)?
+    };
+    if static_has_embedded_pth {
+        return None;
+    }
+
+    let needs_probe = exe_is_app_exec_alias
+        || home_has_app_exec_alias
+        || !has_any_static_stdlib(
+            venv_root.as_deref(),
+            pyvenv_cfg.as_ref(),
+            &static_base_prefixes,
+            py_ver,
+        );
+
+    let probed = if needs_probe {
+        probe_interpreter_layout_cached(
+            &exe_path,
+            venv_root.as_deref(),
+            pyvenv_cfg.as_ref(),
+            pyvenv_cfg_hash.as_ref(),
+            stat_cache_dir,
+        )
+    } else {
+        None
+    };
+
+    if py_ver.is_none()
+        && let Some(ref p) = probed
+    {
+        py_ver = p.python_version();
+    }
+
+    let all_base_prefixes = merge_base_prefixes(&static_base_prefixes, probed.as_ref());
 
     let mut hasher = blake3::Hasher::new();
     write_lp(&mut hasher, DOMAIN_INTERP_ENV_FP);
@@ -431,9 +559,13 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
         &mut hasher,
         &exe_path,
         &canon_exe,
+        exe_is_app_exec_alias,
         venv_root.as_deref(),
         pyvenv_cfg.as_ref(),
+        &all_base_prefixes,
+        probed.as_ref(),
         py_ver,
+        &cache_ctx,
     )?;
     hash_interpreter_stdlib(
         &mut hasher,
@@ -441,7 +573,10 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
         &canon_exe,
         venv_root.as_deref(),
         pyvenv_cfg.as_ref(),
+        &all_base_prefixes,
+        probed.as_ref(),
         py_ver,
+        &cache_ctx,
     )?;
 
     let mut seen_site_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -460,9 +595,8 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
     }
 
     if !is_venv || include_system_site {
-        let base_prefixes = collect_base_prefixes(&exe_path, &canon_exe, pyvenv_cfg.as_ref());
         let mut found_system = false;
-        for prefix in &base_prefixes {
+        for prefix in &all_base_prefixes {
             for dir in discover_site_dirs_under_prefix(prefix, py_ver, true) {
                 found_system = true;
                 if seen_site_dirs.insert(dir.clone()) {
@@ -503,6 +637,7 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
             env_map,
             &mut repo_index,
             &mut external_walk_budget,
+            &cache_ctx,
         )?;
         recorded_site_dirs.push(site_dir);
     }
@@ -519,7 +654,13 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
 
     if user_site_enabled {
         let v = py_ver?;
-        let user_candidates = resolve_user_site_candidates(v, &project_canon, env_map)?;
+        let mut user_candidates = resolve_user_site_candidates(v, &project_canon, env_map)?;
+        if !env_is_non_empty(env_map, "PYTHONUSERBASE")
+            && let Some(probed_user_site) = probed.as_ref().and_then(|p| p.user_site.as_ref())
+            && !user_candidates.iter().any(|c| c == probed_user_site)
+        {
+            user_candidates.push(probed_user_site.clone());
+        }
         for cand in user_candidates {
             match fs::symlink_metadata(&cand) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -543,6 +684,7 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
                             env_map,
                             &mut repo_index,
                             &mut external_walk_budget,
+                            &cache_ctx,
                         )?;
                         recorded_site_dirs.push(canon_user);
                     } else {
@@ -565,6 +707,7 @@ pub fn compute_interpreter_env_fingerprint_with_indexed_files(
             &venv_roots,
             &mut repo_index,
             &mut external_walk_budget,
+            &cache_ctx,
         )?;
     } else {
         write_lp(&mut hasher, b"pythonpath:unset");
@@ -597,17 +740,15 @@ fn check_executable_candidate(cand: &Path) -> Option<PathBuf> {
 }
 
 fn is_valid_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
     }
     #[cfg(not(unix))]
     {
-        meta.is_file()
+        fs::metadata(path).is_ok_and(|meta| meta.is_file()) || is_windows_app_exec_alias(path)
     }
 }
 
@@ -618,7 +759,14 @@ fn preserve_leaf_canonicalize_parent(path: &Path) -> Option<PathBuf> {
     Some(canon_parent.join(file_name))
 }
 
-fn locate_pyvenv_cfg(exe_path: &Path) -> Option<Option<(PathBuf, PathBuf, PyvenvCfg)>> {
+struct LocatedPyvenvCfg {
+    canon_root: PathBuf,
+    raw_root: PathBuf,
+    cfg: PyvenvCfg,
+    cfg_hash: [u8; 32],
+}
+
+fn locate_pyvenv_cfg(exe_path: &Path) -> Option<Option<LocatedPyvenvCfg>> {
     let bin_dir = exe_path.parent()?;
     let mut dirs_to_check = vec![bin_dir.to_path_buf()];
     if let Some(parent) = bin_dir.parent() {
@@ -632,9 +780,15 @@ fn locate_pyvenv_cfg(exe_path: &Path) -> Option<Option<(PathBuf, PathBuf, Pyvenv
             Err(_) => return None,
             Ok(_) => {
                 let text = fs::read_to_string(&cfg_path).ok()?;
-                let parsed = parse_pyvenv_cfg(&text, &dir);
+                let cfg_hash = *blake3::hash(text.as_bytes()).as_bytes();
+                let cfg = parse_pyvenv_cfg(&text, &dir);
                 let canon_root = clean_canonical_path(fs::canonicalize(&dir).ok()?);
-                return Some(Some((canon_root, dir, parsed)));
+                return Some(Some(LocatedPyvenvCfg {
+                    canon_root,
+                    raw_root: dir,
+                    cfg,
+                    cfg_hash,
+                }));
             }
         }
     }
@@ -1090,17 +1244,25 @@ fn resolve_user_site_candidates(
 }
 
 /// Hash the base interpreter executable(s) and shared Python DLL/`libpython` bytes portably across
-/// symlink venvs, copy-mode Unix venvs, Windows venvs, and system installs.
+/// symlink venvs, copy-mode Unix venvs, Windows venvs, Windows Store `WindowsApps` installs, and
+/// system installs.
+#[allow(clippy::too_many_arguments)]
 fn hash_interpreter_binaries(
     hasher: &mut blake3::Hasher,
     exe_path: &Path,
     canon_exe: &Path,
+    exe_is_app_exec_alias: bool,
     venv_root: Option<&Path>,
     pyvenv_cfg: Option<&PyvenvCfg>,
+    all_base_prefixes: &[PathBuf],
+    probed: Option<&ProbedInterpreterLayout>,
     py_ver: Option<PythonVersion>,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     let mut bin_targets: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut skipped_app_exec_alias = false;
+    let mut hashed_real_probed_base = false;
 
     let mut add_bin = |p: &Path| -> Option<()> {
         let canon = clean_canonical_path(fs::canonicalize(p).ok()?);
@@ -1120,28 +1282,23 @@ fn hash_interpreter_binaries(
     let canon_inside_venv =
         venv_root.is_some_and(|vr| strip_prefix_portable(canon_exe, vr).is_some());
     if let Some(cfg) = pyvenv_cfg {
-        if let Some(ref be) = cfg.base_executable
-            && be.is_file()
-        {
-            add_bin(be)?;
+        if let Some(ref be) = cfg.base_executable {
+            if is_windows_app_exec_alias(be) {
+                skipped_app_exec_alias = true;
+            } else if be.is_file() {
+                add_bin(be)?;
+            }
         }
         if (cfg!(windows) || canon_inside_venv)
             && let Some(ref home) = cfg.home
             && home.is_dir()
         {
-            let mut home_candidates: Vec<String> = Vec::new();
-            if cfg!(windows) {
-                home_candidates.push("python.exe".to_owned());
-            } else {
-                if let Some(v) = py_ver {
-                    let t = if v.free_threaded { "t" } else { "" };
-                    home_candidates.push(format!("python{}.{}{t}", v.major, v.minor));
-                }
-                home_candidates.push("python3".to_owned());
-                home_candidates.push("python".to_owned());
-            }
-            for cand_name in home_candidates {
+            for cand_name in base_exe_candidate_names(py_ver) {
                 let c = home.join(cand_name);
+                if is_windows_app_exec_alias(&c) {
+                    skipped_app_exec_alias = true;
+                    break;
+                }
                 if c.is_file() {
                     add_bin(&c)?;
                     break;
@@ -1151,22 +1308,97 @@ fn hash_interpreter_binaries(
         }
     }
 
-    add_bin(canon_exe)?;
-    if let Some(dir) = canon_exe.parent() {
-        add_windows_python_dlls(dir, py_ver, &mut add_bin)?;
+    if exe_is_app_exec_alias {
+        skipped_app_exec_alias = true;
+    } else {
+        add_bin(canon_exe)?;
+        if let Some(dir) = canon_exe.parent() {
+            add_windows_python_dlls(dir, py_ver, &mut add_bin)?;
+        }
+    }
+
+    // When a WindowsApps AppExecAlias stub or missing-stdlib `home` required an interpreter probe,
+    // hash the real base interpreter executable inside the probed `base_prefix` / `base_exec_prefix`.
+    if let Some(layout) = probed {
+        if let Some(ref be) = layout.base_executable
+            && !is_windows_app_exec_alias(be)
+            && venv_root.is_none_or(|vr| strip_prefix_portable(be, vr).is_none())
+            && be.is_file()
+        {
+            add_bin(be)?;
+            hashed_real_probed_base = true;
+        }
+        for prefix in layout
+            .base_prefix
+            .iter()
+            .chain(layout.base_exec_prefix.iter())
+        {
+            if venv_root.is_some_and(|vr| prefix == vr) {
+                continue;
+            }
+            let search_dirs: Vec<PathBuf> = if cfg!(windows) {
+                vec![prefix.clone(), prefix.join("Scripts")]
+            } else {
+                vec![prefix.join("bin"), prefix.clone()]
+            };
+            'find_probed_exe: for dir in search_dirs {
+                if !dir.is_dir() {
+                    continue;
+                }
+                for cand_name in base_exe_candidate_names(py_ver) {
+                    let cand = dir.join(cand_name);
+                    if !is_windows_app_exec_alias(&cand) && cand.is_file() {
+                        add_bin(&cand)?;
+                        hashed_real_probed_base = true;
+                        break 'find_probed_exe;
+                    }
+                }
+            }
+        }
     }
 
     // Probe ALL base prefixes (covering copy-mode Unix venvs whose `canon_exe` stays inside
-    // `<venv>/bin`, symlink venvs, and system installs) for Windows DLLs and Unix `libpython`.
-    for prefix in collect_base_prefixes(exe_path, canon_exe, pyvenv_cfg) {
-        add_windows_python_dlls(&prefix, py_ver, &mut add_bin)?;
-        add_unix_libpython(&prefix, py_ver, &mut add_bin)?;
+    // `<venv>/bin`, symlink venvs, WindowsApps probed prefixes, and system installs) for Windows
+    // DLLs and Unix `libpython`.
+    for prefix in all_base_prefixes {
+        add_windows_python_dlls(prefix, py_ver, &mut add_bin)?;
+        add_unix_libpython(prefix, py_ver, &mut add_bin)?;
     }
     drop(add_bin);
 
+    // Fail closed if we skipped an unreadable AppExecAlias stub without successfully resolving
+    // and hashing a real base interpreter binary from the probed installation.
+    if skipped_app_exec_alias && !hashed_real_probed_base {
+        return None;
+    }
+    if bin_targets.is_empty() {
+        return None;
+    }
+
+    let mut pending_bins: Vec<PendingContentHash> = Vec::with_capacity(bin_targets.len());
+    for (_, path) in &bin_targets {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        pending_bins.push(PendingContentHash {
+            rel: path.to_string_lossy().into_owned(),
+            path: path.clone(),
+            normalize_text: false,
+            stat: file_stat_from_metadata(&meta),
+        });
+    }
+    let empty_normalizer = PortableNormalizer::new(&[], &[], &[]);
+    let digests = hash_files_parallel_cached(
+        &pending_bins,
+        &empty_normalizer,
+        cache_ctx,
+        "bins",
+        exe_path,
+    )?;
+
     let mut hashed_bins: Vec<(String, u64, [u8; 32])> = Vec::with_capacity(bin_targets.len());
-    for (name, path) in bin_targets {
-        let (len, digest) = hash_file_digest(&path)?;
+    for ((name, _), (len, digest)) in bin_targets.into_iter().zip(digests) {
         hashed_bins.push((name, len, digest));
     }
     // Sort strictly by portable `(name, byte_len, digest)` so worktree paths can never alter
@@ -1182,21 +1414,45 @@ fn hash_interpreter_binaries(
     Some(())
 }
 
+fn base_exe_candidate_names(py_ver: Option<PythonVersion>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if cfg!(windows) {
+        names.push("python.exe".to_owned());
+        if let Some(v) = py_ver {
+            let t = if v.free_threaded { "t" } else { "" };
+            names.push(format!("python{}.{}{t}.exe", v.major, v.minor));
+        }
+        names.push("python3.exe".to_owned());
+    } else {
+        if let Some(v) = py_ver {
+            let t = if v.free_threaded { "t" } else { "" };
+            names.push(format!("python{}.{}{t}", v.major, v.minor));
+        }
+        names.push("python3".to_owned());
+        names.push("python".to_owned());
+    }
+    names
+}
+
 /// Hash the base Python standard library (`Lib`, `DLLs`, `lib/pythonX.Y`, `lib64/pythonX.Y`, and
 /// zipped `pythonXY.zip` stdlib archives), excluding `site-packages`/`dist-packages`/`__pycache__`.
 ///
 /// Fails closed (`None`) if an embedded `._pth` override file is present, if stdlib cannot be
 /// uniquely identified (e.g. unversioned prefix with multiple `pythonX.Y` dirs), or if zero
 /// standard-library files/archives can be found.
+#[allow(clippy::too_many_arguments)]
 fn hash_interpreter_stdlib(
     hasher: &mut blake3::Hasher,
     exe_path: &Path,
     canon_exe: &Path,
     venv_root: Option<&Path>,
     pyvenv_cfg: Option<&PyvenvCfg>,
+    all_base_prefixes: &[PathBuf],
+    probed: Option<&ProbedInterpreterLayout>,
     py_ver: Option<PythonVersion>,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
-    let mut base_prefixes = collect_base_prefixes(exe_path, canon_exe, pyvenv_cfg);
+    let mut base_prefixes = all_base_prefixes.to_vec();
     // In a copy-mode venv, `canon_exe` sits inside `venv_root`, so `collect_base_prefixes` can
     // include `venv_root` itself. CPython loads stdlib from `sys.base_prefix`, not `sys.prefix`.
     if pyvenv_cfg.is_some()
@@ -1225,6 +1481,25 @@ fn hash_interpreter_stdlib(
         )?;
     }
 
+    // If the interpreter probe resolved a real `os.__file__` parent directory not already covered
+    // by `discover_stdlib_targets_under_prefix`, include it as a stdlib directory so non-standard
+    // stdlib layouts are still fully fingerprinted (never skipped).
+    if let Some(os_dir) = probed.and_then(|p| p.os_dir.as_deref())
+        && os_dir.is_dir()
+        && let Ok(canon_os) = fs::canonicalize(os_dir).map(clean_canonical_path)
+    {
+        let is_site_name = canon_os
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case("site-packages") || n.eq_ignore_ascii_case("dist-packages")
+            });
+        let is_venv_dir = venv_root.is_some_and(|vr| canon_os == vr);
+        if !is_site_name && !is_venv_dir && seen_dirs.insert(canon_os.clone()) {
+            stdlib_dirs.push(("stdlib_os".to_owned(), canon_os));
+        }
+    }
+
     if stdlib_dirs.is_empty() && stdlib_zips.is_empty() {
         return None;
     }
@@ -1236,15 +1511,32 @@ fn hash_interpreter_stdlib(
     let mut total_stdlib_files: usize = 0;
 
     for (tag, dir) in stdlib_dirs {
-        let (file_count, dir_digest) = hash_single_stdlib_dir(&dir, &normalizer, &mut walk_budget)?;
+        let (file_count, dir_digest) =
+            hash_single_stdlib_dir(&dir, &normalizer, &mut walk_budget, cache_ctx)?;
         total_stdlib_files += file_count;
         hashed_dir_blobs.push((tag, dir_digest));
     }
 
     let mut hashed_zips: Vec<(String, u64, [u8; 32])> = Vec::with_capacity(stdlib_zips.len());
-    for (tag, zip_path) in stdlib_zips {
-        let (len, digest) = hash_file_digest(&zip_path)?;
-        hashed_zips.push((tag, len, digest));
+    if !stdlib_zips.is_empty() {
+        let mut pending_zips: Vec<PendingContentHash> = Vec::with_capacity(stdlib_zips.len());
+        for (_, zip_path) in &stdlib_zips {
+            let meta = fs::metadata(zip_path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            pending_zips.push(PendingContentHash {
+                rel: zip_path.to_string_lossy().into_owned(),
+                path: zip_path.clone(),
+                normalize_text: false,
+                stat: file_stat_from_metadata(&meta),
+            });
+        }
+        let zip_digests =
+            hash_files_parallel_cached(&pending_zips, &normalizer, cache_ctx, "zips", exe_path)?;
+        for ((tag, _), (len, digest)) in stdlib_zips.into_iter().zip(zip_digests) {
+            hashed_zips.push((tag, len, digest));
+        }
     }
 
     if total_stdlib_files == 0 && hashed_zips.is_empty() {
@@ -1429,92 +1721,23 @@ fn hash_single_stdlib_dir(
     stdlib_dir: &Path,
     normalizer: &PortableNormalizer,
     walk_budget: &mut usize,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<(usize, [u8; 32])> {
-    let mut files_to_hash: Vec<PendingContentHash> = Vec::new();
-    let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
-    let mut broken_symlinks: Vec<(String, String)> = Vec::new();
-    let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(stdlib_dir.to_path_buf(), String::new())];
-
-    while let Some((dir, rel_prefix)) = stack.pop() {
-        let canon_dir = clean_canonical_path(fs::canonicalize(&dir).ok()?);
-        if let Some(first_rel) = visited_dirs.get(&canon_dir) {
-            if !rel_prefix.is_empty() {
-                dir_records.push((rel_prefix, Some(first_rel.clone())));
+    let (mut files_to_hash, mut dir_records, mut broken_symlinks) =
+        match try_parallel_walk_stdlib_dir(stdlib_dir, normalizer, walk_budget) {
+            ParallelWalkOutcome::Completed(res) => res,
+            ParallelWalkOutcome::FailClosed => return None,
+            ParallelWalkOutcome::FallbackSequential => {
+                walk_stdlib_dir_sequential(stdlib_dir, normalizer, walk_budget)?
             }
-            continue;
-        }
-        visited_dirs.insert(canon_dir, rel_prefix.clone());
-        if !rel_prefix.is_empty() {
-            dir_records.push((rel_prefix.clone(), None));
-        }
-
-        let mut children: Vec<(String, PathBuf)> = Vec::new();
-        for entry_res in fs::read_dir(&dir).ok()? {
-            let entry = entry_res.ok()?;
-            children.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            ));
-        }
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
-        for (name, path) in children {
-            if name == "__pycache__" {
-                continue;
-            }
-            let lower = name.to_ascii_lowercase();
-            // `site-packages` and `dist-packages` are hashed separately according to
-            // `include-system-site-packages` so isolated venvs do not depend on system packages.
-            if rel_prefix.is_empty() && (lower == "site-packages" || lower == "dist-packages") {
-                continue;
-            }
-            let rel = if rel_prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-            let meta = match fs::metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    let sym_meta = fs::symlink_metadata(&path).ok()?;
-                    if sym_meta.file_type().is_symlink() {
-                        let target = fs::read_link(&path).ok()?;
-                        let norm_target =
-                            normalizer.normalize(&target.to_string_lossy().replace('\\', "/"));
-                        broken_symlinks.push((rel, norm_target));
-                        continue;
-                    }
-                    return None;
-                }
-                Err(_) => return None,
-            };
-            if meta.is_dir() {
-                child_dirs.push((path, rel));
-            } else if meta.is_file() {
-                if *walk_budget == 0 {
-                    return None;
-                }
-                *walk_budget -= 1;
-                let normalize_text = lower.starts_with("_sysconfigdata") && lower.ends_with(".py");
-                files_to_hash.push(PendingContentHash {
-                    rel,
-                    path,
-                    normalize_text,
-                });
-            }
-        }
-        for item in child_dirs.into_iter().rev() {
-            stack.push(item);
-        }
-    }
+        };
 
     dir_records.sort();
     broken_symlinks.sort();
     files_to_hash.sort_by(|a, b| a.rel.cmp(&b.rel));
 
-    let digests = hash_files_parallel(&files_to_hash, normalizer)?;
+    let digests =
+        hash_files_parallel_cached(&files_to_hash, normalizer, cache_ctx, "stdlib", stdlib_dir)?;
     let mut dir_hasher = blake3::Hasher::new();
     write_lp(&mut dir_hasher, b"stdlib_tree.v1");
     write_u64(&mut dir_hasher, dir_records.len() as u64);
@@ -1541,6 +1764,354 @@ fn hash_single_stdlib_dir(
     }
 
     Some((files_to_hash.len(), *dir_hasher.finalize().as_bytes()))
+}
+
+enum ParallelWalkOutcome<T> {
+    Completed(T),
+    FallbackSequential,
+    FailClosed,
+}
+
+type StdlibWalkOutput = (
+    Vec<PendingContentHash>,
+    Vec<(String, Option<String>)>,
+    Vec<(String, String)>,
+);
+
+/// Fast parallel directory walk for symlink-free stdlib trees. Falls back to the exact sequential
+/// DFS walker if any symlink/reparse directory is encountered so alias/cycle semantics remain
+/// bit-for-bit identical.
+fn try_parallel_walk_stdlib_dir(
+    stdlib_dir: &Path,
+    normalizer: &PortableNormalizer,
+    walk_budget: &mut usize,
+) -> ParallelWalkOutcome<StdlibWalkOutput> {
+    let Ok(canon_root) = fs::canonicalize(stdlib_dir).map(clean_canonical_path) else {
+        return ParallelWalkOutcome::FailClosed;
+    };
+    let budget_limit = *walk_budget;
+    let mut files: Vec<PendingContentHash> = Vec::new();
+    let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
+    let mut broken_symlinks: Vec<(String, String)> = Vec::new();
+    let mut level1_dirs: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+
+    let Ok(root_entries) = fs::read_dir(stdlib_dir) else {
+        return ParallelWalkOutcome::FailClosed;
+    };
+    for entry_res in root_entries {
+        let Ok(entry) = entry_res else {
+            return ParallelWalkOutcome::FailClosed;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "__pycache__" {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower == "site-packages" || lower == "dist-packages" {
+            continue;
+        }
+        let path = entry.path();
+        let Some(meta_res) = read_dir_entry_meta(&entry, &path, true) else {
+            return ParallelWalkOutcome::FailClosed;
+        };
+        match meta_res {
+            DirEntryMetaResult::BrokenSymlink(target) => {
+                let norm_target =
+                    normalizer.normalize(&target.to_string_lossy().replace('\\', "/"));
+                broken_symlinks.push((name, norm_target));
+            }
+            DirEntryMetaResult::Ready(meta, is_symlink) => {
+                if meta.is_dir() {
+                    if is_symlink {
+                        return ParallelWalkOutcome::FallbackSequential;
+                    }
+                    let child_canon = canon_root.join(entry.file_name());
+                    level1_dirs.push((path, name, child_canon));
+                } else if meta.is_file() {
+                    if files.len() >= budget_limit {
+                        return ParallelWalkOutcome::FailClosed;
+                    }
+                    let normalize_text =
+                        lower.starts_with("_sysconfigdata") && lower.ends_with(".py");
+                    files.push(PendingContentHash {
+                        rel: name,
+                        path,
+                        normalize_text,
+                        stat: file_stat_from_metadata(&meta),
+                    });
+                }
+            }
+        }
+    }
+
+    // Expand one level down so large top-level subtrees (such as `Lib/test/`) split evenly across
+    // worker threads.
+    let mut work_items: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+    for (dir, rel_prefix, canon_dir) in level1_dirs {
+        dir_records.push((rel_prefix.clone(), None));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return ParallelWalkOutcome::FailClosed;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                return ParallelWalkOutcome::FailClosed;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "__pycache__" {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let rel = format!("{rel_prefix}/{name}");
+            let path = entry.path();
+            let Some(meta_res) = read_dir_entry_meta(&entry, &path, true) else {
+                return ParallelWalkOutcome::FailClosed;
+            };
+            match meta_res {
+                DirEntryMetaResult::BrokenSymlink(target) => {
+                    let norm_target =
+                        normalizer.normalize(&target.to_string_lossy().replace('\\', "/"));
+                    broken_symlinks.push((rel, norm_target));
+                }
+                DirEntryMetaResult::Ready(meta, is_symlink) => {
+                    if meta.is_dir() {
+                        if is_symlink {
+                            return ParallelWalkOutcome::FallbackSequential;
+                        }
+                        work_items.push((path, rel, canon_dir.join(entry.file_name())));
+                    } else if meta.is_file() {
+                        if files.len() >= budget_limit {
+                            return ParallelWalkOutcome::FailClosed;
+                        }
+                        let normalize_text =
+                            lower.starts_with("_sysconfigdata") && lower.ends_with(".py");
+                        files.push(PendingContentHash {
+                            rel,
+                            path,
+                            normalize_text,
+                            stat: file_stat_from_metadata(&meta),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if work_items.is_empty() {
+        *walk_budget -= files.len();
+        return ParallelWalkOutcome::Completed((files, dir_records, broken_symlinks));
+    }
+
+    let threads = if work_items.len() < 4 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(work_items.len())
+    };
+    let cursor = AtomicUsize::new(0);
+    let saw_symlink = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    let count_so_far = AtomicUsize::new(files.len());
+    let work_ref = &work_items;
+
+    let mut thread_outputs: Vec<StdlibWalkOutput> = Vec::with_capacity(threads);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let cursor_ref = &cursor;
+            let sym_ref = &saw_symlink;
+            let fail_ref = &failed;
+            let count_ref = &count_so_far;
+            handles.push(s.spawn(move || {
+                let mut local_files = Vec::new();
+                let mut local_dirs = Vec::new();
+                let mut local_broken = Vec::new();
+                let mut stack: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+
+                while !sym_ref.load(Ordering::Relaxed) && !fail_ref.load(Ordering::Relaxed) {
+                    let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= work_ref.len() {
+                        break;
+                    }
+                    stack.push(work_ref[idx].clone());
+                    while let Some((dir, rel_prefix, canon_dir)) = stack.pop() {
+                        if sym_ref.load(Ordering::Relaxed) || fail_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        local_dirs.push((rel_prefix.clone(), None));
+                        let Ok(entries) = fs::read_dir(&dir) else {
+                            fail_ref.store(true, Ordering::Relaxed);
+                            break;
+                        };
+                        for entry_res in entries {
+                            let Ok(entry) = entry_res else {
+                                fail_ref.store(true, Ordering::Relaxed);
+                                break;
+                            };
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name == "__pycache__" {
+                                continue;
+                            }
+                            let lower = name.to_ascii_lowercase();
+                            let rel = format!("{rel_prefix}/{name}");
+                            let path = entry.path();
+                            let Some(meta_res) = read_dir_entry_meta(&entry, &path, true) else {
+                                fail_ref.store(true, Ordering::Relaxed);
+                                break;
+                            };
+                            match meta_res {
+                                DirEntryMetaResult::BrokenSymlink(target) => {
+                                    let norm_target = normalizer
+                                        .normalize(&target.to_string_lossy().replace('\\', "/"));
+                                    local_broken.push((rel, norm_target));
+                                }
+                                DirEntryMetaResult::Ready(meta, is_symlink) => {
+                                    if meta.is_dir() {
+                                        if is_symlink {
+                                            sym_ref.store(true, Ordering::Relaxed);
+                                            break;
+                                        }
+                                        stack.push((path, rel, canon_dir.join(entry.file_name())));
+                                    } else if meta.is_file() {
+                                        let prev = count_ref.fetch_add(1, Ordering::Relaxed);
+                                        if prev >= budget_limit {
+                                            fail_ref.store(true, Ordering::Relaxed);
+                                            break;
+                                        }
+                                        let normalize_text = lower.starts_with("_sysconfigdata")
+                                            && lower.ends_with(".py");
+                                        local_files.push(PendingContentHash {
+                                            rel,
+                                            path,
+                                            normalize_text,
+                                            stat: file_stat_from_metadata(&meta),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (local_files, local_dirs, local_broken)
+            }));
+        }
+        for h in handles {
+            if let Ok(part) = h.join() {
+                thread_outputs.push(part);
+            } else {
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+
+    if saw_symlink.load(Ordering::Relaxed) {
+        return ParallelWalkOutcome::FallbackSequential;
+    }
+    if failed.load(Ordering::Relaxed) {
+        return ParallelWalkOutcome::FailClosed;
+    }
+    for (lf, ld, lb) in thread_outputs {
+        files.extend(lf);
+        dir_records.extend(ld);
+        broken_symlinks.extend(lb);
+    }
+    if files.len() > budget_limit {
+        return ParallelWalkOutcome::FailClosed;
+    }
+    *walk_budget -= files.len();
+    ParallelWalkOutcome::Completed((files, dir_records, broken_symlinks))
+}
+
+fn walk_stdlib_dir_sequential(
+    stdlib_dir: &Path,
+    normalizer: &PortableNormalizer,
+    walk_budget: &mut usize,
+) -> Option<StdlibWalkOutput> {
+    let mut files_to_hash: Vec<PendingContentHash> = Vec::new();
+    let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
+    let mut broken_symlinks: Vec<(String, String)> = Vec::new();
+    let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut stack: Vec<(PathBuf, String, Option<PathBuf>)> =
+        vec![(stdlib_dir.to_path_buf(), String::new(), None)];
+
+    while let Some((dir, rel_prefix, known_canon)) = stack.pop() {
+        let canon_dir = match known_canon {
+            Some(c) => c,
+            None => clean_canonical_path(fs::canonicalize(&dir).ok()?),
+        };
+        if let Some(first_rel) = visited_dirs.get(&canon_dir) {
+            if !rel_prefix.is_empty() {
+                dir_records.push((rel_prefix, Some(first_rel.clone())));
+            }
+            continue;
+        }
+        visited_dirs.insert(canon_dir.clone(), rel_prefix.clone());
+        if !rel_prefix.is_empty() {
+            dir_records.push((rel_prefix.clone(), None));
+        }
+
+        let mut children: Vec<(String, fs::DirEntry)> = Vec::new();
+        for entry_res in fs::read_dir(&dir).ok()? {
+            let entry = entry_res.ok()?;
+            children.push((entry.file_name().to_string_lossy().into_owned(), entry));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut child_dirs: Vec<(PathBuf, String, Option<PathBuf>)> = Vec::new();
+        for (name, entry) in children {
+            if name == "__pycache__" {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            // `site-packages` and `dist-packages` are hashed separately according to
+            // `include-system-site-packages` so isolated venvs do not depend on system packages.
+            if rel_prefix.is_empty() && (lower == "site-packages" || lower == "dist-packages") {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let path = entry.path();
+            let (meta, is_symlink) = match read_dir_entry_meta(&entry, &path, true)? {
+                DirEntryMetaResult::Ready(m, sym) => (m, sym),
+                DirEntryMetaResult::BrokenSymlink(target) => {
+                    let norm_target =
+                        normalizer.normalize(&target.to_string_lossy().replace('\\', "/"));
+                    broken_symlinks.push((rel, norm_target));
+                    continue;
+                }
+            };
+            if meta.is_dir() {
+                let next_canon = if is_symlink {
+                    None
+                } else {
+                    Some(canon_dir.join(entry.file_name()))
+                };
+                child_dirs.push((path, rel, next_canon));
+            } else if meta.is_file() {
+                if *walk_budget == 0 {
+                    return None;
+                }
+                *walk_budget -= 1;
+                let normalize_text = lower.starts_with("_sysconfigdata") && lower.ends_with(".py");
+                files_to_hash.push(PendingContentHash {
+                    rel,
+                    path,
+                    normalize_text,
+                    stat: file_stat_from_metadata(&meta),
+                });
+            }
+        }
+        for item in child_dirs.into_iter().rev() {
+            stack.push(item);
+        }
+    }
+
+    Some((files_to_hash, dir_records, broken_symlinks))
 }
 
 fn add_windows_python_dlls<F>(
@@ -1575,7 +2146,7 @@ where
     }
     dlls.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, path) in dlls {
-        if path.is_file() {
+        if !is_windows_app_exec_alias(&path) && path.is_file() {
             add_bin(&path)?;
         }
     }
@@ -1634,14 +2205,17 @@ struct PendingContentHash {
     rel: String,
     path: PathBuf,
     normalize_text: bool,
+    stat: Option<FileStat>,
 }
 
 /// Lazy provider for the exact set of repository-relative `.py` paths indexed by
-/// `InMemoryTree::load_from_fs` (respecting `.gitignore`, Git exclude rules, and ignored dirs).
+/// `InMemoryTree::load_from_fs` (respecting `.gitignore`, Git exclude rules, and ignored dirs)
+/// and the repository's configured `DependencyGraph` source roots.
 struct RepoIndexCache<'a> {
     project_canon: &'a Path,
     provided: Option<&'a BTreeSet<String>>,
     loaded: Option<BTreeSet<String>>,
+    known_source_roots: Option<BTreeSet<String>>,
 }
 
 impl<'a> RepoIndexCache<'a> {
@@ -1650,6 +2224,7 @@ impl<'a> RepoIndexCache<'a> {
             project_canon,
             provided,
             loaded: None,
+            known_source_roots: None,
         }
     }
 
@@ -1668,6 +2243,42 @@ impl<'a> RepoIndexCache<'a> {
             self.loaded = Some(set);
         }
         self.loaded.as_ref()
+    }
+
+    /// Return `true` only when `rel_root` (a directory relative to `project_canon`) is an exact
+    /// source root that `DependencyGraph` strips when mapping module names (`""`, `"src"`, or a
+    /// configured `PyrnConfig::source_roots` entry). Any other search-path subdir (such as
+    /// `pythonpath = ["lib"]`, `PYTHONPATH=custom_lib`, or a `.pth` target not in
+    /// `PyrnConfig::source_roots`) returns `false` so its `.py` files are always content-hashed
+    /// into the environment fingerprint.
+    fn is_known_source_root(&mut self, rel_root: &str) -> bool {
+        let norm = normalize_source_root_key(rel_root);
+        if norm.is_empty() || norm == "src" {
+            return true;
+        }
+        if self.known_source_roots.is_none() {
+            let cfg = PyrnConfig::load_from_dir(self.project_canon);
+            let set: BTreeSet<String> = cfg
+                .source_roots
+                .iter()
+                .map(|r| normalize_source_root_key(r))
+                .collect();
+            self.known_source_roots = Some(set);
+        }
+        self.known_source_roots
+            .as_ref()
+            .is_some_and(|set| set.contains(&norm))
+    }
+}
+
+fn normalize_source_root_key(raw: &str) -> String {
+    let normalized = normalize_rel_path(raw);
+    let trimmed = normalized.trim_matches('/');
+    let key = if trimmed == "." { "" } else { trimmed };
+    if cfg!(windows) {
+        key.to_ascii_lowercase()
+    } else {
+        key.to_owned()
     }
 }
 
@@ -1692,6 +2303,7 @@ fn hash_site_dir(
     env_map: &BTreeMap<String, String>,
     repo_index: &mut RepoIndexCache<'_>,
     external_walk_budget: &mut usize,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     let normalizer = PortableNormalizer::new(project_roots, venv_roots, &[site_dir]);
     let mut top_entries: Vec<(String, PathBuf)> = Vec::new();
@@ -1732,6 +2344,7 @@ fn hash_site_dir(
                     &normalizer,
                     repo_index,
                     external_walk_budget,
+                    cache_ctx,
                 )?;
                 has_editable_dist |= was_editable;
             }
@@ -1763,115 +2376,18 @@ fn hash_site_dir(
             env_map,
             repo_index,
             external_walk_budget,
+            cache_ctx,
         )?;
     }
 
-    // Pass 3: Walk the ENTIRE `site_dir` and content-hash all Python, sourceless bytecode,
-    // extension, archive, and distribution metadata files in parallel, while recording every
-    // logical directory name and symlink alias before deduplicating canonical traversal.
-    let mut files_to_hash: Vec<PendingContentHash> = Vec::new();
-    let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
-    let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(site_dir.to_path_buf(), String::new())];
-    let mut site_file_budget = MAX_SITE_DIR_FILES;
-
-    while let Some((dir, rel_prefix)) = stack.pop() {
-        let canon_dir = clean_canonical_path(fs::canonicalize(&dir).ok()?);
-        if let Some(first_rel) = visited_dirs.get(&canon_dir) {
-            if !rel_prefix.is_empty() {
-                dir_records.push((rel_prefix, Some(first_rel.clone())));
-            }
-            continue;
-        }
-        visited_dirs.insert(canon_dir, rel_prefix.clone());
-        if !rel_prefix.is_empty() {
-            dir_records.push((rel_prefix.clone(), None));
-        }
-
-        let mut children: Vec<(String, PathBuf)> = Vec::new();
-        for entry_res in fs::read_dir(&dir).ok()? {
-            let entry = entry_res.ok()?;
-            children.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            ));
-        }
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
-        for (name, path) in children {
-            // Skip disposable PEP 3147 bytecode cache directories (`__pycache__/`), while still
-            // hashing importable sourceless `.pyc`/`.pyo` modules located outside `__pycache__/`.
-            if name == "__pycache__" {
-                continue;
-            }
-            let lower = name.to_ascii_lowercase();
-            let rel = if rel_prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-            let meta = fs::metadata(&path).ok()?;
-            if meta.is_dir() {
-                child_dirs.push((path, rel));
-            } else if meta.is_file() {
-                let is_top_level = rel_prefix.is_empty();
-                // Top-level `.pth`/`.egg-link` and `*.dist-info/direct_url.json` are already
-                // semantically hashed in Passes 1 & 2 (avoid hashing raw un-canonicalized paths).
-                if is_top_level && (lower.ends_with(".pth") || lower.ends_with(".egg-link")) {
-                    continue;
-                }
-                if lower == "direct_url.json"
-                    && (rel_prefix.ends_with(".dist-info") || rel_prefix.ends_with(".egg-info"))
-                {
-                    continue;
-                }
-                let is_dist_meta = (rel_prefix.ends_with(".dist-info")
-                    || rel_prefix.ends_with(".egg-info"))
-                    && matches!(
-                        name.as_str(),
-                        "METADATA"
-                            | "PKG-INFO"
-                            | "entry_points.txt"
-                            | "top_level.txt"
-                            | "namespace_packages.txt"
-                            | "RECORD"
-                    );
-                let is_top_egg_info_file = is_top_level && lower.ends_with(".egg-info");
-                let is_code_or_ext = lower.ends_with(".py")
-                    || lower.ends_with(".pyi")
-                    || lower.ends_with(".pyc")
-                    || lower.ends_with(".pyo")
-                    || is_native_shared_lib(&lower)
-                    || lower.ends_with(".egg")
-                    || lower.ends_with(".whl")
-                    || lower.ends_with(".zip")
-                    || lower.ends_with(".pth")
-                    || lower.ends_with(".egg-link");
-
-                if is_dist_meta || is_top_egg_info_file || is_code_or_ext {
-                    if site_file_budget == 0 {
-                        return None;
-                    }
-                    site_file_budget -= 1;
-                    let normalize_text = (is_top_level
-                        && (lower.ends_with(".py") || lower.ends_with(".pyi")))
-                        || name == "RECORD"
-                        || lower.ends_with(".pth")
-                        || lower.ends_with(".egg-link");
-                    files_to_hash.push(PendingContentHash {
-                        rel,
-                        path,
-                        normalize_text,
-                    });
-                }
-            }
-        }
-        // Push in reverse so LIFO DFS visits logical directories in deterministic ascending order.
-        for item in child_dirs.into_iter().rev() {
-            stack.push(item);
-        }
-    }
+    // Pass 3: Walk the ENTIRE `site_dir` (parallel across non-symlink subtrees, with exact
+    // sequential DFS fallback on any symlink/reparse dir) and content-hash all Python, sourceless
+    // bytecode, extension, archive, and distribution metadata files.
+    let (mut files_to_hash, mut dir_records) = match try_parallel_walk_site_dir(site_dir) {
+        ParallelWalkOutcome::Completed(res) => res,
+        ParallelWalkOutcome::FailClosed => return None,
+        ParallelWalkOutcome::FallbackSequential => walk_site_dir_sequential(site_dir)?,
+    };
 
     dir_records.sort();
     write_lp(hasher, b"site_dirs");
@@ -1888,7 +2404,8 @@ fn hash_site_dir(
     }
 
     files_to_hash.sort_by(|a, b| a.rel.cmp(&b.rel));
-    let digests = hash_files_parallel(&files_to_hash, &normalizer)?;
+    let digests =
+        hash_files_parallel_cached(&files_to_hash, &normalizer, cache_ctx, "site", site_dir)?;
     write_lp(hasher, b"site_files");
     write_u64(hasher, files_to_hash.len() as u64);
     for (item, (len, digest)) in files_to_hash.iter().zip(digests) {
@@ -1900,17 +2417,391 @@ fn hash_site_dir(
     Some(())
 }
 
+/// Returns `Some(normalize_text)` when a file inside `site-packages` should be content-hashed,
+/// or `None` when it is skipped (already hashed in Passes 1–2 or non-code asset).
+fn classify_site_file(rel_prefix: &str, name: &str, lower: &str) -> Option<bool> {
+    let is_top_level = rel_prefix.is_empty();
+    if is_top_level && (lower.ends_with(".pth") || lower.ends_with(".egg-link")) {
+        return None;
+    }
+    if lower == "direct_url.json"
+        && (rel_prefix.ends_with(".dist-info") || rel_prefix.ends_with(".egg-info"))
+    {
+        return None;
+    }
+    let is_dist_meta = (rel_prefix.ends_with(".dist-info") || rel_prefix.ends_with(".egg-info"))
+        && matches!(
+            name,
+            "METADATA"
+                | "PKG-INFO"
+                | "entry_points.txt"
+                | "top_level.txt"
+                | "namespace_packages.txt"
+                | "RECORD"
+        );
+    let is_top_egg_info_file = is_top_level && lower.ends_with(".egg-info");
+    let is_code_or_ext = lower.ends_with(".py")
+        || lower.ends_with(".pyi")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".pyo")
+        || is_native_shared_lib(lower)
+        || lower.ends_with(".egg")
+        || lower.ends_with(".whl")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".pth")
+        || lower.ends_with(".egg-link");
+
+    if is_dist_meta || is_top_egg_info_file || is_code_or_ext {
+        let normalize_text = (is_top_level && (lower.ends_with(".py") || lower.ends_with(".pyi")))
+            || name == "RECORD"
+            || lower.ends_with(".pth")
+            || lower.ends_with(".egg-link");
+        Some(normalize_text)
+    } else {
+        None
+    }
+}
+
+type SiteWalkOutput = (Vec<PendingContentHash>, Vec<(String, Option<String>)>);
+
+fn try_parallel_walk_site_dir(site_dir: &Path) -> ParallelWalkOutcome<SiteWalkOutput> {
+    let Ok(canon_root) = fs::canonicalize(site_dir).map(clean_canonical_path) else {
+        return ParallelWalkOutcome::FailClosed;
+    };
+    let mut files: Vec<PendingContentHash> = Vec::new();
+    let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
+    let mut work_items: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+
+    let Ok(root_entries) = fs::read_dir(site_dir) else {
+        return ParallelWalkOutcome::FailClosed;
+    };
+    for entry_res in root_entries {
+        let Ok(entry) = entry_res else {
+            return ParallelWalkOutcome::FailClosed;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "__pycache__" {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let path = entry.path();
+        let Some(DirEntryMetaResult::Ready(meta, is_symlink)) =
+            read_dir_entry_meta(&entry, &path, false)
+        else {
+            return ParallelWalkOutcome::FailClosed;
+        };
+        if meta.is_dir() {
+            if is_symlink {
+                return ParallelWalkOutcome::FallbackSequential;
+            }
+            work_items.push((path, name, canon_root.join(entry.file_name())));
+        } else if meta.is_file()
+            && let Some(normalize_text) = classify_site_file("", &name, &lower)
+        {
+            if files.len() >= MAX_SITE_DIR_FILES {
+                return ParallelWalkOutcome::FailClosed;
+            }
+            files.push(PendingContentHash {
+                rel: name,
+                path,
+                normalize_text,
+                stat: file_stat_from_metadata(&meta),
+            });
+        }
+    }
+
+    if work_items.is_empty() {
+        return ParallelWalkOutcome::Completed((files, dir_records));
+    }
+
+    let threads = if work_items.len() < 4 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(work_items.len())
+    };
+    let cursor = AtomicUsize::new(0);
+    let saw_symlink = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    let count_so_far = AtomicUsize::new(files.len());
+    let work_ref = &work_items;
+
+    let mut thread_outputs: Vec<SiteWalkOutput> = Vec::with_capacity(threads);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let cursor_ref = &cursor;
+            let sym_ref = &saw_symlink;
+            let fail_ref = &failed;
+            let count_ref = &count_so_far;
+            handles.push(s.spawn(move || {
+                let mut local_files = Vec::new();
+                let mut local_dirs = Vec::new();
+                let mut stack: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+
+                while !sym_ref.load(Ordering::Relaxed) && !fail_ref.load(Ordering::Relaxed) {
+                    let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= work_ref.len() {
+                        break;
+                    }
+                    stack.push(work_ref[idx].clone());
+                    while let Some((dir, rel_prefix, canon_dir)) = stack.pop() {
+                        if sym_ref.load(Ordering::Relaxed) || fail_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        local_dirs.push((rel_prefix.clone(), None));
+                        let Ok(entries) = fs::read_dir(&dir) else {
+                            fail_ref.store(true, Ordering::Relaxed);
+                            break;
+                        };
+                        for entry_res in entries {
+                            let Ok(entry) = entry_res else {
+                                fail_ref.store(true, Ordering::Relaxed);
+                                break;
+                            };
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name == "__pycache__" {
+                                continue;
+                            }
+                            let lower = name.to_ascii_lowercase();
+                            let rel = format!("{rel_prefix}/{name}");
+                            let path = entry.path();
+                            let Some(DirEntryMetaResult::Ready(meta, is_symlink)) =
+                                read_dir_entry_meta(&entry, &path, false)
+                            else {
+                                fail_ref.store(true, Ordering::Relaxed);
+                                break;
+                            };
+                            if meta.is_dir() {
+                                if is_symlink {
+                                    sym_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                stack.push((path, rel, canon_dir.join(entry.file_name())));
+                            } else if meta.is_file()
+                                && let Some(normalize_text) =
+                                    classify_site_file(&rel_prefix, &name, &lower)
+                            {
+                                let prev = count_ref.fetch_add(1, Ordering::Relaxed);
+                                if prev >= MAX_SITE_DIR_FILES {
+                                    fail_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                local_files.push(PendingContentHash {
+                                    rel,
+                                    path,
+                                    normalize_text,
+                                    stat: file_stat_from_metadata(&meta),
+                                });
+                            }
+                        }
+                    }
+                }
+                (local_files, local_dirs)
+            }));
+        }
+        for h in handles {
+            if let Ok(part) = h.join() {
+                thread_outputs.push(part);
+            } else {
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+
+    if saw_symlink.load(Ordering::Relaxed) {
+        return ParallelWalkOutcome::FallbackSequential;
+    }
+    if failed.load(Ordering::Relaxed) {
+        return ParallelWalkOutcome::FailClosed;
+    }
+    for (lf, ld) in thread_outputs {
+        files.extend(lf);
+        dir_records.extend(ld);
+    }
+    if files.len() > MAX_SITE_DIR_FILES {
+        return ParallelWalkOutcome::FailClosed;
+    }
+    ParallelWalkOutcome::Completed((files, dir_records))
+}
+
+fn walk_site_dir_sequential(site_dir: &Path) -> Option<SiteWalkOutput> {
+    let mut files_to_hash: Vec<PendingContentHash> = Vec::new();
+    let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
+    let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut stack: Vec<(PathBuf, String, Option<PathBuf>)> =
+        vec![(site_dir.to_path_buf(), String::new(), None)];
+    let mut site_file_budget = MAX_SITE_DIR_FILES;
+
+    while let Some((dir, rel_prefix, known_canon)) = stack.pop() {
+        let canon_dir = match known_canon {
+            Some(c) => c,
+            None => clean_canonical_path(fs::canonicalize(&dir).ok()?),
+        };
+        if let Some(first_rel) = visited_dirs.get(&canon_dir) {
+            if !rel_prefix.is_empty() {
+                dir_records.push((rel_prefix, Some(first_rel.clone())));
+            }
+            continue;
+        }
+        visited_dirs.insert(canon_dir.clone(), rel_prefix.clone());
+        if !rel_prefix.is_empty() {
+            dir_records.push((rel_prefix.clone(), None));
+        }
+
+        let mut children: Vec<(String, fs::DirEntry)> = Vec::new();
+        for entry_res in fs::read_dir(&dir).ok()? {
+            let entry = entry_res.ok()?;
+            children.push((entry.file_name().to_string_lossy().into_owned(), entry));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut child_dirs: Vec<(PathBuf, String, Option<PathBuf>)> = Vec::new();
+        for (name, entry) in children {
+            if name == "__pycache__" {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let path = entry.path();
+            let DirEntryMetaResult::Ready(meta, is_symlink) =
+                read_dir_entry_meta(&entry, &path, false)?
+            else {
+                return None;
+            };
+            if meta.is_dir() {
+                let next_canon = if is_symlink {
+                    None
+                } else {
+                    Some(canon_dir.join(entry.file_name()))
+                };
+                child_dirs.push((path, rel, next_canon));
+            } else if meta.is_file()
+                && let Some(normalize_text) = classify_site_file(&rel_prefix, &name, &lower)
+            {
+                if site_file_budget == 0 {
+                    return None;
+                }
+                site_file_budget -= 1;
+                files_to_hash.push(PendingContentHash {
+                    rel,
+                    path,
+                    normalize_text,
+                    stat: file_stat_from_metadata(&meta),
+                });
+            }
+        }
+        for item in child_dirs.into_iter().rev() {
+            stack.push(item);
+        }
+    }
+
+    Some((files_to_hash, dir_records))
+}
+
 type FileDigest = (u64, [u8; 32]);
 
-/// Hash a slice of files in parallel across worker threads, returning `(byte_len, blake3_digest)`
-/// in exact input order or `None` if any file cannot be read.
-fn hash_files_parallel(
+/// Hash a slice of files in parallel across worker threads, reusing verified `(size, mtime_ns)`
+/// stat-cache entries when safe (strictly enforcing the 2-second mtime recency guard and exact
+/// normalizer-tag match) and returning `(byte_len, blake3_digest)` in exact input order.
+fn hash_files_parallel_cached(
     items: &[PendingContentHash],
     normalizer: &PortableNormalizer,
+    cache_ctx: &StatCacheContext<'_>,
+    cache_kind: &str,
+    cache_root: &Path,
 ) -> Option<Vec<FileDigest>> {
     if items.is_empty() {
         return Some(Vec::new());
     }
+
+    let norm_tag_if_normalized = normalizer.cache_tag();
+    let cache_file_opt = cache_ctx.cache_file_for(cache_kind, cache_root);
+    let prev_map = cache_file_opt
+        .as_deref()
+        .map(load_stat_cache)
+        .unwrap_or_else(|| Arc::new(HashMap::new()));
+
+    let mut results: Vec<Option<FileDigest>> = vec![None; items.len()];
+    let mut misses: Vec<(usize, &PendingContentHash)> = Vec::new();
+    let mut hits: usize = 0;
+
+    for (idx, item) in items.iter().enumerate() {
+        let expected_norm_tag = if item.normalize_text {
+            norm_tag_if_normalized
+        } else {
+            0
+        };
+        if let Some(st) = item.stat
+            && is_mtime_cacheable(st.mtime_ns, cache_ctx.now_ns)
+            && let Some(cached) = prev_map.get(&item.rel)
+            && cached.file_size == st.size
+            && cached.mtime_ns == st.mtime_ns
+            && cached.extra_id == st.extra_id
+            && cached.normalizer_tag == expected_norm_tag
+        {
+            results[idx] = Some((cached.digest_len, cached.digest));
+            hits += 1;
+            continue;
+        }
+        misses.push((idx, item));
+    }
+
+    if !misses.is_empty() {
+        let miss_digests = hash_items_parallel_uncached(&misses, normalizer)?;
+        for ((idx, _), digest) in misses.iter().zip(miss_digests) {
+            results[*idx] = Some(digest);
+        }
+    }
+
+    let out: Vec<FileDigest> = results.into_iter().collect::<Option<Vec<_>>>()?;
+
+    // Fast path: every file hit and the persisted table has no stale deleted entries to prune.
+    if let Some(cache_file) = cache_file_opt
+        && !(misses.is_empty() && hits == prev_map.len())
+    {
+        let mut next_entries: HashMap<String, StatCacheEntry> = HashMap::with_capacity(items.len());
+        for (item, &(digest_len, digest)) in items.iter().zip(&out) {
+            if let Some(st) = item.stat
+                && is_mtime_cacheable(st.mtime_ns, cache_ctx.now_ns)
+            {
+                let normalizer_tag = if item.normalize_text {
+                    norm_tag_if_normalized
+                } else {
+                    0
+                };
+                next_entries.insert(
+                    item.rel.clone(),
+                    StatCacheEntry {
+                        file_size: st.size,
+                        mtime_ns: st.mtime_ns,
+                        extra_id: st.extra_id,
+                        normalizer_tag,
+                        digest_len,
+                        digest,
+                    },
+                );
+            }
+        }
+        if next_entries != *prev_map {
+            save_stat_cache_atomic(&cache_file, next_entries);
+        }
+    }
+
+    Some(out)
+}
+
+fn hash_items_parallel_uncached(
+    misses: &[(usize, &PendingContentHash)],
+    normalizer: &PortableNormalizer,
+) -> Option<Vec<FileDigest>> {
     let hash_one = |item: &PendingContentHash| -> Option<FileDigest> {
         if item.normalize_text {
             let bytes = fs::read(&item.path).ok()?;
@@ -1925,9 +2816,9 @@ fn hash_files_parallel(
         hash_file_digest(&item.path)
     };
 
-    if items.len() < 64 {
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
+    if misses.len() < 64 {
+        let mut out = Vec::with_capacity(misses.len());
+        for (_, item) in misses {
             out.push(hash_one(item)?);
         }
         return Some(out);
@@ -1937,15 +2828,15 @@ fn hash_files_parallel(
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4)
         .clamp(1, 8);
-    let chunk_size = items.len().div_ceil(threads);
+    let chunk_size = misses.len().div_ceil(threads);
     let mut chunk_results: Vec<Option<Vec<FileDigest>>> = Vec::new();
 
     std::thread::scope(|s| {
         let mut handles = Vec::new();
-        for chunk in items.chunks(chunk_size) {
+        for chunk in misses.chunks(chunk_size) {
             handles.push(s.spawn(move || {
                 let mut local = Vec::with_capacity(chunk.len());
-                for item in chunk {
+                for (_, item) in chunk {
                     local.push(hash_one(item)?);
                 }
                 Some(local)
@@ -1956,7 +2847,7 @@ fn hash_files_parallel(
         }
     });
 
-    let mut out = Vec::with_capacity(items.len());
+    let mut out = Vec::with_capacity(misses.len());
     for part in chunk_results {
         out.extend(part?);
     }
@@ -1974,6 +2865,7 @@ fn hash_direct_url_json(
     normalizer: &PortableNormalizer,
     repo_index: &mut RepoIndexCache<'_>,
     walk_budget: &mut usize,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<bool> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         write_lp(hasher, b"direct_url:raw");
@@ -2015,6 +2907,7 @@ fn hash_direct_url_json(
                 normalizer,
                 repo_index,
                 walk_budget,
+                cache_ctx,
             )?;
             return Some(true);
         }
@@ -2060,6 +2953,7 @@ fn hash_pth_file(
     env_map: &BTreeMap<String, String>,
     repo_index: &mut RepoIndexCache<'_>,
     walk_budget: &mut usize,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     for line in text.lines() {
         let trimmed = line.trim();
@@ -2090,6 +2984,7 @@ fn hash_pth_file(
             normalizer,
             repo_index,
             walk_budget,
+            cache_ctx,
         )?;
     }
     Some(())
@@ -2188,6 +3083,7 @@ fn hash_referenced_dir_target(
     normalizer: &PortableNormalizer,
     repo_index: &mut RepoIndexCache<'_>,
     walk_budget: &mut usize,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     match fs::symlink_metadata(target) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -2215,7 +3111,7 @@ fn hash_referenced_dir_target(
         write_lp(hasher, b"target:venv");
         write_lp(hasher, rel.as_bytes());
         if canon.is_dir() {
-            hash_external_code_dir(hasher, &canon, normalizer, walk_budget)?;
+            hash_external_code_dir(hasher, &canon, normalizer, walk_budget, cache_ctx)?;
             return Some(());
         }
         if canon.is_file() {
@@ -2228,22 +3124,25 @@ fn hash_referenced_dir_target(
         }
         return None;
     }
-    // 3. Inside `project_canon`: verify actual coverage against `InMemoryTree::load_from_fs`
-    //    so `.gitignore`-excluded dirs (e.g. `vendor_dep`), hidden/venv/build dirs, and native
-    //    shared libraries/sourceless bytecode inside the repo are always content-hashed while
-    //    tracked `.py` files keep fine-grained per-test TIA/CAS invalidation!
+    // 3. Inside `project_canon`: verify BOTH actual `InMemoryTree` coverage AND whether `canon` is
+    //    a known `DependencyGraph` source root (`""`, `"src"`, or configured `source_roots`). Any
+    //    other in-project search root (e.g. `pythonpath = ["lib"]`, `PYTHONPATH=lib`, or `.pth`
+    //    targets not tracked as source roots) MUST be content-hashed so edits invalidate CAS!
     if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
         write_lp(hasher, b"target:project");
         write_lp(hasher, rel.as_bytes());
         if canon.is_dir() {
+            let root_is_known_source_root = repo_index.is_known_source_root(&rel);
             let indexed = repo_index.indexed_py_files()?;
             hash_uncovered_project_dir(
                 hasher,
                 &canon,
                 project_canon,
                 indexed,
+                root_is_known_source_root,
                 normalizer,
                 walk_budget,
+                cache_ctx,
             )?;
             return Some(());
         }
@@ -2260,7 +3159,7 @@ fn hash_referenced_dir_target(
     // 4. External directory or archive outside `project_canon` / `venv_canon` / `site_dir`.
     if canon.is_dir() {
         write_lp(hasher, b"target:external_dir");
-        hash_external_code_dir(hasher, &canon, normalizer, walk_budget)?;
+        hash_external_code_dir(hasher, &canon, normalizer, walk_budget, cache_ctx)?;
         return Some(());
     }
     if canon.is_file() {
@@ -2283,6 +3182,8 @@ pub(crate) fn hash_extra_search_paths(
     project_canon: &Path,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
 ) -> Option<()> {
+    let cache_dir = default_env_fp_cache_dir();
+    let cache_ctx = StatCacheContext::new(Some(&cache_dir));
     let normalizer = PortableNormalizer::new(&[project_canon], &[], &[]);
     let mut repo_index = RepoIndexCache::new(project_canon, indexed_repo_py_files);
     let mut walk_budget = MAX_EXTERNAL_WALK_FILES;
@@ -2298,51 +3199,58 @@ pub(crate) fn hash_extra_search_paths(
             &normalizer,
             &mut repo_index,
             &mut walk_budget,
+            &cache_ctx,
         )?;
     }
     Some(())
 }
 
 /// Walk an in-project referenced directory and hash EVERY relevant file NOT covered by
-/// `indexed_repo_py_files` (catching `.gitignore`d dirs like `vendor_dep/`, excluded subdirs like
-/// `.venv/src/dep` or `build/dep`, sourceless `.pyc`, and native `.dll`/`.so.*`/`.pyd` libraries),
-/// without folding tracked repository `.py` files into the global environment fingerprint.
+/// `DependencyGraph` (catching `.gitignore`d dirs like `vendor_dep/`, excluded subdirs like
+/// `.venv/src/dep` or `build/dep`, tracked subdirectories such as `pythonpath = ["lib"]` that are
+/// not registered `DependencyGraph` source roots, sourceless `.pyc`, and native
+/// `.dll`/`.so.*`/`.pyd` libraries), without folding tracked `.py` files under known source roots
+/// into the global environment fingerprint.
+#[allow(clippy::too_many_arguments)]
 fn hash_uncovered_project_dir(
     hasher: &mut blake3::Hasher,
     root: &Path,
     project_canon: &Path,
     indexed_repo_py_files: &BTreeSet<String>,
+    root_is_known_source_root: bool,
     normalizer: &PortableNormalizer,
     walk_budget: &mut usize,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     let mut files: Vec<PendingContentHash> = Vec::new();
     let mut alias_records: Vec<(String, String)> = Vec::new();
     let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    let mut stack: Vec<(PathBuf, String, Option<PathBuf>)> =
+        vec![(root.to_path_buf(), String::new(), None)];
     let is_repo_root = root == project_canon;
 
-    while let Some((dir, rel_prefix)) = stack.pop() {
-        let canon_dir = clean_canonical_path(fs::canonicalize(&dir).ok()?);
+    while let Some((dir, rel_prefix, known_canon)) = stack.pop() {
+        let canon_dir = match known_canon {
+            Some(c) => c,
+            None => clean_canonical_path(fs::canonicalize(&dir).ok()?),
+        };
         if let Some(first_rel) = visited_dirs.get(&canon_dir) {
             if !rel_prefix.is_empty() {
                 alias_records.push((rel_prefix, first_rel.clone()));
             }
             continue;
         }
-        visited_dirs.insert(canon_dir, rel_prefix.clone());
+        visited_dirs.insert(canon_dir.clone(), rel_prefix.clone());
 
-        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        let mut children: Vec<(String, fs::DirEntry)> = Vec::new();
         for entry_res in fs::read_dir(&dir).ok()? {
             let entry = entry_res.ok()?;
-            children.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            ));
+            children.push((entry.file_name().to_string_lossy().into_owned(), entry));
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
-        for (name, path) in children {
+        let mut child_dirs: Vec<(PathBuf, String, Option<PathBuf>)> = Vec::new();
+        for (name, entry) in children {
             if name.starts_with('.')
                 || matches!(name.as_str(), "__pycache__" | "node_modules" | "htmlcov")
             {
@@ -2353,7 +3261,12 @@ fn hash_uncovered_project_dir(
             } else {
                 format!("{rel_prefix}/{name}")
             };
-            let meta = fs::metadata(&path).ok()?;
+            let path = entry.path();
+            let DirEntryMetaResult::Ready(meta, is_symlink) =
+                read_dir_entry_meta(&entry, &path, false)?
+            else {
+                return None;
+            };
             if meta.is_dir() {
                 if path.join("pyvenv.cfg").is_file() {
                     continue;
@@ -2365,7 +3278,12 @@ fn hash_uncovered_project_dir(
                 {
                     continue;
                 }
-                child_dirs.push((path, rel));
+                let next_canon = if is_symlink {
+                    None
+                } else {
+                    Some(canon_dir.join(entry.file_name()))
+                };
+                child_dirs.push((path, rel, next_canon));
             } else if meta.is_file() {
                 let lower = name.to_ascii_lowercase();
                 let is_relevant = lower.ends_with(".py")
@@ -2381,14 +3299,21 @@ fn hash_uncovered_project_dir(
                 if !is_relevant {
                     continue;
                 }
-                // Tracked `.py` files present in `InMemoryTree` are already hashed per-test with
-                // symbol-level granularity; only hash files NOT covered by `InMemoryTree`!
-                if lower.ends_with(".py")
-                    && let Ok(canon_file) = fs::canonicalize(&path).map(clean_canonical_path)
-                    && let Some(repo_rel) = strip_prefix_portable(&canon_file, project_canon)
-                    && indexed_repo_py_files.contains(&repo_rel)
-                {
-                    continue;
+                // Only skip tracked `.py` files when `root` itself is a known `DependencyGraph`
+                // source root; otherwise `DependencyGraph` does not map imports relative to `root`
+                // and skipping them would create a stale-cache soundness crack.
+                if root_is_known_source_root && lower.ends_with(".py") {
+                    let canon_file = if is_symlink {
+                        fs::canonicalize(&path).map(clean_canonical_path).ok()
+                    } else {
+                        Some(canon_dir.join(entry.file_name()))
+                    };
+                    if let Some(cf) = canon_file
+                        && let Some(repo_rel) = strip_prefix_portable(&cf, project_canon)
+                        && indexed_repo_py_files.contains(&repo_rel)
+                    {
+                        continue;
+                    }
                 }
                 if *walk_budget == 0 {
                     return None;
@@ -2399,6 +3324,7 @@ fn hash_uncovered_project_dir(
                     rel,
                     path,
                     normalize_text,
+                    stat: file_stat_from_metadata(&meta),
                 });
             }
         }
@@ -2416,7 +3342,7 @@ fn hash_uncovered_project_dir(
     }
 
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    let digests = hash_files_parallel(&files, normalizer)?;
+    let digests = hash_files_parallel_cached(&files, normalizer, cache_ctx, "proj", root)?;
     write_u64(hasher, files.len() as u64);
     for (item, (len, digest)) in files.iter().zip(digests) {
         write_lp(hasher, item.rel.as_bytes());
@@ -2426,6 +3352,7 @@ fn hash_uncovered_project_dir(
     Some(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hash_pythonpath(
     hasher: &mut blake3::Hasher,
     pypath: &str,
@@ -2434,6 +3361,7 @@ fn hash_pythonpath(
     venv_roots: &[&Path],
     repo_index: &mut RepoIndexCache<'_>,
     walk_budget: &mut usize,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     let normalizer = PortableNormalizer::new(project_roots, venv_roots, &[]);
     for raw_entry in std::env::split_paths(pypath) {
@@ -2459,14 +3387,17 @@ fn hash_pythonpath(
                     write_lp(hasher, b"pp:project");
                     write_lp(hasher, rel.as_bytes());
                     if canon.is_dir() {
+                        let root_is_known_source_root = repo_index.is_known_source_root(&rel);
                         let indexed = repo_index.indexed_py_files()?;
                         hash_uncovered_project_dir(
                             hasher,
                             &canon,
                             project_canon,
                             indexed,
+                            root_is_known_source_root,
                             &normalizer,
                             walk_budget,
+                            cache_ctx,
                         )?;
                     } else if canon.is_file() {
                         let len = fs::metadata(&canon).ok()?.len();
@@ -2477,7 +3408,7 @@ fn hash_pythonpath(
                     }
                 } else if canon.is_dir() {
                     write_lp(hasher, b"pp:external_dir");
-                    hash_external_code_dir(hasher, &canon, &normalizer, walk_budget)?;
+                    hash_external_code_dir(hasher, &canon, &normalizer, walk_budget, cache_ctx)?;
                 } else if canon.is_file() {
                     let len = fs::metadata(&canon).ok()?.len();
                     if len > MAX_PYTHONPATH_ARCHIVE_BYTES {
@@ -2499,37 +3430,39 @@ fn hash_external_code_dir(
     root: &Path,
     normalizer: &PortableNormalizer,
     walk_budget: &mut usize,
+    cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     let mut files: Vec<PendingContentHash> = Vec::new();
     let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
     let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    let mut stack: Vec<(PathBuf, String, Option<PathBuf>)> =
+        vec![(root.to_path_buf(), String::new(), None)];
 
-    while let Some((dir, rel_prefix)) = stack.pop() {
-        let canon_dir = clean_canonical_path(fs::canonicalize(&dir).ok()?);
+    while let Some((dir, rel_prefix, known_canon)) = stack.pop() {
+        let canon_dir = match known_canon {
+            Some(c) => c,
+            None => clean_canonical_path(fs::canonicalize(&dir).ok()?),
+        };
         if let Some(first_rel) = visited_dirs.get(&canon_dir) {
             if !rel_prefix.is_empty() {
                 dir_records.push((rel_prefix, Some(first_rel.clone())));
             }
             continue;
         }
-        visited_dirs.insert(canon_dir, rel_prefix.clone());
+        visited_dirs.insert(canon_dir.clone(), rel_prefix.clone());
         if !rel_prefix.is_empty() {
             dir_records.push((rel_prefix.clone(), None));
         }
 
-        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        let mut children: Vec<(String, fs::DirEntry)> = Vec::new();
         for entry_res in fs::read_dir(&dir).ok()? {
             let entry = entry_res.ok()?;
-            children.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            ));
+            children.push((entry.file_name().to_string_lossy().into_owned(), entry));
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
-        for (name, path) in children {
+        let mut child_dirs: Vec<(PathBuf, String, Option<PathBuf>)> = Vec::new();
+        for (name, entry) in children {
             if name.starts_with('.')
                 || matches!(name.as_str(), "__pycache__" | "node_modules" | "htmlcov")
             {
@@ -2540,7 +3473,12 @@ fn hash_external_code_dir(
             } else {
                 format!("{rel_prefix}/{name}")
             };
-            let meta = fs::metadata(&path).ok()?;
+            let path = entry.path();
+            let DirEntryMetaResult::Ready(meta, is_symlink) =
+                read_dir_entry_meta(&entry, &path, false)?
+            else {
+                return None;
+            };
             if meta.is_dir() {
                 if path.join("pyvenv.cfg").is_file() {
                     continue;
@@ -2551,7 +3489,12 @@ fn hash_external_code_dir(
                 {
                     continue;
                 }
-                child_dirs.push((path, rel));
+                let next_canon = if is_symlink {
+                    None
+                } else {
+                    Some(canon_dir.join(entry.file_name()))
+                };
+                child_dirs.push((path, rel, next_canon));
             } else if meta.is_file() {
                 let lower = name.to_ascii_lowercase();
                 if lower.ends_with(".py")
@@ -2574,6 +3517,7 @@ fn hash_external_code_dir(
                         rel,
                         path,
                         normalize_text,
+                        stat: file_stat_from_metadata(&meta),
                     });
                 }
             }
@@ -2598,7 +3542,7 @@ fn hash_external_code_dir(
     }
 
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    let digests = hash_files_parallel(&files, normalizer)?;
+    let digests = hash_files_parallel_cached(&files, normalizer, cache_ctx, "ext", root)?;
     write_u64(hasher, files.len() as u64);
     for (item, (len, digest)) in files.iter().zip(digests) {
         write_lp(hasher, item.rel.as_bytes());
@@ -2733,6 +3677,796 @@ fn write_kv(hasher: &mut blake3::Hasher, key: &[u8], val: &[u8]) {
 
 fn write_u64(hasher: &mut blake3::Hasher, val: u64) {
     hasher.update(&val.to_le_bytes());
+}
+
+enum DirEntryMetaResult {
+    Ready(fs::Metadata, bool),
+    BrokenSymlink(PathBuf),
+}
+
+fn read_dir_entry_meta(
+    entry: &fs::DirEntry,
+    path: &Path,
+    allow_broken_symlink: bool,
+) -> Option<DirEntryMetaResult> {
+    let ft = entry.file_type().ok()?;
+    let mut is_symlink = ft.is_symlink();
+    if !is_symlink {
+        let entry_meta = entry.metadata().ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (entry_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                is_symlink = true;
+            }
+        }
+        if !is_symlink {
+            return Some(DirEntryMetaResult::Ready(entry_meta, false));
+        }
+    }
+
+    match fs::metadata(path) {
+        Ok(m) => Some(DirEntryMetaResult::Ready(m, true)),
+        Err(e) if allow_broken_symlink && e.kind() == ErrorKind::NotFound => {
+            let sym_meta = fs::symlink_metadata(path).ok()?;
+            if sym_meta.file_type().is_symlink() {
+                let target = fs::read_link(path).ok()?;
+                return Some(DirEntryMetaResult::BrokenSymlink(target));
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStat {
+    size: u64,
+    mtime_ns: i128,
+    extra_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatCacheEntry {
+    file_size: u64,
+    mtime_ns: i128,
+    extra_id: u64,
+    normalizer_tag: u64,
+    digest_len: u64,
+    digest: [u8; 32],
+}
+
+struct MemStatCacheSlot {
+    disk_len: u64,
+    disk_mtime_ns: i128,
+    entries: Arc<HashMap<String, StatCacheEntry>>,
+}
+
+static MEM_STAT_CACHE: OnceLock<Mutex<HashMap<PathBuf, MemStatCacheSlot>>> = OnceLock::new();
+
+struct StatCacheContext<'a> {
+    cache_dir: Option<&'a Path>,
+    now_ns: i128,
+}
+
+impl<'a> StatCacheContext<'a> {
+    fn new(cache_dir: Option<&'a Path>) -> Self {
+        Self {
+            cache_dir,
+            now_ns: current_time_ns(),
+        }
+    }
+
+    fn cache_file_for(&self, kind: &str, root: &Path) -> Option<PathBuf> {
+        let dir = self.cache_dir?;
+        let mut h = blake3::Hasher::new();
+        write_lp(&mut h, b"pyrn.env-fp.stat-cache-key.v1");
+        write_lp(&mut h, kind.as_bytes());
+        let cleaned = clean_canonical_path(root.to_path_buf());
+        let key_str = cleaned.to_string_lossy();
+        if cfg!(windows) {
+            write_lp(&mut h, key_str.to_ascii_lowercase().as_bytes());
+        } else {
+            write_lp(&mut h, key_str.as_bytes());
+        }
+        let hex = h.finalize().to_hex();
+        Some(dir.join(format!("stat_{kind}_{}.bin", &hex.as_str()[..24])))
+    }
+}
+
+fn default_env_fp_cache_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("PYRN_ENV_FP_CACHE_DIR")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    clean_canonical_path(std::env::temp_dir())
+        .join("pyrn-cache")
+        .join("env-fp-v1")
+}
+
+fn system_time_to_ns(t: SystemTime) -> i128 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
+fn current_time_ns() -> i128 {
+    system_time_to_ns(SystemTime::now())
+}
+
+fn is_mtime_cacheable(mtime_ns: i128, now_ns: i128) -> bool {
+    mtime_ns <= now_ns && now_ns.saturating_sub(mtime_ns) >= MTIME_RECENCY_GUARD_NS
+}
+
+fn file_stat_from_metadata(meta: &fs::Metadata) -> Option<FileStat> {
+    let modified = meta.modified().ok()?;
+    let mtime_ns = system_time_to_ns(modified);
+    #[cfg(windows)]
+    let extra_id = {
+        use std::os::windows::fs::MetadataExt;
+        meta.creation_time()
+    };
+    #[cfg(unix)]
+    let extra_id = {
+        use std::os::unix::fs::MetadataExt;
+        let ino = meta.ino();
+        let ctime = (meta.ctime() as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(meta.ctime_nsec() as u64);
+        ino ^ ctime.rotate_left(17)
+    };
+    #[cfg(not(any(windows, unix)))]
+    let extra_id = 0u64;
+    Some(FileStat {
+        size: meta.len(),
+        mtime_ns,
+        extra_id,
+    })
+}
+
+fn load_stat_cache(cache_file: &Path) -> Arc<HashMap<String, StatCacheEntry>> {
+    let Ok(meta) = fs::metadata(cache_file) else {
+        return Arc::new(HashMap::new());
+    };
+    if !meta.is_file() {
+        return Arc::new(HashMap::new());
+    }
+    let disk_len = meta.len();
+    let disk_mtime_ns = meta.modified().map(system_time_to_ns).unwrap_or(0);
+
+    let mem = MEM_STAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = mem.lock()
+        && let Some(slot) = guard.get(cache_file)
+        && slot.disk_len == disk_len
+        && slot.disk_mtime_ns == disk_mtime_ns
+    {
+        return Arc::clone(&slot.entries);
+    }
+
+    let Ok(bytes) = fs::read(cache_file) else {
+        return Arc::new(HashMap::new());
+    };
+    let Some(parsed) = parse_stat_cache_bytes(&bytes) else {
+        return Arc::new(HashMap::new());
+    };
+    let entries = Arc::new(parsed);
+
+    if let Ok(mut guard) = mem.lock() {
+        if guard.len() >= MAX_MEM_STAT_CACHE_ROOTS && !guard.contains_key(cache_file) {
+            guard.clear();
+        }
+        guard.insert(
+            cache_file.to_path_buf(),
+            MemStatCacheSlot {
+                disk_len,
+                disk_mtime_ns,
+                entries: Arc::clone(&entries),
+            },
+        );
+    }
+    entries
+}
+
+fn parse_stat_cache_bytes(bytes: &[u8]) -> Option<HashMap<String, StatCacheEntry>> {
+    // Header (8 magic + 4 count) + trailer (32 BLAKE3 digest).
+    if bytes.len() < 8 + 4 + 32 {
+        return None;
+    }
+    let payload_len = bytes.len() - 32;
+    let payload = &bytes[..payload_len];
+    let trailer = &bytes[payload_len..];
+    if &payload[..8] != ENV_FP_STAT_CACHE_MAGIC {
+        return None;
+    }
+    let expected_hash = blake3::hash(payload);
+    if expected_hash.as_bytes() != trailer {
+        return None;
+    }
+
+    let count = u32::from_le_bytes(payload[8..12].try_into().ok()?) as usize;
+    if count > MAX_STAT_CACHE_ENTRIES {
+        return None;
+    }
+
+    let mut map = HashMap::with_capacity(count);
+    let mut off = 12usize;
+    for _ in 0..count {
+        if off + 4 > payload_len {
+            return None;
+        }
+        let path_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+        off += 4;
+        if off + path_len + 80 > payload_len {
+            return None;
+        }
+        let rel = std::str::from_utf8(&payload[off..off + path_len])
+            .ok()?
+            .to_owned();
+        off += path_len;
+        let file_size = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
+        off += 8;
+        let mtime_ns = i128::from_le_bytes(payload[off..off + 16].try_into().ok()?);
+        off += 16;
+        let extra_id = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
+        off += 8;
+        let normalizer_tag = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
+        off += 8;
+        let digest_len = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
+        off += 8;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&payload[off..off + 32]);
+        off += 32;
+
+        map.insert(
+            rel,
+            StatCacheEntry {
+                file_size,
+                mtime_ns,
+                extra_id,
+                normalizer_tag,
+                digest_len,
+                digest,
+            },
+        );
+    }
+
+    if off != payload_len {
+        return None;
+    }
+    Some(map)
+}
+
+fn serialize_stat_cache_bytes(entries: &HashMap<String, StatCacheEntry>) -> Option<Vec<u8>> {
+    let count = u32::try_from(entries.len()).ok()?;
+    let mut sorted: Vec<(&String, &StatCacheEntry)> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+
+    let est_size = 12 + 32 + sorted.iter().map(|(k, _)| 84 + k.len()).sum::<usize>();
+    let mut buf = Vec::with_capacity(est_size);
+    buf.extend_from_slice(ENV_FP_STAT_CACHE_MAGIC);
+    buf.extend_from_slice(&count.to_le_bytes());
+
+    for (rel, entry) in sorted {
+        let rel_bytes = rel.as_bytes();
+        let rel_len = u32::try_from(rel_bytes.len()).ok()?;
+        buf.extend_from_slice(&rel_len.to_le_bytes());
+        buf.extend_from_slice(rel_bytes);
+        buf.extend_from_slice(&entry.file_size.to_le_bytes());
+        buf.extend_from_slice(&entry.mtime_ns.to_le_bytes());
+        buf.extend_from_slice(&entry.extra_id.to_le_bytes());
+        buf.extend_from_slice(&entry.normalizer_tag.to_le_bytes());
+        buf.extend_from_slice(&entry.digest_len.to_le_bytes());
+        buf.extend_from_slice(&entry.digest);
+    }
+
+    let trailer = blake3::hash(&buf);
+    buf.extend_from_slice(trailer.as_bytes());
+    Some(buf)
+}
+
+fn save_stat_cache_atomic(cache_file: &Path, entries: HashMap<String, StatCacheEntry>) {
+    let Some(bytes) = serialize_stat_cache_bytes(&entries) else {
+        return;
+    };
+    if !write_file_atomic(cache_file, &bytes) {
+        return;
+    }
+    if let Ok(meta) = fs::metadata(cache_file) {
+        let disk_len = meta.len();
+        let disk_mtime_ns = meta.modified().map(system_time_to_ns).unwrap_or(0);
+        let mem = MEM_STAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = mem.lock() {
+            if guard.len() >= MAX_MEM_STAT_CACHE_ROOTS && !guard.contains_key(cache_file) {
+                guard.clear();
+            }
+            guard.insert(
+                cache_file.to_path_buf(),
+                MemStatCacheSlot {
+                    disk_len,
+                    disk_mtime_ns,
+                    entries: Arc::new(entries),
+                },
+            );
+        }
+    }
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> bool {
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let mut rnd = [0u8; 4];
+    let _ = getrandom::fill(&mut rnd);
+    let rand_hex = format!("{:02x}{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2], rnd[3]);
+    let base_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cache".to_owned());
+    let tmp_path = parent.join(format!("{base_name}.tmp.{}.{rand_hex}", std::process::id()));
+    if fs::write(&tmp_path, bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    if fs::rename(&tmp_path, target).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+/// Detect Windows Store App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`) 0-byte reparse stubs
+/// which exist under `WindowsApps` but fail `File::open` with `ERROR_CANT_ACCESS_FILE` (1920).
+fn is_windows_app_exec_alias(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const ERROR_CANT_ACCESS_FILE: i32 = 1920;
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        let Ok(sym) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if sym.len() != 0 || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return false;
+        }
+        match File::open(path) {
+            Err(e) => matches!(
+                e.raw_os_error(),
+                Some(ERROR_CANT_ACCESS_FILE | ERROR_CANT_RESOLVE_FILENAME)
+            ),
+            Ok(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn dir_has_windows_app_exec_alias(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        for name in ["python.exe", "python3.exe"] {
+            if is_windows_app_exec_alias(&dir.join(name)) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn has_any_static_stdlib(
+    venv_root: Option<&Path>,
+    pyvenv_cfg: Option<&PyvenvCfg>,
+    static_base_prefixes: &[PathBuf],
+    py_ver: Option<PythonVersion>,
+) -> bool {
+    let mut prefixes = static_base_prefixes.to_vec();
+    if pyvenv_cfg.is_some()
+        && let Some(vroot) = venv_root
+    {
+        prefixes.retain(|p| p != vroot);
+    }
+    let mut dirs = Vec::new();
+    let mut seen_dirs = BTreeSet::new();
+    let mut zips = Vec::new();
+    let mut seen_zips = BTreeSet::new();
+    for prefix in &prefixes {
+        if discover_stdlib_targets_under_prefix(
+            prefix,
+            py_ver,
+            &mut dirs,
+            &mut seen_dirs,
+            &mut zips,
+            &mut seen_zips,
+        )
+        .is_none()
+        {
+            return false;
+        }
+    }
+    !dirs.is_empty() || !zips.is_empty()
+}
+
+fn merge_base_prefixes(
+    static_prefixes: &[PathBuf],
+    probed: Option<&ProbedInterpreterLayout>,
+) -> Vec<PathBuf> {
+    let mut out = static_prefixes.to_vec();
+    let mut seen: BTreeSet<PathBuf> = out.iter().cloned().collect();
+    if let Some(layout) = probed {
+        for cand in layout
+            .base_prefix
+            .iter()
+            .chain(layout.base_exec_prefix.iter())
+        {
+            let norm = fs::canonicalize(cand)
+                .map(clean_canonical_path)
+                .unwrap_or_else(|_| cand.clone());
+            if norm.is_dir() && seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ProbedInterpreterLayout {
+    base_prefix: Option<PathBuf>,
+    base_exec_prefix: Option<PathBuf>,
+    os_dir: Option<PathBuf>,
+    base_executable: Option<PathBuf>,
+    user_site: Option<PathBuf>,
+    version_major: Option<u32>,
+    version_minor: Option<u32>,
+    free_threaded: bool,
+    stdlib_module_count: usize,
+}
+
+impl ProbedInterpreterLayout {
+    fn python_version(&self) -> Option<PythonVersion> {
+        Some(PythonVersion {
+            major: self.version_major?,
+            minor: self.version_minor?,
+            free_threaded: self.free_threaded,
+        })
+    }
+
+    fn is_still_valid_on_disk(&self, venv_root: Option<&Path>) -> bool {
+        if self
+            .python_version()
+            .is_some_and(|v| (v.major, v.minor) >= (3, 10))
+            && self.stdlib_module_count == 0
+        {
+            return false;
+        }
+        let mut any_usable_dir = false;
+        for dir in [&self.base_prefix, &self.base_exec_prefix, &self.os_dir]
+            .into_iter()
+            .flatten()
+        {
+            if !dir.is_dir() {
+                return false;
+            }
+            if venv_root.is_none_or(|vr| dir != vr) {
+                any_usable_dir = true;
+            }
+        }
+        if let Some(ref be) = self.base_executable
+            && !be.is_file()
+        {
+            return false;
+        }
+        any_usable_dir
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+struct ProbeCacheIdentity {
+    schema_version: u32,
+    exe_path: String,
+    exe_size: u64,
+    exe_mtime_ns: i128,
+    pyvenv_cfg_hash: Option<String>,
+    home_alias_path: Option<String>,
+    home_alias_size: Option<u64>,
+    home_alias_mtime_ns: Option<i128>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ProbeCacheRecord {
+    identity: ProbeCacheIdentity,
+    layout: ProbedInterpreterLayout,
+}
+
+static MEM_PROBE_CACHE: OnceLock<Mutex<HashMap<ProbeCacheIdentity, ProbedInterpreterLayout>>> =
+    OnceLock::new();
+
+const INTERPRETER_PROBE_SNIPPET: &str = concat!(
+    "import os, site, sys\n",
+    "os_file = getattr(os, '__file__', None) or ''\n",
+    "if not os_file or not os.path.isfile(os_file):\n",
+    "    for d in sys.path:\n",
+    "        cand = os.path.join(d, 'os.py')\n",
+    "        if d and os.path.isfile(cand):\n",
+    "            os_file = cand\n",
+    "            break\n",
+    "try:\n",
+    "    user_site = site.getusersitepackages() or ''\n",
+    "except Exception:\n",
+    "    user_site = ''\n",
+    "print('BP=' + (sys.base_prefix or ''))\n",
+    "print('BEP=' + (sys.base_exec_prefix or ''))\n",
+    "print('BEXE=' + (getattr(sys, '_base_executable', None) or ''))\n",
+    "print('OS=' + os_file)\n",
+    "print('USERSITE=' + str(user_site))\n",
+    "print('VER=' + f'{sys.version_info[0]}.{sys.version_info[1]}')\n",
+    "print('ABI=' + (getattr(sys, 'abiflags', None) or ''))\n",
+    "print('STDLIB_N=' + str(len(getattr(sys, 'stdlib_module_names', ()))))\n",
+);
+
+fn build_probe_cache_identity(
+    exe_path: &Path,
+    pyvenv_cfg: Option<&PyvenvCfg>,
+    pyvenv_cfg_hash: Option<&[u8; 32]>,
+) -> Option<ProbeCacheIdentity> {
+    let exe_sym = fs::symlink_metadata(exe_path).ok()?;
+    let exe_mtime_ns = exe_sym.modified().map(system_time_to_ns).ok()?;
+    let exe_str = {
+        let raw = clean_canonical_path(exe_path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        if cfg!(windows) {
+            raw.to_ascii_lowercase()
+        } else {
+            raw
+        }
+    };
+
+    let (home_alias_path, home_alias_size, home_alias_mtime_ns) =
+        if let Some(home) = pyvenv_cfg.and_then(|c| c.home.as_deref()) {
+            let mut found = (None, None, None);
+            for cand_name in ["python.exe", "python3.exe", "python3", "python"] {
+                let cand = home.join(cand_name);
+                if let Ok(sym) = fs::symlink_metadata(&cand)
+                    && let Ok(mt) = sym.modified().map(system_time_to_ns)
+                {
+                    let p_str = cand.to_string_lossy().into_owned();
+                    found = (
+                        Some(if cfg!(windows) {
+                            p_str.to_ascii_lowercase()
+                        } else {
+                            p_str
+                        }),
+                        Some(sym.len()),
+                        Some(mt),
+                    );
+                    break;
+                }
+            }
+            found
+        } else {
+            (None, None, None)
+        };
+
+    let cfg_hash_hex = pyvenv_cfg_hash.map(|b| {
+        let mut s = String::with_capacity(64);
+        for byte in b {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{byte:02x}");
+        }
+        s
+    });
+
+    Some(ProbeCacheIdentity {
+        schema_version: PROBE_CACHE_SCHEMA_VERSION,
+        exe_path: exe_str,
+        exe_size: exe_sym.len(),
+        exe_mtime_ns,
+        pyvenv_cfg_hash: cfg_hash_hex,
+        home_alias_path,
+        home_alias_size,
+        home_alias_mtime_ns,
+    })
+}
+
+fn probe_cache_file_path(cache_dir: &Path, identity: &ProbeCacheIdentity) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    write_lp(&mut h, b"pyrn.env-fp.probe-cache-key.v1");
+    write_lp(&mut h, identity.exe_path.as_bytes());
+    if let Some(ref ch) = identity.pyvenv_cfg_hash {
+        write_lp(&mut h, ch.as_bytes());
+    }
+    let hex = h.finalize().to_hex();
+    cache_dir.join(format!("probe_{}.json", &hex.as_str()[..24]))
+}
+
+fn probe_interpreter_layout_cached(
+    exe_path: &Path,
+    venv_root: Option<&Path>,
+    pyvenv_cfg: Option<&PyvenvCfg>,
+    pyvenv_cfg_hash: Option<&[u8; 32]>,
+    stat_cache_dir: Option<&Path>,
+) -> Option<ProbedInterpreterLayout> {
+    let identity_opt = stat_cache_dir
+        .and_then(|_| build_probe_cache_identity(exe_path, pyvenv_cfg, pyvenv_cfg_hash));
+
+    if let Some(ref identity) = identity_opt {
+        let mem = MEM_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = mem.lock()
+            && let Some(cached) = guard.get(identity)
+            && cached.is_still_valid_on_disk(venv_root)
+        {
+            return Some(cached.clone());
+        }
+
+        if let Some(cache_dir) = stat_cache_dir {
+            let cache_file = probe_cache_file_path(cache_dir, identity);
+            if let Ok(raw) = fs::read_to_string(&cache_file)
+                && let Ok(record) = serde_json::from_str::<ProbeCacheRecord>(&raw)
+                && record.identity == *identity
+                && record.layout.is_still_valid_on_disk(venv_root)
+            {
+                if let Ok(mut guard) = mem.lock() {
+                    if guard.len() >= MAX_MEM_PROBE_CACHE_ENTRIES && !guard.contains_key(identity) {
+                        guard.clear();
+                    }
+                    guard.insert(identity.clone(), record.layout.clone());
+                }
+                return Some(record.layout);
+            }
+        }
+    }
+
+    let layout = run_isolated_interpreter_probe(exe_path)?;
+    if !layout.is_still_valid_on_disk(venv_root) {
+        return None;
+    }
+
+    if let (Some(cache_dir), Some(identity)) = (stat_cache_dir, identity_opt) {
+        let record = ProbeCacheRecord {
+            identity: identity.clone(),
+            layout: layout.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&record) {
+            let cache_file = probe_cache_file_path(cache_dir, &identity);
+            let _ = write_file_atomic(&cache_file, &bytes);
+        }
+        let mem = MEM_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = mem.lock() {
+            if guard.len() >= MAX_MEM_PROBE_CACHE_ENTRIES && !guard.contains_key(&identity) {
+                guard.clear();
+            }
+            guard.insert(identity, layout.clone());
+        }
+    }
+
+    Some(layout)
+}
+
+fn run_isolated_interpreter_probe(exe_path: &Path) -> Option<ProbedInterpreterLayout> {
+    let output = Command::new(exe_path)
+        .args(["-I", "-S", "-c", INTERPRETER_PROBE_SNIPPET])
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONPATH")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    parse_probe_output(stdout)
+}
+
+fn parse_probe_output(stdout: &str) -> Option<ProbedInterpreterLayout> {
+    let mut bp_raw: Option<String> = None;
+    let mut bep_raw: Option<String> = None;
+    let mut bexe_raw: Option<String> = None;
+    let mut os_raw: Option<String> = None;
+    let mut user_site_raw: Option<String> = None;
+    let mut ver_raw: Option<String> = None;
+    let mut abi_raw: Option<String> = None;
+    let mut stdlib_module_count: usize = 0;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(v) = trimmed.strip_prefix("BP=") {
+            if !v.is_empty() {
+                bp_raw = Some(v.to_owned());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("BEP=") {
+            if !v.is_empty() {
+                bep_raw = Some(v.to_owned());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("BEXE=") {
+            if !v.is_empty() {
+                bexe_raw = Some(v.to_owned());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("OS=") {
+            if !v.is_empty() {
+                os_raw = Some(v.to_owned());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("USERSITE=") {
+            if !v.is_empty() {
+                user_site_raw = Some(v.to_owned());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("VER=") {
+            if !v.is_empty() {
+                ver_raw = Some(v.to_owned());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("ABI=") {
+            abi_raw = Some(v.to_owned());
+        } else if let Some(v) = trimmed.strip_prefix("STDLIB_N=")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            stdlib_module_count = n;
+        }
+    }
+
+    let canon_existing_dir = |raw: Option<String>| -> Option<PathBuf> {
+        let p = PathBuf::from(raw?);
+        if !p.is_dir() {
+            return None;
+        }
+        fs::canonicalize(&p).map(clean_canonical_path).ok()
+    };
+
+    let base_prefix = canon_existing_dir(bp_raw);
+    let base_exec_prefix = canon_existing_dir(bep_raw);
+    let os_dir = os_raw.and_then(|raw| {
+        let p = PathBuf::from(raw);
+        let parent = p.parent()?;
+        if !parent.is_dir() {
+            return None;
+        }
+        fs::canonicalize(parent).map(clean_canonical_path).ok()
+    });
+    let base_executable = bexe_raw.and_then(|raw| {
+        let p = PathBuf::from(raw);
+        if is_windows_app_exec_alias(&p) || !p.is_file() {
+            return None;
+        }
+        fs::canonicalize(&p).map(clean_canonical_path).ok()
+    });
+    let user_site = user_site_raw.map(PathBuf::from);
+
+    let parsed_ver = ver_raw.as_deref().and_then(parse_version_numbers);
+    let free_threaded = parsed_ver.is_some_and(|v| v.free_threaded)
+        || abi_raw.as_deref().is_some_and(|a| a.contains('t'));
+
+    if base_prefix.is_none() && base_exec_prefix.is_none() && os_dir.is_none() {
+        return None;
+    }
+
+    Some(ProbedInterpreterLayout {
+        base_prefix,
+        base_exec_prefix,
+        os_dir,
+        base_executable,
+        user_site,
+        version_major: parsed_ver.map(|v| v.major),
+        version_minor: parsed_ver.map(|v| v.minor),
+        free_threaded,
+        stdlib_module_count,
+    })
 }
 
 #[cfg(test)]
