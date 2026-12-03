@@ -9,8 +9,8 @@
 //! - Optional live NDJSON event streaming
 
 use crate::discovery::{
-    DiscoveredFile, compute_migrations_hash, discover_test_files_with_targets,
-    merge_explicit_allowlists, normalize_ignore_entries,
+    DiscoveredFile, DiscoveryOptions, compute_migrations_hash,
+    discover_test_files_with_options_and_env, merge_explicit_allowlists, normalize_ignore_entries,
 };
 use crate::isolation::{
     CacheLayout, CoverageReportKind, WorkerSandbox, clean_canonical_path, generate_auth_token,
@@ -864,11 +864,20 @@ pub async fn execute_cold_run_with_exclusions(
     let mut pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
     let norm_ignores = normalize_ignore_entries(&cfg.project_root, &cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &cfg.ignore_globs);
-    let (discovered_files, resolved_targets) = discover_test_files_with_targets(
+    let env_addopts = crate::env_fp::env_get(&cfg.env_overrides, "PYTEST_ADDOPTS")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("PYTEST_ADDOPTS").ok());
+    let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
         &cfg.project_root,
         &cfg.targets,
         cfg.markers.as_deref(),
         &pyrn_cfg,
+        &DiscoveryOptions {
+            config_file: cfg.config_file.as_deref(),
+            extra_pytest_args: &cfg.extra_pytest_args,
+            doctest_modules: false,
+        },
+        env_addopts.as_deref(),
     )?;
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(
@@ -1084,11 +1093,12 @@ pub async fn execute_cold_run_with_exclusions(
             .unwrap_or_default(),
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
-        extra_pytest_args: crate::discovery::effective_worker_pytest_args(
+        extra_pytest_args: crate::discovery::effective_worker_pytest_args_with_env(
             &cfg.project_root,
             &pyrn_cfg,
             cfg.config_file.as_deref(),
             &cfg.extra_pytest_args,
+            env_addopts.as_deref(),
         ),
         env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,
