@@ -583,13 +583,13 @@ pub struct DiscoveryOptions<'a> {
 }
 
 #[derive(Clone, Debug)]
-struct EffectiveDiscoveryConfig {
-    config: PyrnConfig,
-    doctest_modules: bool,
-    explicit_testpaths: bool,
+pub(crate) struct EffectiveDiscoveryConfig {
+    pub(crate) config: PyrnConfig,
+    pub(crate) doctest_modules: bool,
+    pub(crate) explicit_testpaths: bool,
 }
 
-fn is_conftest_rel(rel: &str) -> bool {
+pub(crate) fn is_conftest_rel(rel: &str) -> bool {
     rel == "conftest.py" || rel.ends_with("/conftest.py")
 }
 
@@ -1221,6 +1221,56 @@ fn resolve_effective_discovery_config_with_env(
     }
 }
 
+pub(crate) fn resolve_effective_discovery_for_root(
+    project_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+) -> EffectiveDiscoveryConfig {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    resolve_effective_discovery_config_with_env(
+        &root_canon,
+        base,
+        &DiscoveryOptions {
+            config_file,
+            extra_pytest_args,
+            doctest_modules: false,
+        },
+        env_addopts,
+    )
+}
+
+pub(crate) fn resolve_effective_discovery_targets(
+    root_canon: &Path,
+    resolved: &ResolvedTargets,
+    effective: &EffectiveDiscoveryConfig,
+) -> Vec<String> {
+    let cfg = &effective.config;
+    if resolved.is_empty() {
+        if cfg.testpaths.is_empty() {
+            vec![".".to_owned()]
+        } else if effective.doctest_modules && !effective.explicit_testpaths {
+            // `--doctest-modules` without explicit `testpaths` searches the whole repo root so
+            // source packages (e.g. `src/`) are discovered alongside `tests/`.
+            vec![".".to_owned()]
+        } else if !effective.explicit_testpaths
+            && cfg.testpaths.len() == 1
+            && cfg.testpaths[0] == "tests"
+            && !root_canon.join("tests").exists()
+        {
+            // Default `["tests"]` falls back to repo root `.` when no `tests/` directory exists.
+            vec![".".to_owned()]
+        } else {
+            cfg.testpaths.clone()
+        }
+    } else {
+        resolved.file_targets.clone()
+    }
+}
+
 /// Apply `-c <config>`, `-o <key=val>`, `--doctest-modules`, and pytest 9 native TOML fallbacks
 /// on top of `base`, returning `(effective_config, doctest_modules_enabled)`.
 #[must_use]
@@ -1813,26 +1863,7 @@ pub fn discover_test_files_with_options(
     let gitignore = GitIgnoreMatcher::for_repo(&root_canon);
 
     let mut seen = BTreeMap::<String, PathBuf>::new();
-    let effective_targets: Vec<String> = if resolved.is_empty() {
-        if cfg.testpaths.is_empty() {
-            vec![".".to_owned()]
-        } else if doctest_modules && !effective.explicit_testpaths {
-            // `--doctest-modules` without explicit `testpaths` searches the whole repo root so
-            // source packages (e.g. `src/`) are discovered alongside `tests/`.
-            vec![".".to_owned()]
-        } else if !effective.explicit_testpaths
-            && cfg.testpaths.len() == 1
-            && cfg.testpaths[0] == "tests"
-            && !root_canon.join("tests").exists()
-        {
-            // Default `["tests"]` falls back to repo root `.` when no `tests/` directory exists.
-            vec![".".to_owned()]
-        } else {
-            cfg.testpaths.clone()
-        }
-    } else {
-        resolved.file_targets.clone()
-    };
+    let effective_targets = resolve_effective_discovery_targets(&root_canon, &resolved, &effective);
 
     for raw in &effective_targets {
         let p = PathBuf::from(raw);

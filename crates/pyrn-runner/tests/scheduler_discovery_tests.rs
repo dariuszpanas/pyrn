@@ -16,6 +16,7 @@ use pyrn_runner::resources::{
 };
 use pyrn_runner::scheduler::{AffinityWorkQueue, TimingHistory, WorkUnit, recommend_worker_count};
 use pyrn_runner::supervisor::{RunConfig, execute_cold_run};
+use pyrn_runner::{UnifiedRunOptions, execute_unified_run};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -1463,4 +1464,254 @@ fn empty_override_ini_clears_testpaths_and_norecursedirs_to_match_pytest() {
             "tests/test_inside.py",
         ]
     );
+}
+
+#[tokio::test]
+async fn cached_unified_run_discovers_and_executes_config_addopts_doctest_modules() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tempfile::tempdir().expect("cache_dir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = \"--doctest-modules\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/calc.py"),
+        "def add(a, b):\n    \"\"\"\n    >>> add(2, 3)\n    5\n    \"\"\"\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_dummy.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py,
+            workers: Some(1),
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // Run 1: both `src/calc.py` doctest and `tests/test_dummy.py` must be discovered & executed.
+    let run1 = execute_unified_run(&opts).await.expect("cached run 1");
+    assert_eq!(
+        run1.report.exit_code, 0,
+        "expected exit 0 on cached run 1: {:?}",
+        run1.report
+    );
+    assert_eq!(
+        run1.report.passed, 2,
+        "expected 1 doctest + 1 unit test executed on cached run 1: {:?}",
+        run1.report
+    );
+    assert_eq!(run1.report.failed, 0);
+
+    // Run 2: static unit test hits CAS while `src/calc.py` doctest still runs & passes.
+    let run2 = execute_unified_run(&opts).await.expect("cached run 2");
+    assert_eq!(
+        run2.report.exit_code, 0,
+        "expected exit 0 on cached run 2: {:?}",
+        run2.report
+    );
+    assert_eq!(
+        run2.report.tests_cached, 1,
+        "expected tests/test_dummy.py cached on run 2: {:?}",
+        run2.report
+    );
+    assert_eq!(
+        run2.report.passed, 1,
+        "expected src/calc.py doctest still executed on run 2: {:?}",
+        run2.report
+    );
+    assert_eq!(run2.report.failed, 0);
+
+    // Run 3: breaking the doctest in `src/calc.py` must fail even with `--cache` enabled.
+    fs::write(
+        root.join("src/calc.py"),
+        "def add(a, b):\n    \"\"\"\n    >>> add(2, 2)\n    999\n    \"\"\"\n    return a + b\n",
+    )
+    .unwrap();
+    let run3 = execute_unified_run(&opts).await.expect("cached run 3");
+    assert_eq!(
+        run3.report.exit_code, 1,
+        "failing doctest must fail under --cache: {:?}",
+        run3.report
+    );
+    assert_eq!(run3.report.tests_cached, 1);
+    assert_eq!(run3.report.failed, 1);
+}
+
+#[tokio::test]
+async fn cached_unified_run_honors_override_ini_testpaths_custom_config_and_pytest_toml() {
+    let py = test_python();
+
+    // 1. `-o testpaths=` under `--cache` clears `pytest.ini` `testpaths = tests` while keeping
+    //    `norecursedirs = skip_dir`, discovering root-level and `tests/` suites and caching both.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("cache_dir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("tests/skip_dir")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\ntestpaths = tests\nnorecursedirs = skip_dir\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("test_root_level.py"),
+            "def test_root():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inside.py"),
+            "def test_in():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/skip_dir/test_skipped.py"),
+            "def test_skip():\n    assert False\n",
+        )
+        .unwrap();
+
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py.clone(),
+                workers: Some(1),
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                extra_pytest_args: vec!["-o".to_owned(), "testpaths=".to_owned()],
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+
+        let run1 = execute_unified_run(&opts).await.expect("override run 1");
+        assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report);
+        assert_eq!(
+            run1.report.passed, 2,
+            "expected root + tests/ specs to run (excluding skip_dir): {:?}",
+            run1.report
+        );
+        assert_eq!(run1.report.failed, 0);
+
+        let run2 = execute_unified_run(&opts).await.expect("override run 2");
+        assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report);
+        assert_eq!(
+            run2.report.tests_cached, 2,
+            "expected both root and tests/ specs cached on run 2: {:?}",
+            run2.report
+        );
+        assert_eq!(run2.report.passed, 0);
+    }
+
+    // 2. `-c custom.ini` under `--cache` must select only `custom.ini`'s suite (even when
+    //    `custom.ini` uses default `testpaths = tests` while root `pytest.ini` points elsewhere).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("cache_dir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("other_tests")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\ntestpaths = other_tests\npython_files = check_*.py\n",
+        )
+        .unwrap();
+        fs::write(root.join("custom.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+        fs::write(
+            root.join("other_tests/check_other.py"),
+            "def test_other():\n    assert False\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_custom.py"),
+            "def test_custom():\n    assert True\n",
+        )
+        .unwrap();
+
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py.clone(),
+                workers: Some(1),
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                config_file: Some(root.join("custom.ini")),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+
+        let run1 = execute_unified_run(&opts).await.expect("custom.ini run 1");
+        assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report);
+        assert_eq!(
+            run1.report.passed, 1,
+            "expected only tests/test_custom.py to execute under -c custom.ini: {:?}",
+            run1.report
+        );
+        assert_eq!(run1.report.failed, 0);
+
+        let run2 = execute_unified_run(&opts).await.expect("custom.ini run 2");
+        assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report);
+        assert_eq!(
+            run2.report.tests_cached, 1,
+            "expected tests/test_custom.py cached on run 2 under -c custom.ini: {:?}",
+            run2.report
+        );
+        assert_eq!(run2.report.passed, 0);
+    }
+
+    // 3. Native pytest 9 `pytest.toml` suite discovery under `--cache`.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("cache_dir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("specs")).unwrap();
+        fs::write(
+            root.join("pytest.toml"),
+            "[pytest]\ntestpaths = [\"specs\"]\npython_files = [\"spec_*.py\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("specs/spec_one.py"),
+            "def test_spec():\n    assert True\n",
+        )
+        .unwrap();
+
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py,
+                workers: Some(1),
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+
+        let run1 = execute_unified_run(&opts).await.expect("pytest.toml run 1");
+        assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report);
+        assert_eq!(
+            run1.report.passed, 1,
+            "expected specs/spec_one.py discovered & executed via pytest.toml under --cache: {:?}",
+            run1.report
+        );
+        assert_eq!(run1.report.failed, 0);
+    }
 }
