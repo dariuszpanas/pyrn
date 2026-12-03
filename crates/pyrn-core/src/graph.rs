@@ -770,7 +770,11 @@ impl DependencyGraph {
                 }
             }
 
-            // 5e. Repo-relative non-Python asset & directory literals
+            // 5e. Repo-relative non-Python asset & directory literals.
+            // Because static string extraction does not always know the runtime base directory
+            // (e.g. `Path(__file__).parents[1] / "config.json"` vs `Path(__file__).parent / "config.json"`
+            // or a variable base `DATA_DIR / "config.json"`), retain ALL plausible repo-root,
+            // ancestor-relative, and suffix matches rather than short-circuiting on the first hit.
             for asset in &parsed.asset_path_refs {
                 let norm = normalize_rel_path(asset).trim_matches('/').to_string();
                 if norm.is_empty() {
@@ -785,11 +789,9 @@ impl DependencyGraph {
                         SymbolFilter::All,
                         None,
                     );
-                    continue;
                 }
-                // Check relative to the referencing file's directory and its ancestors
+                // Check relative to the referencing file's directory and every ancestor directory
                 // (e.g. `Path(__file__).parent / "fixtures" / "query.sql"` or `parents[1] / "config.ini"`).
-                let mut matched_relative = false;
                 let mut cur_dir = parent_dir(rel);
                 while !cur_dir.is_empty() {
                     let candidate = format!("{cur_dir}/{norm}");
@@ -802,8 +804,6 @@ impl DependencyGraph {
                             SymbolFilter::All,
                             None,
                         );
-                        matched_relative = true;
-                        break;
                     }
                     if all_dirs.contains(&candidate) && !is_broad_code_root(&candidate) {
                         dir_watchers
@@ -823,13 +823,8 @@ impl DependencyGraph {
                                 );
                             }
                         }
-                        matched_relative = true;
-                        break;
                     }
                     cur_dir = parent_dir(&cur_dir);
-                }
-                if matched_relative {
-                    continue;
                 }
                 if all_dirs.contains(&norm) && !is_broad_code_root(&norm) {
                     dir_watchers
@@ -849,7 +844,8 @@ impl DependencyGraph {
                             );
                         }
                     }
-                } else if is_suffix_matchable_asset(&norm) {
+                }
+                if is_suffix_matchable_asset(&norm) {
                     let suffix = format!("/{norm}");
                     for path in all_paths {
                         if path == &norm || path.ends_with(&suffix) {

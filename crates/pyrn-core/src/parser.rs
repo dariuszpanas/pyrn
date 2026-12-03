@@ -3459,13 +3459,14 @@ fn extract_import_from_aliases(aliases: &[ast::Alias]) -> BTreeMap<String, Vec<S
             .as_ref()
             .map(|s| s.to_string())
             .unwrap_or_else(|| orig.clone());
-        if bound != orig {
-            let entry = map.entry(orig).or_default();
-            if !entry.contains(&bound) {
-                entry.push(bound);
-            }
+        let entry = map.entry(orig).or_default();
+        if !entry.contains(&bound) {
+            entry.push(bound);
         }
     }
+    // Keep entries that include at least one renamed alias, while retaining any co-occurring
+    // unaliased binding (e.g. `from base import value, value as alias` -> `["value", "alias"]`).
+    map.retain(|orig, bounds| bounds.iter().any(|b| b != orig));
     map
 }
 
