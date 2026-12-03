@@ -1995,6 +1995,8 @@ impl ExtractCtx<'_> {
                     self.string_module_refs.insert(s.clone());
                 }
 
+                extract_io_call_asset_paths(&callee, call, &mut self.asset_path_refs);
+
                 if (callee == "call_command" || callee.ends_with(".call_command"))
                     && let Some(Expr::Constant(c)) = call.args.first()
                     && let Constant::Str(ref s) = c.value
@@ -2143,12 +2145,18 @@ impl ExtractCtx<'_> {
             }
             Expr::BinOp(binop) => {
                 if matches!(binop.op, Operator::Div)
-                    && let Some(joined) = extract_path_div_chain(expr)
+                    && let Some((joined, base_expr)) = extract_path_div_chain(expr)
                 {
                     self.asset_path_refs.insert(joined);
+                    // Visit only the base expression before the literal `/` chain so intermediate
+                    // directory prefixes (e.g. `ROOT / "templates"` inside `ROOT / "templates" / "index.html"`)
+                    // do not spuriously register whole-directory watches, while any calls or names in
+                    // the base expression are still inspected.
+                    self.visit_expr(base_expr, taints);
+                } else {
+                    self.visit_expr(&binop.left, taints);
+                    self.visit_expr(&binop.right, taints);
                 }
-                self.visit_expr(&binop.left, taints);
-                self.visit_expr(&binop.right, taints);
             }
             Expr::Subscript(sub) => {
                 let base = dotted_expr_name(&sub.value).unwrap_or_default();
@@ -2353,52 +2361,11 @@ impl ExtractCtx<'_> {
 
     fn inspect_string_literal(&mut self, s: &str) {
         let s = s.trim();
-        if s.is_empty() || s.len() > 220 || s.contains('\n') || s.contains(' ') {
+        if s.is_empty() || s.len() > 220 || s.contains('\n') || s.contains('\r') || s.contains('\t')
+        {
             return;
         }
-        if s.contains('/')
-            && !s.starts_with("http://")
-            && !s.starts_with("https://")
-            && !s.starts_with("ray://")
-            && !s.starts_with('/')
-        {
-            if s.starts_with(".github/")
-                || s.starts_with("docs/")
-                || s.starts_with("k8s/")
-                || s.starts_with("mk/")
-                || s.starts_with("scripts/")
-                || s.starts_with("src/")
-                || s.starts_with("tests/")
-                || s.starts_with("testproject/")
-                || s.starts_with("qualification/")
-                || s.ends_with(".yml")
-                || s.ends_with(".yaml")
-                || s.ends_with(".toml")
-                || s.ends_with(".json")
-                || s.ends_with(".mjs")
-                || s.ends_with(".html")
-                || s.ends_with(".md")
-            {
-                self.asset_path_refs.insert(s.to_string());
-            }
-        } else if matches!(
-            s,
-            "pyproject.toml"
-                | "uv.lock"
-                | "Makefile"
-                | "README.md"
-                | "CONTRIBUTING.md"
-                | "LICENSE"
-                | ".pyrn.toml"
-                | "zensical.toml"
-                | "Dockerfile"
-                | "docker-compose.yml"
-                | ".python-version"
-        ) || s.ends_with(".yml")
-            || s.ends_with(".yaml")
-            || s.ends_with(".mjs")
-            || s.ends_with(".toml")
-        {
+        if is_bare_asset_path_literal(s) {
             self.asset_path_refs.insert(s.to_string());
         }
 
@@ -2407,6 +2374,7 @@ impl ExtractCtx<'_> {
             || self.rel_path.ends_with("_settings.py")
             || self.rel_path.ends_with("/__init__.py");
         if !is_lazy_config_file
+            && !s.contains(' ')
             && looks_like_dotted_module(s)
             && s.split('.').count() >= 2
             && !s.starts_with("django.")
@@ -2418,8 +2386,347 @@ impl ExtractCtx<'_> {
     }
 }
 
-fn extract_path_div_chain(expr: &Expr) -> Option<String> {
-    let mut parts = Vec::new();
+fn is_valid_io_asset_path(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty()
+        || s.len() > 220
+        || s == "."
+        || s == ".."
+        || s.contains('\n')
+        || s.contains('\r')
+        || s.contains('\t')
+        || s.contains('\0')
+        || s.starts_with('/')
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("ray://")
+        || s.starts_with("file://")
+        || s.starts_with("sqlite://")
+        || s.starts_with("postgresql://")
+        || s.starts_with("postgres://")
+        || s.starts_with("mysql://")
+        || s.starts_with("redis://")
+        || s == ":memory:"
+    {
+        return false;
+    }
+    // Reject obvious URLs, Windows drive prefixes, or prose/code fragments.
+    if s.contains("://")
+        || s.contains(';')
+        || s.contains('{')
+        || s.contains('}')
+        || s.contains('(')
+        || s.contains(')')
+        || s.contains('[')
+        || s.contains(']')
+        || s.contains('=')
+        || s.contains('<')
+        || s.contains('>')
+        || s.contains('*')
+        || s.contains('?')
+        || s.contains('"')
+        || s.contains('\'')
+        || s.contains(',')
+    {
+        return false;
+    }
+    true
+}
+
+fn has_asset_file_extension(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "yml"
+            | "yaml"
+            | "toml"
+            | "json"
+            | "mjs"
+            | "js"
+            | "ts"
+            | "css"
+            | "html"
+            | "htm"
+            | "j2"
+            | "jinja"
+            | "jinja2"
+            | "sql"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "example"
+            | "txt"
+            | "md"
+            | "rst"
+            | "csv"
+            | "tsv"
+            | "xml"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "ico"
+            | "pdf"
+            | "bin"
+            | "dat"
+            | "lock"
+            | "sh"
+            | "bat"
+            | "ps1"
+            | "pem"
+            | "crt"
+            | "key"
+            | "sqlite3"
+            | "db"
+    )
+}
+
+/// Match bare string literals that look like repo-relative paths or filename literals with
+/// extensions, while intentionally NOT matching arbitrary bare extensionless words (e.g. `"VERSION"`
+/// or `"STATUS"` in dicts/headers — those are extracted ONLY in explicit IO/path contexts).
+fn is_bare_asset_path_literal(s: &str) -> bool {
+    if !is_valid_io_asset_path(s) {
+        return false;
+    }
+    if s.contains('/') {
+        if s.starts_with(".github/")
+            || s.starts_with("docs/")
+            || s.starts_with("k8s/")
+            || s.starts_with("mk/")
+            || s.starts_with("scripts/")
+            || s.starts_with("src/")
+            || s.starts_with("tests/")
+            || s.starts_with("testproject/")
+            || s.starts_with("qualification/")
+            || s.starts_with("templates/")
+            || s.starts_with("static/")
+            || s.starts_with("config/")
+            || s.starts_with("migrations/")
+            || s.ends_with(".py")
+            || s.ends_with(".pyi")
+            || has_asset_file_extension(s)
+        {
+            return true;
+        }
+        return false;
+    }
+    if matches!(
+        s,
+        "pyproject.toml"
+            | "uv.lock"
+            | "Makefile"
+            | "README.md"
+            | "CONTRIBUTING.md"
+            | "LICENSE"
+            | ".pyrn.toml"
+            | "pyrn.toml"
+            | "zensical.toml"
+            | "Dockerfile"
+            | "docker-compose.yml"
+            | ".python-version"
+            | ".env"
+            | ".env.example"
+            | ".pytest.ini"
+            | ".pytest.toml"
+            | "pytest.toml"
+    ) {
+        return true;
+    }
+    if s.starts_with(".env.") {
+        return true;
+    }
+    has_asset_file_extension(s)
+}
+
+fn collect_io_path_arg(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Constant(c) => {
+            if let Constant::Str(ref s) = c.value
+                && is_valid_io_asset_path(s)
+            {
+                out.insert(s.trim().to_string());
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                collect_io_path_arg(e, out);
+            }
+        }
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                collect_io_path_arg(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTreeSet<String>) {
+    // 1. Multi-segment path constructors / joiners (`Path("a", "b")`, `os.path.join(ROOT, "VERSION")`,
+    //    `ROOT.joinpath("config", "app.ini")`).
+    let is_path_joiner = matches!(
+        callee,
+        "Path"
+            | "pathlib.Path"
+            | "PurePath"
+            | "pathlib.PurePath"
+            | "PurePosixPath"
+            | "pathlib.PurePosixPath"
+            | "PureWindowsPath"
+            | "pathlib.PureWindowsPath"
+            | "os.path.join"
+            | "path.join"
+            | "posixpath.join"
+            | "ntpath.join"
+    ) || callee.ends_with(".joinpath");
+    if is_path_joiner {
+        // Collect the trailing contiguous run of string literals (skipping leading base vars like `ROOT`).
+        let mut tail_parts: Vec<&str> = Vec::new();
+        for arg in call.args.iter().rev() {
+            if let Expr::Constant(c) = arg
+                && let Constant::Str(ref s) = c.value
+            {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed != "." && trimmed != ".." {
+                    tail_parts.push(trimmed);
+                    continue;
+                }
+            }
+            break;
+        }
+        if !tail_parts.is_empty() {
+            tail_parts.reverse();
+            let joined = tail_parts.join("/");
+            if is_valid_io_asset_path(&joined) {
+                out.insert(joined);
+            }
+        }
+        return;
+    }
+
+    // 2. Two-argument directory+filename helpers (`send_from_directory("static", "app.js")`,
+    //    `pkgutil.get_data("myapp", "data/rules.json")`).
+    if callee == "send_from_directory"
+        || callee.ends_with(".send_from_directory")
+        || callee == "pkgutil.get_data"
+        || callee == "get_data"
+    {
+        let mut parts: Vec<&str> = Vec::new();
+        for arg in call.args.iter().take(2) {
+            if let Expr::Constant(c) = arg
+                && let Constant::Str(ref s) = c.value
+                && is_valid_io_asset_path(s)
+            {
+                parts.push(s.trim());
+            }
+        }
+        if parts.len() == 2 {
+            let joined = format!("{}/{}", parts[0].trim_end_matches('/'), parts[1]);
+            if is_valid_io_asset_path(&joined) {
+                out.insert(joined);
+            }
+            out.insert(parts[1].to_string());
+        } else if let Some(&single) = parts.first() {
+            out.insert(single.to_string());
+        }
+        return;
+    }
+
+    // 3. Single-path IO / config / template / DB calls (including extensionless root files like
+    //    `open("VERSION")`, `from_pyfile("flask_settings.cfg")`, `render_template("index.html")`).
+    let single_path_kwarg: Option<&[&str]> = if matches!(
+        callee,
+        "open" | "io.open" | "codecs.open" | "os.open" | "fileinput.input"
+    ) {
+        Some(&["file", "filename", "files", "path"])
+    } else if callee == "from_pyfile"
+        || callee.ends_with(".from_pyfile")
+        || callee == "from_file"
+        || callee.ends_with(".from_file")
+        || callee == "from_toml"
+        || callee.ends_with(".from_toml")
+        || callee == "from_json"
+        || callee.ends_with(".from_json")
+    {
+        Some(&["filename", "file"])
+    } else if callee == "render_template"
+        || callee.ends_with(".render_template")
+        || callee == "get_template"
+        || callee.ends_with(".get_template")
+    {
+        Some(&["template_name_or_list", "name"])
+    } else if callee == "open_resource"
+        || callee.ends_with(".open_resource")
+        || callee == "open_instance_resource"
+        || callee.ends_with(".open_instance_resource")
+    {
+        Some(&["resource"])
+    } else if callee == "send_file" || callee.ends_with(".send_file") {
+        Some(&["path_or_file", "filename_or_fp"])
+    } else if callee == "sqlite3.connect" || callee.ends_with(".connect") {
+        Some(&["database"])
+    } else if callee.ends_with(".read")
+        || callee.ends_with(".read_file")
+        || callee.ends_with(".read_files")
+        || callee == "fileConfig"
+        || callee.ends_with(".fileConfig")
+        || callee == "alembic.config.Config"
+        || callee == "Config"
+    {
+        Some(&["filenames", "filename", "fname", "file_", "path"])
+    } else if callee == "dotenv_values"
+        || callee.ends_with(".dotenv_values")
+        || callee == "load_dotenv"
+        || callee.ends_with(".load_dotenv")
+        || callee == "find_dotenv"
+        || callee.ends_with(".find_dotenv")
+    {
+        Some(&["dotenv_path", "filename"])
+    } else if matches!(
+        callee,
+        "os.path.exists"
+            | "os.path.isfile"
+            | "os.path.isdir"
+            | "os.path.abspath"
+            | "os.path.realpath"
+            | "os.stat"
+            | "os.lstat"
+            | "os.listdir"
+            | "os.scandir"
+            | "os.walk"
+            | "glob.glob"
+            | "glob.iglob"
+            | "shutil.copy"
+            | "shutil.copyfile"
+            | "shutil.copy2"
+    ) || callee.ends_with(".with_name")
+    {
+        Some(&["path", "pathname", "src", "name"])
+    } else {
+        None
+    };
+
+    if let Some(kw_names) = single_path_kwarg {
+        if let Some(first) = call.args.first() {
+            collect_io_path_arg(first, out);
+        }
+        for kw in &call.keywords {
+            if let Some(ref arg_name) = kw.arg
+                && kw_names.contains(&arg_name.as_str())
+            {
+                collect_io_path_arg(&kw.value, out);
+            }
+        }
+    }
+}
+
+fn extract_path_div_chain(expr: &Expr) -> Option<(String, &Expr)> {
+    let mut parts: Vec<&str> = Vec::new();
     let mut cur = expr;
     while let Expr::BinOp(b) = cur {
         if !matches!(b.op, Operator::Div) {
@@ -2437,8 +2744,50 @@ fn extract_path_div_chain(expr: &Expr) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
+    // If the chain starts from `Path("a", "b") / "c"`, prepend its literal string segments too.
+    let mut base_expr = cur;
+    if let Expr::Call(call) = cur
+        && let Some(callee) = dotted_expr_name(&call.func)
+        && matches!(
+            callee.as_str(),
+            "Path"
+                | "pathlib.Path"
+                | "PurePath"
+                | "pathlib.PurePath"
+                | "PurePosixPath"
+                | "pathlib.PurePosixPath"
+                | "PureWindowsPath"
+                | "pathlib.PureWindowsPath"
+        )
+    {
+        let mut all_str = !call.args.is_empty();
+        let mut prefix_parts = Vec::new();
+        for arg in &call.args {
+            if let Expr::Constant(c) = arg
+                && let Constant::Str(ref s) = c.value
+            {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed != "." {
+                    prefix_parts.push(trimmed);
+                }
+            } else {
+                all_str = false;
+                break;
+            }
+        }
+        if all_str && !prefix_parts.is_empty() {
+            for p in prefix_parts.into_iter().rev() {
+                parts.push(p);
+            }
+            base_expr = &call.func;
+        }
+    }
     parts.reverse();
-    Some(parts.join("/"))
+    let joined = parts.join("/");
+    if !is_valid_io_asset_path(&joined) {
+        return None;
+    }
+    Some((joined, base_expr))
 }
 
 fn dotted_expr_name(expr: &Expr) -> Option<String> {

@@ -259,6 +259,9 @@ pub struct DependencyGraph {
     pub has_dynamic_traces: bool,
     /// Per-file dynamic duration hints (ms) if dynamic traces or CSV loaded.
     pub file_durations_ms: BTreeMap<String, f64>,
+    /// All dynamically traced `executed_py_files` & `read_assets` mapped to the test files that
+    /// accessed them (retained even if the target file is absent from `candidate_tree`).
+    pub(crate) dynamic_file_refs: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// One impacted test file with explainable dependency reasons.
@@ -606,7 +609,53 @@ impl DependencyGraph {
                         SymbolFilter::All,
                         None,
                     );
-                } else if all_dirs.contains(&norm) && !is_broad_code_root(&norm) {
+                    continue;
+                }
+                // Check relative to the referencing file's directory and its ancestors
+                // (e.g. `Path(__file__).parent / "fixtures" / "query.sql"` or `parents[1] / "config.ini"`).
+                let mut matched_relative = false;
+                let mut cur_dir = parent_dir(rel);
+                while !cur_dir.is_empty() {
+                    let candidate = format!("{cur_dir}/{norm}");
+                    if raw_hashes.contains_key(&candidate) {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            &candidate,
+                            EdgeKind::RepoAssetLiteral,
+                            SymbolFilter::All,
+                            None,
+                        );
+                        matched_relative = true;
+                        break;
+                    }
+                    if all_dirs.contains(&candidate) && !is_broad_code_root(&candidate) {
+                        dir_watchers
+                            .entry(candidate.clone())
+                            .or_default()
+                            .insert(rel.clone());
+                        let prefix = format!("{candidate}/");
+                        for path in all_paths {
+                            if path.starts_with(&prefix) {
+                                add_edge(
+                                    &mut forward_deps,
+                                    rel,
+                                    path,
+                                    EdgeKind::RepoAssetDirPrefix,
+                                    SymbolFilter::All,
+                                    None,
+                                );
+                            }
+                        }
+                        matched_relative = true;
+                        break;
+                    }
+                    cur_dir = parent_dir(&cur_dir);
+                }
+                if matched_relative {
+                    continue;
+                }
+                if all_dirs.contains(&norm) && !is_broad_code_root(&norm) {
                     dir_watchers
                         .entry(norm.clone())
                         .or_default()
@@ -624,10 +673,7 @@ impl DependencyGraph {
                             );
                         }
                     }
-                } else if norm.ends_with(".yml")
-                    || norm.ends_with(".yaml")
-                    || norm.ends_with(".json")
-                {
+                } else if is_suffix_matchable_asset(&norm) {
                     let suffix = format!("/{norm}");
                     for path in all_paths {
                         if path == &norm || path.ends_with(&suffix) {
@@ -883,6 +929,19 @@ impl DependencyGraph {
                         for k in d.env_vars_read.keys() {
                             env_keys.insert(k.clone());
                         }
+                        for asset_dep in &d.read_assets {
+                            let norm_asset = normalize_rel_path(asset_dep);
+                            if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
+                                taint_reasons.insert(format!("unindexed_read_asset:{norm_asset}"));
+                            }
+                        }
+                    } else if let Some(file_d) = dyn_idx.by_test_file.get(rel) {
+                        for asset_dep in &file_d.read_assets {
+                            let norm_asset = normalize_rel_path(asset_dep);
+                            if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
+                                taint_reasons.insert(format!("unindexed_read_asset:{norm_asset}"));
+                            }
+                        }
                     }
                 }
 
@@ -907,6 +966,7 @@ impl DependencyGraph {
         // 7. Merge dynamic traces (if provided) into forward edges & dir watchers
         let mut has_dynamic_traces = false;
         let mut file_durations_ms = BTreeMap::new();
+        let mut dynamic_file_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         if let Some(dyn_idx) = dynamic
             && !dyn_idx.is_empty()
         {
@@ -931,15 +991,22 @@ impl DependencyGraph {
                 }
 
                 for py_dep in &agg.executed_py_files {
-                    if py_files.contains_key(py_dep) {
-                        let filter = match syms_by_file.get(py_dep) {
+                    let norm_py = normalize_rel_path(py_dep);
+                    if !norm_py.is_empty() {
+                        dynamic_file_refs
+                            .entry(norm_py.clone())
+                            .or_default()
+                            .insert(test_file.clone());
+                    }
+                    if py_files.contains_key(&norm_py) {
+                        let filter = match syms_by_file.get(&norm_py) {
                             Some(set) if !set.is_empty() => SymbolFilter::Named(set.clone()),
                             _ => SymbolFilter::All,
                         };
                         add_edge(
                             &mut forward_deps,
                             test_file,
-                            py_dep,
+                            &norm_py,
                             EdgeKind::DynamicTracePy,
                             filter,
                             None,
@@ -947,11 +1014,18 @@ impl DependencyGraph {
                     }
                 }
                 for asset_dep in &agg.read_assets {
-                    if raw_hashes.contains_key(asset_dep) {
+                    let norm_asset = normalize_rel_path(asset_dep);
+                    if !norm_asset.is_empty() {
+                        dynamic_file_refs
+                            .entry(norm_asset.clone())
+                            .or_default()
+                            .insert(test_file.clone());
+                    }
+                    if raw_hashes.contains_key(&norm_asset) {
                         add_edge(
                             &mut forward_deps,
                             test_file,
-                            asset_dep,
+                            &norm_asset,
                             EdgeKind::DynamicTraceAsset,
                             SymbolFilter::All,
                             None,
@@ -959,11 +1033,15 @@ impl DependencyGraph {
                     }
                 }
                 for dir in &agg.listed_dirs {
+                    let norm_dir = normalize_rel_path(dir).trim_matches('/').to_string();
+                    if norm_dir.is_empty() || norm_dir == "." || is_broad_code_root(&norm_dir) {
+                        continue;
+                    }
                     dir_watchers
-                        .entry(dir.clone())
+                        .entry(norm_dir.clone())
                         .or_default()
                         .insert(test_file.clone());
-                    let prefix = format!("{dir}/");
+                    let prefix = format!("{norm_dir}/");
                     for path in all_paths {
                         if path.starts_with(&prefix) {
                             add_edge(
@@ -1050,6 +1128,7 @@ impl DependencyGraph {
             global_trigger_files,
             has_dynamic_traces,
             file_durations_ms,
+            dynamic_file_refs,
         }
     }
 
@@ -1555,6 +1634,57 @@ impl DependencyGraph {
                             .entry(tf.clone())
                             .or_default()
                             .insert(format!("django_migration:{changed}"));
+                    }
+                }
+            }
+
+            // If `changed` is absent from `candidate_tree` (e.g. a deleted asset such as `README.md`
+            // or a deleted dynamically traced file), scan remaining files' static `asset_path_refs`
+            // and retained `dynamic_file_refs` BEFORE consulting `is_known_unreferenced_safe_file`.
+            if !self.raw_hashes.contains_key(changed) {
+                let mut missing_asset_refs: BTreeSet<String> = BTreeSet::new();
+                for (importer, parsed) in &self.py_files {
+                    for asset in &parsed.asset_path_refs {
+                        let norm = normalize_rel_path(asset).trim_matches('/').to_string();
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        if asset_literal_matches_path(importer, &norm, changed) {
+                            missing_asset_refs.insert(importer.clone());
+                            break;
+                        }
+                    }
+                }
+                if let Some(dyn_tfs) = self.dynamic_file_refs.get(changed) {
+                    for tf in dyn_tfs {
+                        if self.py_files.contains_key(tf) {
+                            missing_asset_refs.insert(tf.clone());
+                        }
+                    }
+                }
+                if !missing_asset_refs.is_empty() {
+                    let mut seen_missing: BTreeSet<String> = BTreeSet::new();
+                    let mut q_missing: VecDeque<String> = VecDeque::new();
+                    for r in missing_asset_refs {
+                        if seen_missing.insert(r.clone()) {
+                            q_missing.push_back(r);
+                        }
+                    }
+                    while let Some(curr_ref) = q_missing.pop_front() {
+                        matched_any = true;
+                        if self.tests_by_file.contains_key(&curr_ref) {
+                            impacted_map
+                                .entry(curr_ref.clone())
+                                .or_default()
+                                .insert(format!("deleted_asset_ref:{changed}"));
+                        }
+                        if let Some(deps) = self.reverse_deps.get(&curr_ref) {
+                            for d in deps {
+                                if seen_missing.insert(d.clone()) {
+                                    q_missing.push_back(d.clone());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2227,6 +2357,16 @@ fn ancestor_dirs(rel: &str) -> Vec<String> {
 
 fn is_known_unreferenced_safe_file(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
+    // Never treat files inside test/fixture directories as unconditionally safe doc/image noise.
+    if lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || lower.starts_with("fixtures/")
+        || lower.contains("/fixtures/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/testdata/")
+    {
+        return false;
+    }
     lower.ends_with(".md")
         || lower.ends_with(".txt")
         || lower.ends_with(".rst")
@@ -2240,12 +2380,76 @@ fn is_known_unreferenced_safe_file(rel: &str) -> bool {
         || lower == ".editorconfig"
 }
 
-fn edge_is_only_repo_asset(detail: &EdgeDetail) -> bool {
+fn is_suffix_matchable_asset(norm: &str) -> bool {
+    let lower = norm.to_ascii_lowercase();
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "yml"
+            | "yaml"
+            | "json"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "sql"
+            | "html"
+            | "htm"
+            | "j2"
+            | "jinja"
+            | "jinja2"
+            | "txt"
+            | "md"
+            | "rst"
+            | "csv"
+            | "tsv"
+            | "xml"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "css"
+            | "js"
+            | "mjs"
+            | "dat"
+            | "bin"
+            | "pdf"
+    )
+}
+
+fn asset_literal_matches_path(importer: &str, norm_asset: &str, target: &str) -> bool {
+    if norm_asset == target {
+        return true;
+    }
+    let mut cur_dir = parent_dir(importer);
+    while !cur_dir.is_empty() {
+        let candidate = format!("{cur_dir}/{norm_asset}");
+        if candidate == target
+            || (!is_broad_code_root(&candidate) && target.starts_with(&format!("{candidate}/")))
+        {
+            return true;
+        }
+        cur_dir = parent_dir(&cur_dir);
+    }
+    if !is_broad_code_root(norm_asset) && target.starts_with(&format!("{norm_asset}/")) {
+        return true;
+    }
+    is_suffix_matchable_asset(norm_asset) && target.ends_with(&format!("/{norm_asset}"))
+}
+
+pub(crate) fn edge_is_only_repo_asset(detail: &EdgeDetail) -> bool {
     !detail.kinds.is_empty()
-        && detail
-            .kinds
-            .iter()
-            .all(|k| matches!(k, EdgeKind::RepoAssetLiteral | EdgeKind::RepoAssetDirPrefix))
+        && detail.kinds.iter().all(|k| {
+            matches!(
+                k,
+                EdgeKind::RepoAssetLiteral
+                    | EdgeKind::RepoAssetDirPrefix
+                    | EdgeKind::DynamicTraceAsset
+            )
+        })
 }
 
 fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, String>) -> String {
