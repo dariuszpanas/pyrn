@@ -791,36 +791,37 @@ impl DependencyGraph {
                     );
                 }
                 // Check relative to the referencing file's directory and every ancestor directory
-                // (e.g. `Path(__file__).parent / "fixtures" / "query.sql"` or `parents[1] / "config.ini"`).
+                // (collapsing `..` segments, e.g. `Path(__file__).parent / ".." / "fixtures" / "expected.yaml"`).
                 let mut cur_dir = parent_dir(rel);
                 while !cur_dir.is_empty() {
-                    let candidate = format!("{cur_dir}/{norm}");
-                    if raw_hashes.contains_key(&candidate) {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            &candidate,
-                            EdgeKind::RepoAssetLiteral,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
-                    if all_dirs.contains(&candidate) && !is_broad_code_root(&candidate) {
-                        dir_watchers
-                            .entry(candidate.clone())
-                            .or_default()
-                            .insert(rel.clone());
-                        let prefix = format!("{candidate}/");
-                        for path in all_paths {
-                            if path.starts_with(&prefix) {
-                                add_edge(
-                                    &mut forward_deps,
-                                    rel,
-                                    path,
-                                    EdgeKind::RepoAssetDirPrefix,
-                                    SymbolFilter::All,
-                                    None,
-                                );
+                    if let Some(candidate) = join_and_collapse_posix(&cur_dir, &norm) {
+                        if raw_hashes.contains_key(&candidate) {
+                            add_edge(
+                                &mut forward_deps,
+                                rel,
+                                &candidate,
+                                EdgeKind::RepoAssetLiteral,
+                                SymbolFilter::All,
+                                None,
+                            );
+                        }
+                        if all_dirs.contains(&candidate) && !is_broad_code_root(&candidate) {
+                            dir_watchers
+                                .entry(candidate.clone())
+                                .or_default()
+                                .insert(rel.clone());
+                            let prefix = format!("{candidate}/");
+                            for path in all_paths {
+                                if path.starts_with(&prefix) {
+                                    add_edge(
+                                        &mut forward_deps,
+                                        rel,
+                                        path,
+                                        EdgeKind::RepoAssetDirPrefix,
+                                        SymbolFilter::All,
+                                        None,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2653,7 +2654,22 @@ impl DependencyGraph {
                         break;
                     }
                     for n in &imp.names {
-                        if n != "*" {
+                        if n == "*" {
+                            // `from pkg import *` (or `from . import *`) executes submodules listed
+                            // in `pkg/__all__`, so deleting `pkg/sub.py` can trigger `ImportError`.
+                            let base_prefix = format!("{base}.");
+                            if cand_mods.iter().any(|cm| cm.starts_with(&base_prefix))
+                                || (imp.level == 0
+                                    && can_bare_sibling
+                                    && !deleted_stem.is_empty()
+                                    && !deleted_dir.is_empty()
+                                    && (deleted_dir == *base
+                                        || deleted_dir.ends_with(&format!("/{base}"))))
+                            {
+                                hit = true;
+                                break;
+                            }
+                        } else {
                             let sub = format!("{base}.{n}");
                             if mod_matches_deleted(&sub, imp.level == 0 && can_bare_sibling) {
                                 hit = true;
@@ -3431,15 +3447,42 @@ fn is_suffix_matchable_asset(norm: &str) -> bool {
     )
 }
 
+/// Join a repo-relative directory `base_dir` and a relative asset path `rel_asset`, collapsing
+/// `.` and `..` segments cleanly. Returns `None` if `..` escapes above repo root or result is empty.
+fn join_and_collapse_posix(base_dir: &str, rel_asset: &str) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in base_dir.split('/') {
+        if !seg.is_empty() && seg != "." {
+            stack.push(seg);
+        }
+    }
+    for seg in rel_asset.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg);
+        }
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
 fn asset_literal_matches_path(importer: &str, norm_asset: &str, target: &str) -> bool {
     if norm_asset == target {
         return true;
     }
     let mut cur_dir = parent_dir(importer);
     while !cur_dir.is_empty() {
-        let candidate = format!("{cur_dir}/{norm_asset}");
-        if candidate == target
-            || (!is_broad_code_root(&candidate) && target.starts_with(&format!("{candidate}/")))
+        if let Some(candidate) = join_and_collapse_posix(&cur_dir, norm_asset)
+            && (candidate == target
+                || (!is_broad_code_root(&candidate)
+                    && target.starts_with(&format!("{candidate}/"))))
         {
             return true;
         }

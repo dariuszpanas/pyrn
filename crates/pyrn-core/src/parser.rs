@@ -2590,7 +2590,7 @@ impl ExtractCtx<'_> {
                 if matches!(binop.op, Operator::Div)
                     && let Some((joined, base_expr)) = extract_path_div_chain(expr)
                 {
-                    self.asset_path_refs.insert(joined);
+                    record_io_asset_path(&joined, &mut self.asset_path_refs);
                     // Visit only the base expression before the literal `/` chain so intermediate
                     // directory prefixes (e.g. `ROOT / "templates"` inside `ROOT / "templates" / "index.html"`)
                     // do not spuriously register whole-directory watches, while any calls or names in
@@ -2986,13 +2986,61 @@ fn is_bare_asset_path_literal(s: &str) -> bool {
     has_asset_file_extension(s)
 }
 
+/// Collapse internal `.` and `dir/..` segments in a relative asset path, returning the collapsed
+/// path plus (when leading `..` segments remain) the normalized suffix after leading `..` segments
+/// (e.g. `"../fixtures/expected.yaml"` -> `("../fixtures/expected.yaml", Some("fixtures/expected.yaml"))`).
+fn collapse_relative_path_segments(raw: &str) -> Option<(String, Option<String>)> {
+    let norm = raw.trim().replace('\\', "/");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.last().is_some_and(|&top| top != "..") {
+                stack.pop();
+            } else {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+    if stack.is_empty() || stack.iter().all(|&s| s == "..") {
+        return None;
+    }
+    let collapsed = stack.join("/");
+    let stripped: String = stack
+        .iter()
+        .skip_while(|&&s| s == "..")
+        .copied()
+        .collect::<Vec<_>>()
+        .join("/");
+    let suffix = (stripped != collapsed && !stripped.is_empty()).then_some(stripped);
+    Some((collapsed, suffix))
+}
+
+fn record_io_asset_path(raw: &str, out: &mut BTreeSet<String>) {
+    if !is_valid_io_asset_path(raw) {
+        return;
+    }
+    if let Some((collapsed, suffix)) = collapse_relative_path_segments(raw) {
+        if is_valid_io_asset_path(&collapsed) {
+            out.insert(collapsed);
+        }
+        if let Some(suf) = suffix
+            && is_valid_io_asset_path(&suf)
+        {
+            out.insert(suf);
+        }
+    }
+}
+
 fn collect_io_path_arg(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
         Expr::Constant(c) => {
-            if let Constant::Str(ref s) = c.value
-                && is_valid_io_asset_path(s)
-            {
-                out.insert(s.trim().to_string());
+            if let Constant::Str(ref s) = c.value {
+                record_io_asset_path(s, out);
             }
         }
         Expr::List(l) => {
@@ -3035,7 +3083,7 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
                 && let Constant::Str(ref s) = c.value
             {
                 let trimmed = s.trim();
-                if !trimmed.is_empty() && trimmed != "." && trimmed != ".." {
+                if !trimmed.is_empty() && trimmed != "." {
                     tail_parts.push(trimmed);
                     continue;
                 }
@@ -3045,9 +3093,7 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
         if !tail_parts.is_empty() {
             tail_parts.reverse();
             let joined = tail_parts.join("/");
-            if is_valid_io_asset_path(&joined) {
-                out.insert(joined);
-            }
+            record_io_asset_path(&joined, out);
         }
         return;
     }
