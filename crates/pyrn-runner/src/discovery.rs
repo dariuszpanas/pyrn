@@ -1683,9 +1683,15 @@ fn gitignore_glob_match(pattern: &str, text: &str) -> bool {
             let at_boundary = ti == 0 || txt[ti - 1] == '/';
             (at_boundary && rec(pat, txt, pi + 3, ti, cols, memo))
                 || (ti < txt.len() && rec(pat, txt, pi, ti + 1, cols, memo))
-        } else if pi + 1 < pat.len() && pat[pi] == '*' && pat[pi + 1] == '*' {
-            rec(pat, txt, pi + 2, ti, cols, memo)
-                || (ti < txt.len() && rec(pat, txt, pi, ti + 1, cols, memo))
+        } else if pi + 2 == pat.len()
+            && pat[pi] == '*'
+            && pat[pi + 1] == '*'
+            && (pi == 0 || pat[pi - 1] == '/')
+        {
+            // Standalone trailing `/**` or bare `**` matches everything remaining across `/`.
+            // Any other `**` adjacent to non-`/` characters (e.g. `tests/test**.py` or `***`)
+            // falls through to ordinary `*` so it never crosses `/`.
+            true
         } else if pat[pi] == '*' {
             rec(pat, txt, pi + 1, ti, cols, memo)
                 || (ti < txt.len() && txt[ti] != '/' && rec(pat, txt, pi, ti + 1, cols, memo))
