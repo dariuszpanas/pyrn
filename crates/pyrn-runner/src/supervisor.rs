@@ -1084,7 +1084,12 @@ pub async fn execute_cold_run_with_exclusions(
             .unwrap_or_default(),
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
-        extra_pytest_args: cfg.extra_pytest_args.clone(),
+        extra_pytest_args: crate::discovery::effective_worker_pytest_args(
+            &cfg.project_root,
+            &pyrn_cfg,
+            cfg.config_file.as_deref(),
+            &cfg.extra_pytest_args,
+        ),
         env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,
         host: "127.0.0.1".to_owned(),

@@ -150,7 +150,12 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         pure_static_collection_files: Vec::new(),
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
-        extra_pytest_args: cfg.extra_pytest_args.clone(),
+        extra_pytest_args: crate::discovery::effective_worker_pytest_args(
+            &cfg.project_root,
+            &pyrn_cfg,
+            cfg.config_file.as_deref(),
+            &cfg.extra_pytest_args,
+        ),
         env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),
@@ -401,6 +406,12 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                         .config_file
                         .clone()
                         .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
+                    spawn_spec.extra_pytest_args = crate::discovery::effective_worker_pytest_args(
+                        &cfg.project_root,
+                        &pyrn_cfg,
+                        cfg.config_file.as_deref(),
+                        &cfg.extra_pytest_args,
+                    );
                     let new_mig = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
                     if new_mig != current_migrations_hash {
                         current_migrations_hash = new_mig;
@@ -626,7 +637,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     cov_config: resolved_cov_config.clone(),
                     cov_report: Vec::new(),
                     cov_fail_under: None,
-                    extra_pytest_args: cfg.extra_pytest_args.clone(),
+                    extra_pytest_args: spawn_spec.extra_pytest_args.clone(),
                     env_overrides: BTreeMap::new(),
                     explicit_nodeids_by_file: explicit_nodeids_by_file.map(|b| *b),
                     pure_static_collection_files: None,
