@@ -2202,6 +2202,10 @@ _CONFLICTING_ADDOPTS_WITH_ARG = frozenset(
         "--cov-context",
         "--lfnf",
         "--last-failed-no-failures",
+        "--junitxml",
+        "--junit-xml",
+        "--junit-prefix",
+        "--junitprefix",
     }
 )
 _CONFLICTING_ADDOPTS_OPTIONAL_ARG = frozenset({"--cov", "--cache-show"})
@@ -2232,7 +2236,7 @@ _DISABLED_WORKER_PLUGINS = frozenset(
 
 
 def _strip_conflicting_addopts(tokens: list[str]) -> list[str]:
-    """Strip only addopts flags that conflict with pyrn's disabled worker plugins."""
+    """Strip only addopts flags that conflict with pyrn's worker plugins or shared output files."""
     kept: list[str] = []
     i = 0
     n = len(tokens)

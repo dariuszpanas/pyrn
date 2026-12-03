@@ -128,7 +128,7 @@ async fn project_addopts_preserved_while_stripping_conflicting_worker_flags() {
     fs::write(
         repo.join("pyproject.toml"),
         r#"[tool.pytest.ini_options]
-addopts = "-n auto --cov=pkg --strict-markers -m 'not slow' --import-mode=importlib"
+addopts = "-n auto --cov=pkg --junitxml=shared_report.xml --junit-xml shared_report_2.xml --strict-markers -m 'not slow' --import-mode=importlib"
 markers = [
     "slow: slow tests",
 ]
@@ -179,6 +179,10 @@ def test_slow_must_be_deselected():
     );
     assert_eq!(rep.passed, 2);
     assert_eq!(rep.deselected, 1);
+    assert!(
+        !repo.join("shared_report.xml").exists() && !repo.join("shared_report_2.xml").exists(),
+        "workers must strip --junitxml / --junit-xml from addopts rather than clobbering shared output files"
+    );
 
     // Verify --strict-markers from addopts rejects unregistered markers during collection.
     fs::write(
