@@ -153,6 +153,9 @@ pub async fn execute_unified_run_with_env(
 
     let mut run_cfg = opts.run.clone();
     run_cfg.project_root = project_root.clone();
+    if opts.trace_out.is_some() {
+        run_cfg.trace = true;
+    }
     validate_cov_filters(&run_cfg.cov_source, &run_cfg.cov_include)?;
     let _ = validate_cov_report_specs(&run_cfg.cov_report)?;
     let _ = validate_cov_fail_under(run_cfg.cov_fail_under)?;
@@ -162,20 +165,26 @@ pub async fn execute_unified_run_with_env(
             "--cache cannot be combined with coverage capture (--cov-sysmon / --cov-branch / --cov-out / --cov-source / --cov-include / --cov-omit / --cov-config / --cov-report / --cov-fail-under) because cached tests skip Python execution and emit silently incomplete coverage; omit --cache for accurate coverage, or pass --allow-partial-cov to intentionally measure only uncached tests"
         );
     }
+    let loaded_trace_in = match opts.trace_in {
+        Some(ref trace_in) => Some(
+            DynamicTraceIndex::load_json(trace_in)
+                .with_context(|| format!("load dynamic traces '{}'", trace_in.display()))?,
+        ),
+        None => None,
+    };
     let resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
-
-    let migrations_hash = compute_migrations_hash(&project_root, &run_cfg.python_exe);
-    let layout = CacheLayout::prepare(
-        run_cfg.cache_dir.as_deref(),
-        run_cfg.role,
-        &project_root,
-        &run_cfg.python_exe,
-        &migrations_hash,
-    )?;
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
     // Fast direct path when neither TIA nor CAS caching is enabled.
     if !opts.tia && !opts.cache {
+        let migrations_hash = compute_migrations_hash(&project_root, &run_cfg.python_exe);
+        let layout = CacheLayout::prepare(
+            run_cfg.cache_dir.as_deref(),
+            run_cfg.role,
+            &project_root,
+            &run_cfg.python_exe,
+            &migrations_hash,
+        )?;
         let report = if opts.daemon {
             let rep = execute_via_daemon(&run_cfg).await?;
             if run_cfg.ndjson {
@@ -186,10 +195,10 @@ pub async fn execute_unified_run_with_env(
             execute_cold_run(&run_cfg).await?
         };
 
-        if let Some(ref trace_out) = opts.trace_out
-            && !report.traces.is_empty()
-        {
-            write_trace_file(trace_out, &report.traces, report.wall_ms as f64)?;
+        if let Some(ref trace_out) = opts.trace_out {
+            let merged = merge_traces_for_export(loaded_trace_in.as_ref(), &report.traces);
+            let py_ver = resolve_python_version_for_trace(&run_cfg.python_exe, None);
+            write_trace_file(trace_out, &merged, report.wall_ms as f64, &py_ver)?;
         }
 
         return Ok(UnifiedRunOutcome {
@@ -202,6 +211,15 @@ pub async fn execute_unified_run_with_env(
     }
 
     // --- Unified TIA + CAS Cache Pipeline ---
+    // `project_dir`, `last_failed_path`, and `cas_db_path` depend only on `(role, project_root, python_exe)`,
+    // so avoid walking the repository for `migrations_hash` here (cold/daemon execution computes it once).
+    let layout = CacheLayout::prepare(
+        run_cfg.cache_dir.as_deref(),
+        run_cfg.role,
+        &project_root,
+        &run_cfg.python_exe,
+        "",
+    )?;
     if run_cfg.last_failed {
         let lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
         if lf_store.is_empty() {
@@ -211,19 +229,33 @@ pub async fn execute_unified_run_with_env(
                 } else {
                     "cold+cas"
                 };
+                let wall_ms = t_total.elapsed().as_millis() as u64;
                 let rep = empty_report(
                     mode_label,
                     run_cfg.role,
                     run_cfg.tier,
                     0,
                     "last_failed_none",
-                    t_total.elapsed().as_millis() as u64,
+                    wall_ms,
                     0,
                 );
+                if let Some(ref trace_out) = opts.trace_out {
+                    let merged = merge_traces_for_export(loaded_trace_in.as_ref(), &[]);
+                    let py_ver = resolve_python_version_for_trace(&run_cfg.python_exe, None);
+                    write_trace_file(trace_out, &merged, wall_ms as f64, &py_ver)?;
+                }
+                let migrations_hash = compute_migrations_hash(&project_root, &run_cfg.python_exe);
+                let lf_layout = CacheLayout::prepare(
+                    run_cfg.cache_dir.as_deref(),
+                    run_cfg.role,
+                    &project_root,
+                    &run_cfg.python_exe,
+                    &migrations_hash,
+                )?;
                 return Ok(UnifiedRunOutcome {
                     report: rep,
                     impact: None,
-                    env_fingerprint: layout.env_fingerprint,
+                    env_fingerprint: lf_layout.env_fingerprint,
                     cache_seeded: 0,
                     resource_budget,
                 });
@@ -243,25 +275,15 @@ pub async fn execute_unified_run_with_env(
         .with_context(|| format!("load repo tree {}", project_root.display()))?;
 
     let persisted_trace_path = layout.project_dir.join("dynamic_traces.json");
-    let mut dynamic_idx = DynamicTraceIndex::default();
-    if let Some(ref trace_in) = opts.trace_in
-        && trace_in.is_file()
-        && let Ok(loaded) = DynamicTraceIndex::load_json(trace_in)
-    {
-        for tr in loaded.by_nodeid.into_values() {
-            dynamic_idx.merge(DynamicTraceFile {
-                schema_version: 1,
-                python_version: String::new(),
-                monitoring_backend: "loaded".to_owned(),
-                total_wall_ms: 0.0,
-                tests: vec![tr],
-            });
-        }
+    let mut dynamic_idx = if let Some(ref loaded) = loaded_trace_in {
+        loaded.clone()
     } else if persisted_trace_path.is_file()
         && let Ok(loaded) = DynamicTraceIndex::load_json(&persisted_trace_path)
     {
-        dynamic_idx = loaded;
-    }
+        loaded
+    } else {
+        DynamicTraceIndex::default()
+    };
 
     let mut combined_overrides = run_cfg.env_overrides.clone();
     if let Some(custom) = env_override {
@@ -334,30 +356,28 @@ pub async fn execute_unified_run_with_env(
             .iter()
             .map(|i| normalize_rel_path(&i.test_file))
             .collect();
-        // Safety net for test files with 0 static `def test_*` functions (e.g. inherited
-        // `unittest.TestCase` subclasses or `pytest_generate_tests` modules) that may not have
-        // static entries in `graph.tests_by_file`: include them whenever `FullVerified` triggers
-        // or they are reachable in `graph.reverse_deps` from any changed file!
-        if let Ok(discovered) = discover_test_files(
+        // Safety net for test files with 0 static `def test_*` functions or explicit targets
+        // outside `testpaths` that may not have entries in `graph.tests_by_file`: include them
+        // whenever `FullVerified` triggers or they are reachable in `graph.reverse_deps`!
+        let extra_discovered = discover_test_paths_without_reread(
             &project_root,
-            &resolved_targets.file_targets,
+            &tree,
+            &resolved_targets,
             run_cfg.markers.as_deref(),
             &pyrn_cfg,
-        ) {
-            let zero_static: Vec<String> = discovered
-                .into_iter()
-                .map(|df| normalize_rel_path(&df.rel_path))
-                .filter(|rel| !graph.tests_by_file.contains_key(rel))
-                .collect();
-            if !zero_static.is_empty() {
-                if imp.effective_tier == ConfidenceTier::FullVerified {
-                    files.extend(zero_static);
-                } else {
-                    let reachable = reverse_reachable_from_changes(&graph, &changed_specs);
-                    for rel in zero_static {
-                        if reachable.contains(&rel) {
-                            files.insert(rel);
-                        }
+        );
+        let zero_static: Vec<String> = extra_discovered
+            .into_iter()
+            .filter(|rel| !graph.tests_by_file.contains_key(rel))
+            .collect();
+        if !zero_static.is_empty() {
+            if imp.effective_tier == ConfidenceTier::FullVerified {
+                files.extend(zero_static);
+            } else {
+                let reachable = reverse_reachable_from_changes(&graph, &changed_specs);
+                for rel in zero_static {
+                    if reachable.contains(&rel) {
+                        files.insert(rel);
                     }
                 }
             }
@@ -371,16 +391,13 @@ pub async fn execute_unified_run_with_env(
         (Some(imp), files)
     } else {
         let mut files: BTreeSet<String> = graph.tests_by_file.keys().cloned().collect();
-        if let Ok(discovered) = discover_test_files(
+        files.extend(discover_test_paths_without_reread(
             &project_root,
-            &resolved_targets.file_targets,
+            &tree,
+            &resolved_targets,
             run_cfg.markers.as_deref(),
             &pyrn_cfg,
-        ) {
-            for df in discovered {
-                files.insert(normalize_rel_path(&df.rel_path));
-            }
-        }
+        ));
         if !resolved_targets.is_empty() {
             files.retain(|f| resolved_targets.matches_file(f));
         }
@@ -432,14 +449,21 @@ pub async fn execute_unified_run_with_env(
             .filter(|p| p.ends_with(".py"))
             .map(|p| normalize_rel_path(p))
             .collect();
-        compute_runtime_env_fingerprint(
+        let computed = compute_runtime_env_fingerprint(
             &project_root,
             &run_cfg.python_exe,
             run_cfg.config_file.as_deref(),
             &run_cfg.extra_pytest_args,
             &effective_interp_env,
             Some(&indexed_repo_py_files),
-        )
+        );
+        if computed.is_none() {
+            eprintln!(
+                "pyrn warning: --cache disabled (fail-closed) because the Python runtime environment could not be fingerprinted for '{}'; check PYTHONHOME, executable .pth files, or Windows Store AppExecAlias venvs (run `pyrn doctor --repo .` for details).",
+                run_cfg.python_exe
+            );
+        }
+        computed
     } else {
         None
     };
@@ -880,6 +904,9 @@ pub async fn execute_unified_run_with_env(
     // every observed env var (captured before test-local `monkeypatch.setenv` mutations) match
     // the client's environment so stale/mismatched warm workers never poison CAS.
     let mut cache_seeded = 0usize;
+    let mut probed_py_ver: Option<String> = None;
+    let mut cached_lower_tier_graphs_no_dyn: BTreeMap<&'static str, DependencyGraph> =
+        BTreeMap::new();
     let daemon_env_matches = if opts.daemon {
         runtime_fp_opt.as_ref().is_some_and(|(_, client_rt_fp)| {
             report.daemon_runtime_env_fp.as_deref() == Some(client_rt_fp.as_str())
@@ -910,14 +937,24 @@ pub async fn execute_unified_run_with_env(
             }
         }
 
-        // If new traces discovered `env_vars_read` or `read_assets`, recompute keys using the
-        // EXACT same `base_graph_cfg` (preserving `django_settings_module`!) so lookup and seed
-        // `env_fingerprint`s always match 100%!
+        // If new traces discovered new `env_vars_read`, `read_assets`, or executed files (or the
+        // effective tier escalated away from `run_cfg.tier`), recompute keys using the EXACT same
+        // `base_graph_cfg` (preserving `django_settings_module`!) so lookup and seed
+        // `env_fingerprint`s always match 100%. Skip the full `DependencyGraph::build` pass when
+        // trace-derived graph inputs are unchanged and `effective_tier == run_cfg.tier`.
         let mut updated_graph_opt: Option<DependencyGraph> = None;
         if !report.traces.is_empty() {
+            let graph_inputs_changed = effective_tier != run_cfg.tier
+                || trace_graph_inputs_changed(&dynamic_idx, &report.traces);
+            let persisted_py_ver = probed_py_ver
+                .get_or_insert_with(|| {
+                    resolve_python_version_for_trace(&run_cfg.python_exe, runtime_fp_opt.as_ref())
+                })
+                .clone();
+
             let new_trace_bundle = DynamicTraceFile {
                 schema_version: 1,
-                python_version: String::new(),
+                python_version: persisted_py_ver.clone(),
                 monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
                 total_wall_ms: report.wall_ms as f64,
                 tests: report.traces.clone(),
@@ -926,28 +963,35 @@ pub async fn execute_unified_run_with_env(
 
             let merged_list: Vec<DynamicTestTrace> =
                 dynamic_idx.by_nodeid.values().cloned().collect();
-            let _ = write_trace_file(&persisted_trace_path, &merged_list, report.wall_ms as f64);
+            let _ = write_trace_file(
+                &persisted_trace_path,
+                &merged_list,
+                report.wall_ms as f64,
+                &persisted_py_ver,
+            );
 
             // Rebuild `dynamic_idx` from the exact persisted `by_nodeid` snapshot so the
             // in-memory aggregates used to compute seeded cache keys match what the next run
             // loads from `dynamic_traces.json` (dropping stale aggregates from overwritten runs).
             dynamic_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
                 schema_version: 1,
-                python_version: String::new(),
+                python_version: persisted_py_ver,
                 monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
                 total_wall_ms: report.wall_ms as f64,
                 tests: merged_list,
             });
 
-            let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
-            let updated_graph = DependencyGraph::build(&tree, Some(&dynamic_idx), re_cfg);
-            let updated_keys = updated_graph.compute_all_cache_keys(&env_map, effective_tier);
-            for rec in updated_keys {
-                if key_by_base_nodeid.contains_key(&rec.nodeid) {
-                    key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
+            if graph_inputs_changed {
+                let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
+                let updated_graph = DependencyGraph::build(&tree, Some(&dynamic_idx), re_cfg);
+                let updated_keys = updated_graph.compute_all_cache_keys(&env_map, effective_tier);
+                for rec in updated_keys {
+                    if key_by_base_nodeid.contains_key(&rec.nodeid) {
+                        key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
+                    }
                 }
+                updated_graph_opt = Some(updated_graph);
             }
-            updated_graph_opt = Some(updated_graph);
         }
 
         // Aggregate executed outcomes per base nodeid (handling parametrized families soundly).
@@ -1036,6 +1080,14 @@ pub async fn execute_unified_run_with_env(
                         // Both `FullVerified` and `TransitiveImpacted` share the exact same
                         // `effective_for_tier` graph configuration (`StrictAllImports`, raw hash).
                         current_graph
+                    } else if dynamic_ref.is_none() {
+                        cached_lower_tier_graphs_no_dyn
+                            .entry(lower_tier.as_str())
+                            .or_insert_with(|| {
+                                let (lower_cfg, _) =
+                                    base_graph_cfg.clone().effective_for_tier(lower_tier);
+                                DependencyGraph::build(&tree, None, lower_cfg)
+                            })
                     } else {
                         let (lower_cfg, _) = base_graph_cfg.clone().effective_for_tier(lower_tier);
                         owned_graph = DependencyGraph::build(&tree, dynamic_ref, lower_cfg);
@@ -1151,16 +1203,19 @@ pub async fn execute_unified_run_with_env(
             let lower_tiers = lower_tiers_to_dual_seed(effective_tier);
             if !lower_tiers.is_empty() {
                 for &lower_tier in lower_tiers {
-                    let owned_graph;
                     let tier_graph: &DependencyGraph = if effective_tier
                         == ConfidenceTier::FullVerified
                         && lower_tier == ConfidenceTier::TransitiveImpacted
                     {
                         &graph
                     } else {
-                        let (lower_cfg, _) = base_graph_cfg.clone().effective_for_tier(lower_tier);
-                        owned_graph = DependencyGraph::build(&tree, None, lower_cfg);
-                        &owned_graph
+                        cached_lower_tier_graphs_no_dyn
+                            .entry(lower_tier.as_str())
+                            .or_insert_with(|| {
+                                let (lower_cfg, _) =
+                                    base_graph_cfg.clone().effective_for_tier(lower_tier);
+                                DependencyGraph::build(&tree, None, lower_cfg)
+                            })
                     };
 
                     let tier_cas_env_fp = compute_cas_env_fingerprint(
@@ -1214,13 +1269,22 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
-    if let Some(ref trace_out) = opts.trace_out
-        && !report.traces.is_empty()
-    {
-        write_trace_file(trace_out, &report.traces, report.wall_ms as f64)?;
-    }
-
     report.wall_ms = t_total.elapsed().as_millis() as u64;
+
+    if let Some(ref trace_out) = opts.trace_out {
+        let export_base = if loaded_trace_in.is_some() {
+            loaded_trace_in.as_ref()
+        } else if opts.cache {
+            Some(&dynamic_idx)
+        } else {
+            None
+        };
+        let merged = merge_traces_for_export(export_base, &report.traces);
+        let py_ver = probed_py_ver.unwrap_or_else(|| {
+            resolve_python_version_for_trace(&run_cfg.python_exe, runtime_fp_opt.as_ref())
+        });
+        write_trace_file(trace_out, &merged, report.wall_ms as f64, &py_ver)?;
+    }
 
     Ok(UnifiedRunOutcome {
         report,
@@ -1891,13 +1955,173 @@ fn compute_cas_env_fingerprint(
     h.finalize().to_hex().to_string()
 }
 
-fn write_trace_file(path: &Path, traces: &[DynamicTestTrace], total_wall_ms: f64) -> Result<()> {
-    if let Some(parent) = path.parent() {
+fn discover_test_paths_without_reread(
+    project_root: &Path,
+    tree: &InMemoryTree,
+    resolved_targets: &ResolvedTargets,
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let collect_from_tree = |dir_prefix: Option<&str>, acc: &mut BTreeSet<String>| {
+        for raw_rel in tree.paths() {
+            let rel = normalize_rel_path(raw_rel);
+            if !rel.ends_with(".py") {
+                continue;
+            }
+            if let Some(prefix) = dir_prefix
+                && !prefix.is_empty()
+                && rel != prefix
+                && !rel.starts_with(&format!("{prefix}/"))
+            {
+                continue;
+            }
+            if config.matches_test_filename(&rel)
+                && !config.is_ignored(&rel)
+                && !config.has_norecursedir_ancestor(&rel)
+            {
+                acc.insert(rel);
+            }
+        }
+    };
+
+    if resolved_targets.is_empty() {
+        let effective_roots: Vec<String> = if config.testpaths.is_empty() {
+            vec!["tests".to_owned()]
+        } else {
+            config.testpaths.clone()
+        };
+        for tp in &effective_roots {
+            let norm = normalize_rel_path(tp).trim_matches('/').to_owned();
+            let prefix = if norm.is_empty() || norm == "." {
+                None
+            } else {
+                Some(norm.as_str())
+            };
+            collect_from_tree(prefix, &mut out);
+        }
+        return out;
+    }
+
+    for raw in &resolved_targets.file_targets {
+        let p = PathBuf::from(raw);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            project_root.join(&p)
+        };
+        if full.is_file() {
+            let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
+            let rel = to_rel_posix(project_root, &canon);
+            if canon.extension().and_then(|e| e.to_str()) == Some("py") && !config.is_ignored(&rel)
+            {
+                out.insert(rel);
+            }
+            continue;
+        }
+        if full.is_dir() {
+            let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
+            let dir_rel = to_rel_posix(project_root, &canon);
+            if !dir_rel.is_empty() && config.is_ignored(&dir_rel) {
+                continue;
+            }
+            let before = out.len();
+            let prefix = if dir_rel.is_empty() || dir_rel == "." {
+                None
+            } else {
+                Some(dir_rel.as_str())
+            };
+            collect_from_tree(prefix, &mut out);
+            if out.len() == before
+                && let Ok(discovered) = discover_test_files(
+                    project_root,
+                    std::slice::from_ref(raw),
+                    exclude_markers,
+                    config,
+                )
+            {
+                for df in discovered {
+                    out.insert(normalize_rel_path(&df.rel_path));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, incoming: &[DynamicTestTrace]) -> bool {
+    for tr in incoming {
+        let Some(prev) = existing.by_nodeid.get(&tr.nodeid) else {
+            return true;
+        };
+        if normalize_rel_path(&prev.file_path) != normalize_rel_path(&tr.file_path)
+            || prev.executed_py_files != tr.executed_py_files
+            || prev.executed_symbols != tr.executed_symbols
+            || prev.read_assets != tr.read_assets
+            || prev.listed_dirs != tr.listed_dirs
+            || prev.env_vars_read != tr.env_vars_read
+            || prev.taint_reasons != tr.taint_reasons
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn merge_traces_for_export(
+    base: Option<&DynamicTraceIndex>,
+    new_traces: &[DynamicTestTrace],
+) -> Vec<DynamicTestTrace> {
+    let mut by_nodeid: BTreeMap<String, DynamicTestTrace> =
+        base.map(|idx| idx.by_nodeid.clone()).unwrap_or_default();
+    for tr in new_traces {
+        let mut normalized = tr.clone();
+        normalized.file_path = normalize_rel_path(&normalized.file_path);
+        by_nodeid.insert(normalized.nodeid.clone(), normalized);
+    }
+    by_nodeid.into_values().collect()
+}
+
+fn resolve_python_version_for_trace(
+    python_exe: &str,
+    runtime_fp_opt: Option<&(InterpreterEnvFingerprint, String)>,
+) -> String {
+    let probe_exe = runtime_fp_opt
+        .map(|(fp, _)| fp.resolved_python_exe.as_os_str())
+        .unwrap_or_else(|| std::ffi::OsStr::new(python_exe));
+    if let Ok(output) = std::process::Command::new(probe_exe)
+        .args([
+            "-c",
+            "import sys; print('.'.join(map(str, sys.version_info[:3])))",
+        ])
+        .output()
+        && output.status.success()
+    {
+        let ver = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !ver.is_empty() {
+            return ver;
+        }
+    }
+    runtime_fp_opt
+        .and_then(|(fp, _)| fp.python_version)
+        .map(|(maj, min)| format!("{maj}.{min}"))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn write_trace_file(
+    path: &Path,
+    traces: &[DynamicTestTrace],
+    total_wall_ms: f64,
+    python_version: &str,
+) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let payload = DynamicTraceFile {
         schema_version: 1,
-        python_version: "3.12".to_owned(),
+        python_version: python_version.to_owned(),
         monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
         total_wall_ms,
         tests: traces.to_vec(),
