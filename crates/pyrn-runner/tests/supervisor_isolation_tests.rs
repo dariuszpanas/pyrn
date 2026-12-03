@@ -12,7 +12,8 @@ use pyrn_runner::daemon::{
 };
 use pyrn_runner::discovery::{DiscoveredFile, to_rel_posix};
 use pyrn_runner::isolation::{
-    WorkerSandbox, invalidate_stale_pycache, prepare_pycache_prefix, short_pycache_prefix,
+    WorkerSandbox, invalidate_pycache_for_rel_paths, invalidate_stale_pycache,
+    prepare_pycache_prefix, short_pycache_prefix,
 };
 use pyrn_runner::protocol::{DaemonResponse, ExecVerdict, ResourceLane, SlotRole, TestOutcome};
 use pyrn_runner::supervisor::{
@@ -332,24 +333,33 @@ async fn pycache_prefix_keeps_repo_clean_and_handles_same_second_same_size_edits
     );
     assert_eq!(rep2.passed, 1);
 
-    // Calling invalidate again without edits should preserve `calc.py`'s `.pyc` and be a
-    // clean 0-unlink warm no-op on an isolated prefix (avoiding cross-test noise in the shared
-    // global prefix when other parallel tests write racy external `.pyc` files simultaneously).
-    let _ = invalidate_stale_pycache(&prefix, &repo);
-    let calc_pycs_after = count_dir_entries_matching(&prefix, &|p| {
+    // Deterministically verify in a per-test isolated prefix (immune to concurrent tests pruning
+    // the shared global prefix) that an unchanged repo file's `.pyc` remains warm and triggers
+    // zero unlinks on subsequent `invalidate_stale_pycache` calls.
+    let iso_prefix = tmp.path().join("iso_pc");
+    fs::create_dir_all(&iso_prefix).expect("create iso_pc");
+    let _ = invalidate_stale_pycache(&iso_prefix, &repo);
+    let compile_status = std::process::Command::new(&python)
+        .env("PYTHONPYCACHEPREFIX", &iso_prefix)
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("-c")
+        .arg("import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)")
+        .arg(&calc_path)
+        .status()
+        .expect("compile calc.py into iso_pc");
+    assert!(compile_status.success(), "py_compile calc.py failed");
+
+    assert_eq!(invalidate_stale_pycache(&iso_prefix, &repo), 0);
+    let calc_pycs_after = count_dir_entries_matching(&iso_prefix, &|p| {
         p.is_file()
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("calc.") && n.ends_with(".pyc"))
     });
-    assert!(
-        calc_pycs_after > 0,
-        "unchanged calc.py .pyc should remain warm in PYTHONPYCACHEPREFIX"
+    assert_eq!(
+        calc_pycs_after, 1,
+        "unchanged calc.py .pyc should remain warm in isolated PYTHONPYCACHEPREFIX"
     );
-    let iso_prefix = tmp.path().join("iso_pc");
-    fs::create_dir_all(&iso_prefix).expect("create iso_pc");
-    let _ = invalidate_stale_pycache(&iso_prefix, &repo);
-    assert_eq!(invalidate_stale_pycache(&iso_prefix, &repo), 0);
 }
 
 #[tokio::test]
@@ -1438,4 +1448,157 @@ async fn symlinked_py_file_same_second_same_size_edit_never_executes_stale_bytec
         "symlinked alias_mod.py executed stale .pyc! results={:?}",
         r2.results
     );
+}
+
+#[tokio::test]
+async fn warm_daemon_symlink_alias_same_second_same_size_edit_never_executes_stale_bytecode() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("warm_daemon_symlink_repo");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).expect("create tests");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\"tests\"]\n",
+    );
+
+    let val_v1 = "VAL = 1111\n";
+    let val_v2 = "VAL = 2222\n";
+    assert_eq!(val_v1.len(), val_v2.len());
+    let shared_path = repo.join("tests").join("test_shared_val.py");
+    let alias_path = repo.join("tests").join("alias_shared_val.py");
+    fs::write(&shared_path, val_v1).expect("write test_shared_val.py");
+    if !try_create_file_symlink(&shared_path, &alias_path) {
+        return;
+    }
+    let shared_mtime = fs::metadata(&shared_path)
+        .expect("stat test_shared_val")
+        .modified()
+        .expect("mtime");
+
+    write_file(
+        &repo,
+        "tests/test_hot_alias.py",
+        concat!(
+            "def test_hot_alias():\n",
+            "    import alias_shared_val\n",
+            "    assert alias_shared_val.VAL == 1111\n",
+        ),
+    );
+
+    // Deterministically verify in an isolated prefix that `invalidate_pycache_for_rel_paths`
+    // unlinks the mirrored `alias_shared_val.*.pyc` when `tests/test_shared_val.py` changes.
+    let iso_prefix = tmp.path().join("iso_warm_sym_pc");
+    fs::create_dir_all(&iso_prefix).expect("create iso_warm_sym_pc");
+    let compile_status = std::process::Command::new(&python)
+        .env("PYTHONPYCACHEPREFIX", &iso_prefix)
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("-c")
+        .arg("import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)")
+        .arg(&alias_path)
+        .status()
+        .expect("compile alias_shared_val.py");
+    assert!(
+        compile_status.success(),
+        "py_compile alias_shared_val failed"
+    );
+
+    let count_alias_pycs = || -> usize {
+        walkdir::WalkDir::new(&iso_prefix)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy();
+                name.starts_with("alias_shared_val.") && name.ends_with(".pyc")
+            })
+            .count()
+    };
+    assert_eq!(count_alias_pycs(), 1, "expected alias_shared_val .pyc");
+    let unlinked = invalidate_pycache_for_rel_paths(
+        &iso_prefix,
+        &repo,
+        &["tests/test_shared_val.py".to_owned()],
+    );
+    assert!(
+        unlinked >= 1,
+        "expected warm invalidation to unlink alias_shared_val .pyc, got {unlinked}"
+    );
+    assert_eq!(
+        count_alias_pycs(),
+        0,
+        "alias_shared_val .pyc should be unlinked by invalidate_pycache_for_rel_paths"
+    );
+
+    // End-to-end warm daemon run: Run 1 imports `alias_shared_val` (VAL == 1111), then edits
+    // `tests/test_shared_val.py` with identical byte length & pinned mtime (VAL = 2222), and
+    // verifies Run 2 observes 2222 (failing the `== 1111` assertion) instead of stale `.pyc`.
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.clone()),
+        sqlite_template: false,
+        extra_pytest_args: vec!["--assert=plain".to_owned()],
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) =
+            daemon_status(&repo, &python, SlotRole::Agent, Some(&cache_dir)).await
+            && workers_total >= 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    let make_run_cfg = || RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_hot_alias.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+
+    let r1 = execute_via_daemon(&make_run_cfg())
+        .await
+        .expect("daemon run 1");
+    assert_eq!(r1.exit_code, 0, "daemon run 1 failed: {:?}", r1.results);
+    assert_eq!(r1.passed, 1);
+
+    fs::write(&shared_path, val_v2).expect("write val_v2");
+    fs::File::options()
+        .write(true)
+        .open(&shared_path)
+        .expect("open test_shared_val")
+        .set_modified(shared_mtime)
+        .expect("pin shared mtime");
+
+    let r2 = execute_via_daemon(&make_run_cfg())
+        .await
+        .expect("daemon run 2");
+    assert_ne!(
+        r2.exit_code, 0,
+        "warm daemon executed stale symlink alias `.pyc` after same-second same-size edit! results={:?}",
+        r2.results
+    );
+    assert_eq!(r2.failed, 1);
+
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache_dir)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), server_handle).await;
 }

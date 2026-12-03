@@ -5,7 +5,7 @@
 use crate::protocol::SlotRole;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::net::TcpListener as StdTcpListener;
@@ -450,9 +450,31 @@ fn prune_racy_external_pycs(
     unlinked
 }
 
+/// Resolve a symlink target lexically against `base_dir` (normalizing `.` and `..`) when the
+/// target no longer exists on disk and `fs::canonicalize` cannot resolve it.
+fn resolve_link_target_lexically(base_dir: &Path, link_target: &Path) -> PathBuf {
+    let joined = if link_target.is_absolute() {
+        clean_canonical_path(link_target.to_path_buf())
+    } else {
+        base_dir.join(link_target)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    clean_canonical_path(out)
+}
+
 /// Remove cached `.pyc` (and `*-pytest-*.pyc`) entries inside `pycache_prefix` for the given
-/// repository-relative `.py` paths, and drop their cached manifest entries so warm daemon
-/// invalidation never re-imports stale bytecode after same-second, same-size edits.
+/// repository-relative `.py` paths (and any symlinked `.py` file or directory aliases resolving
+/// to them), and drop their cached manifest entries so warm daemon invalidation never re-imports
+/// stale bytecode after same-second, same-size edits.
 pub fn invalidate_pycache_for_rel_paths(
     pycache_prefix: &Path,
     project_root: &Path,
@@ -475,18 +497,108 @@ pub fn invalidate_pycache_for_rel_paths(
     let raw_differs = raw_root != canon_root;
 
     let mut unlinked = 0usize;
-    let mut normalized_rels: Vec<String> = Vec::with_capacity(rel_paths.len());
+    let mut normalized_rels: BTreeSet<String> = BTreeSet::new();
+    let mut changed_targets: BTreeSet<PathBuf> = BTreeSet::new();
     for raw_rel in rel_paths {
         let norm = raw_rel.trim().replace('\\', "/");
         if norm.is_empty() {
             continue;
         }
         let rel_native = Path::new(&norm);
-        unlinked += unlink_pyc_for_source(pycache_prefix, &canon_root.join(rel_native));
+        let abs_canon = canon_root.join(rel_native);
+        unlinked += unlink_pyc_for_source(pycache_prefix, &abs_canon);
         if raw_differs {
             unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(rel_native));
         }
-        normalized_rels.push(norm);
+        normalized_rels.insert(norm);
+
+        let resolved = clean_canonical_path(
+            fs::canonicalize(&abs_canon).unwrap_or_else(|_| abs_canon.clone()),
+        );
+        if resolved != abs_canon {
+            unlinked += unlink_pyc_for_source(pycache_prefix, &resolved);
+            if let Ok(target_rel) = resolved.strip_prefix(&canon_root) {
+                if raw_differs {
+                    unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(target_rel));
+                }
+                normalized_rels.insert(target_rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        changed_targets.insert(abs_canon);
+        changed_targets.insert(resolved);
+    }
+
+    // Also invalidate any symlinked `.py` files (or `.py` files reachable through a symlinked
+    // directory inside the repo) whose resolved target matches one of `changed_targets`.
+    if !changed_targets.is_empty() && canon_root.is_dir() {
+        let mut walker = WalkDir::new(&canon_root).follow_links(false).into_iter();
+        while let Some(entry) = walker.next() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.depth() > 0
+                && entry.file_type().is_dir()
+                && entry.file_name().to_str().is_some_and(|name| {
+                    is_pycache_scan_ignored_dir(entry.path(), name, entry.depth())
+                })
+            {
+                walker.skip_current_dir();
+                continue;
+            }
+            if !entry.file_type().is_symlink() {
+                continue;
+            }
+            let sym_path = entry.path();
+            if sym_path.is_dir() {
+                if let Ok(dir_target) = fs::canonicalize(sym_path) {
+                    let dir_target = clean_canonical_path(dir_target);
+                    for changed in &changed_targets {
+                        if let Ok(suffix) = changed.strip_prefix(&dir_target) {
+                            let alias_abs = sym_path.join(suffix);
+                            unlinked += unlink_pyc_for_source(pycache_prefix, &alias_abs);
+                            if let Ok(alias_rel) = alias_abs.strip_prefix(&canon_root) {
+                                if raw_differs {
+                                    unlinked += unlink_pyc_for_source(
+                                        pycache_prefix,
+                                        &raw_root.join(alias_rel),
+                                    );
+                                }
+                                normalized_rels
+                                    .insert(alias_rel.to_string_lossy().replace('\\', "/"));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if !sym_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+            {
+                continue;
+            }
+            let sym_target = if let Ok(canon) = fs::canonicalize(sym_path) {
+                Some(clean_canonical_path(canon))
+            } else if let Ok(raw_link) = fs::read_link(sym_path) {
+                let base_dir = sym_path.parent().unwrap_or(&canon_root);
+                Some(resolve_link_target_lexically(base_dir, &raw_link))
+            } else {
+                None
+            };
+            if let Some(target) = sym_target
+                && changed_targets.contains(&target)
+            {
+                unlinked += unlink_pyc_for_source(pycache_prefix, sym_path);
+                if let Ok(alias_rel) = sym_path.strip_prefix(&canon_root) {
+                    if raw_differs {
+                        unlinked +=
+                            unlink_pyc_for_source(pycache_prefix, &raw_root.join(alias_rel));
+                    }
+                    normalized_rels.insert(alias_rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
     }
 
     // Evict invalidated paths from the repo manifest so the next cold scan re-hashes them.
