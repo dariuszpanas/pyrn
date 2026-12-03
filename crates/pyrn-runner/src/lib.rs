@@ -156,6 +156,10 @@ pub async fn execute_unified_run_with_env(
     if opts.trace_out.is_some() {
         run_cfg.trace = true;
     }
+    if run_cfg.trace_granularity.eq_ignore_ascii_case("symbol") {
+        run_cfg.trace_granularity = "test".to_owned();
+        run_cfg.trace_symbols = true;
+    }
     validate_cov_filters(&run_cfg.cov_source, &run_cfg.cov_include)?;
     let _ = validate_cov_report_specs(&run_cfg.cov_report)?;
     let _ = validate_cov_fail_under(run_cfg.cov_fail_under)?;

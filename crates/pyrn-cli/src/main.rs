@@ -783,7 +783,11 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     };
     let trace_granularity = validate_trace_granularity(&args.trace_granularity)?;
     let trace_enabled = args.trace || args.trace_out.is_some();
-    let trace_symbols = args.trace_symbols || trace_granularity == "symbol";
+    let (worker_trace_granularity, trace_symbols) = if trace_granularity == "symbol" {
+        ("test".to_owned(), true)
+    } else {
+        (trace_granularity, args.trace_symbols)
+    };
     let changed_files: Vec<String> = args
         .changed
         .into_iter()
@@ -934,7 +938,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
                 && detect_live_progress_enabled(plain, args.json, args.ndjson),
             passthrough_stdout,
             trace: trace_enabled,
-            trace_granularity,
+            trace_granularity: worker_trace_granularity,
             trace_symbols,
             cov_sysmon,
             cov_branch,
