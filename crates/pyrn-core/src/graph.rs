@@ -3241,7 +3241,8 @@ fn resolve_dotted_module(
 /// ONLY matches when the ENTIRE dotted string resolves to:
 /// 1. An exact module in `module_to_path` (`SymbolFilter::All`), OR
 /// 2. `<exact_module>.<existing_defined_symbol>` (`SymbolFilter::Named({sym})`), OR
-/// 3. `<exact_module>.<existing_Class>.<attr>` (`SymbolFilter::Named({Class})`).
+/// 3. `<exact_module>.<runtime_bound_module_attr>` (`SymbolFilter::All`, e.g. `app = Flask(__name__)`), OR
+/// 4. `<exact_module>.<existing_Class_or_runtime_obj>.<attr>`.
 ///
 /// Never strips unknown suffixes to match a parent package!
 fn resolve_bare_dotted_module_strict(
@@ -3257,27 +3258,38 @@ fn resolve_bare_dotted_module_strict(
         if let Some(p) = module_to_path.get(mod_part)
             && let Some(parsed) = py_files.get(p)
             && !parsed.parse_fallback
-            && parsed.symbols.contains_key(sym_part)
         {
-            return Some((
-                p.clone(),
-                SymbolFilter::Named(BTreeSet::from([sym_part.to_string()])),
-            ));
+            if parsed.symbols.contains_key(sym_part) {
+                return Some((
+                    p.clone(),
+                    SymbolFilter::Named(BTreeSet::from([sym_part.to_string()])),
+                ));
+            }
+            if parsed.module_bound_names.contains(sym_part) {
+                return Some((p.clone(), SymbolFilter::All));
+            }
         }
-        // Check `<exact_module>.<existing_Class>.<method_or_attr>`
+        // Check `<exact_module>.<existing_Class_or_runtime_obj>.<method_or_attr>`
         if let Some((mod2, cls_part)) = mod_part.rsplit_once('.')
             && let Some(p) = module_to_path.get(mod2)
             && let Some(parsed) = py_files.get(p)
             && !parsed.parse_fallback
-            && parsed
+        {
+            if parsed
                 .symbols
                 .get(cls_part)
                 .is_some_and(|d| d.kind == SymbolKind::Class)
-        {
-            return Some((
-                p.clone(),
-                SymbolFilter::Named(BTreeSet::from([cls_part.to_string()])),
-            ));
+            {
+                return Some((
+                    p.clone(),
+                    SymbolFilter::Named(BTreeSet::from([cls_part.to_string()])),
+                ));
+            }
+            if !parsed.symbols.contains_key(cls_part)
+                && parsed.module_bound_names.contains(cls_part)
+            {
+                return Some((p.clone(), SymbolFilter::All));
+            }
         }
     }
     None
