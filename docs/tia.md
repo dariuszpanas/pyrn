@@ -113,14 +113,21 @@ Test modules that inherit test methods from a base class (`class TestSub(SharedM
 1. **`pyrn-core` registration**: Any `.py` file whose basename matches `python_files` under a configured `testpaths` directory is registered in `DependencyGraph.tests_by_file` even when `parsed.tests` is empty, so `compute_impact_with_symbols` and `plan_python_tests` include it whenever its dependencies change or `FullVerified` triggers.
 2. **`pyrn-runner` safety net**: During `pyrn run --tia`, any file returned by `discover_test_files` that is absent from `graph.tests_by_file` is still included whenever `effective_tier == FullVerified` or the file is reverse-reachable in `graph.reverse_deps` from any changed path.
 
+## Repository data and root-level files
+
+Many Python repositories read non-Python files at the repository root or in package directories (`VERSION`, `config.ini`, `schema.sql`, `.env.example`, `README.md`, templates, fixtures). `pyrn` links these files into both TIA impact selection and [content-addressed cache closures](caching.md#repository-data-and-root-level-files-in-cache-closures) at two layers:
+
+1. **Static asset and path references (`repo_asset_literal` / `repo_asset_dir_prefix`)**: `InMemoryTree` hashes non-ignored repository files (`pyrn.blob.raw.v1`), and `pyrn-core` links files referenced in `open(...)`, `Path(...)`, `Path / "file"`, config/template loaders, and watched directory literals directly to the modules and tests that read them.
+2. **Dynamic PEP 578 runtime reads (`dynamic_trace_asset`)**: When `--trace` / `--trace-out` / `--cache` is active, `sys.addaudithook` records every repo-relative file opened for reading (`read_assets`) and every directory listed via `os.listdir` / `os.scandir` (`listed_dirs`). Passing that trace via `--trace-in` (or auto-persisted cache traces) attaches `dynamic_trace_asset` edges so editing or deleting a read data file selects the exact reading test(s) rather than escalating to `full_verified` or skipping referenced `.md`/`.txt` files.
+
 ## Dynamic tracing (PEP 669 + PEP 578 + `os.environ` proxy)
 
-Static AST analysis can be enriched with runtime execution traces (`--trace`, `--trace-in`, `--trace-out`, or auto-collected during `--cache`). Both the embedded worker (`pyrn_worker.py`) and the standalone pytest plugin (`pytest_pyrn_trace.py`) use zero-monkeypatch CPython hooks:
+Static AST analysis can be enriched with runtime execution traces (`--trace`, `--trace-in`, `--trace-out`, or auto-collected during `--cache`). Passing `--trace-out <PATH>` automatically enables `--trace`, records the active Python `major.minor.micro` version, and merges previously loaded `--trace-in` (or cached) entries with newly executed traces so incremental and 100%-cached runs always write a complete trace snapshot. Both the embedded worker (`pyrn_worker.py`) and the standalone pytest plugin (`pytest_pyrn_trace.py`) use zero-monkeypatch CPython hooks:
 
 1. **PEP 669 `sys.monitoring` (`PY_START` + `DISABLE`)**:
-   - Registers a `PY_START` callback that records repo-relative `.py` files (and `rel_path::qualname` when `--trace-symbols` is set), then immediately returns `sys.monitoring.DISABLE` so each code object fires at most once per restart window (near-zero overhead).
+   - Registers a `PY_START` callback that records repo-relative `.py` files (and `rel_path::qualname` when `--trace-symbols` or `--trace-granularity symbol` is set), then immediately returns `sys.monitoring.DISABLE` so each code object fires at most once per restart window (near-zero overhead).
    - Selects tool ID from `(OPTIMIZER_ID=5, 4, 3, 2)`—explicitly avoiding `COVERAGE_ID=1` so `--trace` and `--cov-sysmon` never collide.
-   - Restarts events once per test file (`--trace-granularity file`, default) or once per test item (`--trace-granularity test`).
+   - Restarts events once per test file (`--trace-granularity file`, default) or once per test item (`--trace-granularity test` / `--trace-granularity symbol`).
 2. **PEP 578 `sys.addaudithook`**:
    - Observes `open` (read modes only, ignoring `.pyc`) -> `read_assets`.
    - Observes `os.listdir` and `os.scandir` -> `listed_dirs` (also subscribes `dir_watchers` for newly created files).

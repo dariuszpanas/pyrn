@@ -109,6 +109,18 @@ pyrn run --repo . \
   Dockerfiles, settings, or unmapped assets automatically upgrade the run to `full_verified`.
 - Add repository-specific global triggers to `[tia].extra_full_triggers` and custom runtime
   environment prefixes to `[tia].env_allowlist_prefixes` in `.pyrn.toml`.
+- Pass `--trace-in` and `--trace-out` (or the `trace-in` / `trace-out` inputs in the GitHub Action)
+  if tests load repo data files or modules dynamically at runtime so those edges persist across CI
+  runs without triggering unnecessary `full_verified` fallbacks.
+
+!!! note "Interpreting cache hit rates under `--tia --cache`"
+    On the **first** PR run after editing code, low or `0` cache hits are expected: `--tia` selects
+    only the tests impacted by your diff, whose closure hashes changed. If an entire suite runs
+    with `0` cached tests unexpectedly, check whether TIA escalated to `full_verified` (which sets
+    `bypass_cas_reads = true` to stay fail-closed) by running `pyrn plan --repo . --base
+    origin/main` and reading the **`Fallback`** row, or inspecting `impact.full_fallback_reasons`
+    in `--json` output. See [When cache reads are skipped](caching.md#when-cache-reads-are-skipped)
+    for details.
 
 ### Stage 3: Authoritative merge gate with `--role verify`
 

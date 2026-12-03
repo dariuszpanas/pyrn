@@ -7,7 +7,7 @@
 1. **Verifies a standalone native release binary**: downloads the matching static binary archive (`x86_64` / `aarch64` across Linux musl, macOS, and Windows) from GitHub Releases and verifies its SHA-256 digest against `pyrn-v<version>-sha256.txt`.
 2. **Caches the binary in `$RUNNER_TEMP`**: multiple `pyrn` steps inside the same job reuse the already verified binary with zero extra downloads and prepend it to `$GITHUB_PATH`.
 3. **Executes safely without shell injection**: all inputs pass through environment variables and bash arrays (never `eval`), and ambient `GITHUB_TOKEN` / `GH_TOKEN` are unset during test execution.
-4. **Publishes structured outputs and step summaries**: reads the bounded `<= 2,048 B` `CompactReceipt` to populate `$GITHUB_OUTPUT` (`exit-code`, `verdict`, `passed`, `failed`, `cached`, `skipped`, `wall-ms`, `fast-path-pct`, `receipt-path`, `coverage-path`) and appends a concise Markdown summary table to `$GITHUB_STEP_SUMMARY`.
+4. **Publishes structured outputs and step summaries**: reads the bounded `<= 2,048 B` `CompactReceipt` to populate `$GITHUB_OUTPUT` (`exit-code`, `verdict`, `passed`, `failed`, `cached`, `skipped`, `wall-ms`, `fast-path-pct`, `receipt-path`, `coverage-path`, `junitxml-path`, `trace-path`) and appends a concise Markdown summary table to `$GITHUB_STEP_SUMMARY`.
 
 ## Basic CI workflow with `--cov-sysmon`
 
@@ -57,6 +57,37 @@ Combine `actions/cache@v4` with `tia: "true"` and `cache: "true"` to skip unaffe
     tier: strict
 ```
 
+## Dynamic tracing workflow (`trace-out` and `trace-in`)
+
+To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.environ` reads once and reuse them across PR planning and incremental runs, pass `trace-out` (which automatically enables `--trace`) and optionally feed a restored trace file back via `trace-in`:
+
+```yaml
+- name: Restore pyrn dynamic trace
+  uses: actions/cache@v4
+  with:
+    path: artifacts/pyrn-trace.json
+    key: pyrn-trace-${{ runner.os }}-py312-${{ github.sha }}
+    restore-keys: |
+      pyrn-trace-${{ runner.os }}-py312-
+
+- name: Run impacted tests and update dynamic trace
+  id: pyrn
+  uses: dariuszpanas/pyrn@v0.3.1
+  with:
+    command: run
+    tia: "true"
+    base: origin/${{ github.base_ref }}
+    cache: "true"
+    cache-dir: ${{ runner.temp }}/pyrn-cache
+    trace-in: artifacts/pyrn-trace.json
+    trace-out: artifacts/pyrn-trace.json
+    workers: "4"
+    role: verify
+    tier: strict
+```
+
+When `trace-out` is combined with `trace-in` or `cache: "true"`, `pyrn` merges newly executed test traces with the previously loaded trace entries and always writes the updated trace file—even on a 100% cache hit—so incremental PR runs preserve trace coverage for unchanged tests. Reference `${{ steps.pyrn.outputs.trace-path }}` in downstream upload or inspection steps.
+
 See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas/pyrn/tree/main/examples):
 
 - `examples/ci-pytest-coverage.yml` — full-suite run with `--cov-sysmon` and coverage threshold check
@@ -81,7 +112,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `collect-only` | `"false"` | Collect matching tests inside workers without executing test bodies (`--collect-only`). |
 | `fail-on-empty` | `"false"` | Fail with exit code `5` (or `no-tests-exit-code`) when a non-TIA run collects 0 tests (`--fail-on-empty`). |
 | `no-tests-exit-code` | `""` | Custom exit code when a non-TIA run collects 0 tests (`--no-tests-exit-code`). |
-| `targets` | `""` | Space- or newline-separated test files or directories for `run`. |
+| `targets` | `""` | Space- or newline-separated test files, directories, or parametrized nodeids for `run` (preserves spaces inside `[...]` brackets and quotes). |
 | `cov-sysmon` | `"false"` | Enable built-in Python 3.12+ `COVERAGE_CORE=sysmon` capture and shard merge. |
 | `cov-branch` | `"false"` | Enable branch coverage measurement (`--cov-branch`; implies `--cov-sysmon`). |
 | `cov-append` | `"false"` | Append measured shards into an existing coverage data file (`--cov-append`; implies `--cov-sysmon`). |
@@ -93,14 +124,24 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `none`, `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
 | `cov-fail-under` | `""` | Minimum coverage percentage required to pass (`--cov-fail-under`; exits `1` when below threshold; implies `--cov-sysmon`). |
 | `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` with coverage capture (`--allow-partial-cov`). |
+| `no-cov` | `"false"` | Disable coverage capture even when configured in `pyproject.toml` / `pytest.ini` (`--no-cov`). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |
 | `base` | `""` | Git base ref for TIA symbol diffing (e.g., `origin/main`). |
-| `changed` | `""` | Comma-separated explicit changed repository-relative paths. |
+| `changed` | `""` | Comma- or newline-separated explicit changed repository-relative paths. |
+| `trace` | `"false"` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers (`--trace`). |
+| `trace-out` | `""` | Output path to write collected dynamic trace JSON (`--trace-out`; implies `--trace`). |
+| `trace-in` | `""` | Pre-existing dynamic trace JSON path to refine TIA edges and cache keys (`--trace-in`; supported by `run` and `plan`). |
+| `trace-granularity` | `""` | Dynamic tracing granularity for `run`: `file` (default), `test`, or `symbol` (`--trace-granularity`). |
+| `trace-symbols` | `"false"` | Enable per-symbol `rel_path::qualname` tracing when tracing is active (`--trace-symbols`). |
 | `cache` | `"false"` | Enable role-segregated SQLite WAL CAS test cache for `run`. |
 | `cache-dir` | `""` | Override base cache directory (pair with `actions/cache`). |
+| `commit-sha` | `""` | Commit SHA metadata recorded when seeding CAS cache entries (`--commit-sha`). |
 | `reruns` | `"0"` | Auto-rerun failing tests up to `N` times (`ExecVerdict::Flaky`). |
 | `exitfirst` | `"false"` | Exit immediately on the first deterministic failure (`-x` / `--exitfirst`). |
 | `maxfail` | `""` | Stop execution after `N` deterministic failures (`--maxfail`; `0` disables). |
+| `last-failed` | `"false"` | Re-run only the tests that failed on the previous run (`--lf` / `--last-failed`). |
+| `last-failed-no-failures` | `""` | Behavior for `--lf` when no prior failures are recorded: `all` or `none` (`--lfnf`). |
+| `failed-first` | `"false"` | Run previously failed test files first (`--ff` / `--failed-first`). |
 | `test-timeout` | `"60"` | Hard per-test watchdog timeout in seconds. |
 | `metrics-kv` | `"true"` | Emit `PYRN_METRIC key=value` line to stdout. |
 | `metrics-prefix` | `""` | Custom prefix for `--metrics-kv` output. |
@@ -113,9 +154,16 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `verbose` | `""` | Output verbosity for `run`: `0`/`false` (default), `1`/`true` (`-v`), or `2` (`-vv`). |
 | `quiet` | `"false"` | Decrease output verbosity and suppress the `Diagnostics` panel (`-q` / `--quiet`). |
 | `no-capture` | `"false"` | Disable pytest capture and stream live worker stdout (`-s` / `--no-capture`). |
+| `capture` | `""` | Pytest output capturing method for `run`: `fd`, `sys`, `no`, or `tee-sys` (`--capture`). |
 | `override-ini` | `""` | Newline-separated pytest ini overrides forwarded as `-o KEY=VAL`. |
+| `pythonwarnings` | `""` | Newline-separated Python warning filters forwarded as `-W SPEC`. |
 | `top-slow` | `""` | Number of slowest tests/files shown in diagnostics (`--top-slow` / `--durations`; `0` disables). |
-| `extra-args` | `""` | Whitespace-separated extra pytest arguments forwarded after `--`. |
+| `show-failures` | `""` | Maximum failures/flakes displayed in human diagnostics (`--show-failures`). |
+| `no-fast-path` | `"false"` | Disable direct fast-path execution (`--no-fast-path`). |
+| `no-shard-heavy` | `"false"` | Disable heavy-file sharding in the affinity LPT scheduler (`--no-shard-heavy`). |
+| `no-sqlite-template` | `"false"` | Disable SQLite migration template cloning (`--no-sqlite-template`). |
+| `all-files` | `"false"` | List every selected file in `plan` output (`--all-files`). |
+| `extra-args` | `""` | Extra pytest arguments forwarded after `--` (supports multiline inputs and quoted arguments). |
 | `version` | `"0.3.1"` | Verified release version of `pyrn` to install. |
 | `step-summary` | `"true"` | Append a structured Markdown summary table to `$GITHUB_STEP_SUMMARY`. |
 
@@ -123,7 +171,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 
 | Output | Description |
 | --- | --- |
-| `exit-code` | Exit code (`0`, `1`, or `2`). |
+| `exit-code` | Exit code (`0` pass/flaky, `1` test failure/timeout, `2` config/operational error, `5` no tests collected when `fail-on-empty` / `no-tests-exit-code` is enabled). |
 | `verdict` | Receipt verdict (`pass`, `flaky`, `failed`, `timed_out`, `config_error`). |
 | `passed` | Number of passed tests. |
 | `failed` | Number of failed, errored, crashed, or timed-out tests. |
@@ -131,9 +179,10 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `skipped` | Number of skipped tests. |
 | `wall-ms` | End-to-end wall-clock runtime in milliseconds. |
 | `fast-path-pct` | Percentage of executed tests handled by the direct fast-path. |
-| `receipt-path` | Persisted `CompactReceipt` path when `receipt-out` is set. |
-| `coverage-path` | Merged coverage path when `cov-out` is set. |
-| `junitxml-path` | Written JUnit XML report path when `junitxml` is set. |
+| `receipt-path` | Persisted `CompactReceipt` path when `receipt-out` is set and written. |
+| `coverage-path` | Merged coverage path when `command: run`, `cov-out` is set, and the file exists. |
+| `junitxml-path` | Written JUnit XML report path when `junitxml` is set and written. |
+| `trace-path` | Written dynamic trace JSON path when `trace-out` is set and written. |
 
 ## Related guides
 
