@@ -174,6 +174,12 @@ pub struct ParsedPyFile {
     /// `if TYPE_CHECKING:`, and `if __name__ == "__main__":` bodies).
     #[serde(default)]
     pub top_level_runtime_bound_names: BTreeSet<String>,
+    /// All module-scope names bound by assignments (including runtime-initialized objects like
+    /// `app = Flask(__name__)`, annotated assignments, tuple unpacking, conditional blocks,
+    /// defs/classes, and imports/re-exports). Used to resolve dotted references such as
+    /// `"webapp.app"` when the attribute lives in the module preamble rather than `symbols`.
+    #[serde(default)]
+    pub module_bound_names: BTreeSet<String>,
     /// Imports appearing exclusively inside `if TYPE_CHECKING:` blocks (not executed at runtime,
     /// tracked only so editing a type-checking-only module does not trigger false `FullVerified`).
     #[serde(default)]
@@ -467,6 +473,10 @@ pub fn parse_python_file(
     let ast_hash = compute_suite_ast_hash(&suite);
     let provenance = TopLevelProvenance::from_suite(&suite);
     let nested_rebindings = collect_nested_module_rebindings(&suite);
+    let mut module_bound_names = nested_rebindings.clone();
+    for stmt in &suite {
+        collect_stmt_bound_names_shallow(stmt, &mut module_bound_names);
+    }
     let (module_preamble_hash, symbols, preamble_referenced_names) =
         extract_symbol_table(&suite, &provenance, &nested_rebindings);
     let pure_surface = compute_pure_static_surface(&suite, config);
@@ -587,6 +597,7 @@ pub fn parse_python_file(
         defines_module_getattr: pure_surface.defines_module_getattr,
         top_level_runtime_imports: pure_surface.top_level_runtime_imports,
         top_level_runtime_bound_names: pure_surface.top_level_runtime_bound_names,
+        module_bound_names,
         type_checking_imports: ctx.type_checking_imports,
     }
 }
@@ -1980,6 +1991,7 @@ fn fallback_parsed(
         defines_module_getattr: true,
         top_level_runtime_imports: Vec::new(),
         top_level_runtime_bound_names: BTreeSet::new(),
+        module_bound_names: BTreeSet::new(),
         type_checking_imports: Vec::new(),
     }
 }
@@ -3924,6 +3936,8 @@ fn extract_explicit_module_call(
             (&["target"], true, 0)
         } else if callee == "import_string" || callee.ends_with(".import_string") {
             (&["import_name"], false, 1)
+        } else if callee == "resolve_name" || callee.ends_with(".resolve_name") {
+            (&["name"], false, 1)
         } else if callee == "from_object" || callee.ends_with(".from_object") {
             // `from_object(MyConfigClass)` passes an already-imported object (`Name`/`Attribute`),
             // whereas dynamic string expressions (e.g. `from_object(f"pkg.{env}")`) are unresolvable.

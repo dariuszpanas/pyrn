@@ -3225,3 +3225,86 @@ fn graph_config_from_project_preserves_explicit_discovery_overrides_against_root
         "candidate pytest.ini must not suppress base_tree's authoritative tests"
     );
 }
+
+#[test]
+fn runtime_initialized_module_attrs_resolve_via_resolve_name_and_bare_dotted_strings() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"resolve-name-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    base.insert(
+        "webapp.py",
+        b"def make_app(ver):\n    return {'version': ver}\n\napp = make_app('v1')\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_resolve_name.py",
+        b"import pkgutil\ndef test_rn():\n    assert pkgutil.resolve_name('webapp.app')['version'] == 'v1'\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_resolve_colon.py",
+        b"import pkgutil\ndef test_rc():\n    assert pkgutil.resolve_name('webapp:app')['version'] == 'v1'\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_bare_ref.py",
+        b"TARGET = 'webapp.app'\ndef test_bare():\n    assert TARGET\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated_string.py",
+        b"def test_u():\n    assert 'webapp.nonexistent' != ''\n".to_vec(),
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    // Edit ONLY the runtime-initialized preamble assignment `app = make_app('v2')`!
+    let mut edit = base.clone();
+    edit.insert(
+        "webapp.py",
+        b"def make_app(ver):\n    return {'version': ver}\n\napp = make_app('v2')\n".to_vec(),
+    );
+
+    let plan = plan_python_tests(Some(&base), &edit, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        plan.selected_files,
+        vec![
+            "tests/test_bare_ref.py".to_owned(),
+            "tests/test_resolve_colon.py".to_owned(),
+            "tests/test_resolve_name.py".to_owned(),
+        ],
+        "editing runtime-initialized webapp.app must select resolve_name and bare dotted-string tests under mapped_only without coupling webapp.nonexistent"
+    );
+
+    let g_edit = DependencyGraph::build(&edit, None, GraphConfig::default());
+    let k_edit: BTreeMap<String, _> = g_edit
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    for nid in [
+        "tests/test_resolve_name.py::test_rn",
+        "tests/test_resolve_colon.py::test_rc",
+        "tests/test_bare_ref.py::test_bare",
+    ] {
+        assert_ne!(
+            k_base[nid].cache_key, k_edit[nid].cache_key,
+            "editing webapp.app initialization must invalidate CAS key for {nid}"
+        );
+    }
+    assert_eq!(
+        k_base["tests/test_unrelated_string.py::test_u"].cache_key,
+        k_edit["tests/test_unrelated_string.py::test_u"].cache_key,
+        "webapp.nonexistent must remain uncoupled"
+    );
+}
