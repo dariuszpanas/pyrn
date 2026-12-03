@@ -16,9 +16,10 @@ use crate::discovery::{
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
-    CacheLayout, generate_auth_token, has_non_empty_cov_filters,
-    merge_coverage_shards_with_options, resolve_cov_config, short_sandbox_root,
-    validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
+    CacheLayout, generate_auth_token, has_non_empty_cov_filters, invalidate_pycache_for_dirs,
+    invalidate_pycache_for_rel_paths, merge_coverage_shards_with_options, prepare_pycache_prefix,
+    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
+    validate_cov_report_specs,
 };
 use crate::progress::DaemonProgressGuard;
 use crate::protocol::{
@@ -382,6 +383,15 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     if let Some((ref interp_fp, _)) = new_runtime_env {
                         spawn_spec.python_exe =
                             interp_fp.resolved_python_exe.to_string_lossy().into_owned();
+                        if runtime_env_changed
+                            && let Ok(pycache_prefix) = prepare_pycache_prefix(
+                                &spawn_spec.python_exe,
+                                &spawn_spec.project_root,
+                            )
+                        {
+                            let _ =
+                                invalidate_pycache_for_dirs(&pycache_prefix, &interp_fp.site_dirs);
+                        }
                     }
                     spawn_spec.pure_autouse_guards = pyrn_cfg.pure_autouse_guards.clone();
                     spawn_spec.pure_collection_hooks = pyrn_cfg.pure_collection_hooks.clone();
@@ -747,6 +757,24 @@ async fn broadcast_invalidate_all(
     spawn_spec: &WorkerSpawnSpec,
     listener: &Arc<Mutex<TcpListener>>,
 ) -> Result<Vec<LiveWorker>> {
+    // Unlink persistent `.pyc` / `*-pytest-*.pyc` entries for edited test files BEFORE warm
+    // workers evict `sys.modules` and re-collect, preventing same-second same-size bytecode hits.
+    if !changed_paths.is_empty() {
+        let mut prefixes = std::collections::BTreeSet::new();
+        for w in &pool {
+            if let Some(ref p) = w.sandbox.pycache_prefix {
+                prefixes.insert(p.clone());
+            }
+        }
+        if let Ok(p) = prepare_pycache_prefix(&spawn_spec.python_exe, &spawn_spec.project_root) {
+            prefixes.insert(p);
+        }
+        for prefix in prefixes {
+            let _ =
+                invalidate_pycache_for_rel_paths(&prefix, &spawn_spec.project_root, changed_paths);
+        }
+    }
+
     let mut handles = Vec::with_capacity(pool.len());
     for mut w in pool {
         let changed = changed_paths.to_vec();
