@@ -2625,25 +2625,93 @@ fn deleting_unimported_source_module_fails_closed_and_selects_dynamic_importers(
         "mapped_only must still select dynamic-import test on deleted non-test module"
     );
 
-    // 3. Deleting an unimported TEST file (`tests/test_unused.py`) in the same repo (even though
-    //    `src/cli.py` and `tests/test_dyn.py` call `importlib.import_module`) stays 0-impact!
-    let mut cand_del_test = base.clone();
-    cand_del_test.remove("tests/test_unused.py");
-    let plan_del_test =
-        plan_python_tests(Some(&base), &cand_del_test, None, &PlanOptions::default());
+    // 3. Deleting a TEST file (`tests/test_plugin.py`) when a remaining test performs an
+    //    unresolvable dynamic import (`importlib.import_module(f"tests.test_{name}")`) MUST
+    //    fail closed (`FullVerified`) under `full` and select that dynamic-importer test under
+    //    `mapped_only`!
+    let mut dyn_test_base = InMemoryTree::default();
+    dyn_test_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"dyn-test-del\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    dyn_test_base.insert(
+        "tests/test_plugin.py",
+        b"PLUGIN_FLAG = True\ndef test_p(): assert PLUGIN_FLAG\n".to_vec(),
+    );
+    dyn_test_base.insert(
+        "tests/test_loader.py",
+        b"import importlib\ndef test_load():\n    name = 'plugin'\n    assert importlib.import_module(f'tests.test_{name}').PLUGIN_FLAG\n".to_vec(),
+    );
+    dyn_test_base.insert(
+        "tests/test_plain.py",
+        b"def test_ok(): assert True\n".to_vec(),
+    );
+    let mut dyn_test_cand = dyn_test_base.clone();
+    dyn_test_cand.remove("tests/test_plugin.py");
+    let plan_dyn_test_full = plan_python_tests(
+        Some(&dyn_test_base),
+        &dyn_test_cand,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_dyn_test_full.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "deleting test file when dynamic importer reaches tests must fail closed under policy=full"
+    );
+    assert!(
+        plan_dyn_test_full
+            .selected_files
+            .contains(&"tests/test_loader.py".to_owned()),
+        "FullVerified fallback must include tests/test_loader.py, got {:?}",
+        plan_dyn_test_full.selected_files
+    );
+
+    let mut dyn_test_mo_base = dyn_test_base.clone();
+    dyn_test_mo_base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    let mut dyn_test_mo_cand = dyn_test_mo_base.clone();
+    dyn_test_mo_cand.remove("tests/test_plugin.py");
+    let plan_dyn_test_mo = plan_python_tests(
+        Some(&dyn_test_mo_base),
+        &dyn_test_mo_cand,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_dyn_test_mo.selected_files,
+        vec!["tests/test_loader.py".to_owned()],
+        "mapped_only must select dynamic-import test on deleted test file"
+    );
+
+    // 4. When dynamic importers do NOT reach any test (e.g. only an unreachable script `src/cli.py`),
+    //    deleting an unimported TEST file (`tests/test_unused.py`) stays 0-impact!
+    let mut clean_base = base.clone();
+    clean_base.remove("tests/test_dyn.py");
+    let mut clean_cand = clean_base.clone();
+    clean_cand.remove("tests/test_unused.py");
+    let plan_del_test = plan_python_tests(
+        Some(&clean_base),
+        &clean_cand,
+        None,
+        &PlanOptions::default(),
+    );
     assert_eq!(
         plan_del_test.impact.effective_tier,
         ConfidenceTier::StrictImpacted,
-        "deleting unimported test file must not trigger FullVerified: {:?}",
+        "deleting unimported test file with no test-reachable dynamic importers must stay StrictImpacted: {:?}",
         plan_del_test.impact.full_fallback_reasons
     );
     assert!(
         plan_del_test.selected_files.is_empty(),
-        "deleting unimported test file must select 0 tests, got {:?}",
+        "deleting unimported test file with no test-reachable dynamic importers must select 0 tests, got {:?}",
         plan_del_test.selected_files
     );
 
-    // 4. Deleting an unreferenced non-test source module in a repo WITHOUT visible `importlib`
+    // 5. Deleting an unreferenced non-test source module in a repo WITHOUT visible `importlib`
     //    calls still fails closed (`FullVerified`) under `unknown_path_policy=full`.
     let mut plain_base = InMemoryTree::default();
     plain_base.insert(

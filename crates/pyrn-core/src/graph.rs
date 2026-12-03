@@ -1740,14 +1740,20 @@ impl DependencyGraph {
                     impacted_map.entry(tf).or_default().insert(reason);
                 }
                 if !del_matched_any {
+                    let has_dyn_tests = is_deleted_py
+                        && !cached_dyn_importer_tests
+                            .get_or_insert_with(|| self.unresolved_dynamic_importer_tests())
+                            .is_empty();
                     // Only exempt unreferenced deleted TEST files (when all remaining Python
-                    // files parsed cleanly) and known unreferenced safe doc files.
-                    // Unmapped deleted non-test Python modules remain fail-closed under
-                    // `unknown_path_policy=full` (matching modified unmapped modules) so
-                    // dynamically loaded modules (e.g. `import_module(f"plugin_{1}")`) are
-                    // never silently skipped.
+                    // files parsed cleanly and no test-reachable unresolved dynamic importers
+                    // exist) and known unreferenced safe doc files.
+                    // Unmapped deleted non-test Python modules (or deleted test files when
+                    // unresolved dynamic importers can reach tests) remain fail-closed under
+                    // `unknown_path_policy=full` so dynamically loaded modules (e.g.
+                    // `import_module(f"tests.test_{name}")`) are never silently skipped.
                     let is_safe_deleted = (is_deleted_test_file
-                        && self.timings.py_parse_fallbacks == 0)
+                        && self.timings.py_parse_fallbacks == 0
+                        && !has_dyn_tests)
                         || is_known_unreferenced_safe_file(changed);
                     if !is_safe_deleted {
                         if self.config.unknown_path_policy == UnknownPathPolicy::Full {
@@ -1755,12 +1761,12 @@ impl DependencyGraph {
                             full_fallback_reasons.push(format!(
                                 "unmapped deleted file under fail-closed unknown_path_policy=full: {changed}"
                             ));
-                        } else if is_deleted_py {
+                        } else if has_dyn_tests
+                            && let Some(dyn_tests) = cached_dyn_importer_tests.as_ref()
+                        {
                             // Even under `MappedOnly`, conservatively select tests reachable
                             // from files performing unresolvable dynamic imports.
-                            let dyn_tests = cached_dyn_importer_tests
-                                .get_or_insert_with(|| self.unresolved_dynamic_importer_tests());
-                            for tf in dyn_tests.iter() {
+                            for tf in dyn_tests {
                                 impacted_map
                                     .entry(tf.clone())
                                     .or_default()
