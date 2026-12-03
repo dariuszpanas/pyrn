@@ -182,6 +182,119 @@ struct PyFileStamp {
     racily_clean: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct RepoPycacheManifest {
+    #[serde(default)]
+    files: BTreeMap<String, PyFileStamp>,
+    /// Tracks repository-relative directory symlinks (`rel_path -> "<read_link>\0<canonical>"`)
+    /// so retargeting or removing a directory symlink invalidates all mirrored `.pyc` files under
+    /// that symlink even when old/new target files share identical sizes and non-racy timestamps.
+    #[serde(default)]
+    dir_symlinks: BTreeMap<String, String>,
+}
+
+fn repo_manifest_paths(pycache_prefix: &Path, canon_root: &Path) -> (PathBuf, PathBuf, String) {
+    let proj_fp = blake3::hash(canon_root.to_string_lossy().as_bytes())
+        .to_hex()
+        .as_str()[..16]
+        .to_owned();
+    let manifest_dir = pycache_prefix.join(".pyrn-manifests");
+    let manifest_path = manifest_dir.join(format!("{proj_fp}_v2.json"));
+    (manifest_dir, manifest_path, proj_fp)
+}
+
+fn load_repo_manifest(manifest_path: &Path) -> RepoPycacheManifest {
+    fs::read_to_string(manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_repo_manifest(
+    manifest_dir: &Path,
+    manifest_path: &Path,
+    proj_fp: &str,
+    tag: &str,
+    manifest: &RepoPycacheManifest,
+) {
+    if fs::create_dir_all(manifest_dir).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string(manifest) else {
+        return;
+    };
+    let mut rnd = [0u8; 4];
+    let _ = getrandom::fill(&mut rnd);
+    let tmp = manifest_dir.join(format!(
+        "{proj_fp}.{tag}.{}.{:02x}{:02x}{:02x}{:02x}",
+        std::process::id(),
+        rnd[0],
+        rnd[1],
+        rnd[2],
+        rnd[3]
+    ));
+    if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, manifest_path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn dir_symlink_signature(sym_path: &Path) -> Option<String> {
+    if !sym_path
+        .symlink_metadata()
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+        || !sym_path.is_dir()
+    {
+        return None;
+    }
+    let raw_link = fs::read_link(sym_path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let canon_target =
+        clean_canonical_path(fs::canonicalize(sym_path).unwrap_or_else(|_| sym_path.to_path_buf()));
+    Some(format!("{raw_link}\0{}", canon_target.to_string_lossy()))
+}
+
+/// Recursively unlink all mirrored `.pyc` files under `<pycache_prefix>/<repo>/<rel_dir>` (for
+/// both canonical and raw root spellings when they differ).
+fn unlink_mirrored_pyc_subtree(
+    pycache_prefix: &Path,
+    canon_root: &Path,
+    raw_root: Option<&Path>,
+    rel_dir: &Path,
+) -> usize {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    push_in_repo_mirror_paths(
+        &mut targets,
+        pycache_prefix,
+        &canon_root.join(rel_dir),
+        canon_root,
+        raw_root,
+    );
+    let mut removed = 0usize;
+    for dir in targets {
+        let long_dir = to_long_fs_path(&dir);
+        if !long_dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&dir).follow_links(false).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc"))
+                && fs::remove_file(to_long_fs_path(p)).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 fn strip_root_for_pycache_mirror(abs_path: &Path) -> PathBuf {
     let mut rel = PathBuf::new();
     for comp in abs_path.components() {
@@ -511,9 +624,23 @@ pub fn invalidate_pycache_for_rel_paths(
         }
         let rel_native = Path::new(&norm);
         let abs_canon = canon_root.join(rel_native);
-        unlinked += unlink_pyc_for_source(pycache_prefix, &abs_canon);
-        if raw_differs {
-            unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(rel_native));
+        if abs_canon
+            .symlink_metadata()
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+            && abs_canon.is_dir()
+        {
+            unlinked += unlink_mirrored_pyc_subtree(
+                pycache_prefix,
+                &canon_root,
+                raw_differs.then_some(&raw_root),
+                rel_native,
+            );
+        } else {
+            unlinked += unlink_pyc_for_source(pycache_prefix, &abs_canon);
+            if raw_differs {
+                unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(rel_native));
+            }
         }
         normalized_rels.insert(norm);
 
@@ -606,34 +733,36 @@ pub fn invalidate_pycache_for_rel_paths(
         }
     }
 
-    // Evict invalidated paths from the repo manifest so the next cold scan re-hashes them.
-    let proj_fp = blake3::hash(canon_root.to_string_lossy().as_bytes()).to_hex();
-    let manifest_dir = pycache_prefix.join(".pyrn-manifests");
-    let manifest_path = manifest_dir.join(format!("{}.json", &proj_fp.as_str()[..16]));
-    if let Ok(raw) = fs::read_to_string(&manifest_path)
-        && let Ok(mut manifest) = serde_json::from_str::<BTreeMap<String, PyFileStamp>>(&raw)
-    {
+    // Evict invalidated paths from the repo manifest (and prune any tracked directory symlinks
+    // whose targets changed or were removed) so warm & subsequent cold runs stay consistent.
+    let (manifest_dir, manifest_path, proj_fp) = repo_manifest_paths(pycache_prefix, &canon_root);
+    if manifest_path.is_file() {
+        let mut manifest = load_repo_manifest(&manifest_path);
         let mut modified = false;
         for norm in &normalized_rels {
-            if manifest.remove(norm).is_some() {
+            if manifest.files.remove(norm).is_some() {
                 modified = true;
             }
         }
-        if modified && let Ok(json) = serde_json::to_string(&manifest) {
-            let mut rnd = [0u8; 4];
-            let _ = getrandom::fill(&mut rnd);
-            let tmp = manifest_dir.join(format!(
-                "{}.inv.{}.{:02x}{:02x}{:02x}{:02x}",
-                &proj_fp.as_str()[..16],
-                std::process::id(),
-                rnd[0],
-                rnd[1],
-                rnd[2],
-                rnd[3]
-            ));
-            if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &manifest_path).is_err() {
-                let _ = fs::remove_file(&tmp);
+        let mut changed_dir_symlinks: Vec<String> = Vec::new();
+        for (rel_dir, prev_sig) in &manifest.dir_symlinks {
+            let cur_sig = dir_symlink_signature(&canon_root.join(rel_dir));
+            if cur_sig.as_deref() != Some(prev_sig.as_str()) {
+                unlinked += unlink_mirrored_pyc_subtree(
+                    pycache_prefix,
+                    &canon_root,
+                    raw_differs.then_some(&raw_root),
+                    Path::new(rel_dir),
+                );
+                changed_dir_symlinks.push(rel_dir.clone());
             }
+        }
+        for rel_dir in changed_dir_symlinks {
+            manifest.dir_symlinks.remove(&rel_dir);
+            modified = true;
+        }
+        if modified {
+            save_repo_manifest(&manifest_dir, &manifest_path, &proj_fp, "inv", &manifest);
         }
     }
 
@@ -687,20 +816,14 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         return 0;
     }
 
-    let proj_fp = blake3::hash(canon_root.to_string_lossy().as_bytes()).to_hex();
-    let manifest_dir = pycache_prefix.join(".pyrn-manifests");
-    let manifest_path = manifest_dir.join(format!("{}.json", &proj_fp.as_str()[..16]));
-
-    let prev: BTreeMap<String, PyFileStamp> = fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let (manifest_dir, manifest_path, proj_fp) = repo_manifest_paths(pycache_prefix, &canon_root);
+    let prev = load_repo_manifest(&manifest_path);
 
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
 
-    let mut next: BTreeMap<String, PyFileStamp> = BTreeMap::new();
+    let mut next = RepoPycacheManifest::default();
     let mut skipped_mirror_roots: Vec<PathBuf> = Vec::new();
     let mut unlinked = 0usize;
     let raw_differs = raw_root != canon_root;
@@ -726,10 +849,25 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
                     continue;
                 }
             } else if entry.file_type().is_symlink() && entry.path().is_dir() {
+                let sym_path = entry.path();
+                if let Ok(rel_dir) = sym_path.strip_prefix(&canon_root)
+                    && let Some(sig) = dir_symlink_signature(sym_path)
+                {
+                    let rel_key = rel_dir.to_string_lossy().replace('\\', "/");
+                    if prev.dir_symlinks.get(&rel_key) != Some(&sig) {
+                        unlinked += unlink_mirrored_pyc_subtree(
+                            pycache_prefix,
+                            &canon_root,
+                            raw_differs.then_some(&raw_root),
+                            rel_dir,
+                        );
+                    }
+                    next.dir_symlinks.insert(rel_key, sig);
+                }
                 push_in_repo_mirror_paths(
                     &mut skipped_mirror_roots,
                     pycache_prefix,
-                    entry.path(),
+                    sym_path,
                     &canon_root,
                     raw_differs.then_some(&raw_root),
                 );
@@ -770,7 +908,7 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
             || now_ns <= mtime_ns
             || now_ns.saturating_sub(mtime_ns) < PYCACHE_RACY_WINDOW_NS;
 
-        let prev_entry = prev.get(&rel);
+        let prev_entry = prev.files.get(&rel);
         // Always content-hash symlinked `.py` files so target edits or retargeted symlinks never
         // bypass invalidation even when target size/mtime appear unchanged.
         let stat_clean = !is_symlink
@@ -784,7 +922,7 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
 
         if stat_clean {
             if let Some(p) = prev_entry {
-                next.insert(rel, p.clone());
+                next.files.insert(rel, p.clone());
             }
             continue;
         }
@@ -803,7 +941,7 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
             }
         }
 
-        next.insert(
+        next.files.insert(
             rel,
             PyFileStamp {
                 size,
@@ -816,8 +954,8 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
     }
 
     // Unlink any `.pyc` left behind for `.py` files deleted since the last run.
-    for old_rel in prev.keys() {
-        if !next.contains_key(old_rel) {
+    for old_rel in prev.files.keys() {
+        if !next.files.contains_key(old_rel) {
             let rel_native = Path::new(old_rel);
             unlinked += unlink_pyc_for_source(pycache_prefix, &canon_root.join(rel_native));
             if raw_differs {
@@ -826,24 +964,21 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         }
     }
 
-    if next != prev && fs::create_dir_all(&manifest_dir).is_ok() {
-        let mut rnd = [0u8; 4];
-        let _ = getrandom::fill(&mut rnd);
-        let tmp = manifest_dir.join(format!(
-            "{}.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
-            &proj_fp.as_str()[..16],
-            std::process::id(),
-            rnd[0],
-            rnd[1],
-            rnd[2],
-            rnd[3]
-        ));
-        if let Ok(json) = serde_json::to_string(&next)
-            && fs::write(&tmp, json).is_ok()
-            && fs::rename(&tmp, &manifest_path).is_err()
-        {
-            let _ = fs::remove_file(&tmp);
+    // Unlink any mirrored `.pyc` subtree left behind for directory symlinks removed or replaced
+    // since the last run.
+    for old_dir_rel in prev.dir_symlinks.keys() {
+        if !next.dir_symlinks.contains_key(old_dir_rel) {
+            unlinked += unlink_mirrored_pyc_subtree(
+                pycache_prefix,
+                &canon_root,
+                raw_differs.then_some(&raw_root),
+                Path::new(old_dir_rel),
+            );
         }
+    }
+
+    if next != prev {
+        save_repo_manifest(&manifest_dir, &manifest_path, &proj_fp, "tmp", &next);
     }
 
     let mut project_mirror_roots =
