@@ -9,14 +9,17 @@ use pyrn_runner::discovery::{
     effective_worker_pytest_args, has_strict_module_hook, parse_pyrn_run_cli_discovery_args,
     scan_repo_fingerprint,
 };
-use pyrn_runner::protocol::ResourceLane;
+use pyrn_runner::protocol::{DaemonResponse, ResourceLane, SlotRole};
 use pyrn_runner::resources::{
     DEFAULT_WORKER_MEM_MB, HostConstraints, WorkloadEstimate, WorkloadProfile,
     resolve_worker_budget, resolve_worker_budget_for_workload,
 };
 use pyrn_runner::scheduler::{AffinityWorkQueue, TimingHistory, WorkUnit, recommend_worker_count};
 use pyrn_runner::supervisor::{RunConfig, execute_cold_run};
-use pyrn_runner::{UnifiedRunOptions, execute_unified_run};
+use pyrn_runner::{
+    DaemonServeConfig, UnifiedRunOptions, daemon_status, daemon_stop, execute_unified_run,
+    execute_via_daemon, serve_daemon,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -670,7 +673,10 @@ fn discovery_fallbacks_for_missing_tests_dir_doctest_modules_and_cli_overrides()
     let cfg_doc = PyrnConfig::load_from_dir(dir_doc.path());
     let doc_files = discover_test_files(dir_doc.path(), &[], None, &cfg_doc).unwrap();
     let doc_rels: Vec<&str> = doc_files.iter().map(|f| f.rel_path.as_str()).collect();
-    assert_eq!(doc_rels, vec!["src/calc.py", "tests/test_dummy.py"]);
+    assert_eq!(
+        doc_rels,
+        vec!["src/calc.py", "tests/conftest.py", "tests/test_dummy.py"]
+    );
 
     // Explicit `--doctest-modules` in extra_pytest_args targeting `src/` even without addopts.
     let dir_doc_cli = tempfile::tempdir().expect("tempdir");
@@ -1714,4 +1720,280 @@ async fn cached_unified_run_honors_override_ini_testpaths_custom_config_and_pyte
         );
         assert_eq!(run1.report.failed, 0);
     }
+}
+
+#[tokio::test]
+async fn programmatic_cold_and_daemon_runs_honor_explicit_doctest_and_config_options() {
+    let py = test_python();
+
+    // 1. Programmatic `execute_cold_run` with explicit `extra_pytest_args = ["--doctest-modules"]`
+    //    (and NO config `addopts`) must discover and execute `src/calc.py` doctests.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("cache_dir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("src/calc.py"),
+            "def add(a, b):\n    \"\"\"\n    >>> add(2, 3)\n    5\n    \"\"\"\n    return a + b\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_dummy.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+
+        let cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            workers: Some(1),
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            extra_pytest_args: vec!["--doctest-modules".to_owned()],
+            ..RunConfig::default()
+        };
+
+        let pass_rep = execute_cold_run(&cfg).await.expect("programmatic cold run");
+        assert_eq!(pass_rep.exit_code, 0, "{pass_rep:?}");
+        assert_eq!(
+            pass_rep.passed, 2,
+            "programmatic cold run with --doctest-modules must run src/calc.py doctest + unit test: {pass_rep:?}"
+        );
+        assert_eq!(pass_rep.failed, 0);
+
+        fs::write(
+            root.join("src/calc.py"),
+            "def add(a, b):\n    \"\"\"\n    >>> add(2, 2)\n    999\n    \"\"\"\n    return a + b\n",
+        )
+        .unwrap();
+        let fail_rep = execute_cold_run(&cfg)
+            .await
+            .expect("programmatic cold fail run");
+        assert_eq!(fail_rep.exit_code, 1, "{fail_rep:?}");
+        assert_eq!(fail_rep.passed, 1);
+        assert_eq!(fail_rep.failed, 1);
+    }
+
+    // 2. Programmatic `execute_cold_run` with explicit `config_file = Some(custom.ini)` must
+    //    discover and execute `custom.ini`'s suite without CLI argv parsing.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("cache_dir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("my_specs")).unwrap();
+        fs::write(
+            root.join("custom.ini"),
+            "[pytest]\ntestpaths = my_specs\npython_files = spec_*.py\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("my_specs/spec_one.py"),
+            "def test_spec():\n    assert True\n",
+        )
+        .unwrap();
+
+        let cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            workers: Some(1),
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            config_file: Some(root.join("custom.ini")),
+            ..RunConfig::default()
+        };
+        let rep = execute_cold_run(&cfg).await.expect("custom.ini cold run");
+        assert_eq!(rep.exit_code, 0, "{rep:?}");
+        assert_eq!(
+            rep.passed, 1,
+            "programmatic cold run with config_file must discover my_specs/spec_one.py: {rep:?}"
+        );
+        assert_eq!(rep.failed, 0);
+    }
+
+    // 3. Programmatic `serve_daemon` + `execute_via_daemon` with
+    //    `DaemonServeConfig.extra_pytest_args = ["--doctest-modules"]` (and NO config `addopts`)
+    //    must discover and execute `src/calc.py` doctests across warm and recycled runs.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("cache_dir");
+        let root = dir.path().to_path_buf();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("src/calc.py"),
+            "def mul(a, b):\n    \"\"\"\n    >>> mul(3, 4)\n    12\n    \"\"\"\n    return a * b\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_dummy.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+
+        let daemon_cfg = DaemonServeConfig {
+            project_root: root.clone(),
+            python_exe: py.clone(),
+            config_file: None,
+            markers: None,
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            sqlite_template: false,
+            extra_pytest_args: vec!["--doctest-modules".to_owned()],
+        };
+        let server_handle = tokio::spawn(async move {
+            let _ = serve_daemon(daemon_cfg).await;
+        });
+
+        let mut ready = false;
+        for _ in 0..60 {
+            if let Ok(DaemonResponse::Status { workers_total, .. }) =
+                daemon_status(&root, &py, SlotRole::Agent, Some(cache_dir.path())).await
+                && workers_total == 1
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(ready, "warm daemon failed to start");
+
+        let run_cfg = RunConfig {
+            project_root: root.clone(),
+            python_exe: py.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        };
+
+        let pass_rep = execute_via_daemon(&run_cfg)
+            .await
+            .expect("daemon doctest pass run");
+        assert_eq!(pass_rep.exit_code, 0, "{pass_rep:?}");
+        assert_eq!(
+            pass_rep.passed, 2,
+            "daemon run with --doctest-modules must run src/calc.py doctest + unit test: {pass_rep:?}"
+        );
+        assert_eq!(pass_rep.failed, 0);
+
+        fs::write(
+            root.join("src/calc.py"),
+            "def mul(a, b):\n    \"\"\"\n    >>> mul(3, 4)\n    999\n    \"\"\"\n    return a * b\n",
+        )
+        .unwrap();
+        let fail_rep = execute_via_daemon(&run_cfg)
+            .await
+            .expect("daemon doctest fail run");
+        assert_eq!(fail_rep.exit_code, 1, "{fail_rep:?}");
+        assert_eq!(fail_rep.passed, 1);
+        assert_eq!(fail_rep.failed, 1);
+
+        let _ = daemon_stop(&root, &py, SlotRole::Agent, Some(cache_dir.path())).await;
+        let _ = server_handle.await;
+    }
+}
+
+#[tokio::test]
+async fn doctest_modules_discovers_and_executes_conftest_doctests_uncached_and_cached() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tempfile::tempdir().expect("cache_dir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("tests/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = \"--doctest-modules\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        "def root_helper(a, b):\n    \"\"\"\n    >>> root_helper(2, 3)\n    5\n    \"\"\"\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/conftest.py"),
+        "def sub_helper(x):\n    \"\"\"\n    >>> sub_helper(10)\n    11\n    \"\"\"\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_dummy.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    // Uncached cold run must discover & execute root `conftest.py`, `tests/conftest.py`, and unit test.
+    let cold_cfg = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        ..RunConfig::default()
+    };
+    let cold_rep = execute_cold_run(&cold_cfg)
+        .await
+        .expect("uncached conftest doctest run");
+    assert_eq!(cold_rep.exit_code, 0, "{cold_rep:?}");
+    assert_eq!(
+        cold_rep.passed, 3,
+        "expected root conftest + tests/conftest doctests + unit test to pass: {cold_rep:?}"
+    );
+    assert_eq!(cold_rep.failed, 0);
+
+    // Cached unified run must also discover & execute both `conftest.py` doctests.
+    let unified_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py,
+            workers: Some(1),
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run1 = execute_unified_run(&unified_opts)
+        .await
+        .expect("cached conftest doctest run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report);
+    assert_eq!(run1.report.passed, 3, "{:?}", run1.report);
+    assert_eq!(run1.report.failed, 0);
+
+    // Run 2 (unchanged): `tests/test_dummy.py` hits CAS while both `conftest.py` doctests still execute.
+    let run2 = execute_unified_run(&unified_opts)
+        .await
+        .expect("cached conftest doctest run 2");
+    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report);
+    assert_eq!(run2.report.tests_cached, 1, "{:?}", run2.report);
+    assert_eq!(run2.report.passed, 2, "{:?}", run2.report);
+    assert_eq!(run2.report.failed, 0);
+
+    // Breaking a doctest in `conftest.py` must fail in both uncached and `--cache` runs.
+    fs::write(
+        root.join("conftest.py"),
+        "def root_helper(a, b):\n    \"\"\"\n    >>> root_helper(2, 3)\n    999\n    \"\"\"\n    return a + b\n",
+    )
+    .unwrap();
+    let cold_fail = execute_cold_run(&cold_cfg)
+        .await
+        .expect("uncached conftest doctest fail");
+    assert_eq!(cold_fail.exit_code, 1, "{cold_fail:?}");
+    assert_eq!(cold_fail.failed, 1);
+    assert_eq!(cold_fail.passed, 2);
+
+    let cached_fail = execute_unified_run(&unified_opts)
+        .await
+        .expect("cached conftest doctest fail");
+    assert_eq!(cached_fail.report.exit_code, 1, "{:?}", cached_fail.report);
+    assert_eq!(cached_fail.report.failed, 1);
+    assert_eq!(
+        cached_fail.report.passed + cached_fail.report.tests_cached,
+        2
+    );
 }

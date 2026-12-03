@@ -589,10 +589,6 @@ pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) explicit_testpaths: bool,
 }
 
-pub(crate) fn is_conftest_rel(rel: &str) -> bool {
-    rel == "conftest.py" || rel.ends_with("/conftest.py")
-}
-
 fn read_text_lossy(path: &Path) -> Option<String> {
     fs::read(path)
         .ok()
@@ -1103,15 +1099,6 @@ fn parse_pytest_override_args(
     }
 }
 
-fn resolve_effective_discovery_config(
-    root_canon: &Path,
-    base: &PyrnConfig,
-    options: &DiscoveryOptions<'_>,
-) -> EffectiveDiscoveryConfig {
-    let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
-    resolve_effective_discovery_config_with_env(root_canon, base, options, env_addopts.as_deref())
-}
-
 fn resolve_effective_discovery_config_with_env(
     root_canon: &Path,
     base: &PyrnConfig,
@@ -1327,8 +1314,31 @@ pub fn effective_worker_pytest_args(
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
 ) -> Vec<String> {
-    let (_eff_cfg, doctest_modules) =
-        apply_pytest_cli_overrides(project_root, base, config_file, extra_pytest_args);
+    let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    effective_worker_pytest_args_with_env(
+        project_root,
+        base,
+        config_file,
+        extra_pytest_args,
+        env_addopts.as_deref(),
+    )
+}
+
+#[must_use]
+pub(crate) fn effective_worker_pytest_args_with_env(
+    project_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+) -> Vec<String> {
+    let (_eff_cfg, doctest_modules) = apply_pytest_cli_overrides_with_env_addopts(
+        project_root,
+        base,
+        config_file,
+        extra_pytest_args,
+        env_addopts,
+    );
     let mut out = extra_pytest_args.to_vec();
     if doctest_modules && !out.iter().any(|arg| arg == "--doctest-modules") {
         out.push("--doctest-modules".to_owned());
@@ -1853,11 +1863,31 @@ pub fn discover_test_files_with_options(
     config: &PyrnConfig,
     options: &DiscoveryOptions<'_>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
+    let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    discover_test_files_with_options_and_env(
+        project_root,
+        targets,
+        exclude_markers,
+        config,
+        options,
+        env_addopts.as_deref(),
+    )
+}
+
+pub(crate) fn discover_test_files_with_options_and_env(
+    project_root: &Path,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    env_addopts: Option<&str>,
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
     let resolved = resolve_targets(&root_canon, targets)?;
-    let effective = resolve_effective_discovery_config(&root_canon, config, options);
+    let effective =
+        resolve_effective_discovery_config_with_env(&root_canon, config, options, env_addopts);
     let cfg = &effective.config;
     let doctest_modules = effective.doctest_modules;
     let gitignore = GitIgnoreMatcher::for_repo(&root_canon);
@@ -1916,7 +1946,7 @@ pub fn discover_test_files_with_options(
                 if entry.file_type().is_file() {
                     let rel = to_rel_posix(&root_canon, entry.path());
                     let matches_file = cfg.matches_test_filename(&rel)
-                        || (doctest_modules && rel.ends_with(".py") && !is_conftest_rel(&rel));
+                        || (doctest_modules && rel.ends_with(".py"));
                     if matches_file
                         && !cfg.is_ignored(&rel)
                         && !cfg.has_norecursedir_ancestor(&rel)

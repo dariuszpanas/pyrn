@@ -2076,9 +2076,7 @@ fn discover_test_paths_without_reread(
                 if entry.file_type().is_file() {
                     let rel = to_rel_posix(&root_canon, entry.path());
                     let matches_file = config.matches_test_filename(&rel)
-                        || (doctest_modules
-                            && rel.ends_with(".py")
-                            && !discovery::is_conftest_rel(&rel));
+                        || (doctest_modules && rel.ends_with(".py"));
                     if matches_file
                         && !config.is_ignored(&rel)
                         && !config.has_norecursedir_ancestor(&rel)

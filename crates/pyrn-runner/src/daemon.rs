@@ -10,8 +10,8 @@
 //! - Supports `--trace`, `--cov-sysmon`, and unified `--tia --cache` explicit nodeid subsets.
 
 use crate::discovery::{
-    RepoFingerprint, compute_migrations_hash, diff_changed_test_files,
-    discover_test_files_with_targets, merge_explicit_allowlists, normalize_ignore_entries,
+    DiscoveryOptions, RepoFingerprint, compute_migrations_hash, diff_changed_test_files,
+    discover_test_files_with_options, merge_explicit_allowlists, normalize_ignore_entries,
     resolve_targets, scan_repo_fingerprint,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
@@ -448,11 +448,16 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 let mut effective_pyrn_cfg = pyrn_cfg.clone();
                 let norm_ignores = normalize_ignore_entries(&cfg.project_root, &ignore);
                 effective_pyrn_cfg.extend_ignores(&norm_ignores, &ignore_globs);
-                let (discovered_files, resolved_targets) = match discover_test_files_with_targets(
+                let (discovered_files, resolved_targets) = match discover_test_files_with_options(
                     &cfg.project_root,
                     &paths,
                     markers.as_deref(),
                     &effective_pyrn_cfg,
+                    &DiscoveryOptions {
+                        config_file: cfg.config_file.as_deref(),
+                        extra_pytest_args: &cfg.extra_pytest_args,
+                        doctest_modules: false,
+                    },
                 ) {
                     Ok(res) => res,
                     Err(err) => {
