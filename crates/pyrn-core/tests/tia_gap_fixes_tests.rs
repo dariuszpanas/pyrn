@@ -2787,6 +2787,46 @@ fn deleting_unimported_source_module_fails_closed_and_selects_dynamic_importers(
         plan_orphan.selected_files,
         vec!["tests/test_plain.py".to_owned()]
     );
+
+    // 6. Deleting `plugins/plugin.py` when BOTH a static importer (`tests/test_static.py`) AND
+    //    an unresolved dynamic importer (`tests/test_dyn.py` calling `import_module(f"plugins.{name}")`)
+    //    exist MUST select BOTH `tests/test_static.py` AND `tests/test_dyn.py`!
+    let mut mixed_base = InMemoryTree::default();
+    mixed_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"mixed-del\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    mixed_base.insert("plugins/__init__.py", b"".to_vec());
+    mixed_base.insert("plugins/plugin.py", b"VALUE = 1\n".to_vec());
+    mixed_base.insert(
+        "tests/test_static.py",
+        b"from plugins.plugin import VALUE\ndef test_s(): assert VALUE == 1\n".to_vec(),
+    );
+    mixed_base.insert(
+        "tests/test_dyn.py",
+        b"import importlib\ndef test_d():\n    name = 'plugin'\n    assert importlib.import_module(f'plugins.{name}').VALUE == 1\n".to_vec(),
+    );
+    mixed_base.insert(
+        "tests/test_plain.py",
+        b"def test_ok(): assert True\n".to_vec(),
+    );
+    let mut mixed_cand = mixed_base.clone();
+    mixed_cand.remove("plugins/plugin.py");
+    let plan_mixed = plan_python_tests(
+        Some(&mixed_base),
+        &mixed_cand,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_mixed.selected_files,
+        vec![
+            "tests/test_dyn.py".to_owned(),
+            "tests/test_static.py".to_owned(),
+        ],
+        "deleting statically+dynamically imported plugins/plugin.py must select BOTH tests"
+    );
 }
 
 #[test]

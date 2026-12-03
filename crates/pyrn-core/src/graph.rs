@@ -1739,11 +1739,25 @@ impl DependencyGraph {
                     del_matched_any = true;
                     impacted_map.entry(tf).or_default().insert(reason);
                 }
+                if is_deleted_py {
+                    // Always union test-reachable unresolved dynamic/exec/parse-fallback
+                    // importers on Python deletions, even when a static referencer also
+                    // matched, without marking `del_matched_any` so unmapped deletions still
+                    // fail closed under `unknown_path_policy=full`.
+                    let dyn_tests = cached_dyn_importer_tests
+                        .get_or_insert_with(|| self.unresolved_dynamic_importer_tests());
+                    for tf in dyn_tests.iter() {
+                        impacted_map
+                            .entry(tf.clone())
+                            .or_default()
+                            .insert(format!("deleted_dynamic_import_suspect:{changed}"));
+                    }
+                }
                 if !del_matched_any {
                     let has_dyn_tests = is_deleted_py
-                        && !cached_dyn_importer_tests
-                            .get_or_insert_with(|| self.unresolved_dynamic_importer_tests())
-                            .is_empty();
+                        && cached_dyn_importer_tests
+                            .as_ref()
+                            .is_some_and(|s| !s.is_empty());
                     // Only exempt unreferenced deleted TEST files (when all remaining Python
                     // files parsed cleanly and no test-reachable unresolved dynamic importers
                     // exist) and known unreferenced safe doc files.
@@ -1755,24 +1769,13 @@ impl DependencyGraph {
                         && self.timings.py_parse_fallbacks == 0
                         && !has_dyn_tests)
                         || is_known_unreferenced_safe_file(changed);
-                    if !is_safe_deleted {
-                        if self.config.unknown_path_policy == UnknownPathPolicy::Full {
-                            effective_tier = ConfidenceTier::FullVerified;
-                            full_fallback_reasons.push(format!(
-                                "unmapped deleted file under fail-closed unknown_path_policy=full: {changed}"
-                            ));
-                        } else if has_dyn_tests
-                            && let Some(dyn_tests) = cached_dyn_importer_tests.as_ref()
-                        {
-                            // Even under `MappedOnly`, conservatively select tests reachable
-                            // from files performing unresolvable dynamic imports.
-                            for tf in dyn_tests {
-                                impacted_map
-                                    .entry(tf.clone())
-                                    .or_default()
-                                    .insert(format!("deleted_dynamic_import_suspect:{changed}"));
-                            }
-                        }
+                    if !is_safe_deleted
+                        && self.config.unknown_path_policy == UnknownPathPolicy::Full
+                    {
+                        effective_tier = ConfidenceTier::FullVerified;
+                        full_fallback_reasons.push(format!(
+                            "unmapped deleted file under fail-closed unknown_path_policy=full: {changed}"
+                        ));
                     }
                 }
                 continue;
