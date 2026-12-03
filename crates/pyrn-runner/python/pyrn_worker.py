@@ -1395,6 +1395,8 @@ class _WorkerPlugin:
         self._collectors_by_nodeid: dict[str, list[Any]] = {}
         self._capturing_reports: bool = False
         self._item_reports: list[Any] = []
+        self._allowed_collect_files: set[str] | None = None
+        self._allowed_collect_dirs: set[str] | None = None
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
@@ -1403,6 +1405,58 @@ class _WorkerPlugin:
         self.collected_modules = set()
         self.any_non_module_collect_skipped = False
         self._collectors_by_nodeid = {}
+        self._allowed_collect_files = None
+        self._allowed_collect_dirs = None
+
+    def set_collect_targets(self, paths: list[str], project_root: Path) -> None:
+        """Constrain directory scans during perform_collect to explicit file targets and their ancestors."""
+        if not paths:
+            self._allowed_collect_files = None
+            self._allowed_collect_dirs = None
+            return
+        allowed_files: set[str] = set()
+        allowed_dirs: set[str] = set()
+        for raw in paths:
+            file_part = raw.split("::", 1)[0]
+            if not file_part:
+                self._allowed_collect_files = None
+                self._allowed_collect_dirs = None
+                return
+            p = Path(file_part)
+            if not p.is_absolute():
+                p = project_root / p
+            if not p.is_file():
+                # Directory target or nonexistent path -> let pytest traverse normally.
+                self._allowed_collect_files = None
+                self._allowed_collect_dirs = None
+                return
+            for variant in (os.path.abspath(str(p)), os.path.realpath(str(p))):
+                norm_f = os.path.normcase(os.path.normpath(variant))
+                allowed_files.add(norm_f)
+                cur = os.path.dirname(norm_f)
+                while cur and cur not in allowed_dirs:
+                    allowed_dirs.add(cur)
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
+        self._allowed_collect_files = allowed_files
+        self._allowed_collect_dirs = allowed_dirs
+
+    def clear_collect_targets(self) -> None:
+        self._allowed_collect_files = None
+        self._allowed_collect_dirs = None
+
+    def pytest_ignore_collect(self, collection_path: Path, config: Any) -> bool | None:
+        del config
+        allowed_files = self._allowed_collect_files
+        allowed_dirs = self._allowed_collect_dirs
+        if allowed_files is None or allowed_dirs is None:
+            return None
+        norm = os.path.normcase(os.path.normpath(str(collection_path)))
+        if norm in allowed_files or norm in allowed_dirs:
+            return None
+        return True
 
     def begin_item_reports(self) -> None:
         self._item_reports = []
@@ -1913,8 +1967,96 @@ def _select_shard(items: list[Any], shard_index: int, shard_total: int) -> list[
     return selected
 
 
-def _prepare_fixturemanager_for_unit(session: Any, py_config: Any) -> None:
-    """Rebind pytest 9.2+ node-scoped FixtureManager conftest.py fixtures on fresh Directory collectors."""
+def _normalize_collector_dir_key(node: Any) -> str | None:
+    node_path = getattr(node, "path", None)
+    if node_path is None:
+        return None
+    p = Path(str(node_path))
+    if p.name == "__init__.py":
+        p = p.parent
+    try:
+        resolved = os.path.realpath(str(p))
+    except OSError:
+        resolved = os.path.abspath(str(p))
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _fixture_params_equal(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+def _install_session_fixture_preserver(
+    session: Any,
+    saved_session_fdefs: dict[tuple[str, str], list[Any]],
+) -> None:
+    """Wrap FixtureManager.parsefactories so saved scope='session' FixtureDefs keep cached_result across units."""
+    fm = getattr(session, "_fixturemanager", None)
+    if fm is None or not hasattr(fm, "_arg2node2fixturedefs"):
+        return
+    orig_parsefactories = fm.parsefactories
+
+    def _reusing_parsefactories(*args: Any, **kwargs: Any) -> Any:
+        res = orig_parsefactories(*args, **kwargs)
+        if not saved_session_fdefs:
+            return res
+        node = kwargs.get("node")
+        if node is None and len(args) == 1:
+            node = args[0]
+        if node is None or node is session:
+            return res
+        dir_key = _normalize_collector_dir_key(node)
+        if dir_key is None:
+            return res
+        arg2node2defs = getattr(fm, "_arg2node2fixturedefs", None)
+        if not isinstance(arg2node2defs, dict):
+            return res
+        for argname, node_map in arg2node2defs.items():
+            if not isinstance(node_map, dict) or node not in node_map:
+                continue
+            saved_list = saved_session_fdefs.get((dir_key, argname))
+            if not saved_list:
+                continue
+            current_list = node_map[node]
+            updated = False
+            for idx, new_fdef in enumerate(current_list):
+                if getattr(new_fdef, "scope", None) != "session":
+                    continue
+                new_func = getattr(new_fdef, "func", None)
+                new_params = getattr(new_fdef, "params", None)
+                for old_fdef in saved_list:
+                    if (
+                        getattr(old_fdef, "scope", None) == "session"
+                        and getattr(old_fdef, "func", None) is new_func
+                        and _fixture_params_equal(getattr(old_fdef, "params", None), new_params)
+                    ):
+                        old_fdef.node = node
+                        old_fdef.baseid = getattr(node, "nodeid", old_fdef.baseid)
+                        current_list[idx] = old_fdef
+                        updated = True
+                        break
+            if updated:
+                node_map[node] = current_list
+        return res
+
+    fm.parsefactories = _reusing_parsefactories
+
+
+def _prepare_fixturemanager_for_unit(
+    session: Any,
+    py_config: Any,
+    saved_session_fdefs: dict[tuple[str, str], list[Any]],
+) -> None:
+    """Rebind pytest 9.2+ node-scoped FixtureManager conftest.py fixtures on fresh Directory collectors.
+
+    Preserves `scope="session"` `FixtureDef` instances (and their `cached_result` / finalizers)
+    from subdirectory `conftest.py` modules across WorkUnits while keeping non-session fixtures
+    and sibling directory fixture scoping strictly isolated.
+    """
     fm = getattr(session, "_fixturemanager", None)
     if fm is None:
         return
@@ -1926,10 +2068,21 @@ def _prepare_fixturemanager_for_unit(session: Any, py_config: Any) -> None:
 
     arg2node2defs = getattr(fm, "_arg2node2fixturedefs", None)
     if isinstance(arg2node2defs, dict):
-        for node_map in arg2node2defs.values():
-            if isinstance(node_map, dict):
-                for node in [n for n in list(node_map.keys()) if n is not session]:
-                    node_map.pop(node, None)
+        for argname, node_map in arg2node2defs.items():
+            if not isinstance(node_map, dict):
+                continue
+            for node in [n for n in list(node_map.keys()) if n is not session]:
+                fdefs = node_map.pop(node, None)
+                if not fdefs:
+                    continue
+                if type(node).__name__ in ("Dir", "Package", "Directory"):
+                    session_defs = [
+                        fd for fd in fdefs if getattr(fd, "scope", None) == "session"
+                    ]
+                    if session_defs:
+                        dir_key = _normalize_collector_dir_key(node)
+                        if dir_key is not None:
+                            saved_session_fdefs[(dir_key, argname)] = session_defs
 
     pending = getattr(fm, "_pending_conftests", None)
     conftest_plugins = getattr(py_config.pluginmanager, "_conftest_plugins", None)
@@ -2423,6 +2576,10 @@ def main() -> int:
     keepalive_sentinel = _make_keepalive_item(session)
     module_safe_cache: dict[Path, bool] = {}
     runtest_hook_cache: dict[tuple[str, int], bool] = {}
+    saved_session_fdefs: dict[tuple[str, str], list[Any]] = {}
+    _install_session_fixture_preserver(session, saved_session_fdefs)
+    cached_collection_hooks_key: Any = None
+    cached_has_unverified_hooks: bool = True
 
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 
@@ -2452,9 +2609,13 @@ def main() -> int:
                 break
             if cmd == "invalidate":
                 worker_prior_non_static_files = True
-                _invalidate_changed_modules(msg.get("changed_paths") or [], project_root, session)
+                inv_paths = msg.get("changed_paths") or []
+                _invalidate_changed_modules(inv_paths, project_root, session)
                 module_safe_cache.clear()
                 runtest_hook_cache.clear()
+                cached_collection_hooks_key = None
+                if any(Path(p).name == "conftest.py" for p in inv_paths):
+                    saved_session_fdefs.clear()
                 chan.send({"event": "invalidated", "worker_id": worker_id})
                 continue
             if cmd != "run_unit":
@@ -2513,6 +2674,9 @@ def main() -> int:
                 _invalidate_changed_modules(changed_paths, project_root, session)
                 module_safe_cache.clear()
                 runtest_hook_cache.clear()
+                cached_collection_hooks_key = None
+                if any(Path(p).name == "conftest.py" for p in changed_paths):
+                    saved_session_fdefs.clear()
 
             py_config.option.markexpr = markers if markers is not None else default_markexpr
             py_config.option.keyword = keyword if keyword is not None else default_keyword
@@ -2572,7 +2736,8 @@ def main() -> int:
                     cov_running = True
 
             worker_plugin.reset_unit()
-            _prepare_fixturemanager_for_unit(session, py_config)
+            worker_plugin.set_collect_targets(paths, project_root)
+            _prepare_fixturemanager_for_unit(session, py_config, saved_session_fdefs)
             db_before_ms = float(db_stats["db_setup_ms"])
             hits_before = int(db_stats["db_template_hits"])
 
@@ -2604,6 +2769,7 @@ def main() -> int:
                     )
                 collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
             finally:
+                worker_plugin.clear_collect_targets()
                 if trace_enabled:
                     tracer.end_collect()
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
@@ -2673,19 +2839,27 @@ def main() -> int:
                 and bool(norm_unit_paths)
                 and all(p in pure_static_collection_files for p in norm_unit_paths)
             )
-            has_unverified_hooks = (
-                _has_unverified_collection_hooks(
-                    py_config,
-                    worker_plugin,
-                    pure_collection_hooks,
-                    root_str,
-                    root_lower,
-                    trusted_pytest_dir,
-                    trusted_site_dirs,
+            if all_unit_pure_static:
+                plugins_snapshot = (
+                    tuple(id(p) for p in py_config.pluginmanager.get_plugins()),
+                    saw_dynamic_plugin_register[0],
                 )
-                if all_unit_pure_static
-                else True
-            )
+                if plugins_snapshot == cached_collection_hooks_key:
+                    has_unverified_hooks = cached_has_unverified_hooks
+                else:
+                    has_unverified_hooks = _has_unverified_collection_hooks(
+                        py_config,
+                        worker_plugin,
+                        pure_collection_hooks,
+                        root_str,
+                        root_lower,
+                        trusted_pytest_dir,
+                        trusted_site_dirs,
+                    )
+                    cached_collection_hooks_key = plugins_snapshot
+                    cached_has_unverified_hooks = has_unverified_hooks
+            else:
+                has_unverified_hooks = True
             clean_worker_now = (
                 not worker_executed_any_test
                 and not worker_prior_non_static_files

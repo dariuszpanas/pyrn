@@ -760,3 +760,306 @@ def failing_session_resource():
         "worker must exit non-zero when session fixture teardown fails, got: {status}"
     );
 }
+
+#[tokio::test]
+async fn session_fixture_in_tests_conftest_runs_once_per_worker_across_units() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    let log_path = tmp.path().join("fixture_lifecycle.log");
+    let log_repr = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+
+    fs::write(
+        repo.join("tests/conftest.py"),
+        format!(
+            r#"from pathlib import Path
+import pytest
+
+LOG = Path({log_repr})
+
+def _rec(event: str) -> None:
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(event + "\n")
+
+@pytest.fixture(scope="session", autouse=True)
+def autouse_sess():
+    _rec("autouse_sess:setup")
+    yield "auto"
+    _rec("autouse_sess:teardown")
+
+@pytest.fixture(scope="session")
+def shared_sess():
+    _rec("shared_sess:setup")
+    yield {{"token": "singleton"}}
+    _rec("shared_sess:teardown")
+
+@pytest.fixture(scope="function")
+def per_func():
+    _rec("per_func:setup")
+    yield 1
+    _rec("per_func:teardown")
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut targets = Vec::new();
+    for idx in 1..=5 {
+        let rel = format!("tests/test_unit_{idx}.py");
+        fs::write(
+            repo.join(&rel),
+            format!(
+                r#"def test_u{idx}(shared_sess, per_func):
+    assert shared_sess["token"] == "singleton"
+    assert per_func == 1
+"#
+            ),
+        )
+        .unwrap();
+        targets.push(rel);
+    }
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("session fixture run");
+
+    assert_eq!(rep.exit_code, 0, "unexpected failures: {:?}", rep.results);
+    assert_eq!(rep.passed, 5);
+
+    let lines: Vec<String> = fs::read_to_string(&log_path)
+        .expect("lifecycle log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let count = |ev: &str| lines.iter().filter(|l| l.as_str() == ev).count();
+
+    assert_eq!(
+        count("shared_sess:setup"),
+        1,
+        "tests/conftest.py session fixture must setup once per worker, got: {lines:?}"
+    );
+    assert_eq!(
+        count("shared_sess:teardown"),
+        1,
+        "tests/conftest.py session fixture must teardown once per worker, got: {lines:?}"
+    );
+    assert_eq!(
+        count("autouse_sess:setup"),
+        1,
+        "tests/conftest.py autouse session fixture must setup once per worker, got: {lines:?}"
+    );
+    assert_eq!(
+        count("autouse_sess:teardown"),
+        1,
+        "tests/conftest.py autouse session fixture must teardown once per worker, got: {lines:?}"
+    );
+    assert_eq!(
+        count("per_func:setup"),
+        5,
+        "function-scoped fixture must still run per test, got: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn sibling_subdirectory_conftest_isolation_preserved_with_session_caching() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests/sub_a")).unwrap();
+    fs::create_dir_all(repo.join("tests/sub_b")).unwrap();
+    let log_path = tmp.path().join("sibling_sess.log");
+    let log_repr = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+
+    fs::write(
+        repo.join("tests/sub_a/conftest.py"),
+        format!(
+            r#"from pathlib import Path
+import pytest
+
+LOG = Path({log_repr})
+
+@pytest.fixture(scope="session")
+def scope_owner():
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write("sub_a\n")
+    return "sub_a"
+
+@pytest.fixture(autouse=True)
+def _marker_a(monkeypatch):
+    monkeypatch.setenv("SIBLING_ACTIVE", "A")
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/sub_b/conftest.py"),
+        format!(
+            r#"from pathlib import Path
+import pytest
+
+LOG = Path({log_repr})
+
+@pytest.fixture(scope="session")
+def scope_owner():
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write("sub_b\n")
+    return "sub_b"
+
+@pytest.fixture(autouse=True)
+def _marker_b(monkeypatch):
+    monkeypatch.setenv("SIBLING_ACTIVE", "B")
+"#
+        ),
+    )
+    .unwrap();
+
+    for idx in 1..=2 {
+        fs::write(
+            repo.join(format!("tests/sub_a/test_a{idx}.py")),
+            r#"import os
+
+def test_a(scope_owner):
+    assert scope_owner == "sub_a"
+    assert os.environ.get("SIBLING_ACTIVE") == "A"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("tests/sub_b/test_b{idx}.py")),
+            r#"import os
+
+def test_b(scope_owner):
+    assert scope_owner == "sub_b"
+    assert os.environ.get("SIBLING_ACTIVE") == "B"
+"#,
+        )
+        .unwrap();
+    }
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec![
+            "tests/sub_a/test_a1.py".to_owned(),
+            "tests/sub_b/test_b1.py".to_owned(),
+            "tests/sub_a/test_a2.py".to_owned(),
+            "tests/sub_b/test_b2.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("sibling conftest run");
+
+    assert_eq!(rep.exit_code, 0, "unexpected failures: {:?}", rep.results);
+    assert_eq!(rep.passed, 4);
+
+    let lines: Vec<String> = fs::read_to_string(&log_path)
+        .expect("sibling log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines.iter().filter(|l| l.as_str() == "sub_a").count(),
+        1,
+        "sub_a session fixture must run once across test_a1/test_a2: {lines:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l.as_str() == "sub_b").count(),
+        1,
+        "sub_b session fixture must run once across test_b1/test_b2: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn targeted_collection_filter_preserves_packages_nested_conftests_and_nodeids() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests/nested")).unwrap();
+    fs::write(repo.join("tests/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef base_val():\n    return 10\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/nested/conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef nested_val():\n    return 5\n",
+    )
+    .unwrap();
+
+    let mut targets = Vec::new();
+    for i in 0..30 {
+        let rel = format!("tests/test_s{i:02}.py");
+        fs::write(
+            repo.join(&rel),
+            format!(
+                "def test_val(base_val):\n    assert base_val + {i} == {}\n",
+                10 + i
+            ),
+        )
+        .unwrap();
+        targets.push(rel);
+    }
+    fs::write(
+        repo.join("tests/nested/test_n.py"),
+        "def test_nested(base_val, nested_val):\n    assert base_val + nested_val == 15\n",
+    )
+    .unwrap();
+    targets.push("tests/nested/test_n.py".to_owned());
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("targeted collect run");
+    assert_eq!(rep.exit_code, 0, "unexpected failures: {:?}", rep.results);
+    assert_eq!(rep.passed, 31);
+
+    // Single nodeid selector still works cleanly through pytest_ignore_collect.
+    let rep_one = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_s07.py::test_val".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("single nodeid run");
+    assert_eq!(rep_one.exit_code, 0);
+    assert_eq!(rep_one.passed, 1);
+    assert_eq!(rep_one.results.len(), 1);
+}
