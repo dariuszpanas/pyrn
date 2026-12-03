@@ -1709,20 +1709,9 @@ impl DependencyGraph {
                         }
                     }
                 }
-                if changed.contains("/migrations/") && changed.ends_with(".py") {
-                    for (tf, deps) in &self.forward_deps {
-                        if self.tests_by_file.contains_key(tf)
-                            && deps
-                                .values()
-                                .any(|d| d.kinds.contains(&EdgeKind::DjangoDbMigrations))
-                        {
-                            del_matched_any = true;
-                            impacted_map
-                                .entry(tf.clone())
-                                .or_default()
-                                .insert(format!("django_migration:{changed}"));
-                        }
-                    }
+                for (tf, reason) in self.find_deleted_django_dependents(changed) {
+                    del_matched_any = true;
+                    impacted_map.entry(tf).or_default().insert(reason);
                 }
                 if !del_matched_any {
                     // Deleting an unreferenced Python file (e.g. an unimported test file, unused
@@ -2399,6 +2388,116 @@ impl DependencyGraph {
             }
         }
         false
+    }
+
+    /// Find tests that depend synthetically on a deleted Django file (models, apps, migrations,
+    /// admin, conf, backends, urls/views/api, templates/static, postgres_settings, or management
+    /// commands) even when no test explicitly imports the deleted file and it was the sole file of
+    /// its category in the repository.
+    fn find_deleted_django_dependents(&self, deleted: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let is_py = deleted.ends_with(".py");
+        let is_model = deleted == "models.py"
+            || deleted.ends_with("/models.py")
+            || (deleted.contains("/models/") && is_py)
+            || deleted == "apps.py"
+            || deleted.ends_with("/apps.py");
+        let is_migration = deleted.contains("/migrations/") && is_py;
+        let is_admin = deleted == "admin.py"
+            || deleted.ends_with("/admin.py")
+            || (deleted.contains("/admin/") && is_py);
+        let is_conf = (deleted.starts_with("conf/") || deleted.contains("/conf/")) && is_py;
+        let is_backend = deleted == "backends.py" || deleted.ends_with("/backends.py");
+        let is_url_view = deleted == "urls.py"
+            || deleted.ends_with("/urls.py")
+            || deleted == "views.py"
+            || deleted.ends_with("/views.py")
+            || deleted == "api.py"
+            || deleted.ends_with("/api.py")
+            || deleted == "api_boundary.py"
+            || deleted.ends_with("/api_boundary.py")
+            || deleted == "route_policy.py"
+            || deleted.ends_with("/route_policy.py");
+        let is_template_or_static = deleted.contains("/templates/")
+            || deleted.starts_with("templates/")
+            || deleted.contains("/static/")
+            || deleted.starts_with("static/");
+        let is_postgres_settings = deleted == "tests/postgres_settings.py";
+        let deleted_cmd = deleted.find("/management/commands/").and_then(|idx| {
+            let tail = &deleted[idx + "/management/commands/".len()..];
+            tail.strip_suffix(".py")
+                .filter(|stem| !stem.starts_with('_') && !stem.contains('/'))
+        });
+
+        for tf in self.tests_by_file.keys() {
+            let Some(parsed) = self.py_files.get(tf) else {
+                continue;
+            };
+            let uses_db = parsed.uses_migration_executor
+                || parsed.uses_django_db_module
+                || parsed.tests.iter().any(|t| t.uses_django_db);
+            let uses_admin =
+                parsed.uses_django_admin || parsed.tests.iter().any(|t| t.uses_django_admin);
+            let uses_urls = parsed.uses_django_client_or_url
+                || parsed.tests.iter().any(|t| t.uses_django_client_or_url);
+            let uses_settings = parsed.uses_django_settings;
+
+            if is_model && uses_db {
+                out.push((tf.clone(), format!("django_models_deleted:{deleted}")));
+            }
+            if is_migration && uses_db {
+                out.push((tf.clone(), format!("django_migration:{deleted}")));
+            }
+            if is_admin && uses_admin {
+                out.push((tf.clone(), format!("django_admin_deleted:{deleted}")));
+            }
+            if is_conf && (uses_db || uses_settings || uses_urls) {
+                out.push((tf.clone(), format!("django_conf_deleted:{deleted}")));
+            }
+            if is_backend && parsed.uses_django_tasks {
+                out.push((tf.clone(), format!("django_backend_deleted:{deleted}")));
+            }
+            if is_url_view && uses_urls {
+                out.push((tf.clone(), format!("django_urls_deleted:{deleted}")));
+            }
+            if is_template_or_static && (uses_urls || (deleted.contains("admin") && uses_admin)) {
+                out.push((tf.clone(), format!("django_template_deleted:{deleted}")));
+            }
+            if is_postgres_settings
+                && parsed
+                    .tests
+                    .iter()
+                    .any(|t| t.markers.iter().any(|m| m == "postgresql"))
+            {
+                out.push((tf.clone(), format!("django_postgres_settings:{deleted}")));
+            }
+        }
+
+        if let Some(cmd) = deleted_cmd {
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut queue: VecDeque<String> = VecDeque::new();
+            for (importer, parsed) in &self.py_files {
+                if parsed.django_call_commands.iter().any(|c| c == cmd)
+                    && seen.insert(importer.clone())
+                {
+                    queue.push_back(importer.clone());
+                }
+            }
+            while let Some(curr) = queue.pop_front() {
+                if self.tests_by_file.contains_key(&curr) {
+                    out.push((curr.clone(), format!("django_command_deleted:{deleted}")));
+                }
+                if let Some(deps) = self.reverse_deps.get(&curr) {
+                    for d in deps {
+                        if !self.is_non_transitive_asset_edge(d, &curr) && seen.insert(d.clone()) {
+                            queue.push_back(d.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        out
     }
 
     /// Scan every remaining file in `candidate_tree`, plus retained dynamic traces and directory

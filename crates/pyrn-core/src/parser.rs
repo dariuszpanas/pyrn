@@ -413,13 +413,41 @@ pub fn parse_python_file(
     config: &PyrnConfig,
 ) -> ParsedPyFile {
     let owned_decoded: String;
-    let source: &str = match std::str::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            if has_latin1_coding_cookie(bytes) {
+    let source: &str = if bytes.is_ascii() {
+        // Fast path: pure ASCII is valid UTF-8, Latin-1, and Windows-1252 identically.
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(bytes);
+                return fallback_parsed(rel_path, raw_hash, &lossy, config);
+            }
+        }
+    } else {
+        match detect_pep263_encoding(bytes) {
+            Pep263Encoding::Utf8 | Pep263Encoding::DefaultUtf8 => {
+                match std::str::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let lossy = String::from_utf8_lossy(bytes);
+                        return fallback_parsed(rel_path, raw_hash, &lossy, config);
+                    }
+                }
+            }
+            Pep263Encoding::Latin1 => {
                 owned_decoded = bytes.iter().map(|&b| b as char).collect();
                 owned_decoded.as_str()
-            } else {
+            }
+            Pep263Encoding::Cp1252 => match decode_cp1252(bytes) {
+                Some(s) => {
+                    owned_decoded = s;
+                    owned_decoded.as_str()
+                }
+                None => {
+                    let lossy = String::from_utf8_lossy(bytes);
+                    return fallback_parsed(rel_path, raw_hash, &lossy, config);
+                }
+            },
+            Pep263Encoding::Unsupported => {
                 let lossy = String::from_utf8_lossy(bytes);
                 return fallback_parsed(rel_path, raw_hash, &lossy, config);
             }
@@ -551,12 +579,27 @@ pub fn parse_python_file(
     }
 }
 
-/// Detect PEP 263 Latin-1 / ISO-8859-1 coding cookie on the first two lines of a Python file.
-fn has_latin1_coding_cookie(bytes: &[u8]) -> bool {
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pep263Encoding {
+    DefaultUtf8,
+    Utf8,
+    Latin1,
+    Cp1252,
+    Unsupported,
+}
+
+/// Detect PEP 263 coding cookie on the first two comment lines of a Python source file.
+fn detect_pep263_encoding(bytes: &[u8]) -> Pep263Encoding {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Pep263Encoding::Utf8;
+    }
     for line_bytes in bytes.split(|&b| b == b'\n').take(2) {
         let line: String = line_bytes.iter().map(|&b| b as char).collect();
-        let lower = line.to_ascii_lowercase();
+        let trimmed = line.trim_start_matches([' ', '\t', '\x0c']);
+        if !trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
         let Some(pos) = lower.find("coding") else {
             continue;
         };
@@ -572,14 +615,68 @@ fn has_latin1_coding_cookie(bytes: &[u8]) -> bool {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
             .collect();
-        if matches!(
-            enc.as_str(),
-            "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" | "iso_8859_1" | "l1" | "cp1252"
-        ) {
-            return true;
+        if enc.is_empty() {
+            continue;
+        }
+        let norm: String = enc.replace('_', "-");
+        return match norm.as_str() {
+            "utf-8" | "utf8" | "utf-8-sig" => Pep263Encoding::Utf8,
+            "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" | "l1" => Pep263Encoding::Latin1,
+            "cp1252" | "windows-1252" | "windows1252" | "win1252" => Pep263Encoding::Cp1252,
+            _ => Pep263Encoding::Unsupported,
+        };
+    }
+    Pep263Encoding::DefaultUtf8
+}
+
+/// Official Windows-1252 mapping for bytes `0x80..=0x9F`.
+/// Undefined code points (`0x81`, `0x8D`, `0x8F`, `0x90`, `0x9D`) are `None` so decoding fails
+/// closed to conservative raw-hash fallback.
+const CP1252_80_9F: [Option<char>; 32] = [
+    Some('\u{20AC}'), // 0x80 EURO SIGN
+    None,             // 0x81 UNDEFINED
+    Some('\u{201A}'), // 0x82 SINGLE LOW-9 QUOTATION MARK
+    Some('\u{0192}'), // 0x83 LATIN SMALL LETTER F WITH HOOK
+    Some('\u{201E}'), // 0x84 DOUBLE LOW-9 QUOTATION MARK
+    Some('\u{2026}'), // 0x85 HORIZONTAL ELLIPSIS
+    Some('\u{2020}'), // 0x86 DAGGER
+    Some('\u{2021}'), // 0x87 DOUBLE DAGGER
+    Some('\u{02C6}'), // 0x88 MODIFIER LETTER CIRCUMFLEX ACCENT
+    Some('\u{2030}'), // 0x89 PER MILLE SIGN
+    Some('\u{0160}'), // 0x8A LATIN CAPITAL LETTER S WITH CARON
+    Some('\u{2039}'), // 0x8B SINGLE LEFT-POINTING ANGLE QUOTATION MARK
+    Some('\u{0152}'), // 0x8C LATIN CAPITAL LIGATURE OE
+    None,             // 0x8D UNDEFINED
+    Some('\u{017D}'), // 0x8E LATIN CAPITAL LETTER Z WITH CARON
+    None,             // 0x8F UNDEFINED
+    None,             // 0x90 UNDEFINED
+    Some('\u{2018}'), // 0x91 LEFT SINGLE QUOTATION MARK
+    Some('\u{2019}'), // 0x92 RIGHT SINGLE QUOTATION MARK
+    Some('\u{201C}'), // 0x93 LEFT DOUBLE QUOTATION MARK
+    Some('\u{201D}'), // 0x94 RIGHT DOUBLE QUOTATION MARK
+    Some('\u{2022}'), // 0x95 BULLET
+    Some('\u{2013}'), // 0x96 EN DASH
+    Some('\u{2014}'), // 0x97 EM DASH
+    Some('\u{02DC}'), // 0x98 SMALL TILDE
+    Some('\u{2122}'), // 0x99 TRADE MARK SIGN
+    Some('\u{0161}'), // 0x9A LATIN SMALL LETTER S WITH CARON
+    Some('\u{203A}'), // 0x9B SINGLE RIGHT-POINTING ANGLE QUOTATION MARK
+    Some('\u{0153}'), // 0x9C LATIN SMALL LIGATURE OE
+    None,             // 0x9D UNDEFINED
+    Some('\u{017E}'), // 0x9E LATIN SMALL LETTER Z WITH CARON
+    Some('\u{0178}'), // 0x9F LATIN CAPITAL LETTER Y WITH DIAERESIS
+];
+
+fn decode_cp1252(bytes: &[u8]) -> Option<String> {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(CP1252_80_9F[(b - 0x80) as usize]?);
+        } else {
+            out.push(b as char);
         }
     }
-    false
+    Some(out)
 }
 
 /// Extract module-level symbol table (`def`, `async def`, `class`, pure top-level constant
