@@ -4,7 +4,8 @@
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::{InMemoryTree, TreeSource};
 use pyrn_runner::discovery::{
-    DiscoveredFile, DiscoveryOptions, discover_test_files, discover_test_files_with_options,
+    DiscoveredFile, DiscoveryOptions, apply_pytest_cli_overrides_with_env_addopts,
+    diff_changed_test_files, discover_test_files, discover_test_files_with_options,
     effective_worker_pytest_args, has_strict_module_hook, parse_pyrn_run_cli_discovery_args,
     scan_repo_fingerprint,
 };
@@ -962,18 +963,32 @@ fn discovery_respects_gitignore_and_info_exclude_consistently_with_in_memory_tre
         "discovery.rs and InMemoryTree::load_from_fs must agree on gitignored files"
     );
 
-    // `scan_repo_fingerprint` must also exclude gitignored test files.
+    // Explicit file targeting still discovers gitignored test files, and `scan_repo_fingerprint`
+    // retains them in `test_files` so warm daemon invalidation detects edits (while root build /
+    // node_modules directories stay skipped).
+    let explicit_ignored = discover_test_files(
+        root,
+        &["tests/ignored_scratch/test_junk.py".to_owned()],
+        None,
+        &cfg,
+    )
+    .expect("explicit ignored target");
+    assert_eq!(
+        explicit_ignored
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tests/ignored_scratch/test_junk.py"]
+    );
     let fp = scan_repo_fingerprint(root, &cfg);
     assert!(fp.test_files.contains_key("tests/test_real.py"));
     assert!(fp.test_files.contains_key("tests/glob_dir/test_kept.py"));
     assert!(
-        !fp.test_files
+        fp.test_files
             .contains_key("tests/ignored_scratch/test_junk.py")
     );
-    assert!(
-        !fp.test_files
-            .contains_key("tests/sub/local_tmp/test_local_drop.py")
-    );
+    assert!(!fp.test_files.contains_key("build/test_build.py"));
+    assert!(!fp.test_files.contains_key("node_modules/pkg/test_nm.py"));
 }
 
 #[test]
@@ -1062,8 +1077,9 @@ fn daemon_fingerprint_tracks_gitignored_runtime_modules_while_discovery_excludes
     let fp1 = scan_repo_fingerprint(root, &cfg);
     assert!(fp1.test_files.contains_key("tests/test_app.py"));
     assert!(
-        !fp1.test_files
-            .contains_key("tests/ignored_scratch/test_junk.py")
+        fp1.test_files
+            .contains_key("tests/ignored_scratch/test_junk.py"),
+        "explicitly runnable gitignored test files must remain in daemon test_files fingerprint"
     );
 
     // Same-size edit to a gitignored generated runtime module MUST change `core_epoch` so
@@ -1073,6 +1089,20 @@ fn daemon_fingerprint_tracks_gitignored_runtime_modules_while_discovery_excludes
     assert_ne!(
         fp1.core_epoch, fp2.core_epoch,
         "editing a gitignored runtime module must invalidate daemon core_epoch"
+    );
+
+    // Same-size edit to an explicitly runnable gitignored test file MUST be reported by
+    // `diff_changed_test_files` so warm daemon invalidates its cached module.
+    fs::write(
+        root.join("tests/ignored_scratch/test_junk.py"),
+        "def test_junk():\n    assert True \n",
+    )
+    .unwrap();
+    let fp3 = scan_repo_fingerprint(root, &cfg);
+    assert_eq!(
+        diff_changed_test_files(&fp2, &fp3),
+        vec!["tests/ignored_scratch/test_junk.py".to_owned()],
+        "editing a gitignored test file must trigger daemon test invalidation"
     );
 }
 
@@ -1222,5 +1252,47 @@ fn pyrn_toml_and_tool_pyrn_overrides_take_precedence_over_native_pytest_toml() {
         rels_b,
         vec!["integration/check_int.py"],
         "[tool.pyrn] testpaths must take precedence over native [tool.pytest]"
+    );
+}
+
+#[test]
+fn explicit_cli_config_file_overrides_pytest_addopts_config_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    fs::write(
+        root.join("env.ini"),
+        "[pytest]\ntestpaths = env_specs\npython_files = env_*.py\naddopts = --doctest-modules\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cli.ini"),
+        "[pytest]\ntestpaths = cli_specs\npython_files = cli_*.py\n",
+    )
+    .unwrap();
+
+    let base = PyrnConfig::load_from_dir(root);
+
+    // Without explicit CLI `-c`, `PYTEST_ADDOPTS="-c env.ini"` applies `env.ini`.
+    let (env_cfg, env_doctest) =
+        apply_pytest_cli_overrides_with_env_addopts(root, &base, None, &[], Some("-c env.ini"));
+    assert_eq!(env_cfg.testpaths, vec!["env_specs".to_owned()]);
+    assert_eq!(env_cfg.python_files, vec!["env_*.py".to_owned()]);
+    assert!(env_doctest);
+
+    // With explicit CLI `-c cli.ini`, CLI takes precedence over `PYTEST_ADDOPTS="-c env.ini"`.
+    let cli_path = root.join("cli.ini");
+    let (cli_cfg, cli_doctest) = apply_pytest_cli_overrides_with_env_addopts(
+        root,
+        &base,
+        Some(&cli_path),
+        &[],
+        Some("-c env.ini"),
+    );
+    assert_eq!(cli_cfg.testpaths, vec!["cli_specs".to_owned()]);
+    assert_eq!(cli_cfg.python_files, vec!["cli_*.py".to_owned()]);
+    assert!(
+        !cli_doctest,
+        "cli.ini must replace env.ini addopts when CLI -c overrides PYTEST_ADDOPTS"
     );
 }
