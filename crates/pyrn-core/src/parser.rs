@@ -511,6 +511,8 @@ pub fn parse_python_file(
         uses_source_introspection: false,
         uses_dynamic_file_exec: false,
         uses_unresolvable_dynamic_import: false,
+        loader_module_aliases: BTreeMap::new(),
+        loader_fn_aliases: BTreeMap::new(),
     };
 
     for stmt in &suite {
@@ -2026,12 +2028,160 @@ struct ExtractCtx<'a> {
     uses_source_introspection: bool,
     uses_dynamic_file_exec: bool,
     uses_unresolvable_dynamic_import: bool,
+    /// Local alias -> canonical dynamic loader module (e.g. `"il" -> "importlib"`).
+    loader_module_aliases: BTreeMap<String, String>,
+    /// Local alias -> canonical dynamic loader callable (e.g. `"load" -> "importlib.import_module"`).
+    loader_fn_aliases: BTreeMap<String, String>,
 }
 
 impl ExtractCtx<'_> {
+    fn resolve_loader_module(&self, dotted: &str) -> Option<String> {
+        let rewritten = if let Some((head, tail)) = dotted.split_once('.') {
+            if let Some(canon) = self.loader_module_aliases.get(head) {
+                format!("{canon}.{tail}")
+            } else {
+                dotted.to_owned()
+            }
+        } else if let Some(canon) = self.loader_module_aliases.get(dotted) {
+            canon.clone()
+        } else {
+            dotted.to_owned()
+        };
+        is_tracked_loader_module(&rewritten).then_some(rewritten)
+    }
+
+    fn resolve_loader_callee(&self, dotted: &str) -> Option<String> {
+        if let Some(canon) = self.loader_fn_aliases.get(dotted) {
+            return Some(canon.clone());
+        }
+        if dotted == "__import__" {
+            return Some("builtins.__import__".to_owned());
+        }
+        let rewritten = if let Some((head, tail)) = dotted.split_once('.') {
+            if let Some(canon) = self.loader_module_aliases.get(head) {
+                format!("{canon}.{tail}")
+            } else {
+                dotted.to_owned()
+            }
+        } else {
+            dotted.to_owned()
+        };
+        let (mod_part, attr_part) = rewritten.rsplit_once('.')?;
+        canonical_loader_callable(mod_part, attr_part).map(str::to_owned)
+    }
+
+    fn resolve_dynamic_import_callee(&self, dotted: &str) -> Option<String> {
+        self.resolve_loader_callee(dotted)
+            .filter(|c| c != "unittest.mock.patch")
+    }
+
+    fn record_loader_import(&mut self, imp: &ast::StmtImport) {
+        for alias in &imp.names {
+            let full = alias.name.as_str();
+            let bound = alias
+                .asname
+                .as_ref()
+                .map(|a| a.as_str())
+                .unwrap_or_else(|| full.split('.').next().unwrap_or(full));
+            if bound.is_empty() {
+                continue;
+            }
+            self.loader_fn_aliases.remove(bound);
+            if alias.asname.is_some() {
+                if is_tracked_loader_module(full) {
+                    self.loader_module_aliases
+                        .insert(bound.to_owned(), full.to_owned());
+                } else {
+                    self.loader_module_aliases.remove(bound);
+                }
+            } else if is_tracked_loader_module(bound) {
+                self.loader_module_aliases
+                    .insert(bound.to_owned(), bound.to_owned());
+            } else {
+                self.loader_module_aliases.remove(bound);
+            }
+        }
+    }
+
+    fn record_loader_import_from(&mut self, imp: &ast::StmtImportFrom) {
+        if imp.level.is_some_and(|l| l.to_usize() > 0) {
+            return;
+        }
+        let Some(mod_name) = imp.module.as_ref().map(|m| m.as_str()) else {
+            return;
+        };
+        for alias in &imp.names {
+            let orig = alias.name.as_str();
+            if orig == "*" {
+                if is_dynamic_import_loader_module(mod_name) {
+                    self.uses_unresolvable_dynamic_import = true;
+                }
+                continue;
+            }
+            let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
+            self.loader_fn_aliases.remove(bound);
+            self.loader_module_aliases.remove(bound);
+            if let Some(canon_fn) = canonical_loader_callable(mod_name, orig) {
+                self.loader_fn_aliases
+                    .insert(bound.to_owned(), canon_fn.to_owned());
+            } else if let Some(canon_sub) = canonical_loader_submodule(mod_name, orig) {
+                self.loader_module_aliases
+                    .insert(bound.to_owned(), canon_sub.to_owned());
+            }
+        }
+    }
+
+    /// Track simple alias assignments (`load = importlib.import_module`, `il = importlib`).
+    /// Returns `true` iff all targets were simple `Expr::Name`s and the RHS was a direct
+    /// canonical loader module or callable (so the RHS does not need escaping-value flagging).
+    fn record_loader_assign(&mut self, targets: &[Expr], value: &Expr) -> bool {
+        let simple_names: Vec<&str> = targets
+            .iter()
+            .filter_map(|t| match t {
+                Expr::Name(n) => Some(n.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let all_simple = simple_names.len() == targets.len() && !simple_names.is_empty();
+        if let Some(rhs_dotted) = dotted_expr_name(value) {
+            if let Some(canon_fn) = self.resolve_loader_callee(&rhs_dotted) {
+                if all_simple {
+                    for name in simple_names {
+                        self.loader_module_aliases.remove(name);
+                        self.loader_fn_aliases
+                            .insert(name.to_owned(), canon_fn.clone());
+                    }
+                    return true;
+                }
+            } else if let Some(canon_mod) = self.resolve_loader_module(&rhs_dotted)
+                && all_simple
+            {
+                for name in simple_names {
+                    self.loader_fn_aliases.remove(name);
+                    self.loader_module_aliases
+                        .insert(name.to_owned(), canon_mod.clone());
+                }
+                return true;
+            }
+        }
+        // Any other assignment to a previously aliased name clears that alias.
+        for name in simple_names {
+            self.loader_fn_aliases.remove(name);
+            self.loader_module_aliases.remove(name);
+        }
+        false
+    }
+
     fn scan_top_level_metadata(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::Import(imp) => {
+                self.record_loader_import(imp);
+            }
+            Stmt::ImportFrom(imp) => {
+                self.record_loader_import_from(imp);
+            }
             Stmt::Assign(a) => {
+                self.record_loader_assign(&a.targets, &a.value);
                 for target in &a.targets {
                     if let Expr::Name(n) = target {
                         match n.id.as_str() {
@@ -2053,6 +2203,9 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::AnnAssign(a) => {
+                if let Some(val) = &a.value {
+                    self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), val);
+                }
                 if let Expr::Name(n) = a.target.as_ref()
                     && let Some(val) = &a.value
                 {
@@ -2068,6 +2221,59 @@ impl ExtractCtx<'_> {
                         }
                         _ => {}
                     }
+                }
+            }
+            Stmt::If(i) => {
+                if !is_strictly_verified_type_checking(
+                    &i.test,
+                    self.provenance,
+                    self.nested_rebindings,
+                ) {
+                    for s in &i.body {
+                        self.scan_top_level_metadata(s);
+                    }
+                }
+                for s in &i.orelse {
+                    self.scan_top_level_metadata(s);
+                }
+            }
+            Stmt::Try(t) => {
+                for s in &t.body {
+                    self.scan_top_level_metadata(s);
+                }
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    for s in &eh.body {
+                        self.scan_top_level_metadata(s);
+                    }
+                }
+                for s in &t.orelse {
+                    self.scan_top_level_metadata(s);
+                }
+                for s in &t.finalbody {
+                    self.scan_top_level_metadata(s);
+                }
+            }
+            Stmt::TryStar(t) => {
+                for s in &t.body {
+                    self.scan_top_level_metadata(s);
+                }
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    for s in &eh.body {
+                        self.scan_top_level_metadata(s);
+                    }
+                }
+                for s in &t.orelse {
+                    self.scan_top_level_metadata(s);
+                }
+                for s in &t.finalbody {
+                    self.scan_top_level_metadata(s);
+                }
+            }
+            Stmt::With(w) => {
+                for s in &w.body {
+                    self.scan_top_level_metadata(s);
                 }
             }
             _ => {}
@@ -2287,6 +2493,8 @@ impl ExtractCtx<'_> {
             .iter()
             .map(|(s, _)| s.clone())
             .collect();
+        let prev_mod_aliases = self.loader_module_aliases.clone();
+        let prev_fn_aliases = self.loader_fn_aliases.clone();
         for s in body {
             self.visit_stmt_deep(
                 s,
@@ -2297,6 +2505,8 @@ impl ExtractCtx<'_> {
                 &mut fn_taints,
             );
         }
+        self.loader_module_aliases = prev_mod_aliases;
+        self.loader_fn_aliases = prev_fn_aliases;
         self.current_enclosing_symbol = prev_enclosing;
 
         let mut local_import_targets = Vec::new();
@@ -2392,6 +2602,7 @@ impl ExtractCtx<'_> {
     ) {
         match stmt {
             Stmt::Import(imp) => {
+                self.record_loader_import(imp);
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 self.check_import_signals(None, &names);
                 self.imports.push(ImportRef {
@@ -2408,6 +2619,7 @@ impl ExtractCtx<'_> {
                 });
             }
             Stmt::ImportFrom(imp) => {
+                self.record_loader_import_from(imp);
                 let module = imp.module.as_ref().map(|m| m.to_string());
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 let aliases = extract_import_from_aliases(&imp.names);
@@ -2431,6 +2643,8 @@ impl ExtractCtx<'_> {
                 for d in &f.decorator_list {
                     self.visit_expr(d, taints);
                 }
+                let prev_mod_aliases = self.loader_module_aliases.clone();
+                let prev_fn_aliases = self.loader_fn_aliases.clone();
                 for s in &f.body {
                     self.visit_stmt_deep(
                         s,
@@ -2441,11 +2655,15 @@ impl ExtractCtx<'_> {
                         taints,
                     );
                 }
+                self.loader_module_aliases = prev_mod_aliases;
+                self.loader_fn_aliases = prev_fn_aliases;
             }
             Stmt::AsyncFunctionDef(f) => {
                 for d in &f.decorator_list {
                     self.visit_expr(d, taints);
                 }
+                let prev_mod_aliases = self.loader_module_aliases.clone();
+                let prev_fn_aliases = self.loader_fn_aliases.clone();
                 for s in &f.body {
                     self.visit_stmt_deep(
                         s,
@@ -2456,6 +2674,8 @@ impl ExtractCtx<'_> {
                         taints,
                     );
                 }
+                self.loader_module_aliases = prev_mod_aliases;
+                self.loader_fn_aliases = prev_fn_aliases;
             }
             Stmt::ClassDef(c) => {
                 for d in &c.decorator_list {
@@ -2464,6 +2684,8 @@ impl ExtractCtx<'_> {
                 for b in &c.bases {
                     self.visit_expr(b, taints);
                 }
+                let prev_mod_aliases = self.loader_module_aliases.clone();
+                let prev_fn_aliases = self.loader_fn_aliases.clone();
                 for s in &c.body {
                     self.visit_stmt_deep(
                         s,
@@ -2474,6 +2696,8 @@ impl ExtractCtx<'_> {
                         taints,
                     );
                 }
+                self.loader_module_aliases = prev_mod_aliases;
+                self.loader_fn_aliases = prev_fn_aliases;
             }
             Stmt::Return(r) => {
                 if let Some(v) = &r.value {
@@ -2482,22 +2706,39 @@ impl ExtractCtx<'_> {
             }
             Stmt::Delete(d) => {
                 for t in &d.targets {
-                    self.visit_expr(t, taints);
+                    if let Expr::Name(n) = t {
+                        self.loader_fn_aliases.remove(n.id.as_str());
+                        self.loader_module_aliases.remove(n.id.as_str());
+                    } else {
+                        self.visit_expr(t, taints);
+                    }
                 }
             }
             Stmt::Assign(a) => {
+                let tracked_loader_alias = self.record_loader_assign(&a.targets, &a.value);
                 for t in &a.targets {
-                    self.visit_expr(t, taints);
+                    if !matches!(t, Expr::Name(_)) {
+                        self.visit_expr(t, taints);
+                    }
+                }
+                if !tracked_loader_alias {
+                    self.visit_expr(&a.value, taints);
+                }
+            }
+            Stmt::AugAssign(a) => {
+                if !matches!(a.target.as_ref(), Expr::Name(_)) {
+                    self.visit_expr(&a.target, taints);
                 }
                 self.visit_expr(&a.value, taints);
             }
-            Stmt::AugAssign(a) => {
-                self.visit_expr(&a.target, taints);
-                self.visit_expr(&a.value, taints);
-            }
             Stmt::AnnAssign(a) => {
-                self.visit_expr(&a.target, taints);
-                if let Some(v) = &a.value {
+                let tracked_loader_alias = a.value.as_ref().is_some_and(|v| {
+                    self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), v)
+                });
+                if !matches!(a.target.as_ref(), Expr::Name(_)) {
+                    self.visit_expr(&a.target, taints);
+                }
+                if !tracked_loader_alias && let Some(v) = &a.value {
                     self.visit_expr(v, taints);
                 }
             }
@@ -2771,10 +3012,22 @@ impl ExtractCtx<'_> {
     fn visit_expr(&mut self, expr: &Expr, taints: &mut Vec<String>) {
         match expr {
             Expr::Call(call) => {
-                let callee = dotted_expr_name(&call.func).unwrap_or_default();
+                let raw_callee = dotted_expr_name(&call.func).unwrap_or_default();
+                let canonical_loader_callee = self.resolve_loader_callee(&raw_callee);
+                let callee = canonical_loader_callee
+                    .as_deref()
+                    .unwrap_or(raw_callee.as_str());
+
+                if (raw_callee == "getattr" || raw_callee == "builtins.getattr")
+                    && let Some(first_dotted) = call.args.first().and_then(dotted_expr_name)
+                    && let Some(canon_mod) = self.resolve_loader_module(&first_dotted)
+                    && is_dynamic_import_loader_module(&canon_mod)
+                {
+                    self.uses_unresolvable_dynamic_import = true;
+                }
 
                 let handled_explicit_module_arg = extract_explicit_module_call(
-                    &callee,
+                    callee,
                     call,
                     &self.current_enclosing_symbol,
                     &mut self.explicit_module_refs,
@@ -2782,7 +3035,7 @@ impl ExtractCtx<'_> {
                     &mut self.uses_unresolvable_dynamic_import,
                 );
 
-                extract_io_call_asset_paths(&callee, call, &mut self.asset_path_refs);
+                extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
 
                 if (callee == "call_command" || callee.ends_with(".call_command"))
                     && let Some(Expr::Constant(c)) = call.args.first()
@@ -2918,7 +3171,9 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".assertLogs")
                     || callee == "assertNoLogs"
                     || callee.ends_with(".assertNoLogs");
-                self.visit_expr(&call.func, taints);
+                if canonical_loader_callee.is_none() {
+                    self.visit_expr(&call.func, taints);
+                }
                 for (idx, arg) in call.args.iter().enumerate() {
                     if ((is_logger_name_call && idx == 0)
                         || (handled_explicit_module_arg && idx == 0))
@@ -2966,6 +3221,12 @@ impl ExtractCtx<'_> {
                 {
                     self.env_vars_read.insert(k.clone());
                 }
+                if let Some(mod_prefix) = base.strip_suffix(".__dict__")
+                    && let Some(canon_mod) = self.resolve_loader_module(mod_prefix)
+                    && is_dynamic_import_loader_module(&canon_mod)
+                {
+                    self.uses_unresolvable_dynamic_import = true;
+                }
                 self.visit_expr(&sub.value, taints);
                 self.visit_expr(&sub.slice, taints);
             }
@@ -2977,6 +3238,11 @@ impl ExtractCtx<'_> {
             Expr::Attribute(a) => {
                 if a.attr.as_str() == "__doc__" {
                     self.uses_source_introspection = true;
+                }
+                if let Some(dotted) = dotted_expr_name(expr)
+                    && self.resolve_dynamic_import_callee(&dotted).is_some()
+                {
+                    self.uses_unresolvable_dynamic_import = true;
                 }
                 self.visit_expr(&a.value, taints);
             }
@@ -3097,7 +3363,11 @@ impl ExtractCtx<'_> {
                     self.visit_expr(st, taints);
                 }
             }
-            Expr::Name(_) => {}
+            Expr::Name(n) => {
+                if self.resolve_dynamic_import_callee(n.id.as_str()).is_some() {
+                    self.uses_unresolvable_dynamic_import = true;
+                }
+            }
         }
     }
 
@@ -3772,6 +4042,61 @@ fn looks_like_explicit_module_ref(s: &str) -> bool {
         return false;
     }
     mod_part.split('.').all(is_valid_py_ident)
+}
+
+fn is_dynamic_import_loader_module(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "importlib"
+            | "importlib.util"
+            | "importlib.machinery"
+            | "pkgutil"
+            | "runpy"
+            | "builtins"
+            | "werkzeug.utils"
+            | "django.utils.module_loading"
+    )
+}
+
+fn is_tracked_loader_module(mod_name: &str) -> bool {
+    is_dynamic_import_loader_module(mod_name)
+        || matches!(
+            mod_name,
+            "werkzeug" | "django.utils" | "unittest" | "unittest.mock"
+        )
+}
+
+fn canonical_loader_submodule(mod_name: &str, attr: &str) -> Option<&'static str> {
+    match (mod_name, attr) {
+        ("importlib", "util") => Some("importlib.util"),
+        ("importlib", "machinery") => Some("importlib.machinery"),
+        ("werkzeug", "utils") => Some("werkzeug.utils"),
+        ("django.utils", "module_loading") => Some("django.utils.module_loading"),
+        ("unittest", "mock") => Some("unittest.mock"),
+        _ => None,
+    }
+}
+
+fn canonical_loader_callable(mod_name: &str, attr: &str) -> Option<&'static str> {
+    match (mod_name, attr) {
+        ("importlib", "import_module") => Some("importlib.import_module"),
+        ("importlib.util", "spec_from_file_location") => {
+            Some("importlib.util.spec_from_file_location")
+        }
+        ("importlib.machinery", "SourceFileLoader") => Some("importlib.machinery.SourceFileLoader"),
+        ("pkgutil", "resolve_name") => Some("pkgutil.resolve_name"),
+        ("pkgutil", "iter_modules") => Some("pkgutil.iter_modules"),
+        ("pkgutil", "walk_packages") => Some("pkgutil.walk_packages"),
+        ("runpy", "run_module") => Some("runpy.run_module"),
+        ("runpy", "run_path") => Some("runpy.run_path"),
+        ("builtins", "__import__") => Some("builtins.__import__"),
+        ("werkzeug.utils", "import_string") => Some("werkzeug.utils.import_string"),
+        ("django.utils.module_loading", "import_string") => {
+            Some("django.utils.module_loading.import_string")
+        }
+        ("unittest.mock", "patch") => Some("unittest.mock.patch"),
+        _ => None,
+    }
 }
 
 /// Resolve Python `importlib.import_module(name, package)` when `name` begins with `.`
