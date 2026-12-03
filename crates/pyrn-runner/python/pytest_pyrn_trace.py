@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ _IGNORED_TRACE_ENV_KEYS = frozenset(
         "TEMP",
         "TMPDIR",
         "PYTEST_CURRENT_TEST",
+        "PYTHONPYCACHEPREFIX",
         "PYRN_WORKER_ID",
         "PYRN_PORT_START",
         "PYRN_PORT_END",
@@ -41,9 +43,24 @@ _IGNORED_TRACE_ENV_KEYS = frozenset(
         "COV_CORE_DATAFILE",
     }
 )
+_BENIGN_EXTERNAL_EXTENSIONS = (
+    ".pyc",
+    ".pyo",
+    ".pyd",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".pth",
+)
 
 
-def _normalize_repo_rel(path_like: object, root_str: str, root_lower: str) -> str | None:
+def _normalize_repo_rel(
+    path_like: object,
+    root_str: str,
+    root_lower: str,
+    *,
+    allow_root: bool = False,
+) -> str | None:
     if not isinstance(path_like, (str, os.PathLike)):
         return None
     try:
@@ -58,16 +75,143 @@ def _normalize_repo_rel(path_like: object, root_str: str, root_lower: str) -> st
     if not raw or raw.startswith("<"):
         return None
     abs_path = os.path.abspath(raw)
+    root_bare = root_str.rstrip("\\/")
     if sys.platform == "win32":
-        if not abs_path.lower().startswith(root_lower):
+        abs_lower = abs_path.lower()
+        if abs_lower == root_lower.rstrip("\\/"):
+            return "." if allow_root else None
+        if not abs_lower.startswith(root_lower):
             return None
     else:
+        if abs_path == root_bare:
+            return "." if allow_root else None
         if not abs_path.startswith(root_str):
             return None
     rel = abs_path[len(root_str) :].lstrip("\\/").replace("\\", "/")
-    if not rel or rel.startswith(".venv/") or "/.venv/" in rel or rel.startswith(".git/"):
+    if not rel:
+        return "." if allow_root else None
+    if rel.startswith(".venv/") or "/.venv/" in rel or rel.startswith(".git/"):
         return None
     return rel
+
+
+def _build_benign_external_prefixes(root: Path) -> tuple[str, ...]:
+    import site
+    import sysconfig
+
+    candidates: list[str] = [
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+        os.path.dirname(os.__file__),
+        str(Path(__file__).resolve().parent),
+        str(root / ".venv"),
+        str(root / ".git"),
+        str(root / ".pytest_cache"),
+    ]
+    with contextlib.suppress(Exception):
+        candidates.append(tempfile.gettempdir())
+    for env_k in ("TMP", "TEMP", "TMPDIR", "PYTHONPYCACHEPREFIX"):
+        val = os.environ.get(env_k)
+        if val:
+            candidates.append(val)
+    cov_file = os.environ.get("COVERAGE_FILE")
+    if cov_file:
+        candidates.append(os.path.dirname(os.path.abspath(cov_file)))
+    with contextlib.suppress(Exception):
+        sc_paths = sysconfig.get_paths()
+        for k in ("stdlib", "platstdlib", "purelib", "platlib"):
+            if sc_paths.get(k):
+                candidates.append(sc_paths[k])
+    if hasattr(site, "getsitepackages"):
+        with contextlib.suppress(Exception):
+            candidates.extend(site.getsitepackages())
+    if hasattr(site, "getusersitepackages"):
+        with contextlib.suppress(Exception):
+            usp = site.getusersitepackages()
+            if isinstance(usp, str):
+                candidates.append(usp)
+    if sys.platform == "win32":
+        sysroot = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
+        if sysroot:
+            candidates.append(sysroot)
+    else:
+        candidates.extend(
+            (
+                "/dev",
+                "/proc",
+                "/sys",
+                "/usr/lib",
+                "/usr/share/zoneinfo",
+                "/lib",
+                "/etc/ssl",
+                "/System/Library",
+            )
+        )
+    prefixes: set[str] = set()
+    for cand in candidates:
+        if not cand:
+            continue
+        for variant in (os.path.abspath(cand), os.path.realpath(cand)):
+            norm = os.path.normcase(os.path.normpath(variant))
+            if norm:
+                prefixes.add(norm if norm.endswith(os.sep) else norm + os.sep)
+    return tuple(sorted(prefixes))
+
+
+def _is_benign_external_path(
+    path_like: object,
+    root_str: str,
+    root_lower: str,
+    benign_prefixes: tuple[str, ...],
+) -> bool:
+    if not isinstance(path_like, (str, os.PathLike)):
+        return True
+    try:
+        raw = os.fspath(path_like)
+    except TypeError:
+        return True
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8", errors="ignore")
+        except Exception:
+            return True
+    if not raw or raw.startswith("<"):
+        return True
+    if raw.startswith(("\\\\.\\", "\\\\?\\PIPE\\")):
+        return True
+    abs_path = os.path.abspath(raw)
+    norm = os.path.normcase(os.path.normpath(abs_path))
+    if norm == os.path.normcase(os.path.normpath(os.devnull)):
+        return True
+    base = os.path.basename(norm)
+    if (
+        base in ("pyvenv.cfg", "localtime", "hosts", "resolv.conf", "nsswitch.conf")
+        or base.startswith(".coverage")
+        or norm.endswith(_BENIGN_EXTERNAL_EXTENSIONS)
+        or f"{os.sep}__pycache__{os.sep}" in norm
+        or ".dist-info" in norm
+        or ".egg-info" in norm
+    ):
+        return True
+    root_norm = os.path.normcase(os.path.normpath(root_str.rstrip("\\/")))
+    root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+    if norm == root_norm or norm.startswith(root_prefix):
+        return True
+    for pref in benign_prefixes:
+        if norm.startswith(pref) or norm == pref.rstrip(os.sep):
+            return True
+    with contextlib.suppress(OSError):
+        real = os.path.realpath(abs_path)
+        norm_real = os.path.normcase(os.path.normpath(real))
+        if norm_real != norm:
+            if norm_real == root_norm or norm_real.startswith(root_prefix):
+                return True
+            for pref in benign_prefixes:
+                if norm_real.startswith(pref) or norm_real == pref.rstrip(os.sep):
+                    return True
+    return False
 
 
 @dataclass
@@ -105,11 +249,18 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
         if "w" not in mode and "x" not in mode and "a" not in mode:
             rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
-            if rel is not None and not rel.endswith(".pyc"):
-                cap.read_assets.add(rel)
+            if rel is not None:
+                if not rel.endswith(".pyc"):
+                    cap.read_assets.add(rel)
+            elif not _is_benign_external_path(
+                path_arg, tracer.root_str, tracer.root_lower, tracer.benign_external_prefixes
+            ):
+                cap.taint_reasons.add("dynamic:external_file_read")
     elif event in ("os.listdir", "os.scandir"):
-        path_arg = args[0] if args else "."
-        rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
+        path_arg = args[0] if (args and args[0] is not None) else "."
+        rel = _normalize_repo_rel(
+            path_arg, tracer.root_str, tracer.root_lower, allow_root=True
+        )
         if rel is not None:
             cap.listed_dirs.add(rel)
     elif event == "subprocess.Popen":
@@ -171,9 +322,10 @@ class _PyrnTracer:
             root_s = root_s + os.sep
         self.root_str = root_s
         self.root_lower = root_s.lower()
+        self.benign_external_prefixes = _build_benign_external_prefixes(self.root)
         self.out_path = out_path
         self.granularity = granularity
-        self.capture_symbols = capture_symbols
+        self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         self.enable_audit = enable_audit
         self.tainted_markers = tainted_markers
         self.tainted_fixtures = tainted_fixtures
@@ -269,7 +421,7 @@ class _PyrnTracer:
             if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
 
-        should_restart = self.granularity == "test" or rel_file != self.last_file_path
+        should_restart = self.granularity in ("test", "symbol") or rel_file != self.last_file_path
         if rel_file != self.last_file_path:
             self.last_file_path = rel_file
             self.file_py_accum.clear()
@@ -349,9 +501,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
     group.addoption(
         "--pyrn-granularity",
-        choices=("file", "test"),
+        choices=("file", "test", "symbol"),
         default="file",
-        help="Restart sys.monitoring one-shot events per test 'file' (low overhead) or per 'test'",
+        help="Restart sys.monitoring one-shot events per test 'file' (low overhead), per 'test', or per 'symbol'",
     )
     group.addoption(
         "--pyrn-trace-symbols",
