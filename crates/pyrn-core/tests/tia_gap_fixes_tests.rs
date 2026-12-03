@@ -2340,3 +2340,104 @@ fn deleting_submodule_retains_wildcard_import_dependents() {
         "deleting pkg/sub.py must select tests using `from pkg import *`"
     );
 }
+
+#[test]
+fn type_checking_guard_requires_verified_typing_provenance() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"tc-prov\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/app/__init__.py", b"".to_vec());
+    base.insert("src/app/impl_rebound.py", b"VAL = 1\n".to_vec());
+    base.insert("src/app/impl_shadow.py", b"VAL = 2\n".to_vec());
+    base.insert("src/app/impl_attr.py", b"VAL = 3\n".to_vec());
+    base.insert("src/app/impl_cond.py", b"VAL = 4\n".to_vec());
+    base.insert("src/app/types_a.py", b"class A: pass\n".to_vec());
+    base.insert("src/app/types_b.py", b"class B: pass\n".to_vec());
+    base.insert("src/app/types_c.py", b"class C: pass\n".to_vec());
+
+    // 1. Rebound `TYPE_CHECKING = True` -> MUST traverse `if TYPE_CHECKING:` as runtime!
+    base.insert(
+        "tests/test_rebound.py",
+        b"TYPE_CHECKING = True\nif TYPE_CHECKING:\n    from app.impl_rebound import VAL\ndef test_r(): assert VAL == 1\n".to_vec(),
+    );
+    // 2. Imported then shadowed `TYPE_CHECKING = True` -> MUST traverse as runtime!
+    base.insert(
+        "tests/test_shadow.py",
+        b"from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n    from app.impl_shadow import VAL\ndef test_s(): assert VAL == 2\n".to_vec(),
+    );
+    // 3. Custom object attribute `if custom_obj.TYPE_CHECKING:` -> MUST traverse as runtime!
+    base.insert(
+        "tests/test_custom_attr.py",
+        b"class Obj:\n    TYPE_CHECKING = True\ncustom_obj = Obj()\nif custom_obj.TYPE_CHECKING:\n    from app.impl_attr import VAL\ndef test_a(): assert VAL == 3\n".to_vec(),
+    );
+    // 4. Conditional rebinding inside nested `if`: MUST traverse as runtime!
+    base.insert(
+        "tests/test_cond_rebind.py",
+        b"from typing import TYPE_CHECKING\nif True:\n    TYPE_CHECKING = True\nif TYPE_CHECKING:\n    from app.impl_cond import VAL\ndef test_c(): assert VAL == 4\n".to_vec(),
+    );
+    // 5. Verified `typing` / `typing_extensions` imports -> MUST stay excluded (0-impact)!
+    base.insert(
+        "tests/test_verified_tc.py",
+        br#"
+import typing as t
+from typing import TYPE_CHECKING
+from typing_extensions import TYPE_CHECKING as TC
+
+if TYPE_CHECKING:
+    from app.types_a import A
+if t.TYPE_CHECKING:
+    from app.types_b import B
+if TC:
+    from app.types_c import C
+
+def test_ok():
+    assert True
+"#
+        .to_vec(),
+    );
+
+    let g = DependencyGraph::build(&base, None, GraphConfig::default());
+
+    for (changed, expected_tf) in [
+        ("src/app/impl_rebound.py", "tests/test_rebound.py"),
+        ("src/app/impl_shadow.py", "tests/test_shadow.py"),
+        ("src/app/impl_attr.py", "tests/test_custom_attr.py"),
+        ("src/app/impl_cond.py", "tests/test_cond_rebind.py"),
+    ] {
+        let imp = g.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(changed)],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert_eq!(imp.effective_tier, ConfidenceTier::StrictImpacted);
+        let sel: Vec<&str> = imp.impacted.iter().map(|i| i.test_file.as_str()).collect();
+        assert_eq!(
+            sel,
+            vec![expected_tf],
+            "unverified/rebound TYPE_CHECKING guard must retain runtime dep on {changed}"
+        );
+    }
+
+    for types_mod in [
+        "src/app/types_a.py",
+        "src/app/types_b.py",
+        "src/app/types_c.py",
+    ] {
+        let imp = g.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(types_mod)],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert_eq!(
+            imp.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "verified TYPE_CHECKING-only module {types_mod} must not trigger FullVerified: {:?}",
+            imp.full_fallback_reasons
+        );
+        assert!(
+            imp.impacted.is_empty(),
+            "verified TYPE_CHECKING-only module {types_mod} should have 0 runtime impact"
+        );
+    }
+}

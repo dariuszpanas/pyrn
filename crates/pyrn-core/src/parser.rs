@@ -460,12 +460,17 @@ pub fn parse_python_file(
     };
 
     let ast_hash = compute_suite_ast_hash(&suite);
-    let (module_preamble_hash, symbols, preamble_referenced_names) = extract_symbol_table(&suite);
+    let provenance = TopLevelProvenance::from_suite(&suite);
+    let nested_rebindings = collect_nested_module_rebindings(&suite);
+    let (module_preamble_hash, symbols, preamble_referenced_names) =
+        extract_symbol_table(&suite, &provenance, &nested_rebindings);
     let pure_surface = compute_pure_static_surface(&suite, config);
 
     let mut ctx = ExtractCtx {
         rel_path: rel_path.to_string(),
         config,
+        provenance: &provenance,
+        nested_rebindings: &nested_rebindings,
         is_conftest: rel_path == "conftest.py" || rel_path.ends_with("/conftest.py"),
         imports: Vec::new(),
         type_checking_imports: Vec::new(),
@@ -681,7 +686,11 @@ fn decode_cp1252(bytes: &[u8]) -> Option<String> {
 
 /// Extract module-level symbol table (`def`, `async def`, `class`, pure top-level constant
 /// assignments, and pure stdlib imports) vs executable module preamble hash.
-fn extract_symbol_table(suite: &[Stmt]) -> (String, BTreeMap<String, SymbolDef>, BTreeSet<String>) {
+fn extract_symbol_table(
+    suite: &[Stmt],
+    provenance: &TopLevelProvenance,
+    nested_rebindings: &BTreeSet<String>,
+) -> (String, BTreeMap<String, SymbolDef>, BTreeSet<String>) {
     let mut symbols: BTreeMap<String, SymbolDef> = BTreeMap::new();
     let mut preamble_stmts: Vec<&Stmt> = Vec::new();
     let mut preamble_refs = BTreeSet::new();
@@ -731,7 +740,7 @@ fn extract_symbol_table(suite: &[Stmt]) -> (String, BTreeMap<String, SymbolDef>,
                 // Decorated classes, subclasses of non-builtin bases (potential `__init_subclass__`
                 // or custom metaclass), classes with keywords (`metaclass=...`, `name=...`), and
                 // classes with executable body statements execute at import time -> hash in preamble!
-                if has_class_import_side_effects(c) {
+                if has_class_import_side_effects(c, provenance, nested_rebindings) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_stmts.push(stmt);
                 }
@@ -874,7 +883,10 @@ fn extract_symbol_table(suite: &[Stmt]) -> (String, BTreeMap<String, SymbolDef>,
                     Stmt::Assign(a) if a.targets.len() == 1
                         && matches!(a.targets.first(), Some(Expr::Name(n)) if n.id.as_str() == "__all__")
                 );
-                if !is_docstring && !is_dunder_all && !is_non_import_time_if_guard(stmt) {
+                if !is_docstring
+                    && !is_dunder_all
+                    && !is_non_import_time_if_guard(stmt, provenance, nested_rebindings)
+                {
                     collect_stmt_name_refs(stmt, &mut preamble_refs);
                 }
                 preamble_stmts.push(stmt);
@@ -1084,7 +1096,11 @@ fn is_pure_class_base(base: &Expr) -> bool {
     )
 }
 
-fn has_class_import_side_effects(c: &ast::StmtClassDef) -> bool {
+fn has_class_import_side_effects(
+    c: &ast::StmtClassDef,
+    provenance: &TopLevelProvenance,
+    nested_rebindings: &BTreeSet<String>,
+) -> bool {
     if c.decorator_list.iter().any(|d| !is_pure_class_decorator(d)) {
         return true;
     }
@@ -1093,6 +1109,12 @@ fn has_class_import_side_effects(c: &ast::StmtClassDef) -> bool {
     }
     if c.bases.iter().any(|b| !is_pure_class_base(b)) {
         return true;
+    }
+    // Collect names bound directly inside the class body so a class-local `TYPE_CHECKING = True`
+    // cannot be mistaken for a verified `typing.TYPE_CHECKING` guard.
+    let mut class_rebindings = nested_rebindings.clone();
+    for s in &c.body {
+        collect_stmt_bound_names_shallow(s, &mut class_rebindings);
     }
     for (idx, body_stmt) in c.body.iter().enumerate() {
         let is_pure_stmt = match body_stmt {
@@ -1116,8 +1138,10 @@ fn has_class_import_side_effects(c: &ast::StmtClassDef) -> bool {
                         .map(is_pure_constant_expr)
                         .unwrap_or(true)
             }
-            Stmt::ClassDef(nested) => !has_class_import_side_effects(nested),
-            Stmt::If(_) => is_non_import_time_if_guard(body_stmt),
+            Stmt::ClassDef(nested) => {
+                !has_class_import_side_effects(nested, provenance, &class_rebindings)
+            }
+            Stmt::If(_) => is_non_import_time_if_guard(body_stmt, provenance, &class_rebindings),
             _ => false,
         };
         if !is_pure_stmt {
@@ -1128,35 +1152,236 @@ fn has_class_import_side_effects(c: &ast::StmtClassDef) -> bool {
 }
 
 /// True for top-level `if` guards whose body NEVER executes when a module is imported:
-/// - `if __name__ == "__main__": ...` (with empty `else`)
-/// - `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` (with empty `else`)
-fn is_non_import_time_if_guard(stmt: &Stmt) -> bool {
+/// - `if __name__ == "__main__": ...` (with empty `else` and unshadowed `__name__`)
+/// - `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` (with empty `else` and verified `typing`
+///   / `typing_extensions` provenance with no local rebinding)
+fn is_non_import_time_if_guard(
+    stmt: &Stmt,
+    provenance: &TopLevelProvenance,
+    nested_rebindings: &BTreeSet<String>,
+) -> bool {
     let Stmt::If(if_stmt) = stmt else {
         return false;
     };
     if !if_stmt.orelse.is_empty() {
         return false;
     }
-    match if_stmt.test.as_ref() {
-        Expr::Name(n) => n.id.as_str() == "TYPE_CHECKING",
-        Expr::Attribute(a) => a.attr.as_str() == "TYPE_CHECKING",
-        Expr::Compare(c) if c.ops.len() == 1 && c.comparators.len() == 1 => {
-            if !matches!(c.ops[0], rustpython_parser::ast::CmpOp::Eq) {
-                return false;
-            }
-            let is_dunder_name =
-                |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
-            let is_dunder_main = |e: &Expr| {
-                matches!(
-                    e,
-                    Expr::Constant(k) if matches!(&k.value, Constant::Str(s) if s == "__main__")
-                )
-            };
-            (is_dunder_name(&c.left) && is_dunder_main(&c.comparators[0]))
-                || (is_dunder_main(&c.left) && is_dunder_name(&c.comparators[0]))
-        }
+    if is_strictly_verified_type_checking(&if_stmt.test, provenance, nested_rebindings) {
+        return true;
+    }
+    is_verified_dunder_main_guard(&if_stmt.test, provenance)
+        && !nested_rebindings.contains("__name__")
+}
+
+fn is_strictly_verified_type_checking(
+    test: &Expr,
+    provenance: &TopLevelProvenance,
+    nested_rebindings: &BTreeSet<String>,
+) -> bool {
+    if !is_verified_type_checking_guard(test, provenance) {
+        return false;
+    }
+    match test {
+        Expr::Name(n) => !nested_rebindings.contains(n.id.as_str()),
+        Expr::Attribute(a) => match a.value.as_ref() {
+            Expr::Name(n) => !nested_rebindings.contains(n.id.as_str()),
+            _ => false,
+        },
         _ => false,
     }
+}
+
+fn collect_stmt_bound_names_shallow(stmt: &Stmt, out: &mut BTreeSet<String>) {
+    let mut record = |name: &str| {
+        out.insert(name.to_owned());
+    };
+    match stmt {
+        Stmt::Import(imp) => {
+            for alias in &imp.names {
+                let bound = alias
+                    .asname
+                    .as_ref()
+                    .map(|s| s.as_str())
+                    .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                if !bound.is_empty() {
+                    record(bound);
+                }
+            }
+        }
+        Stmt::ImportFrom(imp) => {
+            for alias in &imp.names {
+                if alias.name.as_str() == "*" {
+                    continue;
+                }
+                let bound = alias
+                    .asname
+                    .as_ref()
+                    .map(|s| s.as_str())
+                    .unwrap_or(alias.name.as_str());
+                record(bound);
+            }
+        }
+        Stmt::FunctionDef(f) => record(f.name.as_str()),
+        Stmt::AsyncFunctionDef(f) => record(f.name.as_str()),
+        Stmt::ClassDef(c) => record(c.name.as_str()),
+        Stmt::Assign(a) => {
+            for tgt in &a.targets {
+                collect_target_bound_names(tgt, &mut record);
+            }
+        }
+        Stmt::AnnAssign(a) => collect_target_bound_names(&a.target, &mut record),
+        Stmt::AugAssign(a) => collect_target_bound_names(&a.target, &mut record),
+        Stmt::Delete(d) => {
+            for tgt in &d.targets {
+                collect_target_bound_names(tgt, &mut record);
+            }
+        }
+        Stmt::TypeAlias(ta) => collect_target_bound_names(&ta.name, &mut record),
+        Stmt::For(f) => collect_target_bound_names(&f.target, &mut record),
+        Stmt::AsyncFor(f) => collect_target_bound_names(&f.target, &mut record),
+        Stmt::With(w) => {
+            for item in &w.items {
+                if let Some(ref ov) = item.optional_vars {
+                    collect_target_bound_names(ov, &mut record);
+                }
+            }
+        }
+        Stmt::AsyncWith(w) => {
+            for item in &w.items {
+                if let Some(ref ov) = item.optional_vars {
+                    collect_target_bound_names(ov, &mut record);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect names rebound, deleted, or declared `global` inside nested module-level control flow
+/// (`if`/`try`/`with`/`for`/`while`/`match`) or `global` statements inside functions/classes so
+/// conditional rebindings like `if cond: TYPE_CHECKING = True` cannot bypass provenance checks.
+fn collect_nested_module_rebindings(suite: &[Stmt]) -> BTreeSet<String> {
+    fn walk_module_block(stmts: &[Stmt], in_nested_block: bool, out: &mut BTreeSet<String>) {
+        for stmt in stmts {
+            if in_nested_block {
+                collect_stmt_bound_names_shallow(stmt, out);
+            }
+            match stmt {
+                Stmt::If(i) => {
+                    walk_module_block(&i.body, true, out);
+                    walk_module_block(&i.orelse, true, out);
+                }
+                Stmt::Try(t) => {
+                    walk_module_block(&t.body, true, out);
+                    for h in &t.handlers {
+                        let ExceptHandler::ExceptHandler(eh) = h;
+                        if let Some(ref name) = eh.name {
+                            out.insert(name.to_string());
+                        }
+                        walk_module_block(&eh.body, true, out);
+                    }
+                    walk_module_block(&t.orelse, true, out);
+                    walk_module_block(&t.finalbody, true, out);
+                }
+                Stmt::TryStar(t) => {
+                    walk_module_block(&t.body, true, out);
+                    for h in &t.handlers {
+                        let ExceptHandler::ExceptHandler(eh) = h;
+                        if let Some(ref name) = eh.name {
+                            out.insert(name.to_string());
+                        }
+                        walk_module_block(&eh.body, true, out);
+                    }
+                    walk_module_block(&t.orelse, true, out);
+                    walk_module_block(&t.finalbody, true, out);
+                }
+                Stmt::With(w) => walk_module_block(&w.body, true, out),
+                Stmt::AsyncWith(w) => walk_module_block(&w.body, true, out),
+                Stmt::For(f) => {
+                    walk_module_block(&f.body, true, out);
+                    walk_module_block(&f.orelse, true, out);
+                }
+                Stmt::AsyncFor(f) => {
+                    walk_module_block(&f.body, true, out);
+                    walk_module_block(&f.orelse, true, out);
+                }
+                Stmt::While(w) => {
+                    walk_module_block(&w.body, true, out);
+                    walk_module_block(&w.orelse, true, out);
+                }
+                Stmt::Match(m) => {
+                    for case in &m.cases {
+                        walk_module_block(&case.body, true, out);
+                    }
+                }
+                Stmt::FunctionDef(f) => collect_globals_in_scope(&f.body, out),
+                Stmt::AsyncFunctionDef(f) => collect_globals_in_scope(&f.body, out),
+                Stmt::ClassDef(c) => collect_globals_in_scope(&c.body, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_globals_in_scope(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Global(g) => {
+                    for n in &g.names {
+                        out.insert(n.to_string());
+                    }
+                }
+                Stmt::If(i) => {
+                    collect_globals_in_scope(&i.body, out);
+                    collect_globals_in_scope(&i.orelse, out);
+                }
+                Stmt::Try(t) => {
+                    collect_globals_in_scope(&t.body, out);
+                    for h in &t.handlers {
+                        let ExceptHandler::ExceptHandler(eh) = h;
+                        collect_globals_in_scope(&eh.body, out);
+                    }
+                    collect_globals_in_scope(&t.orelse, out);
+                    collect_globals_in_scope(&t.finalbody, out);
+                }
+                Stmt::TryStar(t) => {
+                    collect_globals_in_scope(&t.body, out);
+                    for h in &t.handlers {
+                        let ExceptHandler::ExceptHandler(eh) = h;
+                        collect_globals_in_scope(&eh.body, out);
+                    }
+                    collect_globals_in_scope(&t.orelse, out);
+                    collect_globals_in_scope(&t.finalbody, out);
+                }
+                Stmt::With(w) => collect_globals_in_scope(&w.body, out),
+                Stmt::AsyncWith(w) => collect_globals_in_scope(&w.body, out),
+                Stmt::For(f) => {
+                    collect_globals_in_scope(&f.body, out);
+                    collect_globals_in_scope(&f.orelse, out);
+                }
+                Stmt::AsyncFor(f) => {
+                    collect_globals_in_scope(&f.body, out);
+                    collect_globals_in_scope(&f.orelse, out);
+                }
+                Stmt::While(w) => {
+                    collect_globals_in_scope(&w.body, out);
+                    collect_globals_in_scope(&w.orelse, out);
+                }
+                Stmt::Match(m) => {
+                    for case in &m.cases {
+                        collect_globals_in_scope(&case.body, out);
+                    }
+                }
+                Stmt::FunctionDef(f) => collect_globals_in_scope(&f.body, out),
+                Stmt::AsyncFunctionDef(f) => collect_globals_in_scope(&f.body, out),
+                Stmt::ClassDef(c) => collect_globals_in_scope(&c.body, out),
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    walk_module_block(suite, false, &mut out);
+    out
 }
 
 fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
@@ -1645,6 +1870,8 @@ fn fallback_parsed(
 struct ExtractCtx<'a> {
     rel_path: String,
     config: &'a PyrnConfig,
+    provenance: &'a TopLevelProvenance,
+    nested_rebindings: &'a BTreeSet<String>,
     is_conftest: bool,
     imports: Vec<ImportRef>,
     type_checking_imports: Vec<ImportRef>,
@@ -2215,16 +2442,15 @@ impl ExtractCtx<'_> {
             }
             Stmt::If(i) => {
                 self.visit_expr(&i.test, taints);
-                // `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` never executes at runtime;
-                // skipping its `body` avoids spurious static import edges (e.g. package
-                // `__init__.py` type-only re-exports) while still visiting any runtime `else`.
-                let is_type_checking = matches!(
-                    i.test.as_ref(),
-                    Expr::Name(n) if n.id.as_str() == "TYPE_CHECKING"
-                ) || matches!(
-                    i.test.as_ref(),
-                    Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING"
-                );
+                // Only treat `if TYPE_CHECKING:` / `if <typing_alias>.TYPE_CHECKING:` as
+                // non-executing when provenance proves it comes from unmodified `typing` or
+                // `typing_extensions` at module scope (never locally rebound or custom attribute).
+                let is_type_checking = !is_local
+                    && is_strictly_verified_type_checking(
+                        &i.test,
+                        self.provenance,
+                        self.nested_rebindings,
+                    );
                 if is_type_checking {
                     collect_type_checking_imports(&i.body, &mut self.type_checking_imports);
                 } else {
