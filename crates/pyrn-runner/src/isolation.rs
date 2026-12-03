@@ -48,6 +48,11 @@ const PORT_BLOCK_COUNT: usize = 290;
 /// 1-second timestamp truncation on same-second, same-size source edits.
 const PYCACHE_RACY_WINDOW_NS: u128 = 2_500_000_000;
 
+/// Window (seconds) within which an external or skipped-tree `.pyc` file's `mtime` is treated as
+/// racily close to its PEP 552 embedded source `mtime`. Wide enough to cover slow worker startups
+/// under heavy CI load while leaving steady-state stdlib and installed `site-packages` warm.
+const PYCACHE_EXT_RACY_SECS: u32 = 30;
+
 /// Cache layout segregated by `(role: agent|verify, project_fp, runtime_fp)`.
 #[derive(Clone, Debug)]
 pub struct CacheLayout {
@@ -264,9 +269,9 @@ fn is_pycache_scan_ignored_dir(path: &Path, name: &str, depth: usize) -> bool {
 }
 
 /// Inspect a `.pyc` file's 16-byte PEP 552 header and return `true` if the `.pyc` is
-/// racily-written (timestamp-based `.pyc` compiled within `<= 2` seconds of its recorded source
-/// `mtime`, or unreadable/truncated), meaning a same-second, same-size source overwrite could
-/// silently execute stale bytecode.
+/// racily-written (timestamp-based `.pyc` compiled within `<= PYCACHE_EXT_RACY_SECS` seconds of
+/// its recorded source `mtime`, or unreadable/truncated), meaning a same-second, same-size source
+/// overwrite could silently execute stale bytecode.
 fn is_pyc_racily_written(pyc_path: &Path, pyc_mtime_secs: u64) -> bool {
     let read_target = to_long_fs_path(pyc_path);
     let Ok(mut file) = fs::File::open(&read_target) else {
@@ -289,9 +294,9 @@ fn is_pyc_racily_written(pyc_path: &Path, pyc_mtime_secs: u64) -> bool {
     let src_mtime_u32 = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     let pyc_mtime_u32 = (pyc_mtime_secs & 0xFFFF_FFFF) as u32;
     let delta = pyc_mtime_u32.wrapping_sub(src_mtime_u32);
-    // Racy when compiled within <= 3 seconds of the source file's truncated integer-second mtime
-    // (also guarding small backward clock/filesystem skew within 3 seconds).
-    delta <= 3 || delta >= u32::MAX - 3
+    // Racy when compiled within <= PYCACHE_EXT_RACY_SECS of the source file's truncated
+    // integer-second mtime (also guarding small backward clock/filesystem skew).
+    delta <= PYCACHE_EXT_RACY_SECS || delta >= u32::MAX - PYCACHE_EXT_RACY_SECS
 }
 
 /// Push mirrored `pycache_prefix` paths for an in-repo directory (both canonical and raw root
@@ -369,9 +374,9 @@ fn inspect_and_prune_pyc_entry(
 /// such as `.venv`, `venv`, `site-packages`, and symlinked directories) inside `pycache_prefix`
 /// while leaving manifest-tracked repository `.pyc` files warm.
 ///
-/// Verified non-racy `.pyc` files (compiled > 3 s after their source's `mtime`, such as stdlib
-/// and steady-state `site-packages`) are recorded in `.pyrn-manifests/ext_safe_v1.json` so
-/// subsequent warm runs skip header reads in O(files) stat-only time.
+/// Verified non-racy `.pyc` files (compiled > `PYCACHE_EXT_RACY_SECS` after their source's `mtime`,
+/// such as stdlib and steady-state `site-packages`) are recorded in `.pyrn-manifests/ext_safe_v1.json`
+/// so subsequent warm runs skip header reads in O(files) stat-only time.
 fn prune_racy_external_pycs(
     pycache_prefix: &Path,
     skip_mirror_roots: &[PathBuf],
@@ -1766,5 +1771,40 @@ mod tests {
             2
         ));
         assert!(is_pycache_scan_ignored_dir(&root.join(".pyrn"), ".pyrn", 1));
+    }
+
+    #[test]
+    fn pep552_racy_pyc_detection_handles_window_and_hash_modes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let write_pyc = |name: &str, bitfield: u32, src_mtime: u32| -> PathBuf {
+            let p = tmp.path().join(name);
+            let mut hdr = [0u8; 16];
+            hdr[4..8].copy_from_slice(&bitfield.to_le_bytes());
+            hdr[8..12].copy_from_slice(&src_mtime.to_le_bytes());
+            fs::write(&p, hdr).expect("write pyc hdr");
+            p
+        };
+
+        let base_ts: u64 = 1_700_000_000;
+        let ts_pyc = write_pyc("ts.pyc", 0, base_ts as u32);
+        assert!(is_pyc_racily_written(&ts_pyc, base_ts));
+        assert!(is_pyc_racily_written(&ts_pyc, base_ts + 10));
+        assert!(is_pyc_racily_written(
+            &ts_pyc,
+            base_ts + u64::from(PYCACHE_EXT_RACY_SECS)
+        ));
+        assert!(!is_pyc_racily_written(
+            &ts_pyc,
+            base_ts + u64::from(PYCACHE_EXT_RACY_SECS) + 1
+        ));
+        assert!(!is_pyc_racily_written(&ts_pyc, base_ts + 86_400));
+
+        // Checked hash-based `.pyc` validates content directly (not racy).
+        let checked_hash = write_pyc("checked.pyc", 0b11, 0);
+        assert!(!is_pyc_racily_written(&checked_hash, base_ts));
+
+        // Unchecked hash-based `.pyc` never validates source changes (treat as racy).
+        let unchecked_hash = write_pyc("unchecked.pyc", 0b01, 0);
+        assert!(is_pyc_racily_written(&unchecked_hash, base_ts));
     }
 }
