@@ -6,7 +6,8 @@ use pyrn_runner::env_fp::{
 };
 use pyrn_runner::{ConfidenceTier, RunConfig, SlotRole, UnifiedRunOptions, execute_unified_run};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, FileTimes};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -166,9 +167,12 @@ fn stat_cache_is_bit_identical_to_uncached_and_invalidates_all_mutations() {
 
     let (exe, venv_site, base_stdlib) =
         create_mock_venv(&repo.join(".venv"), &base_dir, &repo, "3.12.10");
-    // Backdate files past the 2-second mtime recency guard so the stat cache persists them.
+    // Backdate files past the 2-second mtime recency guard; on Unix also wait >2s so kernel
+    // `ctime` clears the recency guard and the stat cache persists entries to disk.
     backdate_tree(&base_dir, 60);
     backdate_tree(&repo.join(".venv"), 60);
+    #[cfg(unix)]
+    std::thread::sleep(Duration::from_millis(2100));
 
     let env = BTreeMap::new();
     let exe_str = exe.to_string_lossy().into_owned();
@@ -196,16 +200,19 @@ fn stat_cache_is_bit_identical_to_uncached_and_invalidates_all_mutations() {
     assert_eq!(fp_uncached.fingerprint, fp_cold.fingerprint);
     assert_eq!(fp_uncached.fingerprint, fp_warm.fingerprint);
 
-    let cache_files: Vec<PathBuf> = fs::read_dir(&cache_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
-        .collect();
-    assert!(
-        cache_files.len() >= 3,
-        "expected stat cache files for bins, stdlib, and site-packages, got {cache_files:?}"
-    );
+    #[cfg(unix)]
+    {
+        let cache_files: Vec<PathBuf> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .collect();
+        assert!(
+            cache_files.len() >= 3,
+            "expected stat cache files for bins, stdlib, and site-packages on Unix, got {cache_files:?}"
+        );
+    }
 
     // 1. Modify site-packages file with different size (backdated to newer timestamp).
     write_file(&venv_site.join("pkg").join("core.py"), b"VAL = 123456\n");
@@ -430,7 +437,9 @@ fn stat_cache_recovers_from_corrupt_or_truncated_files_and_handles_concurrency()
         compute_interpreter_env_fingerprint_with_cache_dir(&repo, &exe_str, &env, None, None)
             .expect("expected uncached");
 
-    // Seed cache, then corrupt every `.bin` file (half truncated, half bit-flipped).
+    // Seed cache, then corrupt any `.bin` files (half truncated, half bit-flipped).
+    #[cfg(unix)]
+    std::thread::sleep(Duration::from_millis(2100));
     let seeded = compute_interpreter_env_fingerprint_with_cache_dir(
         &repo,
         &exe_str,
@@ -441,6 +450,7 @@ fn stat_cache_recovers_from_corrupt_or_truncated_files_and_handles_concurrency()
     .expect("seeded");
     assert_eq!(seeded.fingerprint, expected.fingerprint);
 
+    fs::create_dir_all(&cache_dir).unwrap();
     let mut idx = 0usize;
     for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
         let p = entry.path();
@@ -455,7 +465,10 @@ fn stat_cache_recovers_from_corrupt_or_truncated_files_and_handles_concurrency()
             idx += 1;
         }
     }
+    #[cfg(unix)]
     assert!(idx > 0);
+    #[cfg(not(unix))]
+    let _ = idx;
 
     // Must recover transparently and still match uncached bit-for-bit.
     let recovered = compute_interpreter_env_fingerprint_with_cache_dir(
@@ -637,10 +650,12 @@ async fn active_python_venv_including_windowsapps_achieves_100pct_cas_hit_and_st
     assert!(!fp_warm.site_dirs.is_empty());
 
     // If a probe cache file was written (e.g. WindowsApps venv), corrupting it must recover cleanly.
-    for entry in fs::read_dir(&fp_cache).unwrap().flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("json") {
-            fs::write(&p, b"{corrupted-probe-json").unwrap();
+    if let Ok(entries) = fs::read_dir(&fp_cache) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                fs::write(&p, b"{corrupted-probe-json").unwrap();
+            }
         }
     }
     let fp_after_corrupt_probe = compute_interpreter_env_fingerprint_with_cache_dir(
@@ -850,6 +865,107 @@ fn direct_windowsapps_app_exec_alias_fingerprints_cleanly_when_present() {
     )
     .expect("cached direct WindowsApps python.exe fingerprint");
     assert!(!fp_uncached.is_venv);
+    assert_eq!(fp_uncached.fingerprint, fp_cached.fingerprint);
+    assert!(!fp_cached.site_dirs.is_empty());
+}
+
+#[test]
+fn timestamp_preserving_same_size_overwrite_with_old_mtime_invalidates_fingerprint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_dir = tmp.path().join("base-py312");
+    let repo = tmp.path().join("repo");
+    let cache_dir = tmp.path().join("stat-cache");
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    let (exe, venv_site, _) = create_mock_venv(&repo.join(".venv"), &base_dir, &repo, "3.12.10");
+    let target_file = venv_site.join("pkg").join("core.py");
+    write_file(&target_file, b"VAL = 1\n");
+    backdate_tree(&base_dir, 120);
+    backdate_tree(&repo.join(".venv"), 120);
+    let old_meta = fs::metadata(&target_file).unwrap();
+    let old_mtime = old_meta.modified().unwrap();
+    let old_atime = old_meta.accessed().unwrap_or(old_mtime);
+
+    // On Unix, wait past the 2-second ctime recency guard so the stat cache genuinely persists
+    // the entry before the in-place timestamp-preserving overwrite.
+    #[cfg(unix)]
+    std::thread::sleep(Duration::from_millis(2100));
+
+    let env = BTreeMap::new();
+    let exe_str = exe.to_string_lossy().into_owned();
+    let fp_before = compute_interpreter_env_fingerprint_with_cache_dir(
+        &repo,
+        &exe_str,
+        &env,
+        None,
+        Some(&cache_dir),
+    )
+    .expect("fp_before");
+
+    // Overwrite the file IN PLACE with identical byte length and restore its exact old mtime/atime
+    // (>2s old), simulating a timestamp-preserving copy (`shutil.copy2` / `SetFileTime` / `cp -p`).
+    {
+        let mut f = File::options()
+            .write(true)
+            .truncate(true)
+            .open(&target_file)
+            .unwrap();
+        f.write_all(b"VAL = 9\n").unwrap();
+        f.flush().unwrap();
+        let times = FileTimes::new()
+            .set_accessed(old_atime)
+            .set_modified(old_mtime);
+        f.set_times(times).unwrap();
+    }
+    assert_eq!(fs::metadata(&target_file).unwrap().len(), old_meta.len());
+    assert_eq!(
+        fs::metadata(&target_file).unwrap().modified().unwrap(),
+        old_mtime
+    );
+
+    let fp_after = compute_interpreter_env_fingerprint_with_cache_dir(
+        &repo,
+        &exe_str,
+        &env,
+        None,
+        Some(&cache_dir),
+    )
+    .expect("fp_after");
+    let fp_after_uncached =
+        compute_interpreter_env_fingerprint_with_cache_dir(&repo, &exe_str, &env, None, None)
+            .expect("fp_after_uncached");
+
+    assert_ne!(
+        fp_before.fingerprint, fp_after.fingerprint,
+        "in-place same-length overwrite preserving an old mtime must invalidate the env fingerprint"
+    );
+    assert_eq!(fp_after.fingerprint, fp_after_uncached.fingerprint);
+}
+
+#[test]
+fn interpreter_probe_handles_non_ascii_project_paths_under_isolated_mode() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp
+        .path()
+        .join("proj_unicode_\u{00e9}_\u{65e5}\u{672c}\u{8a9e}");
+    let fp_cache = tmp.path().join("fp_cache_unicode_\u{00e9}");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let fp_uncached =
+        compute_interpreter_env_fingerprint_with_cache_dir(&repo, &python, &env, None, None)
+            .expect("uncached fp under non-ASCII repo path");
+    let fp_cached = compute_interpreter_env_fingerprint_with_cache_dir(
+        &repo,
+        &python,
+        &env,
+        None,
+        Some(&fp_cache),
+    )
+    .expect("cached fp under non-ASCII repo path");
     assert_eq!(fp_uncached.fingerprint, fp_cached.fingerprint);
     assert!(!fp_cached.site_dirs.is_empty());
 }

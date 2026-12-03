@@ -30,7 +30,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DOMAIN_INTERP_ENV_FP: &[u8] = b"pyrn.interp-env.v3";
 
 /// Binary magic header for the persistent stat cache (`stat_<kind>_<hash>.bin`).
-const ENV_FP_STAT_CACHE_MAGIC: &[u8; 8] = b"PYRNFP01";
+const ENV_FP_STAT_CACHE_MAGIC: &[u8; 8] = b"PYRNFP02";
+
+/// Whether this platform exposes a kernel-enforced, modification-sensitive file identity
+/// (such as POSIX `ino` + `dev` + `ctime_ns`) in safe stable Rust without `unsafe` FFI.
+///
+/// On Unix, POSIX `ctime` updates unconditionally on in-place writes even when `mtime` is
+/// restored via `utime`/`shutil.copy2`, making `(size, mtime_ns, ctime_ns, dev, ino)` sound.
+/// On Windows, `#![forbid(unsafe_code)]` and unstable `MetadataExt::change_time` prevent
+/// reading NTFS `ChangeTime`, so stat-only hits are disabled to stay fail-safe against
+/// timestamp-preserving same-length overwrites.
+const HAS_MODIFICATION_SENSITIVE_STAT_ID: bool = cfg!(unix);
 
 /// Maximum entries accepted when loading a stat cache file from disk.
 const MAX_STAT_CACHE_ENTRIES: usize = 250_000;
@@ -2708,9 +2718,12 @@ fn walk_site_dir_sequential(site_dir: &Path) -> Option<SiteWalkOutput> {
 
 type FileDigest = (u64, [u8; 32]);
 
-/// Hash a slice of files in parallel across worker threads, reusing verified `(size, mtime_ns)`
-/// stat-cache entries when safe (strictly enforcing the 2-second mtime recency guard and exact
-/// normalizer-tag match) and returning `(byte_len, blake3_digest)` in exact input order.
+/// Hash a slice of files in parallel across worker threads, reusing verified
+/// `(size, mtime_ns, ctime_ns, extra_id)` stat-cache entries ONLY on platforms that provide a
+/// kernel-enforced modification-sensitive identity (strictly enforcing the 2-second recency guard
+/// on both `mtime_ns` and `ctime_ns` plus exact normalizer-tag match). When that identity is
+/// unavailable (such as safe stable Rust on Windows without NTFS `ChangeTime`), fails safe by
+/// content-hashing every file in parallel with reusable per-thread buffers.
 fn hash_files_parallel_cached(
     items: &[PendingContentHash],
     normalizer: &PortableNormalizer,
@@ -2720,6 +2733,11 @@ fn hash_files_parallel_cached(
 ) -> Option<Vec<FileDigest>> {
     if items.is_empty() {
         return Some(Vec::new());
+    }
+
+    if !HAS_MODIFICATION_SENSITIVE_STAT_ID || cache_ctx.cache_dir.is_none() {
+        let all_refs: Vec<(usize, &PendingContentHash)> = items.iter().enumerate().collect();
+        return hash_items_parallel_uncached(&all_refs, normalizer);
     }
 
     let norm_tag_if_normalized = normalizer.cache_tag();
@@ -2740,10 +2758,11 @@ fn hash_files_parallel_cached(
             0
         };
         if let Some(st) = item.stat
-            && is_mtime_cacheable(st.mtime_ns, cache_ctx.now_ns)
+            && is_stat_cacheable(&st, cache_ctx.now_ns)
             && let Some(cached) = prev_map.get(&item.rel)
             && cached.file_size == st.size
             && cached.mtime_ns == st.mtime_ns
+            && cached.ctime_ns == st.ctime_ns
             && cached.extra_id == st.extra_id
             && cached.normalizer_tag == expected_norm_tag
         {
@@ -2770,7 +2789,7 @@ fn hash_files_parallel_cached(
         let mut next_entries: HashMap<String, StatCacheEntry> = HashMap::with_capacity(items.len());
         for (item, &(digest_len, digest)) in items.iter().zip(&out) {
             if let Some(st) = item.stat
-                && is_mtime_cacheable(st.mtime_ns, cache_ctx.now_ns)
+                && is_stat_cacheable(&st, cache_ctx.now_ns)
             {
                 let normalizer_tag = if item.normalize_text {
                     norm_tag_if_normalized
@@ -2782,6 +2801,7 @@ fn hash_files_parallel_cached(
                     StatCacheEntry {
                         file_size: st.size,
                         mtime_ns: st.mtime_ns,
+                        ctime_ns: st.ctime_ns,
                         extra_id: st.extra_id,
                         normalizer_tag,
                         digest_len,
@@ -2802,7 +2822,7 @@ fn hash_items_parallel_uncached(
     misses: &[(usize, &PendingContentHash)],
     normalizer: &PortableNormalizer,
 ) -> Option<Vec<FileDigest>> {
-    let hash_one = |item: &PendingContentHash| -> Option<FileDigest> {
+    let hash_one = |item: &PendingContentHash, buf: &mut [u8]| -> Option<FileDigest> {
         if item.normalize_text {
             let bytes = fs::read(&item.path).ok()?;
             if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -2813,13 +2833,14 @@ fn hash_items_parallel_uncached(
             let digest = blake3::hash(&bytes);
             return Some((bytes.len() as u64, *digest.as_bytes()));
         }
-        hash_file_digest(&item.path)
+        hash_file_digest_with_buf(&item.path, buf)
     };
 
-    if misses.len() < 64 {
+    if misses.len() < 32 {
+        let mut buf = vec![0u8; 64 * 1024];
         let mut out = Vec::with_capacity(misses.len());
         for (_, item) in misses {
-            out.push(hash_one(item)?);
+            out.push(hash_one(item, &mut buf)?);
         }
         return Some(out);
     }
@@ -2827,31 +2848,59 @@ fn hash_items_parallel_uncached(
     let threads = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4)
-        .clamp(1, 8);
-    let chunk_size = misses.len().div_ceil(threads);
-    let mut chunk_results: Vec<Option<Vec<FileDigest>>> = Vec::new();
+        .clamp(1, 16)
+        .min(misses.len());
+    const BATCH: usize = 8;
+    let cursor = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let total = misses.len();
 
+    let mut thread_parts: Vec<Vec<(usize, FileDigest)>> = Vec::with_capacity(threads);
     std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for chunk in misses.chunks(chunk_size) {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let cursor_ref = &cursor;
+            let fail_ref = &failed;
             handles.push(s.spawn(move || {
-                let mut local = Vec::with_capacity(chunk.len());
-                for (_, item) in chunk {
-                    local.push(hash_one(item)?);
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut local: Vec<(usize, FileDigest)> = Vec::new();
+                while !fail_ref.load(Ordering::Relaxed) {
+                    let start = cursor_ref.fetch_add(BATCH, Ordering::Relaxed);
+                    if start >= total {
+                        break;
+                    }
+                    let end = (start + BATCH).min(total);
+                    for (pos, (_, item)) in misses.iter().enumerate().take(end).skip(start) {
+                        if let Some(d) = hash_one(item, &mut buf) {
+                            local.push((pos, d));
+                        } else {
+                            fail_ref.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
                 }
-                Some(local)
+                local
             }));
         }
         for h in handles {
-            chunk_results.push(h.join().ok().flatten());
+            if let Ok(part) = h.join() {
+                thread_parts.push(part);
+            } else {
+                failed.store(true, Ordering::Relaxed);
+            }
         }
     });
 
-    let mut out = Vec::with_capacity(misses.len());
-    for part in chunk_results {
-        out.extend(part?);
+    if failed.load(Ordering::Relaxed) {
+        return None;
     }
-    Some(out)
+    let mut out: Vec<Option<FileDigest>> = vec![None; total];
+    for part in thread_parts {
+        for (pos, digest) in part {
+            out[pos] = Some(digest);
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Returns `Some(is_editable)` on success or `None` on fail-closed error.
@@ -3623,13 +3672,12 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn hash_file_digest(path: &Path) -> Option<(u64, [u8; 32])> {
+fn hash_file_digest_with_buf(path: &Path, buf: &mut [u8]) -> Option<(u64, [u8; 32])> {
     let mut file = File::open(path).ok()?;
     let mut file_hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
-        let n = file.read(&mut buf).ok()?;
+        let n = file.read(buf).ok()?;
         if n == 0 {
             break;
         }
@@ -3637,6 +3685,11 @@ fn hash_file_digest(path: &Path) -> Option<(u64, [u8; 32])> {
         file_hasher.update(&buf[..n]);
     }
     Some((total, *file_hasher.finalize().as_bytes()))
+}
+
+fn hash_file_digest(path: &Path) -> Option<(u64, [u8; 32])> {
+    let mut buf = [0u8; 64 * 1024];
+    hash_file_digest_with_buf(path, &mut buf)
 }
 
 fn hash_file_streaming(hasher: &mut blake3::Hasher, path: &Path) -> Option<()> {
@@ -3690,18 +3743,17 @@ fn read_dir_entry_meta(
     allow_broken_symlink: bool,
 ) -> Option<DirEntryMetaResult> {
     let ft = entry.file_type().ok()?;
-    let mut is_symlink = ft.is_symlink();
-    if !is_symlink {
+    if !ft.is_symlink() {
         let entry_meta = entry.metadata().ok()?;
         #[cfg(windows)]
-        {
+        let is_reparse = {
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (entry_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                is_symlink = true;
-            }
-        }
-        if !is_symlink {
+            (entry_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if !is_reparse {
             return Some(DirEntryMetaResult::Ready(entry_meta, false));
         }
     }
@@ -3724,6 +3776,7 @@ fn read_dir_entry_meta(
 struct FileStat {
     size: u64,
     mtime_ns: i128,
+    ctime_ns: i128,
     extra_id: u64,
 }
 
@@ -3731,6 +3784,7 @@ struct FileStat {
 struct StatCacheEntry {
     file_size: u64,
     mtime_ns: i128,
+    ctime_ns: i128,
     extra_id: u64,
     normalizer_tag: u64,
     digest_len: u64,
@@ -3797,32 +3851,34 @@ fn current_time_ns() -> i128 {
     system_time_to_ns(SystemTime::now())
 }
 
-fn is_mtime_cacheable(mtime_ns: i128, now_ns: i128) -> bool {
-    mtime_ns <= now_ns && now_ns.saturating_sub(mtime_ns) >= MTIME_RECENCY_GUARD_NS
+fn is_timestamp_cacheable(ts_ns: i128, now_ns: i128) -> bool {
+    ts_ns <= now_ns && now_ns.saturating_sub(ts_ns) >= MTIME_RECENCY_GUARD_NS
+}
+
+fn is_stat_cacheable(st: &FileStat, now_ns: i128) -> bool {
+    HAS_MODIFICATION_SENSITIVE_STAT_ID
+        && is_timestamp_cacheable(st.mtime_ns, now_ns)
+        && is_timestamp_cacheable(st.ctime_ns, now_ns)
 }
 
 fn file_stat_from_metadata(meta: &fs::Metadata) -> Option<FileStat> {
     let modified = meta.modified().ok()?;
     let mtime_ns = system_time_to_ns(modified);
-    #[cfg(windows)]
-    let extra_id = {
-        use std::os::windows::fs::MetadataExt;
-        meta.creation_time()
-    };
     #[cfg(unix)]
-    let extra_id = {
+    let (ctime_ns, extra_id) = {
         use std::os::unix::fs::MetadataExt;
-        let ino = meta.ino();
-        let ctime = (meta.ctime() as u64)
-            .wrapping_mul(1_000_000_000)
-            .wrapping_add(meta.ctime_nsec() as u64);
-        ino ^ ctime.rotate_left(17)
+        let ctime_ns = (meta.ctime() as i128)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.ctime_nsec() as i128);
+        let extra_id = meta.ino() ^ meta.dev().rotate_left(29);
+        (ctime_ns, extra_id)
     };
-    #[cfg(not(any(windows, unix)))]
-    let extra_id = 0u64;
+    #[cfg(not(unix))]
+    let (ctime_ns, extra_id) = (0i128, 0u64);
     Some(FileStat {
         size: meta.len(),
         mtime_ns,
+        ctime_ns,
         extra_id,
     })
 }
@@ -3899,7 +3955,7 @@ fn parse_stat_cache_bytes(bytes: &[u8]) -> Option<HashMap<String, StatCacheEntry
         }
         let path_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
         off += 4;
-        if off + path_len + 80 > payload_len {
+        if off + path_len + 96 > payload_len {
             return None;
         }
         let rel = std::str::from_utf8(&payload[off..off + path_len])
@@ -3909,6 +3965,8 @@ fn parse_stat_cache_bytes(bytes: &[u8]) -> Option<HashMap<String, StatCacheEntry
         let file_size = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
         off += 8;
         let mtime_ns = i128::from_le_bytes(payload[off..off + 16].try_into().ok()?);
+        off += 16;
+        let ctime_ns = i128::from_le_bytes(payload[off..off + 16].try_into().ok()?);
         off += 16;
         let extra_id = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
         off += 8;
@@ -3925,6 +3983,7 @@ fn parse_stat_cache_bytes(bytes: &[u8]) -> Option<HashMap<String, StatCacheEntry
             StatCacheEntry {
                 file_size,
                 mtime_ns,
+                ctime_ns,
                 extra_id,
                 normalizer_tag,
                 digest_len,
@@ -3944,7 +4003,7 @@ fn serialize_stat_cache_bytes(entries: &HashMap<String, StatCacheEntry>) -> Opti
     let mut sorted: Vec<(&String, &StatCacheEntry)> = entries.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
 
-    let est_size = 12 + 32 + sorted.iter().map(|(k, _)| 84 + k.len()).sum::<usize>();
+    let est_size = 12 + 32 + sorted.iter().map(|(k, _)| 100 + k.len()).sum::<usize>();
     let mut buf = Vec::with_capacity(est_size);
     buf.extend_from_slice(ENV_FP_STAT_CACHE_MAGIC);
     buf.extend_from_slice(&count.to_le_bytes());
@@ -3956,6 +4015,7 @@ fn serialize_stat_cache_bytes(entries: &HashMap<String, StatCacheEntry>) -> Opti
         buf.extend_from_slice(rel_bytes);
         buf.extend_from_slice(&entry.file_size.to_le_bytes());
         buf.extend_from_slice(&entry.mtime_ns.to_le_bytes());
+        buf.extend_from_slice(&entry.ctime_ns.to_le_bytes());
         buf.extend_from_slice(&entry.extra_id.to_le_bytes());
         buf.extend_from_slice(&entry.normalizer_tag.to_le_bytes());
         buf.extend_from_slice(&entry.digest_len.to_le_bytes());
@@ -4197,6 +4257,8 @@ static MEM_PROBE_CACHE: OnceLock<Mutex<HashMap<ProbeCacheIdentity, ProbedInterpr
 
 const INTERPRETER_PROBE_SNIPPET: &str = concat!(
     "import os, site, sys\n",
+    "if hasattr(sys.stdout, 'reconfigure'):\n",
+    "    sys.stdout.reconfigure(encoding='utf-8', errors='strict')\n",
     "os_file = getattr(os, '__file__', None) or ''\n",
     "if not os_file or not os.path.isfile(os_file):\n",
     "    for d in sys.path:\n",
@@ -4358,12 +4420,13 @@ fn probe_interpreter_layout_cached(
 }
 
 fn run_isolated_interpreter_probe(exe_path: &Path) -> Option<ProbedInterpreterLayout> {
+    // Pass `-X utf8` (honored even under `-I`, which implies `-E` and ignores `PYTHON*` env vars)
+    // alongside `sys.stdout.reconfigure(encoding='utf-8')` in the snippet so non-ASCII Windows
+    // user-profile paths always emit valid UTF-8.
     let output = Command::new(exe_path)
-        .args(["-I", "-S", "-c", INTERPRETER_PROBE_SNIPPET])
+        .args(["-I", "-S", "-X", "utf8", "-c", INTERPRETER_PROBE_SNIPPET])
         .env_remove("PYTHONHOME")
         .env_remove("PYTHONPATH")
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
