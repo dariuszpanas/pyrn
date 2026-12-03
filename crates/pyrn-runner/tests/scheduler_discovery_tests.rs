@@ -1372,3 +1372,95 @@ fn addopts_only_reads_from_active_pytest_config_source_when_pytest_ini_and_pytes
         loaded.pytest_config_source
     );
 }
+
+#[test]
+fn empty_override_ini_clears_testpaths_and_norecursedirs_to_match_pytest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests/skip_dir")).unwrap();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\nnorecursedirs = skip_dir\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("test_root_level.py"),
+        "def test_root():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_inside.py"),
+        "def test_in():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/skip_dir/test_skipped.py"),
+        "def test_skip():\n    assert True\n",
+    )
+    .unwrap();
+
+    let base = PyrnConfig::load_from_dir(root);
+
+    // Baseline respects `testpaths = tests` and `norecursedirs = skip_dir`.
+    let baseline = discover_test_files(root, &[], None, &base).expect("baseline");
+    assert_eq!(
+        baseline
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tests/test_inside.py"]
+    );
+
+    // `-o testpaths=` clears `testpaths` and collects from project root `.`.
+    let clear_tp = vec!["-o".to_owned(), "testpaths=".to_owned()];
+    let (tp_cleared, _) = discover_test_files_with_options(
+        root,
+        &[],
+        None,
+        &base,
+        &DiscoveryOptions {
+            config_file: None,
+            extra_pytest_args: &clear_tp,
+            doctest_modules: false,
+        },
+    )
+    .expect("discover with -o testpaths=");
+    assert_eq!(
+        tp_cleared
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["test_root_level.py", "tests/test_inside.py"]
+    );
+
+    // `-o norecursedirs=` clears `norecursedirs` and discovers tests inside `skip_dir`.
+    let clear_both = vec![
+        "-o".to_owned(),
+        "testpaths=".to_owned(),
+        "-o".to_owned(),
+        "norecursedirs=".to_owned(),
+    ];
+    let (both_cleared, _) = discover_test_files_with_options(
+        root,
+        &[],
+        None,
+        &base,
+        &DiscoveryOptions {
+            config_file: None,
+            extra_pytest_args: &clear_both,
+            doctest_modules: false,
+        },
+    )
+    .expect("discover with -o testpaths= -o norecursedirs=");
+    assert_eq!(
+        both_cleared
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "test_root_level.py",
+            "tests/skip_dir/test_skipped.py",
+            "tests/test_inside.py",
+        ]
+    );
+}

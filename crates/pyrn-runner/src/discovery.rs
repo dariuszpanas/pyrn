@@ -1182,11 +1182,8 @@ fn resolve_effective_discovery_config_with_env(
     for (key, val) in cli_overrides {
         match key.as_str() {
             "testpaths" => {
-                let v = split_ini_values(&val);
-                if !v.is_empty() {
-                    cfg.testpaths = v;
-                    explicit_testpaths = true;
-                }
+                cfg.testpaths = split_ini_values(&val);
+                explicit_testpaths = !cfg.testpaths.is_empty();
             }
             "python_files" => {
                 let v = split_ini_values(&val);
@@ -1207,10 +1204,7 @@ fn resolve_effective_discovery_config_with_env(
                 }
             }
             "norecursedirs" => {
-                let v = split_ini_values(&val);
-                if !v.is_empty() {
-                    cfg.norecursedirs = v;
-                }
+                cfg.norecursedirs = split_ini_values(&val);
             }
             "addopts" => {
                 let toks = split_shell_tokens(&val);
