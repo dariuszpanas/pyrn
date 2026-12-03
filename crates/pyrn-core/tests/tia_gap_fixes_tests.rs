@@ -2815,7 +2815,58 @@ fn setup_cfg_section_rename_case_change_triggers_global_invalidation() {
         "whitespace inside linter section header [ flake8 ] must not match [flake8]"
     );
 
-    // 5. Editing exact lowercase `[flake8]` still stays 0-impact.
+    // 5. Removing an embedded blank line inside a multiline INI value (`first\n\n    second` ->
+    //    `first\n    second`) changes the ConfigParser value and MUST trigger `FullVerified`.
+    let mut blank_base = InMemoryTree::default();
+    blank_base.insert("pytest.ini", b"[pytest]\ntestpaths = tests\n".to_vec());
+    blank_base.insert(
+        "setup.cfg",
+        b"[metadata]\nlong_description = first\n\n    second\n\n[flake8]\nmax-line-length = 100\n"
+            .to_vec(),
+    );
+    blank_base.insert("tests/test_a.py", b"def test_a(): assert True\n".to_vec());
+    let mut blank_removed = blank_base.clone();
+    blank_removed.insert(
+        "setup.cfg",
+        b"[metadata]\nlong_description = first\n    second\n\n[flake8]\nmax-line-length = 100\n"
+            .to_vec(),
+    );
+    let plan_blank = plan_python_tests(
+        Some(&blank_base),
+        &blank_removed,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_blank.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "removing embedded blank line in multiline setup.cfg value must trigger FullVerified"
+    );
+    assert_eq!(
+        plan_blank.selected_files,
+        vec!["tests/test_a.py".to_owned()]
+    );
+
+    // Editing only `[flake8]` (or removing `[flake8]` along with section-separator blank line)
+    // while keeping `[metadata]` multiline value intact still stays 0-impact!
+    let mut blank_flake_only = blank_base.clone();
+    blank_flake_only.insert(
+        "setup.cfg",
+        b"[metadata]\nlong_description = first\n\n    second\n".to_vec(),
+    );
+    let plan_blank_flake = plan_python_tests(
+        Some(&blank_base),
+        &blank_flake_only,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_blank_flake.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(plan_blank_flake.selected_files.is_empty());
+
+    // 6. Editing exact lowercase `[flake8]` still stays 0-impact.
     let mut edit_flake = base.clone();
     edit_flake.insert(
         "setup.cfg",

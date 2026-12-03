@@ -898,33 +898,47 @@ pub(crate) fn is_non_test_config_edit(
         else {
             return false;
         };
-        let (Some(mut b_sec), Some(mut a_sec)) =
-            (parse_all_ini_sections(b_str), parse_all_ini_sections(a_str))
-        else {
+        let (Some(b_non_linter), Some(a_non_linter)) = (
+            extract_non_linter_setup_cfg(b_str),
+            extract_non_linter_setup_cfg(a_str),
+        ) else {
             return false;
         };
-        for &sec in NON_TEST_SETUP_CFG_SECTIONS {
-            b_sec.remove(sec);
-            a_sec.remove(sec);
-        }
-        return b_sec == a_sec;
+        return b_non_linter == a_non_linter;
     }
     false
 }
 
-/// Parse all sections of an INI file (`setup.cfg`) tracking per-option indentation so both
-/// column-0 and indented options (e.g. `[metadata]\n    version = 1.0`) are captured faithfully.
-/// Returns `None` (fail-closed) on any unrecognized or malformed line.
-fn parse_all_ini_sections(text: &str) -> Option<BTreeMap<String, BTreeMap<String, String>>> {
-    let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut cur_section: Option<String> = None;
-    let mut active_key: Option<(String, &str)> = None;
+/// Validate `setup.cfg` INI syntax (fail-closed, returning `None` on any malformed line) and
+/// return `(has_bom, verbatim_non_linter_lines)` with exact-case `NON_TEST_SETUP_CFG_SECTIONS`
+/// stripped. Preserving every non-linter line verbatim (including section case/whitespace,
+/// option indentation/case, and embedded blank lines inside multiline values, dropping only
+/// trailing blank lines at section boundaries) prevents any `ConfigParser` normalization quirk
+/// from hiding real edits.
+fn extract_non_linter_setup_cfg(text: &str) -> Option<(bool, Vec<String>)> {
+    let (has_bom, cleaned) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut pending_blanks: Vec<String> = Vec::new();
+    let mut cur_is_linter: Option<bool> = None;
+    let mut active_key_ws: Option<&str> = None;
 
     for raw_line in cleaned.lines() {
         let line = raw_line.trim_end_matches('\r');
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        if trimmed.is_empty() {
+            if cur_is_linter == Some(false) {
+                pending_blanks.push(line.to_string());
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            if cur_is_linter != Some(true) {
+                out.append(&mut pending_blanks);
+                out.push(line.to_string());
+            }
             continue;
         }
         let ws_len = line
@@ -939,36 +953,37 @@ fn parse_all_ini_sections(text: &str) -> Option<BTreeMap<String, BTreeMap<String
             if raw_sec.is_empty() || raw_sec.contains(']') {
                 return None;
             }
-            let sec_name = raw_sec.to_string();
-            sections.entry(sec_name.clone()).or_default();
-            cur_section = Some(sec_name);
-            active_key = None;
+            // Trailing blank lines at the end of the previous section are ignored by ConfigParser.
+            pending_blanks.clear();
+            let is_linter = NON_TEST_SETUP_CFG_SECTIONS.contains(&raw_sec);
+            cur_is_linter = Some(is_linter);
+            active_key_ws = None;
+            if !is_linter {
+                out.push(line.to_string());
+            }
             continue;
         }
-        let sec = cur_section.as_deref()?;
-        if let Some((ref key, opt_ws)) = active_key
+        let is_linter = cur_is_linter?;
+        if let Some(opt_ws) = active_key_ws
             && line_ws.len() > opt_ws.len()
             && line_ws.starts_with(opt_ws)
-            && let Some(val) = sections.get_mut(sec).and_then(|m| m.get_mut(key))
         {
-            if !val.is_empty() {
-                val.push('\n');
+            if !is_linter {
+                out.append(&mut pending_blanks);
+                out.push(line.to_string());
             }
-            val.push_str(trimmed);
             continue;
         }
-        let split_idx = trimmed
+        let _split_idx = trimmed
             .find(['=', ':'])
             .filter(|&i| !trimmed[..i].trim().is_empty())?;
-        let key = trimmed[..split_idx].trim().to_ascii_lowercase();
-        let val = trimmed[split_idx + 1..].trim().to_owned();
-        sections
-            .entry(sec.to_string())
-            .or_default()
-            .insert(key.clone(), val);
-        active_key = Some((key, line_ws));
+        active_key_ws = Some(line_ws);
+        if !is_linter {
+            out.append(&mut pending_blanks);
+            out.push(line.to_string());
+        }
     }
-    Some(sections)
+    Some((has_bom, out))
 }
 
 /// Zero-dependency INI section parser matching pytest/`iniconfig` conventions:
