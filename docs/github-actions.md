@@ -63,12 +63,23 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
 
 ```yaml
 - name: Restore pyrn dynamic trace
+  id: trace-cache
   uses: actions/cache@v4
   with:
     path: artifacts/pyrn-trace.json
     key: pyrn-trace-${{ runner.os }}-py312-${{ github.sha }}
     restore-keys: |
       pyrn-trace-${{ runner.os }}-py312-
+
+- name: Check restored dynamic trace
+  id: trace-file
+  shell: bash
+  run: |
+    if [[ -f artifacts/pyrn-trace.json ]]; then
+      echo "path=artifacts/pyrn-trace.json" >> "$GITHUB_OUTPUT"
+    else
+      echo "path=" >> "$GITHUB_OUTPUT"
+    fi
 
 - name: Run impacted tests and update dynamic trace
   id: pyrn
@@ -79,14 +90,14 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
     base: origin/${{ github.base_ref }}
     cache: "true"
     cache-dir: ${{ runner.temp }}/pyrn-cache
-    trace-in: artifacts/pyrn-trace.json
+    trace-in: ${{ steps.trace-file.outputs.path }}
     trace-out: artifacts/pyrn-trace.json
     workers: "4"
     role: verify
     tier: strict
 ```
 
-When `trace-out` is combined with `trace-in` or `cache: "true"`, `pyrn` merges newly executed test traces with the previously loaded trace entries and always writes the updated trace file—even on a 100% cache hit—so incremental PR runs preserve trace coverage for unchanged tests. Reference `${{ steps.pyrn.outputs.trace-path }}` in downstream upload or inspection steps.
+Checking whether `artifacts/pyrn-trace.json` exists handles both an initial cache miss (where `trace-in` is omitted so `trace-out` bootstraps the trace file cleanly) and `restore-keys` prefix hits (where `actions/cache@v4` sets `cache-hit: false` even though the fallback trace file was restored). When `trace-out` is combined with `trace-in` or `cache: "true"`, `pyrn` merges newly executed test traces with the previously loaded trace entries and always writes the updated trace file—even on a 100% cache hit—so incremental PR runs preserve trace coverage for unchanged tests. Reference `${{ steps.pyrn.outputs.trace-path }}` in downstream upload or inspection steps.
 
 See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas/pyrn/tree/main/examples):
 

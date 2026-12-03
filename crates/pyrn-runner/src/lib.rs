@@ -356,16 +356,12 @@ pub async fn execute_unified_run_with_env(
             .iter()
             .map(|i| normalize_rel_path(&i.test_file))
             .collect();
-        // Safety net for test files with 0 static `def test_*` functions or explicit targets
-        // outside `testpaths` that may not have entries in `graph.tests_by_file`: include them
-        // whenever `FullVerified` triggers or they are reachable in `graph.reverse_deps`!
-        let extra_discovered = discover_test_paths_without_reread(
-            &project_root,
-            &tree,
-            &resolved_targets,
-            run_cfg.markers.as_deref(),
-            &pyrn_cfg,
-        );
+        // Safety net for test files with 0 static `def test_*` functions, gitignored generated
+        // tests, or explicit targets outside `testpaths` that may not have entries in
+        // `graph.tests_by_file`: include them whenever `FullVerified` triggers or they are
+        // reachable in `graph.reverse_deps`!
+        let extra_discovered =
+            discover_test_paths_without_reread(&project_root, &resolved_targets, &pyrn_cfg);
         let zero_static: Vec<String> = extra_discovered
             .into_iter()
             .filter(|rel| !graph.tests_by_file.contains_key(rel))
@@ -393,9 +389,7 @@ pub async fn execute_unified_run_with_env(
         let mut files: BTreeSet<String> = graph.tests_by_file.keys().cloned().collect();
         files.extend(discover_test_paths_without_reread(
             &project_root,
-            &tree,
             &resolved_targets,
-            run_cfg.markers.as_deref(),
             &pyrn_cfg,
         ));
         if !resolved_targets.is_empty() {
@@ -1955,93 +1949,99 @@ fn compute_cas_env_fingerprint(
     h.finalize().to_hex().to_string()
 }
 
-fn discover_test_paths_without_reread(
-    project_root: &Path,
-    tree: &InMemoryTree,
-    resolved_targets: &ResolvedTargets,
-    exclude_markers: Option<&str>,
-    config: &PyrnConfig,
-) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let collect_from_tree = |dir_prefix: Option<&str>, acc: &mut BTreeSet<String>| {
-        for raw_rel in tree.paths() {
-            let rel = normalize_rel_path(raw_rel);
-            if !rel.ends_with(".py") {
-                continue;
-            }
-            if let Some(prefix) = dir_prefix
-                && !prefix.is_empty()
-                && rel != prefix
-                && !rel.starts_with(&format!("{prefix}/"))
-            {
-                continue;
-            }
-            if config.matches_test_filename(&rel)
-                && !config.is_ignored(&rel)
-                && !config.has_norecursedir_ancestor(&rel)
-            {
-                acc.insert(rel);
+fn should_skip_walk_dir_for_discovery(root: &Path, entry: &walkdir::DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let Ok(rel) = entry.path().strip_prefix(root) else {
+        return false;
+    };
+    let mut cur = root.to_path_buf();
+    let mut depth = 0usize;
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            depth += 1;
+            let name = seg.to_str().unwrap_or("");
+            if pyrn_core::tree::should_skip_repo_dir(&cur, name, depth) {
+                return true;
             }
         }
-    };
+    }
+    false
+}
 
-    if resolved_targets.is_empty() {
-        let effective_roots: Vec<String> = if config.testpaths.is_empty() {
+/// Discover matching test file paths from the filesystem without reading file contents.
+///
+/// Mirrors [`discover_test_files`] directory traversal (including `.gitignore`d generated test
+/// files under `testpaths` that `InMemoryTree` omits) while avoiding redundant per-file
+/// `fs::read_to_string` scans when only relative paths are needed.
+fn discover_test_paths_without_reread(
+    project_root: &Path,
+    resolved_targets: &ResolvedTargets,
+    config: &PyrnConfig,
+) -> BTreeSet<String> {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let effective_targets: Vec<String> = if resolved_targets.is_empty() {
+        if config.testpaths.is_empty() {
             vec!["tests".to_owned()]
         } else {
             config.testpaths.clone()
-        };
-        for tp in &effective_roots {
-            let norm = normalize_rel_path(tp).trim_matches('/').to_owned();
-            let prefix = if norm.is_empty() || norm == "." {
-                None
-            } else {
-                Some(norm.as_str())
-            };
-            collect_from_tree(prefix, &mut out);
         }
-        return out;
-    }
+    } else {
+        resolved_targets.file_targets.clone()
+    };
 
-    for raw in &resolved_targets.file_targets {
+    let mut out = BTreeSet::new();
+    for raw in &effective_targets {
         let p = PathBuf::from(raw);
         let full = if p.is_absolute() {
             p
         } else {
-            project_root.join(&p)
+            root_canon.join(&p)
         };
         if full.is_file() {
             let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
-            let rel = to_rel_posix(project_root, &canon);
+            let rel = to_rel_posix(&root_canon, &canon);
             if canon.extension().and_then(|e| e.to_str()) == Some("py") && !config.is_ignored(&rel)
             {
-                out.insert(rel);
+                out.insert(normalize_rel_path(&rel));
             }
             continue;
         }
         if full.is_dir() {
             let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
-            let dir_rel = to_rel_posix(project_root, &canon);
+            let dir_rel = to_rel_posix(&root_canon, &canon);
             if !dir_rel.is_empty() && config.is_ignored(&dir_rel) {
                 continue;
             }
-            let before = out.len();
-            let prefix = if dir_rel.is_empty() || dir_rel == "." {
-                None
-            } else {
-                Some(dir_rel.as_str())
-            };
-            collect_from_tree(prefix, &mut out);
-            if out.len() == before
-                && let Ok(discovered) = discover_test_files(
-                    project_root,
-                    std::slice::from_ref(raw),
-                    exclude_markers,
-                    config,
-                )
+            for entry in walkdir::WalkDir::new(&canon)
+                .into_iter()
+                .filter_entry(|e| {
+                    if should_skip_walk_dir_for_discovery(&root_canon, e) {
+                        return false;
+                    }
+                    let name = e.file_name().to_str().unwrap_or("");
+                    if e.depth() > 0 && e.file_type().is_dir() {
+                        let rel = to_rel_posix(&root_canon, e.path());
+                        if config.is_ignored(&rel) || config.is_norecursedir(name, Some(&rel)) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .flatten()
             {
-                for df in discovered {
-                    out.insert(normalize_rel_path(&df.rel_path));
+                if entry.file_type().is_file() {
+                    let rel = to_rel_posix(&root_canon, entry.path());
+                    if config.matches_test_filename(&rel)
+                        && !config.is_ignored(&rel)
+                        && !config.has_norecursedir_ancestor(&rel)
+                    {
+                        out.insert(normalize_rel_path(&rel));
+                    }
                 }
             }
         }

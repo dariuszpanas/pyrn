@@ -738,4 +738,103 @@ fn action_yml_execute_step_runs_end_to_end_with_trace_quoting_targets_and_crlf()
         stdout2.contains("strict_impacted"),
         "CRLF in changed must not cause full_verified fallback: {stdout2}"
     );
+
+    // 3. Unmatched quoting in `extra-args` (e.g. literal apostrophe) must fail with exit 2,
+    //    NOT be silently dropped by process substitution.
+    let gh_out3 = work.path().join("gh_out3.txt");
+    let res3 = base_env("run", &gh_out3)
+        .env("PYRN_INPUT_EXTRA_ARGS", "-W ignore:can't:UserWarning")
+        .output()
+        .expect("execute action with malformed extra-args");
+    assert_eq!(
+        res3.status.code(),
+        Some(2),
+        "unmatched extra-args quoting must fail with exit 2, got stdout={} stderr={}",
+        String::from_utf8_lossy(&res3.stdout),
+        String::from_utf8_lossy(&res3.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res3.stderr).contains("Invalid extra-args quoting"),
+        "expected actionable quoting error on stderr: {}",
+        String::from_utf8_lossy(&res3.stderr)
+    );
+    let out3_txt = fs::read_to_string(&gh_out3).unwrap();
+    assert!(
+        out3_txt.contains("exit-code=2\n"),
+        "GITHUB_OUTPUT must record exit-code=2 on extra-args parse failure: {out3_txt}"
+    );
+
+    // 4. Unmatched quoting in `targets` must also fail with exit 2.
+    let gh_out4 = work.path().join("gh_out4.txt");
+    let res4 = base_env("run", &gh_out4)
+        .env("PYRN_INPUT_TARGETS", "\"tests/unclosed.py")
+        .output()
+        .expect("execute action with malformed targets");
+    assert_eq!(
+        res4.status.code(),
+        Some(2),
+        "unmatched targets quoting must fail with exit 2, got stdout={} stderr={}",
+        String::from_utf8_lossy(&res4.stdout),
+        String::from_utf8_lossy(&res4.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res4.stderr).contains("Invalid targets quoting"),
+        "expected actionable targets quoting error on stderr: {}",
+        String::from_utf8_lossy(&res4.stderr)
+    );
+}
+
+#[test]
+fn cli_cache_run_discovers_gitignored_generated_test_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("temp cache");
+    init_sample_git_repo(repo.path());
+
+    // Ignore generated test file in `.gitignore` so `InMemoryTree` omits it,
+    // while filesystem test discovery under `testpaths` must still execute it.
+    fs::write(
+        repo.path().join(".gitignore"),
+        "__pycache__/\n*.pyc\n.pytest_cache/\ntests/test_generated.py\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_generated.py"),
+        "def test_generated_item():\n    assert True\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let out = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache",
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("run pyrn --cache with gitignored generated test");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed["receipt"]["tests_passed"].as_u64(),
+        Some(3),
+        "expected test_a + test_b + gitignored test_generated to all execute, got: {parsed}"
+    );
 }
