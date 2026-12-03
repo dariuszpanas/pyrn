@@ -95,7 +95,11 @@ pub fn diff_trees_with_symbols(
                 let syms = diff_python_symbols(&parsed_b, &parsed_c);
                 specs.push(ChangedFileSpec::with_symbols(path, syms));
             }
-            // Added, deleted, or modified non-Python file -> conservative `All`
+            // Deleted file -> explicit Deleted so TIA scans remaining references without false FullVerified
+            (Some(_), None) => {
+                specs.push(ChangedFileSpec::deleted(path));
+            }
+            // Added or modified non-Python file -> conservative `All`
             _ => {
                 specs.push(ChangedFileSpec::all(path));
             }

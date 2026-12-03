@@ -99,10 +99,19 @@ pub fn git_changed_specs_against_base(
         sha
     };
 
+    let git_prefix = git_repo_prefix(repo_root);
+
     let diff_out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["diff", "--name-status", &resolved_base])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            "--relative",
+            &resolved_base,
+        ])
         .output()
         .with_context(|| format!("failed to run git diff against {resolved_base}"))?;
     if !diff_out.status.success() {
@@ -115,12 +124,19 @@ pub fn git_changed_specs_against_base(
     let untracked_out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-files", "--others", "--exclude-standard"])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
         .context("failed to run git ls-files")?;
 
-    let mut changed_paths: BTreeSet<String> = BTreeSet::new();
-    let mut added_or_deleted: BTreeSet<String> = BTreeSet::new();
+    let mut modified_paths: BTreeSet<String> = BTreeSet::new();
+    let mut added_paths: BTreeSet<String> = BTreeSet::new();
+    let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
 
     for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
         let mut parts = line.split('\t');
@@ -131,32 +147,75 @@ pub fn git_changed_specs_against_base(
             continue;
         };
         let norm1 = normalize_rel_path(p1);
-        if status.starts_with('A') || status.starts_with('D') || status.starts_with('R') {
-            added_or_deleted.insert(norm1.clone());
+        if norm1.is_empty() {
+            continue;
         }
-        changed_paths.insert(norm1);
-        if let Some(p2) = parts.next() {
-            let norm2 = normalize_rel_path(p2);
-            added_or_deleted.insert(norm2.clone());
-            changed_paths.insert(norm2);
+        if status.starts_with('D') {
+            if repo_root.join(&norm1).exists() {
+                modified_paths.insert(norm1);
+            } else {
+                deleted_paths.insert(norm1);
+            }
+        } else if status.starts_with('R') {
+            if !repo_root.join(&norm1).exists() {
+                deleted_paths.insert(norm1);
+            } else {
+                modified_paths.insert(norm1);
+            }
+            if let Some(p2) = parts.next() {
+                let norm2 = normalize_rel_path(p2);
+                if !norm2.is_empty() {
+                    added_paths.insert(norm2);
+                }
+            }
+        } else if status.starts_with('C') {
+            if let Some(p2) = parts.next() {
+                let norm2 = normalize_rel_path(p2);
+                if !norm2.is_empty() {
+                    added_paths.insert(norm2);
+                }
+            } else {
+                added_paths.insert(norm1);
+            }
+        } else if status.starts_with('A') {
+            added_paths.insert(norm1);
+        } else {
+            modified_paths.insert(norm1);
         }
     }
     if untracked_out.status.success() {
-        for line in String::from_utf8_lossy(&untracked_out.stdout).lines() {
-            let norm = normalize_rel_path(line.trim());
-            if !norm.is_empty() {
-                added_or_deleted.insert(norm.clone());
-                changed_paths.insert(norm);
+        for raw_line in String::from_utf8_lossy(&untracked_out.stdout).lines() {
+            let trimmed = raw_line.trim();
+            // Skip untracked nested `.git` directories (git emits them with a trailing `/`).
+            if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
+                continue;
             }
+            let norm = normalize_rel_path(trimmed);
+            if norm.is_empty() || repo_root.join(&norm).is_dir() {
+                continue;
+            }
+            added_paths.insert(norm);
         }
     }
 
+    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+    all_paths.extend(modified_paths.iter().cloned());
+    all_paths.extend(added_paths.iter().cloned());
+    all_paths.extend(deleted_paths.iter().cloned());
+
     let mut specs = Vec::new();
-    for path in changed_paths {
+    for path in all_paths {
+        if deleted_paths.contains(&path)
+            && !added_paths.contains(&path)
+            && !modified_paths.contains(&path)
+        {
+            specs.push(ChangedFileSpec::deleted(path));
+            continue;
+        }
         if path.ends_with(".py")
-            && !added_or_deleted.contains(&path)
+            && !added_paths.contains(&path)
             && let (Some(before), Ok(after)) = (
-                git_show_bytes(repo_root, &format!("{resolved_base}:{path}")),
+                git_show_bytes(repo_root, &format!("{resolved_base}:{git_prefix}{path}")),
                 std::fs::read(repo_root.join(&path)),
             )
         {
@@ -200,6 +259,7 @@ pub fn replay_git_history(
         );
     }
 
+    let git_prefix = git_repo_prefix(repo_root);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut rows = Vec::new();
     let total_known_duration_ms: f64 = graph.file_durations_ms.values().sum();
@@ -208,7 +268,7 @@ pub fn replay_git_history(
         let Some((sha, subject)) = line.split_once('\t') else {
             continue;
         };
-        let (changed_files, added_files) = git_commit_files(repo_root, sha)?;
+        let (changed_files, added_files, deleted_files) = git_commit_files(repo_root, sha)?;
         if changed_files.is_empty() {
             continue;
         }
@@ -218,8 +278,11 @@ pub fn replay_git_history(
         let mut comment_only = Vec::new();
 
         for f in &changed_files {
-            if f.ends_with(".py") && !added_files.contains(f) {
-                let syms = diff_git_commit_python(repo_root, sha, f, &graph.config.project);
+            if deleted_files.contains(f) && !added_files.contains(f) {
+                specs.push(ChangedFileSpec::deleted(f.clone()));
+            } else if f.ends_with(".py") && !added_files.contains(f) {
+                let syms =
+                    diff_git_commit_python(repo_root, sha, &git_prefix, f, &graph.config.project);
                 if syms == ChangedSymbols::None {
                     comment_only.push(f.clone());
                 }
@@ -231,15 +294,19 @@ pub fn replay_git_history(
 
         let impact = graph.compute_impact_with_symbols(&specs, tier);
 
+        let is_test_path = |p: &str| -> bool {
+            graph.tests_by_file.contains_key(p)
+                || (p.ends_with(".py") && graph.config.project.matches_test_filename(p))
+        };
         let prod_specs: Vec<ChangedFileSpec> = specs
             .iter()
-            .filter(|s| !s.path.starts_with("tests/"))
+            .filter(|s| !is_test_path(&s.path))
             .cloned()
             .collect();
         let prod_changed: Vec<String> = prod_specs.iter().map(|s| s.path.clone()).collect();
         let test_changed: Vec<String> = changed_files
             .iter()
-            .filter(|f| f.starts_with("tests/") && f.ends_with(".py"))
+            .filter(|f| is_test_path(f))
             .cloned()
             .collect();
 
@@ -420,16 +487,46 @@ pub fn git_common_dir(repo_root: &Path) -> Option<std::path::PathBuf> {
     }
 }
 
-fn git_commit_files(repo_root: &Path, sha: &str) -> Result<(Vec<String>, BTreeSet<String>)> {
+fn git_repo_prefix(repo_root: &Path) -> String {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+    else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    normalize_rel_path(&raw)
+}
+
+fn git_commit_files(
+    repo_root: &Path,
+    sha: &str,
+) -> Result<(Vec<String>, BTreeSet<String>, BTreeSet<String>)> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["diff-tree", "--no-commit-id", "--name-status", "-r", sha])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "--relative",
+            "--root",
+            "-r",
+            sha,
+        ])
         .output()
         .with_context(|| format!("git diff-tree failed for {sha}"))?;
 
     let mut changed = Vec::new();
     let mut added = BTreeSet::new();
+    let mut deleted = BTreeSet::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let mut parts = line.split('\t');
         let Some(status) = parts.next() else {
@@ -439,29 +536,56 @@ fn git_commit_files(repo_root: &Path, sha: &str) -> Result<(Vec<String>, BTreeSe
             continue;
         };
         let p = normalize_rel_path(path1);
+        if p.is_empty() {
+            continue;
+        }
         if status.starts_with('A') {
             added.insert(p.clone());
-        }
-        changed.push(p);
-        if let Some(path2) = parts.next() {
-            changed.push(normalize_rel_path(path2));
+            changed.push(p);
+        } else if status.starts_with('D') {
+            deleted.insert(p.clone());
+            changed.push(p);
+        } else if status.starts_with('R') {
+            deleted.insert(p.clone());
+            changed.push(p);
+            if let Some(path2) = parts.next() {
+                let p2 = normalize_rel_path(path2);
+                if !p2.is_empty() {
+                    added.insert(p2.clone());
+                    changed.push(p2);
+                }
+            }
+        } else if status.starts_with('C') {
+            if let Some(path2) = parts.next() {
+                let p2 = normalize_rel_path(path2);
+                if !p2.is_empty() {
+                    added.insert(p2.clone());
+                    changed.push(p2);
+                }
+            } else {
+                added.insert(p.clone());
+                changed.push(p);
+            }
+        } else {
+            changed.push(p);
         }
     }
     changed.sort();
     changed.dedup();
-    Ok((changed, added))
+    Ok((changed, added, deleted))
 }
 
 fn diff_git_commit_python(
     repo_root: &Path,
     sha: &str,
+    git_prefix: &str,
     rel_path: &str,
     config: &PyrnConfig,
 ) -> ChangedSymbols {
-    let Some(before) = git_show_bytes(repo_root, &format!("{sha}^:{rel_path}")) else {
+    let Some(before) = git_show_bytes(repo_root, &format!("{sha}^:{git_prefix}{rel_path}")) else {
         return ChangedSymbols::All;
     };
-    let Some(after) = git_show_bytes(repo_root, &format!("{sha}:{rel_path}")) else {
+    let Some(after) = git_show_bytes(repo_root, &format!("{sha}:{git_prefix}{rel_path}")) else {
         return ChangedSymbols::All;
     };
     if before == after {
