@@ -1993,33 +1993,11 @@ fn compute_cas_env_fingerprint(
     h.finalize().to_hex().to_string()
 }
 
-fn should_skip_walk_dir_for_discovery(root: &Path, entry: &walkdir::DirEntry) -> bool {
-    if !entry.file_type().is_dir() {
-        return false;
-    }
-    let Ok(rel) = entry.path().strip_prefix(root) else {
-        return false;
-    };
-    let mut cur = root.to_path_buf();
-    let mut depth = 0usize;
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            cur.push(seg);
-            depth += 1;
-            let name = seg.to_str().unwrap_or("");
-            if pyrn_core::tree::should_skip_repo_dir(&cur, name, depth) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Discover matching test file paths from the filesystem without reading file contents.
 ///
-/// Mirrors [`discover_test_files`] directory traversal (including `.gitignore`d generated test
-/// files under `testpaths` that `InMemoryTree` omits) while avoiding redundant per-file
-/// `fs::read_to_string` scans when only relative paths are needed.
+/// Delegates to [`discovery::collect_matching_test_paths`] so directory discovery (including
+/// `.gitignore` filtering) and explicit file-target handling stay strictly identical to uncached
+/// [`discover_test_files`] while avoiding redundant per-file reads.
 fn discover_test_paths_without_reread(
     project_root: &Path,
     resolved_targets: &ResolvedTargets,
@@ -2028,66 +2006,10 @@ fn discover_test_paths_without_reread(
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
-    let config = &effective.config;
-    let doctest_modules = effective.doctest_modules;
-    let effective_targets =
-        discovery::resolve_effective_discovery_targets(&root_canon, resolved_targets, effective);
-
-    let mut out = BTreeSet::new();
-    for raw in &effective_targets {
-        let p = PathBuf::from(raw);
-        let full = if p.is_absolute() {
-            p
-        } else {
-            root_canon.join(&p)
-        };
-        if full.is_file() {
-            let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
-            let rel = to_rel_posix(&root_canon, &canon);
-            if canon.extension().and_then(|e| e.to_str()) == Some("py") && !config.is_ignored(&rel)
-            {
-                out.insert(normalize_rel_path(&rel));
-            }
-            continue;
-        }
-        if full.is_dir() {
-            let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
-            let dir_rel = to_rel_posix(&root_canon, &canon);
-            if !dir_rel.is_empty() && config.is_ignored(&dir_rel) {
-                continue;
-            }
-            for entry in walkdir::WalkDir::new(&canon)
-                .into_iter()
-                .filter_entry(|e| {
-                    if should_skip_walk_dir_for_discovery(&root_canon, e) {
-                        return false;
-                    }
-                    let name = e.file_name().to_str().unwrap_or("");
-                    if e.depth() > 0 && e.file_type().is_dir() {
-                        let rel = to_rel_posix(&root_canon, e.path());
-                        if config.is_ignored(&rel) || config.is_norecursedir(name, Some(&rel)) {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .flatten()
-            {
-                if entry.file_type().is_file() {
-                    let rel = to_rel_posix(&root_canon, entry.path());
-                    let matches_file = config.matches_test_filename(&rel)
-                        || (doctest_modules && rel.ends_with(".py"));
-                    if matches_file
-                        && !config.is_ignored(&rel)
-                        && !config.has_norecursedir_ancestor(&rel)
-                    {
-                        out.insert(normalize_rel_path(&rel));
-                    }
-                }
-            }
-        }
-    }
-    out
+    discovery::collect_matching_test_paths(&root_canon, resolved_targets, effective)
+        .into_keys()
+        .map(|rel| normalize_rel_path(&rel))
+        .collect()
 }
 
 fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, incoming: &[DynamicTestTrace]) -> bool {

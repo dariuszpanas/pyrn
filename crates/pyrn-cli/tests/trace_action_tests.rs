@@ -884,7 +884,7 @@ fn action_yml_execute_step_runs_end_to_end_with_trace_quoting_targets_and_crlf()
 }
 
 #[test]
-fn cli_cache_run_discovers_gitignored_generated_test_files() {
+fn cli_cache_run_respects_gitignore_for_directory_discovery_and_runs_explicit_target() {
     let Some(python) = find_test_python() else {
         return;
     };
@@ -892,8 +892,9 @@ fn cli_cache_run_discovers_gitignored_generated_test_files() {
     let cache_dir = tempfile::tempdir().expect("temp cache");
     init_sample_git_repo(repo.path());
 
-    // Ignore generated test file in `.gitignore` so `InMemoryTree` omits it,
-    // while filesystem test discovery under `testpaths` must still execute it.
+    // Ignore generated test file in `.gitignore`: directory discovery under `--cache` must
+    // exclude it consistently with uncached runs, while explicitly targeting the file must still
+    // execute it.
     fs::write(
         repo.path().join(".gitignore"),
         "__pycache__/\n*.pyc\n.pytest_cache/\ntests/test_generated.py\n",
@@ -906,7 +907,7 @@ fn cli_cache_run_discovers_gitignored_generated_test_files() {
     .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_pyrn");
-    let out = Command::new(bin)
+    let dir_out = Command::new(bin)
         .args([
             "--plain",
             "run",
@@ -922,18 +923,50 @@ fn cli_cache_run_discovers_gitignored_generated_test_files() {
             "--json",
         ])
         .output()
-        .expect("run pyrn --cache with gitignored generated test");
+        .expect("run pyrn --cache directory discovery with gitignored test");
     assert_eq!(
-        out.status.code(),
+        dir_out.status.code(),
         Some(0),
         "stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&dir_out.stdout),
+        String::from_utf8_lossy(&dir_out.stderr)
     );
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dir_parsed: serde_json::Value = serde_json::from_slice(&dir_out.stdout).unwrap();
     assert_eq!(
-        parsed["receipt"]["tests_passed"].as_u64(),
-        Some(3),
-        "expected test_a + test_b + gitignored test_generated to all execute, got: {parsed}"
+        dir_parsed["receipt"]["tests_passed"].as_u64(),
+        Some(2),
+        "expected only tracked test_a + test_b to execute during directory discovery, got: {dir_parsed}"
+    );
+
+    let explicit_out = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache",
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "-w",
+            "1",
+            "--json",
+            "tests/test_generated.py",
+        ])
+        .output()
+        .expect("run pyrn --cache with explicit gitignored test target");
+    assert_eq!(
+        explicit_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&explicit_out.stdout),
+        String::from_utf8_lossy(&explicit_out.stderr)
+    );
+    let explicit_parsed: serde_json::Value = serde_json::from_slice(&explicit_out.stdout).unwrap();
+    assert_eq!(
+        explicit_parsed["receipt"]["tests_passed"].as_u64(),
+        Some(1),
+        "expected explicit gitignored target tests/test_generated.py to execute under --cache, got: {explicit_parsed}"
     );
 }
