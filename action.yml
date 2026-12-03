@@ -694,9 +694,8 @@ runs:
 
             if [[ -n "$PYRN_INPUT_TARGETS" ]]; then
               if [[ -n "$PY_EXE" ]]; then
-                while IFS= read -r -d '' tok; do
-                  CMD+=("$tok")
-                done < <("$PY_EXE" -c '
+                TARGETS_TOK_FILE="${RUNNER_TEMP}/pyrn-targets-$$-${RANDOM}.bin"
+                if ! "$PY_EXE" -c '
         import os, sys
         raw = os.environ.get("PYRN_INPUT_TARGETS", "").replace("\r\n", "\n").replace("\r", "\n")
         tokens, cur = [], []
@@ -722,11 +721,23 @@ runs:
                     cur = []
             else:
                 cur.append(ch)
+        if quote is not None:
+            sys.stderr.write("::error title=pyrn action::Invalid targets quoting: No closing quotation\n")
+            sys.exit(2)
         if cur:
             tokens.append("".join(cur))
-        for tok in tokens:
-            sys.stdout.buffer.write(tok.encode("utf-8") + b"\0")
-        ')
+        with open(sys.argv[1], "wb") as fh:
+            for tok in tokens:
+                fh.write(tok.encode("utf-8") + b"\0")
+        ' "$(to_native_path "$TARGETS_TOK_FILE")"; then
+                  rm -f "$TARGETS_TOK_FILE"
+                  printf 'exit-code=2\n' >> "$GITHUB_OUTPUT"
+                  exit 2
+                fi
+                while IFS= read -r -d '' tok; do
+                  CMD+=("$tok")
+                done < "$TARGETS_TOK_FILE"
+                rm -f "$TARGETS_TOK_FILE"
               else
                 set -f
                 while IFS= read -r line; do
@@ -745,14 +756,27 @@ runs:
             if [[ -n "$PYRN_INPUT_EXTRA_ARGS" ]]; then
               extra_parts=()
               if [[ -n "$PY_EXE" ]]; then
-                while IFS= read -r -d '' tok; do
-                  extra_parts+=("$tok")
-                done < <("$PY_EXE" -c '
+                EXTRA_TOK_FILE="${RUNNER_TEMP}/pyrn-extra-args-$$-${RANDOM}.bin"
+                if ! "$PY_EXE" -c '
         import os, shlex, sys
         raw = os.environ.get("PYRN_INPUT_EXTRA_ARGS", "").replace("\r\n", "\n").replace("\r", "\n")
-        for tok in shlex.split(raw):
-            sys.stdout.buffer.write(tok.encode("utf-8") + b"\0")
-        ')
+        try:
+            parts = shlex.split(raw)
+        except ValueError as exc:
+            sys.stderr.write(f"::error title=pyrn action::Invalid extra-args quoting: {exc}\n")
+            sys.exit(2)
+        with open(sys.argv[1], "wb") as fh:
+            for tok in parts:
+                fh.write(tok.encode("utf-8") + b"\0")
+        ' "$(to_native_path "$EXTRA_TOK_FILE")"; then
+                  rm -f "$EXTRA_TOK_FILE"
+                  printf 'exit-code=2\n' >> "$GITHUB_OUTPUT"
+                  exit 2
+                fi
+                while IFS= read -r -d '' tok; do
+                  extra_parts+=("$tok")
+                done < "$EXTRA_TOK_FILE"
+                rm -f "$EXTRA_TOK_FILE"
               else
                 set -f
                 while IFS= read -r line; do
