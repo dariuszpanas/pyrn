@@ -48,28 +48,6 @@ const PORT_BLOCK_COUNT: usize = 290;
 /// 1-second timestamp truncation on same-second, same-size source edits.
 const PYCACHE_RACY_WINDOW_NS: u128 = 2_500_000_000;
 
-/// Directory names skipped while scanning a repo for `.py` files needing bytecode invalidation.
-const PYCACHE_SCAN_IGNORED_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".tox",
-    ".nox",
-    ".venv",
-    "venv",
-    "node_modules",
-    "target",
-    "build",
-    "dist",
-    ".eggs",
-    "site-packages",
-    ".pyrn",
-];
-
 /// Cache layout segregated by `(role: agent|verify, project_fp, runtime_fp)`.
 #[derive(Clone, Debug)]
 pub struct CacheLayout {
@@ -274,10 +252,15 @@ fn file_mtime_parts(meta: &fs::Metadata) -> (u64, u32) {
         .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-fn is_pycache_scan_ignored_dir(name: &str) -> bool {
-    PYCACHE_SCAN_IGNORED_DIRS
-        .iter()
-        .any(|&d| d.eq_ignore_ascii_case(name))
+fn is_pycache_scan_ignored_dir(path: &Path, name: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    pyrn_core::tree::should_skip_repo_dir(path, name, depth)
+        || matches!(
+            name,
+            ".hg" | ".svn" | ".nox" | ".eggs" | ".pyrn" | "site-packages"
+        )
 }
 
 /// Inspect a `.pyc` file's 16-byte PEP 552 header and return `true` if the `.pyc` is
@@ -551,7 +534,7 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         }
         if e.file_type().is_dir()
             && let Some(name) = e.file_name().to_str()
-            && is_pycache_scan_ignored_dir(name)
+            && is_pycache_scan_ignored_dir(e.path(), name, e.depth())
         {
             return false;
         }
@@ -1555,5 +1538,32 @@ mod tests {
         assert_ne!(l1.sqlite_template_path, l2.sqlite_template_path);
         assert_ne!(l1.daemon_state_path, lv.daemon_state_path);
         assert_ne!(l1.cas_db_path, lv.cas_db_path);
+    }
+
+    #[test]
+    fn pycache_scan_dir_filter_matches_root_only_build_exclusions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        let root_target = root.join("target");
+        let root_build_pkg = root.join("build");
+        let nested_target = root.join("src").join("demo").join("target");
+        let nested_dist = root.join("tests").join("dist");
+        fs::create_dir_all(&root_target).expect("root target");
+        fs::create_dir_all(&root_build_pkg).expect("root build pkg");
+        fs::write(root_build_pkg.join("__init__.py"), "").expect("init");
+        fs::create_dir_all(&nested_target).expect("nested target");
+        fs::create_dir_all(&nested_dist).expect("nested dist");
+
+        assert!(is_pycache_scan_ignored_dir(&root_target, "target", 1));
+        assert!(!is_pycache_scan_ignored_dir(&root_build_pkg, "build", 1));
+        assert!(!is_pycache_scan_ignored_dir(&nested_target, "target", 3));
+        assert!(!is_pycache_scan_ignored_dir(&nested_dist, "dist", 2));
+        assert!(is_pycache_scan_ignored_dir(
+            &root.join("env").join("site-packages"),
+            "site-packages",
+            2
+        ));
+        assert!(is_pycache_scan_ignored_dir(&root.join(".pyrn"), ".pyrn", 1));
     }
 }

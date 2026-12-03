@@ -1010,3 +1010,102 @@ async fn external_site_packages_same_second_same_size_edit_never_executes_stale_
         r3.results
     );
 }
+
+#[tokio::test]
+async fn nested_target_build_dist_python_packages_are_invalidated_in_pycache() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("nested_target_pkg");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("create repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\"src\"]\n",
+    );
+    write_file(&repo, "src/demo/__init__.py", "");
+    write_file(&repo, "src/demo/target/__init__.py", "");
+    write_file(&repo, "src/demo/build/__init__.py", "");
+    write_file(&repo, "src/demo/dist/__init__.py", "");
+
+    let t_v1 = "VALUE = 1111\n";
+    let t_v2 = "VALUE = 2222\n";
+    assert_eq!(t_v1.len(), t_v2.len());
+    write_file(&repo, "src/demo/target/calc.py", t_v1);
+    write_file(&repo, "src/demo/build/calc.py", t_v1);
+    write_file(&repo, "src/demo/dist/calc.py", t_v1);
+    write_file(
+        &repo,
+        "tests/target/test_nested_target.py",
+        concat!(
+            "import os\n",
+            "from demo.target.calc import VALUE as T_VAL\n",
+            "from demo.build.calc import VALUE as B_VAL\n",
+            "from demo.dist.calc import VALUE as D_VAL\n",
+            "def test_nested_target_and_build_packages():\n",
+            "    exp = int(os.environ['EXP_NESTED_VAL'])\n",
+            "    assert T_VAL == exp\n",
+            "    assert B_VAL == exp\n",
+            "    assert D_VAL == exp\n",
+        ),
+    );
+
+    let target_calc = repo.join("src/demo/target/calc.py");
+    let build_calc = repo.join("src/demo/build/calc.py");
+    let dist_calc = repo.join("src/demo/dist/calc.py");
+    let t_mtime = fs::metadata(&target_calc)
+        .expect("stat target calc")
+        .modified()
+        .expect("mtime");
+    let b_mtime = fs::metadata(&build_calc)
+        .expect("stat build calc")
+        .modified()
+        .expect("mtime");
+    let d_mtime = fs::metadata(&dist_calc)
+        .expect("stat dist calc")
+        .modified()
+        .expect("mtime");
+
+    let run_with = |exp: &str| {
+        let mut env = BTreeMap::new();
+        env.insert("EXP_NESTED_VAL".to_owned(), exp.to_owned());
+        RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            env_overrides: env,
+            ..RunConfig::default()
+        }
+    };
+
+    let r1 = execute_cold_run(&run_with("1111")).await.expect("run 1");
+    assert_eq!(r1.exit_code, 0, "run 1 failed: {:?}", r1.results);
+
+    // Overwrite nested `target/`, `build/`, and `dist/` modules with same-size content & pinned mtime.
+    for (path, mtime) in [
+        (&target_calc, t_mtime),
+        (&build_calc, b_mtime),
+        (&dist_calc, d_mtime),
+    ] {
+        fs::write(path, t_v2).expect("write v2");
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open calc")
+            .set_modified(mtime)
+            .expect("pin mtime");
+    }
+
+    let r2 = execute_cold_run(&run_with("2222")).await.expect("run 2");
+    assert_eq!(
+        r2.exit_code, 0,
+        "nested target/build/dist packages executed stale .pyc! results={:?}",
+        r2.results
+    );
+}
