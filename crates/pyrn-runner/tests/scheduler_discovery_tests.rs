@@ -2241,3 +2241,70 @@ async fn gitignore_edit_cannot_suppress_git_tracked_tests_in_uncached_or_cached_
         "unverifiable git index must fail closed and not suppress tests via .gitignore"
     );
 }
+
+#[test]
+fn gitignore_double_star_only_crosses_slashes_as_standalone_path_component() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    init_git_repo(root);
+    fs::create_dir_all(root.join("tests/test_group")).unwrap();
+    fs::create_dir_all(root.join("tests/deep/nested")).unwrap();
+    fs::create_dir_all(root.join("tests/sub_all/inner")).unwrap();
+    fs::create_dir_all(root.join("tests/triple/a/b")).unwrap();
+
+    fs::write(
+        root.join(".gitignore"),
+        "tests/test**.py\ntests/**/test_recursive_ignored.py\ntests/sub_all/**\ntests/triple/***/test_t.py\n",
+    )
+    .unwrap();
+
+    // `tests/test**.py` must match single-segment `tests/test_direct.py`, NOT cross `/` to
+    // `tests/test_group/test_failure.py`.
+    fs::write(
+        root.join("tests/test_direct.py"),
+        "def test_direct(): assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_group/test_failure.py"),
+        "def test_group_failure(): assert True\n",
+    )
+    .unwrap();
+    // Standalone `/**/` must still match across arbitrary directory depth.
+    fs::write(
+        root.join("tests/deep/nested/test_recursive_ignored.py"),
+        "def test_rec(): assert False\n",
+    )
+    .unwrap();
+    // Standalone trailing `/**` must ignore everything inside `tests/sub_all/`.
+    fs::write(
+        root.join("tests/sub_all/inner/test_in_sub.py"),
+        "def test_sub(): assert False\n",
+    )
+    .unwrap();
+    // Triple star `***` is ordinary `*` (single component only), so `tests/triple/a/b/test_t.py`
+    // stays discovered while `tests/triple/a/test_t.py` is ignored.
+    fs::write(
+        root.join("tests/triple/a/test_t.py"),
+        "def test_t1(): assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/triple/a/b/test_t.py"),
+        "def test_t2(): assert True\n",
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::default();
+    let discovered = discover_test_files(root, &[], None, &cfg).expect("discover");
+    let rels: Vec<&str> = discovered.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(
+        rels,
+        vec![
+            "tests/test_group/test_failure.py",
+            "tests/triple/a/b/test_t.py",
+        ],
+        "non-standalone ** and *** must not cross '/'; standalone /**/ and /** must match recursively"
+    );
+}
