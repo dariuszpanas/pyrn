@@ -722,26 +722,69 @@ fn extract_toml_addopts_tokens(val: Option<&toml::Value>) -> Vec<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PyrnDiscoveryOverrides {
+    testpaths: bool,
+    python_files: bool,
+    python_classes: bool,
+    python_functions: bool,
+    norecursedirs: bool,
+}
+
+impl PyrnDiscoveryOverrides {
+    fn record_from_pyrn_table(&mut self, table: &toml::Value) {
+        if extract_toml_str_list(table.get("testpaths")).is_some() {
+            self.testpaths = true;
+        }
+        if extract_toml_str_list(table.get("python_files")).is_some() {
+            self.python_files = true;
+        }
+        if extract_toml_str_list(table.get("python_classes")).is_some() {
+            self.python_classes = true;
+        }
+        if extract_toml_str_list(table.get("python_functions")).is_some() {
+            self.python_functions = true;
+        }
+        if extract_toml_str_list(table.get("norecursedirs")).is_some()
+            || extract_toml_str_list(table.get("runner").and_then(|r| r.get("norecursedirs")))
+                .is_some()
+        {
+            self.norecursedirs = true;
+        }
+    }
+}
+
 fn apply_toml_pytest_table(
     cfg: &mut PyrnConfig,
     table: &toml::Value,
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
+    pyrn_overrides: PyrnDiscoveryOverrides,
 ) {
     if let Some(v) = extract_toml_str_list(table.get("testpaths")) {
-        cfg.testpaths = v;
+        if !pyrn_overrides.testpaths {
+            cfg.testpaths = v;
+        }
         *explicit_testpaths = true;
     }
-    if let Some(v) = extract_toml_str_list(table.get("python_files")) {
+    if !pyrn_overrides.python_files
+        && let Some(v) = extract_toml_str_list(table.get("python_files"))
+    {
         cfg.python_files = v;
     }
-    if let Some(v) = extract_toml_str_list(table.get("python_classes")) {
+    if !pyrn_overrides.python_classes
+        && let Some(v) = extract_toml_str_list(table.get("python_classes"))
+    {
         cfg.python_classes = v;
     }
-    if let Some(v) = extract_toml_str_list(table.get("python_functions")) {
+    if !pyrn_overrides.python_functions
+        && let Some(v) = extract_toml_str_list(table.get("python_functions"))
+    {
         cfg.python_functions = v;
     }
-    if let Some(v) = extract_toml_str_list(table.get("norecursedirs")) {
+    if !pyrn_overrides.norecursedirs
+        && let Some(v) = extract_toml_str_list(table.get("norecursedirs"))
+    {
         cfg.norecursedirs = v;
     }
     let tokens = extract_toml_addopts_tokens(table.get("addopts"));
@@ -817,23 +860,42 @@ fn load_explicit_pytest_config_file(
     *explicit_testpaths = false;
     config_addopts_tokens.clear();
 
+    let no_overrides = PyrnDiscoveryOverrides::default();
     if is_toml {
         if let Ok(val) = toml::from_str::<toml::Value>(&text) {
             if let Some(tbl) = val.get("pytest").filter(|v| v.is_table()) {
-                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+                apply_toml_pytest_table(
+                    cfg,
+                    tbl,
+                    explicit_testpaths,
+                    config_addopts_tokens,
+                    no_overrides,
+                );
             } else if let Some(tbl) = val
                 .get("tool")
                 .and_then(|t| t.get("pytest"))
                 .and_then(|p| p.get("ini_options"))
                 .filter(|v| v.is_table())
             {
-                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+                apply_toml_pytest_table(
+                    cfg,
+                    tbl,
+                    explicit_testpaths,
+                    config_addopts_tokens,
+                    no_overrides,
+                );
             } else if let Some(tbl) = val
                 .get("tool")
                 .and_then(|t| t.get("pytest"))
                 .filter(|v| v.is_table())
             {
-                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+                apply_toml_pytest_table(
+                    cfg,
+                    tbl,
+                    explicit_testpaths,
+                    config_addopts_tokens,
+                    no_overrides,
+                );
             }
         }
     } else if let Some(entries) = parse_ini_section_entries(&text, "pytest")
@@ -849,24 +911,26 @@ fn inspect_project_pytest_configs(
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
 ) {
-    // Check if `.pyrn.toml`, `pyrn.toml`, or `[tool.pyrn]` explicitly configured `testpaths`.
-    for pyrn_file in [".pyrn.toml", "pyrn.toml"] {
-        if let Some(text) = read_text_lossy(&root_canon.join(pyrn_file))
-            && let Ok(val) = toml::from_str::<toml::Value>(&text)
-            && extract_toml_str_list(val.get("testpaths")).is_some()
-        {
-            *explicit_testpaths = true;
-        }
-    }
+    // Record discovery fields explicitly overridden by `.pyrn.toml`, `pyrn.toml`, or `[tool.pyrn]`
+    // so lower-precedence native `pytest.toml` / `[tool.pytest]` defaults never clobber them.
+    let mut pyrn_overrides = PyrnDiscoveryOverrides::default();
     if let Some(text) = read_text_lossy(&root_canon.join("pyproject.toml"))
         && let Ok(val) = toml::from_str::<toml::Value>(&text)
-        && extract_toml_str_list(
-            val.get("tool")
-                .and_then(|t| t.get("pyrn"))
-                .and_then(|p| p.get("testpaths")),
-        )
-        .is_some()
+        && let Some(tbl) = val
+            .get("tool")
+            .and_then(|t| t.get("pyrn"))
+            .filter(|v| v.is_table())
     {
+        pyrn_overrides.record_from_pyrn_table(tbl);
+    }
+    for pyrn_file in ["pyrn.toml", ".pyrn.toml"] {
+        if let Some(text) = read_text_lossy(&root_canon.join(pyrn_file))
+            && let Ok(val) = toml::from_str::<toml::Value>(&text)
+        {
+            pyrn_overrides.record_from_pyrn_table(&val);
+        }
+    }
+    if pyrn_overrides.testpaths {
         *explicit_testpaths = true;
     }
 
@@ -881,7 +945,13 @@ fn inspect_project_pytest_configs(
             && let Some(tbl) = val.get("pytest").filter(|v| v.is_table())
         {
             if apply_missing {
-                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+                apply_toml_pytest_table(
+                    cfg,
+                    tbl,
+                    explicit_testpaths,
+                    config_addopts_tokens,
+                    pyrn_overrides,
+                );
                 cfg.pytest_config_source = Some(native_toml.to_owned());
             } else {
                 if extract_toml_str_list(tbl.get("testpaths")).is_some() {
@@ -937,7 +1007,13 @@ fn inspect_project_pytest_configs(
             .filter(|v| v.is_table())
         {
             if apply_missing {
-                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+                apply_toml_pytest_table(
+                    cfg,
+                    tbl,
+                    explicit_testpaths,
+                    config_addopts_tokens,
+                    pyrn_overrides,
+                );
                 cfg.pytest_config_source = Some("pyproject.toml".to_owned());
             } else {
                 if extract_toml_str_list(tbl.get("testpaths")).is_some() {

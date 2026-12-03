@@ -1149,3 +1149,78 @@ async fn config_addopts_doctest_modules_executes_and_reports_doctests_end_to_end
     assert_eq!(fail_report.passed, 1);
     assert_eq!(fail_report.failed, 1);
 }
+
+#[test]
+fn pyrn_toml_and_tool_pyrn_overrides_take_precedence_over_native_pytest_toml() {
+    // 1. `pytest.toml` + `.pyrn.toml`: `.pyrn.toml` `testpaths` & `[runner].norecursedirs` win
+    //    while non-overridden `python_files` still inherits from `pytest.toml`.
+    let dir_a = tempfile::tempdir().expect("tempdir");
+    let root_a = dir_a.path();
+    fs::create_dir_all(root_a.join("tests")).unwrap();
+    fs::create_dir_all(root_a.join("integration/pyrn_skip")).unwrap();
+    fs::write(
+        root_a.join("pytest.toml"),
+        "[pytest]\ntestpaths = [\"tests\"]\npython_files = [\"spec_*.py\"]\nnorecursedirs = [\"pytest_skip\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root_a.join(".pyrn.toml"),
+        "testpaths = [\"integration\"]\n\n[runner]\nnorecursedirs = [\"pyrn_skip\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root_a.join("tests/spec_unit.py"),
+        "def test_unit(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root_a.join("integration/spec_int.py"),
+        "def test_int(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root_a.join("integration/pyrn_skip/spec_bad.py"),
+        "def test_bad(): assert False\n",
+    )
+    .unwrap();
+
+    let cfg_a = PyrnConfig::load_from_dir(root_a);
+    let files_a = discover_test_files(root_a, &[], None, &cfg_a).expect("discover a");
+    let rels_a: Vec<&str> = files_a.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(
+        rels_a,
+        vec!["integration/spec_int.py"],
+        ".pyrn.toml testpaths & norecursedirs must take precedence over pytest.toml while inheriting python_files"
+    );
+
+    // 2. `pyproject.toml` `[tool.pytest]` + `[tool.pyrn]`: `[tool.pyrn]` `testpaths` wins over `[tool.pytest]`.
+    let dir_b = tempfile::tempdir().expect("tempdir");
+    let root_b = dir_b.path();
+    fs::create_dir_all(root_b.join("tests")).unwrap();
+    fs::create_dir_all(root_b.join("integration")).unwrap();
+    fs::write(
+        root_b.join("pyproject.toml"),
+        "[tool.pytest]\ntestpaths = [\"tests\"]\npython_files = [\"check_*.py\"]\n\n\
+         [tool.pyrn]\ntestpaths = [\"integration\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root_b.join("tests/check_unit.py"),
+        "def test_unit(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root_b.join("integration/check_int.py"),
+        "def test_int(): assert True\n",
+    )
+    .unwrap();
+
+    let cfg_b = PyrnConfig::load_from_dir(root_b);
+    let files_b = discover_test_files(root_b, &[], None, &cfg_b).expect("discover b");
+    let rels_b: Vec<&str> = files_b.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(
+        rels_b,
+        vec!["integration/check_int.py"],
+        "[tool.pyrn] testpaths must take precedence over native [tool.pytest]"
+    );
+}
