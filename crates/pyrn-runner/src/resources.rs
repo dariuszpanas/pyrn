@@ -56,6 +56,29 @@ pub struct ResourceBudget {
     pub scheduled_units: Option<usize>,
 }
 
+/// High-level workload profile used to right-size worker pools beyond hardware limits alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkloadProfile {
+    /// Default CPU-balanced profile (anti-SMT: caps auto workers at physical cores).
+    #[default]
+    CpuBalanced,
+    /// I/O-bound / wait-heavy profile (permits scaling auto workers up to logical cores /
+    /// `available_parallelism`, still strictly bounded by cgroup CPU, cpuset, memory, env, and
+    /// config caps).
+    IoHeavy,
+}
+
+/// Lightweight workload estimate used by [`resolve_worker_budget_for_workload`] to avoid
+/// over-spawning cold interpreters on small fast suites while letting I/O-heavy suites scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkloadEstimate {
+    pub total_estimated_ms: f64,
+    pub has_measured_history: bool,
+    pub io_heavy_files: usize,
+    pub file_count: usize,
+    pub total_tests: usize,
+}
+
 /// Alias matching the architecture spec (`EffectiveWorkerBudget`).
 pub type EffectiveWorkerBudget = ResourceBudget;
 
@@ -116,6 +139,25 @@ pub fn load_runner_resource_config(project_root: &Path) -> RunnerResourceConfig 
     }
 }
 
+fn env_allow_smt() -> bool {
+    std::env::var("PYRN_ALLOW_SMT").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn is_io_heavy_workload(
+    hints: &crate::discovery::ProjectWorkloadHints,
+    physical_cpus: usize,
+) -> bool {
+    let min_files = physical_cpus.saturating_mul(3).max(16);
+    hints.file_count >= min_files
+        && hints.io_heavy_files.saturating_mul(4) >= hints.file_count.saturating_mul(3)
+        && hints.cold_work_ms >= (physical_cpus as f64) * 1000.0
+}
+
 /// Detect active host + container resource constraints and resolve an [`EffectiveWorkerBudget`].
 #[must_use]
 pub fn detect_worker_budget(
@@ -132,7 +174,37 @@ pub fn detect_worker_budget(
         cfg.worker_mem_mb,
         scheduled_units,
     );
-    resolve_worker_budget(&constraints)
+
+    let is_auto = constraints.explicit_workers.is_none();
+    let mut profile = if is_auto && env_allow_smt() {
+        WorkloadProfile::IoHeavy
+    } else {
+        WorkloadProfile::CpuBalanced
+    };
+
+    if let Some(root) = project_root {
+        if scheduled_units.is_none() {
+            crate::discovery::set_project_auto_mode(root, is_auto);
+        }
+        if is_auto && let Some(hints) = crate::discovery::get_project_workload_hints(root) {
+            if is_io_heavy_workload(&hints, constraints.physical_cpus) {
+                profile = WorkloadProfile::IoHeavy;
+            }
+            let mut budget = resolve_worker_budget_for_workload(&constraints, profile, None);
+            if scheduled_units.is_some()
+                && hints.is_auto_mode == Some(true)
+                && let Some(planned_w) = hints.planned_auto_workers
+                && planned_w > 0
+                && planned_w < budget.selected_workers
+            {
+                budget.selected_workers = planned_w;
+                budget.limiting_factor = "small_suite_budget".to_owned();
+            }
+            return budget;
+        }
+    }
+
+    resolve_worker_budget_for_workload(&constraints, profile, None)
 }
 
 /// Convenience helper returning the resolved auto worker count (e.g. physical cores on desktop,
@@ -195,6 +267,19 @@ pub fn detect_host_constraints(
 /// Pure, deterministic solver computing [`ResourceBudget`] from [`HostConstraints`].
 #[must_use]
 pub fn resolve_worker_budget(c: &HostConstraints) -> ResourceBudget {
+    resolve_worker_budget_for_workload(c, WorkloadProfile::CpuBalanced, None)
+}
+
+/// Pure, deterministic solver computing [`ResourceBudget`] from [`HostConstraints`], an optional
+/// [`WorkloadProfile`] (allowing I/O-heavy suites to utilize SMT logical threads while keeping
+/// CPU-bound suites capped at physical cores), and an optional [`WorkloadEstimate`] to avoid
+/// over-spawning cold workers on small fast suites.
+#[must_use]
+pub fn resolve_worker_budget_for_workload(
+    c: &HostConstraints,
+    profile: WorkloadProfile,
+    estimate: Option<&WorkloadEstimate>,
+) -> ResourceBudget {
     let phys = c.physical_cpus.max(1);
     let logi = c.logical_cpus.max(1);
     let avail = c.available_parallelism.max(1);
@@ -209,9 +294,17 @@ pub fn resolve_worker_budget(c: &HostConstraints) -> ResourceBudget {
     let (mut selected, mut limiting_factor) = if let Some(explicit) = c.explicit_workers {
         (explicit.max(1), "explicit_cli".to_owned())
     } else {
-        // Start from physical cores (anti-SMT) and tighten against every active constraint.
-        let mut best = phys;
-        let mut reason = "physical_cpus".to_owned();
+        // Default CPU-balanced suites start from physical cores (anti-SMT) to prevent CPU
+        // thrashing; I/O-heavy suites may scale up to logical threads (bounded at 2x physical)
+        // while still respecting every active cgroup/cpuset/memory/env/config cap.
+        let (mut best, mut reason) = if profile == WorkloadProfile::IoHeavy && logi > phys {
+            (
+                logi.min(phys.saturating_mul(2).max(phys)),
+                "logical_cpus_io".to_owned(),
+            )
+        } else {
+            (phys, "physical_cpus".to_owned())
+        };
 
         let candidates: [(&str, Option<usize>); 6] = [
             ("available_parallelism", Some(avail)),
@@ -231,6 +324,30 @@ pub fn resolve_worker_budget(c: &HostConstraints) -> ResourceBudget {
                 }
             }
         }
+
+        if profile != WorkloadProfile::IoHeavy
+            && let Some(est) = estimate
+        {
+            const WORK_PER_COLD_WORKER_MS: f64 = 200.0;
+            let work_ms = if est.has_measured_history {
+                est.total_estimated_ms + (est.file_count as f64) * 4.0
+            } else {
+                est.total_estimated_ms
+            };
+            let mut work_cap = (work_ms / WORK_PER_COLD_WORKER_MS).ceil().max(1.0) as usize;
+            if !est.has_measured_history {
+                if est.file_count >= 16 {
+                    work_cap = work_cap.max(4);
+                } else if est.file_count >= 4 {
+                    work_cap = work_cap.max(2);
+                }
+            }
+            if work_cap < best {
+                best = work_cap.max(1);
+                reason = "small_suite_budget".to_owned();
+            }
+        }
+
         (best, reason)
     };
 
