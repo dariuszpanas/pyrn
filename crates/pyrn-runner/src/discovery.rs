@@ -1152,6 +1152,26 @@ pub fn apply_pytest_cli_overrides(
     (eff.config, eff.doctest_modules)
 }
 
+/// Build the effective `extra_pytest_args` forwarded to Python workers, propagating config-derived
+/// `--doctest-modules` (e.g. from `addopts` in `pyproject.toml`, `pytest.toml`, `pytest.ini`,
+/// `tox.ini`, `setup.cfg`, or `-c <file>`) so workers collect and execute doctests consistently
+/// with Rust discovery even when worker boot clears raw `addopts`.
+#[must_use]
+pub fn effective_worker_pytest_args(
+    project_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+) -> Vec<String> {
+    let (_eff_cfg, doctest_modules) =
+        apply_pytest_cli_overrides(project_root, base, config_file, extra_pytest_args);
+    let mut out = extra_pytest_args.to_vec();
+    if doctest_modules && !out.iter().any(|arg| arg == "--doctest-modules") {
+        out.push("--doctest-modules".to_owned());
+    }
+    out
+}
+
 /// Extract `-c`/`--config-file`, `-o`/`--override-ini`, and post-`--` passthrough pytest args
 /// from a `pyrn run` CLI argument vector so callers using `discover_test_files_with_targets`
 /// automatically stay in sync with pytest config/flag overrides.
@@ -2283,32 +2303,13 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
     for entry in WalkDir::new(&root_canon)
         .max_depth(7)
         .into_iter()
-        .filter_entry(|e| {
-            if should_skip_walk_dir(&root_canon, e) {
-                return false;
-            }
-            if e.depth() > 0
-                && e.file_type().is_dir()
-                && gitignore
-                    .as_ref()
-                    .is_some_and(|gi| gi.is_ignored(e.path(), true))
-            {
-                return false;
-            }
-            true
-        })
+        .filter_entry(|e| !should_skip_walk_dir(&root_canon, e))
         .flatten()
     {
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
-        if gitignore
-            .as_ref()
-            .is_some_and(|gi| gi.is_ignored(path, false))
-        {
-            continue;
-        }
         let rel = to_rel_posix(&root_canon, path);
         let is_py = rel.ends_with(".py");
         let is_cfg = rel == "pyproject.toml"
@@ -2340,17 +2341,25 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
 
         let is_conftest = rel == "conftest.py" || rel.ends_with("/conftest.py");
         let is_test_case_file = is_py && !is_conftest && config.matches_test_filename(&rel);
+        let is_gitignored = gitignore
+            .as_ref()
+            .is_some_and(|gi| gi.is_ignored(path, false));
 
         if is_test_case_file {
-            test_files.insert(
-                rel,
-                FileContentSig {
-                    mtime_ns,
-                    size,
-                    content_hash,
-                },
-            );
+            if !is_gitignored {
+                test_files.insert(
+                    rel,
+                    FileContentSig {
+                        mtime_ns,
+                        size,
+                        content_hash,
+                    },
+                );
+            }
         } else {
+            // Keep runtime Python modules (including gitignored generated modules imported by
+            // tracked tests), conftest files, and configs in `core_epoch` so warm daemon pools
+            // recycle instead of serving stale `sys.modules` code.
             core_entries.push((rel, content_hash));
         }
     }

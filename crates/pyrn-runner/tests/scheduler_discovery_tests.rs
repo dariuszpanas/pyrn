@@ -5,7 +5,8 @@ use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::{InMemoryTree, TreeSource};
 use pyrn_runner::discovery::{
     DiscoveredFile, DiscoveryOptions, discover_test_files, discover_test_files_with_options,
-    has_strict_module_hook, parse_pyrn_run_cli_discovery_args, scan_repo_fingerprint,
+    effective_worker_pytest_args, has_strict_module_hook, parse_pyrn_run_cli_discovery_args,
+    scan_repo_fingerprint,
 };
 use pyrn_runner::protocol::ResourceLane;
 use pyrn_runner::resources::{
@@ -1024,4 +1025,127 @@ fn parse_pyrn_run_cli_discovery_args_extracts_c_o_and_passthrough_safely() {
             "python_functions=check_*".to_owned(),
         ]
     );
+}
+
+#[test]
+fn daemon_fingerprint_tracks_gitignored_runtime_modules_while_discovery_excludes_ignored_tests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "src/generated/\ntests/ignored_scratch/\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src/generated")).unwrap();
+    fs::create_dir_all(root.join("tests/ignored_scratch")).unwrap();
+
+    fs::write(root.join("src/generated/__init__.py"), "").unwrap();
+    fs::write(root.join("src/generated/runtime_mod.py"), "VALUE = 1\n").unwrap();
+    fs::write(
+        root.join("tests/test_app.py"),
+        "from src.generated.runtime_mod import VALUE\n\ndef test_val():\n    assert VALUE == 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/ignored_scratch/test_junk.py"),
+        "def test_junk():\n    assert False\n",
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::default();
+    let discovered = discover_test_files(root, &[], None, &cfg).expect("discover");
+    let disc_rels: Vec<&str> = discovered.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(disc_rels, vec!["tests/test_app.py"]);
+
+    let fp1 = scan_repo_fingerprint(root, &cfg);
+    assert!(fp1.test_files.contains_key("tests/test_app.py"));
+    assert!(
+        !fp1.test_files
+            .contains_key("tests/ignored_scratch/test_junk.py")
+    );
+
+    // Same-size edit to a gitignored generated runtime module MUST change `core_epoch` so
+    // warm daemon workers recycle instead of serving stale `sys.modules` code.
+    fs::write(root.join("src/generated/runtime_mod.py"), "VALUE = 2\n").unwrap();
+    let fp2 = scan_repo_fingerprint(root, &cfg);
+    assert_ne!(
+        fp1.core_epoch, fp2.core_epoch,
+        "editing a gitignored runtime module must invalidate daemon core_epoch"
+    );
+}
+
+#[tokio::test]
+async fn config_addopts_doctest_modules_executes_and_reports_doctests_end_to_end() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tempfile::tempdir().expect("cache_dir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = \"--doctest-modules\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/calc.py"),
+        "def add(a, b):\n    \"\"\"\n    >>> add(2, 3)\n    5\n    \"\"\"\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_dummy.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    let pyrn_cfg = PyrnConfig::load_from_dir(root);
+    let worker_args = effective_worker_pytest_args(root, &pyrn_cfg, None, &[]);
+    assert!(
+        worker_args.iter().any(|a| a == "--doctest-modules"),
+        "config addopts --doctest-modules must propagate to workers: {worker_args:?}"
+    );
+    // Explicit `-o addopts=` clears config addopts and must not force `--doctest-modules`.
+    let cleared = effective_worker_pytest_args(
+        root,
+        &pyrn_cfg,
+        None,
+        &["-o".to_owned(), "addopts=".to_owned()],
+    );
+    assert!(
+        !cleared.iter().any(|a| a == "--doctest-modules"),
+        "explicit -o addopts= must suppress config-derived --doctest-modules: {cleared:?}"
+    );
+
+    // Passing doctest + passing pytest test: both execute with empty CLI `extra_pytest_args`.
+    let cfg = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py,
+        workers: Some(1),
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        ..RunConfig::default()
+    };
+    let pass_report = execute_cold_run(&cfg).await.expect("pass cold run");
+    assert_eq!(pass_report.exit_code, 0, "expected exit 0: {pass_report:?}");
+    assert_eq!(
+        pass_report.passed, 2,
+        "expected 1 doctest + 1 unit test passed: {pass_report:?}"
+    );
+    assert_eq!(pass_report.failed, 0);
+
+    // Failing doctest in `src/calc.py` must be executed and fail (not silently pass 0 doctests!).
+    fs::write(
+        root.join("src/calc.py"),
+        "def add(a, b):\n    \"\"\"\n    >>> add(2, 2)\n    999\n    \"\"\"\n    return a + b\n",
+    )
+    .unwrap();
+    let fail_report = execute_cold_run(&cfg).await.expect("fail cold run");
+    assert_eq!(
+        fail_report.exit_code, 1,
+        "failing doctest under config addopts='--doctest-modules' must fail: {fail_report:?}"
+    );
+    assert_eq!(fail_report.passed, 1);
+    assert_eq!(fail_report.failed, 1);
 }
