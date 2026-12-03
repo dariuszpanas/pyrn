@@ -288,15 +288,15 @@ struct RunArgs {
     #[arg(long)]
     trace_in: Option<PathBuf>,
 
-    /// Write collected dynamic trace JSON to this path.
+    /// Write collected dynamic trace JSON to this path (implies `--trace`).
     #[arg(long)]
     trace_out: Option<PathBuf>,
 
-    /// Dynamic tracing granularity (`file` or `symbol`).
+    /// Dynamic tracing granularity (`file`, `test`, or `symbol`).
     #[arg(long, default_value = "file")]
     trace_granularity: String,
 
-    /// Enable per-symbol tracing when `--trace` is active.
+    /// Enable per-symbol tracing when `--trace` is active (implied by `--trace-granularity symbol`).
     #[arg(long)]
     trace_symbols: bool,
 
@@ -694,6 +694,14 @@ fn validate_capture_method(raw: &str) -> Result<String> {
     }
 }
 
+fn validate_trace_granularity(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "file" | "test" | "symbol" => Ok(norm),
+        _ => bail!("invalid --trace-granularity '{raw}' (expected 'file', 'test', or 'symbol')"),
+    }
+}
+
 fn extra_pytest_args_disables_capture(extra: &[String]) -> bool {
     let mut iter = extra.iter();
     while let Some(arg) = iter.next() {
@@ -773,6 +781,15 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         Some(raw) => Some(validate_capture_method(raw)?),
         None => None,
     };
+    let trace_granularity = validate_trace_granularity(&args.trace_granularity)?;
+    let trace_enabled = args.trace || args.trace_out.is_some();
+    let trace_symbols = args.trace_symbols || trace_granularity == "symbol";
+    let changed_files: Vec<String> = args
+        .changed
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let targets = args.targets;
     let mut extra_pytest_args = Vec::new();
     for item in args.override_ini {
@@ -800,7 +817,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         || capture_method.as_deref() == Some("no")
         || extra_pytest_args_disables_capture(&extra_pytest_args);
     let passthrough_stdout = capture_disabled && !args.json && !args.ndjson;
-    let tia_enabled = args.tia || args.base.is_some() || !args.changed.is_empty();
+    let tia_enabled = args.tia || args.base.is_some() || !changed_files.is_empty();
     let (
         cov_sysmon,
         cov_branch,
@@ -916,9 +933,9 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             live_progress: !passthrough_stdout
                 && detect_live_progress_enabled(plain, args.json, args.ndjson),
             passthrough_stdout,
-            trace: args.trace,
-            trace_granularity: args.trace_granularity,
-            trace_symbols: args.trace_symbols,
+            trace: trace_enabled,
+            trace_granularity,
+            trace_symbols,
             cov_sysmon,
             cov_branch,
             cov_append,
@@ -940,7 +957,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         cache: args.cache,
         allow_partial_cov: args.allow_partial_cov,
         base_ref: args.base,
-        changed_files: args.changed,
+        changed_files,
         trace_in: args.trace_in,
         trace_out: args.trace_out,
         commit_sha: args.commit_sha,
@@ -1065,9 +1082,15 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         None => None,
     };
 
-    let explicit_changed: Option<Vec<ChangedFileSpec>> = if !args.changed.is_empty() {
+    let changed_files: Vec<String> = args
+        .changed
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let explicit_changed: Option<Vec<ChangedFileSpec>> = if !changed_files.is_empty() {
         Some(
-            args.changed
+            changed_files
                 .iter()
                 .map(|p| ChangedFileSpec::all(p.as_str()))
                 .collect(),
