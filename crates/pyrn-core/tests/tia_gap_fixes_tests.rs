@@ -2718,7 +2718,36 @@ fn setup_cfg_section_rename_case_change_triggers_global_invalidation() {
         "uppercase [FLAKE8] must not be treated as lowercase linter section [flake8]"
     );
 
-    // 3. Editing exact lowercase `[flake8]` still stays 0-impact.
+    // 3. Whitespace inside section brackets (`[options]` -> `[ options ]`) changes the raw
+    //    ConfigParser section name and MUST trigger global invalidation (`FullVerified`).
+    let mut edit_ws = base.clone();
+    edit_ws.insert(
+        "setup.cfg",
+        b"[ options ]\nzip_safe = False\n[flake8]\nmax-line-length = 100\n".to_vec(),
+    );
+    let plan_ws = plan_python_tests(Some(&base), &edit_ws, None, &PlanOptions::default());
+    assert_eq!(
+        plan_ws.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "whitespace inside section header [options] -> [ options ] must trigger FullVerified"
+    );
+    assert_eq!(plan_ws.selected_files, vec!["tests/test_a.py".to_owned()]);
+
+    // 4. Whitespace inside linter section header (`[ flake8 ]`) fails closed (`FullVerified`).
+    let mut edit_ws_linter = base.clone();
+    edit_ws_linter.insert(
+        "setup.cfg",
+        b"[options]\nzip_safe = False\n[ flake8 ]\nmax-line-length = 120\n".to_vec(),
+    );
+    let plan_ws_linter =
+        plan_python_tests(Some(&base), &edit_ws_linter, None, &PlanOptions::default());
+    assert_eq!(
+        plan_ws_linter.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "whitespace inside linter section header [ flake8 ] must not match [flake8]"
+    );
+
+    // 5. Editing exact lowercase `[flake8]` still stays 0-impact.
     let mut edit_flake = base.clone();
     edit_flake.insert(
         "setup.cfg",
@@ -2730,4 +2759,138 @@ fn setup_cfg_section_rename_case_change_triggers_global_invalidation() {
         ConfidenceTier::StrictImpacted
     );
     assert!(plan_flake.selected_files.is_empty());
+}
+
+#[test]
+fn type_checking_only_target_fails_closed_when_dynamic_importer_reaches_tests() {
+    // 1. Direct dynamic importer in test file: `plugin_a` imported under verified `if TYPE_CHECKING:`
+    //    AND loaded at runtime via `importlib.import_module(f"plugin_{'a'}")`.
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"tc-dyn\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("plugin_a.py", b"VALUE = 1\n".to_vec());
+    base.insert(
+        "tests/test_dyn.py",
+        br#"
+from typing import TYPE_CHECKING
+import importlib
+
+if TYPE_CHECKING:
+    import plugin_a
+
+def test_load():
+    mod = importlib.import_module(f"plugin_{'a'}")
+    assert mod.VALUE == 1
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_plain.py",
+        b"def test_ok(): assert True\n".to_vec(),
+    );
+
+    let mut edit = base.clone();
+    edit.insert("plugin_a.py", b"VALUE = 2\n".to_vec());
+
+    // Under `unknown_path_policy=full`: MUST NOT exempt `plugin_a.py` -> fails closed (`FullVerified`)!
+    let plan_full = plan_python_tests(Some(&base), &edit, None, &PlanOptions::default());
+    assert_eq!(
+        plan_full.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "editing TYPE_CHECKING-imported module with test-reachable dynamic importer must fail closed"
+    );
+    assert!(
+        plan_full
+            .selected_files
+            .contains(&"tests/test_dyn.py".to_owned()),
+        "FullVerified fallback must include tests/test_dyn.py, got {:?}",
+        plan_full.selected_files
+    );
+
+    // Under `unknown_path_policy=mapped_only`: still selects `tests/test_dyn.py` (not `test_plain.py`).
+    let mut base_mo = base.clone();
+    base_mo.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    let mut edit_mo = base_mo.clone();
+    edit_mo.insert("plugin_a.py", b"VALUE = 2\n".to_vec());
+    let plan_mo = plan_python_tests(Some(&base_mo), &edit_mo, None, &PlanOptions::default());
+    assert_eq!(
+        plan_mo.selected_files,
+        vec!["tests/test_dyn.py".to_owned()],
+        "mapped_only must still select dynamic-import test when TYPE_CHECKING target changes"
+    );
+
+    // 2. Transitive dynamic importer in source module imported by a separate test file:
+    let mut trans_base = InMemoryTree::default();
+    trans_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"tc-trans\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    trans_base.insert("plugin_a.py", b"VALUE = 1\n".to_vec());
+    trans_base.insert(
+        "loader.py",
+        b"import importlib\ndef load(name):\n    return importlib.import_module(name)\n".to_vec(),
+    );
+    trans_base.insert(
+        "tests/test_typed.py",
+        b"from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import plugin_a\ndef test_t(): assert True\n".to_vec(),
+    );
+    trans_base.insert(
+        "tests/test_loader.py",
+        b"from loader import load\ndef test_l():\n    assert load('plugin_' + 'a').VALUE == 1\n"
+            .to_vec(),
+    );
+    let mut trans_edit = trans_base.clone();
+    trans_edit.insert("plugin_a.py", b"VALUE = 99\n".to_vec());
+    let plan_trans = plan_python_tests(
+        Some(&trans_base),
+        &trans_edit,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_trans.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "transitive test-reachable dynamic importer must prevent TYPE_CHECKING exemption"
+    );
+
+    // 3. Unreachable non-test script calling `importlib.import_module(name)` does NOT block
+    //    `TYPE_CHECKING`-only exemption when no test can reach that script!
+    let mut safe_base = InMemoryTree::default();
+    safe_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"tc-safe\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    safe_base.insert("types_only.py", b"class UserProto:\n    id: int\n".to_vec());
+    safe_base.insert(
+        "scripts/cli_tool.py",
+        b"import importlib\ndef run(name):\n    return importlib.import_module(name)\n".to_vec(),
+    );
+    safe_base.insert(
+        "tests/test_typed.py",
+        b"from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from types_only import UserProto\ndef test_t(): assert True\n".to_vec(),
+    );
+    let mut safe_edit = safe_base.clone();
+    safe_edit.insert(
+        "types_only.py",
+        b"class UserProto:\n    id: int\n    email: str\n".to_vec(),
+    );
+    let plan_safe = plan_python_tests(Some(&safe_base), &safe_edit, None, &PlanOptions::default());
+    assert_eq!(
+        plan_safe.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "unreachable script dynamic importer must not cause false FullVerified: {:?}",
+        plan_safe.impact.full_fallback_reasons
+    );
+    assert!(
+        plan_safe.selected_files.is_empty(),
+        "TYPE_CHECKING-only module edit with no test-reachable dynamic importers stays 0-impact"
+    );
 }

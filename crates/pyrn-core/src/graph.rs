@@ -1651,6 +1651,7 @@ impl DependencyGraph {
         }
 
         let mut impacted_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut cached_dyn_importer_tests: Option<BTreeSet<String>> = None;
 
         for (changed, changed_syms) in &semantic_specs {
             if !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
@@ -1757,32 +1758,13 @@ impl DependencyGraph {
                         } else if is_deleted_py {
                             // Even under `MappedOnly`, conservatively select tests reachable
                             // from files performing unresolvable dynamic imports.
-                            let mut seen_dyn: BTreeSet<String> = BTreeSet::new();
-                            let mut q_dyn: VecDeque<String> = VecDeque::new();
-                            for (importer, parsed) in &self.py_files {
-                                if (parsed.uses_unresolvable_dynamic_import
-                                    || parsed.uses_dynamic_file_exec
-                                    || parsed.parse_fallback)
-                                    && seen_dyn.insert(importer.clone())
-                                {
-                                    q_dyn.push_back(importer.clone());
-                                }
-                            }
-                            while let Some(curr_ref) = q_dyn.pop_front() {
-                                if self.tests_by_file.contains_key(&curr_ref) {
-                                    impacted_map.entry(curr_ref.clone()).or_default().insert(
-                                        format!("deleted_dynamic_import_suspect:{changed}"),
-                                    );
-                                }
-                                if let Some(deps) = self.reverse_deps.get(&curr_ref) {
-                                    for d in deps {
-                                        if !self.is_non_transitive_asset_edge(d, &curr_ref)
-                                            && seen_dyn.insert(d.clone())
-                                        {
-                                            q_dyn.push_back(d.clone());
-                                        }
-                                    }
-                                }
+                            let dyn_tests = cached_dyn_importer_tests
+                                .get_or_insert_with(|| self.unresolved_dynamic_importer_tests());
+                            for tf in dyn_tests.iter() {
+                                impacted_map
+                                    .entry(tf.clone())
+                                    .or_default()
+                                    .insert(format!("deleted_dynamic_import_suspect:{changed}"));
                             }
                         }
                     }
@@ -2122,19 +2104,36 @@ impl DependencyGraph {
             }
 
             // Fail closed on unmapped files (unless a known non-impacting file, a non-global
-            // linter config edit, a `TYPE_CHECKING`-only module, or THIS file itself pruned at
-            // least one test-reachable symbol edge!)
+            // linter config edit, a `TYPE_CHECKING`-only module with no test-reachable
+            // unresolved dynamic importers, or THIS file itself pruned at least one
+            // test-reachable symbol edge!)
             if !matched_any {
                 let is_known_py = self.py_files.contains_key(changed);
+                let is_tc_only = self.type_checking_only_files.contains(changed);
+                let has_dyn_tests = is_known_py
+                    && !cached_dyn_importer_tests
+                        .get_or_insert_with(|| self.unresolved_dynamic_importer_tests())
+                        .is_empty();
                 let is_safe = is_known_unreferenced_safe_file(changed)
                     || matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
                     || (is_known_py && file_symbol_pruned > 0)
-                    || self.type_checking_only_files.contains(changed);
-                if !is_safe && self.config.unknown_path_policy == UnknownPathPolicy::Full {
-                    effective_tier = ConfidenceTier::FullVerified;
-                    full_fallback_reasons.push(format!(
-                        "unmapped file under fail-closed unknown_path_policy=full: {changed}"
-                    ));
+                    || (is_tc_only && !has_dyn_tests);
+                if !is_safe {
+                    if self.config.unknown_path_policy == UnknownPathPolicy::Full {
+                        effective_tier = ConfidenceTier::FullVerified;
+                        full_fallback_reasons.push(format!(
+                            "unmapped file under fail-closed unknown_path_policy=full: {changed}"
+                        ));
+                    } else if has_dyn_tests
+                        && let Some(dyn_tests) = cached_dyn_importer_tests.as_ref()
+                    {
+                        for tf in dyn_tests {
+                            impacted_map
+                                .entry(tf.clone())
+                                .or_default()
+                                .insert(format!("dynamic_import_suspect:{changed}"));
+                        }
+                    }
                 }
             }
         }
@@ -2420,6 +2419,37 @@ impl DependencyGraph {
             .map(|p| p.parse_fallback || p.uses_dynamic_file_exec)
             .unwrap_or(true);
         !dep_can_exec_assets
+    }
+
+    /// Return all test files reachable (directly or transitively via non-asset reverse edges)
+    /// from Python files performing unresolvable dynamic imports, dynamic file execution, or
+    /// parse fallbacks.
+    fn unresolved_dynamic_importer_tests(&self) -> BTreeSet<String> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut q: VecDeque<String> = VecDeque::new();
+        for (importer, parsed) in &self.py_files {
+            if (parsed.uses_unresolvable_dynamic_import
+                || parsed.uses_dynamic_file_exec
+                || parsed.parse_fallback)
+                && seen.insert(importer.clone())
+            {
+                q.push_back(importer.clone());
+            }
+        }
+        let mut tests: BTreeSet<String> = BTreeSet::new();
+        while let Some(curr) = q.pop_front() {
+            if self.tests_by_file.contains_key(&curr) {
+                tests.insert(curr.clone());
+            }
+            if let Some(deps) = self.reverse_deps.get(&curr) {
+                for d in deps {
+                    if !self.is_non_transitive_asset_edge(d, &curr) && seen.insert(d.clone()) {
+                        q.push_back(d.clone());
+                    }
+                }
+            }
+        }
+        tests
     }
 
     /// Return `true` iff `start` is itself a test file or can reach at least one test file via

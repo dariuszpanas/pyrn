@@ -933,8 +933,13 @@ fn parse_all_ini_sections(text: &str) -> Option<BTreeMap<String, BTreeMap<String
             .count();
         let line_ws = &line[..ws_len];
         if ws_len == 0 && trimmed.starts_with('[') && trimmed.ends_with(']') {
-            // Preserve exact section-name case matching Python's `ConfigParser` (`[options]` != `[OPTIONS]`).
-            let sec_name = trimmed[1..trimmed.len() - 1].trim().to_string();
+            // Preserve exact raw section text between `[` and `]` (both case and internal
+            // whitespace), matching Python's `ConfigParser` (`[options]` != `[OPTIONS]` != `[ options ]`).
+            let raw_sec = &trimmed[1..trimmed.len() - 1];
+            if raw_sec.is_empty() || raw_sec.contains(']') {
+                return None;
+            }
+            let sec_name = raw_sec.to_string();
             sections.entry(sec_name.clone()).or_default();
             cur_section = Some(sec_name);
             active_key = None;
