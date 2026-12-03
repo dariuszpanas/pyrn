@@ -1632,6 +1632,7 @@ impl DependencyGraph {
             } else {
                 let eff_syms = match &spec.symbols {
                     ChangedSymbols::Deleted => ChangedSymbols::Deleted,
+                    ChangedSymbols::NonGlobalAssetOnly => ChangedSymbols::NonGlobalAssetOnly,
                     _ if use_symbol_tia => spec.symbols.clone(),
                     _ => ChangedSymbols::All,
                 };
@@ -1651,7 +1652,9 @@ impl DependencyGraph {
         let mut impacted_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for (changed, changed_syms) in &semantic_specs {
-            if self.global_trigger_files.contains(changed) {
+            if !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
+                && self.global_trigger_files.contains(changed)
+            {
                 effective_tier = ConfidenceTier::FullVerified;
                 full_fallback_reasons.push(format!("global trigger modified: {changed}"));
                 continue;
@@ -2071,11 +2074,13 @@ impl DependencyGraph {
                 }
             }
 
-            // Fail closed on unmapped files (unless a known non-impacting file, a `TYPE_CHECKING`-
-            // only module, or THIS file itself pruned at least one test-reachable symbol edge!)
+            // Fail closed on unmapped files (unless a known non-impacting file, a non-global
+            // linter config edit, a `TYPE_CHECKING`-only module, or THIS file itself pruned at
+            // least one test-reachable symbol edge!)
             if !matched_any {
                 let is_known_py = self.py_files.contains_key(changed);
                 let is_safe = is_known_unreferenced_safe_file(changed)
+                    || matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
                     || (is_known_py && file_symbol_pruned > 0)
                     || self.type_checking_only_files.contains(changed);
                 if !is_safe && self.config.unknown_path_policy == UnknownPathPolicy::Full {
