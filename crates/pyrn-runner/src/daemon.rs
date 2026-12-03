@@ -100,8 +100,8 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
     let worker_token = generate_auth_token();
 
     let conftest_seed_dir = {
-        let t = cfg.project_root.join("tests");
-        t.join("conftest.py").is_file().then_some(t)
+        let conftest = cfg.project_root.join("tests").join("conftest.py");
+        conftest.is_file().then_some(conftest)
     };
     let config_file = cfg
         .config_file

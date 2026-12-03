@@ -174,50 +174,62 @@ fn find_conftest_seed_dir_strictly_scopes_to_targeted_lca() {
     // Empty slice -> None.
     assert_eq!(find_conftest_seed_dir(root, &[]), None);
 
-    // Targeting unrelated `other_tests/test_o.py` MUST NOT seed `tests/` — it returns
-    // `other_tests` itself so pytest does not fall back to `testpaths` and load `tests/conftest.py`!
+    // Targeting unrelated `other_tests/test_o.py` MUST NOT seed `tests/` — it returns the
+    // concrete file `other_tests/test_o.py` so pytest neither falls back to `testpaths` nor
+    // globs child `other_tests/test*/conftest.py` directories!
     let other_only = vec![make_discovered(root, "other_tests/test_o.py")];
     assert_eq!(
         find_conftest_seed_dir(root, &other_only),
-        Some(root.join("other_tests"))
+        Some(root.join("other_tests").join("test_o.py"))
     );
 
-    // Targeting a single nested subtree seeds that subtree's conftest.
+    // Targeting a single nested subtree seeds that subtree's `conftest.py` file (NOT the dir,
+    // preventing pytest from globbing `tests/unit/test_unrelated/conftest.py`).
     let unit_only = vec![make_discovered(root, "tests/unit/test_u.py")];
     assert_eq!(
         find_conftest_seed_dir(root, &unit_only),
-        Some(root.join("tests").join("unit"))
+        Some(root.join("tests").join("unit").join("conftest.py"))
     );
 
-    // Targeting sibling subtrees under `tests/` seeds `tests/` (NOT `tests/unit/`).
+    // Targeting sibling subtrees under `tests/` seeds `tests/conftest.py` (NOT `tests/` dir).
     let both_sub = vec![
         make_discovered(root, "tests/unit/test_u.py"),
         make_discovered(root, "tests/integration/test_i.py"),
     ];
     assert_eq!(
         find_conftest_seed_dir(root, &both_sub),
-        Some(root.join("tests"))
+        Some(root.join("tests").join("conftest.py"))
     );
 
-    // Targeting both `tests/` and `other_tests/` without root conftest -> `root` (NOT `tests/`).
+    // Targeting both `tests/` and `other_tests/` without root conftest -> `other_tests/test_o.py`
+    // (a conftest-free file anchor, NOT `tests/` and NOT a directory that globs `tests/`).
     let cross_root = vec![
         make_discovered(root, "tests/unit/test_u.py"),
         make_discovered(root, "other_tests/test_o.py"),
     ];
     assert_eq!(
         find_conftest_seed_dir(root, &cross_root),
-        Some(root.to_path_buf())
+        Some(root.join("other_tests").join("test_o.py"))
     );
 
-    // Once root `conftest.py` exists, cross-root and other_tests targets seed `root`.
+    // When every targeted file has its own leaf conftest and no root conftest exists, anchor on
+    // a root config file (`pyproject.toml`) rather than a directory or a sibling's leaf conftest.
+    write_file(root, "pyproject.toml", "[tool.pytest.ini_options]\n");
+    write_file(root, "other_tests/conftest.py", "O = 1\n");
+    assert_eq!(
+        find_conftest_seed_dir(root, &cross_root),
+        Some(root.join("pyproject.toml"))
+    );
+
+    // Once root `conftest.py` exists, cross-root targets seed `root/conftest.py` (file anchor).
     write_file(root, "conftest.py", "ROOT = 1\n");
     assert_eq!(
         find_conftest_seed_dir(root, &cross_root),
-        Some(root.to_path_buf())
+        Some(root.join("conftest.py"))
     );
     assert_eq!(
         find_conftest_seed_dir(root, &other_only),
-        Some(root.to_path_buf())
+        Some(root.join("other_tests").join("conftest.py"))
     );
 }
 
@@ -577,6 +589,110 @@ async fn targeting_unrelated_directory_does_not_load_broken_tests_conftest() {
     .expect("targeting other_tests should succeed cleanly");
     assert_eq!(rep.exit_code, 0, "unexpected failures: {:?}", rep.results);
     assert_eq!(rep.passed, 1);
+}
+
+#[tokio::test]
+async fn targeting_nested_test_does_not_preload_unrelated_child_test_conftest() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("child_conftest_isolation");
+    let cache = tmp.path().join("cache");
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo,
+        "tests/conftest.py",
+        concat!(
+            "import pytest\n",
+            "@pytest.fixture\n",
+            "def root_val():\n",
+            "    return 'root_ok'\n",
+        ),
+    );
+    write_file(
+        &repo,
+        "tests/unit/conftest.py",
+        concat!(
+            "import pytest\n",
+            "@pytest.fixture\n",
+            "def unit_val():\n",
+            "    return 'unit_ok'\n",
+        ),
+    );
+    write_file(
+        &repo,
+        "tests/unit/test_good.py",
+        concat!(
+            "def test_good_uses_ancestor_conftests(root_val, unit_val):\n",
+            "    assert (root_val, unit_val) == ('root_ok', 'unit_ok')\n",
+        ),
+    );
+    // Unrelated child `test*` subdirectory with a broken conftest — passing the directory
+    // `tests/unit/` to pytest `_prepareconfig` would glob and import this!
+    write_file(
+        &repo,
+        "tests/unit/test_unrelated/conftest.py",
+        "raise RuntimeError('unrelated child conftest must NOT be preloaded!')\n",
+    );
+    write_file(
+        &repo,
+        "tests/unit/test_unrelated/test_skip.py",
+        "def test_never_selected(): assert False\n",
+    );
+    // Also verify a conftest-free directory (`other_tests/`) does not descend into child `test*`.
+    write_file(
+        &repo,
+        "other_tests/test_other.py",
+        "def test_other_isolated(): assert True\n",
+    );
+    write_file(
+        &repo,
+        "other_tests/test_child_broken/conftest.py",
+        "raise RuntimeError('other_tests child conftest must NOT be preloaded!')\n",
+    );
+
+    let rep_unit = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/unit/test_good.py".to_owned()],
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect(
+        "targeting tests/unit/test_good.py must not load tests/unit/test_unrelated/conftest.py",
+    );
+    assert_eq!(
+        rep_unit.exit_code, 0,
+        "unexpected unit failures: {:?}",
+        rep_unit.results
+    );
+    assert_eq!(rep_unit.passed, 1);
+
+    let rep_other = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["other_tests/test_other.py".to_owned()],
+        workers: Some(1),
+        cache_dir: Some(cache),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("targeting other_tests/test_other.py must not load other_tests/test_child_broken/conftest.py");
+    assert_eq!(
+        rep_other.exit_code, 0,
+        "unexpected other_tests failures: {:?}",
+        rep_other.results
+    );
+    assert_eq!(rep_other.passed, 1);
 }
 
 #[tokio::test]
