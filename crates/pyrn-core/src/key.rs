@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::graph::{CacheSafety, DependencyGraph, SymbolFilter};
+use crate::graph::{CacheSafety, DependencyGraph, SymbolFilter, edge_is_only_repo_asset};
 use crate::receipt::ConfidenceTier;
 use crate::tree::{DOMAIN_COLLECTION_KEY, DOMAIN_TEST_KEY};
 
@@ -66,7 +66,7 @@ impl DependencyGraph {
 
         // Compute transitive closures per test file once in parallel
         let test_files: Vec<String> = self.tests_by_file.keys().cloned().collect();
-        let closures: BTreeMap<String, (usize, bool, bool, String)> = test_files
+        let closures: BTreeMap<String, (usize, bool, bool, String, Option<String>)> = test_files
             .par_iter()
             .map(|tf| {
                 let uses_raw = force_raw_hashes
@@ -77,7 +77,9 @@ impl DependencyGraph {
                         .unwrap_or(true);
                 let use_sym = symbol_aware && !uses_raw;
                 let closure = self.transitive_deps_detailed(tf, use_sym);
+                let direct_edges = self.forward_deps.get(tf);
 
+                let mut missing_dep: Option<String> = None;
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"pyrn.closure.v1\0");
                 hasher.update(if uses_raw {
@@ -91,13 +93,21 @@ impl DependencyGraph {
                 for (dep, sym_filter) in &closure {
                     hasher.update(dep.as_bytes());
                     hasher.update(b"=");
-                    if uses_raw {
-                        let d = self
-                            .raw_hashes
-                            .get(dep)
-                            .map(String::as_str)
-                            .unwrap_or("MISSING");
-                        hasher.update(d.as_bytes());
+                    let is_direct_raw_asset = direct_edges
+                        .and_then(|m| m.get(dep))
+                        .is_some_and(edge_is_only_repo_asset);
+                    if uses_raw || is_direct_raw_asset {
+                        match self.raw_hashes.get(dep) {
+                            Some(d) => {
+                                hasher.update(d.as_bytes());
+                            }
+                            None => {
+                                if missing_dep.is_none() {
+                                    missing_dep = Some(dep.clone());
+                                }
+                                hasher.update(b"MISSING");
+                            }
+                        }
                     } else if let Some(parsed) = self.py_files.get(dep) {
                         if parsed.parse_fallback {
                             hasher.update(parsed.raw_hash.as_bytes());
@@ -124,30 +134,55 @@ impl DependencyGraph {
                             hasher.update(parsed.ast_hash.as_bytes());
                         }
                     } else {
-                        let d = self
-                            .raw_hashes
-                            .get(dep)
-                            .map(String::as_str)
-                            .unwrap_or("MISSING");
-                        hasher.update(d.as_bytes());
+                        match self.raw_hashes.get(dep) {
+                            Some(d) => {
+                                hasher.update(d.as_bytes());
+                            }
+                            None => {
+                                if missing_dep.is_none() {
+                                    missing_dep = Some(dep.clone());
+                                }
+                                hasher.update(b"MISSING");
+                            }
+                        }
                     }
                     hasher.update(b"\n");
                 }
                 let closure_digest = hasher.finalize().to_hex().to_string();
                 (
                     tf.clone(),
-                    (closure.len(), uses_raw, use_sym, closure_digest),
+                    (
+                        closure.len(),
+                        uses_raw,
+                        use_sym,
+                        closure_digest,
+                        missing_dep,
+                    ),
                 )
             })
             .collect();
 
         let mut records = Vec::with_capacity(self.tests.len());
         for (idx, t) in self.tests.iter().enumerate() {
-            let safety = self.test_safety[idx].clone();
-            let (closure_len, uses_raw, use_sym, closure_digest) = closures
+            let mut safety = self.test_safety[idx].clone();
+            let (closure_len, uses_raw, use_sym, closure_digest, missing_dep) = closures
                 .get(&t.file_path)
-                .map(|(c, r, s, d)| (*c, *r, *s, d.as_str()))
-                .unwrap_or((0, true, false, "EMPTY"));
+                .map(|(c, r, s, d, m)| (*c, *r, *s, d.as_str(), m.as_deref()))
+                .unwrap_or((0, true, false, "EMPTY", None));
+            if let Some(dep) = missing_dep {
+                let tag = format!("unindexed_closure_dep:{dep}");
+                match &mut safety {
+                    CacheSafety::TaintedAlwaysRun { reasons } => {
+                        if !reasons.contains(&tag) {
+                            reasons.push(tag);
+                            reasons.sort();
+                        }
+                    }
+                    _ => {
+                        safety = CacheSafety::TaintedAlwaysRun { reasons: vec![tag] };
+                    }
+                }
+            }
 
             let mut key_hasher = blake3::Hasher::new();
             key_hasher.update(DOMAIN_TEST_KEY.as_bytes());

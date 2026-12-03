@@ -106,6 +106,15 @@ impl InMemoryTree {
                 Err(_) => continue,
             };
             if should_index_file(&rel) {
+                let is_python = rel.ends_with(".py") || rel.ends_with(".pyi");
+                if !is_python
+                    && entry
+                        .metadata()
+                        .map(|m| m.len() > MAX_INDEXED_ASSET_BYTES)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 candidate_paths.push((rel, path.to_path_buf()));
             }
         }
@@ -196,61 +205,87 @@ pub fn normalize_rel_path(path: &str) -> String {
     s.trim_start_matches("./").to_string()
 }
 
+/// Maximum byte size for non-Python repository assets indexed into `InMemoryTree::load_from_fs`.
+/// Assets larger than this cap are omitted from `raw_hashes` (and any test dynamically reading
+/// them is fail-closed tainted uncacheable so CAS never returns a stale pass).
+pub const MAX_INDEXED_ASSET_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Filter deciding which repository files are indexed into `InMemoryTree::load_from_fs`.
+///
+/// Indexes all non-ignored Python and non-Python repo files (including root-level files such as
+/// `VERSION`, `config.ini`, `schema.sql`, `.env.example`, `alembic.ini`, `CHANGELOG.md`,
+/// `requirements.txt`, `templates/`, flat package data files, and binary test fixtures) while
+/// excluding VCS/cache/venv paths, compiled artifacts, coverage outputs, and OS/editor noise.
 #[must_use]
 pub fn should_index_file(rel: &str) -> bool {
-    if rel.ends_with(".py") || rel.ends_with(".pyi") {
-        return true;
+    if rel.is_empty() {
+        return false;
     }
-    let file_name = rel.rsplit('/').next().unwrap_or(rel);
-    if matches!(
-        file_name,
-        "pyproject.toml"
-            | "uv.lock"
-            | "pytest.ini"
-            | ".pytest.ini"
-            | "tox.ini"
-            | "setup.cfg"
-            | "setup.py"
-            | ".python-version"
-            | "Makefile"
-            | "README.md"
-            | "CONTRIBUTING.md"
-            | "LICENSE"
-            | ".pyrn.toml"
-            | "pyrn.toml"
-            | "zensical.toml"
-            | "mkdocs.yml"
-            | "Dockerfile"
-            | "docker-compose.yml"
-    ) {
-        return true;
-    }
-    if rel.starts_with(".github/")
-        || rel.starts_with("mk/")
-        || rel.starts_with("k8s/")
-        || rel.starts_with("docs/")
-        || rel.starts_with("tests/")
-        || rel.starts_with("testproject/templates/")
-        || rel.starts_with("src/")
-        || rel.starts_with("qualification/")
-    {
-        if rel.ends_with(".png")
-            || rel.ends_with(".jpg")
-            || rel.ends_with(".jpeg")
-            || rel.ends_with(".gif")
-            || rel.ends_with(".ico")
-            || rel.ends_with(".woff")
-            || rel.ends_with(".woff2")
-            || rel.ends_with(".pdf")
-            || rel.ends_with(".sqlite3")
-            || rel.ends_with(".db")
+
+    // Reject files inside VCS, cache, or virtualenv directory segments (defense-in-depth when
+    // `should_index_file` is called outside `WalkBuilder`'s `should_skip_repo_dir` filter).
+    let mut segments = rel.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_some()
+            && matches!(
+                seg,
+                ".git"
+                    | ".venv"
+                    | ".venv-min"
+                    | "venv"
+                    | "node_modules"
+                    | "__pycache__"
+                    | ".pytest_cache"
+                    | ".ruff_cache"
+                    | ".mypy_cache"
+                    | ".tox"
+                    | "htmlcov"
+                    | ".cache"
+                    | ".vault"
+                    | ".idea"
+                    | ".vscode"
+            )
         {
             return false;
         }
+    }
+
+    let file_name = rel.rsplit('/').next().unwrap_or(rel);
+    if file_name.is_empty() {
+        return false;
+    }
+    if rel.ends_with(".py") || rel.ends_with(".pyi") {
         return true;
     }
-    false
+
+    // Skip OS metadata, editor swap/backup files, and transient test/coverage outputs.
+    if matches!(
+        file_name,
+        ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".coverage"
+    ) || file_name.starts_with(".coverage.")
+        || file_name.ends_with('~')
+    {
+        return false;
+    }
+
+    let lower = file_name.to_ascii_lowercase();
+    !(lower.ends_with(".pyc")
+        || lower.ends_with(".pyo")
+        || lower.ends_with(".pyd")
+        || lower.ends_with(".so")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".o")
+        || lower.ends_with(".obj")
+        || lower.ends_with(".a")
+        || lower.ends_with(".lib")
+        || lower.ends_with(".class")
+        || lower.ends_with(".jar")
+        || lower.ends_with(".whl")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".swo")
+        || lower.ends_with(".tmp"))
 }
 
 /// Compute a domain-separated 64-hex BLAKE3 digest.
