@@ -644,7 +644,10 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                     cov_shard_dir.as_deref(),
                 )
                 .await?;
-                pool = surviving;
+                // Reset per-run pytest abort/maxfail state on surviving warm workers before the
+                // next daemon run (empty changed_paths keeps warm modules and caches intact).
+                pool =
+                    broadcast_invalidate_all(surviving, &[], &spawn_spec, &worker_listener).await?;
 
                 if let Some(ref shard_dir) = cov_shard_dir {
                     let target_cov = run_cfg

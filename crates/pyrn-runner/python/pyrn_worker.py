@@ -2635,18 +2635,27 @@ def main() -> int:
             if cmd == "shutdown":
                 break
             if cmd == "invalidate":
-                worker_prior_non_static_files = True
                 inv_paths = msg.get("changed_paths") or []
-                _invalidate_changed_modules(inv_paths, project_root, session)
-                module_safe_cache.clear()
-                runtest_hook_cache.clear()
-                cached_collection_hooks_key = None
+                if inv_paths:
+                    worker_prior_non_static_files = True
+                    _invalidate_changed_modules(inv_paths, project_root, session)
+                    module_safe_cache.clear()
+                    runtest_hook_cache.clear()
+                    cached_collection_hooks_key = None
+                    if any(Path(p).name == "conftest.py" for p in inv_paths):
+                        saved_session_fdefs.clear()
                 session_exited = None
                 session.testsfailed = 0
-                session.shouldstop = False
-                session.shouldfail = False
-                if any(Path(p).name == "conftest.py" for p in inv_paths):
-                    saved_session_fdefs.clear()
+                if hasattr(session, "_shouldstop"):
+                    session._shouldstop = False
+                else:
+                    session.shouldstop = False
+                if hasattr(session, "_shouldfail"):
+                    session._shouldfail = False
+                else:
+                    session.shouldfail = False
+                worker_had_failures = False
+                worker_had_collect_errors = False
                 chan.send({"event": "invalidated", "worker_id": worker_id})
                 continue
             if cmd != "run_unit":
@@ -3083,7 +3092,7 @@ def main() -> int:
                             session.testsfailed = prev_testsfailed + 1
                             cfg_maxfail = getattr(py_config.option, "maxfail", 0) or 0
                             if cfg_maxfail and session.testsfailed >= cfg_maxfail:
-                                session.shouldstop = (
+                                session.shouldfail = (
                                     f"stopping after {session.testsfailed} failures"
                                 )
                         if unit_maxfail is not None and unit_failures >= unit_maxfail:
