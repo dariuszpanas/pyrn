@@ -98,7 +98,7 @@ pub fn diff_trees_with_symbols(
             (Some(b), Some(c)) if is_non_test_config_edit(path, b, c, config) => {
                 specs.push(ChangedFileSpec::with_symbols(
                     path,
-                    crate::parser::ChangedSymbols::None,
+                    crate::parser::ChangedSymbols::NonGlobalAssetOnly,
                 ));
             }
             (Some(_), Some(_)) => {

@@ -235,7 +235,10 @@ pub fn git_changed_specs_against_base(
             )
             && is_non_test_config_edit(&path, &before, &after, config)
         {
-            specs.push(ChangedFileSpec::with_symbols(path, ChangedSymbols::None));
+            specs.push(ChangedFileSpec::with_symbols(
+                path,
+                ChangedSymbols::NonGlobalAssetOnly,
+            ));
             continue;
         }
         specs.push(ChangedFileSpec::all(path));
@@ -298,6 +301,18 @@ pub fn replay_git_history(
                     comment_only.push(f.clone());
                 }
                 specs.push(ChangedFileSpec::with_symbols(f.clone(), syms));
+            } else if (f == "pyproject.toml" || f == "setup.cfg")
+                && !added_files.contains(f)
+                && let (Some(before), Some(after)) = (
+                    git_show_bytes(repo_root, &format!("{sha}^:{git_prefix}{f}")),
+                    git_show_bytes(repo_root, &format!("{sha}:{git_prefix}{f}")),
+                )
+                && is_non_test_config_edit(f, &before, &after, &graph.config.project)
+            {
+                specs.push(ChangedFileSpec::with_symbols(
+                    f.clone(),
+                    ChangedSymbols::NonGlobalAssetOnly,
+                ));
             } else {
                 specs.push(ChangedFileSpec::all(f.clone()));
             }

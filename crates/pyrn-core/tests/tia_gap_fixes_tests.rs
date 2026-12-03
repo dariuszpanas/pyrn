@@ -2018,3 +2018,106 @@ fn combined_unaliased_and_aliased_import_preserves_both_bindings_for_tia_and_cas
         "editing value must invalidate aliased consumer CAS key"
     );
 }
+
+#[test]
+fn linter_only_config_edit_retains_explicit_asset_dependents_without_global_fallback() {
+    let mut base = InMemoryTree::default();
+    let pyproject = "\
+[project]
+name = \"lint-dep\"
+
+[tool.pytest.ini_options]
+testpaths = [\"tests\"]
+
+[tool.ruff]
+line-length = 100
+";
+    let setup_cfg = "\
+[flake8]
+max-line-length = 100
+";
+    base.insert("pyproject.toml", pyproject.as_bytes().to_vec());
+    base.insert("setup.cfg", setup_cfg.as_bytes().to_vec());
+    base.insert(
+        "tests/test_lint_pyproject.py",
+        b"def test_ruff_cfg():\n    assert 'line-length = 100' in open('pyproject.toml').read()\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_lint_setup_cfg.py",
+        b"def test_flake_cfg():\n    assert 'max-line-length' in open('setup.cfg').read()\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_dynamic_cfg.py",
+        b"def test_dyn():\n    assert True\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_u():\n    assert 1 + 1 == 2\n".to_vec(),
+    );
+
+    let trace = DynamicTraceFile {
+        schema_version: 1,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: "pep669".to_owned(),
+        total_wall_ms: 2.0,
+        tests: vec![DynamicTestTrace {
+            nodeid: "tests/test_dynamic_cfg.py::test_dyn".to_owned(),
+            file_path: "tests/test_dynamic_cfg.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 1.0,
+            read_assets: vec!["pyproject.toml".to_owned()],
+            ..DynamicTestTrace::default()
+        }],
+    };
+    let dyn_idx = DynamicTraceIndex::from_trace_file(trace);
+
+    // 1. Editing `[tool.ruff]` in `pyproject.toml`: selects BOTH static & dynamic readers of
+    //    `pyproject.toml`, does NOT select unrelated tests, and does NOT trigger `FullVerified`!
+    let mut edit_ruff = base.clone();
+    edit_ruff.insert(
+        "pyproject.toml",
+        pyproject
+            .replace("line-length = 100", "line-length = 120")
+            .into_bytes(),
+    );
+    let plan_ruff = plan_python_tests(
+        Some(&base),
+        &edit_ruff,
+        Some(&dyn_idx),
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_ruff.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "ruff-only pyproject.toml edit must not trigger FullVerified: {:?}",
+        plan_ruff.impact.full_fallback_reasons
+    );
+    assert_eq!(
+        plan_ruff.selected_files,
+        vec![
+            "tests/test_dynamic_cfg.py".to_owned(),
+            "tests/test_lint_pyproject.py".to_owned(),
+        ],
+        "explicit static and dynamic readers of pyproject.toml must still be selected"
+    );
+
+    // 2. Editing `[flake8]` in inactive `setup.cfg`: selects ONLY the test reading `setup.cfg`!
+    let mut edit_flake = base.clone();
+    edit_flake.insert(
+        "setup.cfg",
+        setup_cfg
+            .replace("max-line-length = 100", "max-line-length = 120")
+            .into_bytes(),
+    );
+    let plan_flake = plan_python_tests(Some(&base), &edit_flake, None, &PlanOptions::default());
+    assert_eq!(
+        plan_flake.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_flake.selected_files,
+        vec!["tests/test_lint_setup_cfg.py".to_owned()]
+    );
+}

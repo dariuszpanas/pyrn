@@ -71,6 +71,10 @@ pub enum ChangedSymbols {
     Some { names: BTreeSet<String> },
     /// Module preamble changed, file added, parse fallback, or non-symbol edit -> full file.
     All,
+    /// Non-test configuration edit (e.g. `[tool.ruff]` in `pyproject.toml` or `[flake8]` in
+    /// inactive `setup.cfg`): suppresses global invalidation while still propagating to explicit
+    /// file/asset dependents that read the config file.
+    NonGlobalAssetOnly,
     /// File was deleted (or renamed away) between base and candidate.
     Deleted,
 }
