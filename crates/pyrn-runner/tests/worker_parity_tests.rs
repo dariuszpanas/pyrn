@@ -1323,3 +1323,151 @@ def shared_pkg_sess():
         "multi-unit aliased root must teardown session fixture exactly once: {multi_lines:?}"
     );
 }
+
+#[tokio::test]
+async fn warm_daemon_resets_pytest_exit_and_addopts_maxfail_between_runs() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon,
+        serve_daemon,
+    };
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\naddopts = \"--maxfail=2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_daemon_exit.py"),
+        r#"import pytest
+
+def test_1_exit():
+    pytest.exit("fatal daemon stop")
+
+def test_2_never():
+    assert True
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_daemon_maxfail.py"),
+        r#"def test_f1():
+    assert False, "f1"
+
+def test_f2():
+    assert False, "f2"
+
+def test_f3():
+    assert False, "f3"
+
+def test_f4():
+    assert False, "f4"
+"#,
+    )
+    .unwrap();
+
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+
+    let mut ready = false;
+    for _ in 0..60 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) =
+            daemon_status(&repo, &python, SlotRole::Agent, Some(cache_dir.path())).await
+            && workers_total == 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    let exit_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_daemon_exit.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        fast_path: false,
+        ..RunConfig::default()
+    };
+
+    // Run 1 & Run 2 (unchanged): pytest.exit() must abort AND fail on BOTH runs.
+    for attempt in 1..=2 {
+        let rep = execute_via_daemon(&exit_cfg)
+            .await
+            .expect("daemon pytest.exit run");
+        assert_ne!(
+            rep.exit_code, 0,
+            "daemon pytest.exit attempt {attempt} must fail: {:?}",
+            rep
+        );
+        assert_eq!(
+            rep.results.len(),
+            1,
+            "daemon pytest.exit attempt {attempt} must run only test_1_exit: {:?}",
+            rep.results
+        );
+    }
+
+    let maxfail_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_daemon_maxfail.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        fast_path: false,
+        ..RunConfig::default()
+    };
+
+    // Run 3 & Run 4 (unchanged): addopts --maxfail=2 must stop at 2 failures on BOTH runs.
+    for attempt in 1..=2 {
+        let rep = execute_via_daemon(&maxfail_cfg)
+            .await
+            .expect("daemon maxfail run");
+        assert_ne!(
+            rep.exit_code, 0,
+            "daemon maxfail attempt {attempt} must fail: {:?}",
+            rep
+        );
+        assert_eq!(
+            rep.failed, 2,
+            "daemon maxfail attempt {attempt} must fail exactly 2 tests: {:?}",
+            rep.results
+        );
+        assert_eq!(
+            rep.results.len(),
+            2,
+            "daemon maxfail attempt {attempt} must stop after 2 failures: {:?}",
+            rep.results
+        );
+    }
+
+    let stop = daemon_stop(&repo, &python, SlotRole::Agent, Some(cache_dir.path()))
+        .await
+        .expect("daemon stop");
+    assert!(matches!(stop, DaemonResponse::Stopped));
+    let _ = server_handle.await;
+}
