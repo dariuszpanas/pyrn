@@ -694,6 +694,15 @@ fn extract_symbol_table(
     let mut symbols: BTreeMap<String, SymbolDef> = BTreeMap::new();
     let mut preamble_stmts: Vec<&Stmt> = Vec::new();
     let mut preamble_refs = BTreeSet::new();
+    let has_future_annotations = suite.iter().any(|s| {
+        matches!(
+            s,
+            Stmt::ImportFrom(imp)
+                if imp.level.map(|l| l.to_usize()).unwrap_or(0) == 0
+                    && imp.module.as_deref() == Some("__future__")
+                    && imp.names.iter().any(|a| a.name.as_str() == "annotations")
+        )
+    });
 
     for (idx, stmt) in suite.iter().enumerate() {
         // Module docstring (`"""..."""`) is a pure expression constant at stmt 0 — keep in preamble
@@ -702,10 +711,16 @@ fn extract_symbol_table(
                 let mut refs = BTreeSet::new();
                 collect_stmt_name_refs(stmt, &mut refs);
                 refs.remove(f.name.as_str());
-                // Decorated functions (`@register`, `@app.route`, `@bp.route`) execute at import
-                // time and can mutate module-level registries; include them in the module preamble
-                // so neither symbol-level TIA nor CAS keys miss import-time registration edits!
-                if has_side_effecting_func_decorators(&f.decorator_list) {
+                // Decorated functions (`@register`, `@app.route`), non-constant default args, and
+                // eager non-trivial annotations (without `from __future__ import annotations`)
+                // execute at import time -> include in the module preamble!
+                if has_func_import_side_effects(
+                    &f.decorator_list,
+                    &f.args,
+                    f.returns.as_deref(),
+                    has_future_annotations,
+                    false,
+                ) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_stmts.push(stmt);
                 }
@@ -721,7 +736,13 @@ fn extract_symbol_table(
                 let mut refs = BTreeSet::new();
                 collect_stmt_name_refs(stmt, &mut refs);
                 refs.remove(f.name.as_str());
-                if has_side_effecting_func_decorators(&f.decorator_list) {
+                if has_func_import_side_effects(
+                    &f.decorator_list,
+                    &f.args,
+                    f.returns.as_deref(),
+                    has_future_annotations,
+                    false,
+                ) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_stmts.push(stmt);
                 }
@@ -740,7 +761,12 @@ fn extract_symbol_table(
                 // Decorated classes, subclasses of non-builtin bases (potential `__init_subclass__`
                 // or custom metaclass), classes with keywords (`metaclass=...`, `name=...`), and
                 // classes with executable body statements execute at import time -> hash in preamble!
-                if has_class_import_side_effects(c, provenance, nested_rebindings) {
+                if has_class_import_side_effects(
+                    c,
+                    provenance,
+                    nested_rebindings,
+                    has_future_annotations,
+                ) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_stmts.push(stmt);
                 }
@@ -784,6 +810,12 @@ fn extract_symbol_table(
                         collect_expr_name_refs(val, &mut refs);
                     }
                     refs.remove(n.id.as_str());
+                    // Without `from __future__ import annotations`, Python <=3.13 evaluates module-level
+                    // annotations eagerly at import time (e.g. `flag: register("old") = 1`).
+                    if !has_future_annotations && !is_pure_eager_annotation(&a.annotation) {
+                        preamble_refs.extend(refs.iter().cloned());
+                        preamble_stmts.push(stmt);
+                    }
                     insert_or_merge_symbol(
                         &mut symbols,
                         n.id.to_string(),
@@ -1096,10 +1128,71 @@ fn is_pure_class_base(base: &Expr) -> bool {
     )
 }
 
+/// True only for annotation expressions that cannot execute user code even when evaluated eagerly
+/// (without `from __future__ import annotations`), i.e. bare constants/literals and plain names.
+fn is_pure_eager_annotation(expr: &Expr) -> bool {
+    matches!(expr, Expr::Constant(_) | Expr::Name(_))
+}
+
+fn has_func_import_side_effects(
+    decorators: &[Expr],
+    args: &Arguments,
+    returns: Option<&Expr>,
+    has_future_annotations: bool,
+    is_method: bool,
+) -> bool {
+    if is_method {
+        if !decorators.iter().all(is_pure_method_decorator) {
+            return true;
+        }
+    } else if has_side_effecting_func_decorators(decorators) {
+        return true;
+    }
+    for arg in args
+        .posonlyargs
+        .iter()
+        .chain(args.args.iter())
+        .chain(args.kwonlyargs.iter())
+    {
+        if let Some(ref def_expr) = arg.default
+            && !is_pure_constant_expr(def_expr)
+        {
+            return true;
+        }
+        if !has_future_annotations
+            && let Some(ref ann) = arg.def.annotation
+            && !is_pure_eager_annotation(ann)
+        {
+            return true;
+        }
+    }
+    if !has_future_annotations {
+        if let Some(ref va) = args.vararg
+            && let Some(ref ann) = va.annotation
+            && !is_pure_eager_annotation(ann)
+        {
+            return true;
+        }
+        if let Some(ref kw) = args.kwarg
+            && let Some(ref ann) = kw.annotation
+            && !is_pure_eager_annotation(ann)
+        {
+            return true;
+        }
+        if let Some(ret) = returns
+            && !is_pure_eager_annotation(ret)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_class_import_side_effects(
     c: &ast::StmtClassDef,
     provenance: &TopLevelProvenance,
     nested_rebindings: &BTreeSet<String>,
+    has_future_annotations: bool,
 ) -> bool {
     if c.decorator_list.iter().any(|d| !is_pure_class_decorator(d)) {
         return true;
@@ -1125,22 +1218,38 @@ fn has_class_import_side_effects(
             {
                 true
             }
-            Stmt::FunctionDef(f) => f.decorator_list.iter().all(is_pure_method_decorator),
-            Stmt::AsyncFunctionDef(f) => f.decorator_list.iter().all(is_pure_method_decorator),
+            Stmt::FunctionDef(f) => !has_func_import_side_effects(
+                &f.decorator_list,
+                &f.args,
+                f.returns.as_deref(),
+                has_future_annotations,
+                true,
+            ),
+            Stmt::AsyncFunctionDef(f) => !has_func_import_side_effects(
+                &f.decorator_list,
+                &f.args,
+                f.returns.as_deref(),
+                has_future_annotations,
+                true,
+            ),
             Stmt::Assign(a) => {
                 a.targets.iter().all(|t| matches!(t, Expr::Name(_)))
                     && is_pure_constant_expr(&a.value)
             }
             Stmt::AnnAssign(a) => {
                 matches!(a.target.as_ref(), Expr::Name(_))
+                    && (has_future_annotations || is_pure_eager_annotation(&a.annotation))
                     && a.value
                         .as_deref()
                         .map(is_pure_constant_expr)
                         .unwrap_or(true)
             }
-            Stmt::ClassDef(nested) => {
-                !has_class_import_side_effects(nested, provenance, &class_rebindings)
-            }
+            Stmt::ClassDef(nested) => !has_class_import_side_effects(
+                nested,
+                provenance,
+                &class_rebindings,
+                has_future_annotations,
+            ),
             Stmt::If(_) => is_non_import_time_if_guard(body_stmt, provenance, &class_rebindings),
             _ => false,
         };

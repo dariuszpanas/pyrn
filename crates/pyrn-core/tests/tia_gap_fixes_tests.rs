@@ -2441,3 +2441,127 @@ def test_ok():
         );
     }
 }
+
+#[test]
+fn eager_annotation_and_default_side_effects_invalidate_module_preamble_for_tia_and_cas() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"eager-ann\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/app/__init__.py", b"".to_vec());
+    let mod_src = "\
+SEEN = []
+
+def register(tag):
+    SEEN.append(tag)
+    return int
+
+flag: register(\"old\") = 1
+
+def annotated_fn(x: register(\"fn_old\")):
+    return x
+
+def other():
+    return SEEN
+";
+    base.insert("src/app/eager.py", mod_src.as_bytes().to_vec());
+    // Deferred annotations (`from __future__ import annotations`): `flag`'s annotation is NOT
+    // evaluated at import time, so editing it stays symbol-pruned for `other()` importers!
+    let deferred_src = "\
+from __future__ import annotations
+
+def register(tag):
+    return int
+
+flag: register(\"old\") = 1
+
+def other():
+    return 42
+";
+    base.insert("src/app/deferred.py", deferred_src.as_bytes().to_vec());
+    base.insert(
+        "tests/test_eager.py",
+        b"from app.eager import other\ndef test_e(): assert other()\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_deferred.py",
+        b"from app.deferred import other\ndef test_d(): assert other() == 42\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_u(): assert True\n".to_vec(),
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    // 1. Mutate eager module-level AnnAssign annotation `flag: register("old")` -> `"new"`
+    let mut edit_ann = base.clone();
+    edit_ann.insert(
+        "src/app/eager.py",
+        mod_src
+            .replace("register(\"old\")", "register(\"new\")")
+            .into_bytes(),
+    );
+    let plan_ann = plan_python_tests(Some(&base), &edit_ann, None, &PlanOptions::default());
+    assert_eq!(
+        plan_ann.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_ann.selected_files,
+        vec!["tests/test_eager.py".to_owned()],
+        "editing eager AnnAssign annotation without future annotations must impact importers"
+    );
+    let g_ann = DependencyGraph::build(&edit_ann, None, GraphConfig::default());
+    let k_ann: BTreeMap<String, _> = g_ann
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_eager.py::test_e"].cache_key,
+        k_ann["tests/test_eager.py::test_e"].cache_key
+    );
+
+    // 2. Mutate eager function parameter annotation `register("fn_old")` -> `"fn_new"`
+    let mut edit_fn_ann = base.clone();
+    edit_fn_ann.insert(
+        "src/app/eager.py",
+        mod_src
+            .replace("register(\"fn_old\")", "register(\"fn_new\")")
+            .into_bytes(),
+    );
+    let plan_fn_ann = plan_python_tests(Some(&base), &edit_fn_ann, None, &PlanOptions::default());
+    assert_eq!(
+        plan_fn_ann.selected_files,
+        vec!["tests/test_eager.py".to_owned()],
+        "editing eager function annotation without future annotations must impact importers"
+    );
+
+    // 3. With `from __future__ import annotations`, editing `flag`'s annotation stays pruned!
+    let mut edit_def = base.clone();
+    edit_def.insert(
+        "src/app/deferred.py",
+        deferred_src
+            .replace("register(\"old\")", "register(\"new\")")
+            .into_bytes(),
+    );
+    let plan_def = plan_python_tests(Some(&base), &edit_def, None, &PlanOptions::default());
+    assert_eq!(
+        plan_def.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(
+        plan_def.selected_files.is_empty(),
+        "with future annotations, editing unused flag annotation should stay pruned: {:?}",
+        plan_def.selected_files
+    );
+}
