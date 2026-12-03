@@ -69,12 +69,11 @@ Both hooks clear `django.contrib.contenttypes.models.ContentType.objects` cache 
 Each worker owns a `WorkerSandbox` with RAII cleanup on worker drop:
 
 - **Compact sandbox directory**: `<OS temp>/pr/w<slot>-<4hex>` (intentionally `< 48` characters to prevent Windows 260-character `MAX_PATH` failures under pytest's `tmp_path`), passed as `TMPDIR`, `TEMP`, `TMP`, and pytest `--basetemp <tmp>/t`.
-- **Disjoint port range**: each worker slot receives a deterministic 100-port block in `[20000..55000)`:
-  `port_start = 20000 + (slot % 350) * 100`, `port_end = port_start + 99`, exported via `PYRN_PORT_START`, `PYRN_PORT_END`, and `DJANGO_LIVE_TEST_SERVER_ADDRESS=127.0.0.1:<start>-<end>`.
+- **Disjoint port range**: each worker allocates a 100-port block in `[20000..49000)` from a process-seeded atomic cursor with a loopback bind probe so concurrent `pyrn run` invocations do not collide, exported via `PYRN_PORT_START`, `PYRN_PORT_END`, and `DJANGO_LIVE_TEST_SERVER_ADDRESS=127.0.0.1:<start>-<end>`.
 - **Stripped ambient environment variables** (removed before spawn to eliminate bleed):
-  `PYTEST_CURRENT_TEST`, `PYTEST_XDIST_WORKER`, `PYTEST_XDIST_WORKER_COUNT`, `PYTEST_XDIST_TESTRUNUID`, `PYTEST_ADDOPTS`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_SOURCE`, `COV_CORE_CONFIG`, `COV_CORE_DATAFILE`.
+  `PYTEST_CURRENT_TEST`, `PYTEST_XDIST_WORKER`, `PYTEST_XDIST_WORKER_COUNT`, `PYTEST_XDIST_TESTRUNUID`, `PYTEST_ADDOPTS`, `PYTHONDONTWRITEBYTECODE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_SOURCE`, `COV_CORE_CONFIG`, `COV_CORE_DATAFILE`, `FORCE_COLOR`, `CLICOLOR_FORCE`.
 - **Injected sterile Python variables**:
-  `PYTHONDONTWRITEBYTECODE=1`, `PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1`, `PYTHONUTF8=1`, `PYRN_WORKER_ID=w<slot>-<lane>`.
+  `PYTHONPYCACHEPREFIX=<OS temp>/pc/<12hex>` (persistent external bytecode cache keyed by OS, arch, canonical interpreter, and drive prefix, keeping `__pycache__` out of the repository while proactively unlinking stale `.pyc` and pytest-rewritten `.pyc` entries for content-changed or racy-window `.py` files before worker pool spawn), `PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1`, `PYTHONUTF8=1`, `PYRN_WORKER_ID=w<slot>-<lane>`.
 
 ## Warm daemon lifecycle and invalidation
 
