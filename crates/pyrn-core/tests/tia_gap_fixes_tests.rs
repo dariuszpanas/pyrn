@@ -1459,3 +1459,234 @@ def make_id():
     );
     assert!(plan_tc.selected_files.is_empty());
 }
+
+#[test]
+fn tox_ini_without_pytest_section_falls_through_to_setup_cfg() {
+    let mut tree = InMemoryTree::default();
+    // `tox.ini` exists for tox/flake8 only (NO `[pytest]` section)
+    tree.insert(
+        "tox.ini",
+        b"[tox]\nenvlist = py312\n[flake8]\nmax-line-length = 100\n".to_vec(),
+    );
+    // `setup.cfg` carries `[tool:pytest]`
+    tree.insert(
+        "setup.cfg",
+        b"[tool:pytest]\ntestpaths = custom_tests\npython_files = spec_*.py\npythonpath = extra_src\n"
+            .to_vec(),
+    );
+    tree.insert("extra_src/core_mod.py", b"VAL = 1\n".to_vec());
+    tree.insert(
+        "custom_tests/spec_core.py",
+        b"from core_mod import VAL\ndef test_v(): assert VAL == 1\n".to_vec(),
+    );
+
+    let cfg = PyrnConfig::from_tree(&tree);
+    assert_eq!(
+        cfg.pytest_config_source.as_deref(),
+        Some("setup.cfg"),
+        "tox.ini without [pytest] must fall through to setup.cfg [tool:pytest]"
+    );
+    assert_eq!(cfg.testpaths, vec!["custom_tests".to_owned()]);
+    assert_eq!(cfg.python_files, vec!["spec_*.py".to_owned()]);
+    assert!(cfg.source_roots.contains(&"extra_src".to_owned()));
+
+    let g = DependencyGraph::build(&tree, None, GraphConfig::from_project(cfg));
+    assert!(g.tests_by_file.contains_key("custom_tests/spec_core.py"));
+    let imp = g.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("extra_src/core_mod.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(imp.effective_tier, ConfidenceTier::StrictImpacted);
+    let sel: Vec<&str> = imp.impacted.iter().map(|i| i.test_file.as_str()).collect();
+    assert_eq!(sel, vec!["custom_tests/spec_core.py"]);
+}
+
+#[test]
+fn explicit_import_and_patch_calls_accept_extension_named_modules_like_io_and_net() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"ext-mods\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    tree.insert("src/app/__init__.py", b"".to_vec());
+    tree.insert(
+        "src/app/io.py",
+        b"def read_stream(): return 'ok'\n".to_vec(),
+    );
+    tree.insert("src/app/net.py", b"def fetch(): return 200\n".to_vec());
+    tree.insert("src/app/log.py", b"def emit(): return True\n".to_vec());
+    tree.insert(
+        "src/app/env.py",
+        b"class Settings:\n    DEBUG = False\n".to_vec(),
+    );
+
+    tree.insert(
+        "tests/test_io.py",
+        b"import importlib\ndef test_io(): assert importlib.import_module('app.io').read_stream() == 'ok'\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_net.py",
+        b"from unittest.mock import patch\ndef test_net():\n    with patch('app.net.fetch'):\n        pass\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_net_mod.py",
+        b"from unittest.mock import patch\ndef test_nm():\n    with patch('app.net'):\n        pass\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_log.py",
+        b"from werkzeug.utils import import_string\ndef test_log(): assert import_string('app.log:emit')()\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_env.py",
+        b"def test_env(app):\n    app.config.from_object('app.env.Settings')\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_bare_tld_not_coupled.py",
+        b"def test_url(): assert 'app.io' and 'app.net'\n".to_vec(),
+    );
+
+    let g = DependencyGraph::build(&tree, None, GraphConfig::default());
+    let cases: &[(&str, &[&str])] = &[
+        ("src/app/io.py", &["tests/test_io.py"]),
+        (
+            "src/app/net.py",
+            &["tests/test_net.py", "tests/test_net_mod.py"],
+        ),
+        ("src/app/log.py", &["tests/test_log.py"]),
+        ("src/app/env.py", &["tests/test_env.py"]),
+    ];
+    for &(changed, expected) in cases {
+        let imp = g.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(changed)],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert_eq!(
+            imp.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "{changed} should not fall back: {:?}",
+            imp.full_fallback_reasons
+        );
+        let got: BTreeSet<&str> = imp.impacted.iter().map(|i| i.test_file.as_str()).collect();
+        let exp: BTreeSet<&str> = expected.iter().copied().collect();
+        assert_eq!(got, exp, "wrong selection for explicit module {changed}");
+        assert!(
+            !got.contains("tests/test_bare_tld_not_coupled.py"),
+            "bare TLD string must not couple test_bare_tld_not_coupled.py to {changed}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_listed_dirs_retains_observed_broad_source_roots_without_transitive_leak() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"dyn-listdir\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("README.md", b"# v1\n".to_vec());
+    base.insert("src/pkg/__init__.py", b"".to_vec());
+    base.insert("src/pkg/alpha.py", b"A = 1\n".to_vec());
+    base.insert(
+        "tests/test_list_pkg.py",
+        b"import os\ndef test_list(): assert 'alpha.py' in os.listdir('src/pkg')\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_list_tests.py",
+        b"import os\ndef test_list_t(): assert 'test_readme.py' in os.listdir('tests')\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_readme.py",
+        b"def test_r(): assert open('README.md').read()\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_u(): assert True\n".to_vec(),
+    );
+
+    let trace = DynamicTraceFile {
+        schema_version: 1,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: "pep669".to_owned(),
+        total_wall_ms: 5.0,
+        tests: vec![
+            DynamicTestTrace {
+                nodeid: "tests/test_list_pkg.py::test_list".to_owned(),
+                file_path: "tests/test_list_pkg.py".to_owned(),
+                outcome: "passed".to_owned(),
+                duration_ms: 1.0,
+                listed_dirs: vec!["src/pkg".to_owned()],
+                ..DynamicTestTrace::default()
+            },
+            DynamicTestTrace {
+                nodeid: "tests/test_list_tests.py::test_list_t".to_owned(),
+                file_path: "tests/test_list_tests.py".to_owned(),
+                outcome: "passed".to_owned(),
+                duration_ms: 1.0,
+                listed_dirs: vec!["tests".to_owned()],
+                ..DynamicTestTrace::default()
+            },
+        ],
+    };
+    let dyn_idx = DynamicTraceIndex::from_trace_file(trace);
+    let g_base = DependencyGraph::build(&base, Some(&dyn_idx), GraphConfig::default());
+
+    // 1. Adding a new file under dynamically listed broad root `src/pkg` MUST select `test_list_pkg.py`!
+    let mut added = base.clone();
+    added.insert("src/pkg/beta.py", b"B = 2\n".to_vec());
+    let plan_add = plan_python_tests(Some(&base), &added, Some(&dyn_idx), &PlanOptions::default());
+    assert_eq!(
+        plan_add.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_add.selected_files,
+        vec!["tests/test_list_pkg.py".to_owned()],
+        "adding a file in dynamically listed src/pkg must select test_list_pkg.py"
+    );
+
+    // 2. Editing an existing file in dynamically listed `src/pkg` MUST select `test_list_pkg.py`
+    //    AND invalidate its CAS key!
+    let mut edited = base.clone();
+    edited.insert("src/pkg/alpha.py", b"A = 99\n".to_vec());
+    let plan_edit = plan_python_tests(
+        Some(&base),
+        &edited,
+        Some(&dyn_idx),
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_edit.selected_files,
+        vec!["tests/test_list_pkg.py".to_owned()]
+    );
+    let env = BTreeMap::new();
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    let g_edit = DependencyGraph::build(&edited, Some(&dyn_idx), GraphConfig::default());
+    let k_edit: BTreeMap<String, _> = g_edit
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_list_pkg.py::test_list"].cache_key,
+        k_edit["tests/test_list_pkg.py::test_list"].cache_key
+    );
+
+    // 3. Direct file addition/deletion in dynamically listed `tests/` selects `test_list_tests.py`,
+    //    while transitive asset edits (`README.md` -> `test_readme.py`) still do NOT leak into it!
+    let imp_readme = g_base.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("README.md")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let readme_sel: Vec<&str> = imp_readme
+        .impacted
+        .iter()
+        .map(|i| i.test_file.as_str())
+        .collect();
+    assert_eq!(readme_sel, vec!["tests/test_readme.py"]);
+}

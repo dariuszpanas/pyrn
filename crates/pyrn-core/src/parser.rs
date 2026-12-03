@@ -3219,33 +3219,30 @@ fn looks_like_dotted_module(s: &str) -> bool {
 }
 
 /// Module/symbol spec for explicit dynamic import, patch, or config call sites.
-/// Supports 1-segment names (`"wsgi"`), dotted paths (`"app.services.billing.charge"`),
-/// and colon syntax (`"app.views:index"` / `"app.views:Cls.meth"`).
+/// Supports 1-segment names (`"wsgi"`), dotted paths (`"app.services.billing.charge"`,
+/// `"app.io"`, `"app.net"`), and colon syntax (`"app.views:index"` / `"app.views:Cls.meth"`).
+///
+/// Unlike ambiguous bare string literals (`looks_like_dotted_module`), explicit import/patch call
+/// sites accept valid Python module names whose final segment matches a common extension or TLD
+/// (such as `app.io`, `app.net`, `app.log`, `app.env`).
 fn looks_like_explicit_module_ref(s: &str) -> bool {
     let s = s.trim();
     if s.is_empty() || s.len() > 220 || s.contains('/') || s.contains(' ') {
         return false;
     }
-    let (mod_part, attr_part) = match s.split_once(':') {
+    let mod_part = match s.split_once(':') {
         Some((m, a)) => {
             if a.is_empty() || a.contains(':') || !a.split('.').all(is_valid_py_ident) {
                 return false;
             }
-            (m, Some(a))
+            m
         }
-        None => (s, None),
+        None => s,
     };
     if mod_part.is_empty() || mod_part.starts_with('.') || mod_part.ends_with('.') {
         return false;
     }
-    let segs: Vec<&str> = mod_part.split('.').collect();
-    if !segs.iter().all(|seg| is_valid_py_ident(seg)) {
-        return false;
-    }
-    if attr_part.is_none() && segs.len() >= 2 && is_non_module_extension(segs[segs.len() - 1]) {
-        return false;
-    }
-    true
+    mod_part.split('.').all(is_valid_py_ident)
 }
 
 /// Resolve Python `importlib.import_module(name, package)` when `name` begins with `.`
