@@ -284,7 +284,7 @@ pub const MAX_INDEXED_ASSET_BYTES: u64 = 4 * 1024 * 1024;
 /// `VERSION`, `config.ini`, `schema.sql`, `.env.example`, `alembic.ini`, `CHANGELOG.md`,
 /// `requirements.txt`, `templates/`, flat package data files, and native/binary assets via
 /// streaming BLAKE3) while excluding VCS/cache/venv paths, Python bytecode (`.pyc`/`.pyo`),
-/// coverage outputs, and OS/editor swap noise.
+/// coverage outputs, and OS metadata files.
 #[must_use]
 pub fn should_index_file(rel: &str) -> bool {
     if rel.is_empty() {
@@ -327,22 +327,19 @@ pub fn should_index_file(rel: &str) -> bool {
         return true;
     }
 
-    // Skip OS metadata, editor swap/backup files, and transient test/coverage outputs.
+    // Skip OS metadata and transient Python coverage / bytecode outputs; non-ignored repository
+    // fixtures (including `.tmp`, `.swp`, or binary files) remain indexed so explicit test reads
+    // never suffer stale cache hits or missed tree diffs.
     if matches!(
         file_name,
         ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".coverage"
     ) || file_name.starts_with(".coverage.")
-        || file_name.ends_with('~')
     {
         return false;
     }
 
     let lower = file_name.to_ascii_lowercase();
-    !(lower.ends_with(".pyc")
-        || lower.ends_with(".pyo")
-        || lower.ends_with(".swp")
-        || lower.ends_with(".swo")
-        || lower.ends_with(".tmp"))
+    !(lower.ends_with(".pyc") || lower.ends_with(".pyo"))
 }
 
 /// Return `true` for binary/native/archive/compiled asset extensions that should be

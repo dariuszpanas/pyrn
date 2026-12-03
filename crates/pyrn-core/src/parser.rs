@@ -3174,33 +3174,35 @@ impl ExtractCtx<'_> {
     }
 }
 
+/// Validate a string literal appearing in an explicit IO/path context (`open`, `Path`,
+/// `Path / ...`, `CDLL`, etc.). Preserves valid filename punctuation such as `(`, `)`, `[`, `]`,
+/// `,`, `+`, `@`, `#`, and spaces while rejecting empty strings, control characters, absolute
+/// paths, URLs, and `:memory:`.
 fn is_valid_io_asset_path(s: &str) -> bool {
     let s = s.trim();
     if s.is_empty()
-        || s.len() > 220
+        || s.len() > 512
         || s == "."
         || s == ".."
-        || s.contains('\n')
-        || s.contains('\r')
-        || s.contains('\t')
-        || s.contains('\0')
+        || s.bytes().any(|b| b < 0x20 || b == 0x7f)
         || s.starts_with('/')
-        || s.starts_with("http://")
-        || s.starts_with("https://")
-        || s.starts_with("ray://")
-        || s.starts_with("file://")
-        || s.starts_with("sqlite://")
-        || s.starts_with("postgresql://")
-        || s.starts_with("postgres://")
-        || s.starts_with("mysql://")
-        || s.starts_with("redis://")
+        || s.contains("://")
         || s == ":memory:"
     {
         return false;
     }
-    // Reject obvious URLs, Windows drive prefixes, or prose/code fragments.
-    if s.contains("://")
-        || s.contains(';')
+    let bytes = s.as_bytes();
+    !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Stricter filter for ambiguous bare string literals (outside explicit IO/path calls) so prose,
+/// code snippets, SQL, and glob patterns are not misclassified as repo asset paths.
+fn is_valid_bare_asset_path(s: &str) -> bool {
+    let s = s.trim();
+    if !is_valid_io_asset_path(s) || s.len() > 220 {
+        return false;
+    }
+    !(s.contains(';')
         || s.contains('{')
         || s.contains('}')
         || s.contains('(')
@@ -3214,11 +3216,7 @@ fn is_valid_io_asset_path(s: &str) -> bool {
         || s.contains('?')
         || s.contains('"')
         || s.contains('\'')
-        || s.contains(',')
-    {
-        return false;
-    }
-    true
+        || s.contains(','))
 }
 
 fn has_asset_file_extension(s: &str) -> bool {
@@ -3291,7 +3289,7 @@ fn has_asset_file_extension(s: &str) -> bool {
 /// extensions, while intentionally NOT matching arbitrary bare extensionless words (e.g. `"VERSION"`
 /// or `"STATUS"` in dicts/headers — those are extracted ONLY in explicit IO/path contexts).
 fn is_bare_asset_path_literal(s: &str) -> bool {
-    if !is_valid_io_asset_path(s) {
+    if !is_valid_bare_asset_path(s) {
         return false;
     }
     if s.contains('/') {
