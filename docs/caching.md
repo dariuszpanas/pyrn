@@ -31,9 +31,13 @@ The closure automatically upgrades to **raw file hashing** (`raw_hash`, mode `ra
 - the test file has `uses_source_introspection = true` (`inspect.getsource`, `__doc__`, `ast.parse`, etc.), or
 - any file has `parse_fallback = true`.
 
+### Repository data and root-level files in cache closures
+
+Non-Python repository files read by tests or imported modules—including root-level files such as `VERSION`, `config.ini`, `schema.sql`, `README.md`, templates, and fixture files—enter component 6 (`pyrn.closure.v1`) via their raw BLAKE3 blob digests (`pyrn.blob.raw.v1`) whenever they are linked either statically (`RepoAssetLiteral` / `RepoAssetDirPrefix`) or dynamically through PEP 578 `sys.addaudithook` (`DynamicTraceAsset` in `read_assets` / `listed_dirs`). Editing any such file immediately invalidates the cache key of every test that reads it. When a test dynamically reads a repository-relative or external file that is not present in the indexed raw-hash table, `pyrn` fails closed rather than serving a stale passing cache entry.
+
 ### Runtime environment, marker, and keyword isolation (`cas_env_fp`)
 
-When `pyrn run --cache` runs, `pyrn-runner` computes a zero-subprocess portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets, `PYTHONPATH`, active pytest config files and `pythonpath`, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v2`). Virtualenvs, plugin sets, explicit pytest configs, and filtered runs therefore never collide in the cache table, and unresolvable environments fail closed by disabling CAS reads and seeding.
+When `pyrn run --cache` runs, `pyrn-runner` computes a zero-subprocess portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets, `PYTHONPATH`, active pytest config files and `pythonpath`, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v2`). Virtualenvs, plugin sets, explicit pytest configs, and filtered runs therefore never collide in the cache table, and unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.
 
 ### Monotonic cross-tier dual-seeding
 
@@ -125,6 +129,22 @@ A test file can bypass worker execution completely—allowing a **0-worker, sub-
 4. Every dynamically observed base nodeid previously recorded for that file in `dynamic_traces.json` is present in the CAS hit set.
 
 If a file contains inherited mixins or dynamic test generators, `pyrn` still collects the file, skips only verified static hits via the negative skip-list, and executes all inherited or generated tests.
+
+## When cache reads are skipped
+
+`pyrn --cache` favors soundness over hit rate and intentionally skips reading from `CasTestCache` (or produces low hit counts) in several well-defined situations:
+
+1. **Fail-closed `full_verified` TIA fallback (`bypass_cas_reads`)**: Whenever `pyrn run --tia --cache` escalates `effective_tier` to `full_verified` with one or more `full_fallback_reasons`—for example, an edit to an unmapped non-Python file under `unknown_path_policy = "full"`, a global trigger (`pyproject.toml`, `uv.lock`, `tests/conftest.py`, or `extra_full_triggers`), or a `git diff` failure on a shallow clone—`pyrn` sets `bypass_cas_reads = true`. Every selected test runs fresh so stale hits from before an untracked external change cannot mask regressions; verified passing results from the fresh run are still seeded back into CAS afterward.
+2. **First run on changed files under `--tia --cache`**: By design, `--tia` narrows execution to only the tests whose dependency closure was touched by the current diff. Because those impacted tests now have new AST or closure digests, the **first** run on that revision is expected to show `0` (or very low) cache hits—even when the cache database is warm from `main`. Cache hits appear on repeat runs of unchanged impacted tests, subsequent commits touching disjoint modules, or worktree/branch switches whose closure digests already exist in CAS.
+3. **Unfingerprinted runtime environment (fail-closed)**: If `compute_runtime_env_fingerprint` returns `None` (for example, `PYTHONHOME` is set, an executable `.pth` file is present, or the interpreter's stdlib/`site-packages` cannot be resolved), `pyrn` prints a warning to `stderr` and disables both CAS reads and seeding for that run.
+4. **Tainted tests or mismatched `SlotRole` / `--tier`**: Tests marked `tainted_always_run` never query or write CAS; `agent` entries never satisfy `--role verify` lookups; and weaker-tier entries (`strict`) never satisfy stronger-tier lookups (`transitive` or `full`).
+
+### Inspecting why a fallback skipped cache reads
+
+To see why a `--tia --cache` run escalated to `full_verified` and bypassed CAS reads:
+
+- **Human `plan` output**: run `pyrn plan --repo . --base origin/main` and inspect the **`Fallback`** row in the summary panel, which prints every trigger in `full_fallback_reasons`.
+- **JSON output**: run `pyrn plan --repo . --base origin/main --json` or `pyrn run --repo . --tia --base origin/main --cache --json` and inspect `impact.effective_tier` and `impact.full_fallback_reasons`.
 
 ## Managing the cache
 
