@@ -1,0 +1,762 @@
+//! Worker protocol, parity, soundness, and tracing regression tests for `pyrn_worker.py`.
+
+use pyrn_runner::{ExecVerdict, RunConfig, SlotRole, TestOutcome, execute_cold_run};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn find_test_python() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
+        && !p.is_empty()
+    {
+        return Some(p);
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        let base = PathBuf::from(venv);
+        for rel in [
+            Path::new("Scripts").join("python.exe"),
+            Path::new("bin").join("python"),
+        ] {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                candidates.push(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    candidates.push("python".to_owned());
+    candidates.push("python3".to_owned());
+    for cand in candidates {
+        if (cand.contains('\\') || cand.contains('/')) && !Path::new(&cand).is_file() {
+            continue;
+        }
+        let ok = Command::new(&cand)
+            .args(["-c", "import pytest"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn subtests_unittest_and_pytest9_fixture_fail_with_tracebacks() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_subtests.py"),
+        r#"import unittest
+
+class SubTestCase(unittest.TestCase):
+    def test_unittest_subtest_failure(self):
+        for i in range(3):
+            with self.subTest(i=i):
+                self.assertNotEqual(i, 1, "subtest i=1 must fail")
+
+def test_pytest_subtests_fixture(subtests):
+    for i in range(3):
+        with subtests.test(msg="check", i=i):
+            assert i != 2, "native subtest 2 must fail"
+"#,
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let cfg = RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_subtests.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+
+    let rep = execute_cold_run(&cfg).await.expect("subtest run");
+    assert_ne!(rep.exit_code, 0, "subtest failures must fail the run");
+
+    let ut = rep
+        .results
+        .iter()
+        .find(|r| r.nodeid.ends_with("test_unittest_subtest_failure"))
+        .expect("unittest subtest result");
+    assert_eq!(
+        ut.outcome,
+        TestOutcome::Failed,
+        "unittest.TestCase.subTest failure must not silently pass: {:?}",
+        ut
+    );
+    let ut_lr = ut.longrepr.as_deref().unwrap_or("");
+    assert!(
+        ut_lr.contains("subtest i=1 must fail"),
+        "expected unittest subtest traceback, got:\n{ut_lr}"
+    );
+
+    let pt = rep
+        .results
+        .iter()
+        .find(|r| r.nodeid.ends_with("test_pytest_subtests_fixture"))
+        .expect("pytest subtests result");
+    assert_eq!(pt.outcome, TestOutcome::Failed);
+    let pt_lr = pt.longrepr.as_deref().unwrap_or("");
+    assert!(
+        pt_lr.contains("native subtest 2 must fail"),
+        "expected pytest 9 subtests assertion traceback, got:\n{pt_lr}"
+    );
+}
+
+#[tokio::test]
+async fn project_addopts_preserved_while_stripping_conflicting_worker_flags() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests/pkg_a")).unwrap();
+    fs::create_dir_all(repo.join("tests/pkg_b")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        r#"[tool.pytest.ini_options]
+addopts = "-n auto --cov=pkg --strict-markers -m 'not slow' --import-mode=importlib"
+markers = [
+    "slow: slow tests",
+]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_a/test_views.py"),
+        r#"import pytest
+
+def test_fast_a():
+    assert 1 + 1 == 2
+
+@pytest.mark.slow
+def test_slow_must_be_deselected():
+    assert False, "addopts -m 'not slow' was ignored!"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_b/test_views.py"),
+        r#"def test_fast_b():
+    assert 2 + 2 == 4
+"#,
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/pkg_a/test_views.py".to_owned(),
+            "tests/pkg_b/test_views.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+
+    let rep = execute_cold_run(&cfg).await.expect("addopts run");
+    assert_eq!(
+        rep.exit_code, 0,
+        "expected pass with addopts preserved: results={:?}, collect_errors={:?}",
+        rep.results, rep.collection_errors
+    );
+    assert_eq!(rep.passed, 2);
+    assert_eq!(rep.deselected, 1);
+
+    // Verify --strict-markers from addopts rejects unregistered markers during collection.
+    fs::write(
+        repo.join("tests/test_bad_marker.py"),
+        r#"import pytest
+
+@pytest.mark.unregistered_custom_marker
+def test_bad():
+    assert True
+"#,
+    )
+    .unwrap();
+    let cfg_bad = RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_bad_marker.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+    let rep_bad = execute_cold_run(&cfg_bad)
+        .await
+        .expect("strict markers run");
+    assert_ne!(
+        rep_bad.exit_code, 0,
+        "--strict-markers in addopts must fail collection on unknown marker"
+    );
+    assert!(
+        !rep_bad.collection_errors.is_empty(),
+        "expected collection error for unknown marker: {:?}",
+        rep_bad
+    );
+}
+
+#[tokio::test]
+async fn fast_path_parity_class_autouse_static_classmethod_env_and_hooks() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_fp_parity.py"),
+        r#"import os
+import pytest
+
+def test_sees_pytest_current_test():
+    val = os.environ.get("PYTEST_CURRENT_TEST")
+    assert val is not None
+    assert "test_sees_pytest_current_test" in val
+    assert "(call)" in val
+
+class TestClassAutouse:
+    flag = False
+
+    @pytest.fixture(autouse=True)
+    def _set_flag(self):
+        self.flag = True
+
+    def test_uses_self_flag(self):
+        assert self.flag is True
+
+class TestStaticAndClassMethod:
+    @staticmethod
+    def test_static():
+        assert 1 + 1 == 2
+
+    @classmethod
+    def test_classmethod(cls):
+        assert cls is TestStaticAndClassMethod
+"#,
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let cfg = RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_fp_parity.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        fast_path: true,
+        ..RunConfig::default()
+    };
+    let rep = execute_cold_run(&cfg).await.expect("fast-path parity run");
+    assert_eq!(
+        rep.exit_code, 0,
+        "all fast-path parity tests must pass: {:?}",
+        rep.results
+    );
+    assert_eq!(rep.passed, 4);
+}
+
+#[tokio::test]
+async fn pytest_exit_aborts_remaining_tests_in_fast_and_full_path() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    let marker_file = tmp.path().join("second_ran.flag");
+    let marker_repr = serde_json::to_string(&marker_file.to_string_lossy().into_owned()).unwrap();
+    fs::write(
+        repo.join("tests/test_exit_abort.py"),
+        format!(
+            r#"from pathlib import Path
+import pytest
+
+FLAG = Path({marker_repr})
+
+def test_1_exit():
+    pytest.exit("fatal stop")
+
+def test_2_must_never_run():
+    FLAG.write_text("ran", encoding="utf-8")
+    assert True
+"#
+        ),
+    )
+    .unwrap();
+
+    for fast_path in [true, false] {
+        let _ = fs::remove_file(&marker_file);
+        let cache_dir = tempfile::tempdir().expect("cache dir");
+        let cfg = RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_exit_abort.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            fast_path,
+            ..RunConfig::default()
+        };
+        let rep = execute_cold_run(&cfg).await.expect("pytest.exit run");
+        assert_ne!(
+            rep.exit_code, 0,
+            "fast_path={fast_path}: pytest.exit must fail"
+        );
+        assert!(
+            !marker_file.exists(),
+            "fast_path={fast_path}: test_2_must_never_run executed after pytest.exit()!"
+        );
+        assert!(
+            !rep.results
+                .iter()
+                .any(|r| r.nodeid.ends_with("test_2_must_never_run")),
+            "fast_path={fast_path}: test_2_must_never_run should not appear in results: {:?}",
+            rep.results
+        );
+    }
+}
+
+#[tokio::test]
+async fn surrogates_chdir_reset_and_sessionfinish_exitstatus() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("data.txt"), "hello-from-root\n").unwrap();
+
+    // 1. Surrogate characters in exception & stdout must not crash the worker.
+    fs::write(
+        repo.join("tests/test_surrogate.py"),
+        r#"def test_lone_surrogate_failure():
+    print("bad\udcffstdout")
+    raise AssertionError("surrogate\ud800msg")
+"#,
+    )
+    .unwrap();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep_surrogate = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_surrogate.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("surrogate run");
+    assert_eq!(
+        rep_surrogate.crashed, 0,
+        "worker must not crash on surrogates"
+    );
+    assert_eq!(rep_surrogate.failed, 1);
+    assert!(
+        rep_surrogate.results[0]
+            .longrepr
+            .as_deref()
+            .unwrap_or("")
+            .contains("surrogate"),
+        "expected traceback preserved: {:?}",
+        rep_surrogate.results
+    );
+
+    // 2. os.chdir() in Unit 1 must be reset before Unit 2 collection/execution.
+    fs::write(
+        repo.join("tests/test_1_chdir.py"),
+        r#"import os
+
+def test_chdir_away(tmp_path):
+    os.chdir(tmp_path)
+    assert os.getcwd() == str(tmp_path)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_2_relative.py"),
+        r#"from pathlib import Path
+
+DATA = Path("data.txt").read_text(encoding="utf-8").strip()
+
+def test_sees_root_data():
+    assert DATA == "hello-from-root"
+"#,
+    )
+    .unwrap();
+    let rep_cwd = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/test_1_chdir.py".to_owned(),
+            "tests/test_2_relative.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("chdir reset run");
+    assert_eq!(
+        rep_cwd.exit_code, 0,
+        "chdir must reset between units: results={:?}, collect_errors={:?}",
+        rep_cwd.results, rep_cwd.collection_errors
+    );
+    assert_eq!(rep_cwd.passed, 2);
+
+    // 3. pytest_sessionfinish receives actual exitstatus (0 on pass, 1 on fail).
+    let status_log = tmp.path().join("sessionfinish_status.txt");
+    let status_repr = serde_json::to_string(&status_log.to_string_lossy().into_owned()).unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        format!(
+            r#"from pathlib import Path
+
+def pytest_sessionfinish(session, exitstatus):
+    Path({status_repr}).write_text(str(int(exitstatus)), encoding="utf-8")
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_sf_pass.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_sf_fail.py"),
+        "def test_bad():\n    assert False\n",
+    )
+    .unwrap();
+
+    let rep_pass = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_sf_pass.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("sf pass");
+    assert_eq!(rep_pass.verdict, ExecVerdict::Pass);
+    assert_eq!(fs::read_to_string(&status_log).unwrap().trim(), "0");
+
+    let rep_fail = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_sf_fail.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("sf fail");
+    assert_ne!(rep_fail.exit_code, 0);
+    assert_eq!(fs::read_to_string(&status_log).unwrap().trim(), "1");
+}
+
+#[tokio::test]
+async fn tracing_symbol_granularity_listdir_root_pycache_and_m11_soundness() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests/fixtures")).unwrap();
+
+    let ext_file = tmp.path().join("outside_secret.txt");
+    fs::write(&ext_file, "external-v1\n").unwrap();
+    let ext_repr = serde_json::to_string(&ext_file.to_string_lossy().into_owned()).unwrap();
+
+    fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("pkg/cfg.py"),
+        "import os\nIMPORT_FLAG = os.getenv('PYRN_IMPORT_ENV_PROBE', 'default')\n",
+    )
+    .unwrap();
+    fs::write(repo.join("tests/fixtures/seed.txt"), "seed-v1\n").unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        r#"import os
+
+def pytest_generate_tests(metafunc):
+    if "gen_val" in metafunc.fixturenames:
+        raw = os.getenv("PYRN_GEN_ENV_PROBE", "1")
+        metafunc.parametrize("gen_val", [int(raw)])
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_trace_all.py"),
+        format!(
+            r#"import os
+from pathlib import Path
+from pkg.cfg import IMPORT_FLAG
+
+IMPORT_SEED = Path("tests/fixtures/seed.txt").read_text(encoding="utf-8").strip()
+EXT_PATH = Path({ext_repr})
+
+def helper_symbol():
+    return IMPORT_FLAG + ":" + IMPORT_SEED
+
+def test_first_symbol_and_root_listdir(gen_val):
+    _ = os.environ.get("PYTHONPYCACHEPREFIX")
+    _ = os.listdir(".")
+    assert gen_val == 1
+    assert helper_symbol().endswith(":seed-v1")
+
+def test_second_symbol_not_dropped():
+    assert helper_symbol().endswith(":seed-v1")
+
+def test_reads_external_file():
+    assert EXT_PATH.read_text(encoding="utf-8").strip() == "external-v1"
+"#
+        ),
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_trace_all.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        trace: true,
+        trace_granularity: "symbol".to_owned(),
+        trace_symbols: false,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("trace run");
+    assert_eq!(rep.exit_code, 0, "unexpected failures: {:?}", rep.results);
+
+    let t1 = rep
+        .traces
+        .iter()
+        .find(|t| t.nodeid.contains("test_first_symbol_and_root_listdir"))
+        .expect("trace 1");
+    let t2 = rep
+        .traces
+        .iter()
+        .find(|t| t.nodeid.ends_with("test_second_symbol_not_dropped"))
+        .expect("trace 2");
+    let t3 = rep
+        .traces
+        .iter()
+        .find(|t| t.nodeid.ends_with("test_reads_external_file"))
+        .expect("trace 3");
+
+    // M-29p2: --trace-granularity symbol populates executed_symbols AND keeps executed_py_files on test 2
+    assert!(
+        t1.executed_symbols
+            .iter()
+            .any(|s| s.contains("helper_symbol")),
+        "expected executed_symbols populated on test 1: {:?}",
+        t1.executed_symbols
+    );
+    assert!(
+        t2.executed_py_files
+            .iter()
+            .any(|f| f.ends_with("test_trace_all.py")),
+        "expected executed_py_files NOT dropped on test 2 under symbol granularity: {:?}",
+        t2.executed_py_files
+    );
+    assert!(
+        t2.executed_symbols
+            .iter()
+            .any(|s| s.contains("helper_symbol")),
+        "expected executed_symbols populated on test 2: {:?}",
+        t2.executed_symbols
+    );
+
+    // M-50p1: os.listdir(".") recorded as "."
+    assert!(
+        t1.listed_dirs.iter().any(|d| d == "."),
+        "expected '.' in listed_dirs: {:?}",
+        t1.listed_dirs
+    );
+
+    // M-31: PYTHONPYCACHEPREFIX excluded from env_vars_read
+    assert!(
+        !t1.env_vars_read.contains_key("PYTHONPYCACHEPREFIX"),
+        "PYTHONPYCACHEPREFIX must be ignored: {:?}",
+        t1.env_vars_read
+    );
+
+    // M-11: import-time & collection-time env vars and repo file reads captured
+    assert!(
+        t1.env_vars_read.contains_key("PYRN_IMPORT_ENV_PROBE"),
+        "expected import-time env var captured: {:?}",
+        t1.env_vars_read
+    );
+    assert!(
+        t1.env_vars_read.contains_key("PYRN_GEN_ENV_PROBE"),
+        "expected pytest_generate_tests env var captured: {:?}",
+        t1.env_vars_read
+    );
+    assert!(
+        t1.read_assets
+            .iter()
+            .any(|a| a == "tests/fixtures/seed.txt"),
+        "expected import-time repo file read captured: {:?}",
+        t1.read_assets
+    );
+    assert!(
+        !t1.taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:external_file_read"),
+        "pure repo test must NOT be falsely tainted as external_file_read: {:?}",
+        t1.taint_reasons
+    );
+
+    // M-11: external file read outside repo root taints the test
+    assert!(
+        t3.taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:external_file_read"),
+        "external file read must taint test: {:?}",
+        t3.taint_reasons
+    );
+}
+
+#[test]
+fn worker_shutdown_surfaces_session_teardown_error_and_exits_nonzero() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        r#"import pytest
+
+@pytest.fixture(scope="session")
+def failing_session_resource():
+    yield "ok"
+    raise RuntimeError("SESSION FINALIZER FAILURE!")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_sess.py"),
+        r#"def test_uses_session(failing_session_resource):
+    assert failing_session_resource == "ok"
+"#,
+    )
+    .unwrap();
+
+    let worker_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("python")
+        .join("pyrn_worker.py");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let cfg_json = serde_json::json!({
+        "host": "127.0.0.1",
+        "port": port,
+        "auth_token": "tok-m03",
+        "worker_id": "w0",
+        "lane": "hermetic",
+        "project_root": repo.to_string_lossy(),
+    })
+    .to_string();
+
+    let mut child = Command::new(&python)
+        .arg(&worker_script)
+        .arg(&cfg_json)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pyrn_worker.py");
+
+    let (stream, _) = listener.accept().expect("accept worker");
+    let mut writer = stream.try_clone().expect("clone stream");
+    let mut reader = BufReader::new(stream);
+
+    // 1. Read hello
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read hello");
+    assert!(line.contains("\"event\":\"hello\""), "got: {line}");
+
+    // 2. Run unit that activates the session fixture
+    let run_cmd = serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u0",
+        "paths": ["tests/test_sess.py"],
+    });
+    writeln!(writer, "{run_cmd}").unwrap();
+    writer.flush().unwrap();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read event");
+        assert!(n > 0, "unexpected EOF before unit_done");
+        if line.contains("\"event\":\"unit_done\"") {
+            break;
+        }
+    }
+
+    // 3. Send shutdown and drain events until EOF
+    writeln!(writer, "{{\"cmd\":\"shutdown\"}}").unwrap();
+    writer.flush().unwrap();
+
+    let mut saw_teardown_error = false;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read shutdown event");
+        if n == 0 {
+            break;
+        }
+        if line.contains("\"event\":\"worker_error\"")
+            && line.contains("session teardown error")
+            && line.contains("SESSION FINALIZER FAILURE!")
+        {
+            saw_teardown_error = true;
+        }
+    }
+
+    let status = child.wait().expect("wait worker");
+    assert!(
+        saw_teardown_error,
+        "worker must emit worker_error on session fixture teardown failure"
+    );
+    assert!(
+        !status.success(),
+        "worker must exit non-zero when session fixture teardown fails, got: {status}"
+    );
+}

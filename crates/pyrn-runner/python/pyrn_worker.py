@@ -34,13 +34,16 @@ import inspect
 import io
 import json
 import os
+import shlex
 import shutil
 import socket
 import sqlite3
 import sys
+import tempfile
 import time
 import traceback
 import unittest
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -91,6 +94,7 @@ _IGNORED_TRACE_ENV_KEYS = frozenset(
         "TEMP",
         "TMPDIR",
         "PYTEST_CURRENT_TEST",
+        "PYTHONPYCACHEPREFIX",
         "PYRN_WORKER_ID",
         "PYRN_PORT_START",
         "PYRN_PORT_END",
@@ -107,6 +111,32 @@ _IGNORED_TRACE_ENV_KEYS = frozenset(
 )
 
 
+class _DevNullStream(io.StringIO):
+    """Constant-memory sink for pytest's internal TerminalReporter output."""
+
+    def write(self, s: str) -> int:
+        return len(s)
+
+    def writelines(self, lines: Any) -> None:
+        return None
+
+
+def _sanitize_surrogates(obj: Any) -> Any:
+    """Replace lone UTF-16 surrogates so JSON encodes cleanly to strict UTF-8 for Rust serde_json."""
+    if isinstance(obj, str):
+        return obj.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(obj, dict):
+        return {
+            (_sanitize_surrogates(k) if isinstance(k, str) else k): _sanitize_surrogates(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_sanitize_surrogates(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sanitize_surrogates(v) for v in obj)
+    return obj
+
+
 class _JsonChannel:
     """Line-delimited JSON channel over a dedicated loopback TCP socket."""
 
@@ -118,11 +148,20 @@ class _JsonChannel:
         except OSError:
             pass
         self._rfile = self._sock.makefile("r", encoding="utf-8", newline="\n")
-        self._wfile = self._sock.makefile("w", encoding="utf-8", newline="\n")
+        self._wfile = self._sock.makefile("wb")
 
     def send(self, payload: dict[str, Any]) -> None:
         line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-        self._wfile.write(line + "\n")
+        try:
+            encoded = (line + "\n").encode("utf-8")
+        except UnicodeEncodeError:
+            line = json.dumps(
+                _sanitize_surrogates(payload),
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            encoded = (line + "\n").encode("utf-8", errors="replace")
+        self._wfile.write(encoded)
         self._wfile.flush()
 
     def recv(self) -> dict[str, Any] | None:
@@ -143,7 +182,24 @@ class _JsonChannel:
 # Dynamic PEP 669 + PEP 578 + transparent os.environ read-proxy tracer
 # ---------------------------------------------------------------------------
 
-def _normalize_repo_rel(path_like: object, root_str: str, root_lower: str) -> str | None:
+_BENIGN_EXTERNAL_EXTENSIONS = (
+    ".pyc",
+    ".pyo",
+    ".pyd",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".pth",
+)
+
+
+def _normalize_repo_rel(
+    path_like: object,
+    root_str: str,
+    root_lower: str,
+    *,
+    allow_root: bool = False,
+) -> str | None:
     if not isinstance(path_like, (str, os.PathLike)):
         return None
     try:
@@ -158,16 +214,184 @@ def _normalize_repo_rel(path_like: object, root_str: str, root_lower: str) -> st
     if not raw or raw.startswith("<"):
         return None
     abs_path = os.path.abspath(raw)
+    root_bare = root_str.rstrip("\\/")
     if sys.platform == "win32":
-        if not abs_path.lower().startswith(root_lower):
+        abs_lower = abs_path.lower()
+        if abs_lower == root_lower.rstrip("\\/"):
+            return "." if allow_root else None
+        if not abs_lower.startswith(root_lower):
             return None
     else:
+        if abs_path == root_bare:
+            return "." if allow_root else None
         if not abs_path.startswith(root_str):
             return None
     rel = abs_path[len(root_str) :].lstrip("\\/").replace("\\", "/")
-    if not rel or rel.startswith(".venv/") or "/.venv/" in rel or rel.startswith(".git/"):
+    if not rel:
+        return "." if allow_root else None
+    if rel.startswith(".venv/") or "/.venv/" in rel or rel.startswith(".git/"):
         return None
     return rel
+
+
+def _build_benign_external_prefixes(
+    root: Path, extra_dirs: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    """Build normalized directory prefixes whose reads do not taint CAS caching."""
+    import site
+    import sysconfig
+
+    candidates: list[str] = [
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+        os.path.dirname(os.__file__),
+        str(Path(__file__).resolve().parent),
+        str(root / ".venv"),
+        str(root / ".git"),
+        str(root / ".pytest_cache"),
+        *extra_dirs,
+    ]
+    with contextlib.suppress(Exception):
+        candidates.append(tempfile.gettempdir())
+    for env_k in ("TMP", "TEMP", "TMPDIR", "PYTHONPYCACHEPREFIX"):
+        val = os.environ.get(env_k)
+        if val:
+            candidates.append(val)
+    cov_file = os.environ.get("COVERAGE_FILE")
+    if cov_file:
+        candidates.append(os.path.dirname(os.path.abspath(cov_file)))
+    with contextlib.suppress(Exception):
+        sc_paths = sysconfig.get_paths()
+        for k in ("stdlib", "platstdlib", "purelib", "platlib"):
+            if sc_paths.get(k):
+                candidates.append(sc_paths[k])
+    if hasattr(site, "getsitepackages"):
+        with contextlib.suppress(Exception):
+            candidates.extend(site.getsitepackages())
+    if hasattr(site, "getusersitepackages"):
+        with contextlib.suppress(Exception):
+            usp = site.getusersitepackages()
+            if isinstance(usp, str):
+                candidates.append(usp)
+    if sys.platform == "win32":
+        sysroot = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
+        if sysroot:
+            candidates.append(sysroot)
+    else:
+        candidates.extend(
+            (
+                "/dev",
+                "/proc",
+                "/sys",
+                "/usr/lib",
+                "/usr/share/zoneinfo",
+                "/lib",
+                "/etc/ssl",
+                "/System/Library",
+            )
+        )
+
+    prefixes: set[str] = set()
+    for cand in candidates:
+        if not cand:
+            continue
+        for variant in (os.path.abspath(cand), os.path.realpath(cand)):
+            norm = os.path.normcase(os.path.normpath(variant))
+            if norm:
+                prefixes.add(norm if norm.endswith(os.sep) else norm + os.sep)
+    return tuple(sorted(prefixes))
+
+
+def _is_benign_external_path(
+    path_like: object,
+    root_str: str,
+    root_lower: str,
+    benign_prefixes: tuple[str, ...],
+) -> bool:
+    if not isinstance(path_like, (str, os.PathLike)):
+        return True
+    try:
+        raw = os.fspath(path_like)
+    except TypeError:
+        return True
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8", errors="ignore")
+        except Exception:
+            return True
+    if not raw or raw.startswith("<"):
+        return True
+    if raw.startswith(("\\\\.\\", "\\\\?\\PIPE\\")):
+        return True
+    abs_path = os.path.abspath(raw)
+    norm = os.path.normcase(os.path.normpath(abs_path))
+    if norm == os.path.normcase(os.path.normpath(os.devnull)):
+        return True
+    base = os.path.basename(norm)
+    if (
+        base in ("pyvenv.cfg", "localtime", "hosts", "resolv.conf", "nsswitch.conf")
+        or base.startswith(".coverage")
+        or norm.endswith(_BENIGN_EXTERNAL_EXTENSIONS)
+        or f"{os.sep}__pycache__{os.sep}" in norm
+        or ".dist-info" in norm
+        or ".egg-info" in norm
+    ):
+        return True
+    root_norm = os.path.normcase(os.path.normpath(root_str.rstrip("\\/")))
+    root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+    if norm == root_norm or norm.startswith(root_prefix):
+        return True
+    for pref in benign_prefixes:
+        if norm.startswith(pref) or norm == pref.rstrip(os.sep):
+            return True
+    with contextlib.suppress(OSError):
+        real = os.path.realpath(abs_path)
+        norm_real = os.path.normcase(os.path.normpath(real))
+        if norm_real != norm:
+            if norm_real == root_norm or norm_real.startswith(root_prefix):
+                return True
+            for pref in benign_prefixes:
+                if norm_real.startswith(pref) or norm_real == pref.rstrip(os.sep):
+                    return True
+    return False
+
+
+_WORKER_SELF_FILE = os.path.normcase(os.path.normpath(os.path.abspath(__file__)))
+
+
+def _repo_caller_rel(root_str: str, root_lower: str) -> str | None:
+    """Return the repo-relative path of the innermost repo frame, or None for pytest/importlib internals."""
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        return None
+    depth = 0
+    while frame is not None and depth < 32:
+        fname = frame.f_code.co_filename
+        if fname:
+            if fname.startswith("<frozen importlib") or fname.startswith("<frozen zipimport"):
+                return None
+            if not fname.startswith("<"):
+                norm_f = os.path.normcase(os.path.normpath(fname))
+                if norm_f != _WORKER_SELF_FILE:
+                    rel = _normalize_repo_rel(fname, root_str, root_lower)
+                    if rel is not None:
+                        return rel
+                    mod_name = frame.f_globals.get("__name__", "") if frame.f_globals else ""
+                    if isinstance(mod_name, str) and (
+                        mod_name == "_pytest"
+                        or mod_name.startswith("_pytest.")
+                        or mod_name == "pluggy"
+                        or mod_name.startswith("pluggy.")
+                        or mod_name == "iniconfig"
+                        or mod_name.startswith("iniconfig.")
+                    ):
+                        return None
+        frame = frame.f_back
+        depth += 1
+    return None
 
 
 @dataclass
@@ -185,6 +409,14 @@ class _ActiveTestCapture:
     start_ns: int = 0
 
 
+@dataclass
+class _CollectionCapture:
+    read_assets: set[str] = field(default_factory=set)
+    listed_dirs: set[str] = field(default_factory=set)
+    env_vars_read: dict[str, str | None] = field(default_factory=dict)
+    taint_reasons: set[str] = field(default_factory=set)
+
+
 _ACTIVE_TRACER: _WorkerTracer | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
@@ -196,31 +428,74 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     if tracer is None or event not in _AUDIT_EVENTS:
         return
     cap = tracer.active
-    if cap is None:
+    col_cap = tracer.collect_cap if cap is None else None
+    if cap is None and col_cap is None:
         return
 
     if event == "open":
         path_arg = args[0] if args else None
         mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
         if "w" not in mode and "x" not in mode and "a" not in mode:
-            rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
-            if rel is not None and not rel.endswith(".pyc"):
-                cap.read_assets.add(rel)
-    elif event in ("os.listdir", "os.scandir"):
-        path_arg = args[0] if args else "."
-        rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
-        if rel is not None:
-            cap.listed_dirs.add(rel)
-    elif event == "subprocess.Popen":
-        cap.taint_reasons.add("dynamic:subprocess.Popen")
-        argv = args[1] if len(args) > 1 else ()
-        if isinstance(argv, (list, tuple)):
-            for part in argv:
-                rel = _normalize_repo_rel(part, tracer.root_str, tracer.root_lower)
+            if cap is not None:
+                rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
                 if rel is not None:
-                    cap.read_assets.add(rel)
+                    if not rel.endswith(".pyc"):
+                        cap.read_assets.add(rel)
+                elif not _is_benign_external_path(
+                    path_arg, tracer.root_str, tracer.root_lower, tracer.benign_external_prefixes
+                ):
+                    cap.taint_reasons.add("dynamic:external_file_read")
+            elif col_cap is not None:
+                caller_rel = _repo_caller_rel(tracer.root_str, tracer.root_lower)
+                if caller_rel is not None:
+                    rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
+                    if rel is not None:
+                        if not rel.endswith(".pyc"):
+                            col_cap.read_assets.add(rel)
+                            tracer.record_import_asset(caller_rel, rel)
+                    elif not _is_benign_external_path(
+                        path_arg,
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.benign_external_prefixes,
+                    ):
+                        col_cap.taint_reasons.add("dynamic:external_file_read")
+                        tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
+    elif event in ("os.listdir", "os.scandir"):
+        path_arg = args[0] if (args and args[0] is not None) else "."
+        if cap is not None:
+            rel = _normalize_repo_rel(
+                path_arg, tracer.root_str, tracer.root_lower, allow_root=True
+            )
+            if rel is not None:
+                cap.listed_dirs.add(rel)
+        elif col_cap is not None:
+            caller_rel = _repo_caller_rel(tracer.root_str, tracer.root_lower)
+            if caller_rel is not None:
+                rel = _normalize_repo_rel(
+                    path_arg, tracer.root_str, tracer.root_lower, allow_root=True
+                )
+                if rel is not None:
+                    col_cap.listed_dirs.add(rel)
+                    tracer.record_import_dir(caller_rel, rel)
+    elif event == "subprocess.Popen":
+        target = cap if cap is not None else col_cap
+        if target is not None and (
+            cap is not None or _repo_caller_rel(tracer.root_str, tracer.root_lower) is not None
+        ):
+            target.taint_reasons.add("dynamic:subprocess.Popen")
+            argv = args[1] if len(args) > 1 else ()
+            if isinstance(argv, (list, tuple)):
+                for part in argv:
+                    rel = _normalize_repo_rel(part, tracer.root_str, tracer.root_lower)
+                    if rel is not None:
+                        target.read_assets.add(rel)
     elif event == "socket.connect":
-        cap.taint_reasons.add("dynamic:socket.connect")
+        target = cap if cap is not None else col_cap
+        if target is not None and (
+            cap is not None or _repo_caller_rel(tracer.root_str, tracer.root_lower) is not None
+        ):
+            target.taint_reasons.add("dynamic:socket.connect")
 
 
 def _install_environ_read_proxy() -> None:
@@ -242,7 +517,8 @@ def _install_environ_read_proxy() -> None:
         if tracer is None or self is not os.environ:
             return orig(self, key)
         cap = tracer.active
-        if cap is None:
+        col_cap = tracer.collect_cap if cap is None else None
+        if cap is None and col_cap is None:
             return orig(self, key)
 
         if isinstance(key, str):
@@ -254,10 +530,23 @@ def _install_environ_read_proxy() -> None:
             val = orig(self, key)
         except KeyError:
             if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-                cap.env_vars_read.setdefault(norm_key, None)
+                if cap is not None:
+                    cap.env_vars_read.setdefault(norm_key, None)
+                elif col_cap is not None:
+                    caller_rel = _repo_caller_rel(tracer.root_str, tracer.root_lower)
+                    if caller_rel is not None:
+                        col_cap.env_vars_read.setdefault(norm_key, None)
+                        tracer.record_import_env(caller_rel, norm_key, None)
             raise
         if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-            cap.env_vars_read[norm_key] = val if isinstance(val, str) else str(val)
+            str_val = val if isinstance(val, str) else str(val)
+            if cap is not None:
+                cap.env_vars_read[norm_key] = str_val
+            elif col_cap is not None:
+                caller_rel = _repo_caller_rel(tracer.root_str, tracer.root_lower)
+                if caller_rel is not None:
+                    col_cap.env_vars_read[norm_key] = str_val
+                    tracer.record_import_env(caller_rel, norm_key, str_val)
         return val
 
     environ_cls.__getitem__ = _traced_getitem  # type: ignore[method-assign]
@@ -274,6 +563,7 @@ class _WorkerTracer:
         capture_symbols: bool = False,
         tainted_markers: frozenset[str] = _DEFAULT_TAINTED_MARKERS,
         tainted_fixtures: frozenset[str] = _DEFAULT_TAINTED_FIXTURES,
+        extra_benign_dirs: tuple[str, ...] = (),
     ) -> None:
         self.root = root.resolve()
         root_s = str(self.root)
@@ -281,18 +571,47 @@ class _WorkerTracer:
             root_s = root_s + os.sep
         self.root_str = root_s
         self.root_lower = root_s.lower()
+        self.benign_external_prefixes = _build_benign_external_prefixes(
+            self.root, extra_dirs=extra_benign_dirs
+        )
         self.granularity = granularity
-        self.capture_symbols = capture_symbols
+        self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         self.tainted_markers = tainted_markers
         self.tainted_fixtures = tainted_fixtures
         self.active: _ActiveTestCapture | None = None
+        self.collect_cap: _CollectionCapture | None = None
+        self._unit_collect_cap: _CollectionCapture | None = None
+        self._boot_collect_cap = _CollectionCapture()
+        # Persistent worker-level import-time captures keyed by repo-relative module path
+        # so modules already cached in sys.modules from earlier units remain tracked.
+        self._import_env_by_file: dict[str, dict[str, str | None]] = {}
+        self._import_assets_by_file: dict[str, set[str]] = {}
+        self._import_dirs_by_file: dict[str, set[str]] = {}
+        self._import_taints_by_file: dict[str, set[str]] = {}
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
+        self._needs_restart: bool = False
         self.tool_id: int | None = None
         self.backend = "none"
         self._filename_cache: dict[str, str | None] = {}
         self._installed = False
+
+    def record_import_env(self, caller_rel: str, key: str, val: str | None) -> None:
+        bucket = self._import_env_by_file.setdefault(caller_rel, {})
+        if val is None:
+            bucket.setdefault(key, None)
+        else:
+            bucket[key] = val
+
+    def record_import_asset(self, caller_rel: str, rel: str) -> None:
+        self._import_assets_by_file.setdefault(caller_rel, set()).add(rel)
+
+    def record_import_dir(self, caller_rel: str, rel: str) -> None:
+        self._import_dirs_by_file.setdefault(caller_rel, set()).add(rel)
+
+    def record_import_taint(self, caller_rel: str, reason: str) -> None:
+        self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
     def _rel_cached(self, filename: str) -> str | None:
         cached = self._filename_cache.get(filename, False)
@@ -301,6 +620,19 @@ class _WorkerTracer:
         rel = _normalize_repo_rel(filename, self.root_str, self.root_lower)
         self._filename_cache[filename] = rel
         return rel
+
+    def begin_boot_capture(self) -> None:
+        """Capture repo-frame os.environ reads during worker boot (e.g. conftest import)."""
+        global _ACTIVE_TRACER
+        _install_environ_read_proxy()
+        self.collect_cap = self._boot_collect_cap
+        _ACTIVE_TRACER = self
+
+    def end_boot_capture(self) -> None:
+        global _ACTIVE_TRACER
+        self.collect_cap = None
+        if not self._installed and _ACTIVE_TRACER is self:
+            _ACTIVE_TRACER = None
 
     def install(self) -> None:
         global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
@@ -335,17 +667,30 @@ class _WorkerTracer:
     def pause(self) -> None:
         global _ACTIVE_TRACER
         self.active = None
+        self.collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
 
     def resume(self, granularity: str, capture_symbols: bool) -> None:
         global _ACTIVE_TRACER
         self.granularity = granularity
-        self.capture_symbols = capture_symbols
+        self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         if not self._installed:
             self.install()
         else:
             _ACTIVE_TRACER = self
+            if self.tool_id is not None:
+                self.backend = f"sys.monitoring.PY_START+DISABLE({self.granularity})+audit+environ"
+
+    def begin_collect(self) -> None:
+        """Start capturing import/collection-time env vars, file reads, and dir listings."""
+        self.active = None
+        self.collect_cap = _CollectionCapture()
+        self._unit_collect_cap = self.collect_cap
+        self._needs_restart = True
+
+    def end_collect(self) -> None:
+        self.collect_cap = None
 
     def uninstall(self) -> None:
         global _ACTIVE_TRACER
@@ -353,6 +698,7 @@ class _WorkerTracer:
             return
         self._installed = False
         self.active = None
+        self.collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
         if self.tool_id is not None and hasattr(sys, "monitoring"):
@@ -380,6 +726,35 @@ class _WorkerTracer:
                     self.file_sym_accum.add(sym)
         return sys.monitoring.DISABLE
 
+    def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
+        """Merge boot, per-unit collection, and prior non-test import captures into `cap`."""
+        for col in (self._boot_collect_cap, self._unit_collect_cap):
+            if col is None:
+                continue
+            cap.read_assets.update(col.read_assets)
+            cap.listed_dirs.update(col.listed_dirs)
+            cap.taint_reasons.update(col.taint_reasons)
+            for k, v in col.env_vars_read.items():
+                if k not in cap.env_vars_read:
+                    cap.env_vars_read[k] = v
+
+        # Merge prior-unit import-time env/asset reads from this test file itself and any
+        # imported non-test repository modules (already cached in sys.modules).
+        for src_rel, env_map in self._import_env_by_file.items():
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+                for k, v in env_map.items():
+                    if k not in cap.env_vars_read:
+                        cap.env_vars_read[k] = v
+        for src_rel, assets in self._import_assets_by_file.items():
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+                cap.read_assets.update(assets)
+        for src_rel, dirs in self._import_dirs_by_file.items():
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+                cap.listed_dirs.update(dirs)
+        for src_rel, taints in self._import_taints_by_file.items():
+            if src_rel == cap.file_path:
+                cap.taint_reasons.update(taints)
+
     def begin_test(self, item: Any) -> None:
         rel_file = _normalize_repo_rel(getattr(item, "path", ""), self.root_str, self.root_lower)
         if rel_file is None:
@@ -394,7 +769,12 @@ class _WorkerTracer:
             if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
 
-        should_restart = self.granularity == "test" or rel_file != self.last_file_path
+        should_restart = (
+            self._needs_restart
+            or self.granularity in ("test", "symbol")
+            or rel_file != self.last_file_path
+        )
+        self._needs_restart = False
         if rel_file != self.last_file_path:
             self.last_file_path = rel_file
             self.file_py_accum.clear()
@@ -417,6 +797,7 @@ class _WorkerTracer:
         self.active = None
         if cap is None:
             return None
+        self._merge_collection_capture(cap)
         duration_ms = (time.perf_counter_ns() - cap.start_ns) / 1_000_000.0
         exec_py = (
             sorted(self.file_py_accum | cap.executed_py_files)
@@ -442,6 +823,11 @@ class _WorkerTracer:
             "markers": cap.markers,
             "taint_reasons": sorted(cap.taint_reasons),
         }
+
+
+def _looks_like_test_rel(rel_path: str) -> bool:
+    base = rel_path.rsplit("/", 1)[-1]
+    return base.startswith("test_") or base.endswith("_test.py")
 
 
 # ---------------------------------------------------------------------------
@@ -851,8 +1237,151 @@ def _has_unverified_collection_hooks(
     return False
 
 
+_PYTEST_RUNTEST_HOOK_NAMES = (
+    "pytest_runtest_protocol",
+    "pytest_runtest_logstart",
+    "pytest_runtest_logfinish",
+    "pytest_runtest_setup",
+    "pytest_runtest_call",
+    "pytest_runtest_teardown",
+    "pytest_runtest_makereport",
+    "pytest_runtest_logreport",
+)
+
+_NON_FASTPATH_PYTEST_MODS = frozenset(
+    {
+        "_pytest.junitxml",
+        "_pytest.debugging",
+        "_pytest.setuponly",
+        "_pytest.stepwise",
+    }
+)
+
+
+def _has_custom_runtest_hooks(
+    item: Any,
+    worker_plugin: Any,
+    cache: dict[tuple[str, int], bool],
+) -> bool:
+    """Return True if any non-builtin plugin or conftest implements a pytest_runtest_* hook."""
+    config = getattr(item, "config", None)
+    pm = getattr(config, "pluginmanager", None) if config is not None else None
+    plugins_len = len(pm.get_plugins()) if pm is not None else -1
+    item_path = getattr(item, "path", None)
+    dir_key = str(Path(str(item_path)).parent) if item_path else ""
+    cache_key = (dir_key, plugins_len)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    hook_relay = getattr(item, "ihook", None)
+    if hook_relay is None and pm is not None:
+        hook_relay = getattr(pm, "hook", None)
+    if hook_relay is None:
+        cache[cache_key] = True
+        return True
+
+    for hname in _PYTEST_RUNTEST_HOOK_NAMES:
+        hook = getattr(hook_relay, hname, None)
+        if hook is None:
+            continue
+        get_hookimpls = getattr(hook, "get_hookimpls", None)
+        if not callable(get_hookimpls):
+            cache[cache_key] = True
+            return True
+        for impl in get_hookimpls():
+            if impl.plugin is worker_plugin:
+                continue
+            mod = getattr(impl.function, "__module__", "") or ""
+            if not mod.startswith("_pytest.") or mod in _NON_FASTPATH_PYTEST_MODS:
+                cache[cache_key] = True
+                return True
+
+    cache[cache_key] = False
+    return False
+
+
+def _catch_warnings_context(
+    py_config: Any,
+    ihook: Any,
+    when: str,
+    item: Any = None,
+) -> contextlib.AbstractContextManager[Any]:
+    """Wrap execution in pytest's configured warning filter context (with safe version fallback)."""
+    pm = getattr(py_config, "pluginmanager", None)
+    if pm is not None and not pm.hasplugin("warnings"):
+        return contextlib.nullcontext()
+    try:
+        from _pytest.warnings import catch_warnings_for_item
+
+        return catch_warnings_for_item(
+            config=py_config,
+            ihook=ihook,
+            when=when,  # type: ignore[arg-type]
+            item=item,
+        )
+    except Exception:
+        return warnings.catch_warnings()
+
+
+@contextlib.contextmanager
+def _assertion_compare_context(item: Any) -> Any:
+    """Bind `_pytest.assertion.util._reprcompare` so fast-path assertions show full pytest diffs."""
+    try:
+        from _pytest.assertion import truncate, util
+    except Exception:
+        yield
+        return
+
+    ihook = item.ihook
+    config = item.config
+    materialize = getattr(truncate, "materialize_with_truncation", None)
+    truncate_old = getattr(truncate, "truncate_if_required", None)
+
+    def callbinrepr(op: str, left: object, right: object) -> str | None:
+        hook_result = ihook.pytest_assertrepr_compare(
+            config=config, op=op, left=left, right=right
+        )
+        for new_expl in hook_result:
+            if new_expl:
+                if materialize is not None:
+                    new_expl = materialize(new_expl, config)
+                elif truncate_old is not None:
+                    new_expl = truncate_old(new_expl, item)
+                if new_expl:
+                    new_expl = [line.replace("\n", "\\n") for line in new_expl]
+                    res = "\n~".join(new_expl)
+                    if config.getvalue("assertmode") == "rewrite":
+                        res = res.replace("%", "%%")
+                    return res
+        return None
+
+    saved_reprcompare = getattr(util, "_reprcompare", None)
+    saved_assertion_pass = getattr(util, "_assertion_pass", None)
+    has_config_attr = hasattr(util, "_config")
+    saved_config = getattr(util, "_config", None) if has_config_attr else None
+
+    util._reprcompare = callbinrepr
+    if has_config_attr:
+        util._config = config
+    if hasattr(ihook, "pytest_assertion_pass") and ihook.pytest_assertion_pass.get_hookimpls():
+
+        def call_assertion_pass_hook(lineno: int, orig: str, expl: str) -> None:
+            ihook.pytest_assertion_pass(item=item, lineno=lineno, orig=orig, expl=expl)
+
+        util._assertion_pass = call_assertion_pass_hook
+
+    try:
+        yield
+    finally:
+        util._reprcompare = saved_reprcompare
+        util._assertion_pass = saved_assertion_pass
+        if has_config_attr:
+            util._config = saved_config
+
+
 class _WorkerPlugin:
-    """Lightweight pytest plugin to track deselected items, collected modules, and errors."""
+    """Lightweight pytest plugin to track deselected items, collected modules, reports, and errors."""
 
     def __init__(self, root_str: str, root_lower: str, module_cls: type[Any]) -> None:
         self._root_str = root_str
@@ -864,6 +1393,8 @@ class _WorkerPlugin:
         self.collected_modules: set[str] = set()
         self.any_non_module_collect_skipped: bool = False
         self._collectors_by_nodeid: dict[str, list[Any]] = {}
+        self._capturing_reports: bool = False
+        self._item_reports: list[Any] = []
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
@@ -872,6 +1403,20 @@ class _WorkerPlugin:
         self.collected_modules = set()
         self.any_non_module_collect_skipped = False
         self._collectors_by_nodeid = {}
+
+    def begin_item_reports(self) -> None:
+        self._item_reports = []
+        self._capturing_reports = True
+
+    def finish_item_reports(self) -> list[Any]:
+        self._capturing_reports = False
+        reports = self._item_reports
+        self._item_reports = []
+        return reports
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        if self._capturing_reports:
+            self._item_reports.append(report)
 
     def pytest_deselected(self, items: list[Any]) -> None:
         self.deselected_count += len(items)
@@ -932,9 +1477,14 @@ def _check_fast_path(
     item: Any,
     module_safe_cache: dict[Path, bool],
     pure_autouse_guards: frozenset[str],
+    worker_plugin: Any,
+    runtest_hook_cache: dict[tuple[str, int], bool],
 ) -> tuple[bool, list[Any]]:
     """Return (eligible, zero_arg_cleanup_funcs) with strict conservative parity checks."""
     if type(item).__name__ != "Function":
+        return False, []
+
+    if _has_custom_runtest_hooks(item, worker_plugin, runtest_hook_cache):
         return False, []
 
     cls = getattr(item, "cls", None)
@@ -951,6 +1501,12 @@ def _check_fast_path(
         ):
             if hasattr(cls, hook_name):
                 return False, []
+        raw_desc = inspect.getattr_static(cls, item.originalname, None)
+        if not (
+            isinstance(raw_desc, (staticmethod, classmethod))
+            or inspect.isfunction(raw_desc)
+        ):
+            return False, []
 
     mod = getattr(item, "module", None)
     if mod is not None:
@@ -1019,10 +1575,25 @@ def _check_fast_path(
             # Opt-in project `.pyrn.toml` `pure_autouse_guards` (strictly autouse, not explicitly requested).
             if fname in pure_autouse_guards and fname not in argnames:
                 continue
+            # Class-defined fixtures (which bind `self`/`cls` on the test instance) MUST run via full pytest.
+            fdef_node = getattr(fdef, "node", None)
+            fdef_baseid = str(getattr(fdef, "baseid", "") or "")
+            if (
+                inspect.ismethod(fn)
+                or type(fdef_node).__name__ == "Class"
+                or "::" in fdef_baseid
+                or (cls is not None and inspect.getattr_static(cls, fname, None) is not None)
+            ):
+                return False, []
             # Zero-argument, non-generator, function-scoped autouse cleanup functions.
+            try:
+                sig_params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                return False, []
             if (
                 fname not in argnames
                 and not getattr(fdef, "argnames", ())
+                and len(sig_params) == 0
                 and not inspect.isgeneratorfunction(fn)
                 and not inspect.iscoroutinefunction(fn)
                 and getattr(fdef, "scope", "function") == "function"
@@ -1044,98 +1615,119 @@ def _run_direct_fast_path(
     session: Any,
     keepalive_sentinel: Any,
 ) -> dict[str, Any]:
-    """Execute a provably pure test directly without pytest per-item hook/fixture overhead."""
+    """Execute a provably pure test directly with pytest warning, assertion, and env parity."""
     import pytest
 
-    if len(session._setupstate.stack) > 1:
-        session._setupstate.teardown_exact(keepalive_sentinel)
-
+    prev_current_test = os.environ.get("PYTEST_CURRENT_TEST")
     t_setup0 = time.perf_counter()
     try:
-        for fn in cleanup_funcs:
-            fn()
-        cls = getattr(item, "cls", None)
-        if cls is not None:
-            instance = cls()
-            raw_func = getattr(item, "_obj", None) or getattr(cls, item.originalname)
-            callable_obj = raw_func.__get__(instance, cls)
+        with _catch_warnings_context(item.config, item.ihook, "runtest", item):
+            os.environ["PYTEST_CURRENT_TEST"] = f"{item.nodeid} (setup)"
+            try:
+                if len(session._setupstate.stack) > 1:
+                    session._setupstate.teardown_exact(keepalive_sentinel)
+                for fn in cleanup_funcs:
+                    fn()
+                cls = getattr(item, "cls", None)
+                if cls is not None:
+                    raw_desc = inspect.getattr_static(cls, item.originalname, None)
+                    if isinstance(raw_desc, staticmethod):
+                        callable_obj = raw_desc.__get__(None, cls)
+                    elif isinstance(raw_desc, classmethod):
+                        callable_obj = raw_desc.__get__(None, cls)
+                    else:
+                        instance = cls()
+                        if raw_desc is not None and hasattr(raw_desc, "__get__"):
+                            callable_obj = raw_desc.__get__(instance, cls)
+                        else:
+                            callable_obj = getattr(instance, item.originalname)
+                else:
+                    callable_obj = item.obj
+            except pytest.skip.Exception as exc:
+                setup_ms = (time.perf_counter() - t_setup0) * 1000.0
+                return {
+                    "outcome": "skipped",
+                    "setup_ms": round(setup_ms, 3),
+                    "call_ms": 0.0,
+                    "teardown_ms": 0.0,
+                    "fast_path": True,
+                    "longrepr": str(exc) if str(exc) else None,
+                }
+            except pytest.xfail.Exception as exc:
+                setup_ms = (time.perf_counter() - t_setup0) * 1000.0
+                return {
+                    "outcome": "xfailed",
+                    "setup_ms": round(setup_ms, 3),
+                    "call_ms": 0.0,
+                    "teardown_ms": 0.0,
+                    "fast_path": True,
+                    "longrepr": str(exc) if str(exc) else None,
+                }
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, pytest.exit.Exception)):
+                    raise
+                setup_ms = (time.perf_counter() - t_setup0) * 1000.0
+                return {
+                    "outcome": "error",
+                    "setup_ms": round(setup_ms, 3),
+                    "call_ms": 0.0,
+                    "teardown_ms": 0.0,
+                    "fast_path": True,
+                    "longrepr": traceback.format_exc().rstrip(),
+                }
+
+            callspec = getattr(item, "callspec", None)
+            kwargs = dict(callspec.params) if callspec is not None else {}
+            setup_ms = (time.perf_counter() - t_setup0) * 1000.0
+
+            buf_out = io.StringIO()
+            buf_err = io.StringIO()
+            outcome = "passed"
+            longrepr: str | None = None
+
+            os.environ["PYTEST_CURRENT_TEST"] = f"{item.nodeid} (call)"
+            t_call0 = time.perf_counter()
+            try:
+                with (
+                    _assertion_compare_context(item),
+                    contextlib.redirect_stdout(buf_out),
+                    contextlib.redirect_stderr(buf_err),
+                ):
+                    callable_obj(**kwargs)
+            except pytest.skip.Exception as exc:
+                outcome = "skipped"
+                longrepr = str(exc) if str(exc) else None
+            except pytest.xfail.Exception as exc:
+                outcome = "xfailed"
+                longrepr = str(exc) if str(exc) else None
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, pytest.exit.Exception)):
+                    raise
+                outcome = "failed"
+                tb = traceback.format_exc()
+                out_s = buf_out.getvalue()
+                err_s = buf_err.getvalue()
+                parts = [tb.rstrip()]
+                if out_s:
+                    parts.append(f"--- Captured stdout ---\n{out_s.rstrip()}")
+                if err_s:
+                    parts.append(f"--- Captured stderr ---\n{err_s.rstrip()}")
+                longrepr = "\n".join(parts)
+            call_ms = (time.perf_counter() - t_call0) * 1000.0
+
+            return {
+                "outcome": outcome,
+                "setup_ms": round(setup_ms, 3),
+                "call_ms": round(call_ms, 3),
+                "teardown_ms": 0.0,
+                "fast_path": True,
+                "longrepr": longrepr,
+            }
+    finally:
+        if prev_current_test is None:
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
         else:
-            callable_obj = item.obj
-    except pytest.skip.Exception as exc:
-        setup_ms = (time.perf_counter() - t_setup0) * 1000.0
-        return {
-            "outcome": "skipped",
-            "setup_ms": round(setup_ms, 3),
-            "call_ms": 0.0,
-            "teardown_ms": 0.0,
-            "fast_path": True,
-            "longrepr": str(exc) if str(exc) else None,
-        }
-    except pytest.xfail.Exception as exc:
-        setup_ms = (time.perf_counter() - t_setup0) * 1000.0
-        return {
-            "outcome": "xfailed",
-            "setup_ms": round(setup_ms, 3),
-            "call_ms": 0.0,
-            "teardown_ms": 0.0,
-            "fast_path": True,
-            "longrepr": str(exc) if str(exc) else None,
-        }
-    except BaseException as exc:
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        setup_ms = (time.perf_counter() - t_setup0) * 1000.0
-        return {
-            "outcome": "error",
-            "setup_ms": round(setup_ms, 3),
-            "call_ms": 0.0,
-            "teardown_ms": 0.0,
-            "fast_path": True,
-            "longrepr": traceback.format_exc().rstrip(),
-        }
-
-    callspec = getattr(item, "callspec", None)
-    kwargs = dict(callspec.params) if callspec is not None else {}
-    setup_ms = (time.perf_counter() - t_setup0) * 1000.0
-
-    buf_out = io.StringIO()
-    buf_err = io.StringIO()
-    outcome = "passed"
-    longrepr: str | None = None
-
-    t_call0 = time.perf_counter()
-    try:
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            callable_obj(**kwargs)
-    except pytest.skip.Exception as exc:
-        outcome = "skipped"
-        longrepr = str(exc) if str(exc) else None
-    except pytest.xfail.Exception as exc:
-        outcome = "xfailed"
-        longrepr = str(exc) if str(exc) else None
-    except BaseException as exc:
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        outcome = "failed"
-        tb = traceback.format_exc()
-        out_s = buf_out.getvalue()
-        err_s = buf_err.getvalue()
-        parts = [tb.rstrip()]
-        if out_s:
-            parts.append(f"--- Captured stdout ---\n{out_s.rstrip()}")
-        if err_s:
-            parts.append(f"--- Captured stderr ---\n{err_s.rstrip()}")
-        longrepr = "\n".join(parts)
-    call_ms = (time.perf_counter() - t_call0) * 1000.0
-
-    return {
-        "outcome": outcome,
-        "setup_ms": round(setup_ms, 3),
-        "call_ms": round(call_ms, 3),
-        "teardown_ms": 0.0,
-        "fast_path": True,
-        "longrepr": longrepr,
-    }
+            os.environ["PYTEST_CURRENT_TEST"] = prev_current_test
 
 
 def _format_report_sections(reports: list[Any]) -> str:
@@ -1157,15 +1749,72 @@ def _format_report_sections(reports: list[Any]) -> str:
     return "\n".join(parts)
 
 
-def _run_full_pytest_item(item: Any, nextitem: Any) -> dict[str, Any]:
-    """Execute one item through pytest's exact native runtestprotocol."""
-    from _pytest.runner import runtestprotocol
+def _is_subtest_report(rep: Any) -> bool:
+    return type(rep).__name__ == "SubtestReport" or hasattr(rep, "context")
 
-    reports = runtestprotocol(item, log=True, nextitem=nextitem)
-    rep_map = {r.when: r for r in reports}
-    setup_r = rep_map.get("setup")
-    call_r = rep_map.get("call")
-    teardown_r = rep_map.get("teardown")
+
+def _format_subtest_failure(sr: Any) -> str:
+    desc_fn = getattr(sr, "_sub_test_description", None)
+    if callable(desc_fn):
+        desc = str(desc_fn())
+    else:
+        ctx = getattr(sr, "context", None)
+        bits: list[str] = []
+        if ctx is not None:
+            msg = getattr(ctx, "msg", None)
+            if msg is not None:
+                bits.append(f"[{msg}]")
+            kwargs = getattr(ctx, "kwargs", None) or getattr(ctx, "params", None) or {}
+            if kwargs:
+                bits.append("(" + ", ".join(f"{k}={v}" for k, v in kwargs.items()) + ")")
+        desc = " ".join(bits) or "(<subtest>)"
+    sr_txt = getattr(sr, "longreprtext", None) or (
+        str(sr.longrepr) if getattr(sr, "longrepr", None) else ""
+    )
+    if sr_txt:
+        return f"--- SUBFAILED {desc} ---\n{sr_txt.rstrip()}"
+    return f"--- SUBFAILED {desc} ---"
+
+
+def _run_full_pytest_item(
+    item: Any,
+    nextitem: Any,
+    worker_plugin: _WorkerPlugin,
+) -> dict[str, Any]:
+    """Execute one item through pytest's full `pytest_runtest_protocol` hook chain."""
+    worker_plugin.begin_item_reports()
+    try:
+        item.ihook.pytest_runtest_protocol(item=item, nextitem=nextitem)
+    finally:
+        reports = worker_plugin.finish_item_reports()
+
+    # Group logged reports by attempt so rerun plugins (e.g. pytest-rerunfailures)
+    # retain only the final attempt's setup/call/subtest/teardown outcome.
+    attempts: list[list[Any]] = []
+    for rep in reports:
+        if not _is_subtest_report(rep) and getattr(rep, "when", None) == "setup":
+            attempts.append([rep])
+        elif attempts:
+            attempts[-1].append(rep)
+        else:
+            attempts.append([rep])
+    final_reports = attempts[-1] if attempts else []
+
+    setup_r: Any = None
+    call_r: Any = None
+    teardown_r: Any = None
+    subtest_reports: list[Any] = []
+    for rep in final_reports:
+        if _is_subtest_report(rep):
+            subtest_reports.append(rep)
+            continue
+        when = getattr(rep, "when", None)
+        if when == "setup":
+            setup_r = rep
+        elif when == "call":
+            call_r = rep
+        elif when == "teardown":
+            teardown_r = rep
 
     setup_ms = (setup_r.duration * 1000.0) if setup_r else 0.0
     call_ms = (call_r.duration * 1000.0) if call_r else 0.0
@@ -1199,6 +1848,13 @@ def _run_full_pytest_item(item: Any, nextitem: Any) -> dict[str, Any]:
             else:
                 outcome = "passed"
 
+    failed_subtests = [sr for sr in subtest_reports if getattr(sr, "failed", False)]
+    if failed_subtests:
+        if outcome in ("passed", "xpassed"):
+            outcome = "failed"
+        sub_text = "\n".join(_format_subtest_failure(sr) for sr in failed_subtests)
+        longrepr = f"{longrepr}\n{sub_text}" if longrepr else sub_text
+
     if teardown_r and teardown_r.failed:
         if outcome == "passed":
             outcome = "error"
@@ -1206,7 +1862,7 @@ def _run_full_pytest_item(item: Any, nextitem: Any) -> dict[str, Any]:
         longrepr = f"{longrepr}\n--- teardown ---\n{td_txt}" if longrepr else td_txt
 
     if outcome in ("failed", "error"):
-        sections_text = _format_report_sections([setup_r, call_r, teardown_r])
+        sections_text = _format_report_sections([setup_r, call_r, *failed_subtests, teardown_r])
         if sections_text:
             longrepr = f"{longrepr}\n{sections_text}" if longrepr else sections_text
 
@@ -1368,6 +2024,176 @@ def _create_coverage_controller(
         return None
 
 
+_CONFLICTING_ADDOPTS_WITH_ARG = frozenset(
+    {
+        "-n",
+        "--numprocesses",
+        "--maxprocesses",
+        "--max-worker-restart",
+        "--dist",
+        "--tx",
+        "--rsyncdir",
+        "--rsyncignore",
+        "--cov-report",
+        "--cov-config",
+        "--cov-fail-under",
+        "--cov-context",
+        "--lfnf",
+        "--last-failed-no-failures",
+    }
+)
+_CONFLICTING_ADDOPTS_OPTIONAL_ARG = frozenset({"--cov", "--cache-show"})
+_CONFLICTING_ADDOPTS_BOOL = frozenset(
+    {
+        "--looponfail",
+        "--boxed",
+        "--forked",
+        "--loadscope-reorder",
+        "--worksteal",
+        "--cov-reset",
+        "--no-cov-on-fail",
+        "--no-cov",
+        "--cov-append",
+        "--cov-branch",
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--nf",
+        "--new-first",
+        "--cache-clear",
+    }
+)
+_DISABLED_WORKER_PLUGINS = frozenset(
+    {"xdist", "xdist.looponfail", "cov", "pytest_cov", "cacheprovider"}
+)
+
+
+def _strip_conflicting_addopts(tokens: list[str]) -> list[str]:
+    """Strip only addopts flags that conflict with pyrn's disabled worker plugins."""
+    kept: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        flag = tok.split("=", 1)[0]
+        has_eq = "=" in tok
+
+        if tok in _CONFLICTING_ADDOPTS_BOOL:
+            i += 1
+            continue
+        if flag in _CONFLICTING_ADDOPTS_WITH_ARG:
+            if has_eq:
+                i += 1
+            elif i + 1 < n and not tokens[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if flag in _CONFLICTING_ADDOPTS_OPTIONAL_ARG:
+            if has_eq:
+                i += 1
+            elif i + 1 < n and not tokens[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("-n") and len(tok) > 2 and not tok.startswith("--"):
+            i += 1
+            continue
+        if tok == "-p" and i + 1 < n and tokens[i + 1] in _DISABLED_WORKER_PLUGINS:
+            i += 2
+            continue
+        if (
+            tok.startswith("-p")
+            and len(tok) > 2
+            and not tok.startswith("--")
+            and tok[2:] in _DISABLED_WORKER_PLUGINS
+        ):
+            i += 1
+            continue
+        kept.append(tok)
+        i += 1
+    return kept
+
+
+def _extract_ini_overrides_and_inifile(
+    config_file: str | None, extra_pytest_args: list[str]
+) -> tuple[str | None, list[str]]:
+    inifile = config_file
+    overrides: list[str] = []
+    i = 0
+    n = len(extra_pytest_args)
+    while i < n:
+        tok = extra_pytest_args[i]
+        if tok in ("-o", "--override-ini") and i + 1 < n:
+            overrides.append(extra_pytest_args[i + 1])
+            i += 2
+        elif tok.startswith("--override-ini="):
+            overrides.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok.startswith("-o") and len(tok) > 2 and not tok.startswith("--"):
+            overrides.append(tok[2:])
+            i += 1
+        elif tok == "-c" and i + 1 < n:
+            inifile = extra_pytest_args[i + 1]
+            i += 2
+        elif tok.startswith("-c") and len(tok) > 2 and not tok.startswith("--"):
+            inifile = tok[2:]
+            i += 1
+        else:
+            i += 1
+    return inifile, overrides
+
+
+def _compute_sanitized_addopts_override(
+    project_root: Path,
+    config_file: str | None,
+    extra_pytest_args: list[str],
+    seed_args: list[str],
+) -> str | None:
+    """Inspect active pytest config `addopts`; return sanitized `-o addopts=...` value ONLY if conflicts exist."""
+    try:
+        from _pytest.config.findpaths import determine_setup
+    except Exception:
+        return None
+    inifile, overrides = _extract_ini_overrides_and_inifile(config_file, extra_pytest_args)
+    try:
+        sig = inspect.signature(determine_setup)
+        kwargs: dict[str, Any] = {
+            "inifile": inifile,
+            "args": seed_args,
+            "rootdir_cmd_arg": str(project_root),
+            "invocation_dir": project_root,
+        }
+        if "override_ini" in sig.parameters:
+            kwargs["override_ini"] = overrides
+        _, _, inicfg, *_ = determine_setup(**kwargs)
+    except Exception:
+        return None
+
+    raw_val = inicfg.get("addopts") if isinstance(inicfg, dict) else None
+    if raw_val is None:
+        return None
+    if hasattr(raw_val, "value"):
+        raw_val = raw_val.value
+    if isinstance(raw_val, str):
+        try:
+            tokens = shlex.split(raw_val)
+        except ValueError:
+            return None
+    elif isinstance(raw_val, (list, tuple)):
+        tokens = [str(x) for x in raw_val]
+    else:
+        return None
+    if not tokens:
+        return None
+    kept = _strip_conflicting_addopts(tokens)
+    if kept == tokens:
+        return None
+    return shlex.join(kept)
+
+
 def main() -> int:
     t_boot0 = time.perf_counter()
     if len(sys.argv) < 2:
@@ -1476,6 +2302,15 @@ def main() -> int:
     root_str = root_s
     root_lower = root_s.lower()
     worker_plugin = _WorkerPlugin(root_str, root_lower, pytest.Module)
+    extra_benign: list[str] = []
+    if sqlite_template_path:
+        extra_benign.append(os.path.dirname(os.path.abspath(sqlite_template_path)))
+    tracer = _WorkerTracer(
+        root=project_root,
+        tainted_markers=tainted_markers,
+        tainted_fixtures=tainted_fixtures,
+        extra_benign_dirs=tuple(extra_benign),
+    )
 
     pytest_args: list[str] = [
         "-p",
@@ -1490,8 +2325,6 @@ def main() -> int:
         str(project_root),
         "--confcutdir",
         str(project_root),
-        "-o",
-        "addopts=",
     ]
     worker_tmp = os.environ.get("TMPDIR") or os.environ.get("TEMP")
     if worker_tmp:
@@ -1502,18 +2335,52 @@ def main() -> int:
         pytest_args.extend(["-m", initial_markers])
     pytest_args.extend(extra_pytest_args)
 
+    seed_args: list[str] = []
     if conftest_seed_dir and Path(conftest_seed_dir).exists():
-        pytest_args.append(str(conftest_seed_dir))
+        seed_args.append(str(conftest_seed_dir))
 
-    devnull_out = io.StringIO()
-    with contextlib.redirect_stdout(devnull_out):
-        py_config = _prepareconfig(pytest_args, plugins=[worker_plugin])
-        py_config._do_configure()
-        session = Session.from_config(py_config)
-        py_config.hook.pytest_sessionstart(session=session)
-        if conftest_seed_dir and Path(conftest_seed_dir).exists():
-            with contextlib.suppress(Exception):
-                py_config.pluginmanager._getconftestmodules(Path(conftest_seed_dir))
+    sanitized_addopts = _compute_sanitized_addopts_override(
+        project_root, config_file, extra_pytest_args, seed_args
+    )
+    if sanitized_addopts is not None:
+        pytest_args.extend(["-o", f"addopts={sanitized_addopts}"])
+
+    if seed_args:
+        pytest_args.extend(seed_args)
+
+    # Temporarily sanitize conflicting worker flags from PYTEST_ADDOPTS during config boot.
+    orig_env_addopts = os.environ.get("PYTEST_ADDOPTS")
+    restored_env_addopts = False
+    if orig_env_addopts:
+        with contextlib.suppress(ValueError):
+            env_tokens = shlex.split(orig_env_addopts)
+            kept_env_tokens = _strip_conflicting_addopts(env_tokens)
+            if kept_env_tokens != env_tokens:
+                os.environ["PYTEST_ADDOPTS"] = shlex.join(kept_env_tokens)
+                restored_env_addopts = True
+
+    devnull_out = _DevNullStream()
+    tracer.begin_boot_capture()
+    try:
+        with contextlib.redirect_stdout(devnull_out):
+            py_config = _prepareconfig(pytest_args, plugins=[worker_plugin])
+            py_config._do_configure()
+            session = Session.from_config(py_config)
+            py_config.hook.pytest_sessionstart(session=session)
+            if conftest_seed_dir and Path(conftest_seed_dir).exists():
+                with contextlib.suppress(Exception):
+                    py_config.pluginmanager._getconftestmodules(Path(conftest_seed_dir))
+    finally:
+        tracer.end_boot_capture()
+        if restored_env_addopts:
+            os.environ["PYTEST_ADDOPTS"] = orig_env_addopts  # type: ignore[assignment]
+
+    # Preserve marker/keyword expressions loaded from project addopts or extra_pytest_args
+    # when per-unit commands omit explicit CLI `-m`/`-k`.
+    default_markexpr: str = (
+        "" if initial_markers else str(getattr(py_config.option, "markexpr", "") or "")
+    )
+    default_keyword: str = str(getattr(py_config.option, "keyword", "") or "")
 
     baseline_plugins: set[int] = {id(p) for p in py_config.pluginmanager.get_plugins()}
     saw_dynamic_plugin_register = [False]
@@ -1549,14 +2416,13 @@ def main() -> int:
         )
 
     worker_executed_any_test = False
+    worker_had_failures = False
+    worker_had_collect_errors = False
+    session_exited: int | None = None
     worker_prior_non_static_files = False
     keepalive_sentinel = _make_keepalive_item(session)
     module_safe_cache: dict[Path, bool] = {}
-    tracer = _WorkerTracer(
-        root=project_root,
-        tainted_markers=tainted_markers,
-        tainted_fixtures=tainted_fixtures,
-    )
+    runtest_hook_cache: dict[tuple[str, int], bool] = {}
 
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 
@@ -1572,6 +2438,7 @@ def main() -> int:
         }
     )
 
+    exit_code = 0
     try:
         while True:
             msg = chan.recv()
@@ -1587,6 +2454,7 @@ def main() -> int:
                 worker_prior_non_static_files = True
                 _invalidate_changed_modules(msg.get("changed_paths") or [], project_root, session)
                 module_safe_cache.clear()
+                runtest_hook_cache.clear()
                 chan.send({"event": "invalidated", "worker_id": worker_id})
                 continue
             if cmd != "run_unit":
@@ -1616,12 +2484,38 @@ def main() -> int:
             unit_maxfail: int | None = int(raw_maxfail) if raw_maxfail is not None and int(raw_maxfail) > 0 else None
             collect_only: bool = bool(msg.get("collect_only", False))
 
+            # Always restore working directory to project root before collecting/executing a unit.
+            with contextlib.suppress(OSError):
+                os.chdir(project_root)
+
+            if session_exited is not None:
+                chan.send(
+                    {
+                        "event": "unit_collected",
+                        "unit_id": unit_id,
+                        "nodeids": [],
+                        "deselected": 0,
+                        "collect_ms": 0.0,
+                    }
+                )
+                chan.send(
+                    {
+                        "event": "unit_done",
+                        "unit_id": unit_id,
+                        "db_setup_ms": 0.0,
+                        "db_template_hit": False,
+                        "db_template_hits": 0,
+                    }
+                )
+                continue
+
             if changed_paths:
                 _invalidate_changed_modules(changed_paths, project_root, session)
                 module_safe_cache.clear()
+                runtest_hook_cache.clear()
 
-            py_config.option.markexpr = markers or ""
-            py_config.option.keyword = keyword or ""
+            py_config.option.markexpr = markers if markers is not None else default_markexpr
+            py_config.option.keyword = keyword if keyword is not None else default_keyword
 
             # Ensure coverage is active BEFORE collection so module-import lines are captured.
             effective_cov_file = unit_cov_file or boot_cov_data_file
@@ -1682,20 +2576,41 @@ def main() -> int:
             db_before_ms = float(db_stats["db_setup_ms"])
             hits_before = int(db_stats["db_template_hits"])
 
+            if trace_enabled:
+                tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)
+                tracer.begin_collect()
+            else:
+                tracer.pause()
+
             t_col0 = time.perf_counter()
             collect_error: str | None = None
             items: list[Any] = []
             try:
-                with contextlib.redirect_stdout(io.StringIO()):
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _catch_warnings_context(py_config, py_config.hook, "collect", None),
+                ):
                     collected = list(session.perform_collect(args=paths, genitems=True))
                 items = collected
             except BaseException as exc:
                 if isinstance(exc, KeyboardInterrupt):
                     raise
+                if isinstance(exc, pytest.exit.Exception):
+                    exit_rc = getattr(exc, "returncode", None)
+                    session_exited = (
+                        int(exit_rc)
+                        if exit_rc is not None
+                        else int(pytest.ExitCode.INTERRUPTED)
+                    )
                 collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+            finally:
+                if trace_enabled:
+                    tracer.end_collect()
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
             if collect_error or worker_plugin.collection_errors:
+                tracer.pause()
+                worker_had_collect_errors = True
                 worker_prior_non_static_files = True
                 err_text = collect_error or "\n".join(worker_plugin.collection_errors)
                 err_payload: dict[str, Any] = {
@@ -1855,6 +2770,7 @@ def main() -> int:
             chan.send(unit_collected_payload)
 
             if collect_only:
+                tracer.pause()
                 if active_cov is not None and cov_running and not continuous_cold_cov:
                     with contextlib.suppress(Exception):
                         active_cov.stop()
@@ -1872,11 +2788,6 @@ def main() -> int:
                 chan.send(done_co_payload)
                 continue
 
-            if trace_enabled:
-                tracer.resume(granularity=trace_granularity, capture_symbols=trace_symbols)
-            else:
-                tracer.pause()
-
             total_items = len(items)
             unit_failures = 0
             capture_disabled = getattr(py_config.option, "capture", None) == "no"
@@ -1892,7 +2803,13 @@ def main() -> int:
                     )
 
                     eligible, cleanup_funcs = (
-                        _check_fast_path(item, module_safe_cache, pure_autouse_guards)
+                        _check_fast_path(
+                            item,
+                            module_safe_cache,
+                            pure_autouse_guards,
+                            worker_plugin,
+                            runtest_hook_cache,
+                        )
                         if (fast_path_enabled and not capture_disabled)
                         else (False, [])
                     )
@@ -1900,15 +2817,34 @@ def main() -> int:
                     if trace_enabled:
                         tracer.begin_test(item)
 
-                    if eligible:
-                        res = _run_direct_fast_path(
-                            item, cleanup_funcs, session, keepalive_sentinel
+                    aborted_by_exit = False
+                    try:
+                        if eligible:
+                            res = _run_direct_fast_path(
+                                item, cleanup_funcs, session, keepalive_sentinel
+                            )
+                        else:
+                            nextitem = (
+                                items[idx + 1] if idx + 1 < total_items else keepalive_sentinel
+                            )
+                            res = _run_full_pytest_item(item, nextitem, worker_plugin)
+                    except pytest.exit.Exception as exc:
+                        exit_rc = getattr(exc, "returncode", None)
+                        session_exited = (
+                            int(exit_rc)
+                            if exit_rc is not None
+                            else int(pytest.ExitCode.INTERRUPTED)
                         )
-                    else:
-                        nextitem = (
-                            items[idx + 1] if idx + 1 < total_items else keepalive_sentinel
-                        )
-                        res = _run_full_pytest_item(item, nextitem)
+                        exit_msg = getattr(exc, "msg", None) or str(exc)
+                        res = {
+                            "outcome": "passed" if session_exited == 0 else "error",
+                            "setup_ms": 0.0,
+                            "call_ms": 0.0,
+                            "teardown_ms": 0.0,
+                            "fast_path": eligible,
+                            "longrepr": f"Exit: {exit_msg}" if exit_msg else "Exit",
+                        }
+                        aborted_by_exit = True
 
                     trace_rec = tracer.end_test(res["outcome"]) if trace_enabled else None
 
@@ -1929,10 +2865,20 @@ def main() -> int:
 
                     if res["outcome"] in ("failed", "error"):
                         unit_failures += 1
+                        worker_had_failures = True
+                        session.testsfailed = getattr(session, "testsfailed", 0) + 1
                         if unit_maxfail is not None and unit_failures >= unit_maxfail:
                             break
+                    if (
+                        aborted_by_exit
+                        or getattr(session, "shouldstop", False)
+                        or getattr(session, "shouldfail", False)
+                    ):
+                        break
             finally:
                 tracer.pause()
+                with contextlib.suppress(OSError):
+                    os.chdir(project_root)
                 # Tear down module/class/function fixtures while coverage is still active so
                 # fixture-teardown paths are measured, while keeping session fixtures warm.
                 with contextlib.suppress(Exception):
@@ -1966,15 +2912,44 @@ def main() -> int:
             with contextlib.suppress(Exception):
                 cov_ctrl.stop()
                 cov_ctrl.save()
-        with contextlib.suppress(Exception):
+        teardown_errors: list[str] = []
+        try:
             session._setupstate.teardown_exact(None)
-        with contextlib.suppress(Exception):
-            py_config.hook.pytest_sessionfinish(session=session, exitstatus=0)
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            teardown_errors.append(f"session teardown error: {traceback.format_exc().rstrip()}")
+
+        if session_exited is not None:
+            session_exitstatus = session_exited
+        elif worker_had_collect_errors:
+            session_exitstatus = int(pytest.ExitCode.INTERRUPTED)
+        elif worker_had_failures or teardown_errors:
+            session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
+        elif not worker_executed_any_test:
+            session_exitstatus = int(pytest.ExitCode.NO_TESTS_COLLECTED)
+        else:
+            session_exitstatus = int(pytest.ExitCode.OK)
+
+        session.exitstatus = session_exitstatus
+        try:
+            py_config.hook.pytest_sessionfinish(session=session, exitstatus=session_exitstatus)
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            teardown_errors.append(
+                f"pytest_sessionfinish error: {traceback.format_exc().rstrip()}"
+            )
         with contextlib.suppress(Exception):
             py_config._ensure_unconfigure()
+        if teardown_errors:
+            exit_code = 1
+            for err_msg in teardown_errors:
+                with contextlib.suppress(Exception):
+                    chan.send({"event": "worker_error", "message": err_msg})
         chan.close()
 
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

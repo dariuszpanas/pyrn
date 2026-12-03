@@ -4918,3 +4918,165 @@ async fn dynamic_plugin_registration_triggers_fallback_preserves_failures_and_bl
         fb_retry.report.results
     );
 }
+
+#[tokio::test]
+async fn issue_66_protocol_warnings_isolation_and_assertion_diffs_fast_and_full_path() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        r#"from pathlib import Path
+import pytest
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    log = Path(item.config.rootpath) / "protocol_hooks.log"
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(f"enter:{item.nodeid}\n")
+    yield
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_issue_66.py"),
+        r#"import warnings
+import pytest
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_mark_filterwarnings_turns_warning_into_error():
+    warnings.warn("boom runtime warning", RuntimeWarning)
+
+def test_a_mutates_warning_filter():
+    warnings.simplefilter("error")
+
+def test_b_warning_does_not_leak():
+    warnings.warn("harmless runtime warning", RuntimeWarning)
+
+def test_list_assertion_diff():
+    assert [1, 2] == [1]
+
+def test_dict_assertion_diff():
+    assert {"a": 1, "b": 2} == {"a": 1}
+"#,
+    )
+    .unwrap();
+
+    // First verify WITHOUT custom conftest hook so pure unmarked tests exercise BOTH fast_path=true
+    // (actual direct fast-path) and fast_path=false (full pytest_runtest_protocol).
+    let repo_no_hook = tmp.path().join("no_hook");
+    fs::create_dir_all(repo_no_hook.join("tests")).unwrap();
+    fs::copy(
+        repo.join("tests/test_issue_66.py"),
+        repo_no_hook.join("tests/test_issue_66.py"),
+    )
+    .unwrap();
+
+    for fast_path in [true, false] {
+        let cache_dir = tempfile::tempdir().expect("cache dir");
+        let cfg = RunConfig {
+            project_root: repo_no_hook.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_issue_66.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            fast_path,
+            ..RunConfig::default()
+        };
+        let rep = execute_cold_run(&cfg).await.expect("issue 66 run");
+        assert_ne!(rep.exit_code, 0, "fast_path={fast_path}: expected failures");
+
+        let by_name = |suffix: &str| {
+            rep.results
+                .iter()
+                .find(|r| r.nodeid.ends_with(suffix))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "fast_path={fast_path}: missing test {suffix} in {:?}",
+                        rep.results
+                    )
+                })
+        };
+
+        // 1. @pytest.mark.filterwarnings("error::RuntimeWarning") fails the test
+        let fw = by_name("test_mark_filterwarnings_turns_warning_into_error");
+        assert_eq!(
+            fw.outcome,
+            TestOutcome::Failed,
+            "fast_path={fast_path}: mark.filterwarnings must turn warning into failure: {:?}",
+            fw
+        );
+
+        // 2. warnings.simplefilter("error") in test_a must NOT leak into test_b
+        let ta = by_name("test_a_mutates_warning_filter");
+        let tb = by_name("test_b_warning_does_not_leak");
+        assert_eq!(ta.outcome, TestOutcome::Passed, "fast_path={fast_path}");
+        assert_eq!(
+            tb.outcome,
+            TestOutcome::Passed,
+            "fast_path={fast_path}: warning filter leaked from test_a into test_b: {:?}",
+            tb
+        );
+        if fast_path {
+            assert!(ta.fast_path, "test_a should execute on fast path");
+            assert!(tb.fast_path, "test_b should execute on fast path");
+        } else {
+            assert!(!ta.fast_path, "test_a should execute on full path");
+            assert!(!tb.fast_path, "test_b should execute on full path");
+        }
+
+        // 3. Failing assertions show pytest's assertion diff explanation on both paths
+        let list_diff = by_name("test_list_assertion_diff");
+        assert_eq!(list_diff.outcome, TestOutcome::Failed);
+        assert_eq!(list_diff.fast_path, fast_path);
+        let list_lr = list_diff.longrepr.as_deref().unwrap_or("");
+        assert!(
+            list_lr.contains("Left contains one more item: 2"),
+            "fast_path={fast_path}: expected pytest list diff explanation, got:\n{list_lr}"
+        );
+
+        let dict_diff = by_name("test_dict_assertion_diff");
+        assert_eq!(dict_diff.outcome, TestOutcome::Failed);
+        assert_eq!(dict_diff.fast_path, fast_path);
+        let dict_lr = dict_diff.longrepr.as_deref().unwrap_or("");
+        assert!(
+            dict_lr.contains("Left contains 1 more item") && dict_lr.contains("'b': 2"),
+            "fast_path={fast_path}: expected pytest dict diff explanation, got:\n{dict_lr}"
+        );
+    }
+
+    // 4. With custom conftest.py pytest_runtest_protocol hookwrapper, hook runs for every item
+    //    even when fast_path=true (fast-path automatically yields to custom runtest hooks).
+    for fast_path in [true, false] {
+        let log_path = repo.join("protocol_hooks.log");
+        let _ = fs::remove_file(&log_path);
+        let cache_dir = tempfile::tempdir().expect("cache dir");
+        let cfg = RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_issue_66.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            fast_path,
+            ..RunConfig::default()
+        };
+        let rep = execute_cold_run(&cfg).await.expect("hook run");
+        assert_eq!(rep.results.len(), 5);
+        let log_txt = fs::read_to_string(&log_path).expect("protocol_hooks.log written");
+        assert!(
+            log_txt.contains("test_b_warning_does_not_leak"),
+            "fast_path={fast_path}: custom pytest_runtest_protocol hook did not fire:\n{log_txt}"
+        );
+        assert!(
+            log_txt.contains("test_mark_filterwarnings_turns_warning_into_error"),
+            "fast_path={fast_path}: custom pytest_runtest_protocol hook did not fire:\n{log_txt}"
+        );
+    }
+}
