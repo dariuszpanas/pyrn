@@ -3223,6 +3223,11 @@ fn is_valid_io_asset_path(s: &str) -> bool {
 
 fn has_asset_file_extension(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
+    if lower.split_once(".so.").is_some_and(|(_, tail)| {
+        !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    }) {
+        return true;
+    }
     let Some((_, ext)) = lower.rsplit_once('.') else {
         return false;
     };
@@ -3271,6 +3276,14 @@ fn has_asset_file_extension(s: &str) -> bool {
             | "key"
             | "sqlite3"
             | "db"
+            | "so"
+            | "dll"
+            | "dylib"
+            | "pyd"
+            | "exe"
+            | "wasm"
+            | "whl"
+            | "jar"
     )
 }
 
@@ -3521,6 +3534,20 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
         || callee.ends_with(".find_dotenv")
     {
         Some(&["dotenv_path", "filename"])
+    } else if callee == "CDLL"
+        || callee.ends_with(".CDLL")
+        || callee == "PyDLL"
+        || callee.ends_with(".PyDLL")
+        || callee == "WinDLL"
+        || callee.ends_with(".WinDLL")
+        || callee == "OleDLL"
+        || callee.ends_with(".OleDLL")
+        || callee == "LoadLibrary"
+        || callee.ends_with(".LoadLibrary")
+        || callee == "dlopen"
+        || callee.ends_with(".dlopen")
+    {
+        Some(&["name", "filename"])
     } else if matches!(
         callee,
         "os.path.exists"

@@ -141,10 +141,11 @@ impl InMemoryTree {
             if should_index_file(&rel) {
                 let is_python = rel.ends_with(".py") || rel.ends_with(".pyi");
                 let stream_only = !is_python
-                    && entry
-                        .metadata()
-                        .map(|m| m.len() > MAX_INDEXED_ASSET_BYTES)
-                        .unwrap_or(false);
+                    && (is_stream_only_asset(&rel)
+                        || entry
+                            .metadata()
+                            .map(|m| m.len() > MAX_INDEXED_ASSET_BYTES)
+                            .unwrap_or(false));
                 candidate_paths.push((rel, path.to_path_buf(), stream_only));
             }
         }
@@ -281,8 +282,9 @@ pub const MAX_INDEXED_ASSET_BYTES: u64 = 4 * 1024 * 1024;
 ///
 /// Indexes all non-ignored Python and non-Python repo files (including root-level files such as
 /// `VERSION`, `config.ini`, `schema.sql`, `.env.example`, `alembic.ini`, `CHANGELOG.md`,
-/// `requirements.txt`, `templates/`, flat package data files, and binary test fixtures) while
-/// excluding VCS/cache/venv paths, compiled artifacts, coverage outputs, and OS/editor noise.
+/// `requirements.txt`, `templates/`, flat package data files, and native/binary assets via
+/// streaming BLAKE3) while excluding VCS/cache/venv paths, Python bytecode (`.pyc`/`.pyo`),
+/// coverage outputs, and OS/editor swap noise.
 #[must_use]
 pub fn should_index_file(rel: &str) -> bool {
     if rel.is_empty() {
@@ -338,10 +340,27 @@ pub fn should_index_file(rel: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     !(lower.ends_with(".pyc")
         || lower.ends_with(".pyo")
-        || lower.ends_with(".pyd")
-        || lower.ends_with(".so")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".swo")
+        || lower.ends_with(".tmp"))
+}
+
+/// Return `true` for binary/native/archive/compiled asset extensions that should be
+/// fingerprinted via streaming BLAKE3 I/O (`streamed_hashes`) without loading raw bytes
+/// into memory.
+#[must_use]
+pub fn is_stream_only_asset(rel: &str) -> bool {
+    let file_name = rel.rsplit('/').next().unwrap_or(rel);
+    let lower = file_name.to_ascii_lowercase();
+    if lower.split_once(".so.").is_some_and(|(_, tail)| {
+        !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    }) {
+        return true;
+    }
+    lower.ends_with(".so")
         || lower.ends_with(".dll")
         || lower.ends_with(".dylib")
+        || lower.ends_with(".pyd")
         || lower.ends_with(".exe")
         || lower.ends_with(".o")
         || lower.ends_with(".obj")
@@ -350,9 +369,14 @@ pub fn should_index_file(rel: &str) -> bool {
         || lower.ends_with(".class")
         || lower.ends_with(".jar")
         || lower.ends_with(".whl")
-        || lower.ends_with(".swp")
-        || lower.ends_with(".swo")
-        || lower.ends_with(".tmp"))
+        || lower.ends_with(".wasm")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".bz2")
+        || lower.ends_with(".xz")
+        || lower.ends_with(".zst")
+        || lower.ends_with(".7z")
 }
 
 /// Compute a domain-separated 64-hex BLAKE3 digest.

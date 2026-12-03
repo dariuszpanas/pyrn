@@ -298,13 +298,19 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
     write_bytes("templates/index.html", b"<h1>hi</h1>\n");
     write_bytes("myapp/data/rules.json", b"{}\n");
     write_bytes("tests/fixtures/img.png", b"\x89PNG\r\n");
+    write_bytes("src/native/lib.so", b"\x7fELFnative-v1");
     write_bytes("tests/test_a.py", b"def test_a(): pass\n");
+    write_bytes(
+        "tests/test_native.py",
+        b"import ctypes\ndef test_native():\n    assert ctypes.CDLL('src/native/lib.so')\n",
+    );
     write_bytes(
         "tests/test_big.py",
         b"def test_big():\n    assert open('tests/fixtures/big_expected.json').read(1)\n",
     );
     // Noise that MUST remain skipped:
     write_bytes("tests/junk.pyc", b"bytecode");
+    write_bytes("tests/junk.pyo", b"opt-bytecode");
     write_bytes(".coverage", b"cov");
     let mut big_fixture = vec![b'a'; (MAX_INDEXED_ASSET_BYTES + 16) as usize];
     write_bytes("tests/fixtures/big_expected.json", &big_fixture);
@@ -318,25 +324,29 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
         "templates/index.html",
         "myapp/data/rules.json",
         "tests/fixtures/img.png",
+        "src/native/lib.so",
         "tests/test_a.py",
+        "tests/test_native.py",
         "tests/test_big.py",
         "tests/fixtures/big_expected.json",
     ] {
         assert!(tree.contains(expected), "expected {expected} to be indexed");
     }
-    for skipped in ["tests/junk.pyc", ".coverage"] {
+    for skipped in ["tests/junk.pyc", "tests/junk.pyo", ".coverage"] {
         assert!(!tree.contains(skipped), "expected {skipped} to be skipped");
     }
-    // Oversized asset is streaming-hashed (zero raw bytes retained in RAM) AND invalidates TIA/CAS!
-    assert!(
-        tree.get("tests/fixtures/big_expected.json").is_none(),
-        "oversized asset must not hold raw bytes in RAM"
-    );
-    assert!(
-        tree.raw_blob_hash("tests/fixtures/big_expected.json")
-            .is_some(),
-        "oversized asset must retain its streaming BLAKE3 raw_blob_hash"
-    );
+    // Oversized asset AND native binary library are streaming-hashed (zero raw bytes retained in
+    // RAM) while preserving exact BLAKE3 digests for TIA and CAS!
+    for streamed in ["tests/fixtures/big_expected.json", "src/native/lib.so"] {
+        assert!(
+            tree.get(streamed).is_none(),
+            "{streamed} must not hold raw bytes in RAM"
+        );
+        assert!(
+            tree.raw_blob_hash(streamed).is_some(),
+            "{streamed} must retain its streaming BLAKE3 raw_blob_hash"
+        );
+    }
 
     let env = BTreeMap::new();
     let g_base = DependencyGraph::build(&tree, None, GraphConfig::default());
@@ -345,6 +355,42 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
         .into_iter()
         .map(|r| (r.nodeid.clone(), r))
         .collect();
+
+    // Mutate `src/native/lib.so` on disk -> fs-tree diff + TIA + CAS MUST catch `test_native.py`!
+    write_bytes("src/native/lib.so", b"\x7fELFnative-v2");
+    let tree_native_edit = InMemoryTree::load_from_fs(root).expect("load_from_fs after .so edit");
+    let plan_native = plan_python_tests(
+        Some(&tree),
+        &tree_native_edit,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_native.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_native.selected_files,
+        vec!["tests/test_native.py".to_owned()],
+        "editing ctypes.CDLL('src/native/lib.so') must select tests/test_native.py"
+    );
+    let g_native = DependencyGraph::build(&tree_native_edit, None, GraphConfig::default());
+    let k_native: BTreeMap<String, _> = g_native
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_native.py::test_native"].cache_key,
+        k_native["tests/test_native.py::test_native"].cache_key,
+        "editing src/native/lib.so must invalidate test_native CAS key"
+    );
+    assert_eq!(
+        k_base["tests/test_a.py::test_a"].cache_key, k_native["tests/test_a.py::test_a"].cache_key,
+        "editing src/native/lib.so must not invalidate unrelated test_a CAS key"
+    );
+    // Restore original `src/native/lib.so` before testing big fixture mutation independently.
+    write_bytes("src/native/lib.so", b"\x7fELFnative-v1");
 
     // Mutate 1 byte of the >4 MiB fixture on disk -> fs-tree diff + TIA + CAS MUST detect it!
     big_fixture[0] = b'z';
