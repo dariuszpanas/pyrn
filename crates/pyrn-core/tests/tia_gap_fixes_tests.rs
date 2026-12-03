@@ -2121,3 +2121,117 @@ max-line-length = 100
         vec!["tests/test_lint_setup_cfg.py".to_owned()]
     );
 }
+
+#[test]
+fn deleted_django_models_file_retains_synthetic_db_test_dependents() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"dj-del\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("shop/__init__.py", b"".to_vec());
+    // Sole `models.py` in the repository!
+    base.insert("shop/models.py", b"class Order:\n    pass\n".to_vec());
+    // Test uses `@pytest.mark.django_db` + `apps.get_model("shop", "Order")` with NO static import!
+    base.insert(
+        "tests/test_db_dynamic.py",
+        br#"
+import pytest
+from django.apps import apps
+
+@pytest.mark.django_db
+def test_order_model():
+    assert apps.get_model("shop", "Order") is not None
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_pure_unit.py",
+        b"def test_math(): assert 1 + 1 == 2\n".to_vec(),
+    );
+
+    let mut cand = base.clone();
+    cand.remove("shop/models.py");
+
+    let plan = plan_python_tests(Some(&base), &cand, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        plan.selected_files,
+        vec!["tests/test_db_dynamic.py".to_owned()],
+        "deleting sole shop/models.py must still select @pytest.mark.django_db tests"
+    );
+}
+
+#[test]
+fn cp1252_decodes_distinctly_from_latin1_and_fails_closed_on_undefined_bytes() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"cp1252-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/pkg/__init__.py", b"".to_vec());
+    // Raw byte 0x80: U+0080 under latin-1 vs U+20AC (EURO SIGN) under cp1252!
+    base.insert(
+        "src/pkg/currency.py",
+        b"# -*- coding: latin-1 -*-\nSYMBOL = '\x80'\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_currency.py",
+        b"from pkg.currency import SYMBOL\ndef test_sym(): assert SYMBOL\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_other.py",
+        b"def test_other(): assert True\n".to_vec(),
+    );
+
+    let mut cp1252_tree = base.clone();
+    cp1252_tree.insert(
+        "src/pkg/currency.py",
+        b"# -*- coding: cp1252 -*-\nSYMBOL = '\x80'\n".to_vec(),
+    );
+
+    // Changing only the coding cookie from `latin-1` to `cp1252` changes the decoded string value
+    // of `SYMBOL` and MUST trigger TIA selection AND invalidate the CAS key!
+    let plan = plan_python_tests(Some(&base), &cp1252_tree, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        plan.selected_files,
+        vec!["tests/test_currency.py".to_owned()],
+        "changing coding cookie latin-1 -> cp1252 on 0x80 must invalidate SYMBOL in TIA"
+    );
+
+    let env = BTreeMap::new();
+    let g_latin1 = DependencyGraph::build(&base, None, GraphConfig::default());
+    let g_cp1252 = DependencyGraph::build(&cp1252_tree, None, GraphConfig::default());
+    assert!(!g_latin1.py_files["src/pkg/currency.py"].parse_fallback);
+    assert!(!g_cp1252.py_files["src/pkg/currency.py"].parse_fallback);
+    let k_latin1: BTreeMap<String, _> = g_latin1
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    let k_cp1252: BTreeMap<String, _> = g_cp1252
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_latin1["tests/test_currency.py::test_sym"].cache_key,
+        k_cp1252["tests/test_currency.py::test_sym"].cache_key,
+        "changing coding cookie latin-1 -> cp1252 on 0x80 must invalidate CAS cache key"
+    );
+
+    // Undefined cp1252 byte 0x81 MUST fail closed to `parse_fallback = true`!
+    let mut undef_tree = base.clone();
+    undef_tree.insert(
+        "src/pkg/currency.py",
+        b"# -*- coding: windows-1252 -*-\nSYMBOL = '\x81'\n".to_vec(),
+    );
+    let g_undef = DependencyGraph::build(&undef_tree, None, GraphConfig::default());
+    assert!(
+        g_undef.py_files["src/pkg/currency.py"].parse_fallback,
+        "undefined cp1252 byte 0x81 must fail closed to parse_fallback"
+    );
+}
