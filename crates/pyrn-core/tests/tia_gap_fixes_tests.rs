@@ -3099,3 +3099,63 @@ def test_load():
         "TYPE_CHECKING-only module edit with no test-reachable dynamic importers stays 0-impact"
     );
 }
+
+#[test]
+fn graph_config_from_project_preserves_explicit_discovery_overrides_against_root_pytest_ini() {
+    // 1. Root `pytest.ini` specifies non-default `testpaths`, `python_files`, and `norecursedirs`,
+    //    while an explicit `-c custom.ini` config resolves to default `python_files` (`test_*.py`)
+    //    and `testpaths = ["tests"]`. `GraphConfig::from_project` must NOT let `DependencyGraph::build`
+    //    clobber those resolved discovery fields with root `pytest.ini`!
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = other_tests\npython_files = check_*.py\nnorecursedirs = tests\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "other_tests/check_other.py",
+        b"def test_other(): assert False\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_custom.py",
+        b"def test_custom(): assert True\n".to_vec(),
+    );
+
+    let explicit_cfg = PyrnConfig {
+        testpaths: vec!["tests".to_owned()],
+        ..PyrnConfig::default()
+    };
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::from_project(explicit_cfg));
+    assert!(
+        graph.tests_by_file.contains_key("tests/test_custom.py"),
+        "GraphConfig::from_project must keep explicit default python_files/testpaths/norecursedirs: {:?}",
+        graph.tests_by_file.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !graph
+            .tests_by_file
+            .contains_key("other_tests/check_other.py"),
+        "root pytest.ini testpaths must not leak into explicit GraphConfig::from_project"
+    );
+
+    // 2. Policy authority in `plan_python_tests`: an untrusted candidate PR editing `pytest.ini`
+    //    cannot overwrite `base_tree`'s authoritative `python_files`/`testpaths`/`norecursedirs`!
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "tests/test_guard.py",
+        b"def test_guard(): assert True\n".to_vec(),
+    );
+    let mut cand = base.clone();
+    cand.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = nonexistent\npython_files = never_*.py\nnorecursedirs = tests\n"
+            .to_vec(),
+    );
+    let plan = plan_python_tests(Some(&base), &cand, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::FullVerified);
+    assert_eq!(
+        plan.selected_files,
+        vec!["tests/test_guard.py".to_owned()],
+        "candidate pytest.ini must not suppress base_tree's authoritative tests"
+    );
+}
