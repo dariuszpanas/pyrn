@@ -1181,20 +1181,90 @@ async fn in_repo_venv_site_packages_same_second_same_size_edit_never_executes_st
     let r1 = execute_cold_run(&run_with("1111")).await.expect("run 1");
     assert_eq!(r1.exit_code, 0, "run 1 failed: {:?}", r1.results);
 
-    // Confirm `.pyc` files were mirrored into PYTHONPYCACHEPREFIX under the repo's `.venv` subtree.
-    let prefix = short_pycache_prefix(&python, &repo);
-    let mut found_venv_pyc = false;
-    for entry in walkdir::WalkDir::new(&prefix).into_iter().flatten() {
-        let p = entry.path().to_string_lossy().replace('\\', "/");
-        if p.contains("/.venv/") && p.contains("inrepo_venv_dep") && p.ends_with(".pyc") {
-            found_venv_pyc = true;
-            break;
-        }
-    }
+    // Deterministically verify (in an isolated prefix immune to parallel test runs) that
+    // `invalidate_stale_pycache` prunes racily-written `.pyc` files under both in-repo `.venv/`
+    // and nested `site-packages/` while keeping manifest-tracked repo `.pyc` files warm.
+    write_file(&repo, "src/inrepo_tracked.py", "TRACKED = 7\n");
+    let iso_prefix = tmp.path().join("iso_inrepo_pc");
+    fs::create_dir_all(&iso_prefix).expect("create iso_prefix");
+    let py_compile_status = std::process::Command::new(&python)
+        .env("PYTHONPYCACHEPREFIX", &iso_prefix)
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("-c")
+        .arg(concat!(
+            "import py_compile, sys; ",
+            "[py_compile.compile(p, doraise=True) for p in sys.argv[1:]]",
+        ))
+        .arg(&venv_dep)
+        .arg(&custom_dep)
+        .arg(repo.join("src/inrepo_tracked.py"))
+        .status()
+        .expect("run py_compile into isolated prefix");
+    assert!(py_compile_status.success(), "py_compile failed");
+
+    let count_pycs = |needle: &str| -> usize {
+        walkdir::WalkDir::new(&iso_prefix)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                let p = e.path().to_string_lossy().replace('\\', "/");
+                p.contains(needle) && p.ends_with(".pyc")
+            })
+            .count()
+    };
+    assert_eq!(
+        count_pycs("/.venv/"),
+        1,
+        "expected mirrored inrepo_venv_dep .pyc under .venv mirror"
+    );
+    assert_eq!(
+        count_pycs("/custom_env/lib/site-packages/"),
+        1,
+        "expected mirrored inrepo_site_dep .pyc under custom_env site-packages mirror"
+    );
+    assert_eq!(
+        count_pycs("inrepo_tracked"),
+        1,
+        "expected mirrored inrepo_tracked .pyc"
+    );
+
+    // Seed the repo manifest first, then recompile all three so tracked repo `.pyc` is unchanged
+    // while in-repo `.venv` and `site-packages` `.pyc`s are racily written and must be pruned.
+    let _ = invalidate_stale_pycache(&iso_prefix, &repo);
+    let py_compile_status2 = std::process::Command::new(&python)
+        .env("PYTHONPYCACHEPREFIX", &iso_prefix)
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("-c")
+        .arg(concat!(
+            "import py_compile, sys; ",
+            "[py_compile.compile(p, doraise=True) for p in sys.argv[1:]]",
+        ))
+        .arg(&venv_dep)
+        .arg(&custom_dep)
+        .arg(repo.join("src/inrepo_tracked.py"))
+        .status()
+        .expect("re-run py_compile into isolated prefix");
+    assert!(py_compile_status2.success(), "py_compile 2 failed");
+
+    let unlinked = invalidate_stale_pycache(&iso_prefix, &repo);
     assert!(
-        found_venv_pyc,
-        "expected mirrored inrepo_venv_dep .pyc under .venv mirror in {}",
-        prefix.display()
+        unlinked >= 2,
+        "expected invalidate_stale_pycache to prune both in-repo venv/site-packages pycs, got {unlinked}"
+    );
+    assert_eq!(
+        count_pycs("/.venv/"),
+        0,
+        "in-repo .venv racy .pyc should be pruned"
+    );
+    assert_eq!(
+        count_pycs("/custom_env/lib/site-packages/"),
+        0,
+        "in-repo site-packages racy .pyc should be pruned"
+    );
+    assert_eq!(
+        count_pycs("inrepo_tracked"),
+        1,
+        "manifest-tracked repo .pyc should remain warm"
     );
 
     // Overwrite both in-repo virtualenv modules with same-size content and pinned mtime (1111 -> 2222).
@@ -1229,5 +1299,143 @@ async fn in_repo_venv_site_packages_same_second_same_size_edit_never_executes_st
         r3.exit_code, 0,
         "in-repo .venv/site-packages revert (2222 -> 1111) executed stale .pyc! results={:?}",
         r3.results
+    );
+}
+
+fn try_create_file_symlink(original: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link).expect("create unix file symlink");
+        true
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(original, link).is_ok()
+    }
+}
+
+#[tokio::test]
+async fn symlinked_py_file_same_second_same_size_edit_never_executes_stale_bytecode() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("symlink_py_proj");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("src")).expect("create src");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\"src\"]\n",
+    );
+
+    let v1 = "VALUE = 1111\n";
+    let v2 = "VALUE = 2222\n";
+    assert_eq!(v1.len(), v2.len());
+    let real_mod = repo.join("src").join("real_mod.py");
+    let alias_mod = repo.join("src").join("alias_mod.py");
+    fs::write(&real_mod, v1).expect("write real_mod v1");
+    if !try_create_file_symlink(&real_mod, &alias_mod) {
+        return;
+    }
+    let orig_mtime = fs::metadata(&real_mod)
+        .expect("stat real_mod")
+        .modified()
+        .expect("mtime");
+
+    write_file(
+        &repo,
+        "tests/test_symlink_mod.py",
+        concat!(
+            "import os, alias_mod\n",
+            "def test_symlinked_module():\n",
+            "    assert alias_mod.VALUE == int(os.environ['EXP_SYMLINK_VAL'])\n",
+        ),
+    );
+
+    let run_with = |exp: &str| {
+        let mut env = BTreeMap::new();
+        env.insert("EXP_SYMLINK_VAL".to_owned(), exp.to_owned());
+        RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            env_overrides: env,
+            ..RunConfig::default()
+        }
+    };
+
+    let r1 = execute_cold_run(&run_with("1111")).await.expect("run 1");
+    assert_eq!(r1.exit_code, 0, "run 1 failed: {:?}", r1.results);
+
+    // Deterministically verify in an isolated prefix that editing `real_mod.py` unlinks
+    // `alias_mod.*.pyc` even when `real_mod.py` has an old pinned mtime and identical size.
+    let iso_prefix = tmp.path().join("iso_sym_pc");
+    fs::create_dir_all(&iso_prefix).expect("create iso_sym_pc");
+    let _ = invalidate_stale_pycache(&iso_prefix, &repo);
+    let compile_status = std::process::Command::new(&python)
+        .env("PYTHONPYCACHEPREFIX", &iso_prefix)
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("-c")
+        .arg("import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)")
+        .arg(&alias_mod)
+        .status()
+        .expect("compile alias_mod.py");
+    assert!(compile_status.success(), "py_compile alias_mod.py failed");
+
+    let count_alias_pycs = || -> usize {
+        walkdir::WalkDir::new(&iso_prefix)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy();
+                name.starts_with("alias_mod.") && name.ends_with(".pyc")
+            })
+            .count()
+    };
+    assert_eq!(
+        count_alias_pycs(),
+        1,
+        "expected alias_mod .pyc in iso_sym_pc"
+    );
+
+    // Unchanged symlink keeps its compiled `.pyc` warm.
+    let _ = invalidate_stale_pycache(&iso_prefix, &repo);
+    assert_eq!(
+        count_alias_pycs(),
+        1,
+        "unchanged symlinked .py should keep .pyc warm"
+    );
+
+    // Overwrite the symlink target with same-size content and pinned mtime (1111 -> 2222).
+    fs::write(&real_mod, v2).expect("write real_mod v2");
+    fs::File::options()
+        .write(true)
+        .open(&real_mod)
+        .expect("open real_mod")
+        .set_modified(orig_mtime)
+        .expect("pin real_mod mtime");
+
+    let unlinked = invalidate_stale_pycache(&iso_prefix, &repo);
+    assert!(
+        unlinked >= 1,
+        "expected symlinked alias_mod .pyc invalidation after target edit, got {unlinked}"
+    );
+    assert_eq!(
+        count_alias_pycs(),
+        0,
+        "alias_mod .pyc should be unlinked after target edit"
+    );
+
+    // End-to-end cold run sees 2222 instead of stale 1111 bytecode for alias_mod.py.
+    let r2 = execute_cold_run(&run_with("2222")).await.expect("run 2");
+    assert_eq!(
+        r2.exit_code, 0,
+        "symlinked alias_mod.py executed stale .pyc! results={:?}",
+        r2.results
     );
 }
