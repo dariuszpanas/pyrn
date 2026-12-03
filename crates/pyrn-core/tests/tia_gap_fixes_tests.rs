@@ -706,3 +706,756 @@ fn git_replay_handles_quotepath_relative_subdir_nested_git_and_root_commit() {
     assert_eq!(imp.effective_tier, ConfidenceTier::StrictImpacted);
     assert!(imp.impacted.is_empty());
 }
+
+#[test]
+fn systemic_matched_any_fails_closed_when_only_non_test_module_imports_changed_file() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"fail-closed\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/app/__init__.py", b"".to_vec());
+    base.insert(
+        "src/app/leaf.py",
+        b"def used_by_mid(): return 1\ndef unused_fn(): return 2\n".to_vec(),
+    );
+    // `mid.py` imports `leaf.py`, but NO test statically links to `mid.py`!
+    base.insert(
+        "src/app/mid.py",
+        b"from app.leaf import used_by_mid\ndef run(): return used_by_mid()\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_ok(): assert True\n".to_vec(),
+    );
+
+    // 1. Editing `used_by_mid` reaches non-test `mid.py` and ZERO tests -> MUST fail closed!
+    let mut edit_used = base.clone();
+    edit_used.insert(
+        "src/app/leaf.py",
+        b"def used_by_mid(): return 99\ndef unused_fn(): return 2\n".to_vec(),
+    );
+    let plan_used = plan_python_tests(Some(&base), &edit_used, None, &PlanOptions::default());
+    assert_eq!(
+        plan_used.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "non-test dependent with no reachable test must fail closed, not return 0 tests"
+    );
+    assert_eq!(
+        plan_used.selected_files,
+        vec!["tests/test_unrelated.py".to_owned()]
+    );
+
+    // 2. Editing `unused_fn` prunes edge `mid.py -> leaf.py`, but `mid.py` has NO reachable test ->
+    //    must STILL fail closed (cannot let orphaned non-test pruning suppress fallback!).
+    let mut edit_unused = base.clone();
+    edit_unused.insert(
+        "src/app/leaf.py",
+        b"def used_by_mid(): return 1\ndef unused_fn(): return 99\n".to_vec(),
+    );
+    let plan_unused = plan_python_tests(Some(&base), &edit_unused, None, &PlanOptions::default());
+    assert_eq!(
+        plan_unused.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "symbol pruning on orphaned non-test module must not suppress fail-closed fallback"
+    );
+}
+
+#[test]
+fn pep263_latin1_python_files_parse_imports_and_tests_cleanly() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"latin1-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/pkg/__init__.py", b"".to_vec());
+    // Latin-1 encoded non-UTF-8 byte 0xE9 / 0xC9
+    base.insert(
+        "src/pkg/latin.py",
+        b"# -*- coding: latin-1 -*-\ndef greet():\n    return 'hello\xe9'\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_latin.py",
+        b"# coding=iso-8859-1\nfrom pkg.latin import greet\ndef test_greet():\n    assert greet() == 'hello\xe9'\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_other.py",
+        b"def test_other(): assert True\n".to_vec(),
+    );
+
+    let g = DependencyGraph::build(&base, None, GraphConfig::default());
+    assert!(
+        !g.py_files["src/pkg/latin.py"].parse_fallback,
+        "PEP 263 latin-1 source module must parse without parse_fallback"
+    );
+    assert!(
+        !g.py_files["tests/test_latin.py"].parse_fallback,
+        "PEP 263 latin-1 test file must parse without parse_fallback"
+    );
+
+    let mut edit = base.clone();
+    edit.insert(
+        "src/pkg/latin.py",
+        b"# -*- coding: latin-1 -*-\ndef greet():\n    return 'HELLO\xc9'\n".to_vec(),
+    );
+    let plan = plan_python_tests(Some(&base), &edit, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(plan.selected_files, vec!["tests/test_latin.py".to_owned()]);
+}
+
+#[test]
+fn pythonpath_setuptools_poetry_pep420_pytest9_and_default_testpaths_resolve() {
+    // 1. `pythonpath = ["lib"]` + setuptools `where` + poetry `from`
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        br#"
+[project]
+name = "multi-root"
+
+[tool.pytest.ini_options]
+pythonpath = ["lib"]
+testpaths = ["tests"]
+
+[tool.setuptools.packages.find]
+where = ["packages/alpha"]
+
+[tool.poetry]
+packages = [{ include = "beta", from = "packages/beta" }]
+"#
+        .to_vec(),
+    );
+    tree.insert("lib/mylib.py", b"VAL = 1\n".to_vec());
+    tree.insert("packages/alpha/alpha_pkg/__init__.py", b"".to_vec());
+    tree.insert(
+        "packages/alpha/alpha_pkg/core.py",
+        b"def a(): return 1\n".to_vec(),
+    );
+    tree.insert("packages/beta/beta/__init__.py", b"".to_vec());
+    tree.insert(
+        "packages/beta/beta/core.py",
+        b"def b(): return 2\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_lib.py",
+        b"from mylib import VAL\ndef test_l(): assert VAL == 1\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_alpha.py",
+        b"from alpha_pkg.core import a\ndef test_a(): assert a() == 1\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_beta.py",
+        b"from beta.core import b\ndef test_b(): assert b() == 2\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_unrelated.py",
+        b"def test_u(): assert True\n".to_vec(),
+    );
+
+    let g = DependencyGraph::build(&tree, None, GraphConfig::default());
+    for (changed, expected_tf) in [
+        ("lib/mylib.py", "tests/test_lib.py"),
+        ("packages/alpha/alpha_pkg/core.py", "tests/test_alpha.py"),
+        ("packages/beta/beta/core.py", "tests/test_beta.py"),
+    ] {
+        let imp = g.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(changed)],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert_eq!(
+            imp.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "failed on {changed}: {:?}",
+            imp.full_fallback_reasons
+        );
+        let sel: Vec<&str> = imp.impacted.iter().map(|i| i.test_file.as_str()).collect();
+        assert_eq!(sel, vec![expected_tf], "wrong selection for {changed}");
+    }
+    let (pure, closure) = g.collection_import_closure("tests/test_lib.py");
+    assert!(pure);
+    assert!(
+        closure.contains("lib/mylib.py"),
+        "collection closure must include pythonpath module lib/mylib.py: {closure:?}"
+    );
+
+    // 2. PEP 420 namespace package inside `src/` without any `__init__.py`
+    let mut pep420 = InMemoryTree::default();
+    pep420.insert("src/ns_pkg/mod_a.py", b"def fn_a(): return 1\n".to_vec());
+    pep420.insert(
+        "tests/test_ns.py",
+        b"from ns_pkg.mod_a import fn_a\ndef test_ns(): assert fn_a() == 1\n".to_vec(),
+    );
+    pep420.insert("tests/test_u.py", b"def test_u(): assert True\n".to_vec());
+    let g_ns = DependencyGraph::build(&pep420, None, GraphConfig::default());
+    let imp_ns = g_ns.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("src/ns_pkg/mod_a.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(imp_ns.effective_tier, ConfidenceTier::StrictImpacted);
+    let ns_sel: Vec<&str> = imp_ns
+        .impacted
+        .iter()
+        .map(|i| i.test_file.as_str())
+        .collect();
+    assert_eq!(ns_sel, vec!["tests/test_ns.py"]);
+
+    // 3. Pytest 9 native `pytest.toml` + default `testpaths = ["."]` when root `tests/` is absent
+    let mut p9 = InMemoryTree::default();
+    p9.insert(
+        "pytest.toml",
+        b"[pytest]\npythonpath = [\"custom_src\"]\n".to_vec(),
+    );
+    p9.insert("custom_src/app_mod.py", b"X = 1\n".to_vec());
+    p9.insert(
+        "pkg/tests/test_nested.py",
+        b"from app_mod import X\ndef test_n(): assert X == 1\n".to_vec(),
+    );
+    let cfg_p9 = PyrnConfig::from_tree(&p9);
+    assert_eq!(cfg_p9.testpaths, vec![".".to_owned()]);
+    assert!(cfg_p9.source_roots.contains(&"custom_src".to_owned()));
+    let g_p9 = DependencyGraph::build(&p9, None, GraphConfig::from_project(cfg_p9));
+    assert!(
+        g_p9.tests_by_file.contains_key("pkg/tests/test_nested.py"),
+        "nested pkg/tests must be discovered when root tests/ does not exist"
+    );
+    let imp_p9 = g_p9.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("custom_src/app_mod.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(imp_p9.effective_tier, ConfidenceTier::StrictImpacted);
+    let p9_sel: Vec<&str> = imp_p9
+        .impacted
+        .iter()
+        .map(|i| i.test_file.as_str())
+        .collect();
+    assert_eq!(p9_sel, vec!["pkg/tests/test_nested.py"]);
+}
+
+#[test]
+fn decorators_init_subclass_and_class_body_side_effects_invalidate_tia_and_cas() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"side-fx\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/app/__init__.py", b"".to_vec());
+    base.insert(
+        "src/app/registry.py",
+        br#"
+PLUGINS = {}
+FUNCS = []
+
+def register(fn):
+    FUNCS.append(fn)
+    return fn
+
+class BasePlugin:
+    def __init_subclass__(cls, name=None, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if name:
+            PLUGINS[name] = cls
+"#
+        .to_vec(),
+    );
+    let handlers_src = r#"
+from app.registry import BasePlugin, FUNCS, register
+
+SENTINEL = 1
+
+@register
+def on_event():
+    return "v1"
+
+class JsonPlugin(BasePlugin, name="json"):
+    tag = "v1"
+
+class BodyEffect:
+    FUNCS.append("body_v1")
+
+def pure_unused():
+    return 0
+"#;
+    base.insert("src/app/handlers.py", handlers_src.as_bytes().to_vec());
+    // Test imports only `SENTINEL` from `app.handlers` (forcing `app.handlers` import preamble to execute!)
+    base.insert(
+        "tests/test_registry.py",
+        br#"
+from app.handlers import SENTINEL
+from app.registry import FUNCS, PLUGINS
+
+def test_reg():
+    assert SENTINEL == 1 and "json" in PLUGINS and len(FUNCS) >= 2
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_other.py",
+        b"def test_other(): assert True\n".to_vec(),
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    // 1. Mutate `@register`-decorated function -> MUST impact TIA AND invalidate CAS!
+    let mut edit_dec = base.clone();
+    edit_dec.insert(
+        "src/app/handlers.py",
+        handlers_src
+            .replace("return \"v1\"", "return \"v2\"")
+            .into_bytes(),
+    );
+    let plan_dec = plan_python_tests(Some(&base), &edit_dec, None, &PlanOptions::default());
+    assert_eq!(
+        plan_dec.selected_files,
+        vec!["tests/test_registry.py".to_owned()],
+        "editing @register decorated function must impact importers"
+    );
+    let g_dec = DependencyGraph::build(&edit_dec, None, GraphConfig::default());
+    let k_dec: BTreeMap<String, _> = g_dec
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_registry.py::test_reg"].cache_key,
+        k_dec["tests/test_registry.py::test_reg"].cache_key
+    );
+
+    // 2. Mutate `__init_subclass__` class `JsonPlugin` -> MUST impact TIA AND invalidate CAS!
+    let mut edit_sub = base.clone();
+    edit_sub.insert(
+        "src/app/handlers.py",
+        handlers_src
+            .replace("tag = \"v1\"", "tag = \"v2\"")
+            .into_bytes(),
+    );
+    let plan_sub = plan_python_tests(Some(&base), &edit_sub, None, &PlanOptions::default());
+    assert_eq!(
+        plan_sub.selected_files,
+        vec!["tests/test_registry.py".to_owned()],
+        "editing __init_subclass__ subclass must impact importers"
+    );
+    let g_sub = DependencyGraph::build(&edit_sub, None, GraphConfig::default());
+    let k_sub: BTreeMap<String, _> = g_sub
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_registry.py::test_reg"].cache_key,
+        k_sub["tests/test_registry.py::test_reg"].cache_key
+    );
+
+    // 3. Mutate class-body side effect `BodyEffect` -> MUST impact TIA AND invalidate CAS!
+    let mut edit_body = base.clone();
+    edit_body.insert(
+        "src/app/handlers.py",
+        handlers_src.replace("body_v1", "body_v2").into_bytes(),
+    );
+    let plan_body = plan_python_tests(Some(&base), &edit_body, None, &PlanOptions::default());
+    assert_eq!(
+        plan_body.selected_files,
+        vec!["tests/test_registry.py".to_owned()],
+        "editing class-body call side effect must impact importers"
+    );
+
+    // 4. Mutate pure undecorated `pure_unused` -> STILL cleanly symbol-pruned!
+    let mut edit_pure = base.clone();
+    edit_pure.insert(
+        "src/app/handlers.py",
+        handlers_src.replace("return 0", "return 999").into_bytes(),
+    );
+    let plan_pure = plan_python_tests(Some(&base), &edit_pure, None, &PlanOptions::default());
+    assert_eq!(
+        plan_pure.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(
+        plan_pure.selected_files.is_empty(),
+        "pure undecorated unused helper should still be symbol-pruned: {:?}",
+        plan_pure.selected_files
+    );
+}
+
+#[test]
+fn transitive_env_reads_invalidate_cas_cache_keys() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"env-cas\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    tree.insert("src/app/__init__.py", b"".to_vec());
+    tree.insert(
+        "src/app/settings.py",
+        b"import os\nAPI_MODE = os.environ.get('API_MODE', 'dev')\n".to_vec(),
+    );
+    tree.insert(
+        "tests/conftest.py",
+        b"import os\nCONFTEST_FLAG = os.getenv('CONFTEST_FLAG', '0')\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_app.py",
+        b"from app.settings import API_MODE\ndef test_mode(): assert API_MODE\n".to_vec(),
+    );
+
+    let g = DependencyGraph::build(&tree, None, GraphConfig::default());
+    let mut env1 = BTreeMap::new();
+    env1.insert("API_MODE".to_owned(), "dev".to_owned());
+    env1.insert("CONFTEST_FLAG".to_owned(), "0".to_owned());
+
+    let mut env2 = env1.clone();
+    env2.insert("API_MODE".to_owned(), "prod".to_owned());
+
+    let mut env3 = env1.clone();
+    env3.insert("CONFTEST_FLAG".to_owned(), "1".to_owned());
+
+    let key_of = |env: &BTreeMap<String, String>| {
+        g.compute_all_cache_keys(env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|r| r.nodeid == "tests/test_app.py::test_mode")
+            .unwrap()
+            .cache_key
+    };
+    assert_ne!(
+        key_of(&env1),
+        key_of(&env2),
+        "transitive source module os.environ.get must invalidate CAS cache key"
+    );
+    assert_ne!(
+        key_of(&env1),
+        key_of(&env3),
+        "conftest.py os.getenv must invalidate CAS cache key"
+    );
+}
+
+#[test]
+fn conftest_smart_fixture_scoped_handles_transitive_renamed_submodule_and_usefixtures() {
+    use pyrn_core::ConftestPolicy;
+
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"fx-scoped\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    tree.insert("src/app/__init__.py", b"".to_vec());
+    tree.insert("src/app/db.py", b"DB = 'v1'\n".to_vec());
+    tree.insert("src/app/http_client.py", b"UA = 'v1'\n".to_vec());
+    tree.insert("src/app/helper_mod.py", b"HELP = 'v1'\n".to_vec());
+    tree.insert("src/app/seed.py", b"SEED = 'v1'\n".to_vec());
+    tree.insert("tests/local_fx_helper.py", b"LOCAL = 'v1'\n".to_vec());
+    tree.insert(
+        "tests/conftest.py",
+        br#"
+import pytest
+
+@pytest.fixture
+def db_conn():
+    from app import db
+    return db.DB
+
+@pytest.fixture
+def user_svc(db_conn):
+    return f"svc:{db_conn}"
+
+@pytest.fixture(name="client")
+def _make_client():
+    from app import http_client
+    return http_client.UA
+
+@pytest.fixture
+def helper_fx():
+    from app import helper_mod
+    import local_fx_helper
+    return (helper_mod.HELP, local_fx_helper.LOCAL)
+
+@pytest.fixture
+def seed_env():
+    from app import seed
+    return seed.SEED
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/test_user.py",
+        b"def test_u(user_svc): assert user_svc\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_client.py",
+        b"def test_c(client): assert client\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_helper.py",
+        b"def test_h(helper_fx): assert helper_fx\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_usefixtures_fn.py",
+        b"import pytest\n@pytest.mark.usefixtures('seed_env')\ndef test_uf(): assert True\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_usefixtures_cls.py",
+        b"import pytest\n@pytest.mark.usefixtures('seed_env')\nclass TestUF:\n    def test_m(self): assert True\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_usefixtures_mod.py",
+        b"import pytest\npytestmark = pytest.mark.usefixtures('seed_env')\ndef test_mod(): assert True\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_plain.py",
+        b"def test_plain(): assert 1 == 1\n".to_vec(),
+    );
+
+    let mut cfg = GraphConfig::from_project(PyrnConfig::from_tree(&tree));
+    cfg.conftest_policy = ConftestPolicy::SmartFixtureScoped;
+    let g = DependencyGraph::build(&tree, None, cfg);
+
+    let cases: &[(&str, &[&str])] = &[
+        ("src/app/db.py", &["tests/test_user.py"]),
+        ("src/app/http_client.py", &["tests/test_client.py"]),
+        ("src/app/helper_mod.py", &["tests/test_helper.py"]),
+        ("tests/local_fx_helper.py", &["tests/test_helper.py"]),
+        (
+            "src/app/seed.py",
+            &[
+                "tests/test_usefixtures_fn.py",
+                "tests/test_usefixtures_cls.py",
+                "tests/test_usefixtures_mod.py",
+            ],
+        ),
+    ];
+    for &(changed, expected) in cases {
+        let imp = g.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(changed)],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert_eq!(
+            imp.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "failed on {changed}: {:?}",
+            imp.full_fallback_reasons
+        );
+        let got: BTreeSet<&str> = imp.impacted.iter().map(|i| i.test_file.as_str()).collect();
+        let exp: BTreeSet<&str> = expected.iter().copied().collect();
+        assert_eq!(got, exp, "wrong scoped fixture selection for {changed}");
+        assert!(
+            !got.contains("tests/test_plain.py"),
+            "unrelated plain test must not be selected for {changed}"
+        );
+    }
+}
+
+#[test]
+fn sibling_imports_annassign_plugins_aliased_swaps_helper_names_ruff_config_and_type_checking() {
+    let mut base = InMemoryTree::default();
+    let pyproject_src = r#"
+[project]
+name = "soundness-pack"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+"#;
+    base.insert("pyproject.toml", pyproject_src.as_bytes().to_vec());
+    base.insert("setup.cfg", b"[flake8]\nmax-line-length = 100\n".to_vec());
+    base.insert("src/app/__init__.py", b"".to_vec());
+    base.insert("src/app/a.py", b"def foo(): return 'a_foo'\n".to_vec());
+    base.insert("src/app/b.py", b"def bar(): return 'b_bar'\n".to_vec());
+    // Aliased re-export swap: local `bar` comes from `app.a.foo`, local `foo` comes from `app.b.bar`!
+    base.insert(
+        "src/app/reexport.py",
+        b"from app.a import foo as bar\nfrom app.b import bar as foo\n".to_vec(),
+    );
+    // TYPE_CHECKING-only module
+    base.insert(
+        "src/app/types_only.py",
+        b"class UserProto:\n    id: int\n".to_vec(),
+    );
+    base.insert(
+        "src/app/typed_consumer.py",
+        br#"
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from app.types_only import UserProto
+
+def make_id():
+    return 1
+"#
+        .to_vec(),
+    );
+    // Plugin loaded via annotated `pytest_plugins: list[str] = [...]`
+    base.insert("my_plugins/__init__.py", b"".to_vec());
+    base.insert(
+        "my_plugins/db.py",
+        b"import pytest\n@pytest.fixture\ndef plug_db(): return 'v1'\n".to_vec(),
+    );
+    base.insert(
+        "tests/conftest.py",
+        b"pytest_plugins: list[str] = ['my_plugins.db']\n".to_vec(),
+    );
+    // Non-package `tests/` sibling helper (`M-22`) & non-test file with `def test_*` (`M-28`)
+    base.insert(
+        "tests/helpers.py",
+        b"def test_factory(seed):\n    return seed + 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_sibling.py",
+        b"from helpers import test_factory\ndef test_s(): assert test_factory(1) == 2\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_swap.py",
+        b"from app.reexport import bar\ndef test_sw(): assert bar() == 'a_foo'\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_typed.py",
+        b"from app.typed_consumer import make_id\ndef test_t(): assert make_id() == 1\n".to_vec(),
+    );
+
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+
+    // M-28: `tests/helpers.py` MUST NOT be registered as a test file!
+    assert!(
+        !g_base.tests_by_file.contains_key("tests/helpers.py"),
+        "tests/helpers.py does not match python_files and must not be in tests_by_file"
+    );
+
+    // M-22: Non-package `tests/` sibling bare import `from helpers import test_factory`
+    let imp_sib = g_base.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("tests/helpers.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(imp_sib.effective_tier, ConfidenceTier::StrictImpacted);
+    let sib_sel: Vec<&str> = imp_sib
+        .impacted
+        .iter()
+        .map(|i| i.test_file.as_str())
+        .collect();
+    assert_eq!(sib_sel, vec!["tests/test_sibling.py"]);
+
+    // M-23: `pytest_plugins: list[str] = ['my_plugins.db']` links `my_plugins/db.py` to tests
+    let imp_plug = g_base.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("my_plugins/db.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(imp_plug.effective_tier, ConfidenceTier::StrictImpacted);
+    assert!(
+        !imp_plug.impacted.is_empty(),
+        "annotated pytest_plugins must link plugin module to tests"
+    );
+
+    // M-24: Aliased re-export swap: editing `app/a.py::foo` MUST select `tests/test_swap.py`
+    // AND invalidate its CAS key; editing `app/b.py::bar` MUST NOT select `tests/test_swap.py`!
+    let mut edit_a = base.clone();
+    edit_a.insert("src/app/a.py", b"def foo(): return 'a_foo_v2'\n".to_vec());
+    let plan_a = plan_python_tests(Some(&base), &edit_a, None, &PlanOptions::default());
+    assert_eq!(plan_a.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        plan_a.selected_files,
+        vec!["tests/test_swap.py".to_owned()],
+        "editing aliased re-export source app/a.py::foo must select test_swap.py"
+    );
+    let env = BTreeMap::new();
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    let g_a = DependencyGraph::build(&edit_a, None, GraphConfig::default());
+    let k_a: BTreeMap<String, _> = g_a
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_swap.py::test_sw"].cache_key,
+        k_a["tests/test_swap.py::test_sw"].cache_key,
+        "editing aliased re-export source must invalidate CAS key"
+    );
+
+    let mut edit_b = base.clone();
+    edit_b.insert("src/app/b.py", b"def bar(): return 'b_bar_v2'\n".to_vec());
+    let plan_b = plan_python_tests(Some(&base), &edit_b, None, &PlanOptions::default());
+    assert_eq!(plan_b.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert!(
+        plan_b.selected_files.is_empty(),
+        "editing unused aliased symbol app/b.py::bar should prune test_swap.py: {:?}",
+        plan_b.selected_files
+    );
+
+    // M-51: Editing ONLY `[tool.ruff]` in `pyproject.toml` or `[flake8]` in inactive `setup.cfg` -> 0 impact!
+    let mut edit_ruff = base.clone();
+    edit_ruff.insert(
+        "pyproject.toml",
+        pyproject_src
+            .replace("line-length = 100", "line-length = 120")
+            .into_bytes(),
+    );
+    let plan_ruff = plan_python_tests(Some(&base), &edit_ruff, None, &PlanOptions::default());
+    assert_eq!(
+        plan_ruff.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(
+        plan_ruff.selected_files.is_empty(),
+        "editing only [tool.ruff] must not trigger full fallback"
+    );
+
+    let mut edit_flake8 = base.clone();
+    edit_flake8.insert("setup.cfg", b"[flake8]\nmax-line-length = 120\n".to_vec());
+    let plan_flake8 = plan_python_tests(Some(&base), &edit_flake8, None, &PlanOptions::default());
+    assert_eq!(
+        plan_flake8.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(
+        plan_flake8.selected_files.is_empty(),
+        "editing only [flake8] in inactive setup.cfg must not trigger full fallback"
+    );
+
+    // Editing `[tool.pytest.ini_options]` MUST still trigger FullVerified!
+    let mut edit_pytest_cfg = base.clone();
+    edit_pytest_cfg.insert(
+        "pyproject.toml",
+        pyproject_src
+            .replace(
+                "testpaths = [\"tests\"]",
+                "testpaths = [\"tests\"]\naddopts = \"-q\"",
+            )
+            .into_bytes(),
+    );
+    let plan_ptcfg =
+        plan_python_tests(Some(&base), &edit_pytest_cfg, None, &PlanOptions::default());
+    assert_eq!(
+        plan_ptcfg.impact.effective_tier,
+        ConfidenceTier::FullVerified
+    );
+
+    // M-52: Editing a module imported ONLY inside `if TYPE_CHECKING:` -> 0 impact (no FullVerified!)
+    let mut edit_tc = base.clone();
+    edit_tc.insert(
+        "src/app/types_only.py",
+        b"class UserProto:\n    id: int\n    name: str\n".to_vec(),
+    );
+    let plan_tc = plan_python_tests(Some(&base), &edit_tc, None, &PlanOptions::default());
+    assert_eq!(
+        plan_tc.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "TYPE_CHECKING-only module edit must not trigger FullVerified: {:?}",
+        plan_tc.impact.full_fallback_reasons
+    );
+    assert!(plan_tc.selected_files.is_empty());
+}

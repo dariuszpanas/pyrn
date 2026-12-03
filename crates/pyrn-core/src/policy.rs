@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::PyrnConfig;
+use crate::config::{PyrnConfig, is_non_test_config_edit};
 use crate::dynamic::DynamicTraceIndex;
 use crate::graph::{ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
 use crate::key::TestCacheKeyRecord;
@@ -94,6 +94,12 @@ pub fn diff_trees_with_symbols(
                 let parsed_c = parse_python_file(path, c, &raw_c, config);
                 let syms = diff_python_symbols(&parsed_b, &parsed_c);
                 specs.push(ChangedFileSpec::with_symbols(path, syms));
+            }
+            (Some(b), Some(c)) if is_non_test_config_edit(path, b, c, config) => {
+                specs.push(ChangedFileSpec::with_symbols(
+                    path,
+                    crate::parser::ChangedSymbols::None,
+                ));
             }
             // Deleted file -> explicit Deleted so TIA scans remaining references without false FullVerified
             (Some(_), None) => {

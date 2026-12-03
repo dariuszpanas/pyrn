@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::PyrnConfig;
+use crate::config::{PyrnConfig, is_non_test_config_edit};
 use crate::graph::{ChangedFileSpec, DependencyGraph};
 use crate::parser::{ChangedSymbols, diff_python_symbols, parse_python_file};
 use crate::receipt::ConfidenceTier;
@@ -225,6 +225,17 @@ pub fn git_changed_specs_against_base(
             let pa = parse_python_file(&path, &after, &raw_a, config);
             let syms = diff_python_symbols(&pb, &pa);
             specs.push(ChangedFileSpec::with_symbols(path, syms));
+            continue;
+        }
+        if (path == "pyproject.toml" || path == "setup.cfg")
+            && !added_paths.contains(&path)
+            && let (Some(before), Ok(after)) = (
+                git_show_bytes(repo_root, &format!("{resolved_base}:{git_prefix}{path}")),
+                std::fs::read(repo_root.join(&path)),
+            )
+            && is_non_test_config_edit(&path, &before, &after, config)
+        {
+            specs.push(ChangedFileSpec::with_symbols(path, ChangedSymbols::None));
             continue;
         }
         specs.push(ChangedFileSpec::all(path));
