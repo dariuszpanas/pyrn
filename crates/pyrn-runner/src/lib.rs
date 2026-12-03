@@ -306,7 +306,38 @@ pub async fn execute_unified_run_with_env(
     };
     let effective_interp_env = env_map.clone();
 
-    let mut base_graph_cfg = GraphConfig::from_project(pyrn_cfg.clone());
+    let effective_discovery = discovery::resolve_effective_discovery_for_root(
+        &project_root,
+        &pyrn_cfg,
+        run_cfg.config_file.as_deref(),
+        &run_cfg.extra_pytest_args,
+        env_fp::env_get(&env_map, "PYTEST_ADDOPTS"),
+    );
+    pyrn_cfg = effective_discovery.config.clone();
+
+    let mut graph_pyrn_cfg = pyrn_cfg.clone();
+    // Keep `DependencyGraph::build` aligned with effective discovery roots:
+    // - When effective discovery falls back to `.` (no `tests/` dir, `-o testpaths=`, or
+    //   `--doctest-modules` without explicit `testpaths`), clear `testpaths` so root/package
+    //   tests are indexed too.
+    // - When `testpaths` was explicitly set to `["tests"]` (e.g. via `-c custom.ini` or
+    //   `-o testpaths=tests`), use `"tests/"` so `DependencyGraph::build`'s default-equality
+    //   merge does not overwrite it with an unrelated root `pytest.ini`/`pyproject.toml`.
+    let effective_root_targets = discovery::resolve_effective_discovery_targets(
+        &project_root,
+        &ResolvedTargets::default(),
+        &effective_discovery,
+    );
+    if effective_root_targets.len() == 1 && effective_root_targets[0] == "." {
+        graph_pyrn_cfg.testpaths.clear();
+    } else if effective_discovery.explicit_testpaths
+        && graph_pyrn_cfg.testpaths.len() == 1
+        && graph_pyrn_cfg.testpaths[0] == "tests"
+    {
+        graph_pyrn_cfg.testpaths[0] = "tests/".to_owned();
+    }
+
+    let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
     if let Some(dsm) = env_map
         .get("DJANGO_SETTINGS_MODULE")
         .filter(|s| !s.is_empty())
@@ -355,18 +386,22 @@ pub async fn execute_unified_run_with_env(
                     }
                 }
             };
+        let discovered_paths = discover_test_paths_without_reread(
+            &project_root,
+            &resolved_targets,
+            &effective_discovery,
+        );
         let mut files: BTreeSet<String> = imp
             .impacted
             .iter()
             .map(|i| normalize_rel_path(&i.test_file))
+            .filter(|rel| discovered_paths.contains(rel))
             .collect();
-        // Safety net for test files with 0 static `def test_*` functions, gitignored generated
-        // tests, or explicit targets outside `testpaths` that may not have entries in
-        // `graph.tests_by_file`: include them whenever `FullVerified` triggers or they are
-        // reachable in `graph.reverse_deps`!
-        let extra_discovered =
-            discover_test_paths_without_reread(&project_root, &resolved_targets, &pyrn_cfg);
-        let zero_static: Vec<String> = extra_discovered
+        // Safety net for test files with 0 static `def test_*` functions, doctest modules,
+        // gitignored generated tests, or explicit targets outside `testpaths` that may not have
+        // entries in `graph.tests_by_file`: include them whenever `FullVerified` triggers or they
+        // are reachable in `graph.reverse_deps`!
+        let zero_static: Vec<String> = discovered_paths
             .into_iter()
             .filter(|rel| !graph.tests_by_file.contains_key(rel))
             .collect();
@@ -390,12 +425,11 @@ pub async fn execute_unified_run_with_env(
         }
         (Some(imp), files)
     } else {
-        let mut files: BTreeSet<String> = graph.tests_by_file.keys().cloned().collect();
-        files.extend(discover_test_paths_without_reread(
+        let mut files = discover_test_paths_without_reread(
             &project_root,
             &resolved_targets,
-            &pyrn_cfg,
-        ));
+            &effective_discovery,
+        );
         if !resolved_targets.is_empty() {
             files.retain(|f| resolved_targets.matches_file(f));
         }
@@ -474,7 +508,7 @@ pub async fn execute_unified_run_with_env(
         )
     });
     let collection_env_fp_opt = cas_env_fp_opt.as_deref().and_then(|cas_env_fp| {
-        if run_cfg.collect_only || run_cfg.last_failed {
+        if run_cfg.collect_only || run_cfg.last_failed || effective_discovery.doctest_modules {
             return None;
         }
         compute_collection_env_fingerprint(
@@ -695,7 +729,13 @@ pub async fn execute_unified_run_with_env(
         let may_have_non_static = tree
             .get(file)
             .and_then(|b| std::str::from_utf8(b).ok())
-            .is_none_or(file_may_have_non_static_tests);
+            .is_none_or(|src| {
+                file_may_have_non_static_tests(src)
+                    || (effective_discovery.doctest_modules
+                        && (src.contains(">>>")
+                            || src.contains("__test__")
+                            || src.contains("__doc__")))
+            });
 
         let has_uncached_dynamic = dynamic_bases_by_file.get(file).is_some_and(|bases| {
             bases.iter().any(|b| {
@@ -1983,20 +2023,15 @@ fn should_skip_walk_dir_for_discovery(root: &Path, entry: &walkdir::DirEntry) ->
 fn discover_test_paths_without_reread(
     project_root: &Path,
     resolved_targets: &ResolvedTargets,
-    config: &PyrnConfig,
+    effective: &discovery::EffectiveDiscoveryConfig,
 ) -> BTreeSet<String> {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
-    let effective_targets: Vec<String> = if resolved_targets.is_empty() {
-        if config.testpaths.is_empty() {
-            vec!["tests".to_owned()]
-        } else {
-            config.testpaths.clone()
-        }
-    } else {
-        resolved_targets.file_targets.clone()
-    };
+    let config = &effective.config;
+    let doctest_modules = effective.doctest_modules;
+    let effective_targets =
+        discovery::resolve_effective_discovery_targets(&root_canon, resolved_targets, effective);
 
     let mut out = BTreeSet::new();
     for raw in &effective_targets {
@@ -2040,7 +2075,11 @@ fn discover_test_paths_without_reread(
             {
                 if entry.file_type().is_file() {
                     let rel = to_rel_posix(&root_canon, entry.path());
-                    if config.matches_test_filename(&rel)
+                    let matches_file = config.matches_test_filename(&rel)
+                        || (doctest_modules
+                            && rel.ends_with(".py")
+                            && !discovery::is_conftest_rel(&rel));
+                    if matches_file
                         && !config.is_ignored(&rel)
                         && !config.has_norecursedir_ancestor(&rel)
                     {
