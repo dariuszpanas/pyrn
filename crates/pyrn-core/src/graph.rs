@@ -210,6 +210,10 @@ pub struct GraphConfig {
     pub platform_tag: String,
     pub python_version: String,
     pub django_settings_module: String,
+    /// When `true` (set by [`GraphConfig::from_project`]), `self.project` is already resolved
+    /// (e.g. from authoritative `base_tree`, `-c custom.ini`, or `-o` CLI overrides) and
+    /// `DependencyGraph::build` preserves it verbatim without merging `PyrnConfig::from_tree`.
+    pub project_resolved: bool,
 }
 
 impl Default for GraphConfig {
@@ -223,6 +227,7 @@ impl Default for GraphConfig {
             platform_tag: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             python_version: "3.12".to_string(),
             django_settings_module: "default".to_string(),
+            project_resolved: false,
         }
     }
 }
@@ -236,6 +241,7 @@ impl GraphConfig {
             unknown_path_policy: project.unknown_path_policy,
             symbol_level_tia: project.symbol_level_tia,
             project,
+            project_resolved: true,
             ..Self::default()
         }
     }
@@ -354,47 +360,51 @@ impl DependencyGraph {
         let total_start = Instant::now();
         let all_paths = tree.paths();
 
-        // Merge project configuration from `pyproject.toml` + `.pyrn.toml` if caller left defaults
-        let detected_proj = PyrnConfig::from_tree(tree);
-        if config.project.source_roots.is_empty() {
-            config.project.source_roots = detected_proj.source_roots;
-        }
-        if config.project.pure_autouse_guards.is_empty() {
-            config.project.pure_autouse_guards = detected_proj.pure_autouse_guards;
-        }
-        if config.project.pure_collection_hooks.is_empty() {
-            config.project.pure_collection_hooks = detected_proj.pure_collection_hooks;
-        }
-        let default_proj = PyrnConfig::default();
-        if config.project.serial_markers == default_proj.serial_markers {
-            config.project.serial_markers = detected_proj.serial_markers;
-        }
-        if config.project.tainted_markers == default_proj.tainted_markers {
-            config.project.tainted_markers = detected_proj.tainted_markers;
-        }
-        if config.project.tainted_fixtures == default_proj.tainted_fixtures {
-            config.project.tainted_fixtures = detected_proj.tainted_fixtures;
-        }
-        if config.project.extra_full_triggers.is_empty() {
-            config.project.extra_full_triggers = detected_proj.extra_full_triggers;
-        }
-        if config.project.python_files == default_proj.python_files {
-            config.project.python_files = detected_proj.python_files;
-        }
-        if config.project.python_classes == default_proj.python_classes {
-            config.project.python_classes = detected_proj.python_classes;
-        }
-        if config.project.python_functions == default_proj.python_functions {
-            config.project.python_functions = detected_proj.python_functions;
-        }
-        if config.project.testpaths == default_proj.testpaths {
-            config.project.testpaths = detected_proj.testpaths;
-        }
-        if config.project.norecursedirs.is_empty() {
-            config.project.norecursedirs = detected_proj.norecursedirs;
-        }
-        if config.project.pytest_config_source.is_none() {
-            config.project.pytest_config_source = detected_proj.pytest_config_source;
+        // Merge project configuration from `pyproject.toml` + `.pyrn.toml` only when the caller
+        // used `GraphConfig::default()` rather than an explicitly resolved `PyrnConfig` (such as
+        // `GraphConfig::from_project(...)` with `-c custom.ini`, `-o`, or authoritative `base_tree`).
+        if !config.project_resolved {
+            let detected_proj = PyrnConfig::from_tree(tree);
+            if config.project.source_roots.is_empty() {
+                config.project.source_roots = detected_proj.source_roots;
+            }
+            if config.project.pure_autouse_guards.is_empty() {
+                config.project.pure_autouse_guards = detected_proj.pure_autouse_guards;
+            }
+            if config.project.pure_collection_hooks.is_empty() {
+                config.project.pure_collection_hooks = detected_proj.pure_collection_hooks;
+            }
+            let default_proj = PyrnConfig::default();
+            if config.project.serial_markers == default_proj.serial_markers {
+                config.project.serial_markers = detected_proj.serial_markers;
+            }
+            if config.project.tainted_markers == default_proj.tainted_markers {
+                config.project.tainted_markers = detected_proj.tainted_markers;
+            }
+            if config.project.tainted_fixtures == default_proj.tainted_fixtures {
+                config.project.tainted_fixtures = detected_proj.tainted_fixtures;
+            }
+            if config.project.extra_full_triggers.is_empty() {
+                config.project.extra_full_triggers = detected_proj.extra_full_triggers;
+            }
+            if config.project.python_files == default_proj.python_files {
+                config.project.python_files = detected_proj.python_files;
+            }
+            if config.project.python_classes == default_proj.python_classes {
+                config.project.python_classes = detected_proj.python_classes;
+            }
+            if config.project.python_functions == default_proj.python_functions {
+                config.project.python_functions = detected_proj.python_functions;
+            }
+            if config.project.testpaths == default_proj.testpaths {
+                config.project.testpaths = detected_proj.testpaths;
+            }
+            if config.project.norecursedirs.is_empty() {
+                config.project.norecursedirs = detected_proj.norecursedirs;
+            }
+            if config.project.pytest_config_source.is_none() {
+                config.project.pytest_config_source = detected_proj.pytest_config_source;
+            }
         }
 
         // 1. Parallel raw hashing + Python 3.12 AST parsing + per-symbol AST table

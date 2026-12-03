@@ -139,15 +139,10 @@ pub fn plan_python_tests(
     };
     auth_project.extend_ignores(&opts.extra_ignore, &opts.extra_ignore_globs);
 
-    let base_graph_cfg = GraphConfig {
-        project: auth_project.clone(),
-        conftest_policy: auth_project.conftest_policy,
-        unknown_path_policy: auth_project.unknown_path_policy,
-        symbol_level_tia: auth_project.symbol_level_tia,
-        platform_tag: opts.platform_tag.clone(),
-        python_version: opts.python_version.clone(),
-        django_settings_module: opts.django_settings_module.clone(),
-    };
+    let mut base_graph_cfg = GraphConfig::from_project(auth_project.clone());
+    base_graph_cfg.platform_tag = opts.platform_tag.clone();
+    base_graph_cfg.python_version = opts.python_version.clone();
+    base_graph_cfg.django_settings_module = opts.django_settings_module.clone();
     let (eff_cfg, _force_raw) = base_graph_cfg.effective_for_tier(opts.tier);
 
     let graph = DependencyGraph::build(candidate_tree, dynamic, eff_cfg);
