@@ -294,14 +294,89 @@ fn is_pyc_racily_written(pyc_path: &Path, pyc_mtime_secs: u64) -> bool {
     delta <= 3 || delta >= u32::MAX - 3
 }
 
-/// Prune racily-written non-repository `.pyc` files (e.g. `site-packages`, editable installs,
-/// `PYTHONPATH` modules) inside `pycache_prefix` while skipping repository mirror subtrees
-/// already tracked by the exact BLAKE3 manifest.
+/// Push mirrored `pycache_prefix` paths for an in-repo directory (both canonical and raw root
+/// spellings when they differ) into `out` without duplicates.
+fn push_in_repo_mirror_paths(
+    out: &mut Vec<PathBuf>,
+    pycache_prefix: &Path,
+    canon_dir: &Path,
+    canon_root: &Path,
+    raw_root: Option<&Path>,
+) {
+    let push_unique = |buf: &mut Vec<PathBuf>, candidate: PathBuf| {
+        if !buf.iter().any(|existing| existing == &candidate) {
+            buf.push(candidate);
+        }
+    };
+    let canon_mirror = strip_root_for_pycache_mirror(canon_dir);
+    if !canon_mirror.as_os_str().is_empty() {
+        push_unique(out, pycache_prefix.join(canon_mirror));
+    }
+    if let Some(raw_root) = raw_root
+        && let Ok(rel) = canon_dir.strip_prefix(canon_root)
+    {
+        let raw_mirror = strip_root_for_pycache_mirror(&raw_root.join(rel));
+        if !raw_mirror.as_os_str().is_empty() {
+            push_unique(out, pycache_prefix.join(raw_mirror));
+        }
+    }
+}
+
+/// Inspect one `.pyc` entry inside `pycache_prefix`, unlinking it if racily written or recording
+/// its `(mtime_secs, mtime_nanos)` stamp in `next_safe` when verified non-racy.
+fn inspect_and_prune_pyc_entry(
+    pycache_prefix: &Path,
+    entry: &walkdir::DirEntry,
+    prev_safe: &BTreeMap<String, (u64, u32)>,
+    next_safe: &mut BTreeMap<String, (u64, u32)>,
+) -> usize {
+    if !entry.file_type().is_file() {
+        return 0;
+    }
+    let path = entry.path();
+    if !path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc"))
+    {
+        return 0;
+    }
+    let Ok(rel_p) = path.strip_prefix(pycache_prefix) else {
+        return 0;
+    };
+    let rel = rel_p.to_string_lossy().replace('\\', "/");
+    let Ok(meta) = entry.metadata() else {
+        return 0;
+    };
+    let stamp = file_mtime_parts(&meta);
+    if prev_safe.get(&rel) == Some(&stamp) {
+        next_safe.insert(rel, stamp);
+        return 0;
+    }
+    if is_pyc_racily_written(path, stamp.0) {
+        let rm_target = to_long_fs_path(path);
+        if fs::remove_file(&rm_target).is_ok() {
+            return 1;
+        }
+        return 0;
+    }
+    next_safe.insert(rel, stamp);
+    0
+}
+
+/// Prune racily-written `.pyc` files outside the manifest-tracked repository tree (external
+/// `site-packages`, editable installs, `PYTHONPATH` modules, plus skipped in-repository subtrees
+/// such as `.venv`, `venv`, `site-packages`, and symlinked directories) inside `pycache_prefix`
+/// while leaving manifest-tracked repository `.pyc` files warm.
 ///
-/// Verified non-racy `.pyc` files (compiled > 2 s after their source's `mtime`, such as stdlib
+/// Verified non-racy `.pyc` files (compiled > 3 s after their source's `mtime`, such as stdlib
 /// and steady-state `site-packages`) are recorded in `.pyrn-manifests/ext_safe_v1.json` so
 /// subsequent warm runs skip header reads in O(files) stat-only time.
-fn prune_racy_external_pycs(pycache_prefix: &Path, skip_mirror_roots: &[PathBuf]) -> usize {
+fn prune_racy_external_pycs(
+    pycache_prefix: &Path,
+    skip_mirror_roots: &[PathBuf],
+    extra_mirror_roots: &[PathBuf],
+) -> usize {
     let manifest_dir = pycache_prefix.join(".pyrn-manifests");
     let safe_path = manifest_dir.join("ext_safe_v1.json");
     let prev_safe: BTreeMap<String, (u64, u32)> = fs::read_to_string(&safe_path)
@@ -335,36 +410,21 @@ fn prune_racy_external_pycs(pycache_prefix: &Path, skip_mirror_roots: &[PathBuf]
         let Ok(entry) = entry else {
             continue;
         };
-        if !entry.file_type().is_file() {
+        unlinked += inspect_and_prune_pyc_entry(pycache_prefix, &entry, &prev_safe, &mut next_safe);
+    }
+
+    // Also prune skipped in-repo subtrees (e.g. `.venv`, `venv`, `site-packages`, root build
+    // outputs, or symlinked dirs) that were excluded from the repo manifest walk above.
+    for extra_root in extra_mirror_roots {
+        if !extra_root.is_dir() {
             continue;
         }
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc"))
-        {
-            continue;
-        }
-        let Ok(rel_p) = path.strip_prefix(pycache_prefix) else {
-            continue;
-        };
-        let rel = rel_p.to_string_lossy().replace('\\', "/");
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let stamp = file_mtime_parts(&meta);
-        if prev_safe.get(&rel) == Some(&stamp) {
-            next_safe.insert(rel, stamp);
-            continue;
-        }
-        if is_pyc_racily_written(path, stamp.0) {
-            let rm_target = to_long_fs_path(path);
-            if fs::remove_file(&rm_target).is_ok() {
-                unlinked += 1;
-            }
-        } else {
-            next_safe.insert(rel, stamp);
+        for entry in WalkDir::new(extra_root).follow_links(false).into_iter() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            unlinked +=
+                inspect_and_prune_pyc_entry(pycache_prefix, &entry, &prev_safe, &mut next_safe);
         }
     }
 
@@ -524,25 +584,41 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         .map_or(0, |d| d.as_nanos());
 
     let mut next: BTreeMap<String, PyFileStamp> = BTreeMap::new();
+    let mut skipped_mirror_roots: Vec<PathBuf> = Vec::new();
     let mut unlinked = 0usize;
     let raw_differs = raw_root != canon_root;
 
-    let walker = WalkDir::new(&canon_root).follow_links(false).into_iter();
-    for entry in walker.filter_entry(|e| {
-        if e.depth() == 0 {
-            return true;
-        }
-        if e.file_type().is_dir()
-            && let Some(name) = e.file_name().to_str()
-            && is_pycache_scan_ignored_dir(e.path(), name, e.depth())
-        {
-            return false;
-        }
-        true
-    }) {
+    let mut walker = WalkDir::new(&canon_root).follow_links(false).into_iter();
+    while let Some(entry) = walker.next() {
         let Ok(entry) = entry else {
             continue;
         };
+        if entry.depth() > 0 {
+            if entry.file_type().is_dir() {
+                if entry.file_name().to_str().is_some_and(|name| {
+                    is_pycache_scan_ignored_dir(entry.path(), name, entry.depth())
+                }) {
+                    push_in_repo_mirror_paths(
+                        &mut skipped_mirror_roots,
+                        pycache_prefix,
+                        entry.path(),
+                        &canon_root,
+                        raw_differs.then_some(&raw_root),
+                    );
+                    walker.skip_current_dir();
+                    continue;
+                }
+            } else if entry.file_type().is_symlink() && entry.path().is_dir() {
+                push_in_repo_mirror_paths(
+                    &mut skipped_mirror_roots,
+                    pycache_prefix,
+                    entry.path(),
+                    &canon_root,
+                    raw_differs.then_some(&raw_root),
+                );
+                continue;
+            }
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -646,7 +722,8 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
     if raw_differs {
         project_mirror_roots.push(pycache_prefix.join(strip_root_for_pycache_mirror(&raw_root)));
     }
-    unlinked += prune_racy_external_pycs(pycache_prefix, &project_mirror_roots);
+    unlinked +=
+        prune_racy_external_pycs(pycache_prefix, &project_mirror_roots, &skipped_mirror_roots);
 
     unlinked
 }

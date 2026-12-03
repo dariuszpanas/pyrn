@@ -1109,3 +1109,125 @@ async fn nested_target_build_dist_python_packages_are_invalidated_in_pycache() {
         r2.results
     );
 }
+
+#[tokio::test]
+async fn in_repo_venv_site_packages_same_second_same_size_edit_never_executes_stale_bytecode() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("in_repo_venv_proj");
+    let cache = tmp.path().join("cache");
+    let venv_site = repo.join(".venv").join("lib").join("site-packages");
+    let custom_site = repo.join("custom_env").join("lib").join("site-packages");
+    fs::create_dir_all(&venv_site).expect("create .venv site-packages");
+    fs::create_dir_all(&custom_site).expect("create custom site-packages");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+
+    let v1 = "VALUE = 1111\n";
+    let v2 = "VALUE = 2222\n";
+    assert_eq!(v1.len(), v2.len());
+    let venv_dep = venv_site.join("inrepo_venv_dep.py");
+    let custom_dep = custom_site.join("inrepo_site_dep.py");
+    fs::write(&venv_dep, v1).expect("write venv_dep v1");
+    fs::write(&custom_dep, v1).expect("write custom_dep v1");
+    let venv_mtime = fs::metadata(&venv_dep)
+        .expect("stat venv_dep")
+        .modified()
+        .expect("mtime");
+    let custom_mtime = fs::metadata(&custom_dep)
+        .expect("stat custom_dep")
+        .modified()
+        .expect("mtime");
+
+    write_file(
+        &repo,
+        "tests/test_inrepo_venv.py",
+        concat!(
+            "import os, inrepo_venv_dep, inrepo_site_dep\n",
+            "def test_inrepo_venv_and_site_packages():\n",
+            "    exp = int(os.environ['EXP_INREPO_VENV_VAL'])\n",
+            "    assert inrepo_venv_dep.VALUE == exp\n",
+            "    assert inrepo_site_dep.VALUE == exp\n",
+        ),
+    );
+
+    let joined_pythonpath = std::env::join_paths([&venv_site, &custom_site])
+        .expect("join PYTHONPATH")
+        .to_string_lossy()
+        .into_owned();
+
+    let run_with = |exp: &str| {
+        let mut env = BTreeMap::new();
+        env.insert("PYTHONPATH".to_owned(), joined_pythonpath.clone());
+        env.insert("EXP_INREPO_VENV_VAL".to_owned(), exp.to_owned());
+        RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            env_overrides: env,
+            ..RunConfig::default()
+        }
+    };
+
+    let r1 = execute_cold_run(&run_with("1111")).await.expect("run 1");
+    assert_eq!(r1.exit_code, 0, "run 1 failed: {:?}", r1.results);
+
+    // Confirm `.pyc` files were mirrored into PYTHONPYCACHEPREFIX under the repo's `.venv` subtree.
+    let prefix = short_pycache_prefix(&python, &repo);
+    let mut found_venv_pyc = false;
+    for entry in walkdir::WalkDir::new(&prefix).into_iter().flatten() {
+        let p = entry.path().to_string_lossy().replace('\\', "/");
+        if p.contains("/.venv/") && p.contains("inrepo_venv_dep") && p.ends_with(".pyc") {
+            found_venv_pyc = true;
+            break;
+        }
+    }
+    assert!(
+        found_venv_pyc,
+        "expected mirrored inrepo_venv_dep .pyc under .venv mirror in {}",
+        prefix.display()
+    );
+
+    // Overwrite both in-repo virtualenv modules with same-size content and pinned mtime (1111 -> 2222).
+    for (path, mtime) in [(&venv_dep, venv_mtime), (&custom_dep, custom_mtime)] {
+        fs::write(path, v2).expect("write v2");
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open dep")
+            .set_modified(mtime)
+            .expect("pin mtime");
+    }
+    let r2 = execute_cold_run(&run_with("2222")).await.expect("run 2");
+    assert_eq!(
+        r2.exit_code, 0,
+        "in-repo .venv/site-packages edit (1111 -> 2222) executed stale .pyc! results={:?}",
+        r2.results
+    );
+
+    // Revert both modules (2222 -> 1111) with same-size content and pinned mtime.
+    for (path, mtime) in [(&venv_dep, venv_mtime), (&custom_dep, custom_mtime)] {
+        fs::write(path, v1).expect("write v1 again");
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open dep")
+            .set_modified(mtime)
+            .expect("pin mtime");
+    }
+    let r3 = execute_cold_run(&run_with("1111")).await.expect("run 3");
+    assert_eq!(
+        r3.exit_code, 0,
+        "in-repo .venv/site-packages revert (2222 -> 1111) executed stale .pyc! results={:?}",
+        r3.results
+    );
+}
