@@ -1718,3 +1718,165 @@ async fn warm_daemon_symlink_alias_same_second_same_size_edit_never_executes_sta
     let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache_dir)).await;
     let _ = tokio::time::timeout(Duration::from_secs(10), server_handle).await;
 }
+
+fn try_create_dir_symlink(original: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link).expect("create unix dir symlink");
+        true
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(original, link).is_ok()
+    }
+}
+
+fn remove_dir_symlink(link: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(link).expect("remove unix dir symlink");
+    #[cfg(windows)]
+    fs::remove_dir(link).expect("remove windows dir symlink");
+}
+
+#[tokio::test]
+async fn retargeted_directory_symlink_with_identical_old_timestamps_invalidates_pycache() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("dir_symlink_retarget_proj");
+    let cache = tmp.path().join("cache");
+    let v1_dir = tmp.path().join("ext_v1");
+    let v2_dir = tmp.path().join("ext_v2");
+    fs::create_dir_all(repo.join("src")).expect("create src");
+    fs::create_dir_all(&v1_dir).expect("create v1_dir");
+    fs::create_dir_all(&v2_dir).expect("create v2_dir");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\"src\"]\n",
+    );
+
+    let v1_src = "VALUE = 1111\n";
+    let v2_src = "VALUE = 2222\n";
+    assert_eq!(v1_src.len(), v2_src.len());
+
+    // Pin both targets to an identical 1-hour-old timestamp (well outside the 30s external racy
+    // window) so CPython and non-manifest racy pruning would otherwise treat `active/mod_a.pyc`
+    // as completely safe and serve stale bytecode after retargeting!
+    let old_mtime = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(3600))
+        .expect("old timestamp");
+    for (dir, body) in [(&v1_dir, v1_src), (&v2_dir, v2_src)] {
+        let init_p = dir.join("__init__.py");
+        let mod_p = dir.join("mod_a.py");
+        fs::write(&init_p, "").expect("write __init__.py");
+        fs::write(&mod_p, body).expect("write mod_a.py");
+        for f in [&init_p, &mod_p] {
+            fs::File::options()
+                .write(true)
+                .open(f)
+                .expect("open target file")
+                .set_modified(old_mtime)
+                .expect("pin old mtime");
+        }
+    }
+
+    let active_link = repo.join("src").join("active");
+    if !try_create_dir_symlink(&v1_dir, &active_link) {
+        return;
+    }
+
+    write_file(
+        &repo,
+        "tests/test_dir_symlink.py",
+        concat!(
+            "import os\n",
+            "from active import mod_a\n",
+            "def test_active_dir_symlink():\n",
+            "    assert mod_a.VALUE == int(os.environ['EXP_DIR_SYM_VAL'])\n",
+        ),
+    );
+
+    // Deterministically verify in an isolated prefix that unchanged `active -> v1` stays warm
+    // while retargeting `active -> v2` unlinks mirrored `active/mod_a.*.pyc`.
+    let iso_prefix = tmp.path().join("iso_dir_sym_pc");
+    fs::create_dir_all(&iso_prefix).expect("create iso_dir_sym_pc");
+    let _ = invalidate_stale_pycache(&iso_prefix, &repo);
+    let compile_status = std::process::Command::new(&python)
+        .env("PYTHONPYCACHEPREFIX", &iso_prefix)
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("-c")
+        .arg("import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)")
+        .arg(active_link.join("mod_a.py"))
+        .status()
+        .expect("compile active/mod_a.py");
+    assert!(
+        compile_status.success(),
+        "py_compile active/mod_a.py failed"
+    );
+
+    let count_active_pycs = || -> usize {
+        walkdir::WalkDir::new(&iso_prefix)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                let p = e.path().to_string_lossy().replace('\\', "/");
+                p.contains("/active/") && p.ends_with(".pyc")
+            })
+            .count()
+    };
+    assert_eq!(count_active_pycs(), 1, "expected active/mod_a .pyc");
+    assert_eq!(
+        invalidate_stale_pycache(&iso_prefix, &repo),
+        0,
+        "unchanged dir symlink with old mtime should keep .pyc warm"
+    );
+    assert_eq!(count_active_pycs(), 1);
+
+    remove_dir_symlink(&active_link);
+    assert!(try_create_dir_symlink(&v2_dir, &active_link));
+    let unlinked = invalidate_stale_pycache(&iso_prefix, &repo);
+    assert!(
+        unlinked >= 1,
+        "retargeting dir symlink active -> v2 should unlink active/mod_a .pyc, got {unlinked}"
+    );
+    assert_eq!(
+        count_active_pycs(),
+        0,
+        "active/mod_a .pyc should be removed after dir symlink retarget"
+    );
+
+    // Reset to `v1` and verify end-to-end cold runs across retargeting `v1 -> v2`.
+    remove_dir_symlink(&active_link);
+    assert!(try_create_dir_symlink(&v1_dir, &active_link));
+
+    let run_with = |exp: &str| {
+        let mut env = BTreeMap::new();
+        env.insert("EXP_DIR_SYM_VAL".to_owned(), exp.to_owned());
+        RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            env_overrides: env,
+            ..RunConfig::default()
+        }
+    };
+
+    let r1 = execute_cold_run(&run_with("1111")).await.expect("run 1");
+    assert_eq!(r1.exit_code, 0, "run 1 failed: {:?}", r1.results);
+
+    remove_dir_symlink(&active_link);
+    assert!(try_create_dir_symlink(&v2_dir, &active_link));
+
+    let r2 = execute_cold_run(&run_with("2222")).await.expect("run 2");
+    assert_eq!(
+        r2.exit_code, 0,
+        "retargeted dir symlink active -> v2 executed stale .pyc! results={:?}",
+        r2.results
+    );
+}
