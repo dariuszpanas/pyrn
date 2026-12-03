@@ -1100,22 +1100,37 @@ fn resolve_effective_discovery_config(
     base: &PyrnConfig,
     options: &DiscoveryOptions<'_>,
 ) -> EffectiveDiscoveryConfig {
+    let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    resolve_effective_discovery_config_with_env(root_canon, base, options, env_addopts.as_deref())
+}
+
+fn resolve_effective_discovery_config_with_env(
+    root_canon: &Path,
+    base: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    env_addopts: Option<&str>,
+) -> EffectiveDiscoveryConfig {
     let mut cfg = base.clone();
     let mut explicit_testpaths = base.testpaths != vec!["tests".to_owned()];
     let mut config_addopts_tokens = Vec::new();
 
-    let mut cli_config_file = options.config_file.map(Path::to_path_buf);
+    let mut cli_config_file: Option<PathBuf> = None;
     let mut cli_overrides = Vec::new();
     let mut cli_doctest_modules = options.doctest_modules;
 
-    if let Ok(env_addopts) = std::env::var("PYTEST_ADDOPTS") {
-        let env_tokens = split_shell_tokens(&env_addopts);
+    // Apply `PYTEST_ADDOPTS` before explicit CLI `-c` / passthrough args (matching pytest).
+    if let Some(env_addopts) = env_addopts {
+        let env_tokens = split_shell_tokens(env_addopts);
         parse_pytest_override_args(
             &env_tokens,
             &mut cli_config_file,
             &mut cli_overrides,
             &mut cli_doctest_modules,
         );
+    }
+
+    if let Some(explicit_cfg) = options.config_file {
+        cli_config_file = Some(explicit_cfg.to_path_buf());
     }
 
     parse_pytest_override_args(
@@ -1213,10 +1228,30 @@ pub fn apply_pytest_cli_overrides(
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
 ) -> (PyrnConfig, bool) {
+    let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    apply_pytest_cli_overrides_with_env_addopts(
+        project_root,
+        base,
+        config_file,
+        extra_pytest_args,
+        env_addopts.as_deref(),
+    )
+}
+
+/// Deterministic variant of [`apply_pytest_cli_overrides`] accepting an explicit `PYTEST_ADDOPTS`
+/// value instead of reading the process environment.
+#[must_use]
+pub fn apply_pytest_cli_overrides_with_env_addopts(
+    project_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+) -> (PyrnConfig, bool) {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
-    let eff = resolve_effective_discovery_config(
+    let eff = resolve_effective_discovery_config_with_env(
         &root_canon,
         base,
         &DiscoveryOptions {
@@ -1224,6 +1259,7 @@ pub fn apply_pytest_cli_overrides(
             extra_pytest_args,
             doctest_modules: false,
         },
+        env_addopts,
     );
     (eff.config, eff.doctest_modules)
 }
@@ -2372,7 +2408,6 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
-    let gitignore = GitIgnoreMatcher::for_repo(&root_canon);
     let mut core_entries: Vec<(String, [u8; 32])> = Vec::new();
     let mut test_files = BTreeMap::new();
 
@@ -2417,21 +2452,18 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
 
         let is_conftest = rel == "conftest.py" || rel.ends_with("/conftest.py");
         let is_test_case_file = is_py && !is_conftest && config.matches_test_filename(&rel);
-        let is_gitignored = gitignore
-            .as_ref()
-            .is_some_and(|gi| gi.is_ignored(path, false));
 
         if is_test_case_file {
-            if !is_gitignored {
-                test_files.insert(
-                    rel,
-                    FileContentSig {
-                        mtime_ns,
-                        size,
-                        content_hash,
-                    },
-                );
-            }
+            // Keep all test files (including gitignored files runnable via explicit file targets)
+            // in `test_files` so warm daemon invalidation always detects edits to them.
+            test_files.insert(
+                rel,
+                FileContentSig {
+                    mtime_ns,
+                    size,
+                    content_hash,
+                },
+            );
         } else {
             // Keep runtime Python modules (including gitignored generated modules imported by
             // tracked tests), conftest files, and configs in `core_epoch` so warm daemon pools
