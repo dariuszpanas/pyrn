@@ -4,8 +4,15 @@
 
 use crate::protocol::SlotRole;
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::net::TcpListener as StdTcpListener;
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use walkdir::WalkDir;
 
 /// Embedded unified Python worker source (keeps the Rust library/binary 100% self-contained).
 pub const EMBEDDED_WORKER_PY: &str = include_str!("../python/pyrn_worker.py");
@@ -20,6 +27,7 @@ const STRIPPED_ENV_KEYS: &[&str] = &[
     "PYTEST_XDIST_WORKER_COUNT",
     "PYTEST_XDIST_TESTRUNUID",
     "PYTEST_ADDOPTS",
+    "PYTHONDONTWRITEBYTECODE",
     "COVERAGE_FILE",
     "COVERAGE_CORE",
     "COV_CORE_SOURCE",
@@ -27,6 +35,38 @@ const STRIPPED_ENV_KEYS: &[&str] = &[
     "COV_CORE_DATAFILE",
     "FORCE_COLOR",
     "CLICOLOR_FORCE",
+];
+
+/// Base port for per-worker disjoint 100-port ranges (`[20000..49000)` stays below Windows'
+/// dynamic ephemeral range `49152..65535`).
+const PORT_BASE: u16 = 20000;
+const PORT_BLOCK_SIZE: u16 = 100;
+const PORT_BLOCK_COUNT: usize = 290;
+
+/// Racy-mtime window (2.5 s) used to guard persistent `PYTHONPYCACHEPREFIX` against CPython's
+/// 1-second timestamp truncation on same-second, same-size source edits.
+const PYCACHE_RACY_WINDOW_NS: u128 = 2_500_000_000;
+
+/// Directory names skipped while scanning a repo for `.py` files needing bytecode invalidation.
+const PYCACHE_SCAN_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    ".eggs",
+    "site-packages",
+    ".pyrn",
 ];
 
 /// Cache layout segregated by `(role: agent|verify, project_fp, runtime_fp)`.
@@ -69,6 +109,362 @@ pub fn clean_canonical_path(path: PathBuf) -> PathBuf {
 #[must_use]
 pub fn short_sandbox_root() -> PathBuf {
     clean_canonical_path(std::env::temp_dir()).join("pr")
+}
+
+/// Extract an uppercase drive/prefix key on Windows (`"C:"`, `"D:"`, UNC root) so repos at
+/// identical drive-relative paths on different drives do not collide under `PYTHONPYCACHEPREFIX`
+/// (CPython's `importlib.util.cache_from_source` strips drive letters).
+fn path_drive_key(path: &Path) -> String {
+    match path.components().next() {
+        Some(Component::Prefix(p)) => p.as_os_str().to_string_lossy().to_ascii_uppercase(),
+        _ => String::new(),
+    }
+}
+
+/// Compute an ultra-short, persistent `PYTHONPYCACHEPREFIX` directory outside the repository
+/// (`<temp_dir>/pc/<12hex>`), keyed by OS, arch, canonicalized Python executable, and repository
+/// drive prefix.
+///
+/// Keeping the prefix ultra-short avoids Windows 260-char `MAX_PATH` silent `.pyc` write failures
+/// and `\\?\` stat overhead while keeping `__pycache__` completely out of the repository tree.
+#[must_use]
+pub fn short_pycache_prefix(python_exe: &str, project_root: &Path) -> PathBuf {
+    let raw_proj = if project_root.is_absolute() {
+        clean_canonical_path(project_root.to_path_buf())
+    } else {
+        clean_canonical_path(
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(project_root),
+        )
+    };
+    let proj_canon = clean_canonical_path(fs::canonicalize(&raw_proj).unwrap_or(raw_proj));
+    let drive_key = path_drive_key(&proj_canon);
+
+    let py_path = Path::new(python_exe);
+    let interp_key = if py_path.is_absolute() || python_exe.contains(['/', '\\']) {
+        let candidate = if py_path.is_absolute() {
+            py_path.to_path_buf()
+        } else {
+            proj_canon.join(py_path)
+        };
+        clean_canonical_path(fs::canonicalize(&candidate).unwrap_or(candidate))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        let venv = std::env::var("VIRTUAL_ENV").unwrap_or_default();
+        format!("{python_exe}\0{venv}")
+    };
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"pyrn.pycache.v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(interp_key.as_bytes());
+    h.update(b"\0");
+    h.update(drive_key.as_bytes());
+    let hex = h.finalize().to_hex();
+    let short = &hex.as_str()[..12];
+
+    let temp_base = clean_canonical_path(std::env::temp_dir());
+    let candidate = temp_base.join("pc").join(short);
+    if candidate.starts_with(&proj_canon)
+        && let Some(parent) = proj_canon.parent()
+    {
+        return parent.join(".pyrn-pc").join(short);
+    }
+    candidate
+}
+
+/// Ensure the persistent `PYTHONPYCACHEPREFIX` directory exists on disk and return its path.
+pub fn prepare_pycache_prefix(python_exe: &str, project_root: &Path) -> Result<PathBuf> {
+    let prefix = short_pycache_prefix(python_exe, project_root);
+    fs::create_dir_all(&prefix)
+        .with_context(|| format!("create PYTHONPYCACHEPREFIX dir {}", prefix.display()))?;
+    Ok(prefix)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PyFileStamp {
+    size: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    blake3: String,
+    /// True when the file's `mtime` fell inside the racy window when recorded, forcing content
+    /// re-verification on the next run even if `(size, mtime_secs, mtime_nanos)` looks identical.
+    #[serde(default)]
+    racily_clean: bool,
+}
+
+fn strip_root_for_pycache_mirror(abs_path: &Path) -> PathBuf {
+    let mut rel = PathBuf::new();
+    for comp in abs_path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => rel.push(seg),
+            Component::ParentDir => rel.push(".."),
+        }
+    }
+    rel
+}
+
+#[cfg(windows)]
+fn to_long_fs_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.len() >= 240 && !s.starts_with(r"\\?\") && s.len() >= 2 && s.as_bytes()[1] == b':' {
+        PathBuf::from(format!(r"\\?\{s}"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(not(windows))]
+fn to_long_fs_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Remove any CPython (`.cpython-XY*.pyc`) or pytest-rewritten (`*-pytest-*.pyc`) bytecode files
+/// mirrored under `pycache_prefix` for `abs_py_path`.
+fn unlink_pyc_for_source(pycache_prefix: &Path, abs_py_path: &Path) -> usize {
+    let Some(stem) = abs_py_path.file_stem().and_then(|s| s.to_str()) else {
+        return 0;
+    };
+    let mirrored = strip_root_for_pycache_mirror(abs_py_path);
+    let mirror_dir = match mirrored.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => pycache_prefix.join(parent),
+        _ => pycache_prefix.to_path_buf(),
+    };
+    let read_target = to_long_fs_path(&mirror_dir);
+    let Ok(entries) = fs::read_dir(&read_target) else {
+        return 0;
+    };
+
+    let prefix_pat = format!("{stem}.");
+    #[cfg(windows)]
+    let prefix_lower = prefix_pat.to_ascii_lowercase();
+
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        #[cfg(windows)]
+        let matches_pyc = {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with(&prefix_lower) && lower.ends_with(".pyc")
+        };
+        #[cfg(not(windows))]
+        let matches_pyc = name.starts_with(&prefix_pat) && name.ends_with(".pyc");
+
+        if matches_pyc && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn file_mtime_parts(meta: &fs::Metadata) -> (u64, u32) {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
+}
+
+fn is_pycache_scan_ignored_dir(name: &str) -> bool {
+    PYCACHE_SCAN_IGNORED_DIRS
+        .iter()
+        .any(|&d| d.eq_ignore_ascii_case(name))
+}
+
+/// Proactively invalidate cached `.pyc` (and `*-pytest-*.pyc`) entries inside `pycache_prefix`
+/// for any `.py` file under `project_root` whose content changed since the previous run or whose
+/// `mtime` fell inside CPython's 1-second timestamp-truncation racy window.
+///
+/// This prevents CPython from executing stale bytecode after same-second, same-size source edits
+/// while keeping unchanged files warm via an O(files) stat fast path.
+pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> usize {
+    let raw_root = if project_root.is_absolute() {
+        clean_canonical_path(project_root.to_path_buf())
+    } else {
+        clean_canonical_path(
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(project_root),
+        )
+    };
+    let canon_root =
+        clean_canonical_path(fs::canonicalize(&raw_root).unwrap_or_else(|_| raw_root.clone()));
+    if !canon_root.is_dir() {
+        return 0;
+    }
+
+    let proj_fp = blake3::hash(canon_root.to_string_lossy().as_bytes()).to_hex();
+    let manifest_dir = pycache_prefix.join(".pyrn-manifests");
+    let manifest_path = manifest_dir.join(format!("{}.json", &proj_fp.as_str()[..16]));
+
+    let prev: BTreeMap<String, PyFileStamp> = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    let mut next: BTreeMap<String, PyFileStamp> = BTreeMap::new();
+    let mut unlinked = 0usize;
+    let raw_differs = raw_root != canon_root;
+
+    let walker = WalkDir::new(&canon_root).follow_links(false).into_iter();
+    for entry in walker.filter_entry(|e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        if e.file_type().is_dir()
+            && let Some(name) = e.file_name().to_str()
+            && is_pycache_scan_ignored_dir(name)
+        {
+            return false;
+        }
+        true
+    }) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+        {
+            continue;
+        }
+        let Ok(rel_path) = path.strip_prefix(&canon_root) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let size = meta.len();
+        let (mtime_secs, mtime_nanos) = file_mtime_parts(&meta);
+        let mtime_ns = u128::from(mtime_secs) * 1_000_000_000 + u128::from(mtime_nanos);
+        let is_racy = mtime_ns == 0
+            || now_ns <= mtime_ns
+            || now_ns.saturating_sub(mtime_ns) < PYCACHE_RACY_WINDOW_NS;
+
+        let prev_entry = prev.get(&rel);
+        let stat_clean = !is_racy
+            && prev_entry.is_some_and(|p| {
+                !p.racily_clean
+                    && p.size == size
+                    && p.mtime_secs == mtime_secs
+                    && p.mtime_nanos == mtime_nanos
+            });
+
+        if stat_clean {
+            if let Some(p) = prev_entry {
+                next.insert(rel, p.clone());
+            }
+            continue;
+        }
+
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+        let content_changed = prev_entry.is_none_or(|p| p.blake3 != blake3_hex);
+
+        if content_changed {
+            unlinked += unlink_pyc_for_source(pycache_prefix, path);
+            if raw_differs {
+                unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(rel_path));
+            }
+        }
+
+        next.insert(
+            rel,
+            PyFileStamp {
+                size,
+                mtime_secs,
+                mtime_nanos,
+                blake3: blake3_hex,
+                racily_clean: is_racy,
+            },
+        );
+    }
+
+    // Unlink any `.pyc` left behind for `.py` files deleted since the last run.
+    for old_rel in prev.keys() {
+        if !next.contains_key(old_rel) {
+            let rel_native = Path::new(old_rel);
+            unlinked += unlink_pyc_for_source(pycache_prefix, &canon_root.join(rel_native));
+            if raw_differs {
+                unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(rel_native));
+            }
+        }
+    }
+
+    if next != prev && fs::create_dir_all(&manifest_dir).is_ok() {
+        let mut rnd = [0u8; 4];
+        let _ = getrandom::fill(&mut rnd);
+        let tmp = manifest_dir.join(format!(
+            "{}.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
+            &proj_fp.as_str()[..16],
+            std::process::id(),
+            rnd[0],
+            rnd[1],
+            rnd[2],
+            rnd[3]
+        ));
+        if let Ok(json) = serde_json::to_string(&next)
+            && fs::write(&tmp, json).is_ok()
+            && fs::rename(&tmp, &manifest_path).is_err()
+        {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    unlinked
+}
+
+/// Allocate a disjoint 100-port block in `[20000..49000)` using a per-process random-seeded
+/// atomic cursor plus a quick loopback bind probe so concurrent `pyrn run` invocations do not
+/// collide on `PYRN_PORT_START=20000`.
+fn allocate_port_block() -> (u16, u16) {
+    static PORT_BLOCK_CURSOR: OnceLock<AtomicUsize> = OnceLock::new();
+    let cursor = PORT_BLOCK_CURSOR.get_or_init(|| {
+        let mut rnd = [0u8; 8];
+        let _ = getrandom::fill(&mut rnd);
+        let mut h = blake3::Hasher::new();
+        h.update(b"pyrn.port-block.v1\0");
+        h.update(&std::process::id().to_le_bytes());
+        h.update(&rnd);
+        let digest = h.finalize();
+        let bytes = digest.as_bytes();
+        let seed = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        AtomicUsize::new(seed % PORT_BLOCK_COUNT)
+    });
+
+    for _ in 0..16 {
+        let block = cursor.fetch_add(1, Ordering::Relaxed) % PORT_BLOCK_COUNT;
+        let port_start = PORT_BASE.saturating_add((block as u16) * PORT_BLOCK_SIZE);
+        let port_end = port_start.saturating_add(PORT_BLOCK_SIZE - 1);
+        if StdTcpListener::bind(("127.0.0.1", port_start)).is_ok() {
+            return (port_start, port_end);
+        }
+    }
+
+    let block = cursor.fetch_add(1, Ordering::Relaxed) % PORT_BLOCK_COUNT;
+    let port_start = PORT_BASE.saturating_add((block as u16) * PORT_BLOCK_SIZE);
+    (port_start, port_start.saturating_add(PORT_BLOCK_SIZE - 1))
 }
 
 impl CacheLayout {
@@ -167,6 +563,7 @@ pub struct WorkerSandbox {
     pub port_end: u16,
     pub worker_id: String,
     pub cov_data_file: Option<PathBuf>,
+    pub pycache_prefix: Option<PathBuf>,
 }
 
 impl WorkerSandbox {
@@ -176,6 +573,16 @@ impl WorkerSandbox {
         worker_id: &str,
         cov_shard_dir: Option<&Path>,
     ) -> Result<Self> {
+        Self::create_with_pycache(parent, worker_slot, worker_id, cov_shard_dir, None)
+    }
+
+    pub fn create_with_pycache(
+        parent: &Path,
+        worker_slot: usize,
+        worker_id: &str,
+        cov_shard_dir: Option<&Path>,
+        pycache_prefix: Option<PathBuf>,
+    ) -> Result<Self> {
         let mut rnd = [0u8; 2];
         let _ = getrandom::fill(&mut rnd);
         let hex = format!("{:02x}{:02x}", rnd[0], rnd[1]);
@@ -184,10 +591,8 @@ impl WorkerSandbox {
         fs::create_dir_all(&tmp_dir)
             .with_context(|| format!("create worker tmp_dir {}", tmp_dir.display()))?;
 
-        // Deterministic disjoint port block of 100 ports per worker slot in [20000..60000).
-        let base_port = 20000u16.saturating_add(((worker_slot % 350) as u16) * 100);
-        let port_start = base_port;
-        let port_end = base_port.saturating_add(99);
+        // Process-unique disjoint port block of 100 ports per worker in [20000..49000).
+        let (port_start, port_end) = allocate_port_block();
 
         let cov_data_file = if let Some(dir) = cov_shard_dir {
             fs::create_dir_all(dir)?;
@@ -202,6 +607,7 @@ impl WorkerSandbox {
             port_start,
             port_end,
             cov_data_file,
+            pycache_prefix,
         })
     }
 
@@ -229,7 +635,9 @@ impl WorkerSandbox {
         cmd.env("TMPDIR", &self.tmp_dir);
         cmd.env("TEMP", &self.tmp_dir);
         cmd.env("TMP", &self.tmp_dir);
-        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+        if let Some(ref pycache_prefix) = self.pycache_prefix {
+            cmd.env("PYTHONPYCACHEPREFIX", pycache_prefix);
+        }
         cmd.env("PYTHONFAULTHANDLER", "1");
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.env("PYTHONUTF8", "1");
@@ -410,6 +818,10 @@ pub async fn merge_coverage_shards_with_options(
         .env("COVERAGE_FILE", &resolved_target)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if let Ok(pycache) = prepare_pycache_prefix(python_exe, project_root) {
+        cmd.env_remove("PYTHONDONTWRITEBYTECODE")
+            .env("PYTHONPYCACHEPREFIX", pycache);
+    }
 
     let output = cmd
         .output()
@@ -735,6 +1147,10 @@ pub async fn generate_coverage_reports(
             .env("COVERAGE_FILE", data_file)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if let Ok(pycache) = prepare_pycache_prefix(python_exe, project_root) {
+            cmd.env_remove("PYTHONDONTWRITEBYTECODE")
+                .env("PYTHONPYCACHEPREFIX", pycache);
+        }
 
         let output = cmd
             .output()

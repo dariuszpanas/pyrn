@@ -13,8 +13,9 @@ use crate::discovery::{
     merge_explicit_allowlists, normalize_ignore_entries,
 };
 use crate::isolation::{
-    CacheLayout, CoverageReportKind, WorkerSandbox, generate_auth_token, generate_coverage_reports,
-    has_non_empty_cov_filters, merge_coverage_shards_with_options, resolve_cov_config,
+    CacheLayout, CoverageReportKind, WorkerSandbox, clean_canonical_path, generate_auth_token,
+    generate_coverage_reports, has_non_empty_cov_filters, invalidate_stale_pycache,
+    merge_coverage_shards_with_options, prepare_pycache_prefix, resolve_cov_config,
     short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
 use crate::progress::LiveProgress;
@@ -27,7 +28,7 @@ use crate::resources::detect_worker_budget;
 use crate::scheduler::{
     AffinityWorkQueue, LastFailedStore, TimingHistory, WorkUnit, plan_worker_split,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -41,10 +42,41 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 /// Maximum worker restarts per slot to guarantee termination (never infinite xdist loops).
 const MAX_RESTARTS_PER_SLOT: u32 = 16;
+
+/// Prefix for synthetic `TestRecord` nodeids recording session-level teardown failures.
+const SESSION_TEARDOWN_NODEID_PREFIX: &str = "<session teardown:";
+
+/// Return the smallest byte index `>= idx` that lies on a UTF-8 char boundary in `s`.
+fn ceil_utf8_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Return at most the trailing `max_bytes` bytes of `s`, snapped cleanly to a UTF-8 char boundary.
+fn tail_utf8_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        s
+    } else {
+        let start = ceil_utf8_boundary(s, s.len() - max_bytes);
+        &s[start..]
+    }
+}
+
+/// Truncate `buf` in place when it exceeds `high_water` bytes, keeping at most the trailing
+/// `keep_bytes` bytes starting on a valid UTF-8 char boundary.
+fn trim_utf8_ring_buffer(buf: &mut String, high_water: usize, keep_bytes: usize) {
+    if buf.len() > high_water {
+        let drop_n = ceil_utf8_boundary(buf, buf.len().saturating_sub(keep_bytes));
+        buf.drain(..drop_n);
+    }
+}
 
 /// Execution configuration shared by cold one-shot runs, warm daemon runs, and unified TIA+CAS runs.
 #[derive(Clone, Debug)]
@@ -211,12 +243,61 @@ impl LiveWorker {
         Ok(Some(ev))
     }
 
-    pub async fn graceful_shutdown(mut self) {
-        let _ = self.send_cmd(&WorkerCommand::Shutdown).await;
-        let wait_res = tokio::time::timeout(Duration::from_secs(15), self.child.wait()).await;
-        if wait_res.is_err() {
-            kill_process_tree(self.pid, &mut self.child).await;
+    pub async fn graceful_shutdown(self) {
+        let _ = self.graceful_shutdown_collect_errors().await;
+    }
+
+    /// Send `Shutdown`, drain any remaining worker events (such as session-scoped fixture
+    /// teardown `WorkerError` reports) until EOF, wait for clean exit, and return any errors.
+    pub async fn graceful_shutdown_collect_errors(mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        if self.send_cmd(&WorkerCommand::Shutdown).await.is_ok() {
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, self.read_event()).await {
+                    Ok(Ok(Some(WorkerEvent::WorkerError { message }))) => {
+                        errors.push(message);
+                    }
+                    Ok(Ok(Some(_))) => {}
+                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                }
+            }
         }
+
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_default();
+        let wait_res = if remaining.is_zero() {
+            Err(())
+        } else {
+            tokio::time::timeout(remaining, self.child.wait())
+                .await
+                .map_err(|_| ())
+        };
+        match wait_res {
+            Ok(Ok(status)) => {
+                if errors.is_empty() && !status.success() {
+                    let stderr_tail = self.recent_stderr().await;
+                    let suffix = if stderr_tail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{}", stderr_tail.trim())
+                    };
+                    errors.push(format!(
+                        "worker {} exited with {status} during session shutdown{suffix}",
+                        self.worker_id
+                    ));
+                }
+            }
+            Ok(Err(_)) | Err(()) => {
+                kill_process_tree(self.pid, &mut self.child).await;
+            }
+        }
+        errors
     }
 
     pub async fn hard_kill(&mut self) {
@@ -225,12 +306,7 @@ impl LiveWorker {
 
     pub async fn recent_stderr(&self) -> String {
         let guard = self.stderr_buf.lock().await;
-        let s = guard.as_str();
-        if s.len() > 2048 {
-            s[s.len() - 2048..].to_owned()
-        } else {
-            s.to_owned()
-        }
+        tail_utf8_slice(&guard, 2048).to_owned()
     }
 }
 
@@ -290,11 +366,13 @@ pub async fn spawn_worker(
     restarts: u32,
 ) -> Result<LiveWorker> {
     let worker_id = format!("w{slot_index}-{}", lane.as_str());
-    let sandbox = WorkerSandbox::create(
+    let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
+    let sandbox = WorkerSandbox::create_with_pycache(
         &spec.sandbox_parent,
         slot_index,
         &worker_id,
         spec.cov_shard_dir.as_deref(),
+        pycache_prefix,
     )?;
 
     let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox);
@@ -321,10 +399,23 @@ pub async fn spawn_worker(
         .with_context(|| format!("spawn Python worker via {}", spec.python_exe))?;
     let pid = child.id().unwrap_or(0);
 
-    let stderr_buf = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
+    let stderr_capture = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
 
-    let (stream, boot_ms, remote_pid) =
-        accept_matching_worker(listener, &spec.auth_token, &worker_id).await?;
+    let (stream, boot_ms, remote_pid) = match accept_matching_worker(
+        listener,
+        &spec.auth_token,
+        &worker_id,
+        &mut child,
+        &stderr_capture,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            kill_process_tree(pid, &mut child).await;
+            return Err(err);
+        }
+    };
     let (read_half, write_half) = stream.into_split();
 
     Ok(LiveWorker {
@@ -337,7 +428,7 @@ pub async fn spawn_worker(
         reader: BufReader::new(read_half),
         writer: write_half,
         sandbox,
-        stderr_buf,
+        stderr_buf: stderr_capture.buf,
         restarts,
         warm_files: HashSet::new(),
     })
@@ -376,10 +467,43 @@ fn build_worker_boot_json(
     .to_string()
 }
 
-fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> Arc<Mutex<String>> {
+struct StderrPipeCapture {
+    buf: Arc<Mutex<String>>,
+    eof: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl StderrPipeCapture {
+    async fn wait_and_read_tail(&self, grace: Duration) -> String {
+        let deadline = Instant::now() + grace;
+        while !self.eof.load(Ordering::Acquire) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let notified = self.notify.notified();
+            if self.eof.load(Ordering::Acquire) {
+                break;
+            }
+            if tokio::time::timeout(rem, notified).await.is_err() {
+                break;
+            }
+        }
+        let guard = self.buf.lock().await;
+        tail_utf8_slice(&guard, 2048).trim().to_owned()
+    }
+}
+
+fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> StderrPipeCapture {
     let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_eof = Arc::new(AtomicBool::new(false));
+    let stderr_notify = Arc::new(Notify::new());
     if let Some(mut err_pipe) = child.stderr.take() {
         let buf_clone = Arc::clone(&stderr_buf);
+        let eof_clone = Arc::clone(&stderr_eof);
+        let notify_clone = Arc::clone(&stderr_notify);
         tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
             while let Ok(n) = err_pipe.read(&mut chunk).await {
@@ -389,12 +513,13 @@ fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> Arc<Mute
                 let text = String::from_utf8_lossy(&chunk[..n]);
                 let mut g = buf_clone.lock().await;
                 g.push_str(&text);
-                if g.len() > 8192 {
-                    let drop_n = g.len() - 4096;
-                    g.drain(..drop_n);
-                }
+                trim_utf8_ring_buffer(&mut g, 8192, 4096);
             }
+            eof_clone.store(true, Ordering::Release);
+            notify_clone.notify_waiters();
         });
+    } else {
+        stderr_eof.store(true, Ordering::Release);
     }
     if let Some(mut out_pipe) = child.stdout.take() {
         tokio::spawn(async move {
@@ -411,10 +536,28 @@ fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> Arc<Mute
             }
         });
     }
-    stderr_buf
+    StderrPipeCapture {
+        buf: stderr_buf,
+        eof: stderr_eof,
+        notify: stderr_notify,
+    }
 }
 
-type PendingConnMap = Arc<Mutex<HashMap<String, (TcpStream, f64, u32)>>>;
+struct LaunchedWorker {
+    slot_index: usize,
+    lane: ResourceLane,
+    worker_id: String,
+    pid: u32,
+    child: Child,
+    sandbox: WorkerSandbox,
+    stderr: StderrPipeCapture,
+}
+
+async fn kill_launched_workers(launched: &mut [LaunchedWorker]) {
+    for lw in launched {
+        kill_process_tree(lw.pid, &mut lw.child).await;
+    }
+}
 
 /// Spawn a full pool of workers concurrently and pair each connection by `worker_id` + `auth_token`.
 pub async fn spawn_worker_pool(
@@ -422,17 +565,21 @@ pub async fn spawn_worker_pool(
     listener: &Arc<Mutex<TcpListener>>,
     lanes: &[ResourceLane],
 ) -> Result<Vec<LiveWorker>> {
-    let pending: PendingConnMap = Arc::new(Mutex::new(HashMap::new()));
     let expected_count = lanes.len();
+    let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
+    if let Some(ref prefix) = pycache_prefix {
+        let _ = invalidate_stale_pycache(prefix, &spec.project_root);
+    }
 
     let mut launched = Vec::with_capacity(expected_count);
     for (slot_index, &lane) in lanes.iter().enumerate() {
         let worker_id = format!("w{slot_index}-{}", lane.as_str());
-        let sandbox = WorkerSandbox::create(
+        let sandbox = WorkerSandbox::create_with_pycache(
             &spec.sandbox_parent,
             slot_index,
             &worker_id,
             spec.cov_shard_dir.as_deref(),
+            pycache_prefix.clone(),
         )?;
         let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox);
 
@@ -456,72 +603,150 @@ pub async fn spawn_worker_pool(
             .spawn()
             .with_context(|| format!("spawn Python worker {worker_id}"))?;
         let pid = child.id().unwrap_or(0);
-        let stderr_buf = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
+        let stderr = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
 
-        launched.push((slot_index, lane, worker_id, pid, child, sandbox, stderr_buf));
-    }
-
-    let accept_fut = async {
-        let mut accepted = 0usize;
-        while accepted < expected_count {
-            let (mut stream, _) = {
-                let l = listener.lock().await;
-                l.accept().await?
-            };
-            let _ = stream.set_nodelay(true);
-            let mut reader = BufReader::new(&mut stream);
-            let mut line = String::new();
-            let n = tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
-                .await
-                .context("timeout waiting for worker hello")??;
-            if n == 0 {
-                continue;
-            }
-            let ev: WorkerEvent = serde_json::from_str(line.trim_end())
-                .with_context(|| format!("invalid hello payload: {}", line.trim()))?;
-            if let WorkerEvent::Hello {
-                auth_token,
-                worker_id,
-                pid,
-                boot_ms,
-                ..
-            } = ev
-            {
-                if auth_token != spec.auth_token {
-                    continue;
-                }
-                pending
-                    .lock()
-                    .await
-                    .insert(worker_id, (stream, boot_ms, pid));
-                accepted += 1;
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-
-    tokio::time::timeout(Duration::from_secs(60), accept_fut)
-        .await
-        .context("timed out waiting for worker pool startup")??;
-
-    let mut map = pending.lock().await;
-    let mut workers = Vec::with_capacity(expected_count);
-    for (slot_index, lane, worker_id, pid, child, sandbox, stderr_buf) in launched {
-        let (stream, boot_ms, remote_pid) = map
-            .remove(&worker_id)
-            .ok_or_else(|| anyhow!("missing handshake for worker {worker_id}"))?;
-        let (r, w) = stream.into_split();
-        workers.push(LiveWorker {
-            worker_id,
+        launched.push(LaunchedWorker {
             slot_index,
             lane,
-            pid: if remote_pid != 0 { remote_pid } else { pid },
-            boot_ms,
+            worker_id,
+            pid,
             child,
+            sandbox,
+            stderr,
+        });
+    }
+
+    let mut pending: HashMap<String, (TcpStream, f64, u32)> =
+        HashMap::with_capacity(expected_count);
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    while pending.len() < expected_count {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let mut details = Vec::new();
+            for lw in &launched {
+                if !pending.contains_key(&lw.worker_id) {
+                    let tail = lw
+                        .stderr
+                        .wait_and_read_tail(Duration::from_millis(50))
+                        .await;
+                    if !tail.is_empty() {
+                        details.push(format!("[{}] {tail}", lw.worker_id));
+                    }
+                }
+            }
+            kill_launched_workers(&mut launched).await;
+            if details.is_empty() {
+                bail!(
+                    "timed out waiting for worker pool startup ({}/{expected_count} ready)",
+                    pending.len()
+                );
+            }
+            bail!(
+                "timed out waiting for worker pool startup ({}/{expected_count} ready):\n{}",
+                pending.len(),
+                details.join("\n")
+            );
+        }
+
+        let poll_slice = Duration::from_millis(50).min(remaining);
+        let accept_res = tokio::time::timeout(poll_slice, async {
+            let l = listener.lock().await;
+            l.accept().await
+        })
+        .await;
+
+        match accept_res {
+            Ok(Ok((mut stream, _))) => {
+                let _ = stream.set_nodelay(true);
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                let read_timeout = Duration::from_secs(30).min(remaining);
+                let read_res =
+                    tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await;
+                let n = match read_res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        kill_launched_workers(&mut launched).await;
+                        return Err(e).context("reading worker hello payload");
+                    }
+                    Err(_) => {
+                        kill_launched_workers(&mut launched).await;
+                        bail!("timeout waiting for worker hello");
+                    }
+                };
+                if n > 0 {
+                    let ev: WorkerEvent = match serde_json::from_str(line.trim_end()) {
+                        Ok(ev) => ev,
+                        Err(e) => {
+                            kill_launched_workers(&mut launched).await;
+                            return Err(e).with_context(|| {
+                                format!("invalid hello payload: {}", line.trim())
+                            });
+                        }
+                    };
+                    if let WorkerEvent::Hello {
+                        auth_token,
+                        worker_id,
+                        pid,
+                        boot_ms,
+                        ..
+                    } = ev
+                        && auth_token == spec.auth_token
+                    {
+                        pending.insert(worker_id, (stream, boot_ms, pid));
+                        continue;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                kill_launched_workers(&mut launched).await;
+                return Err(e.into());
+            }
+            Err(_) => {
+                // Poll tick elapsed: check whether any pending worker exited early.
+            }
+        }
+
+        // Fail fast if any worker process has already terminated before sending Hello.
+        for idx in 0..launched.len() {
+            if pending.contains_key(&launched[idx].worker_id) {
+                continue;
+            }
+            if let Ok(Some(status)) = launched[idx].child.try_wait() {
+                let failed_wid = launched[idx].worker_id.clone();
+                let stderr_tail = launched[idx]
+                    .stderr
+                    .wait_and_read_tail(Duration::from_millis(250))
+                    .await;
+                kill_launched_workers(&mut launched).await;
+                if stderr_tail.is_empty() {
+                    bail!("worker {failed_wid} exited during startup ({status}) before handshake");
+                }
+                bail!(
+                    "worker {failed_wid} exited during startup ({status}) before handshake:\n{stderr_tail}"
+                );
+            }
+        }
+    }
+
+    let mut workers = Vec::with_capacity(expected_count);
+    for lw in launched {
+        let (stream, boot_ms, remote_pid) = pending
+            .remove(&lw.worker_id)
+            .ok_or_else(|| anyhow!("missing handshake for worker {}", lw.worker_id))?;
+        let (r, w) = stream.into_split();
+        workers.push(LiveWorker {
+            worker_id: lw.worker_id,
+            slot_index: lw.slot_index,
+            lane: lw.lane,
+            pid: if remote_pid != 0 { remote_pid } else { lw.pid },
+            boot_ms,
+            child: lw.child,
             reader: BufReader::new(r),
             writer: w,
-            sandbox,
-            stderr_buf,
+            sandbox: lw.sandbox,
+            stderr_buf: lw.stderr.buf,
             restarts: 0,
             warm_files: HashSet::new(),
         });
@@ -534,37 +759,63 @@ async fn accept_matching_worker(
     listener: &Arc<Mutex<TcpListener>>,
     expected_token: &str,
     expected_worker_id: &str,
+    child: &mut Child,
+    stderr: &StderrPipeCapture,
 ) -> Result<(TcpStream, f64, u32)> {
-    let fut = async {
-        loop {
-            let (mut stream, _) = {
-                let l = listener.lock().await;
-                l.accept().await?
-            };
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let stderr_tail = stderr.wait_and_read_tail(Duration::from_millis(50)).await;
+            if stderr_tail.is_empty() {
+                bail!("timeout waiting for respawned worker {expected_worker_id} handshake");
+            }
+            bail!(
+                "timeout waiting for respawned worker {expected_worker_id} handshake:\n{stderr_tail}"
+            );
+        }
+
+        let poll_slice = Duration::from_millis(50).min(remaining);
+        let accept_res = tokio::time::timeout(poll_slice, async {
+            let l = listener.lock().await;
+            l.accept().await
+        })
+        .await;
+
+        if let Ok(accept_out) = accept_res {
+            let (mut stream, _) = accept_out?;
             let _ = stream.set_nodelay(true);
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 {
-                continue;
-            }
-            if let Ok(WorkerEvent::Hello {
-                auth_token,
-                worker_id,
-                pid,
-                boot_ms,
-                ..
-            }) = serde_json::from_str::<WorkerEvent>(line.trim_end())
+            let read_timeout = Duration::from_secs(15).min(remaining);
+            if let Ok(Ok(n)) = tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await
+                && n > 0
+                && let Ok(WorkerEvent::Hello {
+                    auth_token,
+                    worker_id,
+                    pid,
+                    boot_ms,
+                    ..
+                }) = serde_json::from_str::<WorkerEvent>(line.trim_end())
                 && auth_token == expected_token
                 && worker_id == expected_worker_id
             {
-                return Ok::<(TcpStream, f64, u32), anyhow::Error>((stream, boot_ms, pid));
+                return Ok((stream, boot_ms, pid));
             }
         }
-    };
-    tokio::time::timeout(Duration::from_secs(45), fut)
-        .await
-        .context("timeout waiting for respawned worker handshake")?
+
+        if let Ok(Some(status)) = child.try_wait() {
+            let stderr_tail = stderr.wait_and_read_tail(Duration::from_millis(250)).await;
+            if stderr_tail.is_empty() {
+                bail!(
+                    "respawned worker {expected_worker_id} exited during startup ({status}) before handshake"
+                );
+            }
+            bail!(
+                "respawned worker {expected_worker_id} exited during startup ({status}) before handshake:\n{stderr_tail}"
+            );
+        }
+    }
 }
 
 /// Kill worker and its entire child process tree (safe, zero `unsafe`).
@@ -873,15 +1124,65 @@ pub async fn execute_cold_run_with_exclusions(
     )
     .await?;
 
-    // Shut down all ephemeral workers in parallel.
+    // Shut down all ephemeral workers in parallel and collect any session teardown failures.
     let mut shut_handles = Vec::with_capacity(surviving_workers.len());
     for w in surviving_workers {
+        let wid = w.worker_id.clone();
+        let lane = w.lane;
         shut_handles.push(tokio::spawn(async move {
-            w.graceful_shutdown().await;
+            let errs = w.graceful_shutdown_collect_errors().await;
+            (wid, lane, errs)
         }));
     }
+    let mut teardown_errors = Vec::new();
     for h in shut_handles {
-        let _ = h.await;
+        if let Ok((wid, lane, errs)) = h.await {
+            for (idx, msg) in errs.into_iter().enumerate() {
+                teardown_errors.push((wid.clone(), lane, idx, msg));
+            }
+        }
+    }
+    if !teardown_errors.is_empty() {
+        teardown_errors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        for (wid, lane, idx, msg) in teardown_errors {
+            let nodeid = if idx == 0 {
+                format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid}>")
+            } else {
+                format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid}#{idx}>")
+            };
+            report.errors += 1;
+            if cfg.ndjson {
+                emit_stream(&StreamEvent::TestFinished {
+                    nodeid: nodeid.clone(),
+                    outcome: TestOutcome::Error,
+                    duration_ms: 0.0,
+                    worker_id: wid.clone(),
+                    fast_path: false,
+                });
+            }
+            report.results.push(TestRecord {
+                nodeid,
+                outcome: TestOutcome::Error,
+                setup_ms: 0.0,
+                call_ms: 0.0,
+                teardown_ms: 0.0,
+                total_ms: 0.0,
+                worker_id: wid,
+                lane,
+                fast_path: false,
+                attempts: 1,
+                longrepr: Some(msg),
+            });
+        }
+        report.verdict = compute_verdict(
+            report.failed,
+            report.errors,
+            report.timed_out,
+            report.crashed,
+            report.flaky,
+            !report.collection_errors.is_empty(),
+        );
+        report.exit_code = report.verdict.exit_code();
     }
 
     // Merge isolated per-worker sysmon coverage shards cleanly if `--cov-sysmon` was requested.
@@ -915,7 +1216,13 @@ pub async fn execute_cold_run_with_exclusions(
 
     report.wall_ms = t_start.elapsed().as_millis() as u64;
     if !cfg.collect_only {
-        history.update_and_save(&cache.timings_path, &report.results);
+        let real_results: Vec<TestRecord> = report
+            .results
+            .iter()
+            .filter(|r| !r.nodeid.starts_with(SESSION_TEARDOWN_NODEID_PREFIX))
+            .cloned()
+            .collect();
+        history.update_and_save(&cache.timings_path, &real_results);
         let ran_partial_subset = !cfg.targets.is_empty()
             || cfg.markers.is_some()
             || cfg.keyword.is_some()
@@ -923,7 +1230,7 @@ pub async fn execute_cold_run_with_exclusions(
             || cfg.maxfail.is_some_and(|n| n > 0)
             || cfg.explicit_nodeids_by_file.is_some()
             || exclude_nodeids_by_file.is_some_and(|m| !m.is_empty());
-        last_failed_store.update_from_results(&report.results, ran_partial_subset);
+        last_failed_store.update_from_results(&real_results, ran_partial_subset);
         last_failed_store.save(&cache.last_failed_path);
     }
 
@@ -2065,24 +2372,86 @@ async fn run_single_unit_for_flake(
     res
 }
 
+/// Compute the deepest directory strictly shared by all targeted `files` (clamped inside
+/// `project_root`) that contains a `conftest.py`, so workers never preload an unrelated
+/// `tests/conftest.py` when targeting a separate directory (such as `other_tests/`).
 pub fn find_conftest_seed_dir(project_root: &Path, files: &[DiscoveredFile]) -> Option<PathBuf> {
-    let tests_dir = project_root.join("tests");
-    if tests_dir.join("conftest.py").is_file() {
-        return Some(tests_dir);
+    if files.is_empty() {
+        return None;
     }
+
+    let canon_root = clean_canonical_path(
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+
+    let mut parent_dirs: Vec<PathBuf> = Vec::with_capacity(files.len());
     for f in files {
-        let mut cur = f.abs_path.parent();
-        while let Some(dir) = cur {
-            if dir.join("conftest.py").is_file() {
-                return Some(dir.to_path_buf());
-            }
-            if dir == project_root {
+        let abs = clean_canonical_path(
+            std::fs::canonicalize(&f.abs_path).unwrap_or_else(|_| f.abs_path.clone()),
+        );
+        let parent = abs
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| canon_root.clone());
+        parent_dirs.push(parent);
+    }
+
+    // Compute the lowest common ancestor directory across all targeted test files.
+    let mut common_comps: Vec<std::path::Component<'_>> = parent_dirs[0].components().collect();
+    for dir in &parent_dirs[1..] {
+        let mut matched = 0usize;
+        for (a, b) in common_comps.iter().zip(dir.components()) {
+            if *a == b {
+                matched += 1;
+            } else {
                 break;
             }
-            cur = dir.parent();
         }
+        common_comps.truncate(matched);
     }
-    None
+    let lca: PathBuf = common_comps.into_iter().collect();
+
+    // Never walk above `project_root` or into unrelated sibling directories.
+    let start_dir = if lca.starts_with(&canon_root) {
+        lca
+    } else {
+        canon_root.clone()
+    };
+
+    let mut cur = Some(start_dir.as_path());
+    while let Some(dir) = cur {
+        if !dir.starts_with(&canon_root) {
+            break;
+        }
+        if dir.join("conftest.py").is_file() {
+            if let Ok(rel) = dir.strip_prefix(&canon_root) {
+                return Some(if rel.as_os_str().is_empty() {
+                    project_root.to_path_buf()
+                } else {
+                    project_root.join(rel)
+                });
+            }
+            return Some(dir.to_path_buf());
+        }
+        if dir == canon_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    // Even when no `conftest.py` exists along the targeted LCA chain, return the targeted LCA
+    // directory itself so `pyrn_worker.py` passes an explicit positional path to pytest's
+    // `_prepareconfig` — preventing pytest from falling back to `pyproject.toml` `testpaths`
+    // and accidentally importing an unrelated `tests/conftest.py`.
+    if let Ok(rel) = start_dir.strip_prefix(&canon_root) {
+        Some(if rel.as_os_str().is_empty() {
+            project_root.to_path_buf()
+        } else {
+            project_root.join(rel)
+        })
+    } else {
+        Some(project_root.to_path_buf())
+    }
 }
 
 pub fn emit_stream(ev: &StreamEvent) {
@@ -2208,4 +2577,34 @@ pub(crate) async fn apply_coverage_reports(
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_stderr_tail_and_ring_trim_never_split_multibyte_chars() {
+        // 1000 * '─' (3 bytes each) = 3000 bytes; 3000 - 2048 = 952 (mid-char: 952 % 3 == 1).
+        let box_3k = "\u{2500}".repeat(1000);
+        let tail = tail_utf8_slice(&box_3k, 2048);
+        assert!(tail.len() <= 2048);
+        assert!(tail.starts_with('\u{2500}'));
+        assert!(tail.chars().all(|c| c == '\u{2500}'));
+
+        // 3000 * '─' = 9000 bytes; 9000 - 4096 = 4904 (mid-char: 4904 % 3 == 2).
+        let mut ring = "\u{2500}".repeat(3000);
+        trim_utf8_ring_buffer(&mut ring, 8192, 4096);
+        assert!(ring.len() <= 4096);
+        assert!(ring.chars().all(|c| c == '\u{2500}'));
+
+        // 4-byte emoji boundary check.
+        let mut emoji_ring = "a".to_owned() + &"\u{1F680}".repeat(2500);
+        trim_utf8_ring_buffer(&mut emoji_ring, 8192, 4096);
+        assert!(emoji_ring.len() <= 4096);
+        assert!(emoji_ring.chars().all(|c| c == '\u{1F680}'));
+
+        assert_eq!(tail_utf8_slice("", 2048), "");
+        assert_eq!(tail_utf8_slice("short", 2048), "short");
+    }
 }

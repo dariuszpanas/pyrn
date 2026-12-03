@@ -1,0 +1,760 @@
+//! Regression tests for `pyrn-runner` isolation & supervisor stability:
+//! - Persistent short `PYTHONPYCACHEPREFIX` replacing `PYTHONDONTWRITEBYTECODE=1`,
+//!   repo `__pycache__` cleanliness, and same-second/same-size stale `.pyc` soundness guard
+//! - Multibyte UTF-8 stderr char-boundary safety (`recent_stderr` and `attach_pipe_drainers`)
+//! - Fast worker startup failure surfacing captured Python stderr (no 60s hang)
+//! - Strictly targeted `find_conftest_seed_dir` scoping (LCA)
+//! - Concurrent cold-run disjoint `PYRN_PORT_START` allocation
+//! - Graceful shutdown collection of worker session teardown `WorkerError` events
+
+use pyrn_runner::discovery::{DiscoveredFile, to_rel_posix};
+use pyrn_runner::isolation::{
+    WorkerSandbox, invalidate_stale_pycache, prepare_pycache_prefix, short_pycache_prefix,
+};
+use pyrn_runner::protocol::{ExecVerdict, ResourceLane, SlotRole, TestOutcome};
+use pyrn_runner::supervisor::{
+    RunConfig, WorkerSpawnSpec, execute_cold_run, find_conftest_seed_dir, spawn_worker,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+fn find_test_python() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
+        && !p.is_empty()
+    {
+        return Some(p);
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        let base = PathBuf::from(venv);
+        for rel in [
+            Path::new("Scripts").join("python.exe"),
+            Path::new("bin").join("python"),
+        ] {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                candidates.push(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    candidates.push("python".to_owned());
+    candidates.push("python3".to_owned());
+    for cand in candidates {
+        if (cand.contains('\\') || cand.contains('/')) && !Path::new(&cand).is_file() {
+            continue;
+        }
+        let ok = std::process::Command::new(&cand)
+            .args(["-c", "import pytest"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(&p, content).expect("write test file");
+}
+
+fn make_discovered(root: &Path, rel: &str) -> DiscoveredFile {
+    let abs = root.join(rel);
+    DiscoveredFile {
+        rel_path: to_rel_posix(root, &abs),
+        abs_path: abs,
+        lane: ResourceLane::Hermetic,
+        line_count: 1,
+        estimated_tests: 1,
+        has_module_fixture: false,
+    }
+}
+
+fn count_dir_entries_matching<F>(root: &Path, pred: &F) -> usize
+where
+    F: Fn(&Path) -> bool,
+{
+    let mut count = 0usize;
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if pred(&path) {
+            count += 1;
+        }
+        if path.is_dir() {
+            count += count_dir_entries_matching(&path, pred);
+        }
+    }
+    count
+}
+
+#[test]
+fn short_pycache_prefix_is_compact_outside_repo_and_segregates_inputs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("sample_repo");
+    fs::create_dir_all(&repo).expect("create repo");
+
+    let p1 = short_pycache_prefix("python3.12", &repo);
+    let p2 = short_pycache_prefix("python3.13", &repo);
+    assert_ne!(
+        p1, p2,
+        "different interpreters should use distinct prefixes"
+    );
+    assert!(
+        !p1.starts_with(&repo),
+        "pycache prefix must reside outside repository: {}",
+        p1.display()
+    );
+    let leaf = p1
+        .file_name()
+        .and_then(|s| s.to_str())
+        .expect("prefix leaf");
+    assert_eq!(leaf.len(), 12, "prefix leaf should be 12 hex chars");
+    assert!(leaf.chars().all(|c| c.is_ascii_hexdigit()));
+
+    #[cfg(windows)]
+    {
+        let p_c = short_pycache_prefix("python", Path::new(r"C:\work\app"));
+        let p_d = short_pycache_prefix("python", Path::new(r"D:\work\app"));
+        assert_ne!(
+            p_c, p_d,
+            "Windows C: and D: repos must not share a PYTHONPYCACHEPREFIX due to drive stripping"
+        );
+    }
+}
+
+#[test]
+fn worker_sandboxes_allocate_disjoint_port_blocks_for_same_slot() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut seen_starts: HashSet<u16> = HashSet::new();
+    let mut sandboxes = Vec::new();
+    for i in 0..8 {
+        let sb = WorkerSandbox::create(tmp.path(), 0, &format!("w0-test-{i}"), None)
+            .expect("create sandbox");
+        assert!(sb.port_start >= 20000);
+        assert!(sb.port_end < 49000);
+        assert_eq!(sb.port_end - sb.port_start, 99);
+        assert!(
+            seen_starts.insert(sb.port_start),
+            "duplicate port_start allocated: {}",
+            sb.port_start
+        );
+        sandboxes.push(sb);
+    }
+}
+
+#[test]
+fn find_conftest_seed_dir_strictly_scopes_to_targeted_lca() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    write_file(root, "tests/conftest.py", "X = 1\n");
+    write_file(root, "tests/unit/conftest.py", "U = 1\n");
+    write_file(root, "tests/integration/conftest.py", "I = 1\n");
+    write_file(root, "tests/unit/test_u.py", "def test_u(): pass\n");
+    write_file(root, "tests/integration/test_i.py", "def test_i(): pass\n");
+    write_file(root, "other_tests/test_o.py", "def test_o(): pass\n");
+
+    // Empty slice -> None.
+    assert_eq!(find_conftest_seed_dir(root, &[]), None);
+
+    // Targeting unrelated `other_tests/test_o.py` MUST NOT seed `tests/` — it returns
+    // `other_tests` itself so pytest does not fall back to `testpaths` and load `tests/conftest.py`!
+    let other_only = vec![make_discovered(root, "other_tests/test_o.py")];
+    assert_eq!(
+        find_conftest_seed_dir(root, &other_only),
+        Some(root.join("other_tests"))
+    );
+
+    // Targeting a single nested subtree seeds that subtree's conftest.
+    let unit_only = vec![make_discovered(root, "tests/unit/test_u.py")];
+    assert_eq!(
+        find_conftest_seed_dir(root, &unit_only),
+        Some(root.join("tests").join("unit"))
+    );
+
+    // Targeting sibling subtrees under `tests/` seeds `tests/` (NOT `tests/unit/`).
+    let both_sub = vec![
+        make_discovered(root, "tests/unit/test_u.py"),
+        make_discovered(root, "tests/integration/test_i.py"),
+    ];
+    assert_eq!(
+        find_conftest_seed_dir(root, &both_sub),
+        Some(root.join("tests"))
+    );
+
+    // Targeting both `tests/` and `other_tests/` without root conftest -> `root` (NOT `tests/`).
+    let cross_root = vec![
+        make_discovered(root, "tests/unit/test_u.py"),
+        make_discovered(root, "other_tests/test_o.py"),
+    ];
+    assert_eq!(
+        find_conftest_seed_dir(root, &cross_root),
+        Some(root.to_path_buf())
+    );
+
+    // Once root `conftest.py` exists, cross-root and other_tests targets seed `root`.
+    write_file(root, "conftest.py", "ROOT = 1\n");
+    assert_eq!(
+        find_conftest_seed_dir(root, &cross_root),
+        Some(root.to_path_buf())
+    );
+    assert_eq!(
+        find_conftest_seed_dir(root, &other_only),
+        Some(root.to_path_buf())
+    );
+}
+
+#[tokio::test]
+async fn pycache_prefix_keeps_repo_clean_and_handles_same_second_same_size_edits() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("stale_pyc_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("create repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\".\"]\n",
+    );
+    let v1 = "def get_value():\n    return 1111\n";
+    let v2 = "def get_value():\n    return 2222\n";
+    assert_eq!(v1.len(), v2.len(), "test requires identical byte length");
+
+    write_file(&repo, "calc.py", v1);
+    write_file(
+        &repo,
+        "tests/test_calc.py",
+        concat!(
+            "import os, sys\n",
+            "from pathlib import Path\n",
+            "import calc\n",
+            "\n",
+            "def test_pycache_env_and_value():\n",
+            "    assert sys.dont_write_bytecode is False\n",
+            "    assert sys.pycache_prefix is not None and len(sys.pycache_prefix) > 0\n",
+            "    assert not Path(sys.pycache_prefix).resolve().is_relative_to(Path.cwd().resolve())\n",
+            "    expected = int(os.environ['EXPECTED_CALC_VAL'])\n",
+            "    assert calc.get_value() == expected\n",
+        ),
+    );
+
+    let calc_path = repo.join("calc.py");
+    let orig_mtime = fs::metadata(&calc_path)
+        .expect("stat calc.py")
+        .modified()
+        .expect("mtime");
+
+    // Run 1 with v1 = 1111 (also verifying ambient PYTHONDONTWRITEBYTECODE=1 is stripped).
+    let mut env1 = BTreeMap::new();
+    env1.insert("EXPECTED_CALC_VAL".to_owned(), "1111".to_owned());
+    env1.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let cfg1 = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        env_overrides: env1,
+        ..RunConfig::default()
+    };
+    let rep1 = execute_cold_run(&cfg1).await.expect("run 1");
+    assert_eq!(rep1.exit_code, 0, "run 1 failed: {:?}", rep1.results);
+    assert_eq!(rep1.passed, 1);
+
+    // Repo must contain ZERO `__pycache__` directories or `.pyc` files!
+    let repo_pycache_dirs = count_dir_entries_matching(&repo, &|p| {
+        p.is_dir() && p.file_name().is_some_and(|n| n == "__pycache__")
+    });
+    let repo_pyc_files = count_dir_entries_matching(&repo, &|p| {
+        p.is_file() && p.extension().is_some_and(|e| e == "pyc")
+    });
+    assert_eq!(repo_pycache_dirs, 0, "no __pycache__ allowed inside repo");
+    assert_eq!(repo_pyc_files, 0, "no .pyc allowed inside repo");
+
+    // Verify bytecode WAS cached inside the external persistent PYTHONPYCACHEPREFIX.
+    let prefix = prepare_pycache_prefix(&python, &repo).expect("prepare prefix");
+    let prefix_pycs = count_dir_entries_matching(&prefix, &|p| {
+        p.is_file() && p.extension().is_some_and(|e| e == "pyc")
+    });
+    assert!(
+        prefix_pycs > 0,
+        "expected .pyc files inside PYTHONPYCACHEPREFIX {}",
+        prefix.display()
+    );
+
+    // Overwrite `calc.py` with same-length v2=2222 AND pin exact same mtime (worst-case
+    // same-second, same-size edit where CPython's timestamp `.pyc` check would serve stale 1111!).
+    fs::write(&calc_path, v2).expect("write v2");
+    fs::File::options()
+        .write(true)
+        .open(&calc_path)
+        .expect("open calc.py")
+        .set_modified(orig_mtime)
+        .expect("pin same mtime");
+
+    let mut env2 = BTreeMap::new();
+    env2.insert("EXPECTED_CALC_VAL".to_owned(), "2222".to_owned());
+    let cfg2 = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache),
+        test_timeout_secs: 20,
+        env_overrides: env2,
+        ..RunConfig::default()
+    };
+    let rep2 = execute_cold_run(&cfg2).await.expect("run 2");
+    assert_eq!(
+        rep2.exit_code, 0,
+        "same-second same-size edit executed stale .pyc! results={:?}",
+        rep2.results
+    );
+    assert_eq!(rep2.passed, 1);
+
+    // Calling invalidate again without edits should be a clean 0-unlink warm no-op.
+    assert_eq!(invalidate_stale_pycache(&prefix, &repo), 0);
+}
+
+#[tokio::test]
+async fn multibyte_utf8_stderr_never_panics_recent_stderr_or_pipe_drainer() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+
+    // Part A: 180 KB of 3-byte UTF-8 '─' on FD 2 -> exercises `attach_pipe_drainers` truncation.
+    let tmp_a = tempfile::tempdir().expect("tempdir a");
+    let repo_a = tmp_a.path().join("repo_a");
+    let cache_a = tmp_a.path().join("cache_a");
+    write_file(
+        &repo_a,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo_a,
+        "tests/test_drain.py",
+        concat!(
+            "import os\n",
+            "def test_huge_multibyte_stderr():\n",
+            "    chunk = ('\\u2500' * 3000).encode('utf-8')\n",
+            "    for _ in range(20):\n",
+            "        os.write(2, chunk)\n",
+            "    assert True\n",
+        ),
+    );
+    let rep_a = execute_cold_run(&RunConfig {
+        project_root: repo_a,
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache_a),
+        test_timeout_secs: 15,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("part A cold run should not panic");
+    assert_eq!(rep_a.exit_code, 0, "part A failed: {:?}", rep_a.results);
+    assert_eq!(rep_a.passed, 1);
+
+    // Part B: 3000 bytes (1000 * '─') on FD 2 then os._exit(1) -> exercises `recent_stderr` slice.
+    let tmp_b = tempfile::tempdir().expect("tempdir b");
+    let repo_b = tmp_b.path().join("repo_b");
+    let cache_b = tmp_b.path().join("cache_b");
+    write_file(
+        &repo_b,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo_b,
+        "tests/test_crash.py",
+        concat!(
+            "import os\n",
+            "def test_before():\n",
+            "    assert True\n",
+            "def test_multibyte_crash():\n",
+            "    os.write(2, ('\\u2500' * 1000).encode('utf-8'))\n",
+            "    os._exit(1)\n",
+            "def test_after():\n",
+            "    assert True\n",
+        ),
+    );
+    let rep_b = execute_cold_run(&RunConfig {
+        project_root: repo_b,
+        python_exe: python,
+        workers: Some(1),
+        cache_dir: Some(cache_b),
+        test_timeout_secs: 15,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("part B cold run should not panic on UTF-8 boundary");
+    assert_eq!(rep_b.verdict, ExecVerdict::Failed);
+    assert_eq!(
+        rep_b.passed, 2,
+        "expected before+after to pass: {:?}",
+        rep_b.results
+    );
+    assert_eq!(
+        rep_b.crashed, 1,
+        "expected crash attributed: {:?}",
+        rep_b.results
+    );
+}
+
+#[tokio::test]
+async fn worker_startup_errors_fail_fast_with_captured_stderr() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+
+    // (a) SyntaxError in `tests/conftest.py` must fail fast with Python error instead of 60s hang.
+    let tmp_a = tempfile::tempdir().expect("tempdir a");
+    let repo_a = tmp_a.path().join("broken_conftest");
+    let cache_a = tmp_a.path().join("cache_a");
+    write_file(
+        &repo_a,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo_a,
+        "tests/conftest.py",
+        "def broken_syntax(:\n    pass\n",
+    );
+    write_file(
+        &repo_a,
+        "tests/test_ok.py",
+        "def test_ok():\n    assert True\n",
+    );
+
+    let t0 = Instant::now();
+    let res_a = execute_cold_run(&RunConfig {
+        project_root: repo_a,
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache_a),
+        test_timeout_secs: 15,
+        ..RunConfig::default()
+    })
+    .await;
+    let dt_a = t0.elapsed();
+    let err_a = res_a.expect_err("broken conftest should fail startup");
+    assert!(
+        dt_a < Duration::from_secs(10),
+        "broken conftest hung too long ({dt_a:?}): {err_a:#}"
+    );
+    let msg_a = format!("{err_a:#}");
+    assert!(
+        msg_a.contains("SyntaxError") || msg_a.contains("conftest.py"),
+        "expected captured Python stderr in startup error, got: {msg_a}"
+    );
+
+    // (b) Invalid passthrough pytest flag must fail fast with pytest usage error.
+    let tmp_b = tempfile::tempdir().expect("tempdir b");
+    let repo_b = tmp_b.path().join("bad_flag");
+    let cache_b = tmp_b.path().join("cache_b");
+    write_file(
+        &repo_b,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo_b,
+        "tests/test_ok.py",
+        "def test_ok():\n    assert True\n",
+    );
+
+    let t1 = Instant::now();
+    let res_b = execute_cold_run(&RunConfig {
+        project_root: repo_b,
+        python_exe: python,
+        workers: Some(1),
+        cache_dir: Some(cache_b),
+        test_timeout_secs: 15,
+        extra_pytest_args: vec!["--bogus-pytest-flag-xyz".to_owned()],
+        ..RunConfig::default()
+    })
+    .await;
+    let dt_b = t1.elapsed();
+    let err_b = res_b.expect_err("invalid pytest flag should fail startup");
+    assert!(
+        dt_b < Duration::from_secs(10),
+        "invalid flag hung too long ({dt_b:?}): {err_b:#}"
+    );
+    let msg_b = format!("{err_b:#}");
+    assert!(
+        msg_b.contains("unrecognized arguments") || msg_b.contains("--bogus-pytest-flag-xyz"),
+        "expected captured pytest error in startup error, got: {msg_b}"
+    );
+}
+
+#[tokio::test]
+async fn targeting_unrelated_directory_does_not_load_broken_tests_conftest() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("scoped_conftest");
+    let cache = tmp.path().join("cache");
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\", \"other_tests\"]\n",
+    );
+    write_file(
+        &repo,
+        "tests/conftest.py",
+        "raise RuntimeError('tests/conftest.py must NOT be seeded for other_tests!')\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_in_tests.py",
+        "def test_a(): assert True\n",
+    );
+    write_file(
+        &repo,
+        "other_tests/test_other.py",
+        "def test_other_ok(): assert 1 + 1 == 2\n",
+    );
+
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["other_tests/test_other.py".to_owned()],
+        workers: Some(1),
+        cache_dir: Some(cache),
+        test_timeout_secs: 15,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("targeting other_tests should succeed cleanly");
+    assert_eq!(rep.exit_code, 0, "unexpected failures: {:?}", rep.results);
+    assert_eq!(rep.passed, 1);
+}
+
+#[tokio::test]
+async fn concurrent_cold_runs_do_not_collide_on_pyrn_port_start() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("port_collision");
+    let cache1 = tmp.path().join("cache1");
+    let cache2 = tmp.path().join("cache2");
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_port.py",
+        concat!(
+            "import os, socket, time\n",
+            "def test_bind_port_start():\n",
+            "    port = int(os.environ['PYRN_PORT_START'])\n",
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "    try:\n",
+            "        s.bind(('127.0.0.1', port))\n",
+            "        s.listen(1)\n",
+            "        time.sleep(0.35)\n",
+            "    finally:\n",
+            "        s.close()\n",
+        ),
+    );
+
+    let cfg1 = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache1),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+    let cfg2 = RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(1),
+        cache_dir: Some(cache2),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+
+    let (r1, r2) = tokio::join!(execute_cold_run(&cfg1), execute_cold_run(&cfg2));
+    let rep1 = r1.expect("concurrent run 1");
+    let rep2 = r2.expect("concurrent run 2");
+    assert_eq!(rep1.exit_code, 0, "run 1 collided: {:?}", rep1.results);
+    assert_eq!(rep2.exit_code, 0, "run 2 collided: {:?}", rep2.results);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_collects_worker_error_and_nonzero_exit() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sandbox_parent = tmp.path().join("sb");
+    fs::create_dir_all(&sandbox_parent).expect("create sandbox parent");
+
+    // Mock worker that emits `worker_error` during `shutdown` before closing TCP & exiting 1.
+    let script_err = tmp.path().join("mock_teardown_err.py");
+    fs::write(
+        &script_err,
+        concat!(
+            "import json, os, socket, sys\n",
+            "cfg = json.loads(sys.argv[1])\n",
+            "sock = socket.create_connection((cfg['host'], cfg['port']))\n",
+            "rfile = sock.makefile('r', encoding='utf-8')\n",
+            "wfile = sock.makefile('w', encoding='utf-8')\n",
+            "hello = {'event': 'hello', 'auth_token': cfg['auth_token'], 'worker_id': cfg['worker_id'], 'pid': os.getpid(), 'lane': cfg['lane'], 'boot_ms': 1.0}\n",
+            "wfile.write(json.dumps(hello) + '\\n')\n",
+            "wfile.flush()\n",
+            "line = rfile.readline()\n",
+            "cmd = json.loads(line)\n",
+            "if cmd.get('cmd') == 'shutdown':\n",
+            "    err = {'event': 'worker_error', 'message': 'session teardown error: RuntimeError: boom'}\n",
+            "    wfile.write(json.dumps(err) + '\\n')\n",
+            "    wfile.flush()\n",
+            "wfile.close()\n",
+            "rfile.close()\n",
+            "sock.close()\n",
+            "raise SystemExit(1)\n",
+        ),
+    )
+    .expect("write mock worker");
+
+    let listener = Arc::new(Mutex::new(
+        TcpListener::bind("127.0.0.1:0").await.expect("bind"),
+    ));
+    let port = listener.lock().await.local_addr().expect("addr").port();
+
+    let spec = WorkerSpawnSpec {
+        project_root: tmp.path().to_path_buf(),
+        python_exe: python.clone(),
+        worker_script: script_err,
+        config_file: None,
+        conftest_seed_dir: None,
+        markers: None,
+        sqlite_template_path: None,
+        sandbox_parent: sandbox_parent.clone(),
+        cov_shard_dir: None,
+        cov_sysmon: false,
+        cov_branch: false,
+        cov_source: Vec::new(),
+        cov_include: Vec::new(),
+        cov_omit: Vec::new(),
+        cov_config: None,
+        pure_autouse_guards: Vec::new(),
+        pure_collection_hooks: Vec::new(),
+        pure_static_collection_files: Vec::new(),
+        tainted_markers: Vec::new(),
+        tainted_fixtures: Vec::new(),
+        extra_pytest_args: Vec::new(),
+        env_overrides: BTreeMap::new(),
+        passthrough_stdout: false,
+        host: "127.0.0.1".to_owned(),
+        port,
+        auth_token: "tok-test-123".to_owned(),
+    };
+
+    let worker = spawn_worker(&spec, &listener, 0, ResourceLane::Hermetic, 0)
+        .await
+        .expect("spawn mock worker");
+    let errs = worker.graceful_shutdown_collect_errors().await;
+    assert_eq!(
+        errs,
+        vec!["session teardown error: RuntimeError: boom".to_owned()]
+    );
+
+    // Mock worker that closes TCP cleanly and exits 0 -> zero errors.
+    let script_ok = tmp.path().join("mock_teardown_ok.py");
+    fs::write(
+        &script_ok,
+        concat!(
+            "import json, os, socket, sys\n",
+            "cfg = json.loads(sys.argv[1])\n",
+            "sock = socket.create_connection((cfg['host'], cfg['port']))\n",
+            "rfile = sock.makefile('r', encoding='utf-8')\n",
+            "wfile = sock.makefile('w', encoding='utf-8')\n",
+            "hello = {'event': 'hello', 'auth_token': cfg['auth_token'], 'worker_id': cfg['worker_id'], 'pid': os.getpid(), 'lane': cfg['lane'], 'boot_ms': 1.0}\n",
+            "wfile.write(json.dumps(hello) + '\\n')\n",
+            "wfile.flush()\n",
+            "_ = rfile.readline()\n",
+            "wfile.close()\n",
+            "rfile.close()\n",
+            "sock.close()\n",
+        ),
+    )
+    .expect("write clean mock worker");
+
+    let mut spec_ok = spec.clone();
+    spec_ok.worker_script = script_ok;
+    let worker_ok = spawn_worker(&spec_ok, &listener, 1, ResourceLane::Hermetic, 0)
+        .await
+        .expect("spawn clean mock worker");
+    let errs_ok = worker_ok.graceful_shutdown_collect_errors().await;
+    assert!(errs_ok.is_empty(), "expected no errors: {errs_ok:?}");
+
+    // Mock worker that exits 1 with stderr and no `worker_error` event -> fallback error captured.
+    let script_nz = tmp.path().join("mock_teardown_nz.py");
+    fs::write(
+        &script_nz,
+        concat!(
+            "import json, os, socket, sys\n",
+            "cfg = json.loads(sys.argv[1])\n",
+            "sock = socket.create_connection((cfg['host'], cfg['port']))\n",
+            "rfile = sock.makefile('r', encoding='utf-8')\n",
+            "wfile = sock.makefile('w', encoding='utf-8')\n",
+            "hello = {'event': 'hello', 'auth_token': cfg['auth_token'], 'worker_id': cfg['worker_id'], 'pid': os.getpid(), 'lane': cfg['lane'], 'boot_ms': 1.0}\n",
+            "wfile.write(json.dumps(hello) + '\\n')\n",
+            "wfile.flush()\n",
+            "_ = rfile.readline()\n",
+            "sys.stderr.write('fatal session teardown traceback\\n')\n",
+            "sys.stderr.flush()\n",
+            "wfile.close()\n",
+            "rfile.close()\n",
+            "sock.close()\n",
+            "raise SystemExit(1)\n",
+        ),
+    )
+    .expect("write nonzero mock worker");
+
+    let mut spec_nz = spec;
+    spec_nz.worker_script = script_nz;
+    let worker_nz = spawn_worker(&spec_nz, &listener, 2, ResourceLane::Hermetic, 0)
+        .await
+        .expect("spawn nonzero mock worker");
+    let errs_nz = worker_nz.graceful_shutdown_collect_errors().await;
+    assert_eq!(
+        errs_nz.len(),
+        1,
+        "expected fallback shutdown error: {errs_nz:?}"
+    );
+    assert!(
+        errs_nz[0].contains("fatal session teardown traceback")
+            || errs_nz[0].contains("during session shutdown"),
+        "unexpected fallback message: {:?}",
+        errs_nz
+    );
+
+    // Silence unused import warning if TestOutcome is checked in future extensions.
+    assert!(TestOutcome::Error.is_failure());
+}
