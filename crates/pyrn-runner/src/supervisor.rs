@@ -2385,9 +2385,85 @@ async fn run_single_unit_for_flake(
     res
 }
 
-/// Compute the deepest directory strictly shared by all targeted `files` (clamped inside
-/// `project_root`) that contains a `conftest.py`, so workers never preload an unrelated
-/// `tests/conftest.py` when targeting a separate directory (such as `other_tests/`).
+fn map_to_project_root(project_root: &Path, canon_root: &Path, canon_path: &Path) -> PathBuf {
+    if let Ok(rel) = canon_path.strip_prefix(canon_root) {
+        if rel.as_os_str().is_empty() {
+            project_root.to_path_buf()
+        } else {
+            project_root.join(rel)
+        }
+    } else {
+        canon_path.to_path_buf()
+    }
+}
+
+fn has_conftest_between(mut dir: &Path, stop_exclusive: &Path) -> bool {
+    loop {
+        if dir == stop_exclusive {
+            return false;
+        }
+        if dir.join("conftest.py").is_file() {
+            return true;
+        }
+        let Some(parent) = dir.parent() else {
+            return false;
+        };
+        if !parent.starts_with(stop_exclusive) {
+            return false;
+        }
+        dir = parent;
+    }
+}
+
+fn find_non_conftest_anchor_file(start_dir: &Path, canon_root: &Path) -> Option<PathBuf> {
+    const PREFERRED: &[&str] = &[
+        "pyproject.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "setup.cfg",
+        "tox.ini",
+        ".pyrn.toml",
+        "pyrn.toml",
+    ];
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        if !dir.starts_with(canon_root) {
+            break;
+        }
+        for name in PREFERRED {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut candidates: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.file_name().is_none_or(|n| n != "conftest.py"))
+                .collect();
+            candidates.sort();
+            if let Some(first) = candidates.into_iter().next() {
+                return Some(first);
+            }
+        }
+        if dir == canon_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Compute a non-directory file anchor strictly scoped to all targeted `files` (clamped inside
+/// `project_root`) for pytest's `_prepareconfig` initial conftest seeding.
+///
+/// Returning a concrete file path (such as `<lca_conftest_dir>/conftest.py` or a targeted test
+/// file) ensures pytest walks strictly upward to `project_root` — loading every shared ancestor
+/// `conftest.py` while NEVER descending into unrelated child `test*` subdirectories and NEVER
+/// falling back to `pyproject.toml` `testpaths`.
 pub fn find_conftest_seed_dir(project_root: &Path, files: &[DiscoveredFile]) -> Option<PathBuf> {
     if files.is_empty() {
         return None;
@@ -2397,6 +2473,7 @@ pub fn find_conftest_seed_dir(project_root: &Path, files: &[DiscoveredFile]) -> 
         std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
 
+    let mut canon_files: Vec<PathBuf> = Vec::with_capacity(files.len());
     let mut parent_dirs: Vec<PathBuf> = Vec::with_capacity(files.len());
     for f in files {
         let abs = clean_canonical_path(
@@ -2406,6 +2483,7 @@ pub fn find_conftest_seed_dir(project_root: &Path, files: &[DiscoveredFile]) -> 
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| canon_root.clone());
+        canon_files.push(abs);
         parent_dirs.push(parent);
     }
 
@@ -2436,15 +2514,9 @@ pub fn find_conftest_seed_dir(project_root: &Path, files: &[DiscoveredFile]) -> 
         if !dir.starts_with(&canon_root) {
             break;
         }
-        if dir.join("conftest.py").is_file() {
-            if let Ok(rel) = dir.strip_prefix(&canon_root) {
-                return Some(if rel.as_os_str().is_empty() {
-                    project_root.to_path_buf()
-                } else {
-                    project_root.join(rel)
-                });
-            }
-            return Some(dir.to_path_buf());
+        let conftest = dir.join("conftest.py");
+        if conftest.is_file() {
+            return Some(map_to_project_root(project_root, &canon_root, &conftest));
         }
         if dir == canon_root {
             break;
@@ -2452,19 +2524,29 @@ pub fn find_conftest_seed_dir(project_root: &Path, files: &[DiscoveredFile]) -> 
         cur = dir.parent();
     }
 
-    // Even when no `conftest.py` exists along the targeted LCA chain, return the targeted LCA
-    // directory itself so `pyrn_worker.py` passes an explicit positional path to pytest's
-    // `_prepareconfig` — preventing pytest from falling back to `pyproject.toml` `testpaths`
-    // and accidentally importing an unrelated `tests/conftest.py`.
-    if let Ok(rel) = start_dir.strip_prefix(&canon_root) {
-        Some(if rel.as_os_str().is_empty() {
-            project_root.to_path_buf()
-        } else {
-            project_root.join(rel)
-        })
-    } else {
-        Some(project_root.to_path_buf())
+    // No `conftest.py` exists along `start_dir..=canon_root`. Return a concrete existing file
+    // anchor so pytest neither falls back to `pyproject.toml` `testpaths` nor globs unrelated
+    // child `test*` subdirectories under `start_dir`.
+    // 1. Prefer a targeted file that has no lower `conftest.py` between its parent and `start_dir`.
+    for (abs_file, parent) in canon_files.iter().zip(&parent_dirs) {
+        if abs_file.is_file() && !has_conftest_between(parent, &start_dir) {
+            return Some(map_to_project_root(project_root, &canon_root, abs_file));
+        }
     }
+    // 2. Otherwise prefer a non-`conftest.py` regular file in `start_dir..=canon_root` (e.g.
+    // `pyproject.toml`) so leaf sibling `conftest.py` files are not preloaded onto every worker.
+    if let Some(anchor) = find_non_conftest_anchor_file(&start_dir, &canon_root) {
+        return Some(map_to_project_root(project_root, &canon_root, &anchor));
+    }
+    // 3. Fall back to the first existing targeted file, or `start_dir` if none exist on disk.
+    if let Some(first_existing) = canon_files.iter().find(|p| p.is_file()) {
+        return Some(map_to_project_root(
+            project_root,
+            &canon_root,
+            first_existing,
+        ));
+    }
+    Some(map_to_project_root(project_root, &canon_root, &start_dir))
 }
 
 pub fn emit_stream(ev: &StreamEvent) {
