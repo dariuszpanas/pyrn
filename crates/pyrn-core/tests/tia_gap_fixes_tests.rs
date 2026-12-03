@@ -3308,3 +3308,317 @@ fn runtime_initialized_module_attrs_resolve_via_resolve_name_and_bare_dotted_str
         "webapp.nonexistent must remain uncoupled"
     );
 }
+
+#[test]
+fn pytest_plugins_and_reexported_conftest_fixtures_remain_in_scope_across_dirs() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"plugin-fx-scope\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    base.insert("service.py", b"def get_val():\n    return 'v1'\n".to_vec());
+    base.insert("extra_dep.py", b"EXTRA = 'e1'\n".to_vec());
+    base.insert("support/__init__.py", b"".to_vec());
+    base.insert(
+        "support/conftest.py",
+        br#"
+import pytest
+
+@pytest.fixture
+def svc():
+    from service import get_val
+    return get_val()
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "shared_fx.py",
+        br#"
+import pytest
+
+@pytest.fixture
+def shared_val():
+    from extra_dep import EXTRA
+    return EXTRA
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "conftest.py",
+        b"pytest_plugins = ['support.conftest']\nfrom shared_fx import shared_val\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_use.py",
+        b"def test_uses_plugin_fx(svc):\n    assert svc == 'v1'\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_reexport.py",
+        b"def test_uses_reexport_fx(shared_val):\n    assert shared_val == 'e1'\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_plain():\n    assert True\n".to_vec(),
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    // 1. Editing `service.py` (imported locally inside `support/conftest.py`'s `svc` fixture,
+    //    registered via root `conftest.py`'s `pytest_plugins = ["support.conftest"]`) MUST select
+    //    `tests/test_use.py` under `mapped_only` AND invalidate its CAS cache key!
+    let mut edit_svc = base.clone();
+    edit_svc.insert("service.py", b"def get_val():\n    return 'v2'\n".to_vec());
+    let plan_svc = plan_python_tests(Some(&base), &edit_svc, None, &PlanOptions::default());
+    assert_eq!(
+        plan_svc.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_svc.selected_files,
+        vec!["tests/test_use.py".to_owned()],
+        "editing service.py used by pytest_plugins support.conftest fixture must select tests/test_use.py"
+    );
+    let g_svc = DependencyGraph::build(&edit_svc, None, GraphConfig::default());
+    let k_svc: BTreeMap<String, _> = g_svc
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_use.py::test_uses_plugin_fx"].cache_key,
+        k_svc["tests/test_use.py::test_uses_plugin_fx"].cache_key,
+        "editing service.py must invalidate tests/test_use.py CAS key"
+    );
+    assert_eq!(
+        k_base["tests/test_unrelated.py::test_plain"].cache_key,
+        k_svc["tests/test_unrelated.py::test_plain"].cache_key,
+        "unrelated test must not be invalidated under SmartFixtureScoped"
+    );
+
+    // 2. Editing `extra_dep.py` (used by re-exported `shared_val` fixture in `shared_fx.py`)
+    //    MUST select `tests/test_reexport.py` AND invalidate its CAS key!
+    let mut edit_extra = base.clone();
+    edit_extra.insert("extra_dep.py", b"EXTRA = 'e2'\n".to_vec());
+    let plan_extra = plan_python_tests(Some(&base), &edit_extra, None, &PlanOptions::default());
+    assert!(
+        plan_extra
+            .selected_files
+            .contains(&"tests/test_reexport.py".to_owned()),
+        "editing extra_dep.py used by re-exported fixture must select tests/test_reexport.py, got {:?}",
+        plan_extra.selected_files
+    );
+
+    // 3. Editing `support/conftest.py` itself MUST also select tests depending on root `conftest.py`!
+    let mut edit_cf = base.clone();
+    edit_cf.insert(
+        "support/conftest.py",
+        br#"
+import pytest
+
+@pytest.fixture
+def svc():
+    from service import get_val
+    return get_val() + "!"
+"#
+        .to_vec(),
+    );
+    let plan_cf = plan_python_tests(Some(&base), &edit_cf, None, &PlanOptions::default());
+    assert!(
+        plan_cf
+            .selected_files
+            .contains(&"tests/test_use.py".to_owned()),
+        "editing plugin-registered support/conftest.py must select tests/test_use.py, got {:?}",
+        plan_cf.selected_files
+    );
+}
+
+#[test]
+fn aliased_dynamic_loaders_resolve_literals_and_guard_type_checking_exemption() {
+    // Part 1: Literal calls through aliased dynamic loaders resolve directly to `models.py`
+    // (removing `models.py` from `type_checking_only_files`, selecting under `mapped_only`,
+    // and invalidating CAS cache keys!).
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"alias-loaders\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    base.insert("models.py", b"VAL = 1\n".to_vec());
+    base.insert(
+        "tests/test_from_alias.py",
+        br#"
+from typing import TYPE_CHECKING
+from importlib import import_module as load
+
+if TYPE_CHECKING:
+    import models
+
+def test_a():
+    assert load('models').VAL == 1
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_mod_alias.py",
+        br#"
+import importlib as il
+
+def test_b():
+    assert il.import_module('models').VAL == 1
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_resolve_alias.py",
+        br#"
+from pkgutil import resolve_name as res
+
+def test_c():
+    assert res('models.VAL') == 1
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_assign_alias.py",
+        br#"
+import importlib
+load = importlib.import_module
+
+def test_d():
+    assert load('models').VAL == 1
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_builtin_alias.py",
+        br#"
+from builtins import __import__ as imp
+
+def test_e():
+    assert imp('models').VAL == 1
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_plain.py",
+        b"def test_plain():\n    assert True\n".to_vec(),
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    let mut edit = base.clone();
+    edit.insert("models.py", b"VAL = 2\n".to_vec());
+    let plan = plan_python_tests(Some(&base), &edit, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        plan.selected_files,
+        vec![
+            "tests/test_assign_alias.py".to_owned(),
+            "tests/test_builtin_alias.py".to_owned(),
+            "tests/test_from_alias.py".to_owned(),
+            "tests/test_mod_alias.py".to_owned(),
+            "tests/test_resolve_alias.py".to_owned(),
+        ],
+        "all 5 aliased dynamic-loader literal forms must select on models.py edit under mapped_only"
+    );
+    let g_edit = DependencyGraph::build(&edit, None, GraphConfig::default());
+    let k_edit: BTreeMap<String, _> = g_edit
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    for nid in [
+        "tests/test_from_alias.py::test_a",
+        "tests/test_mod_alias.py::test_b",
+        "tests/test_resolve_alias.py::test_c",
+        "tests/test_assign_alias.py::test_d",
+        "tests/test_builtin_alias.py::test_e",
+    ] {
+        assert_ne!(
+            k_base[nid].cache_key, k_edit[nid].cache_key,
+            "editing models.py must invalidate CAS key for {nid}"
+        );
+    }
+
+    // Part 2: Non-literal call through aliased loader, star-import of loader module, and
+    // passing a loader callable around MUST disable `type_checking_only_files` exemption!
+    let unresolvable_cases: &[(&str, &str)] = &[
+        (
+            "non_literal_alias",
+            "from typing import TYPE_CHECKING\nfrom importlib import import_module as load\nif TYPE_CHECKING:\n    import target_mod\ndef test_x():\n    suffix = 'mod'\n    assert load(f'target_{suffix}').VAL == 1\n",
+        ),
+        (
+            "star_import_importlib",
+            "from typing import TYPE_CHECKING\nfrom importlib import *\nif TYPE_CHECKING:\n    import target_mod\ndef test_x():\n    assert import_module('target_' + 'mod').VAL == 1\n",
+        ),
+        (
+            "passed_loader_callable",
+            "from typing import TYPE_CHECKING\nfrom importlib import import_module as load\nif TYPE_CHECKING:\n    import target_mod\ndef invoke(fn, name):\n    return fn(name)\ndef test_x():\n    assert invoke(load, 'target_mod').VAL == 1\n",
+        ),
+    ];
+    for &(label, test_src) in unresolvable_cases {
+        let mut tbase = InMemoryTree::default();
+        tbase.insert(
+            "pyproject.toml",
+            b"[project]\nname = \"alias-guard\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+                .to_vec(),
+        );
+        tbase.insert("target_mod.py", b"VAL = 1\n".to_vec());
+        tbase.insert("tests/test_case.py", test_src.as_bytes().to_vec());
+        tbase.insert(
+            "tests/test_other.py",
+            b"def test_o(): assert True\n".to_vec(),
+        );
+
+        let mut tedit = tbase.clone();
+        tedit.insert("target_mod.py", b"VAL = 2\n".to_vec());
+
+        // Under `full`: MUST fail closed (`FullVerified`)!
+        let p_full = plan_python_tests(Some(&tbase), &tedit, None, &PlanOptions::default());
+        assert_eq!(
+            p_full.impact.effective_tier,
+            ConfidenceTier::FullVerified,
+            "{label}: must prevent TYPE_CHECKING-only exemption and fail closed under policy=full"
+        );
+        assert!(
+            p_full
+                .selected_files
+                .contains(&"tests/test_case.py".to_owned())
+        );
+
+        // Under `mapped_only`: MUST still select `tests/test_case.py`!
+        let mut tbase_mo = tbase.clone();
+        tbase_mo.insert(
+            ".pyrn.toml",
+            b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+        );
+        let mut tedit_mo = tbase_mo.clone();
+        tedit_mo.insert("target_mod.py", b"VAL = 2\n".to_vec());
+        let p_mo = plan_python_tests(Some(&tbase_mo), &tedit_mo, None, &PlanOptions::default());
+        assert_eq!(
+            p_mo.selected_files,
+            vec!["tests/test_case.py".to_owned()],
+            "{label}: mapped_only must still select dynamic-loader test"
+        );
+    }
+}

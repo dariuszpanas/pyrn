@@ -546,19 +546,19 @@ impl DependencyGraph {
             params: Vec<String>,
             local_import_targets: Vec<String>,
         }
+        // Index fixtures across all parsed Python files (not only `conftest.py`) so fixtures
+        // defined in `pytest_plugins` modules or re-exported through `conftest.py` are tracked.
         let mut fixture_providers: BTreeMap<String, Vec<FixtureProvider>> = BTreeMap::new();
-        for cf in &conftest_files {
-            if let Some(parsed) = py_files.get(cf) {
-                for f in &parsed.fixtures {
-                    fixture_providers
-                        .entry(f.name.clone())
-                        .or_default()
-                        .push(FixtureProvider {
-                            cf_path: cf.clone(),
-                            params: f.params.clone(),
-                            local_import_targets: f.local_import_targets.clone(),
-                        });
-                }
+        for (path, parsed) in &py_files {
+            for f in &parsed.fixtures {
+                fixture_providers
+                    .entry(f.name.clone())
+                    .or_default()
+                    .push(FixtureProvider {
+                        cf_path: path.clone(),
+                        params: f.params.clone(),
+                        local_import_targets: f.local_import_targets.clone(),
+                    });
             }
         }
 
@@ -897,6 +897,8 @@ impl DependencyGraph {
             // (`compute_impact_with_symbols`, `plan_python_tests`) never silently drops them.
             tests_by_file.entry(rel.clone()).or_default();
 
+            let mut in_scope_fixture_providers: BTreeSet<String> = BTreeSet::new();
+            let mut provider_queue: VecDeque<String> = VecDeque::new();
             for cf in &conftest_files {
                 let cf_dir = parent_dir(cf);
                 if cf_dir.is_empty()
@@ -911,6 +913,27 @@ impl DependencyGraph {
                         SymbolFilter::All,
                         None,
                     );
+                    if in_scope_fixture_providers.insert(cf.clone()) {
+                        provider_queue.push_back(cf.clone());
+                    }
+                }
+            }
+            // Also seed the test file itself so fixtures from `pytest_plugins` or imports
+            // declared directly by the test file (or transitively from any ancestor `conftest.py`)
+            // are recognized as in-scope fixture providers.
+            provider_queue.push_back(rel.clone());
+            while let Some(curr_prov) = provider_queue.pop_front() {
+                if let Some(deps) = forward_deps.get(&curr_prov) {
+                    for (dep, detail) in deps {
+                        if dep != rel
+                            && (detail.kinds.contains(&EdgeKind::ConftestPlugin)
+                                || detail.kinds.contains(&EdgeKind::ConftestTopImport)
+                                || detail.kinds.contains(&EdgeKind::StaticImport))
+                            && in_scope_fixture_providers.insert(dep.clone())
+                        {
+                            provider_queue.push_back(dep.clone());
+                        }
+                    }
                 }
             }
 
@@ -946,8 +969,8 @@ impl DependencyGraph {
             }
 
             // Transitive fixture BFS: expand `test -> user_svc(db_conn) -> db_conn` across
-            // ancestor `conftest.py`s (and same-file fixtures), resolving relative, submodule,
-            // and sibling local imports cleanly.
+            // ancestor `conftest.py`s, `pytest_plugins` / re-exported fixture modules, and
+            // same-file fixtures, resolving relative, submodule, and sibling local imports cleanly.
             while let Some(fx_name) = fixture_queue.pop_front() {
                 // Same-file fixture parameter chain
                 for local_fx in &parsed.fixtures {
@@ -964,11 +987,7 @@ impl DependencyGraph {
                         let cf_path = &provider.cf_path;
                         let fx_params = &provider.params;
                         let local_mods = &provider.local_import_targets;
-                        let cf_dir = parent_dir(cf_path);
-                        let cf_in_scope = cf_dir.is_empty()
-                            || rel.starts_with(&format!("{cf_dir}/"))
-                            || parent_dir(rel) == cf_dir;
-                        if !cf_in_scope {
+                        if !in_scope_fixture_providers.contains(cf_path) {
                             continue;
                         }
                         add_edge(
@@ -1682,6 +1701,38 @@ impl DependencyGraph {
                             .entry(tf.clone())
                             .or_default()
                             .insert(format!("conftest:{changed}"));
+                    }
+                }
+                // Also propagate through `reverse_deps` (and deleted referencers) so a conftest
+                // registered outside its own directory via `pytest_plugins` or imports (e.g.
+                // root `conftest.py` with `pytest_plugins = ["support.conftest"]`) selects all
+                // tests that depend on it.
+                let mut seen_cf: BTreeSet<String> = BTreeSet::new();
+                let mut q_cf: VecDeque<String> = VecDeque::new();
+                if matches!(changed_syms, ChangedSymbols::Deleted) {
+                    for r in self.find_deleted_file_referencers(changed) {
+                        if seen_cf.insert(r.clone()) {
+                            q_cf.push_back(r);
+                        }
+                    }
+                } else if seen_cf.insert(changed.clone()) {
+                    q_cf.push_back(changed.clone());
+                }
+                while let Some(curr_cf) = q_cf.pop_front() {
+                    if self.tests_by_file.contains_key(&curr_cf) {
+                        impacted_map
+                            .entry(curr_cf.clone())
+                            .or_default()
+                            .insert(format!("conftest:{changed}"));
+                    }
+                    if let Some(deps) = self.reverse_deps.get(&curr_cf) {
+                        for d in deps {
+                            if !self.is_non_transitive_asset_edge(d, &curr_cf)
+                                && seen_cf.insert(d.clone())
+                            {
+                                q_cf.push_back(d.clone());
+                            }
+                        }
                     }
                 }
                 continue;
