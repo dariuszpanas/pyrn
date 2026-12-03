@@ -1873,3 +1873,148 @@ fn indented_setup_cfg_options_trigger_global_invalidation_while_linter_only_stay
         ConfidenceTier::FullVerified
     );
 }
+
+#[test]
+fn ambiguous_asset_basename_retains_all_ancestor_and_suffix_matches_for_tia_and_cas() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"multi-cfg\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    // Same basename at multiple ancestor levels (plus an extensionless root/ancestor file)
+    base.insert("config.json", b"{\"scope\": \"root\"}\n".to_vec());
+    base.insert("tests/config.json", b"{\"scope\": \"tests\"}\n".to_vec());
+    base.insert("tests/sub/config.json", b"{\"scope\": \"sub\"}\n".to_vec());
+    base.insert("VERSION", b"1.0.0\n".to_vec());
+    base.insert("tests/sub/VERSION", b"0.0.1\n".to_vec());
+    base.insert(
+        "tests/sub/test_config.py",
+        br#"
+from pathlib import Path
+
+def test_parent_config():
+    cfg = (Path(__file__).parents[1] / "config.json").read_text()
+    ver = (Path(__file__).parents[2] / "VERSION").read_text()
+    assert cfg and ver
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_u(): assert True\n".to_vec(),
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    // Editing `tests/config.json` (when closer `tests/sub/config.json` AND root `config.json`
+    // also exist!) MUST still select `tests/sub/test_config.py` under `mapped_only` AND
+    // invalidate its CAS cache key!
+    for target in ["tests/config.json", "config.json", "VERSION"] {
+        let mut edited = base.clone();
+        edited.insert(target, b"{\"changed\": true}\n".to_vec());
+        let plan = plan_python_tests(Some(&base), &edited, None, &PlanOptions::default());
+        assert_eq!(
+            plan.selected_files,
+            vec!["tests/sub/test_config.py".to_owned()],
+            "editing {target} must still select tests/sub/test_config.py under mapped_only"
+        );
+
+        let g_edit = DependencyGraph::build(&edited, None, GraphConfig::default());
+        let k_edit: BTreeMap<String, _> = g_edit
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .map(|r| (r.nodeid.clone(), r))
+            .collect();
+        assert_ne!(
+            k_base["tests/sub/test_config.py::test_parent_config"].cache_key,
+            k_edit["tests/sub/test_config.py::test_parent_config"].cache_key,
+            "editing {target} must invalidate CAS cache key for tests/sub/test_config.py"
+        );
+    }
+}
+
+#[test]
+fn combined_unaliased_and_aliased_import_preserves_both_bindings_for_tia_and_cas() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"dual-alias\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/app/__init__.py", b"".to_vec());
+    base.insert(
+        "src/app/base.py",
+        b"def value(): return 1\ndef unused(): return 0\n".to_vec(),
+    );
+    // Same statement imports `value` both unaliased AND as `alias`!
+    base.insert(
+        "src/app/reexport.py",
+        b"from app.base import value, value as alias\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_orig.py",
+        b"from app.reexport import value\ndef test_o(): assert value() == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_alias.py",
+        b"from app.reexport import alias\ndef test_a(): assert alias() == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_u(): assert True\n".to_vec(),
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    // Editing `app.base.value` MUST select BOTH `test_orig.py` and `test_alias.py` AND
+    // invalidate BOTH CAS keys!
+    let mut edit_val = base.clone();
+    edit_val.insert(
+        "src/app/base.py",
+        b"def value(): return 2\ndef unused(): return 0\n".to_vec(),
+    );
+    let plan = plan_python_tests(Some(&base), &edit_val, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        plan.selected_files,
+        vec![
+            "tests/test_alias.py".to_owned(),
+            "tests/test_orig.py".to_owned(),
+        ],
+        "editing value must impact both unaliased and aliased consumers"
+    );
+
+    let g_edit = DependencyGraph::build(&edit_val, None, GraphConfig::default());
+    let k_edit: BTreeMap<String, _> = g_edit
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_orig.py::test_o"].cache_key,
+        k_edit["tests/test_orig.py::test_o"].cache_key,
+        "editing value must invalidate unaliased consumer CAS key"
+    );
+    assert_ne!(
+        k_base["tests/test_alias.py::test_a"].cache_key,
+        k_edit["tests/test_alias.py::test_a"].cache_key,
+        "editing value must invalidate aliased consumer CAS key"
+    );
+}
