@@ -65,8 +65,10 @@ pub enum ChangedSymbols {
     None,
     /// Only these specific top-level symbols changed (module preamble unchanged, zero side effects).
     Some { names: BTreeSet<String> },
-    /// Module preamble changed, file added/deleted, parse fallback, or non-symbol edit -> full file.
+    /// Module preamble changed, file added, parse fallback, or non-symbol edit -> full file.
     All,
+    /// File was deleted (or renamed away) between base and candidate.
+    Deleted,
 }
 
 /// Discovered pytest fixture definition.
@@ -116,6 +118,15 @@ pub struct ParsedPyFile {
     pub fixtures: Vec<FixtureDef>,
     pub tests: Vec<TestNode>,
     pub string_module_refs: Vec<String>,
+    /// Module/symbol references extracted from explicit dynamic import, patch, or config call sites
+    /// (`importlib.import_module`, `unittest.mock.patch`, `monkeypatch.setattr`,
+    /// `werkzeug.utils.import_string`, Flask `app.config.from_object`, `__import__`, etc.),
+    /// paired with the optional enclosing top-level symbol name.
+    #[serde(default)]
+    pub explicit_module_refs: Vec<(String, Option<String>)>,
+    /// Package module names iterated via `pkgutil.iter_modules` / `pkgutil.walk_packages`.
+    #[serde(default)]
+    pub pkgutil_package_refs: Vec<String>,
     pub django_call_commands: Vec<String>,
     pub asset_path_refs: Vec<String>,
     pub env_vars_read: Vec<String>,
@@ -412,6 +423,9 @@ pub fn parse_python_file(
         fixtures: Vec::new(),
         tests: Vec::new(),
         string_module_refs: BTreeSet::new(),
+        explicit_module_refs: BTreeSet::new(),
+        pkgutil_package_refs: BTreeSet::new(),
+        current_enclosing_symbol: None,
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
         env_vars_read: BTreeSet::new(),
@@ -483,6 +497,8 @@ pub fn parse_python_file(
         fixtures: ctx.fixtures,
         tests: ctx.tests,
         string_module_refs: ctx.string_module_refs.into_iter().collect(),
+        explicit_module_refs: ctx.explicit_module_refs.into_iter().collect(),
+        pkgutil_package_refs: ctx.pkgutil_package_refs.into_iter().collect(),
         django_call_commands: ctx.django_call_commands.into_iter().collect(),
         asset_path_refs: ctx.asset_path_refs.into_iter().collect(),
         env_vars_read: ctx.env_vars_read.into_iter().collect(),
@@ -1250,6 +1266,8 @@ fn fallback_parsed(
         fixtures: Vec::new(),
         tests,
         string_module_refs: Vec::new(),
+        explicit_module_refs: Vec::new(),
+        pkgutil_package_refs: Vec::new(),
         django_call_commands: Vec::new(),
         asset_path_refs: Vec::new(),
         env_vars_read: Vec::new(),
@@ -1281,6 +1299,9 @@ struct ExtractCtx<'a> {
     fixtures: Vec<FixtureDef>,
     tests: Vec<TestNode>,
     string_module_refs: BTreeSet<String>,
+    explicit_module_refs: BTreeSet<(String, Option<String>)>,
+    pkgutil_package_refs: BTreeSet<String>,
+    current_enclosing_symbol: Option<String>,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
     env_vars_read: BTreeSet<String>,
@@ -1427,6 +1448,7 @@ impl ExtractCtx<'_> {
 
         let is_test_class = self.config.matches_test_class(c.name.as_str()) || is_unittest_subclass;
 
+        let prev_enclosing = self.current_enclosing_symbol.replace(c.name.to_string());
         for body_stmt in &c.body {
             match body_stmt {
                 Stmt::FunctionDef(m) if is_test_class => {
@@ -1465,6 +1487,7 @@ impl ExtractCtx<'_> {
                 }
             }
         }
+        self.current_enclosing_symbol = prev_enclosing;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1510,6 +1533,9 @@ impl ExtractCtx<'_> {
                 .unwrap_or(false);
 
         let enclosing_sym = class_name.unwrap_or(name.as_str());
+        let prev_enclosing = self
+            .current_enclosing_symbol
+            .replace(enclosing_sym.to_owned());
         let mut fn_taints = dec_taints;
         let prev_import_len = self.imports.len();
         for s in body {
@@ -1522,6 +1548,7 @@ impl ExtractCtx<'_> {
                 &mut fn_taints,
             );
         }
+        self.current_enclosing_symbol = prev_enclosing;
 
         let mut local_import_targets = Vec::new();
         for imp in &self.imports[prev_import_len..] {
@@ -1981,19 +2008,13 @@ impl ExtractCtx<'_> {
             Expr::Call(call) => {
                 let callee = dotted_expr_name(&call.func).unwrap_or_default();
 
-                if (callee == "patch"
-                    || callee.ends_with(".patch")
-                    || callee == "import_module"
-                    || callee.ends_with(".import_module")
-                    || callee == "import_string"
-                    || callee.ends_with(".import_string")
-                    || callee.ends_with(".setattr"))
-                    && let Some(Expr::Constant(c)) = call.args.first()
-                    && let Constant::Str(ref s) = c.value
-                    && looks_like_dotted_module(s)
-                {
-                    self.string_module_refs.insert(s.clone());
-                }
+                let handled_explicit_module_arg = extract_explicit_module_call(
+                    &callee,
+                    call,
+                    &self.current_enclosing_symbol,
+                    &mut self.explicit_module_refs,
+                    &mut self.pkgutil_package_refs,
+                );
 
                 extract_io_call_asset_paths(&callee, call, &mut self.asset_path_refs);
 
@@ -2112,9 +2133,9 @@ impl ExtractCtx<'_> {
                             ))
                             && let Expr::Constant(c) = &kw.value
                             && let Constant::Str(ref s) = c.value
-                            && looks_like_dotted_module(s)
+                            && looks_like_explicit_module_ref(s)
                         {
-                            self.string_module_refs.insert(s.clone());
+                            self.explicit_module_refs.insert((s.clone(), None));
                         }
                     }
                 }
@@ -2123,10 +2144,18 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".getLogger")
                     || callee == "get_logger"
                     || callee.ends_with(".get_logger");
+                let is_logger_kwarg_call = callee == "at_level"
+                    || callee.ends_with(".at_level")
+                    || callee == "set_level"
+                    || callee.ends_with(".set_level")
+                    || callee == "assertLogs"
+                    || callee.ends_with(".assertLogs")
+                    || callee == "assertNoLogs"
+                    || callee.ends_with(".assertNoLogs");
                 self.visit_expr(&call.func, taints);
                 for (idx, arg) in call.args.iter().enumerate() {
-                    if is_logger_name_call
-                        && idx == 0
+                    if ((is_logger_name_call && idx == 0)
+                        || (handled_explicit_module_arg && idx == 0))
                         && matches!(arg, Expr::Constant(c) if matches!(c.value, Constant::Str(_)))
                     {
                         continue;
@@ -2134,8 +2163,13 @@ impl ExtractCtx<'_> {
                     self.visit_expr(arg, taints);
                 }
                 for kw in &call.keywords {
-                    if is_logger_name_call
-                        && kw.arg.as_deref() == Some("name")
+                    if ((is_logger_name_call && kw.arg.as_deref() == Some("name"))
+                        || (is_logger_kwarg_call && kw.arg.as_deref() == Some("logger"))
+                        || (handled_explicit_module_arg
+                            && matches!(
+                                kw.arg.as_deref(),
+                                Some("target" | "name" | "import_name" | "obj")
+                            )))
                         && matches!(&kw.value, Expr::Constant(c) if matches!(c.value, Constant::Str(_)))
                     {
                         continue;
@@ -2212,9 +2246,9 @@ impl ExtractCtx<'_> {
                             )
                             && let Expr::Constant(vc) = v
                             && let Constant::Str(ref vs) = vc.value
-                            && looks_like_dotted_module(vs)
+                            && looks_like_explicit_module_ref(vs)
                         {
-                            self.string_module_refs.insert(vs.clone());
+                            self.explicit_module_refs.insert((vs.clone(), None));
                         }
                         self.visit_expr(ke, taints);
                     }
@@ -2801,12 +2835,261 @@ fn dotted_expr_name(expr: &Expr) -> Option<String> {
     }
 }
 
+fn is_valid_py_ident(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_non_module_extension(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "html"
+            | "htm"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "json"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "sql"
+            | "txt"
+            | "md"
+            | "rst"
+            | "css"
+            | "js"
+            | "mjs"
+            | "ts"
+            | "xml"
+            | "csv"
+            | "tsv"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "svg"
+            | "ico"
+            | "pdf"
+            | "bin"
+            | "dat"
+            | "com"
+            | "org"
+            | "net"
+            | "io"
+            | "dev"
+            | "local"
+            | "example"
+            | "env"
+            | "log"
+            | "lock"
+            | "py"
+            | "pyi"
+            | "sh"
+            | "bat"
+            | "ps1"
+    )
+}
+
+/// Bare dotted string literal candidate (strict: >= 2 valid Python identifier segments,
+/// never ending in a common file/TLD extension, never starting/ending with `.`).
 fn looks_like_dotted_module(s: &str) -> bool {
     if !s.contains('.') || s.starts_with('.') || s.ends_with('.') || s.contains('/') {
         return false;
     }
-    s.split('.')
-        .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    let mut last = "";
+    for seg in s.split('.') {
+        if !is_valid_py_ident(seg) {
+            return false;
+        }
+        last = seg;
+    }
+    !is_non_module_extension(last)
+}
+
+/// Module/symbol spec for explicit dynamic import, patch, or config call sites.
+/// Supports 1-segment names (`"wsgi"`), dotted paths (`"app.services.billing.charge"`),
+/// and colon syntax (`"app.views:index"` / `"app.views:Cls.meth"`).
+fn looks_like_explicit_module_ref(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 220 || s.contains('/') || s.contains(' ') {
+        return false;
+    }
+    let (mod_part, attr_part) = match s.split_once(':') {
+        Some((m, a)) => {
+            if a.is_empty() || a.contains(':') || !a.split('.').all(is_valid_py_ident) {
+                return false;
+            }
+            (m, Some(a))
+        }
+        None => (s, None),
+    };
+    if mod_part.is_empty() || mod_part.starts_with('.') || mod_part.ends_with('.') {
+        return false;
+    }
+    let segs: Vec<&str> = mod_part.split('.').collect();
+    if !segs.iter().all(|seg| is_valid_py_ident(seg)) {
+        return false;
+    }
+    if attr_part.is_none() && segs.len() >= 2 && is_non_module_extension(segs[segs.len() - 1]) {
+        return false;
+    }
+    true
+}
+
+/// Resolve Python `importlib.import_module(name, package)` when `name` begins with `.`
+/// and `package` is a literal dotted package name.
+fn resolve_importlib_relative(name: &str, package: &str) -> Option<String> {
+    let level = name.bytes().take_while(|&b| b == b'.').count();
+    if level == 0 {
+        return None;
+    }
+    let rest = &name[level..];
+    if !rest.is_empty() && !rest.split('.').all(is_valid_py_ident) {
+        return None;
+    }
+    let mut pkg_parts: Vec<&str> = package.split('.').collect();
+    if pkg_parts.is_empty() || !pkg_parts.iter().all(|s| is_valid_py_ident(s)) {
+        return None;
+    }
+    let pops = level.saturating_sub(1);
+    if pops >= pkg_parts.len() {
+        return None;
+    }
+    pkg_parts.truncate(pkg_parts.len() - pops);
+    if !rest.is_empty() {
+        pkg_parts.extend(rest.split('.'));
+    }
+    Some(pkg_parts.join("."))
+}
+
+fn find_call_str_arg<'a>(
+    call: &'a ast::ExprCall,
+    pos_idx: usize,
+    kw_names: &[&str],
+) -> Option<&'a str> {
+    if let Some(Expr::Constant(c)) = call.args.get(pos_idx)
+        && let Constant::Str(ref s) = c.value
+    {
+        return Some(s.as_str());
+    }
+    for kw in &call.keywords {
+        if let Some(ref arg) = kw.arg
+            && kw_names.contains(&arg.as_str())
+            && let Expr::Constant(c) = &kw.value
+            && let Constant::Str(ref s) = c.value
+        {
+            return Some(s.as_str());
+        }
+    }
+    None
+}
+
+/// Extract module/symbol references from explicit dynamic import, patch, or config call sites
+/// (even inside `__init__.py` / `conftest.py` / `settings.py`).
+/// Returns `true` if positional argument 0 was a handled string literal that does not need
+/// re-scanning as a bare string literal.
+fn extract_explicit_module_call(
+    callee: &str,
+    call: &ast::ExprCall,
+    enclosing_symbol: &Option<String>,
+    explicit_out: &mut BTreeSet<(String, Option<String>)>,
+    pkgutil_out: &mut BTreeSet<String>,
+) -> bool {
+    // 1. `pkgutil.iter_modules(pkg.__path__)` / `pkgutil.walk_packages(pkg.__path__, prefix="pkg.")`
+    if callee == "iter_modules"
+        || callee.ends_with(".iter_modules")
+        || callee == "walk_packages"
+        || callee.ends_with(".walk_packages")
+    {
+        let path_expr = call.args.first().or_else(|| {
+            call.keywords
+                .iter()
+                .find(|kw| kw.arg.as_deref() == Some("path"))
+                .map(|kw| &kw.value)
+        });
+        if let Some(Expr::Attribute(attr)) = path_expr
+            && attr.attr.as_str() == "__path__"
+            && let Some(pkg) = dotted_expr_name(&attr.value)
+        {
+            pkgutil_out.insert(pkg);
+        }
+        if let Some(pref) = find_call_str_arg(call, 1, &["prefix"]) {
+            let trimmed = pref.trim().trim_end_matches('.');
+            if !trimmed.is_empty() && trimmed.split('.').all(is_valid_py_ident) {
+                pkgutil_out.insert(trimmed.to_string());
+            }
+        }
+        return false;
+    }
+
+    // 2. `importlib.import_module(name, package=None)`
+    if callee == "import_module" || callee.ends_with(".import_module") {
+        if let Some(raw_name) = find_call_str_arg(call, 0, &["name"]) {
+            let trimmed = raw_name.trim();
+            if trimmed.starts_with('.') {
+                if let Some(pkg) = find_call_str_arg(call, 1, &["package"]) {
+                    if let Some(resolved) = resolve_importlib_relative(trimmed, pkg.trim()) {
+                        explicit_out.insert((resolved, enclosing_symbol.clone()));
+                        return true;
+                    }
+                } else {
+                    let level = trimmed.bytes().take_while(|&b| b == b'.').count();
+                    let rest = &trimmed[level..];
+                    if rest.is_empty() || rest.split('.').all(is_valid_py_ident) {
+                        explicit_out.insert((trimmed.to_string(), enclosing_symbol.clone()));
+                        return true;
+                    }
+                }
+            } else if looks_like_explicit_module_ref(trimmed) {
+                explicit_out.insert((trimmed.to_string(), enclosing_symbol.clone()));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 3. `__import__("flatmod")` / `builtins.__import__("pkg.mod")`
+    if callee == "__import__" || callee == "builtins.__import__" {
+        if let Some(raw) = find_call_str_arg(call, 0, &["name"]) {
+            let trimmed = raw.trim();
+            if looks_like_explicit_module_ref(trimmed) {
+                explicit_out.insert((trimmed.to_string(), enclosing_symbol.clone()));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 4. `unittest.mock.patch`, `monkeypatch.setattr`, `werkzeug.utils.import_string`,
+    //    Flask `app.config.from_object`
+    let (kw_names, require_dot): (&[&str], bool) =
+        if callee == "patch" || callee.ends_with(".patch") {
+            (&["target"], false)
+        } else if callee.ends_with(".setattr") {
+            // 2-arg form `monkeypatch.setattr("pkg.mod.attr", val)` always has a dotted target string
+            (&["target"], true)
+        } else if callee == "import_string" || callee.ends_with(".import_string") {
+            (&["import_name"], false)
+        } else if callee == "from_object" || callee.ends_with(".from_object") {
+            (&["obj"], false)
+        } else {
+            return false;
+        };
+
+    if let Some(raw) = find_call_str_arg(call, 0, kw_names) {
+        let trimmed = raw.trim();
+        if (!require_dot || trimmed.contains('.') || trimmed.contains(':'))
+            && looks_like_explicit_module_ref(trimmed)
+        {
+            explicit_out.insert((trimmed.to_string(), enclosing_symbol.clone()));
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_param_names(args: &Arguments) -> Vec<String> {

@@ -324,3 +324,385 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
         assert!(!tree.contains(skipped), "expected {skipped} to be skipped");
     }
 }
+
+#[test]
+fn dotted_strings_require_full_paths_while_explicit_import_and_patch_calls_resolve() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        br#"
+[project]
+name = "flask-dotted"
+[tool.hatch.build.targets.wheel]
+packages = ["src/app"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+"#
+        .to_vec(),
+    );
+    tree.insert("auth.py", b"AUTH_REALM = 'default'\n".to_vec());
+    tree.insert("admin.py", b"ADMIN_ROLE = 'root'\n".to_vec());
+    tree.insert("public.py", b"PUBLIC_BANNER = 'hi'\n".to_vec());
+    tree.insert("config.py", b"DEFAULT_TIMEOUT = 30\n".to_vec());
+    tree.insert("wsgi.py", b"WSGI_MARKER = 'prod'\n".to_vec());
+    tree.insert("flatmod.py", b"ANSWER = 42\n".to_vec());
+    tree.insert(
+        "src/app/__init__.py",
+        br#"
+APP_BANNER = "demo"
+
+def create_app():
+    app = object()
+    app.config.from_object("app.config.ProdConfig")
+    return app
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "src/app/config.py",
+        b"class ProdConfig:\n    SECRET_KEY = 'prod'\n".to_vec(),
+    );
+    tree.insert(
+        "src/app/views.py",
+        b"def index():\n    return 'hi'\n".to_vec(),
+    );
+    tree.insert("src/app/ext.py", b"EXT_NAME = 'redis'\n".to_vec());
+    tree.insert("src/app/services/__init__.py", b"".to_vec());
+    tree.insert(
+        "src/app/services/billing.py",
+        b"def charge(x):\n    return x * 100\n\ndef unrelated_helper():\n    return 0\n".to_vec(),
+    );
+    tree.insert("plugins/__init__.py", b"".to_vec());
+    tree.insert("plugins/p1.py", b"def run(): return 'p1'\n".to_vec());
+    tree.insert("plugins/p2.py", b"def run(): return 'p2'\n".to_vec());
+
+    // False-positive traps (none import the colliding modules!)
+    tree.insert(
+        "tests/test_fp_strings.py",
+        br#"
+import logging
+
+def test_non_module_strings(caplog):
+    ep = url_for("auth.login")
+    tpl = "admin.index.html"
+    cfg_file = "config.ini"
+    tbl = "public.users"
+    host = "app.example.com"
+    key = "app.secret.key"
+    bad = "app.nonexistent.thing"
+    ver = "1.2.3"
+    lg = logging.getLogger("app.views")
+    with caplog.at_level(logging.INFO, logger="app.ext"):
+        assert ep and tpl and cfg_file and tbl and host and key and bad and ver and lg
+"#
+        .to_vec(),
+    );
+
+    // Legitimate explicit refs
+    tree.insert(
+        "tests/test_patch.py",
+        b"from unittest.mock import patch\ndef test_p():\n    with patch('app.services.billing.charge'):\n        pass\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_monkeypatch.py",
+        b"def test_mp(monkeypatch):\n    monkeypatch.setattr('app.services.billing.charge', lambda x: x)\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_import_colon.py",
+        b"from werkzeug.utils import import_string\ndef test_c():\n    assert import_string('app.views:index')()\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_from_object_init.py",
+        b"from app import create_app\ndef test_from_obj():\n    assert create_app()\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_importlib_rel.py",
+        b"import importlib\ndef test_r():\n    assert importlib.import_module('.ext', package='app').EXT_NAME\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_importlib_single.py",
+        b"import importlib\ndef test_s():\n    assert importlib.import_module('wsgi').WSGI_MARKER\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_dunder_import.py",
+        b"def test_d():\n    assert __import__('flatmod').ANSWER == 42\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_pkgutil.py",
+        br#"
+import pkgutil, plugins
+def test_pu():
+    mods = list(pkgutil.iter_modules(plugins.__path__))
+    assert mods is not None
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/test_bare_valid_symbol.py",
+        b"HANDLER = 'app.services.billing.charge'\ndef test_h():\n    assert HANDLER\n".to_vec(),
+    );
+
+    let g = DependencyGraph::build(&tree, None, GraphConfig::default());
+
+    // 1. None of the non-module dotted strings couple `test_fp_strings.py`.
+    for changed in [
+        "auth.py",
+        "admin.py",
+        "public.py",
+        "config.py",
+        "src/app/__init__.py",
+        "src/app/views.py",
+        "src/app/ext.py",
+    ] {
+        let mut cfg = GraphConfig::from_project(PyrnConfig::from_tree(&tree));
+        cfg.unknown_path_policy = UnknownPathPolicy::MappedOnly;
+        let gm = DependencyGraph::build(&tree, None, cfg);
+        let imp = gm.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(changed)],
+            ConfidenceTier::StrictImpacted,
+        );
+        let sel: BTreeSet<&str> = imp.impacted.iter().map(|i| i.test_file.as_str()).collect();
+        assert!(
+            !sel.contains("tests/test_fp_strings.py"),
+            "non-module dotted string must NOT couple test_fp_strings.py to {changed}: {sel:?}"
+        );
+    }
+
+    // 2. Every legitimate dynamic/patch/config/colon/relative/1-segment/pkgutil call resolves cleanly.
+    let legit_cases: &[(&str, &[&str])] = &[
+        (
+            "src/app/services/billing.py",
+            &[
+                "tests/test_patch.py",
+                "tests/test_monkeypatch.py",
+                "tests/test_bare_valid_symbol.py",
+            ],
+        ),
+        ("src/app/views.py", &["tests/test_import_colon.py"]),
+        ("src/app/config.py", &["tests/test_from_object_init.py"]),
+        ("src/app/ext.py", &["tests/test_importlib_rel.py"]),
+        ("wsgi.py", &["tests/test_importlib_single.py"]),
+        ("flatmod.py", &["tests/test_dunder_import.py"]),
+        ("plugins/p2.py", &["tests/test_pkgutil.py"]),
+    ];
+    for &(changed, expected) in legit_cases {
+        let imp = g.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(changed)],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert_eq!(
+            imp.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "{changed} should not fall back to full_verified: {:?}",
+            imp.full_fallback_reasons
+        );
+        let got: BTreeSet<&str> = imp.impacted.iter().map(|i| i.test_file.as_str()).collect();
+        let exp: BTreeSet<&str> = expected.iter().copied().collect();
+        assert_eq!(got, exp, "wrong impacted tests for {changed}");
+    }
+
+    // 3. Symbol-level precision: editing `unrelated_helper` in `billing.py` prunes `charge` callers!
+    let mut edit_unrelated = tree.clone();
+    edit_unrelated.insert(
+        "src/app/services/billing.py",
+        b"def charge(x):\n    return x * 100\n\ndef unrelated_helper():\n    return 999\n".to_vec(),
+    );
+    let plan_sym = plan_python_tests(Some(&tree), &edit_unrelated, None, &PlanOptions::default());
+    assert_eq!(
+        plan_sym.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(
+        plan_sym.selected_files.is_empty(),
+        "editing unrelated_helper must prune Named(charge) callers, got {:?}",
+        plan_sym.selected_files
+    );
+}
+
+#[test]
+fn deleted_unimported_test_and_renames_avoid_full_fallback_while_imported_deletions_are_caught() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"del-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/pkg/__init__.py", b"".to_vec());
+    base.insert(
+        "src/pkg/helper.py",
+        b"def add(a, b): return a + b\n".to_vec(),
+    );
+    base.insert("tests/__init__.py", b"".to_vec());
+    base.insert("tests/unused_helper.py", b"def dead(): return 0\n".to_vec());
+    base.insert(
+        "tests/test_legacy.py",
+        b"def test_old(): assert True\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_shared.py",
+        b"def make_payload(): return 1\ndef test_s(): assert make_payload() == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_consumer.py",
+        b"from tests.test_shared import make_payload\ndef test_c(): assert make_payload() == 1\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_helper.py",
+        b"from pkg.helper import add\ndef test_h(): assert add(1, 2) == 3\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_u(): assert True\n".to_vec(),
+    );
+
+    // 1. Delete unimported `tests/test_legacy.py` -> 0 tests, StrictImpacted (NO FullVerified!).
+    let mut cand_del_legacy = base.clone();
+    cand_del_legacy.remove("tests/test_legacy.py");
+    let plan_legacy =
+        plan_python_tests(Some(&base), &cand_del_legacy, None, &PlanOptions::default());
+    assert_eq!(
+        plan_legacy.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(plan_legacy.selected_files.is_empty());
+
+    // 2. Delete unused helper `tests/unused_helper.py` -> 0 tests, StrictImpacted.
+    let mut cand_del_unused = base.clone();
+    cand_del_unused.remove("tests/unused_helper.py");
+    let plan_unused =
+        plan_python_tests(Some(&base), &cand_del_unused, None, &PlanOptions::default());
+    assert_eq!(
+        plan_unused.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(plan_unused.selected_files.is_empty());
+
+    // 3. Delete IMPORTED `tests/test_shared.py` -> MUST select `tests/test_consumer.py` (under BOTH full & mapped_only!).
+    let mut cand_del_shared = base.clone();
+    cand_del_shared.remove("tests/test_shared.py");
+    let plan_shared =
+        plan_python_tests(Some(&base), &cand_del_shared, None, &PlanOptions::default());
+    assert_eq!(
+        plan_shared.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_shared.selected_files,
+        vec!["tests/test_consumer.py".to_owned()]
+    );
+
+    // 4. Delete IMPORTED `src/pkg/helper.py` under `mapped_only` -> MUST select `tests/test_helper.py`!
+    let mut base_mo = base.clone();
+    base_mo.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    let mut cand_del_helper = base_mo.clone();
+    cand_del_helper.remove("src/pkg/helper.py");
+    let plan_helper = plan_python_tests(
+        Some(&base_mo),
+        &cand_del_helper,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_helper.selected_files,
+        vec!["tests/test_helper.py".to_owned()]
+    );
+
+    // 5. Rename `tests/test_legacy.py` -> `tests/test_renamed.py`: runs ONLY `tests/test_renamed.py`!
+    let mut cand_rename = base.clone();
+    let bytes = cand_rename.remove("tests/test_legacy.py").unwrap();
+    cand_rename.insert("tests/test_renamed.py", bytes);
+    let plan_rename = plan_python_tests(Some(&base), &cand_rename, None, &PlanOptions::default());
+    assert_eq!(
+        plan_rename.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_rename.selected_files,
+        vec!["tests/test_renamed.py".to_owned()]
+    );
+}
+
+#[cfg(feature = "process")]
+#[test]
+fn git_replay_handles_quotepath_relative_subdir_nested_git_and_root_commit() {
+    use std::process::Command;
+
+    use pyrn_core::{git_changed_specs_against_base, replay_git_history};
+
+    let dir = tempfile::tempdir().expect("temp git repo");
+    let root = dir.path();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let write = |rel: &str, body: &str| {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, body).unwrap();
+    };
+
+    write("pkg_a/src/a/__init__.py", "");
+    write("pkg_a/src/a/calc.py", "def val(): return 1\n");
+    write(
+        "pkg_a/tests/test_a.py",
+        "from a.calc import val\ndef test_a(): assert val() == 1\n",
+    );
+    write(
+        "pkg_a/tests/test_caf\u{00e9}.py",
+        "def test_u(): assert True\n",
+    );
+    write("pkg_a/docs/caf\u{00e9}.md", "# v1\n");
+
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "user.name", "Tester"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "initial"]);
+
+    let sub = root.join("pkg_a");
+    let tree = InMemoryTree::load_from_fs(&sub).unwrap();
+    let cfg = PyrnConfig::from_tree(&tree);
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::from_project(cfg.clone()));
+
+    // 1. Single-commit `replay_git_history` analyzes the root commit (`--root`).
+    let replay = replay_git_history(&sub, &graph, 5, ConfidenceTier::StrictImpacted).unwrap();
+    assert_eq!(replay.commits_analyzed, 1);
+
+    // 2. Edit in monorepo subdir + Unicode filename + untracked nested `.git` repo.
+    write("pkg_a/docs/caf\u{00e9}.md", "# v2\n");
+    let nested = sub.join("vendor_clone");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("hello.txt"), "hi\n").unwrap();
+    git(&nested, &["init", "-q"]);
+    git(&nested, &["config", "user.email", "test@example.com"]);
+    git(&nested, &["config", "user.name", "Tester"]);
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-q", "-m", "nested"]);
+
+    let specs = git_changed_specs_against_base(&sub, "HEAD", &cfg).unwrap();
+    let paths: Vec<&str> = specs.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["docs/caf\u{00e9}.md"],
+        "expected unquoted subdir-relative path without nested git dir noise: {paths:?}"
+    );
+    let imp = graph.compute_impact_with_symbols(&specs, ConfidenceTier::StrictImpacted);
+    assert_eq!(imp.effective_tier, ConfidenceTier::StrictImpacted);
+    assert!(imp.impacted.is_empty());
+}

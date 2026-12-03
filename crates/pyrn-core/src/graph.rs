@@ -152,6 +152,14 @@ impl ChangedFileSpec {
             symbols,
         }
     }
+
+    #[must_use]
+    pub fn deleted(path: impl Into<String>) -> Self {
+        Self {
+            path: normalize_rel_path(&path.into()),
+            symbols: ChangedSymbols::Deleted,
+        }
+    }
 }
 
 /// Configuration for building the dependency graph and computing impact.
@@ -262,6 +270,8 @@ pub struct DependencyGraph {
     /// All dynamically traced `executed_py_files` & `read_assets` mapped to the test files that
     /// accessed them (retained even if the target file is absent from `candidate_tree`).
     pub(crate) dynamic_file_refs: BTreeMap<String, BTreeSet<String>>,
+    /// Effective Python source roots detected/configured for this graph.
+    pub(crate) source_roots: Vec<String>,
 }
 
 /// One impacted test file with explainable dependency reasons.
@@ -566,17 +576,97 @@ impl DependencyGraph {
                 }
             }
 
-            // 5c. String-based dotted module references
+            // 5c. String-based dotted module references:
+            //   - Bare string literals require FULL-PATH resolution (exact module or
+            //     `<exact_module>.<existing_defined_symbol>` with `SymbolFilter::Named`),
+            //     never prefix-stripping unknown suffixes!
+            //   - Explicit dynamic import / mock.patch / monkeypatch.setattr / import_string /
+            //     from_object call sites support `:attr` colon syntax, relative `import_module`,
+            //     1-segment modules, and narrow `SymbolFilter::Named` when the symbol is known.
             for sref in &parsed.string_module_refs {
-                if let Some(target) = resolve_dotted_module_or_prefix(sref, &module_to_path) {
+                if let Some((target, filter)) =
+                    resolve_bare_dotted_module_strict(sref, &module_to_path, &py_files)
+                {
                     add_edge(
                         &mut forward_deps,
                         rel,
                         &target,
                         EdgeKind::StringModuleRef,
-                        SymbolFilter::All,
+                        filter,
                         None,
                     );
+                    for init_path in package_init_ancestors(&target, &py_files) {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            &init_path,
+                            EdgeKind::PackageInit,
+                            SymbolFilter::PreambleOnly,
+                            None,
+                        );
+                    }
+                }
+            }
+            for (sref, caller_sym) in &parsed.explicit_module_refs {
+                if let Some((target, filter)) = resolve_explicit_module_ref(
+                    sref,
+                    current_mod,
+                    is_pkg_init,
+                    &module_to_path,
+                    &py_files,
+                ) {
+                    add_edge(
+                        &mut forward_deps,
+                        rel,
+                        &target,
+                        EdgeKind::StringModuleRef,
+                        filter,
+                        caller_sym.as_deref(),
+                    );
+                    for init_path in package_init_ancestors(&target, &py_files) {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            &init_path,
+                            EdgeKind::PackageInit,
+                            SymbolFilter::PreambleOnly,
+                            caller_sym.as_deref(),
+                        );
+                    }
+                }
+            }
+            // 5c2. `pkgutil.iter_modules(pkg.__path__)` / `pkgutil.walk_packages`:
+            //      wire all submodules of the iterated package and watch its directory.
+            for raw_pkg in &parsed.pkgutil_package_refs {
+                let resolved_pkg = resolve_pkgutil_package_name(raw_pkg, parsed, &module_to_path);
+                if let Some(pkg_mod) = resolved_pkg {
+                    if let Some(pkg_path) = module_to_path.get(&pkg_mod) {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            pkg_path,
+                            EdgeKind::StringModuleRef,
+                            SymbolFilter::All,
+                            None,
+                        );
+                        let pkg_dir = parent_dir(pkg_path);
+                        if !pkg_dir.is_empty() && !is_broad_code_root(&pkg_dir) {
+                            dir_watchers.entry(pkg_dir).or_default().insert(rel.clone());
+                        }
+                    }
+                    let prefix = format!("{pkg_mod}.");
+                    for (m, p) in &module_to_path {
+                        if m.starts_with(&prefix) {
+                            add_edge(
+                                &mut forward_deps,
+                                rel,
+                                p,
+                                EdgeKind::StringModuleRef,
+                                SymbolFilter::All,
+                                None,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1129,6 +1219,7 @@ impl DependencyGraph {
             has_dynamic_traces,
             file_durations_ms,
             dynamic_file_refs,
+            source_roots,
         }
     }
 
@@ -1352,10 +1443,10 @@ impl DependencyGraph {
             {
                 comment_or_format_only.push(norm);
             } else {
-                let eff_syms = if use_symbol_tia {
-                    spec.symbols.clone()
-                } else {
-                    ChangedSymbols::All
+                let eff_syms = match &spec.symbols {
+                    ChangedSymbols::Deleted => ChangedSymbols::Deleted,
+                    _ if use_symbol_tia => spec.symbols.clone(),
+                    _ => ChangedSymbols::All,
                 };
                 semantic_specs.push((norm, eff_syms));
             }
@@ -1389,6 +1480,72 @@ impl DependencyGraph {
                             .entry(tf.clone())
                             .or_default()
                             .insert(format!("conftest:{changed}"));
+                    }
+                }
+                continue;
+            }
+
+            // Deleted (or renamed-away) files no longer exist in `candidate_tree`, so
+            // `self.reverse_deps.get(changed)` is ALWAYS `None` even when remaining files still
+            // import or open them. Scan all remaining files' static imports, string/explicit
+            // module refs, `pytest_plugins`, asset path refs, dynamic traces, and dir watchers.
+            if matches!(changed_syms, ChangedSymbols::Deleted) {
+                let referencers = self.find_deleted_file_referencers(changed);
+                let mut del_matched_any = false;
+                if !referencers.is_empty() {
+                    let mut seen_del: BTreeSet<String> = BTreeSet::new();
+                    let mut q_del: VecDeque<String> = VecDeque::new();
+                    for r in referencers {
+                        if seen_del.insert(r.clone()) {
+                            q_del.push_back(r);
+                        }
+                    }
+                    while let Some(curr_ref) = q_del.pop_front() {
+                        if self.tests_by_file.contains_key(&curr_ref) {
+                            del_matched_any = true;
+                            impacted_map
+                                .entry(curr_ref.clone())
+                                .or_default()
+                                .insert(format!("deleted_ref:{changed}"));
+                        }
+                        if let Some(deps) = self.reverse_deps.get(&curr_ref) {
+                            for d in deps {
+                                if seen_del.insert(d.clone()) {
+                                    q_del.push_back(d.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed.contains("/migrations/") && changed.ends_with(".py") {
+                    for (tf, deps) in &self.forward_deps {
+                        if self.tests_by_file.contains_key(tf)
+                            && deps
+                                .values()
+                                .any(|d| d.kinds.contains(&EdgeKind::DjangoDbMigrations))
+                        {
+                            del_matched_any = true;
+                            impacted_map
+                                .entry(tf.clone())
+                                .or_default()
+                                .insert(format!("django_migration:{changed}"));
+                        }
+                    }
+                }
+                if !del_matched_any {
+                    // Deleting an unreferenced Python file (e.g. an unimported test file, unused
+                    // helper, or renamed-away module whose callers were updated) or safe doc file
+                    // cleanly has 0 test impact and MUST NOT trigger `FullVerified` or CAS wipe.
+                    let is_safe_deleted = changed.ends_with(".py")
+                        || changed.ends_with(".pyi")
+                        || is_known_unreferenced_safe_file(changed);
+                    if !is_safe_deleted
+                        && self.config.unknown_path_policy == UnknownPathPolicy::Full
+                    {
+                        effective_tier = ConfidenceTier::FullVerified;
+                        full_fallback_reasons.push(format!(
+                            "unmapped deleted file under fail-closed unknown_path_policy=full: {changed}"
+                        ));
                     }
                 }
                 continue;
@@ -1465,7 +1622,10 @@ impl DependencyGraph {
                     let only_import_edges = detail.kinds.iter().all(|k| {
                         matches!(
                             k,
-                            EdgeKind::StaticImport | EdgeKind::LazyImport | EdgeKind::PackageInit
+                            EdgeKind::StaticImport
+                                | EdgeKind::LazyImport
+                                | EdgeKind::PackageInit
+                                | EdgeKind::StringModuleRef
                         )
                     });
 
@@ -1960,6 +2120,231 @@ impl DependencyGraph {
     pub fn has_pure_static_import_closure(&self, file_path: &str) -> bool {
         self.collection_import_closure(file_path).0
     }
+
+    /// Scan every remaining file in `candidate_tree`, plus retained dynamic traces and directory
+    /// watchers, to find all files that still reference a deleted path `deleted`.
+    ///
+    /// Crucial for soundness: because `candidate_tree` no longer contains `deleted`,
+    /// `self.reverse_deps.get(deleted)` is always `None` even when remaining tests still import or
+    /// open `deleted`.
+    fn find_deleted_file_referencers(&self, deleted: &str) -> BTreeSet<String> {
+        let mut refs = BTreeSet::new();
+
+        // 1. Dynamic traces retained from prior run (`executed_py_files` & `read_assets`).
+        if let Some(dyn_tfs) = self.dynamic_file_refs.get(deleted) {
+            for tf in dyn_tfs {
+                if self.py_files.contains_key(tf) {
+                    refs.insert(tf.clone());
+                }
+            }
+        }
+
+        // 2. Directory watchers watching any ancestor directory of `deleted`.
+        for dir in ancestor_dirs(deleted) {
+            if let Some(watchers) = self.dir_watchers.get(&dir) {
+                for w in watchers {
+                    if self.py_files.contains_key(w) {
+                        refs.insert(w.clone());
+                    }
+                }
+            }
+        }
+
+        // 3. Candidate Python module names for a deleted `.py`/`.pyi` file.
+        let is_deleted_py = deleted.ends_with(".py") || deleted.ends_with(".pyi");
+        let py_equiv = deleted
+            .strip_suffix(".pyi")
+            .map(|s| format!("{s}.py"))
+            .unwrap_or_else(|| deleted.to_string());
+        let cand_mods: BTreeSet<String> = if is_deleted_py {
+            rel_path_to_module_candidates(&py_equiv, &self.source_roots, &self.py_files)
+                .into_iter()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let deleted_is_init = py_equiv == "__init__.py" || py_equiv.ends_with("/__init__.py");
+        let deleted_dir = parent_dir(&py_equiv);
+        let deleted_stem = if !is_deleted_py || deleted_is_init {
+            ""
+        } else {
+            py_equiv
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .strip_suffix(".py")
+                .unwrap_or("")
+        };
+
+        let mod_matches_deleted = |target_mod: &str, can_bare_sibling: bool| -> bool {
+            if cand_mods.contains(target_mod) {
+                return true;
+            }
+            if deleted_is_init
+                && cand_mods
+                    .iter()
+                    .any(|cm| target_mod.starts_with(&format!("{cm}.")))
+            {
+                return true;
+            }
+            if can_bare_sibling
+                && !deleted_stem.is_empty()
+                && (target_mod == deleted_stem
+                    || target_mod.starts_with(&format!("{deleted_stem}.")))
+            {
+                return true;
+            }
+            false
+        };
+
+        let ref_matches_deleted = |raw_ref: &str,
+                                   importer_mod: &str,
+                                   importer_is_init: bool,
+                                   can_bare_sibling: bool|
+         -> bool {
+            let mod_part = raw_ref.split(':').next().unwrap_or(raw_ref).trim();
+            let resolved = if mod_part.starts_with('.') {
+                let level = mod_part.bytes().take_while(|&b| b == b'.').count();
+                let rest = &mod_part[level..];
+                let sub = if rest.is_empty() { None } else { Some(rest) };
+                match resolve_relative_module(importer_mod, importer_is_init, level, sub) {
+                    Some(r) => r,
+                    None => return false,
+                }
+            } else {
+                mod_part.to_string()
+            };
+            if mod_matches_deleted(&resolved, can_bare_sibling) {
+                return true;
+            }
+            // Handle `<deleted_mod>.<attr>` in explicit refs (`mock.patch("pkg.deleted.fn")`).
+            cand_mods
+                .iter()
+                .any(|cm| resolved.starts_with(&format!("{cm}.")))
+        };
+
+        for (importer, parsed) in &self.py_files {
+            // 4. Static asset path literals (covers deleted `README.md`, `schema.sql`, fixtures, etc.).
+            let mut hit = false;
+            for asset in &parsed.asset_path_refs {
+                let norm = normalize_rel_path(asset).trim_matches('/').to_string();
+                if !norm.is_empty() && asset_literal_matches_path(importer, &norm, deleted) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                refs.insert(importer.clone());
+                continue;
+            }
+
+            if !is_deleted_py {
+                continue;
+            }
+
+            let importer_mod = self
+                .path_to_module
+                .get(importer)
+                .map(String::as_str)
+                .unwrap_or("");
+            let importer_is_init = importer == "__init__.py" || importer.ends_with("/__init__.py");
+            let importer_dir = parent_dir(importer);
+            let can_bare_sibling = !deleted_dir.is_empty()
+                && (importer_dir == deleted_dir
+                    || (importer_dir.starts_with(&format!("{deleted_dir}/"))
+                        && !self
+                            .py_files
+                            .contains_key(&format!("{deleted_dir}/__init__.py"))));
+
+            // 5a. Static & lazy Python imports
+            for imp in &parsed.imports {
+                let base_mod = if imp.level > 0 {
+                    resolve_relative_module(
+                        importer_mod,
+                        importer_is_init,
+                        imp.level,
+                        imp.module.as_deref(),
+                    )
+                } else {
+                    imp.module.clone()
+                };
+                if let Some(ref base) = base_mod {
+                    if mod_matches_deleted(base, imp.level == 0 && can_bare_sibling) {
+                        hit = true;
+                        break;
+                    }
+                    for n in &imp.names {
+                        if n != "*" {
+                            let sub = format!("{base}.{n}");
+                            if mod_matches_deleted(&sub, imp.level == 0 && can_bare_sibling) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if imp.level == 0 {
+                    for n in &imp.names {
+                        if mod_matches_deleted(n, can_bare_sibling) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if hit {
+                    break;
+                }
+            }
+
+            // 5b. `pytest_plugins`
+            if !hit {
+                for plugin_mod in &parsed.pytest_plugins {
+                    if mod_matches_deleted(plugin_mod, can_bare_sibling) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+
+            // 5c. Bare & explicit string module references
+            if !hit {
+                for sref in &parsed.string_module_refs {
+                    if ref_matches_deleted(sref, importer_mod, importer_is_init, can_bare_sibling) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if !hit {
+                for (sref, _) in &parsed.explicit_module_refs {
+                    if ref_matches_deleted(sref, importer_mod, importer_is_init, can_bare_sibling) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+
+            // 5d. `pkgutil.iter_modules` / `walk_packages`
+            if !hit {
+                for raw_pkg in &parsed.pkgutil_package_refs {
+                    let pkg = resolve_pkgutil_package_name(raw_pkg, parsed, &self.module_to_path)
+                        .unwrap_or_else(|| raw_pkg.clone());
+                    if cand_mods
+                        .iter()
+                        .any(|cm| cm == &pkg || cm.starts_with(&format!("{pkg}.")))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+
+            if hit {
+                refs.insert(importer.clone());
+            }
+        }
+
+        refs
+    }
 }
 
 fn enqueue_collection_dep(
@@ -2288,6 +2673,160 @@ fn resolve_dotted_module(
     module_to_path: &BTreeMap<String, String>,
 ) -> Option<String> {
     module_to_path.get(dotted).cloned()
+}
+
+/// Strict full-path resolver for bare dotted string literals:
+/// ONLY matches when the ENTIRE dotted string resolves to:
+/// 1. An exact module in `module_to_path` (`SymbolFilter::All`), OR
+/// 2. `<exact_module>.<existing_defined_symbol>` (`SymbolFilter::Named({sym})`), OR
+/// 3. `<exact_module>.<existing_Class>.<attr>` (`SymbolFilter::Named({Class})`).
+///
+/// Never strips unknown suffixes to match a parent package!
+fn resolve_bare_dotted_module_strict(
+    dotted: &str,
+    module_to_path: &BTreeMap<String, String>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> Option<(String, SymbolFilter)> {
+    let s = dotted.trim();
+    if let Some(p) = module_to_path.get(s) {
+        return Some((p.clone(), SymbolFilter::All));
+    }
+    if let Some((mod_part, sym_part)) = s.rsplit_once('.') {
+        if let Some(p) = module_to_path.get(mod_part)
+            && let Some(parsed) = py_files.get(p)
+            && !parsed.parse_fallback
+            && parsed.symbols.contains_key(sym_part)
+        {
+            return Some((
+                p.clone(),
+                SymbolFilter::Named(BTreeSet::from([sym_part.to_string()])),
+            ));
+        }
+        // Check `<exact_module>.<existing_Class>.<method_or_attr>`
+        if let Some((mod2, cls_part)) = mod_part.rsplit_once('.')
+            && let Some(p) = module_to_path.get(mod2)
+            && let Some(parsed) = py_files.get(p)
+            && !parsed.parse_fallback
+            && parsed
+                .symbols
+                .get(cls_part)
+                .is_some_and(|d| d.kind == SymbolKind::Class)
+        {
+            return Some((
+                p.clone(),
+                SymbolFilter::Named(BTreeSet::from([cls_part.to_string()])),
+            ));
+        }
+    }
+    None
+}
+
+/// Resolver for explicit dynamic import, mock/patch, and config call sites
+/// (`importlib.import_module`, `unittest.mock.patch`, `monkeypatch.setattr`,
+/// `werkzeug.utils.import_string`, Flask `app.config.from_object`, `__import__`).
+///
+/// Supports:
+/// - Relative `import_module(".ext")` (resolved against `current_mod` / `is_pkg_init`)
+/// - Colon syntax (`"app.views:index"`, `"app.views:MyCls.method"`)
+/// - 1-segment modules (`"wsgi"`, `"flatmod"`)
+/// - Dotted `<module>.<attr>` with `SymbolFilter::Named` when the top attribute is a known symbol
+fn resolve_explicit_module_ref(
+    raw: &str,
+    current_mod: &str,
+    is_pkg_init: bool,
+    module_to_path: &BTreeMap<String, String>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> Option<(String, SymbolFilter)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // Relative spec (from `import_module(".ext")` without literal `package=`)
+    if s.starts_with('.') {
+        let level = s.bytes().take_while(|&b| b == b'.').count();
+        let rest = &s[level..];
+        let sub = if rest.is_empty() { None } else { Some(rest) };
+        let resolved = resolve_relative_module(current_mod, is_pkg_init, level, sub)?;
+        return module_to_path
+            .get(&resolved)
+            .map(|p| (p.clone(), SymbolFilter::All));
+    }
+
+    // Colon syntax: `pkg.mod:attr` or `pkg.mod:Cls.meth`
+    if let Some((mod_part, attr_part)) = s.split_once(':') {
+        let p = module_to_path.get(mod_part.trim())?;
+        let top_attr = attr_part.trim().split('.').next().unwrap_or("");
+        let filter = if !top_attr.is_empty()
+            && py_files.get(p).is_some_and(|parsed| {
+                !parsed.parse_fallback && parsed.symbols.contains_key(top_attr)
+            }) {
+            SymbolFilter::Named(BTreeSet::from([top_attr.to_string()]))
+        } else {
+            SymbolFilter::All
+        };
+        return Some((p.clone(), filter));
+    }
+
+    // Exact full module match (handles 1-segment `"wsgi"` and dotted `"app.ext"`).
+    if let Some(p) = module_to_path.get(s) {
+        return Some((p.clone(), SymbolFilter::All));
+    }
+
+    // Right-to-left split to separate `<module>` from `<attr(.subattr)*>` in explicit call sites
+    // (e.g. `mock.patch("app.services.billing.charge")` or `from_object("app.config.ProdConfig")`).
+    let mut split_at = s.len();
+    while let Some(idx) = s[..split_at].rfind('.') {
+        let mod_prefix = &s[..idx];
+        let attr_tail = &s[idx + 1..];
+        if let Some(p) = module_to_path.get(mod_prefix) {
+            let top_attr = attr_tail.split('.').next().unwrap_or("");
+            let filter = if !top_attr.is_empty()
+                && py_files.get(p).is_some_and(|parsed| {
+                    !parsed.parse_fallback && parsed.symbols.contains_key(top_attr)
+                }) {
+                SymbolFilter::Named(BTreeSet::from([top_attr.to_string()]))
+            } else {
+                SymbolFilter::All
+            };
+            return Some((p.clone(), filter));
+        }
+        split_at = idx;
+    }
+    None
+}
+
+/// Resolve a package identifier referenced by `pkgutil.iter_modules(pkg.__path__)` against
+/// `module_to_path` directly or via the file's imports (e.g. `from mypkg import plugins`).
+fn resolve_pkgutil_package_name(
+    raw_pkg: &str,
+    parsed: &ParsedPyFile,
+    module_to_path: &BTreeMap<String, String>,
+) -> Option<String> {
+    let has_pkg = |name: &str| -> bool {
+        if module_to_path.contains_key(name) {
+            return true;
+        }
+        let pref = format!("{name}.");
+        module_to_path
+            .range(pref.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&pref))
+    };
+    if has_pkg(raw_pkg) {
+        return Some(raw_pkg.to_string());
+    }
+    for imp in &parsed.imports {
+        if let Some(ref base) = imp.module
+            && imp.names.iter().any(|n| n == raw_pkg)
+        {
+            let candidate = format!("{base}.{raw_pkg}");
+            if has_pkg(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn resolve_dotted_module_or_prefix(
