@@ -32,6 +32,10 @@ pub struct ImportRef {
     pub in_fixture_scope_filtered: bool,
     /// Enclosing top-level symbol name if this import is inside a `def`/`class` body.
     pub enclosing_symbol: Option<String>,
+    /// Mapping from original imported symbol name -> local bound alias name(s) when `asname` is used
+    /// (e.g. `from .a import foo as bar` records `"foo" -> ["bar"]`).
+    #[serde(default)]
+    pub aliases: BTreeMap<String, Vec<String>>,
 }
 
 /// Top-level symbol kind inside a Python module.
@@ -161,6 +165,10 @@ pub struct ParsedPyFile {
     /// `if TYPE_CHECKING:`, and `if __name__ == "__main__":` bodies).
     #[serde(default)]
     pub top_level_runtime_bound_names: BTreeSet<String>,
+    /// Imports appearing exclusively inside `if TYPE_CHECKING:` blocks (not executed at runtime,
+    /// tracked only so editing a type-checking-only module does not trigger false `FullVerified`).
+    #[serde(default)]
+    pub type_checking_imports: Vec<ImportRef>,
 }
 
 impl ParsedPyFile {
@@ -400,9 +408,18 @@ pub fn parse_python_file(
     raw_hash: &str,
     config: &PyrnConfig,
 ) -> ParsedPyFile {
-    let source = match std::str::from_utf8(bytes) {
+    let owned_decoded: String;
+    let source: &str = match std::str::from_utf8(bytes) {
         Ok(s) => s,
-        Err(_) => return fallback_parsed(rel_path, raw_hash, "", config),
+        Err(_) => {
+            if has_latin1_coding_cookie(bytes) {
+                owned_decoded = bytes.iter().map(|&b| b as char).collect();
+                owned_decoded.as_str()
+            } else {
+                let lossy = String::from_utf8_lossy(bytes);
+                return fallback_parsed(rel_path, raw_hash, &lossy, config);
+            }
+        }
     };
 
     let suite = match ast::Suite::parse(source, rel_path) {
@@ -419,6 +436,7 @@ pub fn parse_python_file(
         config,
         is_conftest: rel_path == "conftest.py" || rel_path.ends_with("/conftest.py"),
         imports: Vec::new(),
+        type_checking_imports: Vec::new(),
         pytest_plugins: Vec::new(),
         fixtures: Vec::new(),
         tests: Vec::new(),
@@ -430,6 +448,7 @@ pub fn parse_python_file(
         asset_path_refs: BTreeSet::new(),
         env_vars_read: BTreeSet::new(),
         module_markers: BTreeSet::new(),
+        module_usefixtures: Vec::new(),
         module_taint_reasons: BTreeSet::new(),
         uses_django_db_module: false,
         uses_migration_executor: false,
@@ -454,6 +473,14 @@ pub fn parse_python_file(
         for m in &ctx.module_markers {
             if !t.markers.contains(m) {
                 t.markers.push(m.clone());
+            }
+        }
+        for fx in &ctx.module_usefixtures {
+            if !t.fixture_params.contains(fx) {
+                t.fixture_params.push(fx.clone());
+            }
+            if DB_FIXTURES.contains(&fx.as_str()) {
+                t.uses_django_db = true;
             }
         }
         if mod_uses_db {
@@ -516,7 +543,39 @@ pub fn parse_python_file(
         defines_module_getattr: pure_surface.defines_module_getattr,
         top_level_runtime_imports: pure_surface.top_level_runtime_imports,
         top_level_runtime_bound_names: pure_surface.top_level_runtime_bound_names,
+        type_checking_imports: ctx.type_checking_imports,
     }
+}
+
+/// Detect PEP 263 Latin-1 / ISO-8859-1 coding cookie on the first two lines of a Python file.
+fn has_latin1_coding_cookie(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    for line_bytes in bytes.split(|&b| b == b'\n').take(2) {
+        let line: String = line_bytes.iter().map(|&b| b as char).collect();
+        let lower = line.to_ascii_lowercase();
+        let Some(pos) = lower.find("coding") else {
+            continue;
+        };
+        let after = lower[pos + "coding".len()..].trim_start();
+        let Some(rest) = after
+            .strip_prefix(':')
+            .or_else(|| after.strip_prefix('='))
+            .map(str::trim_start)
+        else {
+            continue;
+        };
+        let enc: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .collect();
+        if matches!(
+            enc.as_str(),
+            "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" | "iso_8859_1" | "l1" | "cp1252"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract module-level symbol table (`def`, `async def`, `class`, pure top-level constant
@@ -533,6 +592,13 @@ fn extract_symbol_table(suite: &[Stmt]) -> (String, BTreeMap<String, SymbolDef>,
                 let mut refs = BTreeSet::new();
                 collect_stmt_name_refs(stmt, &mut refs);
                 refs.remove(f.name.as_str());
+                // Decorated functions (`@register`, `@app.route`, `@bp.route`) execute at import
+                // time and can mutate module-level registries; include them in the module preamble
+                // so neither symbol-level TIA nor CAS keys miss import-time registration edits!
+                if has_side_effecting_func_decorators(&f.decorator_list) {
+                    preamble_refs.extend(refs.iter().cloned());
+                    preamble_stmts.push(stmt);
+                }
                 insert_or_merge_symbol(
                     &mut symbols,
                     f.name.to_string(),
@@ -545,6 +611,10 @@ fn extract_symbol_table(suite: &[Stmt]) -> (String, BTreeMap<String, SymbolDef>,
                 let mut refs = BTreeSet::new();
                 collect_stmt_name_refs(stmt, &mut refs);
                 refs.remove(f.name.as_str());
+                if has_side_effecting_func_decorators(&f.decorator_list) {
+                    preamble_refs.extend(refs.iter().cloned());
+                    preamble_stmts.push(stmt);
+                }
                 insert_or_merge_symbol(
                     &mut symbols,
                     f.name.to_string(),
@@ -557,6 +627,13 @@ fn extract_symbol_table(suite: &[Stmt]) -> (String, BTreeMap<String, SymbolDef>,
                 let mut refs = BTreeSet::new();
                 collect_stmt_name_refs(stmt, &mut refs);
                 refs.remove(c.name.as_str());
+                // Decorated classes, subclasses of non-builtin bases (potential `__init_subclass__`
+                // or custom metaclass), classes with keywords (`metaclass=...`, `name=...`), and
+                // classes with executable body statements execute at import time -> hash in preamble!
+                if has_class_import_side_effects(c) {
+                    preamble_refs.extend(refs.iter().cloned());
+                    preamble_stmts.push(stmt);
+                }
                 insert_or_merge_symbol(
                     &mut symbols,
                     c.name.to_string(),
@@ -776,6 +853,177 @@ fn is_pure_constant_expr(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+fn decorator_callee_name(dec: &Expr) -> Option<String> {
+    match dec {
+        Expr::Call(c) => dotted_expr_name(&c.func),
+        other => dotted_expr_name(other),
+    }
+}
+
+fn is_pure_top_func_decorator(dec: &Expr) -> bool {
+    let Some(name) = decorator_callee_name(dec) else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "lru_cache"
+            | "functools.lru_cache"
+            | "cache"
+            | "functools.cache"
+            | "contextmanager"
+            | "contextlib.contextmanager"
+            | "asynccontextmanager"
+            | "contextlib.asynccontextmanager"
+            | "overload"
+            | "typing.overload"
+            | "typing_extensions.overload"
+            | "final"
+            | "typing.final"
+            | "typing_extensions.final"
+            | "abstractmethod"
+            | "abc.abstractmethod"
+            | "staticmethod"
+            | "classmethod"
+            | "property"
+            | "cached_property"
+            | "functools.cached_property"
+            | "override"
+            | "typing.override"
+            | "typing_extensions.override"
+    )
+}
+
+fn is_pure_method_decorator(dec: &Expr) -> bool {
+    if is_pure_top_func_decorator(dec) {
+        return true;
+    }
+    if let Some(name) = decorator_callee_name(dec) {
+        return name.ends_with(".setter")
+            || name.ends_with(".getter")
+            || name.ends_with(".deleter");
+    }
+    false
+}
+
+fn has_side_effecting_func_decorators(decorators: &[Expr]) -> bool {
+    decorators.iter().any(|d| !is_pure_top_func_decorator(d))
+}
+
+fn is_pure_class_decorator(dec: &Expr) -> bool {
+    let Some(name) = decorator_callee_name(dec) else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "dataclass"
+            | "dataclasses.dataclass"
+            | "final"
+            | "typing.final"
+            | "typing_extensions.final"
+            | "runtime_checkable"
+            | "typing.runtime_checkable"
+            | "typing_extensions.runtime_checkable"
+            | "total_ordering"
+            | "functools.total_ordering"
+    )
+}
+
+fn is_pure_class_base(base: &Expr) -> bool {
+    let target = match base {
+        Expr::Subscript(s) => s.value.as_ref(),
+        other => other,
+    };
+    let Some(name) = dotted_expr_name(target) else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "object"
+            | "Exception"
+            | "BaseException"
+            | "RuntimeError"
+            | "ValueError"
+            | "TypeError"
+            | "KeyError"
+            | "LookupError"
+            | "OSError"
+            | "AttributeError"
+            | "AssertionError"
+            | "NotImplementedError"
+            | "ImportError"
+            | "IndexError"
+            | "StopIteration"
+            | "Warning"
+            | "UserWarning"
+            | "DeprecationWarning"
+            | "ABC"
+            | "abc.ABC"
+            | "Protocol"
+            | "typing.Protocol"
+            | "typing_extensions.Protocol"
+            | "TypedDict"
+            | "typing.TypedDict"
+            | "typing_extensions.TypedDict"
+            | "NamedTuple"
+            | "typing.NamedTuple"
+            | "Generic"
+            | "typing.Generic"
+            | "Enum"
+            | "enum.Enum"
+            | "IntEnum"
+            | "enum.IntEnum"
+            | "StrEnum"
+            | "enum.StrEnum"
+            | "Flag"
+            | "enum.Flag"
+            | "IntFlag"
+            | "enum.IntFlag"
+    )
+}
+
+fn has_class_import_side_effects(c: &ast::StmtClassDef) -> bool {
+    if c.decorator_list.iter().any(|d| !is_pure_class_decorator(d)) {
+        return true;
+    }
+    if !c.keywords.is_empty() {
+        return true;
+    }
+    if c.bases.iter().any(|b| !is_pure_class_base(b)) {
+        return true;
+    }
+    for (idx, body_stmt) in c.body.iter().enumerate() {
+        let is_pure_stmt = match body_stmt {
+            Stmt::Pass(_) => true,
+            Stmt::Expr(e)
+                if idx == 0
+                    && matches!(e.value.as_ref(), Expr::Constant(k) if matches!(k.value, Constant::Str(_))) =>
+            {
+                true
+            }
+            Stmt::FunctionDef(f) => f.decorator_list.iter().all(is_pure_method_decorator),
+            Stmt::AsyncFunctionDef(f) => f.decorator_list.iter().all(is_pure_method_decorator),
+            Stmt::Assign(a) => {
+                a.targets.iter().all(|t| matches!(t, Expr::Name(_)))
+                    && is_pure_constant_expr(&a.value)
+            }
+            Stmt::AnnAssign(a) => {
+                matches!(a.target.as_ref(), Expr::Name(_))
+                    && a.value
+                        .as_deref()
+                        .map(is_pure_constant_expr)
+                        .unwrap_or(true)
+            }
+            Stmt::ClassDef(nested) => !has_class_import_side_effects(nested),
+            Stmt::If(_) => is_non_import_time_if_guard(body_stmt),
+            _ => false,
+        };
+        if !is_pure_stmt {
+            return true;
+        }
+    }
+    false
 }
 
 /// True for top-level `if` guards whose body NEVER executes when a module is imported:
@@ -1198,6 +1446,7 @@ fn fallback_parsed(
                 is_cache_reset_only: false,
                 in_fixture_scope_filtered: false,
                 enclosing_symbol: None,
+                aliases: BTreeMap::new(),
             });
         } else if let Some(rest) = trimmed.strip_prefix("from ") {
             if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
@@ -1230,6 +1479,7 @@ fn fallback_parsed(
                     is_cache_reset_only: false,
                     in_fixture_scope_filtered: false,
                     enclosing_symbol: None,
+                    aliases: BTreeMap::new(),
                 });
             }
         } else if let Some(rest) = trimmed.strip_prefix("def ")
@@ -1287,6 +1537,7 @@ fn fallback_parsed(
         defines_module_getattr: true,
         top_level_runtime_imports: Vec::new(),
         top_level_runtime_bound_names: BTreeSet::new(),
+        type_checking_imports: Vec::new(),
     }
 }
 
@@ -1295,6 +1546,7 @@ struct ExtractCtx<'a> {
     config: &'a PyrnConfig,
     is_conftest: bool,
     imports: Vec<ImportRef>,
+    type_checking_imports: Vec<ImportRef>,
     pytest_plugins: Vec<String>,
     fixtures: Vec<FixtureDef>,
     tests: Vec<TestNode>,
@@ -1306,6 +1558,7 @@ struct ExtractCtx<'a> {
     asset_path_refs: BTreeSet<String>,
     env_vars_read: BTreeSet<String>,
     module_markers: BTreeSet<String>,
+    module_usefixtures: Vec<String>,
     module_taint_reasons: BTreeSet<String>,
     uses_django_db_module: bool,
     uses_migration_executor: bool,
@@ -1331,6 +1584,10 @@ impl ExtractCtx<'_> {
                                 let mut marks = Vec::new();
                                 extract_markers_from_expr(&a.value, &mut marks);
                                 self.module_markers.extend(marks);
+                                extract_usefixtures_from_expr(
+                                    &a.value,
+                                    &mut self.module_usefixtures,
+                                );
                             }
                             _ => {}
                         }
@@ -1339,12 +1596,20 @@ impl ExtractCtx<'_> {
             }
             Stmt::AnnAssign(a) => {
                 if let Expr::Name(n) = a.target.as_ref()
-                    && n.id.as_str() == "pytestmark"
                     && let Some(val) = &a.value
                 {
-                    let mut marks = Vec::new();
-                    extract_markers_from_expr(val, &mut marks);
-                    self.module_markers.extend(marks);
+                    match n.id.as_str() {
+                        "pytest_plugins" => {
+                            collect_string_literals(val, &mut self.pytest_plugins);
+                        }
+                        "pytestmark" => {
+                            let mut marks = Vec::new();
+                            extract_markers_from_expr(val, &mut marks);
+                            self.module_markers.extend(marks);
+                            extract_usefixtures_from_expr(val, &mut self.module_usefixtures);
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -1366,11 +1631,13 @@ impl ExtractCtx<'_> {
                     is_cache_reset_only: false,
                     in_fixture_scope_filtered: false,
                     enclosing_symbol: None,
+                    aliases: BTreeMap::new(),
                 });
             }
             Stmt::ImportFrom(imp) => {
                 let module = imp.module.as_ref().map(|m| m.to_string());
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
+                let aliases = extract_import_from_aliases(&imp.names);
                 let is_wildcard = names.iter().any(|n| n == "*");
                 let level = imp.level.map(|i| i.to_usize()).unwrap_or(0);
                 self.check_import_signals(module.as_deref(), &names);
@@ -1384,6 +1651,7 @@ impl ExtractCtx<'_> {
                     is_cache_reset_only: false,
                     in_fixture_scope_filtered: false,
                     enclosing_symbol: None,
+                    aliases,
                 });
             }
             Stmt::FunctionDef(f) => {
@@ -1396,6 +1664,7 @@ impl ExtractCtx<'_> {
                     None,
                     false,
                     &[],
+                    &[],
                 );
             }
             Stmt::AsyncFunctionDef(f) => {
@@ -1407,6 +1676,7 @@ impl ExtractCtx<'_> {
                     stmt,
                     None,
                     false,
+                    &[],
                     &[],
                 );
             }
@@ -1421,8 +1691,10 @@ impl ExtractCtx<'_> {
 
     fn visit_class(&mut self, c: &ast::StmtClassDef) {
         let mut class_markers = Vec::new();
+        let mut class_usefixtures = Vec::new();
         for dec in &c.decorator_list {
             extract_markers_from_expr(dec, &mut class_markers);
+            extract_usefixtures_from_expr(dec, &mut class_usefixtures);
             self.visit_expr(dec, &mut Vec::new());
         }
 
@@ -1461,6 +1733,7 @@ impl ExtractCtx<'_> {
                         Some(c.name.as_str()),
                         is_unittest_subclass,
                         &class_markers,
+                        &class_usefixtures,
                     );
                 }
                 Stmt::AsyncFunctionDef(m) if is_test_class => {
@@ -1473,6 +1746,7 @@ impl ExtractCtx<'_> {
                         Some(c.name.as_str()),
                         is_unittest_subclass,
                         &class_markers,
+                        &class_usefixtures,
                     );
                 }
                 _ => {
@@ -1501,35 +1775,47 @@ impl ExtractCtx<'_> {
         class_name: Option<&str>,
         is_unittest_subclass: bool,
         inherited_markers: &[String],
+        inherited_usefixtures: &[String],
     ) {
         let mut markers: Vec<String> = inherited_markers.to_vec();
-        let mut fixture_meta: Option<(String, bool)> = None;
+        let mut usefixtures: Vec<String> = inherited_usefixtures.to_vec();
+        let mut fixture_meta: Option<(String, bool, Option<String>)> = None;
         let mut dec_taints = Vec::new();
 
         for dec in decorators {
             extract_markers_from_expr(dec, &mut markers);
+            extract_usefixtures_from_expr(dec, &mut usefixtures);
             if let Some(meta) = extract_fixture_decorator(dec) {
                 fixture_meta = Some(meta);
             }
             self.visit_expr(dec, &mut dec_taints);
         }
 
-        let params = extract_param_names(args);
+        let mut params = extract_param_names(args);
+        for uf in usefixtures {
+            if !params.contains(&uf) {
+                params.push(uf);
+            }
+        }
+        let fixture_registered_name = fixture_meta
+            .as_ref()
+            .and_then(|(_, _, explicit)| explicit.as_deref())
+            .unwrap_or(name.as_str());
         let is_cache_reset_only = self.is_conftest && is_cache_reset_fixture_body(body);
         let is_explicit_pure_guard = self.is_conftest
             && self
                 .config
                 .pure_autouse_guards
                 .iter()
-                .any(|g| g == name.as_str());
+                .any(|g| g == name.as_str() || g == fixture_registered_name);
         let is_db_conditional = self.is_conftest
-            && fixture_meta.as_ref().map(|(_, a)| *a).unwrap_or(false)
+            && fixture_meta.as_ref().map(|(_, a, _)| *a).unwrap_or(false)
             && (is_db_conditional_fixture_body(body) || is_explicit_pure_guard);
 
         let filter_conftest_local_imports = self.is_conftest
             && fixture_meta
                 .as_ref()
-                .map(|(_, autouse)| !autouse || is_db_conditional || is_cache_reset_only)
+                .map(|(_, autouse, _)| !autouse || is_db_conditional || is_cache_reset_only)
                 .unwrap_or(false);
 
         let enclosing_sym = class_name.unwrap_or(name.as_str());
@@ -1538,6 +1824,11 @@ impl ExtractCtx<'_> {
             .replace(enclosing_sym.to_owned());
         let mut fn_taints = dec_taints;
         let prev_import_len = self.imports.len();
+        let prev_explicit_refs: BTreeSet<String> = self
+            .explicit_module_refs
+            .iter()
+            .map(|(s, _)| s.clone())
+            .collect();
         for s in body {
             self.visit_stmt_deep(
                 s,
@@ -1552,16 +1843,32 @@ impl ExtractCtx<'_> {
 
         let mut local_import_targets = Vec::new();
         for imp in &self.imports[prev_import_len..] {
+            let dots = ".".repeat(imp.level);
             if let Some(ref m) = imp.module {
-                local_import_targets.push(m.clone());
+                let base = format!("{dots}{m}");
+                local_import_targets.push(base.clone());
+                for n in &imp.names {
+                    if n != "*" && !n.is_empty() {
+                        local_import_targets.push(format!("{base}.{n}"));
+                    }
+                }
             } else {
-                local_import_targets.extend(imp.names.iter().cloned());
+                for n in &imp.names {
+                    if n != "*" && !n.is_empty() {
+                        local_import_targets.push(format!("{dots}{n}"));
+                    }
+                }
+            }
+        }
+        for (sref, _) in &self.explicit_module_refs {
+            if !prev_explicit_refs.contains(sref) && !local_import_targets.contains(sref) {
+                local_import_targets.push(sref.clone());
             }
         }
 
-        if let Some((scope, autouse)) = fixture_meta {
+        if let Some((scope, autouse, explicit_name)) = fixture_meta {
             self.fixtures.push(FixtureDef {
-                name: name.to_string(),
+                name: explicit_name.unwrap_or_else(|| name.to_string()),
                 scope,
                 autouse,
                 params,
@@ -1573,13 +1880,9 @@ impl ExtractCtx<'_> {
         }
 
         let is_test_name = self.config.matches_test_function(name.as_str());
-        let is_in_test_file = self.config.matches_test_filename(&self.rel_path)
-            || self.config.testpaths.iter().any(|tp| {
-                self.rel_path
-                    .starts_with(&format!("{}/", tp.trim_end_matches('/')))
-            });
+        let is_in_test_file = self.config.matches_test_filename(&self.rel_path);
 
-        if is_test_name && (is_in_test_file || class_name.is_some()) {
+        if is_test_name && is_in_test_file {
             let nodeid = match class_name {
                 Some(cls) => format!("{}::{}::{}", self.rel_path, cls, name),
                 None => format!("{}::{}", self.rel_path, name),
@@ -1643,11 +1946,13 @@ impl ExtractCtx<'_> {
                     is_cache_reset_only,
                     in_fixture_scope_filtered,
                     enclosing_symbol: enclosing_symbol.map(ToOwned::to_owned),
+                    aliases: BTreeMap::new(),
                 });
             }
             Stmt::ImportFrom(imp) => {
                 let module = imp.module.as_ref().map(|m| m.to_string());
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
+                let aliases = extract_import_from_aliases(&imp.names);
                 let is_wildcard = names.iter().any(|n| n == "*");
                 let level = imp.level.map(|i| i.to_usize()).unwrap_or(0);
                 self.check_import_signals(module.as_deref(), &names);
@@ -1661,6 +1966,7 @@ impl ExtractCtx<'_> {
                     is_cache_reset_only,
                     in_fixture_scope_filtered,
                     enclosing_symbol: enclosing_symbol.map(ToOwned::to_owned),
+                    aliases,
                 });
             }
             Stmt::FunctionDef(f) => {
@@ -1818,7 +2124,9 @@ impl ExtractCtx<'_> {
                     i.test.as_ref(),
                     Expr::Attribute(a) if a.attr.as_str() == "TYPE_CHECKING"
                 );
-                if !is_type_checking {
+                if is_type_checking {
+                    collect_type_checking_imports(&i.body, &mut self.type_checking_imports);
+                } else {
                     for s in &i.body {
                         self.visit_stmt_deep(
                             s,
@@ -3142,12 +3450,121 @@ fn extract_markers_from_expr(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn extract_fixture_decorator(expr: &Expr) -> Option<(String, bool)> {
+fn extract_import_from_aliases(aliases: &[ast::Alias]) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for a in aliases {
+        let orig = a.name.to_string();
+        if orig == "*" {
+            continue;
+        }
+        let bound = a
+            .asname
+            .as_ref()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| orig.clone());
+        if bound != orig {
+            let entry = map.entry(orig).or_default();
+            if !entry.contains(&bound) {
+                entry.push(bound);
+            }
+        }
+    }
+    map
+}
+
+fn collect_type_checking_imports(stmts: &[Stmt], out: &mut Vec<ImportRef>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Import(imp) => {
+                let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
+                out.push(ImportRef {
+                    module: None,
+                    names,
+                    level: 0,
+                    is_local: false,
+                    is_whole_module: true,
+                    is_wildcard: false,
+                    is_cache_reset_only: false,
+                    in_fixture_scope_filtered: false,
+                    enclosing_symbol: None,
+                    aliases: BTreeMap::new(),
+                });
+            }
+            Stmt::ImportFrom(imp) => {
+                let module = imp.module.as_ref().map(|m| m.to_string());
+                let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
+                let is_wildcard = names.iter().any(|n| n == "*");
+                let level = imp.level.map(|i| i.to_usize()).unwrap_or(0);
+                out.push(ImportRef {
+                    module,
+                    names,
+                    level,
+                    is_local: false,
+                    is_whole_module: false,
+                    is_wildcard,
+                    is_cache_reset_only: false,
+                    in_fixture_scope_filtered: false,
+                    enclosing_symbol: None,
+                    aliases: extract_import_from_aliases(&imp.names),
+                });
+            }
+            Stmt::If(i) => {
+                collect_type_checking_imports(&i.body, out);
+                collect_type_checking_imports(&i.orelse, out);
+            }
+            Stmt::Try(t) => {
+                collect_type_checking_imports(&t.body, out);
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    collect_type_checking_imports(&eh.body, out);
+                }
+                collect_type_checking_imports(&t.orelse, out);
+                collect_type_checking_imports(&t.finalbody, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_usefixtures_from_expr(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Call(c) => {
+            if let Some(name) = dotted_expr_name(&c.func)
+                && (name == "pytest.mark.usefixtures"
+                    || name == "mark.usefixtures"
+                    || name == "usefixtures")
+            {
+                for arg in &c.args {
+                    if let Expr::Constant(k) = arg
+                        && let Constant::Str(ref s) = k.value
+                        && !s.is_empty()
+                        && !out.contains(s)
+                    {
+                        out.push(s.clone());
+                    }
+                }
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                extract_usefixtures_from_expr(e, out);
+            }
+        }
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                extract_usefixtures_from_expr(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_fixture_decorator(expr: &Expr) -> Option<(String, bool, Option<String>)> {
     match expr {
         Expr::Attribute(_) | Expr::Name(_) => {
             let name = dotted_expr_name(expr)?;
             if name == "pytest.fixture" || name == "fixture" {
-                return Some(("function".to_string(), false));
+                return Some(("function".to_string(), false, None));
             }
             None
         }
@@ -3158,6 +3575,7 @@ fn extract_fixture_decorator(expr: &Expr) -> Option<(String, bool)> {
             }
             let mut scope = "function".to_string();
             let mut autouse = false;
+            let mut explicit_name = None;
             for kw in &c.keywords {
                 if let Some(ref arg) = kw.arg {
                     if arg.as_str() == "scope" {
@@ -3166,15 +3584,22 @@ fn extract_fixture_decorator(expr: &Expr) -> Option<(String, bool)> {
                         {
                             scope = s.clone();
                         }
-                    } else if arg.as_str() == "autouse"
+                    } else if arg.as_str() == "autouse" {
+                        if let Expr::Constant(val) = &kw.value
+                            && let Constant::Bool(b) = val.value
+                        {
+                            autouse = b;
+                        }
+                    } else if arg.as_str() == "name"
                         && let Expr::Constant(val) = &kw.value
-                        && let Constant::Bool(b) = val.value
+                        && let Constant::Str(ref s) = val.value
+                        && !s.is_empty()
                     {
-                        autouse = b;
+                        explicit_name = Some(s.clone());
                     }
                 }
             }
-            Some((scope, autouse))
+            Some((scope, autouse, explicit_name))
         }
         _ => None,
     }
@@ -4200,6 +4625,7 @@ fn compute_pure_static_surface(suite: &[Stmt], config: &PyrnConfig) -> PureStati
                     is_cache_reset_only: false,
                     in_fixture_scope_filtered: false,
                     enclosing_symbol: None,
+                    aliases: BTreeMap::new(),
                 });
             }
             Stmt::ImportFrom(imp) => {
@@ -4282,6 +4708,7 @@ fn compute_pure_static_surface(suite: &[Stmt], config: &PyrnConfig) -> PureStati
                     is_cache_reset_only: false,
                     in_fixture_scope_filtered: false,
                     enclosing_symbol: None,
+                    aliases: BTreeMap::new(),
                 });
             }
             Stmt::If(if_stmt) => {
