@@ -298,8 +298,18 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
     write_bytes("templates/index.html", b"<h1>hi</h1>\n");
     write_bytes("myapp/data/rules.json", b"{}\n");
     write_bytes("tests/fixtures/img.png", b"\x89PNG\r\n");
+    write_bytes("tests/fixtures/case(1).json", b"{\"v\": 1}\n");
+    write_bytes("tests/fixtures/input.tmp", b"tmp-v1\n");
     write_bytes("src/native/lib.so", b"\x7fELFnative-v1");
     write_bytes("tests/test_a.py", b"def test_a(): pass\n");
+    write_bytes(
+        "tests/test_punct.py",
+        b"def test_punct():\n    assert open('tests/fixtures/case(1).json').read()\n",
+    );
+    write_bytes(
+        "tests/test_tmp_fixture.py",
+        b"def test_tmp_fix():\n    assert open('tests/fixtures/input.tmp').read()\n",
+    );
     write_bytes(
         "tests/test_native.py",
         b"import ctypes\ndef test_native():\n    assert ctypes.CDLL('src/native/lib.so')\n",
@@ -324,8 +334,12 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
         "templates/index.html",
         "myapp/data/rules.json",
         "tests/fixtures/img.png",
+        "tests/fixtures/case(1).json",
+        "tests/fixtures/input.tmp",
         "src/native/lib.so",
         "tests/test_a.py",
+        "tests/test_punct.py",
+        "tests/test_tmp_fixture.py",
         "tests/test_native.py",
         "tests/test_big.py",
         "tests/fixtures/big_expected.json",
@@ -355,6 +369,58 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
         .into_iter()
         .map(|r| (r.nodeid.clone(), r))
         .collect();
+
+    // Mutate `tests/fixtures/case(1).json` -> explicit IO path with punctuation links TIA + CAS!
+    write_bytes("tests/fixtures/case(1).json", b"{\"v\": 2}\n");
+    let tree_punct = InMemoryTree::load_from_fs(root).expect("load_from_fs after case(1) edit");
+    let plan_punct = plan_python_tests(Some(&tree), &tree_punct, None, &PlanOptions::default());
+    assert_eq!(
+        plan_punct.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_punct.selected_files,
+        vec!["tests/test_punct.py".to_owned()],
+        "editing tests/fixtures/case(1).json must select tests/test_punct.py"
+    );
+    let g_punct = DependencyGraph::build(&tree_punct, None, GraphConfig::default());
+    let k_punct: BTreeMap<String, _> = g_punct
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_punct.py::test_punct"].cache_key,
+        k_punct["tests/test_punct.py::test_punct"].cache_key,
+        "editing tests/fixtures/case(1).json must invalidate test_punct CAS key"
+    );
+    write_bytes("tests/fixtures/case(1).json", b"{\"v\": 1}\n");
+
+    // Mutate `tests/fixtures/input.tmp` -> non-ignored `.tmp` fixture invalidates TIA + CAS!
+    write_bytes("tests/fixtures/input.tmp", b"tmp-v2\n");
+    let tree_tmp = InMemoryTree::load_from_fs(root).expect("load_from_fs after .tmp edit");
+    let plan_tmp = plan_python_tests(Some(&tree), &tree_tmp, None, &PlanOptions::default());
+    assert_eq!(
+        plan_tmp.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_tmp.selected_files,
+        vec!["tests/test_tmp_fixture.py".to_owned()],
+        "editing non-ignored tests/fixtures/input.tmp must select tests/test_tmp_fixture.py"
+    );
+    let g_tmp = DependencyGraph::build(&tree_tmp, None, GraphConfig::default());
+    let k_tmp: BTreeMap<String, _> = g_tmp
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_tmp_fixture.py::test_tmp_fix"].cache_key,
+        k_tmp["tests/test_tmp_fixture.py::test_tmp_fix"].cache_key,
+        "editing tests/fixtures/input.tmp must invalidate test_tmp_fix CAS key"
+    );
+    write_bytes("tests/fixtures/input.tmp", b"tmp-v1\n");
 
     // Mutate `src/native/lib.so` on disk -> fs-tree diff + TIA + CAS MUST catch `test_native.py`!
     write_bytes("src/native/lib.so", b"\x7fELFnative-v2");
