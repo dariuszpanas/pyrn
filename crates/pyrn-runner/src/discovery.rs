@@ -1874,26 +1874,17 @@ pub fn discover_test_files_with_options(
     )
 }
 
-pub(crate) fn discover_test_files_with_options_and_env(
-    project_root: &Path,
-    targets: &[String],
-    exclude_markers: Option<&str>,
-    config: &PyrnConfig,
-    options: &DiscoveryOptions<'_>,
-    env_addopts: Option<&str>,
-) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
-    let root_canon = clean_canonical_path(
-        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
-    );
-    let resolved = resolve_targets(&root_canon, targets)?;
-    let effective =
-        resolve_effective_discovery_config_with_env(&root_canon, config, options, env_addopts);
+pub(crate) fn collect_matching_test_paths(
+    root_canon: &Path,
+    resolved: &ResolvedTargets,
+    effective: &EffectiveDiscoveryConfig,
+) -> BTreeMap<String, PathBuf> {
     let cfg = &effective.config;
     let doctest_modules = effective.doctest_modules;
-    let gitignore = GitIgnoreMatcher::for_repo(&root_canon);
+    let gitignore = GitIgnoreMatcher::for_repo(root_canon);
 
     let mut seen = BTreeMap::<String, PathBuf>::new();
-    let effective_targets = resolve_effective_discovery_targets(&root_canon, &resolved, &effective);
+    let effective_targets = resolve_effective_discovery_targets(root_canon, resolved, effective);
 
     for raw in &effective_targets {
         let p = PathBuf::from(raw);
@@ -1904,7 +1895,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
         };
         if full.is_file() {
             let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
-            let rel = to_rel_posix(&root_canon, &canon);
+            let rel = to_rel_posix(root_canon, &canon);
             if canon.extension().and_then(|e| e.to_str()) == Some("py") && !cfg.is_ignored(&rel) {
                 seen.insert(rel, canon);
             }
@@ -1912,7 +1903,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
         }
         if full.is_dir() {
             let full = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
-            let dir_rel = to_rel_posix(&root_canon, &full);
+            let dir_rel = to_rel_posix(root_canon, &full);
             if !dir_rel.is_empty()
                 && (cfg.is_ignored(&dir_rel)
                     || gitignore
@@ -1924,12 +1915,12 @@ pub(crate) fn discover_test_files_with_options_and_env(
             for entry in WalkDir::new(&full)
                 .into_iter()
                 .filter_entry(|e| {
-                    if should_skip_walk_dir(&root_canon, e) {
+                    if should_skip_walk_dir(root_canon, e) {
                         return false;
                     }
                     let name = e.file_name().to_str().unwrap_or("");
                     if e.depth() > 0 && e.file_type().is_dir() {
-                        let rel = to_rel_posix(&root_canon, e.path());
+                        let rel = to_rel_posix(root_canon, e.path());
                         if cfg.is_ignored(&rel)
                             || cfg.is_norecursedir(name, Some(&rel))
                             || gitignore
@@ -1944,7 +1935,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                 .flatten()
             {
                 if entry.file_type().is_file() {
-                    let rel = to_rel_posix(&root_canon, entry.path());
+                    let rel = to_rel_posix(root_canon, entry.path());
                     let matches_file = cfg.matches_test_filename(&rel)
                         || (doctest_modules && rel.ends_with(".py"));
                     if matches_file
@@ -1960,6 +1951,25 @@ pub(crate) fn discover_test_files_with_options_and_env(
             }
         }
     }
+    seen
+}
+
+pub(crate) fn discover_test_files_with_options_and_env(
+    project_root: &Path,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    env_addopts: Option<&str>,
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let resolved = resolve_targets(&root_canon, targets)?;
+    let effective =
+        resolve_effective_discovery_config_with_env(&root_canon, config, options, env_addopts);
+    let cfg = &effective.config;
+    let seen = collect_matching_test_paths(&root_canon, &resolved, &effective);
 
     let expr_forces_serial =
         exclude_markers.is_some_and(|expr| expr_requires_serial_marker(expr, &cfg.serial_markers));

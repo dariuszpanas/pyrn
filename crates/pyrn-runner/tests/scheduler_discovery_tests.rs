@@ -1997,3 +1997,102 @@ async fn doctest_modules_discovers_and_executes_conftest_doctests_uncached_and_c
         2
     );
 }
+
+#[tokio::test]
+async fn cached_unified_run_respects_gitignore_directory_exclusions_and_allows_explicit_targets() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tempfile::tempdir().expect("cache_dir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("tests/ignored_dir")).unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "tests/test_ignored_fail.py\ntests/ignored_dir/\ntests/test_explicit_ignored.py\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_tracked.py"),
+        "def test_tracked():\n    assert True\n",
+    )
+    .unwrap();
+    // These gitignored files fail if executed; directory discovery must skip them in both
+    // uncached and `--cache` runs.
+    fs::write(
+        root.join("tests/test_ignored_fail.py"),
+        "def test_should_not_run():\n    assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/ignored_dir/test_bad.py"),
+        "def test_dir_should_not_run():\n    assert False\n",
+    )
+    .unwrap();
+    // Explicit gitignored file target must still execute when requested directly.
+    fs::write(
+        root.join("tests/test_explicit_ignored.py"),
+        "def test_explicit_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    let cold_cfg = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        ..RunConfig::default()
+    };
+    let cold_rep = execute_cold_run(&cold_cfg)
+        .await
+        .expect("uncached gitignore run");
+    assert_eq!(cold_rep.exit_code, 0, "{cold_rep:?}");
+    assert_eq!(cold_rep.passed, 1, "{cold_rep:?}");
+    assert_eq!(cold_rep.failed, 0);
+
+    let cached_dir_opts = UnifiedRunOptions {
+        run: cold_cfg.clone(),
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run1 = execute_unified_run(&cached_dir_opts)
+        .await
+        .expect("cached gitignore dir run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report);
+    assert_eq!(
+        run1.report.passed, 1,
+        "cached directory discovery must skip gitignored tests consistently with uncached runs: {:?}",
+        run1.report
+    );
+    assert_eq!(run1.report.failed, 0);
+
+    let run2 = execute_unified_run(&cached_dir_opts)
+        .await
+        .expect("cached gitignore dir run 2");
+    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report);
+    assert_eq!(run2.report.tests_cached, 1, "{:?}", run2.report);
+    assert_eq!(run2.report.passed, 0);
+
+    let explicit_opts = UnifiedRunOptions {
+        run: RunConfig {
+            targets: vec!["tests/test_explicit_ignored.py".to_owned()],
+            ..cold_cfg
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let explicit_rep = execute_unified_run(&explicit_opts)
+        .await
+        .expect("cached explicit gitignored target run");
+    assert_eq!(
+        explicit_rep.report.exit_code, 0,
+        "{:?}",
+        explicit_rep.report
+    );
+    assert_eq!(
+        explicit_rep.report.passed, 1,
+        "explicitly requested gitignored test file must still execute under --cache: {:?}",
+        explicit_rep.report
+    );
+    assert_eq!(explicit_rep.report.failed, 0);
+}
