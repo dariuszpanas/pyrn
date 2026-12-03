@@ -14,9 +14,10 @@ use crate::discovery::{
 };
 use crate::isolation::{
     CacheLayout, CoverageReportKind, WorkerSandbox, clean_canonical_path, generate_auth_token,
-    generate_coverage_reports, has_non_empty_cov_filters, invalidate_stale_pycache,
-    merge_coverage_shards_with_options, prepare_pycache_prefix, resolve_cov_config,
-    short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
+    generate_coverage_reports, has_non_empty_cov_filters, invalidate_pycache_for_rel_paths,
+    invalidate_stale_pycache, merge_coverage_shards_with_options, prepare_pycache_prefix,
+    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
+    validate_cov_report_specs,
 };
 use crate::progress::LiveProgress;
 use crate::protocol::{
@@ -1270,6 +1271,18 @@ pub async fn execute_on_pool(
 ) -> Result<(RunReport, Vec<LiveWorker>)> {
     let workers_requested = workers.len();
     let total_units = queue.remaining();
+    if !changed_paths.is_empty() {
+        let mut prefixes = BTreeSet::new();
+        for w in &workers {
+            if let Some(ref p) = w.sandbox.pycache_prefix {
+                prefixes.insert(p.clone());
+            }
+        }
+        for prefix in prefixes {
+            let _ =
+                invalidate_pycache_for_rel_paths(&prefix, &spawn_spec.project_root, changed_paths);
+        }
+    }
     let shared_queue = Arc::new(Mutex::new(queue));
     let shared_results = Arc::new(Mutex::new(Vec::<TestRecord>::new()));
     let shared_collected = Arc::new(Mutex::new(Vec::<String>::new()));

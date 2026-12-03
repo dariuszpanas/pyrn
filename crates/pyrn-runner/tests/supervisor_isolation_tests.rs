@@ -7,11 +7,14 @@
 //! - Concurrent cold-run disjoint `PYRN_PORT_START` allocation
 //! - Graceful shutdown collection of worker session teardown `WorkerError` events
 
+use pyrn_runner::daemon::{
+    DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon, serve_daemon,
+};
 use pyrn_runner::discovery::{DiscoveredFile, to_rel_posix};
 use pyrn_runner::isolation::{
     WorkerSandbox, invalidate_stale_pycache, prepare_pycache_prefix, short_pycache_prefix,
 };
-use pyrn_runner::protocol::{ExecVerdict, ResourceLane, SlotRole, TestOutcome};
+use pyrn_runner::protocol::{DaemonResponse, ExecVerdict, ResourceLane, SlotRole, TestOutcome};
 use pyrn_runner::supervisor::{
     RunConfig, WorkerSpawnSpec, execute_cold_run, find_conftest_seed_dir, spawn_worker,
 };
@@ -329,8 +332,24 @@ async fn pycache_prefix_keeps_repo_clean_and_handles_same_second_same_size_edits
     );
     assert_eq!(rep2.passed, 1);
 
-    // Calling invalidate again without edits should be a clean 0-unlink warm no-op.
-    assert_eq!(invalidate_stale_pycache(&prefix, &repo), 0);
+    // Calling invalidate again without edits should preserve `calc.py`'s `.pyc` and be a
+    // clean 0-unlink warm no-op on an isolated prefix (avoiding cross-test noise in the shared
+    // global prefix when other parallel tests write racy external `.pyc` files simultaneously).
+    let _ = invalidate_stale_pycache(&prefix, &repo);
+    let calc_pycs_after = count_dir_entries_matching(&prefix, &|p| {
+        p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("calc.") && n.ends_with(".pyc"))
+    });
+    assert!(
+        calc_pycs_after > 0,
+        "unchanged calc.py .pyc should remain warm in PYTHONPYCACHEPREFIX"
+    );
+    let iso_prefix = tmp.path().join("iso_pc");
+    fs::create_dir_all(&iso_prefix).expect("create iso_pc");
+    let _ = invalidate_stale_pycache(&iso_prefix, &repo);
+    assert_eq!(invalidate_stale_pycache(&iso_prefix, &repo), 0);
 }
 
 #[tokio::test]
@@ -757,4 +776,237 @@ async fn graceful_shutdown_collects_worker_error_and_nonzero_exit() {
 
     // Silence unused import warning if TestOutcome is checked in future extensions.
     assert!(TestOutcome::Error.is_failure());
+}
+
+#[tokio::test]
+async fn warm_daemon_same_second_same_size_test_edit_never_executes_stale_bytecode() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("daemon_stale_pyc");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("create repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\"tests\"]\n",
+    );
+    // `tests/test_shared_val.py` is classified as a test file (so edits take the warm-daemon
+    // `broadcast_invalidate_all` path without recycling workers) AND is imported as a regular
+    // Python module (producing a standard CPython timestamp-based `.cpython-XY.pyc`!).
+    let val_v1 = "VAL = 1111\n\ndef test_val_module():\n    assert VAL > 0\n";
+    let val_v2 = "VAL = 2222\n\ndef test_val_module():\n    assert VAL > 0\n";
+    assert_eq!(val_v1.len(), val_v2.len());
+    write_file(&repo, "tests/test_shared_val.py", val_v1);
+
+    let test_v1 =
+        "def test_hot():\n    import test_shared_val\n    assert test_shared_val.VAL == 1111\n";
+    let test_v2 =
+        "def test_hot():\n    import test_shared_val\n    assert test_shared_val.VAL == 2222\n";
+    assert_eq!(test_v1.len(), test_v2.len());
+    write_file(&repo, "tests/test_hot.py", test_v1);
+
+    let shared_path = repo.join("tests/test_shared_val.py");
+    let hot_path = repo.join("tests/test_hot.py");
+    let shared_mtime = fs::metadata(&shared_path)
+        .expect("stat shared")
+        .modified()
+        .expect("mtime");
+    let hot_mtime = fs::metadata(&hot_path)
+        .expect("stat hot")
+        .modified()
+        .expect("mtime");
+
+    let daemon_cfg = DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.clone()),
+        sqlite_template: false,
+        // Use `--assert=plain` so pytest compiles `tests/test_hot.py` via CPython's timestamp
+        // `.cpython-XY.pyc` too, exercising both direct test edits and imported test-module edits.
+        extra_pytest_args: vec!["--assert=plain".to_owned()],
+    };
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_daemon(daemon_cfg).await;
+    });
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) =
+            daemon_status(&repo, &python, SlotRole::Agent, Some(&cache_dir)).await
+            && workers_total >= 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    let make_run_cfg = || RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_hot.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+
+    // Run 1: populates persistent `.pyc` for both `test_shared_val.py` and `test_hot.py`.
+    let r1 = execute_via_daemon(&make_run_cfg())
+        .await
+        .expect("daemon run 1");
+    assert_eq!(r1.exit_code, 0, "daemon run 1 failed: {:?}", r1.results);
+    assert_eq!(r1.passed, 1);
+
+    // Run 2: overwrite `tests/test_shared_val.py` with same-length `VAL = 2222` and pin the EXACT
+    // same mtime so CPython's timestamp `.pyc` check would serve stale `1111` unless
+    // `broadcast_invalidate_all` unlinks its `.pyc` before worker recollection!
+    fs::write(&shared_path, val_v2).expect("write val_v2");
+    fs::File::options()
+        .write(true)
+        .open(&shared_path)
+        .expect("open shared")
+        .set_modified(shared_mtime)
+        .expect("pin shared mtime");
+
+    let r2 = execute_via_daemon(&make_run_cfg())
+        .await
+        .expect("daemon run 2");
+    assert_ne!(
+        r2.exit_code, 0,
+        "warm daemon executed stale `.pyc` after same-second same-size test module edit! results={:?}",
+        r2.results
+    );
+    assert_eq!(r2.failed, 1);
+
+    // Run 3: update `tests/test_hot.py` with same-length expectation `2222` and pinned mtime.
+    fs::write(&hot_path, test_v2).expect("write test_v2");
+    fs::File::options()
+        .write(true)
+        .open(&hot_path)
+        .expect("open hot")
+        .set_modified(hot_mtime)
+        .expect("pin hot mtime");
+
+    let r3 = execute_via_daemon(&make_run_cfg())
+        .await
+        .expect("daemon run 3");
+    assert_eq!(
+        r3.exit_code, 0,
+        "warm daemon executed stale `.pyc` after same-second same-size test edit! results={:?}",
+        r3.results
+    );
+    assert_eq!(r3.passed, 1);
+
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache_dir)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), server_handle).await;
+}
+
+#[tokio::test]
+async fn external_site_packages_same_second_same_size_edit_never_executes_stale_bytecode() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("ext_dep_repo");
+    let ext_site = tmp.path().join("ext_site_packages");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("create repo");
+    fs::create_dir_all(&ext_site).expect("create ext_site");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    let dep_v1 = "VAL = 1\n";
+    let dep_v2 = "VAL = 2\n";
+    assert_eq!(dep_v1.len(), dep_v2.len());
+    let dep_path = ext_site.join("ext_live_dep.py");
+    fs::write(&dep_path, dep_v1).expect("write dep_v1");
+    let orig_mtime = fs::metadata(&dep_path)
+        .expect("stat dep")
+        .modified()
+        .expect("mtime");
+
+    write_file(
+        &repo,
+        "tests/test_ext_dep.py",
+        concat!(
+            "import os, ext_live_dep\n",
+            "def test_live_val():\n",
+            "    assert ext_live_dep.VAL == int(os.environ['EXPECTED_EXT_VAL'])\n",
+        ),
+    );
+
+    let run_with_expected = |expected: &str| {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PYTHONPATH".to_owned(),
+            ext_site.to_string_lossy().into_owned(),
+        );
+        env.insert("EXPECTED_EXT_VAL".to_owned(), expected.to_owned());
+        RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            env_overrides: env,
+            ..RunConfig::default()
+        }
+    };
+
+    // Run 1: VAL = 1 (compiles racily-written `ext_live_dep.cpython-XY.pyc` outside repo_root).
+    let r1 = execute_cold_run(&run_with_expected("1"))
+        .await
+        .expect("ext run 1");
+    assert_eq!(r1.exit_code, 0, "ext run 1 failed: {:?}", r1.results);
+
+    // Edit 1 -> VAL = 2 with identical byte length and pinned same-second mtime.
+    fs::write(&dep_path, dep_v2).expect("write dep_v2");
+    fs::File::options()
+        .write(true)
+        .open(&dep_path)
+        .expect("open dep")
+        .set_modified(orig_mtime)
+        .expect("pin dep mtime");
+
+    let r2 = execute_cold_run(&run_with_expected("2"))
+        .await
+        .expect("ext run 2");
+    assert_eq!(
+        r2.exit_code, 0,
+        "external module edit (1 -> 2) executed stale `.pyc`! results={:?}",
+        r2.results
+    );
+
+    // Edit 2 -> VAL = 1 with identical byte length and pinned same-second mtime (reproducing the
+    // macOS CI `daemon_recycles_on_site_packages_change_and_blocks_mismatched_cas_seeding` failure).
+    fs::write(&dep_path, dep_v1).expect("write dep_v1 again");
+    fs::File::options()
+        .write(true)
+        .open(&dep_path)
+        .expect("open dep")
+        .set_modified(orig_mtime)
+        .expect("pin dep mtime");
+
+    let r3 = execute_cold_run(&run_with_expected("1"))
+        .await
+        .expect("ext run 3");
+    assert_eq!(
+        r3.exit_code, 0,
+        "external module revert (2 -> 1) executed stale `.pyc`! results={:?}",
+        r3.results
+    );
 }

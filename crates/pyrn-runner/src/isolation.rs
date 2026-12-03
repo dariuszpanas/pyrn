@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -279,9 +280,234 @@ fn is_pycache_scan_ignored_dir(name: &str) -> bool {
         .any(|&d| d.eq_ignore_ascii_case(name))
 }
 
+/// Inspect a `.pyc` file's 16-byte PEP 552 header and return `true` if the `.pyc` is
+/// racily-written (timestamp-based `.pyc` compiled within `<= 2` seconds of its recorded source
+/// `mtime`, or unreadable/truncated), meaning a same-second, same-size source overwrite could
+/// silently execute stale bytecode.
+fn is_pyc_racily_written(pyc_path: &Path, pyc_mtime_secs: u64) -> bool {
+    let read_target = to_long_fs_path(pyc_path);
+    let Ok(mut file) = fs::File::open(&read_target) else {
+        return true;
+    };
+    let mut hdr = [0u8; 16];
+    if file.read_exact(&mut hdr).is_err() {
+        return true;
+    }
+    let bitfield = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if (bitfield & 1) != 0 {
+        // PEP 552 hash-based `.pyc` (e.g. pytest's checked-hash assertion-rewritten `.pyc`):
+        // checked hash (`bitfield & 2 != 0`) validates source bytes directly; unchecked hash
+        // (`bitfield & 2 == 0`) never checks mtime or content, so treat as stale-prone.
+        return (bitfield & 2) == 0;
+    }
+    if pyc_mtime_secs == 0 {
+        return true;
+    }
+    let src_mtime_u32 = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let pyc_mtime_u32 = (pyc_mtime_secs & 0xFFFF_FFFF) as u32;
+    let delta = pyc_mtime_u32.wrapping_sub(src_mtime_u32);
+    // Racy when compiled within <= 3 seconds of the source file's truncated integer-second mtime
+    // (also guarding small backward clock/filesystem skew within 3 seconds).
+    delta <= 3 || delta >= u32::MAX - 3
+}
+
+/// Prune racily-written non-repository `.pyc` files (e.g. `site-packages`, editable installs,
+/// `PYTHONPATH` modules) inside `pycache_prefix` while skipping repository mirror subtrees
+/// already tracked by the exact BLAKE3 manifest.
+///
+/// Verified non-racy `.pyc` files (compiled > 2 s after their source's `mtime`, such as stdlib
+/// and steady-state `site-packages`) are recorded in `.pyrn-manifests/ext_safe_v1.json` so
+/// subsequent warm runs skip header reads in O(files) stat-only time.
+fn prune_racy_external_pycs(pycache_prefix: &Path, skip_mirror_roots: &[PathBuf]) -> usize {
+    let manifest_dir = pycache_prefix.join(".pyrn-manifests");
+    let safe_path = manifest_dir.join("ext_safe_v1.json");
+    let prev_safe: BTreeMap<String, (u64, u32)> = fs::read_to_string(&safe_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let mut next_safe: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut unlinked = 0usize;
+
+    let walker = WalkDir::new(pycache_prefix).follow_links(false).into_iter();
+    for entry in walker.filter_entry(|e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        let p = e.path();
+        if e.file_type().is_dir() {
+            if e.depth() == 1
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n == ".pyrn-manifests")
+            {
+                return false;
+            }
+            if skip_mirror_roots.iter().any(|root| p == root.as_path()) {
+                return false;
+            }
+        }
+        true
+    }) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc"))
+        {
+            continue;
+        }
+        let Ok(rel_p) = path.strip_prefix(pycache_prefix) else {
+            continue;
+        };
+        let rel = rel_p.to_string_lossy().replace('\\', "/");
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let stamp = file_mtime_parts(&meta);
+        if prev_safe.get(&rel) == Some(&stamp) {
+            next_safe.insert(rel, stamp);
+            continue;
+        }
+        if is_pyc_racily_written(path, stamp.0) {
+            let rm_target = to_long_fs_path(path);
+            if fs::remove_file(&rm_target).is_ok() {
+                unlinked += 1;
+            }
+        } else {
+            next_safe.insert(rel, stamp);
+        }
+    }
+
+    if next_safe != prev_safe && fs::create_dir_all(&manifest_dir).is_ok() {
+        let mut rnd = [0u8; 4];
+        let _ = getrandom::fill(&mut rnd);
+        let tmp = manifest_dir.join(format!(
+            "ext_safe_v1.tmp.{}.{:02x}{:02x}{:02x}{:02x}",
+            std::process::id(),
+            rnd[0],
+            rnd[1],
+            rnd[2],
+            rnd[3]
+        ));
+        if let Ok(json) = serde_json::to_string(&next_safe)
+            && fs::write(&tmp, json).is_ok()
+            && fs::rename(&tmp, &safe_path).is_err()
+        {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    unlinked
+}
+
+/// Remove cached `.pyc` (and `*-pytest-*.pyc`) entries inside `pycache_prefix` for the given
+/// repository-relative `.py` paths, and drop their cached manifest entries so warm daemon
+/// invalidation never re-imports stale bytecode after same-second, same-size edits.
+pub fn invalidate_pycache_for_rel_paths(
+    pycache_prefix: &Path,
+    project_root: &Path,
+    rel_paths: &[String],
+) -> usize {
+    if rel_paths.is_empty() {
+        return 0;
+    }
+    let raw_root = if project_root.is_absolute() {
+        clean_canonical_path(project_root.to_path_buf())
+    } else {
+        clean_canonical_path(
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(project_root),
+        )
+    };
+    let canon_root =
+        clean_canonical_path(fs::canonicalize(&raw_root).unwrap_or_else(|_| raw_root.clone()));
+    let raw_differs = raw_root != canon_root;
+
+    let mut unlinked = 0usize;
+    let mut normalized_rels: Vec<String> = Vec::with_capacity(rel_paths.len());
+    for raw_rel in rel_paths {
+        let norm = raw_rel.trim().replace('\\', "/");
+        if norm.is_empty() {
+            continue;
+        }
+        let rel_native = Path::new(&norm);
+        unlinked += unlink_pyc_for_source(pycache_prefix, &canon_root.join(rel_native));
+        if raw_differs {
+            unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(rel_native));
+        }
+        normalized_rels.push(norm);
+    }
+
+    // Evict invalidated paths from the repo manifest so the next cold scan re-hashes them.
+    let proj_fp = blake3::hash(canon_root.to_string_lossy().as_bytes()).to_hex();
+    let manifest_dir = pycache_prefix.join(".pyrn-manifests");
+    let manifest_path = manifest_dir.join(format!("{}.json", &proj_fp.as_str()[..16]));
+    if let Ok(raw) = fs::read_to_string(&manifest_path)
+        && let Ok(mut manifest) = serde_json::from_str::<BTreeMap<String, PyFileStamp>>(&raw)
+    {
+        let mut modified = false;
+        for norm in &normalized_rels {
+            if manifest.remove(norm).is_some() {
+                modified = true;
+            }
+        }
+        if modified && let Ok(json) = serde_json::to_string(&manifest) {
+            let mut rnd = [0u8; 4];
+            let _ = getrandom::fill(&mut rnd);
+            let tmp = manifest_dir.join(format!(
+                "{}.inv.{}.{:02x}{:02x}{:02x}{:02x}",
+                &proj_fp.as_str()[..16],
+                std::process::id(),
+                rnd[0],
+                rnd[1],
+                rnd[2],
+                rnd[3]
+            ));
+            if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &manifest_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    unlinked
+}
+
+/// Remove mirrored `.pyc` subtrees inside `pycache_prefix` corresponding to external directories
+/// (such as `site-packages` directories after a warm daemon detects a runtime environment change).
+pub fn invalidate_pycache_for_dirs(pycache_prefix: &Path, external_dirs: &[PathBuf]) -> usize {
+    let mut removed_dirs = 0usize;
+    for dir in external_dirs {
+        let raw = clean_canonical_path(dir.clone());
+        let canon = clean_canonical_path(fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone()));
+        for candidate in [Some(&canon), (raw != canon).then_some(&raw)]
+            .into_iter()
+            .flatten()
+        {
+            let mirrored = strip_root_for_pycache_mirror(candidate);
+            if mirrored.as_os_str().is_empty() {
+                continue;
+            }
+            let target = to_long_fs_path(&pycache_prefix.join(mirrored));
+            if target.exists() && fs::remove_dir_all(&target).is_ok() {
+                removed_dirs += 1;
+            }
+        }
+    }
+    removed_dirs
+}
+
 /// Proactively invalidate cached `.pyc` (and `*-pytest-*.pyc`) entries inside `pycache_prefix`
 /// for any `.py` file under `project_root` whose content changed since the previous run or whose
-/// `mtime` fell inside CPython's 1-second timestamp-truncation racy window.
+/// `mtime` fell inside CPython's 1-second timestamp-truncation racy window, and prune any
+/// racily-written external `.pyc` files (e.g. `site-packages`, editable installs, `PYTHONPATH`).
 ///
 /// This prevents CPython from executing stale bytecode after same-second, same-size source edits
 /// while keeping unchanged files warm via an O(files) stat fast path.
@@ -431,6 +657,13 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
             let _ = fs::remove_file(&tmp);
         }
     }
+
+    let mut project_mirror_roots =
+        vec![pycache_prefix.join(strip_root_for_pycache_mirror(&canon_root))];
+    if raw_differs {
+        project_mirror_roots.push(pycache_prefix.join(strip_root_for_pycache_mirror(&raw_root)));
+    }
+    unlinked += prune_racy_external_pycs(pycache_prefix, &project_mirror_roots);
 
     unlinked
 }
