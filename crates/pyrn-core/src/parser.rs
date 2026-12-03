@@ -149,6 +149,11 @@ pub struct ParsedPyFile {
     /// keeping `RepoAssetLiteral`/`RepoAssetDirPrefix` edges transitively expanded.
     #[serde(default)]
     pub uses_dynamic_file_exec: bool,
+    /// True when the file invokes a dynamic module loader (`import_module`, `__import__`,
+    /// `import_string`, `from_object`, `spec_from_file_location`, etc.) with a non-literal or
+    /// unresolvable target expression.
+    #[serde(default)]
+    pub uses_unresolvable_dynamic_import: bool,
     pub module_taint_reasons: Vec<String>,
     /// True when this module's top-level collection surface (as a pytest test module) is provably
     /// static and side-effect-free (fail-closed for empty-collection caching).
@@ -495,6 +500,7 @@ pub fn parse_python_file(
         uses_django_tasks: false,
         uses_source_introspection: false,
         uses_dynamic_file_exec: false,
+        uses_unresolvable_dynamic_import: false,
     };
 
     for stmt in &suite {
@@ -574,6 +580,7 @@ pub fn parse_python_file(
         uses_django_tasks: ctx.uses_django_tasks,
         uses_source_introspection: ctx.uses_source_introspection,
         uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
+        uses_unresolvable_dynamic_import: ctx.uses_unresolvable_dynamic_import,
         module_taint_reasons: mod_taints,
         has_pure_static_collection_surface: pure_surface.has_pure_static_collection_surface,
         has_pure_static_import_surface: pure_surface.has_pure_static_import_surface,
@@ -1966,6 +1973,7 @@ fn fallback_parsed(
         uses_django_tasks: source.contains("django.tasks") || source.contains("task_backends"),
         uses_source_introspection: true,
         uses_dynamic_file_exec: true,
+        uses_unresolvable_dynamic_import: true,
         module_taint_reasons: vec!["parse_fallback".to_string()],
         has_pure_static_collection_surface: false,
         has_pure_static_import_surface: false,
@@ -2005,6 +2013,7 @@ struct ExtractCtx<'a> {
     uses_django_tasks: bool,
     uses_source_introspection: bool,
     uses_dynamic_file_exec: bool,
+    uses_unresolvable_dynamic_import: bool,
 }
 
 impl ExtractCtx<'_> {
@@ -2758,6 +2767,7 @@ impl ExtractCtx<'_> {
                     &self.current_enclosing_symbol,
                     &mut self.explicit_module_refs,
                     &mut self.pkgutil_package_refs,
+                    &mut self.uses_unresolvable_dynamic_import,
                 );
 
                 extract_io_call_asset_paths(&callee, call, &mut self.asset_path_refs);
@@ -3785,6 +3795,7 @@ fn extract_explicit_module_call(
     enclosing_symbol: &Option<String>,
     explicit_out: &mut BTreeSet<(String, Option<String>)>,
     pkgutil_out: &mut BTreeSet<String>,
+    uses_unresolvable_dynamic_import: &mut bool,
 ) -> bool {
     // 1. `pkgutil.iter_modules(pkg.__path__)` / `pkgutil.walk_packages(pkg.__path__, prefix="pkg.")`
     if callee == "iter_modules"
@@ -3792,6 +3803,7 @@ fn extract_explicit_module_call(
         || callee == "walk_packages"
         || callee.ends_with(".walk_packages")
     {
+        let mut extracted_any = false;
         let path_expr = call.args.first().or_else(|| {
             call.keywords
                 .iter()
@@ -3803,13 +3815,32 @@ fn extract_explicit_module_call(
             && let Some(pkg) = dotted_expr_name(&attr.value)
         {
             pkgutil_out.insert(pkg);
+            extracted_any = true;
         }
         if let Some(pref) = find_call_str_arg(call, 1, &["prefix"]) {
             let trimmed = pref.trim().trim_end_matches('.');
             if !trimmed.is_empty() && trimmed.split('.').all(is_valid_py_ident) {
                 pkgutil_out.insert(trimmed.to_string());
+                extracted_any = true;
             }
         }
+        if !extracted_any {
+            *uses_unresolvable_dynamic_import = true;
+        }
+        return false;
+    }
+
+    // 1b. File-loader / runpy dynamic module loaders whose target is not statically resolved.
+    if callee == "spec_from_file_location"
+        || callee.ends_with(".spec_from_file_location")
+        || callee == "SourceFileLoader"
+        || callee.ends_with(".SourceFileLoader")
+        || callee == "run_module"
+        || callee.ends_with(".run_module")
+        || callee == "run_path"
+        || callee.ends_with(".run_path")
+    {
+        *uses_unresolvable_dynamic_import = true;
         return false;
     }
 
@@ -3818,12 +3849,17 @@ fn extract_explicit_module_call(
         if let Some(raw_name) = find_call_str_arg(call, 0, &["name"]) {
             let trimmed = raw_name.trim();
             if trimmed.starts_with('.') {
+                let has_package_arg = call.args.len() >= 2
+                    || call
+                        .keywords
+                        .iter()
+                        .any(|kw| kw.arg.as_deref() == Some("package"));
                 if let Some(pkg) = find_call_str_arg(call, 1, &["package"]) {
                     if let Some(resolved) = resolve_importlib_relative(trimmed, pkg.trim()) {
                         explicit_out.insert((resolved, enclosing_symbol.clone()));
                         return true;
                     }
-                } else {
+                } else if !has_package_arg {
                     let level = trimmed.bytes().take_while(|&b| b == b'.').count();
                     let rest = &trimmed[level..];
                     if rest.is_empty() || rest.split('.').all(is_valid_py_ident) {
@@ -3836,6 +3872,7 @@ fn extract_explicit_module_call(
                 return true;
             }
         }
+        *uses_unresolvable_dynamic_import = true;
         return false;
     }
 
@@ -3848,21 +3885,24 @@ fn extract_explicit_module_call(
                 return true;
             }
         }
+        *uses_unresolvable_dynamic_import = true;
         return false;
     }
 
     // 4. `unittest.mock.patch`, `monkeypatch.setattr`, `werkzeug.utils.import_string`,
     //    Flask `app.config.from_object`
-    let (kw_names, require_dot): (&[&str], bool) =
+    let (kw_names, require_dot, mark_unresolvable_kind): (&[&str], bool, u8) =
         if callee == "patch" || callee.ends_with(".patch") {
-            (&["target"], false)
+            (&["target"], false, 0)
         } else if callee.ends_with(".setattr") {
             // 2-arg form `monkeypatch.setattr("pkg.mod.attr", val)` always has a dotted target string
-            (&["target"], true)
+            (&["target"], true, 0)
         } else if callee == "import_string" || callee.ends_with(".import_string") {
-            (&["import_name"], false)
+            (&["import_name"], false, 1)
         } else if callee == "from_object" || callee.ends_with(".from_object") {
-            (&["obj"], false)
+            // `from_object(MyConfigClass)` passes an already-imported object (`Name`/`Attribute`),
+            // whereas dynamic string expressions (e.g. `from_object(f"pkg.{env}")`) are unresolvable.
+            (&["obj"], false, 2)
         } else {
             return false;
         };
@@ -3874,6 +3914,20 @@ fn extract_explicit_module_call(
         {
             explicit_out.insert((trimmed.to_string(), enclosing_symbol.clone()));
             return true;
+        }
+    } else if mark_unresolvable_kind == 1 {
+        *uses_unresolvable_dynamic_import = true;
+    } else if mark_unresolvable_kind == 2 {
+        let arg_expr = call.args.first().or_else(|| {
+            call.keywords
+                .iter()
+                .find(|kw| kw.arg.as_deref() == Some("obj"))
+                .map(|kw| &kw.value)
+        });
+        if let Some(expr) = arg_expr
+            && !matches!(expr, Expr::Name(_) | Expr::Attribute(_))
+        {
+            *uses_unresolvable_dynamic_import = true;
         }
     }
     false

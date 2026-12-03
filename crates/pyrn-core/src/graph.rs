@@ -1681,6 +1681,30 @@ impl DependencyGraph {
             // import or open them. Scan all remaining files' static imports, string/explicit
             // module refs, `pytest_plugins`, asset path refs, dynamic traces, and dir watchers.
             if matches!(changed_syms, ChangedSymbols::Deleted) {
+                let fname = changed.rsplit('/').next().unwrap_or(changed);
+                let catchall_python_files = self
+                    .config
+                    .project
+                    .python_files
+                    .iter()
+                    .any(|pat| pat == "*.py" || pat == "*");
+                let in_testpaths = self.config.project.testpaths.is_empty()
+                    || self.config.project.testpaths.iter().any(|tp| {
+                        let p = tp.trim_end_matches('/');
+                        p.is_empty()
+                            || p == "."
+                            || changed == p
+                            || changed.starts_with(&format!("{p}/"))
+                    });
+                let is_deleted_test_file = in_testpaths
+                    && !catchall_python_files
+                    && !is_conftest_path(changed)
+                    && fname != "__init__.py"
+                    && !self.config.project.is_ignored(changed)
+                    && !self.config.project.has_norecursedir_ancestor(changed)
+                    && self.config.project.matches_test_filename(changed);
+                let is_deleted_py = changed.ends_with(".py") || changed.ends_with(".pyi");
+
                 let referencers = self.find_deleted_file_referencers(changed);
                 let mut del_matched_any = false;
                 if !referencers.is_empty() {
@@ -1715,19 +1739,52 @@ impl DependencyGraph {
                     impacted_map.entry(tf).or_default().insert(reason);
                 }
                 if !del_matched_any {
-                    // Deleting an unreferenced Python file (e.g. an unimported test file, unused
-                    // helper, or renamed-away module whose callers were updated) or safe doc file
-                    // cleanly has 0 test impact and MUST NOT trigger `FullVerified` or CAS wipe.
-                    let is_safe_deleted = changed.ends_with(".py")
-                        || changed.ends_with(".pyi")
+                    // Only exempt unreferenced deleted TEST files (when all remaining Python
+                    // files parsed cleanly) and known unreferenced safe doc files.
+                    // Unmapped deleted non-test Python modules remain fail-closed under
+                    // `unknown_path_policy=full` (matching modified unmapped modules) so
+                    // dynamically loaded modules (e.g. `import_module(f"plugin_{1}")`) are
+                    // never silently skipped.
+                    let is_safe_deleted = (is_deleted_test_file
+                        && self.timings.py_parse_fallbacks == 0)
                         || is_known_unreferenced_safe_file(changed);
-                    if !is_safe_deleted
-                        && self.config.unknown_path_policy == UnknownPathPolicy::Full
-                    {
-                        effective_tier = ConfidenceTier::FullVerified;
-                        full_fallback_reasons.push(format!(
-                            "unmapped deleted file under fail-closed unknown_path_policy=full: {changed}"
-                        ));
+                    if !is_safe_deleted {
+                        if self.config.unknown_path_policy == UnknownPathPolicy::Full {
+                            effective_tier = ConfidenceTier::FullVerified;
+                            full_fallback_reasons.push(format!(
+                                "unmapped deleted file under fail-closed unknown_path_policy=full: {changed}"
+                            ));
+                        } else if is_deleted_py {
+                            // Even under `MappedOnly`, conservatively select tests reachable
+                            // from files performing unresolvable dynamic imports.
+                            let mut seen_dyn: BTreeSet<String> = BTreeSet::new();
+                            let mut q_dyn: VecDeque<String> = VecDeque::new();
+                            for (importer, parsed) in &self.py_files {
+                                if (parsed.uses_unresolvable_dynamic_import
+                                    || parsed.uses_dynamic_file_exec
+                                    || parsed.parse_fallback)
+                                    && seen_dyn.insert(importer.clone())
+                                {
+                                    q_dyn.push_back(importer.clone());
+                                }
+                            }
+                            while let Some(curr_ref) = q_dyn.pop_front() {
+                                if self.tests_by_file.contains_key(&curr_ref) {
+                                    impacted_map.entry(curr_ref.clone()).or_default().insert(
+                                        format!("deleted_dynamic_import_suspect:{changed}"),
+                                    );
+                                }
+                                if let Some(deps) = self.reverse_deps.get(&curr_ref) {
+                                    for d in deps {
+                                        if !self.is_non_transitive_asset_edge(d, &curr_ref)
+                                            && seen_dyn.insert(d.clone())
+                                        {
+                                            q_dyn.push_back(d.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 continue;

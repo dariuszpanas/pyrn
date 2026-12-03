@@ -615,16 +615,16 @@ fn deleted_unimported_test_and_renames_avoid_full_fallback_while_imported_deleti
     );
     assert!(plan_legacy.selected_files.is_empty());
 
-    // 2. Delete unused helper `tests/unused_helper.py` -> 0 tests, StrictImpacted.
+    // 2. Delete unreferenced non-test helper `tests/unused_helper.py` -> fails closed (`FullVerified`)
+    //    under `unknown_path_policy=full` so dynamically loaded non-test modules are never missed.
     let mut cand_del_unused = base.clone();
     cand_del_unused.remove("tests/unused_helper.py");
     let plan_unused =
         plan_python_tests(Some(&base), &cand_del_unused, None, &PlanOptions::default());
     assert_eq!(
         plan_unused.impact.effective_tier,
-        ConfidenceTier::StrictImpacted
+        ConfidenceTier::FullVerified
     );
-    assert!(plan_unused.selected_files.is_empty());
 
     // 3. Delete IMPORTED `tests/test_shared.py` -> MUST select `tests/test_consumer.py` (under BOTH full & mapped_only!).
     let mut cand_del_shared = base.clone();
@@ -2564,4 +2564,170 @@ def other():
         "with future annotations, editing unused flag annotation should stay pruned: {:?}",
         plan_def.selected_files
     );
+}
+
+#[test]
+fn deleting_unimported_source_module_fails_closed_and_selects_dynamic_importers() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"dyn-del\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("plugin_1.py", b"VALUE = 1\n".to_vec());
+    base.insert(
+        "src/cli.py",
+        b"import importlib\ndef load(name):\n    return importlib.import_module(name)\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_dyn.py",
+        b"import importlib\ndef test_load():\n    mod = importlib.import_module(f'plugin_{1}')\n    assert mod.VALUE == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_plain.py",
+        b"def test_ok(): assert True\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unused.py",
+        b"def test_unused(): assert True\n".to_vec(),
+    );
+
+    // 1. Deleting `plugin_1.py` when `tests/test_dyn.py` calls `import_module(f"plugin_{1}")`
+    //    MUST fail closed (`FullVerified`) under `unknown_path_policy=full` and include `tests/test_dyn.py`.
+    let mut cand = base.clone();
+    cand.remove("plugin_1.py");
+    let plan = plan_python_tests(Some(&base), &cand, None, &PlanOptions::default());
+    assert_eq!(
+        plan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "deleting unmapped non-test source module plugin_1.py must fail closed under policy=full"
+    );
+    assert!(
+        plan.selected_files
+            .contains(&"tests/test_dyn.py".to_owned()),
+        "deleting dynamically imported plugin_1.py must select tests/test_dyn.py, got {:?}",
+        plan.selected_files
+    );
+
+    // 2. Even under `unknown_path_policy=mapped_only`, deleting non-test `plugin_1.py` still
+    //    selects tests performing unresolvable dynamic imports (`tests/test_dyn.py`).
+    let mut base_mo = base.clone();
+    base_mo.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    let mut cand_mo = base_mo.clone();
+    cand_mo.remove("plugin_1.py");
+    let plan_mo = plan_python_tests(Some(&base_mo), &cand_mo, None, &PlanOptions::default());
+    assert_eq!(
+        plan_mo.selected_files,
+        vec!["tests/test_dyn.py".to_owned()],
+        "mapped_only must still select dynamic-import test on deleted non-test module"
+    );
+
+    // 3. Deleting an unimported TEST file (`tests/test_unused.py`) in the same repo (even though
+    //    `src/cli.py` and `tests/test_dyn.py` call `importlib.import_module`) stays 0-impact!
+    let mut cand_del_test = base.clone();
+    cand_del_test.remove("tests/test_unused.py");
+    let plan_del_test =
+        plan_python_tests(Some(&base), &cand_del_test, None, &PlanOptions::default());
+    assert_eq!(
+        plan_del_test.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "deleting unimported test file must not trigger FullVerified: {:?}",
+        plan_del_test.impact.full_fallback_reasons
+    );
+    assert!(
+        plan_del_test.selected_files.is_empty(),
+        "deleting unimported test file must select 0 tests, got {:?}",
+        plan_del_test.selected_files
+    );
+
+    // 4. Deleting an unreferenced non-test source module in a repo WITHOUT visible `importlib`
+    //    calls still fails closed (`FullVerified`) under `unknown_path_policy=full`.
+    let mut plain_base = InMemoryTree::default();
+    plain_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"orphan-del\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    plain_base.insert("orphan.py", b"X = 1\n".to_vec());
+    plain_base.insert(
+        "tests/test_plain.py",
+        b"def test_ok(): assert True\n".to_vec(),
+    );
+    let mut plain_cand = plain_base.clone();
+    plain_cand.remove("orphan.py");
+    let plan_orphan = plan_python_tests(
+        Some(&plain_base),
+        &plain_cand,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_orphan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "deleting unreferenced non-test source module must fail closed under policy=full"
+    );
+    assert_eq!(
+        plan_orphan.selected_files,
+        vec!["tests/test_plain.py".to_owned()]
+    );
+}
+
+#[test]
+fn setup_cfg_section_rename_case_change_triggers_global_invalidation() {
+    let mut base = InMemoryTree::default();
+    base.insert("pytest.ini", b"[pytest]\ntestpaths = tests\n".to_vec());
+    base.insert(
+        "setup.cfg",
+        b"[options]\nzip_safe = False\n[flake8]\nmax-line-length = 100\n".to_vec(),
+    );
+    base.insert("tests/test_a.py", b"def test_a(): assert True\n".to_vec());
+
+    // 1. Renaming `[options]` -> `[OPTIONS]` changes the case-sensitive ConfigParser section name
+    //    and MUST trigger global invalidation (`FullVerified`)!
+    let mut edit_case = base.clone();
+    edit_case.insert(
+        "setup.cfg",
+        b"[OPTIONS]\nzip_safe = False\n[flake8]\nmax-line-length = 100\n".to_vec(),
+    );
+    let plan_case = plan_python_tests(Some(&base), &edit_case, None, &PlanOptions::default());
+    assert_eq!(
+        plan_case.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "case-only section header rename [options] -> [OPTIONS] must trigger FullVerified"
+    );
+    assert_eq!(plan_case.selected_files, vec!["tests/test_a.py".to_owned()]);
+
+    // 2. Uppercase `[FLAKE8]` is NOT matched as lowercase `[flake8]` and fails closed (`FullVerified`).
+    let mut edit_upper_linter = base.clone();
+    edit_upper_linter.insert(
+        "setup.cfg",
+        b"[options]\nzip_safe = False\n[FLAKE8]\nmax-line-length = 120\n".to_vec(),
+    );
+    let plan_upper = plan_python_tests(
+        Some(&base),
+        &edit_upper_linter,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        plan_upper.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "uppercase [FLAKE8] must not be treated as lowercase linter section [flake8]"
+    );
+
+    // 3. Editing exact lowercase `[flake8]` still stays 0-impact.
+    let mut edit_flake = base.clone();
+    edit_flake.insert(
+        "setup.cfg",
+        b"[options]\nzip_safe = False\n[flake8]\nmax-line-length = 120\n".to_vec(),
+    );
+    let plan_flake = plan_python_tests(Some(&base), &edit_flake, None, &PlanOptions::default());
+    assert_eq!(
+        plan_flake.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(plan_flake.selected_files.is_empty());
 }
