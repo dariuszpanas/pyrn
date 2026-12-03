@@ -1304,9 +1304,6 @@ async fn in_repo_venv_site_packages_same_second_same_size_edit_never_executes_st
         }
     };
 
-    let r1 = execute_cold_run(&run_with("1111")).await.expect("run 1");
-    assert_eq!(r1.exit_code, 0, "run 1 failed: {:?}", r1.results);
-
     // Deterministically verify (in an isolated prefix immune to parallel test runs) that
     // `invalidate_stale_pycache` prunes racily-written `.pyc` files under both in-repo `.venv/`
     // and nested `site-packages/` while keeping manifest-tracked repo `.pyc` files warm.
@@ -1392,6 +1389,9 @@ async fn in_repo_venv_site_packages_same_second_same_size_edit_never_executes_st
         1,
         "manifest-tracked repo .pyc should remain warm"
     );
+
+    let r1 = execute_cold_run(&run_with("1111")).await.expect("run 1");
+    assert_eq!(r1.exit_code, 0, "run 1 failed: {:?}", r1.results);
 
     // Overwrite both in-repo virtualenv modules with same-size content and pinned mtime (1111 -> 2222).
     for (path, mtime) in [(&venv_dep, venv_mtime), (&custom_dep, custom_mtime)] {
