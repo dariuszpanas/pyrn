@@ -22,7 +22,18 @@ use pyrn_runner::{
 };
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn init_git_repo(root: &Path) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["init", "-q"])
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init failed in {}", root.display());
+}
 
 fn drain_lane(q: &mut AffinityWorkQueue, lane: ResourceLane) -> Vec<WorkUnit> {
     let mut out = Vec::new();
@@ -885,7 +896,8 @@ fn discovery_respects_gitignore_and_info_exclude_consistently_with_in_memory_tre
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
 
-    // Initialize a minimal git metadata directory (matches `InMemoryTree::load_from_fs` require_git).
+    // Initialize a real git repository so `GitIgnoreMatcher` and `InMemoryTree` both see git state.
+    init_git_repo(root);
     fs::create_dir_all(root.join(".git/info")).unwrap();
     fs::write(root.join(".git/info/exclude"), "tests/excluded_by_info/\n").unwrap();
     fs::write(
@@ -1054,7 +1066,7 @@ fn daemon_fingerprint_tracks_gitignored_runtime_modules_while_discovery_excludes
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
 
-    fs::create_dir_all(root.join(".git/info")).unwrap();
+    init_git_repo(root);
     fs::write(
         root.join(".gitignore"),
         "src/generated/\ntests/ignored_scratch/\n",
@@ -2005,7 +2017,7 @@ async fn cached_unified_run_respects_gitignore_directory_exclusions_and_allows_e
     let cache_dir = tempfile::tempdir().expect("cache_dir");
     let root = dir.path();
 
-    fs::create_dir_all(root.join(".git")).unwrap();
+    init_git_repo(root);
     fs::create_dir_all(root.join("tests/ignored_dir")).unwrap();
     fs::write(
         root.join(".gitignore"),
@@ -2095,4 +2107,137 @@ async fn cached_unified_run_respects_gitignore_directory_exclusions_and_allows_e
         explicit_rep.report
     );
     assert_eq!(explicit_rep.report.failed, 0);
+}
+
+#[tokio::test]
+async fn gitignore_edit_cannot_suppress_git_tracked_tests_in_uncached_or_cached_runs() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tempfile::tempdir().expect("cache_dir");
+    let root = dir.path();
+
+    init_git_repo(root);
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/test_guard.py"),
+        "def test_security_guard():\n    assert True\n",
+    )
+    .unwrap();
+
+    let add_status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["add", "tests/test_guard.py"])
+        .status()
+        .expect("git add");
+    assert!(add_status.success(), "git add failed");
+    let commit_status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=Test Runner",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "commit tracked guard test",
+        ])
+        .status()
+        .expect("git commit");
+    assert!(commit_status.success(), "git commit failed");
+
+    // Simulate an untrusted PR adding both `tests/` and the tracked guard test to `.gitignore`
+    // without removing it from Git, alongside an untracked generated test that must stay ignored.
+    fs::write(
+        root.join(".gitignore"),
+        "tests/\ntests/test_guard.py\ntests/test_untracked_gen.py\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_untracked_gen.py"),
+        "def test_untracked_should_not_run():\n    assert False\n",
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::default();
+    let discovered = discover_test_files(root, &[], None, &cfg).expect("discover");
+    assert_eq!(
+        discovered
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tests/test_guard.py"],
+        "tracked test must stay discoverable while untracked gitignored test stays excluded"
+    );
+
+    let cold_cfg = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py,
+        workers: Some(1),
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        ..RunConfig::default()
+    };
+    let cold_pass = execute_cold_run(&cold_cfg)
+        .await
+        .expect("uncached tracked guard run");
+    assert_eq!(cold_pass.exit_code, 0, "{cold_pass:?}");
+    assert_eq!(cold_pass.passed, 1, "{cold_pass:?}");
+    assert_eq!(cold_pass.failed, 0);
+
+    let cached_opts = UnifiedRunOptions {
+        run: cold_cfg.clone(),
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let cached_pass = execute_unified_run(&cached_opts)
+        .await
+        .expect("cached tracked guard run");
+    assert_eq!(cached_pass.report.exit_code, 0, "{:?}", cached_pass.report);
+    assert_eq!(cached_pass.report.passed, 1, "{:?}", cached_pass.report);
+    assert_eq!(cached_pass.report.failed, 0);
+
+    // If the tracked guard fails, a `.gitignore` edit must NEVER silence the failure in either
+    // uncached or `--cache` runs.
+    fs::write(
+        root.join("tests/test_guard.py"),
+        "def test_security_guard():\n    assert False\n",
+    )
+    .unwrap();
+    let cold_fail = execute_cold_run(&cold_cfg)
+        .await
+        .expect("uncached tracked guard fail");
+    assert_eq!(cold_fail.exit_code, 1, "{cold_fail:?}");
+    assert_eq!(cold_fail.failed, 1);
+
+    let cached_fail = execute_unified_run(&cached_opts)
+        .await
+        .expect("cached tracked guard fail");
+    assert_eq!(cached_fail.report.exit_code, 1, "{:?}", cached_fail.report);
+    assert_eq!(cached_fail.report.failed, 1);
+
+    // Fail-closed check: a broken `.git` directory where `git ls-files` cannot verify tracked
+    // files must disable `.gitignore` suppression rather than hiding tests.
+    let broken = tempfile::tempdir().expect("broken git tempdir");
+    fs::create_dir_all(broken.path().join(".git")).unwrap();
+    fs::create_dir_all(broken.path().join("tests")).unwrap();
+    fs::write(broken.path().join(".gitignore"), "tests/\n").unwrap();
+    fs::write(
+        broken.path().join("tests/test_fail_closed.py"),
+        "def test_fc():\n    assert True\n",
+    )
+    .unwrap();
+    let broken_disc =
+        discover_test_files(broken.path(), &[], None, &cfg).expect("broken git discover");
+    assert_eq!(
+        broken_disc
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tests/test_fail_closed.py"],
+        "unverifiable git index must fail closed and not suppress tests via .gitignore"
+    );
 }

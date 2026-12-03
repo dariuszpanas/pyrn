@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::normalize_rel_path;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
@@ -1714,8 +1714,61 @@ fn gitignore_glob_match(pattern: &str, text: &str) -> bool {
     rec(&pat, &txt, 0, 0, cols, &mut memo)
 }
 
+fn tracked_lookup_key(rel: &str) -> String {
+    let norm = normalize_rel_path(rel);
+    #[cfg(windows)]
+    {
+        norm.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
+}
+
+fn load_git_tracked_paths(git_root: &Path) -> Option<(HashSet<String>, HashSet<String>)> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(git_root)
+        .args(["ls-files", "--cached", "-z"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut tracked_files = HashSet::new();
+    let mut tracked_dirs = HashSet::new();
+    for raw in output.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(raw);
+        let key = tracked_lookup_key(&s);
+        if key.is_empty() {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while let Some(slash_offset) = key[search_from..].find('/') {
+            let dir_end = search_from + slash_offset;
+            tracked_dirs.insert(key[..dir_end].to_owned());
+            search_from = dir_end + 1;
+        }
+        tracked_files.insert(key);
+    }
+    Some((tracked_files, tracked_dirs))
+}
+
 struct GitIgnoreMatcher {
     git_root: PathBuf,
+    tracked_files: HashSet<String>,
+    tracked_dirs: HashSet<String>,
     exclude_rules: Vec<GitIgnoreRule>,
     dir_rules: RefCell<HashMap<String, Vec<GitIgnoreRule>>>,
 }
@@ -1723,6 +1776,9 @@ struct GitIgnoreMatcher {
 impl GitIgnoreMatcher {
     fn for_repo(root_canon: &Path) -> Option<Self> {
         let (git_root, git_dir, common_dir) = find_git_root_and_dirs(root_canon)?;
+        // Fail closed: if tracked Git index state cannot be loaded, disable `.gitignore`
+        // suppression so untrusted `.gitignore` edits can never hide tracked tests.
+        let (tracked_files, tracked_dirs) = load_git_tracked_paths(&git_root)?;
         let mut exclude_rules = Vec::new();
         if let Some(ref common) = common_dir
             && common != &git_dir
@@ -1735,6 +1791,8 @@ impl GitIgnoreMatcher {
         }
         Some(Self {
             git_root,
+            tracked_files,
+            tracked_dirs,
             exclude_rules,
             dir_rules: RefCell::new(HashMap::new()),
         })
@@ -1806,6 +1864,16 @@ impl GitIgnoreMatcher {
         };
         let rel = normalize_rel_path(&rel_os.to_string_lossy());
         if rel.is_empty() {
+            return false;
+        }
+        let key = tracked_lookup_key(&rel);
+        // Git never ignores tracked files or ancestor directories containing tracked files; keep
+        // them discoverable even if a candidate `.gitignore` edit matches them.
+        if is_dir {
+            if self.tracked_dirs.contains(&key) || self.tracked_files.contains(&key) {
+                return false;
+            }
+        } else if self.tracked_files.contains(&key) {
             return false;
         }
         // Check ancestor directories first (matching git's directory-pruning semantics).
