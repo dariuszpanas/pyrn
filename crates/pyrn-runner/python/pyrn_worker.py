@@ -1456,6 +1456,15 @@ class _WorkerPlugin:
         norm = os.path.normcase(os.path.normpath(str(collection_path)))
         if norm in allowed_files or norm in allowed_dirs:
             return None
+        # Only fall back to realpath when collection_path is outside the resolved root
+        # (e.g. an unresolved symlink like /var -> /private/var or a Windows 8.3 short path),
+        # preserving O(1) zero-syscall checks for normal in-root sibling files.
+        root_prefix = os.path.normcase(self._root_str)
+        if not norm.startswith(root_prefix):
+            with contextlib.suppress(OSError):
+                norm_real = os.path.normcase(os.path.normpath(os.path.realpath(str(collection_path))))
+                if norm_real in allowed_files or norm_real in allowed_dirs:
+                    return None
         return True
 
     def begin_item_reports(self) -> None:
@@ -2360,8 +2369,22 @@ def main() -> int:
     worker_id: str = cfg["worker_id"]
     lane: str = cfg["lane"]
     project_root = Path(cfg["project_root"]).resolve()
-    config_file: str | None = cfg.get("config_file")
-    conftest_seed_dir: str | None = cfg.get("conftest_seed_dir")
+    raw_config_file: str | None = cfg.get("config_file")
+    config_file: str | None = None
+    if raw_config_file:
+        try:
+            p_cfg = Path(raw_config_file)
+            config_file = str(p_cfg.resolve()) if p_cfg.exists() else raw_config_file
+        except OSError:
+            config_file = raw_config_file
+    raw_conftest_seed_dir: str | None = cfg.get("conftest_seed_dir")
+    conftest_seed_dir: str | None = None
+    if raw_conftest_seed_dir:
+        try:
+            p_seed = Path(raw_conftest_seed_dir)
+            conftest_seed_dir = str(p_seed.resolve()) if p_seed.exists() else raw_conftest_seed_dir
+        except OSError:
+            conftest_seed_dir = raw_conftest_seed_dir
     initial_markers: str | None = cfg.get("markers")
     sqlite_template_path: str = cfg.get("sqlite_template_path") or ""
     extra_pytest_args: list[str] = list(cfg.get("extra_pytest_args") or [])
@@ -2614,6 +2637,10 @@ def main() -> int:
                 module_safe_cache.clear()
                 runtest_hook_cache.clear()
                 cached_collection_hooks_key = None
+                session_exited = None
+                session.testsfailed = 0
+                session.shouldstop = False
+                session.shouldfail = False
                 if any(Path(p).name == "conftest.py" for p in inv_paths):
                     saved_session_fdefs.clear()
                 chan.send({"event": "invalidated", "worker_id": worker_id})
@@ -2649,7 +2676,11 @@ def main() -> int:
             with contextlib.suppress(OSError):
                 os.chdir(project_root)
 
-            if session_exited is not None:
+            if (
+                session_exited is not None
+                or getattr(session, "shouldstop", False)
+                or getattr(session, "shouldfail", False)
+            ):
                 chan.send(
                     {
                         "event": "unit_collected",
@@ -2992,6 +3023,7 @@ def main() -> int:
                         tracer.begin_test(item)
 
                     aborted_by_exit = False
+                    prev_testsfailed = getattr(session, "testsfailed", 0)
                     try:
                         if eligible:
                             res = _run_direct_fast_path(
@@ -3040,7 +3072,16 @@ def main() -> int:
                     if res["outcome"] in ("failed", "error"):
                         unit_failures += 1
                         worker_had_failures = True
-                        session.testsfailed = getattr(session, "testsfailed", 0) + 1
+                        # Full pytest protocol already increments session.testsfailed inside
+                        # Session.pytest_runtest_logreport; only bump it when pytest did not
+                        # (e.g. direct fast-path) so --maxfail counts each failure exactly once.
+                        if getattr(session, "testsfailed", 0) == prev_testsfailed:
+                            session.testsfailed = prev_testsfailed + 1
+                            cfg_maxfail = getattr(py_config.option, "maxfail", 0) or 0
+                            if cfg_maxfail and session.testsfailed >= cfg_maxfail:
+                                session.shouldstop = (
+                                    f"stopping after {session.testsfailed} failures"
+                                )
                         if unit_maxfail is not None and unit_failures >= unit_maxfail:
                             break
                     if (

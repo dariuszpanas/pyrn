@@ -1063,3 +1063,259 @@ async fn targeted_collection_filter_preserves_packages_nested_conftests_and_node
     assert_eq!(rep_one.passed, 1);
     assert_eq!(rep_one.results.len(), 1);
 }
+
+#[tokio::test]
+async fn addopts_maxfail_counts_each_failure_once_on_full_and_fast_path() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = \"--maxfail=3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_maxfail_count.py"),
+        r#"def test_fail_1():
+    assert False, "f1"
+
+def test_fail_2():
+    assert False, "f2"
+
+def test_fail_3():
+    assert False, "f3"
+
+def test_fail_4():
+    assert False, "f4"
+
+def test_fail_5():
+    assert False, "f5"
+"#,
+    )
+    .unwrap();
+
+    for fast_path in [false, true] {
+        let cache_dir = tempfile::tempdir().expect("cache dir");
+        let rep = execute_cold_run(&RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_maxfail_count.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            fast_path,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("addopts maxfail run");
+
+        assert_ne!(rep.exit_code, 0);
+        assert_eq!(
+            rep.failed, 3,
+            "fast_path={fast_path}: addopts --maxfail=3 must stop after exactly 3 failures, not double-count: {:?}",
+            rep.results
+        );
+        assert_eq!(
+            rep.results.len(),
+            3,
+            "fast_path={fast_path}: tests 4 and 5 must not execute after 3 failures: {:?}",
+            rep.results
+        );
+    }
+}
+
+#[tokio::test]
+async fn aliased_project_root_preserves_session_fixture_and_package_collect() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let real_repo = tmp.path().join("real_package_repo_directory");
+    let alias_repo = tmp.path().join("alias_repo");
+    fs::create_dir_all(real_repo.join("tests/nested")).unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_repo, &alias_repo).expect("create symlink");
+    #[cfg(windows)]
+    {
+        let st = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &alias_repo.to_string_lossy(),
+                &real_repo.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("create junction");
+        assert!(st.success(), "mklink /J failed");
+    }
+
+    let log_path = tmp.path().join("aliased_sess.log");
+    let log_repr = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+    fs::write(real_repo.join("tests/__init__.py"), "").unwrap();
+    fs::write(
+        real_repo.join("tests/conftest.py"),
+        format!(
+            r#"from pathlib import Path
+import pytest
+
+LOG = Path({log_repr})
+
+@pytest.fixture(scope="session")
+def shared_pkg_sess():
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write("setup\n")
+    yield "pkg-ok"
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write("teardown\n")
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        real_repo.join("tests/nested/conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef nested_val():\n    return 7\n",
+    )
+    .unwrap();
+    fs::write(
+        real_repo.join("tests/test_p1.py"),
+        "def test_p1(shared_pkg_sess):\n    assert shared_pkg_sess == 'pkg-ok'\n",
+    )
+    .unwrap();
+    fs::write(
+        real_repo.join("tests/test_p2.py"),
+        "def test_p2(shared_pkg_sess):\n    assert shared_pkg_sess == 'pkg-ok'\n",
+    )
+    .unwrap();
+    fs::write(
+        real_repo.join("tests/nested/test_n.py"),
+        "def test_n(shared_pkg_sess, nested_val):\n    assert shared_pkg_sess == 'pkg-ok' and nested_val == 7\n",
+    )
+    .unwrap();
+
+    // 1. End-to-end execute_cold_run through the unresolved alias_repo path.
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: alias_repo.clone(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/test_p1.py".to_owned(),
+            "tests/test_p2.py".to_owned(),
+            "tests/nested/test_n.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("aliased root run");
+    assert_eq!(
+        rep.exit_code, 0,
+        "aliased root run failed: results={:?}, collect_errors={:?}",
+        rep.results, rep.collection_errors
+    );
+    assert_eq!(rep.passed, 3);
+    let lines: Vec<String> = fs::read_to_string(&log_path)
+        .expect("aliased log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines.iter().filter(|l| l.as_str() == "setup").count(),
+        1,
+        "session fixture must setup once through aliased root: {lines:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l.as_str() == "teardown").count(),
+        1,
+        "session fixture must teardown once through aliased root: {lines:?}"
+    );
+
+    // 2. Direct multi-unit worker check passing unresolved alias_repo + alias_repo/tests seed dir.
+    let _ = fs::remove_file(&log_path);
+    let worker_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("python")
+        .join("pyrn_worker.py");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let cfg_json = serde_json::json!({
+        "host": "127.0.0.1",
+        "port": port,
+        "auth_token": "tok-alias",
+        "worker_id": "w0",
+        "lane": "hermetic",
+        "project_root": alias_repo.to_string_lossy(),
+        "conftest_seed_dir": alias_repo.join("tests").to_string_lossy(),
+    })
+    .to_string();
+
+    let mut child = Command::new(&python)
+        .arg(&worker_script)
+        .arg(&cfg_json)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker");
+    let (stream, _) = listener.accept().expect("accept worker");
+    let mut writer = stream.try_clone().expect("clone stream");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read hello");
+
+    for (uid, paths) in [
+        ("u1", vec!["tests/test_p1.py"]),
+        ("u2", vec!["tests/test_p2.py", "tests/nested/test_n.py"]),
+    ] {
+        let cmd = serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": uid,
+            "paths": paths,
+        });
+        writeln!(writer, "{cmd}").unwrap();
+        writer.flush().unwrap();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read event");
+            assert!(n > 0, "unexpected EOF on {uid}");
+            assert!(
+                !line.contains("\"event\":\"unit_collect_error\""),
+                "unexpected collect error on {uid}: {line}"
+            );
+            if line.contains("\"event\":\"unit_done\"") {
+                break;
+            }
+        }
+    }
+    writeln!(writer, "{{\"cmd\":\"shutdown\"}}").unwrap();
+    writer.flush().unwrap();
+    let st = child.wait().expect("wait worker");
+    assert!(st.success(), "worker exited non-zero: {st}");
+
+    let multi_lines: Vec<String> = fs::read_to_string(&log_path)
+        .expect("multi-unit log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        multi_lines.iter().filter(|l| l.as_str() == "setup").count(),
+        1,
+        "multi-unit aliased root must setup session fixture exactly once: {multi_lines:?}"
+    );
+    assert_eq!(
+        multi_lines
+            .iter()
+            .filter(|l| l.as_str() == "teardown")
+            .count(),
+        1,
+        "multi-unit aliased root must teardown session fixture exactly once: {multi_lines:?}"
+    );
+}
