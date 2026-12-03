@@ -403,14 +403,18 @@ impl DependencyGraph {
         let parsed_results: Vec<(String, String, Option<ParsedPyFile>)> = all_paths
             .par_iter()
             .filter_map(|rel| {
-                let bytes = tree.get(rel)?;
-                let raw_hash = blake3_domain_hex(DOMAIN_RAW_BLOB, bytes);
-                let parsed = if rel.ends_with(".py") {
-                    Some(parse_python_file(rel, bytes, &raw_hash, proj_ref))
+                if let Some(bytes) = tree.get(rel) {
+                    let raw_hash = blake3_domain_hex(DOMAIN_RAW_BLOB, bytes);
+                    let parsed = if rel.ends_with(".py") {
+                        Some(parse_python_file(rel, bytes, &raw_hash, proj_ref))
+                    } else {
+                        None
+                    };
+                    Some((rel.clone(), raw_hash, parsed))
                 } else {
-                    None
-                };
-                Some((rel.clone(), raw_hash, parsed))
+                    let raw_hash = tree.raw_blob_hash(rel)?;
+                    Some((rel.clone(), raw_hash, None))
+                }
             })
             .collect();
         let parse_and_hash_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
