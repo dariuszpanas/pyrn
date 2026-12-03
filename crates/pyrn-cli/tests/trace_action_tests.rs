@@ -290,6 +290,105 @@ fn cli_trace_granularity_validation_rejects_unknown_values() {
 }
 
 #[test]
+fn cli_trace_granularity_symbol_records_shared_helper_across_tests_in_same_file() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let out_dir = tempfile::tempdir().expect("temp out");
+    init_sample_git_repo(repo.path());
+    fs::write(
+        repo.path().join("tests/test_multi.py"),
+        "from mod_a import fn_a\nfrom mod_b import fn_b\n\n\
+         def test_first():\n    assert fn_a() == 'A'\n\n\
+         def test_second():\n    assert fn_a() == 'A'\n    assert fn_b() == 'B'\n",
+    )
+    .unwrap();
+
+    let trace_out = out_dir.path().join("trace_symbol.json");
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let out = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "-w",
+            "1",
+            "--trace-granularity",
+            "symbol",
+            "--trace-out",
+            trace_out.to_str().unwrap(),
+            "tests/test_multi.py",
+        ])
+        .output()
+        .expect("run pyrn with --trace-granularity symbol");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&trace_out).unwrap()).unwrap();
+    let tests = parsed["tests"].as_array().unwrap();
+    let find_test = |suffix: &str| {
+        tests
+            .iter()
+            .find(|t| t["nodeid"].as_str().is_some_and(|n| n.ends_with(suffix)))
+            .unwrap_or_else(|| panic!("missing trace for {suffix}: {tests:?}"))
+    };
+    let first = find_test("::test_first");
+    let second = find_test("::test_second");
+
+    let first_files: Vec<&str> = first["executed_py_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let second_files: Vec<&str> = second["executed_py_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let first_syms: Vec<&str> = first["executed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let second_syms: Vec<&str> = second["executed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+
+    assert!(
+        first_files.contains(&"mod_a.py"),
+        "test_first must record mod_a.py: {first_files:?}"
+    );
+    assert!(
+        second_files.contains(&"mod_a.py") && second_files.contains(&"mod_b.py"),
+        "test_second must record both shared mod_a.py and mod_b.py: {second_files:?}"
+    );
+    assert!(
+        first_syms.contains(&"mod_a.py::fn_a"),
+        "test_first must record mod_a.py::fn_a symbol: {first_syms:?}"
+    );
+    assert!(
+        second_syms.contains(&"mod_a.py::fn_a") && second_syms.contains(&"mod_b.py::fn_b"),
+        "test_second must record both mod_a.py::fn_a and mod_b.py::fn_b symbols: {second_syms:?}"
+    );
+}
+
+#[test]
 fn cli_trace_out_merges_trace_in_on_incremental_tia_and_cached_runs() {
     let Some(python) = find_test_python() else {
         return;
