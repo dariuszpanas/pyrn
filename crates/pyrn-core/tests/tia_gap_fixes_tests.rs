@@ -2235,3 +2235,108 @@ fn cp1252_decodes_distinctly_from_latin1_and_fails_closed_on_undefined_bytes() {
         "undefined cp1252 byte 0x81 must fail closed to parse_fallback"
     );
 }
+
+#[test]
+fn parent_dotdot_path_div_chains_resolve_and_invalidate_tia_and_cas() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"dotdot-assets\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    base.insert("VERSION", b"1.0.0\n".to_vec());
+    base.insert("tests/fixtures/expected.yaml", b"status: ok\n".to_vec());
+    base.insert(
+        "tests/unit/test_yaml.py",
+        br#"
+from pathlib import Path
+
+def test_expected():
+    data = (Path(__file__).parent / ".." / "fixtures" / "expected.yaml").read_text()
+    ver = (Path(__file__).parent / ".." / ".." / "VERSION").read_text()
+    assert data and ver
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_u(): assert True\n".to_vec(),
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    // 1. Editing `tests/fixtures/expected.yaml` or root `VERSION` selects `tests/unit/test_yaml.py`
+    //    even under `mapped_only` AND invalidates its CAS cache key!
+    for target in ["tests/fixtures/expected.yaml", "VERSION"] {
+        let mut edited = base.clone();
+        edited.insert(target, b"changed\n".to_vec());
+        let plan = plan_python_tests(Some(&base), &edited, None, &PlanOptions::default());
+        assert_eq!(
+            plan.selected_files,
+            vec!["tests/unit/test_yaml.py".to_owned()],
+            "editing {target} must select tests/unit/test_yaml.py via `..` path normalization"
+        );
+        let g_edit = DependencyGraph::build(&edited, None, GraphConfig::default());
+        let k_edit: BTreeMap<String, _> = g_edit
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .map(|r| (r.nodeid.clone(), r))
+            .collect();
+        assert_ne!(
+            k_base["tests/unit/test_yaml.py::test_expected"].cache_key,
+            k_edit["tests/unit/test_yaml.py::test_expected"].cache_key,
+            "editing {target} must invalidate CAS cache key"
+        );
+    }
+
+    // 2. Deleting `tests/fixtures/expected.yaml` ALSO selects `tests/unit/test_yaml.py`!
+    let mut deleted = base.clone();
+    deleted.remove("tests/fixtures/expected.yaml");
+    let plan_del = plan_python_tests(Some(&base), &deleted, None, &PlanOptions::default());
+    assert_eq!(
+        plan_del.selected_files,
+        vec!["tests/unit/test_yaml.py".to_owned()],
+        "deleting tests/fixtures/expected.yaml must select tests/unit/test_yaml.py"
+    );
+}
+
+#[test]
+fn deleting_submodule_retains_wildcard_import_dependents() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"star-del\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("src/pkg/__init__.py", b"__all__ = ['sub']\n".to_vec());
+    base.insert("src/pkg/sub.py", b"VALUE = 1\n".to_vec());
+    base.insert(
+        "tests/test_star.py",
+        b"from pkg import *\ndef test_s(): assert sub.VALUE == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_u(): assert True\n".to_vec(),
+    );
+
+    let mut cand = base.clone();
+    cand.remove("src/pkg/sub.py");
+
+    let plan = plan_python_tests(Some(&base), &cand, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        plan.selected_files,
+        vec!["tests/test_star.py".to_owned()],
+        "deleting pkg/sub.py must select tests using `from pkg import *`"
+    );
+}
