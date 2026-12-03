@@ -299,13 +299,15 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
     write_bytes("myapp/data/rules.json", b"{}\n");
     write_bytes("tests/fixtures/img.png", b"\x89PNG\r\n");
     write_bytes("tests/test_a.py", b"def test_a(): pass\n");
+    write_bytes(
+        "tests/test_big.py",
+        b"def test_big():\n    assert open('tests/fixtures/big_expected.json').read(1)\n",
+    );
     // Noise that MUST remain skipped:
     write_bytes("tests/junk.pyc", b"bytecode");
     write_bytes(".coverage", b"cov");
-    write_bytes(
-        "oversized.bin",
-        &vec![0u8; (MAX_INDEXED_ASSET_BYTES + 16) as usize],
-    );
+    let mut big_fixture = vec![b'a'; (MAX_INDEXED_ASSET_BYTES + 16) as usize];
+    write_bytes("tests/fixtures/big_expected.json", &big_fixture);
 
     let tree = InMemoryTree::load_from_fs(root).expect("load_from_fs");
     for expected in [
@@ -317,12 +319,58 @@ fn load_from_fs_indexes_root_flat_and_binary_assets_and_enforces_size_cap() {
         "myapp/data/rules.json",
         "tests/fixtures/img.png",
         "tests/test_a.py",
+        "tests/test_big.py",
+        "tests/fixtures/big_expected.json",
     ] {
         assert!(tree.contains(expected), "expected {expected} to be indexed");
     }
-    for skipped in ["tests/junk.pyc", ".coverage", "oversized.bin"] {
+    for skipped in ["tests/junk.pyc", ".coverage"] {
         assert!(!tree.contains(skipped), "expected {skipped} to be skipped");
     }
+    // Oversized asset is streaming-hashed (zero raw bytes retained in RAM) AND invalidates TIA/CAS!
+    assert!(
+        tree.get("tests/fixtures/big_expected.json").is_none(),
+        "oversized asset must not hold raw bytes in RAM"
+    );
+    assert!(
+        tree.raw_blob_hash("tests/fixtures/big_expected.json")
+            .is_some(),
+        "oversized asset must retain its streaming BLAKE3 raw_blob_hash"
+    );
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&tree, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+
+    // Mutate 1 byte of the >4 MiB fixture on disk -> fs-tree diff + TIA + CAS MUST detect it!
+    big_fixture[0] = b'z';
+    write_bytes("tests/fixtures/big_expected.json", &big_fixture);
+    let tree_edit = InMemoryTree::load_from_fs(root).expect("load_from_fs after edit");
+    let plan_edit = plan_python_tests(Some(&tree), &tree_edit, None, &PlanOptions::default());
+    assert_eq!(
+        plan_edit.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_edit.selected_files,
+        vec!["tests/test_big.py".to_owned()],
+        "editing >4 MiB statically read fixture must select its static dependent test"
+    );
+    let g_edit = DependencyGraph::build(&tree_edit, None, GraphConfig::default());
+    let k_edit: BTreeMap<String, _> = g_edit
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_big.py::test_big"].cache_key,
+        k_edit["tests/test_big.py::test_big"].cache_key,
+        "editing >4 MiB statically read fixture must invalidate CAS cache key"
+    );
 }
 
 #[test]
@@ -1689,4 +1737,139 @@ fn dynamic_listed_dirs_retains_observed_broad_source_roots_without_transitive_le
         .map(|i| i.test_file.as_str())
         .collect();
     assert_eq!(readme_sel, vec!["tests/test_readme.py"]);
+}
+
+#[test]
+fn streamed_oversized_asset_hash_invalidates_static_tia_and_cas_without_ram_blob() {
+    use pyrn_core::TreeSource;
+
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"big-asset\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert_streamed_hash(
+        "tests/fixtures/expected.json",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+    );
+    base.insert(
+        "tests/test_big.py",
+        b"def test_big():\n    assert open('tests/fixtures/expected.json').read()\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_other.py",
+        b"def test_other(): assert True\n".to_vec(),
+    );
+
+    assert!(base.contains("tests/fixtures/expected.json"));
+    assert!(base.get("tests/fixtures/expected.json").is_none());
+
+    let mut edited = base.clone();
+    edited.insert_streamed_hash(
+        "tests/fixtures/expected.json",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+    );
+
+    let plan = plan_python_tests(Some(&base), &edited, None, &PlanOptions::default());
+    assert_eq!(plan.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert_eq!(plan.selected_files, vec!["tests/test_big.py".to_owned()]);
+
+    let env = BTreeMap::new();
+    let g_base = DependencyGraph::build(&base, None, GraphConfig::default());
+    let g_edit = DependencyGraph::build(&edited, None, GraphConfig::default());
+    let k_base: BTreeMap<String, _> = g_base
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    let k_edit: BTreeMap<String, _> = g_edit
+        .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    assert_ne!(
+        k_base["tests/test_big.py::test_big"].cache_key,
+        k_edit["tests/test_big.py::test_big"].cache_key
+    );
+    assert_eq!(
+        k_base["tests/test_other.py::test_other"].cache_key,
+        k_edit["tests/test_other.py::test_other"].cache_key
+    );
+}
+
+#[test]
+fn indented_setup_cfg_options_trigger_global_invalidation_while_linter_only_stays_ignored() {
+    let mut base = InMemoryTree::default();
+    base.insert("pytest.ini", b"[pytest]\ntestpaths = tests\n".to_vec());
+    let setup_cfg = "\
+[metadata]
+    name = demo
+    version = 1.0
+    description =
+        line one
+        line two
+
+[flake8]
+    max-line-length = 100
+";
+    base.insert("setup.cfg", setup_cfg.as_bytes().to_vec());
+    base.insert("tests/test_a.py", b"def test_a(): assert True\n".to_vec());
+
+    // 1. Editing an indented option under `[metadata]` MUST trigger global invalidation!
+    let mut edit_meta = base.clone();
+    edit_meta.insert(
+        "setup.cfg",
+        setup_cfg
+            .replace("version = 1.0", "version = 2.0")
+            .into_bytes(),
+    );
+    let plan_meta = plan_python_tests(Some(&base), &edit_meta, None, &PlanOptions::default());
+    assert_eq!(
+        plan_meta.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "editing indented [metadata] version in setup.cfg must trigger FullVerified"
+    );
+    assert_eq!(plan_meta.selected_files, vec!["tests/test_a.py".to_owned()]);
+
+    // 2. Editing an indented continuation under `[metadata]` MUST also trigger global invalidation!
+    let mut edit_cont = base.clone();
+    edit_cont.insert(
+        "setup.cfg",
+        setup_cfg
+            .replace("line two", "line two changed")
+            .into_bytes(),
+    );
+    let plan_cont = plan_python_tests(Some(&base), &edit_cont, None, &PlanOptions::default());
+    assert_eq!(
+        plan_cont.impact.effective_tier,
+        ConfidenceTier::FullVerified
+    );
+
+    // 3. Editing ONLY indented `[flake8]` option in inactive `setup.cfg` stays 0-impact!
+    let mut edit_flake = base.clone();
+    edit_flake.insert(
+        "setup.cfg",
+        setup_cfg
+            .replace("max-line-length = 100", "max-line-length = 120")
+            .into_bytes(),
+    );
+    let plan_flake = plan_python_tests(Some(&base), &edit_flake, None, &PlanOptions::default());
+    assert_eq!(
+        plan_flake.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(plan_flake.selected_files.is_empty());
+
+    // 4. Malformed line in `setup.cfg` fails closed to `FullVerified`!
+    let mut edit_weird = base.clone();
+    edit_weird.insert(
+        "setup.cfg",
+        format!("{setup_cfg}\n[options]\n    flag_without_delimiter\n").into_bytes(),
+    );
+    let plan_weird = plan_python_tests(Some(&base), &edit_weird, None, &PlanOptions::default());
+    assert_eq!(
+        plan_weird.impact.effective_tier,
+        ConfidenceTier::FullVerified
+    );
 }

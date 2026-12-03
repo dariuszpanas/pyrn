@@ -101,14 +101,19 @@ pub fn diff_trees_with_symbols(
                     crate::parser::ChangedSymbols::None,
                 ));
             }
-            // Deleted file -> explicit Deleted so TIA scans remaining references without false FullVerified
-            (Some(_), None) => {
-                specs.push(ChangedFileSpec::deleted(path));
-            }
-            // Added or modified non-Python file -> conservative `All`
-            _ => {
+            (Some(_), Some(_)) => {
                 specs.push(ChangedFileSpec::all(path));
             }
+            // One or both sides may hold a streaming digest (oversized non-Python asset) or be absent.
+            _ => match (
+                base_tree.raw_blob_hash(path),
+                candidate_tree.raw_blob_hash(path),
+            ) {
+                (Some(bh), Some(ch)) if bh == ch => continue,
+                (Some(_), None) => specs.push(ChangedFileSpec::deleted(path)),
+                (None, None) => continue,
+                _ => specs.push(ChangedFileSpec::all(path)),
+            },
         }
     }
     specs

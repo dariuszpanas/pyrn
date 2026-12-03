@@ -898,8 +898,11 @@ pub(crate) fn is_non_test_config_edit(
         else {
             return false;
         };
-        let mut b_sec = parse_all_ini_sections(b_str);
-        let mut a_sec = parse_all_ini_sections(a_str);
+        let (Some(mut b_sec), Some(mut a_sec)) =
+            (parse_all_ini_sections(b_str), parse_all_ini_sections(a_str))
+        else {
+            return false;
+        };
         for &sec in NON_TEST_SETUP_CFG_SECTIONS {
             b_sec.remove(sec);
             a_sec.remove(sec);
@@ -909,11 +912,14 @@ pub(crate) fn is_non_test_config_edit(
     false
 }
 
-fn parse_all_ini_sections(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+/// Parse all sections of an INI file (`setup.cfg`) tracking per-option indentation so both
+/// column-0 and indented options (e.g. `[metadata]\n    version = 1.0`) are captured faithfully.
+/// Returns `None` (fail-closed) on any unrecognized or malformed line.
+fn parse_all_ini_sections(text: &str) -> Option<BTreeMap<String, BTreeMap<String, String>>> {
     let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut cur_section = String::new();
-    let mut active_key: Option<String> = None;
+    let mut cur_section: Option<String> = None;
+    let mut active_key: Option<(String, &str)> = None;
 
     for raw_line in cleaned.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -921,54 +927,53 @@ fn parse_all_ini_sections(text: &str) -> BTreeMap<String, BTreeMap<String, Strin
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        let is_indented = line.starts_with(' ') || line.starts_with('\t');
-        if !is_indented && trimmed.starts_with('[') && trimmed.ends_with(']') {
-            cur_section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
-            sections.entry(cur_section.clone()).or_default();
+        let ws_len = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let line_ws = &line[..ws_len];
+        if ws_len == 0 && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let sec_name = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            sections.entry(sec_name.clone()).or_default();
+            cur_section = Some(sec_name);
             active_key = None;
             continue;
         }
-        if is_indented {
-            if let Some(ref key) = active_key
-                && let Some(val) = sections
-                    .entry(cur_section.clone())
-                    .or_default()
-                    .get_mut(key)
-            {
-                if !val.is_empty() {
-                    val.push('\n');
-                }
-                val.push_str(trimmed);
+        let sec = cur_section.as_deref()?;
+        if let Some((ref key, opt_ws)) = active_key
+            && line_ws.len() > opt_ws.len()
+            && line_ws.starts_with(opt_ws)
+            && let Some(val) = sections.get_mut(sec).and_then(|m| m.get_mut(key))
+        {
+            if !val.is_empty() {
+                val.push('\n');
             }
+            val.push_str(trimmed);
             continue;
         }
-        let split_idx = line
+        let split_idx = trimmed
             .find(['=', ':'])
-            .filter(|&i| !line[..i].trim().is_empty());
-        if let Some(idx) = split_idx {
-            let key = line[..idx].trim().to_ascii_lowercase();
-            let val = line[idx + 1..].trim().to_owned();
-            sections
-                .entry(cur_section.clone())
-                .or_default()
-                .insert(key.clone(), val);
-            active_key = Some(key);
-        } else {
-            active_key = None;
-        }
+            .filter(|&i| !trimmed[..i].trim().is_empty())?;
+        let key = trimmed[..split_idx].trim().to_ascii_lowercase();
+        let val = trimmed[split_idx + 1..].trim().to_owned();
+        sections
+            .entry(sec.to_string())
+            .or_default()
+            .insert(key.clone(), val);
+        active_key = Some((key, line_ws));
     }
-    sections
+    Some(sections)
 }
 
 /// Zero-dependency INI section parser matching pytest/`iniconfig` conventions:
 /// - Matches `[section]` headers (exact trimmed name).
-/// - Supports `key = value` and `key: value` delimiters.
+/// - Supports `key = value` and `key: value` delimiters (including indented option lines).
 /// - Supports indented multiline continuations and `#` / `;` comments.
 fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String, String>> {
     let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut found_section = false;
     let mut in_target = false;
-    let mut active_key: Option<String> = None;
+    let mut active_key: Option<(String, &str)> = None;
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
 
     for raw_line in cleaned.lines() {
@@ -978,8 +983,12 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             continue;
         }
 
-        let is_indented = line.starts_with(' ') || line.starts_with('\t');
-        if !is_indented && trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let ws_len = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let line_ws = &line[..ws_len];
+        if ws_len == 0 && trimmed.starts_with('[') && trimmed.ends_with(']') {
             let name = trimmed[1..trimmed.len() - 1].trim();
             in_target = name == target_section;
             if in_target {
@@ -993,26 +1002,26 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             continue;
         }
 
-        if is_indented {
-            if let Some(ref key) = active_key
-                && let Some(val) = entries.get_mut(key)
-            {
-                if !val.is_empty() {
-                    val.push('\n');
-                }
-                val.push_str(trimmed);
+        if let Some((ref key, opt_ws)) = active_key
+            && line_ws.len() > opt_ws.len()
+            && line_ws.starts_with(opt_ws)
+            && let Some(val) = entries.get_mut(key)
+        {
+            if !val.is_empty() {
+                val.push('\n');
             }
+            val.push_str(trimmed);
             continue;
         }
 
-        let split_idx = line
+        let split_idx = trimmed
             .find(['=', ':'])
-            .filter(|&i| !line[..i].trim().is_empty());
+            .filter(|&i| !trimmed[..i].trim().is_empty());
         if let Some(idx) = split_idx {
-            let key = line[..idx].trim().to_ascii_lowercase();
-            let val = line[idx + 1..].trim().to_owned();
+            let key = trimmed[..idx].trim().to_ascii_lowercase();
+            let val = trimmed[idx + 1..].trim().to_owned();
             entries.insert(key.clone(), val);
-            active_key = Some(key);
+            active_key = Some((key, line_ws));
         } else {
             active_key = None;
         }

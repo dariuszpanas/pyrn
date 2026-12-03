@@ -18,6 +18,14 @@ pub trait TreeSource: Sync {
     fn contains(&self, rel_path: &str) -> bool {
         self.get(rel_path).is_some()
     }
+
+    /// Return the domain-separated raw content BLAKE3 digest (`DOMAIN_RAW_BLOB`) for `rel_path`,
+    /// including oversized non-Python assets hashed via streaming I/O without loading full bytes
+    /// into memory.
+    fn raw_blob_hash(&self, rel_path: &str) -> Option<String> {
+        self.get(rel_path)
+            .map(|bytes| blake3_domain_hex(DOMAIN_RAW_BLOB, bytes))
+    }
 }
 
 /// In-memory repository snapshot suitable for embedded adapters, CLI runs, and tests.
@@ -25,6 +33,9 @@ pub trait TreeSource: Sync {
 pub struct InMemoryTree {
     paths: Vec<String>,
     blobs: BTreeMap<String, Vec<u8>>,
+    /// Precomputed `DOMAIN_RAW_BLOB` digests for oversized non-Python assets hashed via streaming
+    /// I/O so TIA/CAS detect edits without holding multi-megabyte fixture blobs in RAM.
+    streamed_hashes: BTreeMap<String, String>,
 }
 
 impl InMemoryTree {
@@ -38,25 +49,42 @@ impl InMemoryTree {
         Self {
             paths,
             blobs: normalized,
+            streamed_hashes: BTreeMap::new(),
         }
     }
 
     pub fn insert(&mut self, rel_path: impl Into<String>, bytes: Vec<u8>) {
         let key = normalize_rel_path(&rel_path.into());
-        if !self.blobs.contains_key(&key) {
-            self.paths.push(key.clone());
+        let had_path = self.blobs.contains_key(&key) || self.streamed_hashes.contains_key(&key);
+        self.streamed_hashes.remove(&key);
+        self.blobs.insert(key.clone(), bytes);
+        if !had_path {
+            self.paths.push(key);
             self.paths.sort();
         }
-        self.blobs.insert(key, bytes);
+    }
+
+    /// Record a precomputed `DOMAIN_RAW_BLOB` digest for an oversized non-Python asset without
+    /// storing its raw bytes in memory.
+    pub fn insert_streamed_hash(&mut self, rel_path: impl Into<String>, raw_hash: String) {
+        let key = normalize_rel_path(&rel_path.into());
+        let had_path = self.blobs.contains_key(&key) || self.streamed_hashes.contains_key(&key);
+        self.blobs.remove(&key);
+        self.streamed_hashes.insert(key.clone(), raw_hash);
+        if !had_path {
+            self.paths.push(key);
+            self.paths.sort();
+        }
     }
 
     pub fn remove(&mut self, rel_path: &str) -> Option<Vec<u8>> {
         let key = normalize_rel_path(rel_path);
-        let removed = self.blobs.remove(&key);
-        if removed.is_some() {
+        let removed_blob = self.blobs.remove(&key);
+        let removed_streamed = self.streamed_hashes.remove(&key).is_some();
+        if removed_blob.is_some() || removed_streamed {
             self.paths.retain(|p| p != &key);
         }
-        removed
+        removed_blob
     }
 
     #[must_use]
@@ -96,6 +124,11 @@ impl InMemoryTree {
             })
             .build();
 
+        enum LoadedEntry {
+            Blob(String, Vec<u8>),
+            StreamedHash(String, String),
+        }
+
         for entry in walker.flatten() {
             if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                 continue;
@@ -107,31 +140,52 @@ impl InMemoryTree {
             };
             if should_index_file(&rel) {
                 let is_python = rel.ends_with(".py") || rel.ends_with(".pyi");
-                if !is_python
+                let stream_only = !is_python
                     && entry
                         .metadata()
                         .map(|m| m.len() > MAX_INDEXED_ASSET_BYTES)
-                        .unwrap_or(false)
-                {
-                    continue;
-                }
-                candidate_paths.push((rel, path.to_path_buf()));
+                        .unwrap_or(false);
+                candidate_paths.push((rel, path.to_path_buf(), stream_only));
             }
         }
 
-        let loaded: Vec<(String, Vec<u8>)> = candidate_paths
+        let loaded: Vec<LoadedEntry> = candidate_paths
             .into_par_iter()
-            .filter_map(|(rel, abs)| {
-                let bytes = std::fs::read(&abs).ok()?;
-                Some((rel, bytes))
+            .filter_map(|(rel, abs, stream_only)| {
+                if stream_only {
+                    let digest = blake3_domain_file_hex(DOMAIN_RAW_BLOB, &abs).ok()?;
+                    Some(LoadedEntry::StreamedHash(rel, digest))
+                } else {
+                    let bytes = std::fs::read(&abs).ok()?;
+                    Some(LoadedEntry::Blob(rel, bytes))
+                }
             })
             .collect();
 
         let mut blobs = BTreeMap::new();
-        for (rel, bytes) in loaded {
-            blobs.insert(rel, bytes);
+        let mut streamed_hashes = BTreeMap::new();
+        for item in loaded {
+            match item {
+                LoadedEntry::Blob(rel, bytes) => {
+                    blobs.insert(rel, bytes);
+                }
+                LoadedEntry::StreamedHash(rel, digest) => {
+                    streamed_hashes.insert(rel, digest);
+                }
+            }
         }
-        Ok(Self::from_map(blobs))
+        let mut paths: Vec<String> = blobs
+            .keys()
+            .chain(streamed_hashes.keys())
+            .cloned()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        Ok(Self {
+            paths,
+            blobs,
+            streamed_hashes,
+        })
     }
 }
 
@@ -196,6 +250,19 @@ impl TreeSource for InMemoryTree {
     fn get(&self, rel_path: &str) -> Option<&[u8]> {
         self.blobs.get(rel_path).map(Vec::as_slice)
     }
+
+    fn contains(&self, rel_path: &str) -> bool {
+        self.blobs.contains_key(rel_path) || self.streamed_hashes.contains_key(rel_path)
+    }
+
+    fn raw_blob_hash(&self, rel_path: &str) -> Option<String> {
+        if let Some(digest) = self.streamed_hashes.get(rel_path) {
+            return Some(digest.clone());
+        }
+        self.blobs
+            .get(rel_path)
+            .map(|bytes| blake3_domain_hex(DOMAIN_RAW_BLOB, bytes))
+    }
 }
 
 /// Normalize path separators to POSIX `/` and strip leading `./`.
@@ -205,9 +272,9 @@ pub fn normalize_rel_path(path: &str) -> String {
     s.trim_start_matches("./").to_string()
 }
 
-/// Maximum byte size for non-Python repository assets indexed into `InMemoryTree::load_from_fs`.
-/// Assets larger than this cap are omitted from `raw_hashes` (and any test dynamically reading
-/// them is fail-closed tainted uncacheable so CAS never returns a stale pass).
+/// Maximum byte size for non-Python repository assets loaded verbatim into `InMemoryTree::blobs`.
+/// Larger non-Python assets are hashed via streaming I/O into `streamed_hashes` so TIA and CAS
+/// detect edits and deletions without retaining multi-megabyte fixture blobs in memory.
 pub const MAX_INDEXED_ASSET_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Filter deciding which repository files are indexed into `InMemoryTree::load_from_fs`.
@@ -296,6 +363,27 @@ pub fn blake3_domain_hex(domain: &str, data: &[u8]) -> String {
     hasher.update(b"\0");
     hasher.update(data);
     hasher.finalize().to_hex().to_string()
+}
+
+/// Compute the exact same domain-separated 64-hex BLAKE3 digest as [`blake3_domain_hex`] by
+/// streaming a file in fixed-size chunks without loading it into memory.
+#[cfg(feature = "fs")]
+pub fn blake3_domain_file_hex(domain: &str, path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(b"\0");
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// Domain prefix for raw file content blobs.
