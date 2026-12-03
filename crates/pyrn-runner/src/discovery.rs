@@ -6,9 +6,11 @@ use crate::protocol::ResourceLane;
 use anyhow::{Context, Result, bail};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::normalize_rel_path;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use walkdir::WalkDir;
 
 /// Discovered Python test file with static affinity and weight heuristics.
@@ -47,11 +49,181 @@ const MODULE_FIXTURE_INDICATORS: &[&str] = &[
     "scope='module'",
     "scope=\"package\"",
     "scope='package'",
-    "scope=\"session\"",
-    "scope='session'",
     "def setup_module",
     "def teardown_module",
+    "def setUpModule",
+    "def tearDownModule",
 ];
+
+const STRICT_MODULE_HOOK_INDICATORS: &[&str] = &[
+    "scope=\"package\"",
+    "scope='package'",
+    "def setup_module",
+    "def teardown_module",
+    "def setUpModule",
+    "def tearDownModule",
+];
+
+const BLOCKING_IO_INDICATORS: &[&str] = &[
+    "time.sleep(",
+    "asyncio.sleep(",
+    "requests.",
+    "httpx.",
+    "aiohttp",
+    "urllib.request",
+    "subprocess.",
+    "socket.",
+    "psycopg",
+    "pymysql",
+    "redis.",
+    "testcontainers",
+    "grpc.",
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FileHints {
+    pub has_strict_module_hook: bool,
+    pub has_blocking_io: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectWorkloadHints {
+    pub file_count: usize,
+    pub io_heavy_files: usize,
+    pub cold_work_ms: f64,
+    pub is_auto_mode: Option<bool>,
+    pub planned_auto_workers: Option<usize>,
+}
+
+const MAX_CACHED_FILE_HINTS: usize = 8192;
+const MAX_CACHED_PROJECT_HINTS: usize = 128;
+
+fn file_hints_cache() -> &'static RwLock<HashMap<PathBuf, FileHints>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, FileHints>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn project_hints_cache() -> &'static RwLock<HashMap<PathBuf, ProjectWorkloadHints>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, ProjectWorkloadHints>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn detect_file_hints(content: &str) -> FileHints {
+    let has_strict_module_hook = STRICT_MODULE_HOOK_INDICATORS
+        .iter()
+        .any(|pat| content.contains(pat));
+    let has_blocking_io = BLOCKING_IO_INDICATORS
+        .iter()
+        .any(|pat| content.contains(pat))
+        || (content.contains("from time import") && content.contains("sleep("));
+    FileHints {
+        has_strict_module_hook,
+        has_blocking_io,
+    }
+}
+
+fn record_file_hints(entries: &[(PathBuf, FileHints)]) {
+    if let Ok(mut guard) = file_hints_cache().write() {
+        if guard.len() + entries.len() > MAX_CACHED_FILE_HINTS {
+            guard.clear();
+        }
+        for (path, hints) in entries {
+            guard.insert(path.clone(), *hints);
+        }
+    }
+}
+
+pub(crate) fn record_project_workload_hints(root_canon: PathBuf, hints: ProjectWorkloadHints) {
+    if let Ok(mut guard) = project_hints_cache().write() {
+        if guard.len() >= MAX_CACHED_PROJECT_HINTS {
+            guard.clear();
+        }
+        guard.insert(root_canon, hints);
+    }
+}
+
+pub(crate) fn get_project_workload_hints(project_root: &Path) -> Option<ProjectWorkloadHints> {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    project_hints_cache()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&root_canon).cloned())
+}
+
+pub(crate) fn set_project_auto_mode(project_root: &Path, is_auto: bool) {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    if let Ok(mut guard) = project_hints_cache().write()
+        && let Some(entry) = guard.get_mut(&root_canon)
+    {
+        entry.is_auto_mode = Some(is_auto);
+        if !is_auto {
+            entry.planned_auto_workers = None;
+        }
+    }
+}
+
+pub(crate) fn record_project_auto_plan_for_files(files: &[DiscoveredFile], auto_workers: usize) {
+    let Some(first) = files.first() else {
+        return;
+    };
+    let Ok(mut guard) = project_hints_cache().write() else {
+        return;
+    };
+    let best_root = guard
+        .keys()
+        .filter(|root| first.abs_path.starts_with(root))
+        .max_by_key(|root| root.as_os_str().len())
+        .cloned();
+    if let Some(root) = best_root
+        && let Some(entry) = guard.get_mut(&root)
+        && entry.is_auto_mode == Some(true)
+    {
+        entry.planned_auto_workers = Some(auto_workers);
+    }
+}
+
+pub(crate) fn project_is_auto_mode_for_files(files: &[DiscoveredFile]) -> bool {
+    let Some(first) = files.first() else {
+        return false;
+    };
+    let Ok(guard) = project_hints_cache().read() else {
+        return false;
+    };
+    guard
+        .iter()
+        .filter(|(root, _)| first.abs_path.starts_with(root))
+        .max_by_key(|(root, _)| root.as_os_str().len())
+        .is_some_and(|(_, entry)| entry.is_auto_mode == Some(true))
+}
+
+fn lookup_file_hints(path: &Path) -> FileHints {
+    if let Ok(guard) = file_hints_cache().read()
+        && let Some(&hints) = guard.get(path)
+    {
+        return hints;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return FileHints::default();
+    };
+    let content = String::from_utf8_lossy(&bytes);
+    detect_file_hints(&content)
+}
+
+/// Returns `true` if `path` defines imperative module hooks (`setUpModule`, `tearDownModule`,
+/// `setup_module`, `teardown_module`) or a `scope="package"` fixture that must never be split
+/// across parallel shards.
+#[must_use]
+pub fn has_strict_module_hook(path: &Path) -> bool {
+    lookup_file_hints(path).has_strict_module_hook
+}
+
+pub(crate) fn file_has_blocking_io(path: &Path) -> bool {
+    lookup_file_hints(path).has_blocking_io
+}
 
 /// Normalize path to forward-slash repository-relative string.
 #[must_use]
@@ -399,6 +571,1063 @@ pub fn resolve_targets(project_root: &Path, targets: &[String]) -> Result<Resolv
     })
 }
 
+/// Optional CLI/config overrides applied during Rust test discovery.
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryOptions<'a> {
+    /// Explicit pytest config file (`-c <path>` / `--config-file=<path>`).
+    pub config_file: Option<&'a Path>,
+    /// Extra passthrough pytest CLI arguments (inspected for `-c`, `-o`, `--doctest-modules`).
+    pub extra_pytest_args: &'a [String],
+    /// Force `--doctest-modules` file discovery (include non-`test_*.py` `.py` modules).
+    pub doctest_modules: bool,
+}
+
+#[derive(Clone, Debug)]
+struct EffectiveDiscoveryConfig {
+    config: PyrnConfig,
+    doctest_modules: bool,
+    explicit_testpaths: bool,
+}
+
+fn is_conftest_rel(rel: &str) -> bool {
+    rel == "conftest.py" || rel.ends_with("/conftest.py")
+}
+
+fn read_text_lossy(path: &Path) -> Option<String> {
+    fs::read(path)
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn split_shell_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\'
+                    && q == '"'
+                    && let Some(&next) = chars.peek()
+                    && (next == '"' || next == '\\')
+                {
+                    cur.push(chars.next().unwrap_or(ch));
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn split_ini_values(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c.is_whitespace() || c == ',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMap<String, String>> {
+    let mut in_section = false;
+    let mut found = false;
+    let mut entries = BTreeMap::<String, String>::new();
+    let mut current_key: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let sec = trimmed[1..trimmed.len() - 1].trim();
+            in_section = sec == target_section;
+            if in_section {
+                found = true;
+            }
+            current_key = None;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let is_continuation = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+        if is_continuation && let Some(ref key) = current_key {
+            if let Some(existing) = entries.get_mut(key) {
+                if !existing.is_empty() {
+                    existing.push(' ');
+                }
+                existing.push_str(trimmed);
+            }
+            continue;
+        }
+        let sep_pos = raw_line.find('=').or_else(|| raw_line.find(':'));
+        if let Some(pos) = sep_pos {
+            let key = raw_line[..pos].trim().to_ascii_lowercase();
+            let val = raw_line[pos + 1..].trim().to_owned();
+            if !key.is_empty() {
+                entries.insert(key.clone(), val);
+                current_key = Some(key);
+            }
+        }
+    }
+
+    found.then_some(entries)
+}
+
+fn extract_toml_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {
+    match val? {
+        toml::Value::Array(arr) => {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            (!items.is_empty()).then_some(items)
+        }
+        toml::Value::String(s) => {
+            let items = split_ini_values(s);
+            (!items.is_empty()).then_some(items)
+        }
+        _ => None,
+    }
+}
+
+fn extract_toml_addopts_tokens(val: Option<&toml::Value>) -> Vec<String> {
+    match val {
+        Some(toml::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .flat_map(split_shell_tokens)
+            .collect(),
+        Some(toml::Value::String(s)) => split_shell_tokens(s),
+        _ => Vec::new(),
+    }
+}
+
+fn apply_toml_pytest_table(
+    cfg: &mut PyrnConfig,
+    table: &toml::Value,
+    explicit_testpaths: &mut bool,
+    config_addopts_tokens: &mut Vec<String>,
+) {
+    if let Some(v) = extract_toml_str_list(table.get("testpaths")) {
+        cfg.testpaths = v;
+        *explicit_testpaths = true;
+    }
+    if let Some(v) = extract_toml_str_list(table.get("python_files")) {
+        cfg.python_files = v;
+    }
+    if let Some(v) = extract_toml_str_list(table.get("python_classes")) {
+        cfg.python_classes = v;
+    }
+    if let Some(v) = extract_toml_str_list(table.get("python_functions")) {
+        cfg.python_functions = v;
+    }
+    if let Some(v) = extract_toml_str_list(table.get("norecursedirs")) {
+        cfg.norecursedirs = v;
+    }
+    let tokens = extract_toml_addopts_tokens(table.get("addopts"));
+    if !tokens.is_empty() {
+        *config_addopts_tokens = tokens;
+    }
+}
+
+fn apply_ini_pytest_entries(
+    cfg: &mut PyrnConfig,
+    entries: &BTreeMap<String, String>,
+    explicit_testpaths: &mut bool,
+    config_addopts_tokens: &mut Vec<String>,
+) {
+    if let Some(raw) = entries.get("testpaths") {
+        let v = split_ini_values(raw);
+        if !v.is_empty() {
+            cfg.testpaths = v;
+            *explicit_testpaths = true;
+        }
+    }
+    if let Some(raw) = entries.get("python_files") {
+        let v = split_ini_values(raw);
+        if !v.is_empty() {
+            cfg.python_files = v;
+        }
+    }
+    if let Some(raw) = entries.get("python_classes") {
+        let v = split_ini_values(raw);
+        if !v.is_empty() {
+            cfg.python_classes = v;
+        }
+    }
+    if let Some(raw) = entries.get("python_functions") {
+        let v = split_ini_values(raw);
+        if !v.is_empty() {
+            cfg.python_functions = v;
+        }
+    }
+    if let Some(raw) = entries.get("norecursedirs") {
+        let v = split_ini_values(raw);
+        if !v.is_empty() {
+            cfg.norecursedirs = v;
+        }
+    }
+    if let Some(raw) = entries.get("addopts") {
+        *config_addopts_tokens = split_shell_tokens(raw);
+    }
+}
+
+fn load_explicit_pytest_config_file(
+    cfg: &mut PyrnConfig,
+    cfg_path: &Path,
+    explicit_testpaths: &mut bool,
+    config_addopts_tokens: &mut Vec<String>,
+) {
+    let Some(text) = read_text_lossy(cfg_path) else {
+        return;
+    };
+    let is_toml = cfg_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+
+    // Reset pytest discovery fields to defaults before applying explicit `-c` config so unrelated
+    // root pyproject/pytest.ini settings do not leak into `-c <file>`.
+    let defaults = PyrnConfig::default();
+    cfg.testpaths = defaults.testpaths;
+    cfg.python_files = defaults.python_files;
+    cfg.python_classes = defaults.python_classes;
+    cfg.python_functions = defaults.python_functions;
+    cfg.norecursedirs = defaults.norecursedirs;
+    *explicit_testpaths = false;
+    config_addopts_tokens.clear();
+
+    if is_toml {
+        if let Ok(val) = toml::from_str::<toml::Value>(&text) {
+            if let Some(tbl) = val.get("pytest").filter(|v| v.is_table()) {
+                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+            } else if let Some(tbl) = val
+                .get("tool")
+                .and_then(|t| t.get("pytest"))
+                .and_then(|p| p.get("ini_options"))
+                .filter(|v| v.is_table())
+            {
+                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+            } else if let Some(tbl) = val
+                .get("tool")
+                .and_then(|t| t.get("pytest"))
+                .filter(|v| v.is_table())
+            {
+                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+            }
+        }
+    } else if let Some(entries) = parse_ini_section_entries(&text, "pytest")
+        .or_else(|| parse_ini_section_entries(&text, "tool:pytest"))
+    {
+        apply_ini_pytest_entries(cfg, &entries, explicit_testpaths, config_addopts_tokens);
+    }
+}
+
+fn inspect_project_pytest_configs(
+    root_canon: &Path,
+    cfg: &mut PyrnConfig,
+    explicit_testpaths: &mut bool,
+    config_addopts_tokens: &mut Vec<String>,
+) {
+    // Check if `.pyrn.toml`, `pyrn.toml`, or `[tool.pyrn]` explicitly configured `testpaths`.
+    for pyrn_file in [".pyrn.toml", "pyrn.toml"] {
+        if let Some(text) = read_text_lossy(&root_canon.join(pyrn_file))
+            && let Ok(val) = toml::from_str::<toml::Value>(&text)
+            && extract_toml_str_list(val.get("testpaths")).is_some()
+        {
+            *explicit_testpaths = true;
+        }
+    }
+    if let Some(text) = read_text_lossy(&root_canon.join("pyproject.toml"))
+        && let Ok(val) = toml::from_str::<toml::Value>(&text)
+        && extract_toml_str_list(
+            val.get("tool")
+                .and_then(|t| t.get("pyrn"))
+                .and_then(|p| p.get("testpaths")),
+        )
+        .is_some()
+    {
+        *explicit_testpaths = true;
+    }
+
+    // Check pytest config files in pytest 9 precedence order:
+    // `pytest.toml` / `.pytest.toml` (native TOML), `pytest.ini`, `.pytest.ini`,
+    // `pyproject.toml` (`[tool.pytest.ini_options]` or `[tool.pytest]`), `tox.ini`, `setup.cfg`.
+    let apply_missing = cfg.pytest_config_source.is_none();
+
+    for native_toml in ["pytest.toml", ".pytest.toml"] {
+        if let Some(text) = read_text_lossy(&root_canon.join(native_toml))
+            && let Ok(val) = toml::from_str::<toml::Value>(&text)
+            && let Some(tbl) = val.get("pytest").filter(|v| v.is_table())
+        {
+            if apply_missing {
+                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+                cfg.pytest_config_source = Some(native_toml.to_owned());
+            } else {
+                if extract_toml_str_list(tbl.get("testpaths")).is_some() {
+                    *explicit_testpaths = true;
+                }
+                let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
+                if !toks.is_empty() {
+                    *config_addopts_tokens = toks;
+                }
+            }
+            return;
+        }
+    }
+
+    for ini_name in ["pytest.ini", ".pytest.ini"] {
+        if let Some(text) = read_text_lossy(&root_canon.join(ini_name))
+            && let Some(entries) = parse_ini_section_entries(&text, "pytest")
+        {
+            if entries
+                .get("testpaths")
+                .is_some_and(|raw| !split_ini_values(raw).is_empty())
+            {
+                *explicit_testpaths = true;
+            }
+            if let Some(raw) = entries.get("addopts") {
+                *config_addopts_tokens = split_shell_tokens(raw);
+            }
+            return;
+        }
+    }
+
+    if let Some(text) = read_text_lossy(&root_canon.join("pyproject.toml"))
+        && let Ok(val) = toml::from_str::<toml::Value>(&text)
+    {
+        if let Some(tbl) = val
+            .get("tool")
+            .and_then(|t| t.get("pytest"))
+            .and_then(|p| p.get("ini_options"))
+            .filter(|v| v.is_table())
+        {
+            if extract_toml_str_list(tbl.get("testpaths")).is_some() {
+                *explicit_testpaths = true;
+            }
+            let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
+            if !toks.is_empty() {
+                *config_addopts_tokens = toks;
+            }
+            return;
+        }
+        if let Some(tbl) = val
+            .get("tool")
+            .and_then(|t| t.get("pytest"))
+            .filter(|v| v.is_table())
+        {
+            if apply_missing {
+                apply_toml_pytest_table(cfg, tbl, explicit_testpaths, config_addopts_tokens);
+                cfg.pytest_config_source = Some("pyproject.toml".to_owned());
+            } else {
+                if extract_toml_str_list(tbl.get("testpaths")).is_some() {
+                    *explicit_testpaths = true;
+                }
+                let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
+                if !toks.is_empty() {
+                    *config_addopts_tokens = toks;
+                }
+            }
+            return;
+        }
+    }
+
+    for (fname, sec) in [("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")] {
+        if let Some(text) = read_text_lossy(&root_canon.join(fname))
+            && let Some(entries) = parse_ini_section_entries(&text, sec)
+        {
+            if entries
+                .get("testpaths")
+                .is_some_and(|raw| !split_ini_values(raw).is_empty())
+            {
+                *explicit_testpaths = true;
+            }
+            if let Some(raw) = entries.get("addopts") {
+                *config_addopts_tokens = split_shell_tokens(raw);
+            }
+            return;
+        }
+    }
+}
+
+fn parse_pytest_override_args(
+    args: &[String],
+    out_config_file: &mut Option<PathBuf>,
+    out_overrides: &mut Vec<(String, String)>,
+    out_doctest_modules: &mut bool,
+) {
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--doctest-modules" {
+            *out_doctest_modules = true;
+            i += 1;
+            continue;
+        }
+        if tok == "-c" || tok == "--config-file" {
+            if let Some(val) = args.get(i + 1) {
+                *out_config_file = Some(PathBuf::from(val));
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok
+            .strip_prefix("--config-file=")
+            .or_else(|| tok.strip_prefix("-c").filter(|s| !s.is_empty()))
+        {
+            *out_config_file = Some(PathBuf::from(rest));
+            i += 1;
+            continue;
+        }
+        if tok == "-o" || tok == "--override-ini" {
+            if let Some(val) = args.get(i + 1)
+                && let Some((k, v)) = val.split_once('=')
+            {
+                out_overrides.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok
+            .strip_prefix("--override-ini=")
+            .or_else(|| tok.strip_prefix("-o").filter(|s| s.contains('=')))
+            && let Some((k, v)) = rest.split_once('=')
+        {
+            out_overrides.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn resolve_effective_discovery_config(
+    root_canon: &Path,
+    base: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+) -> EffectiveDiscoveryConfig {
+    let mut cfg = base.clone();
+    let mut explicit_testpaths = base.testpaths != vec!["tests".to_owned()];
+    let mut config_addopts_tokens = Vec::new();
+
+    let mut cli_config_file = options.config_file.map(Path::to_path_buf);
+    let mut cli_overrides = Vec::new();
+    let mut cli_doctest_modules = options.doctest_modules;
+
+    if let Ok(env_addopts) = std::env::var("PYTEST_ADDOPTS") {
+        let env_tokens = split_shell_tokens(&env_addopts);
+        parse_pytest_override_args(
+            &env_tokens,
+            &mut cli_config_file,
+            &mut cli_overrides,
+            &mut cli_doctest_modules,
+        );
+    }
+
+    parse_pytest_override_args(
+        options.extra_pytest_args,
+        &mut cli_config_file,
+        &mut cli_overrides,
+        &mut cli_doctest_modules,
+    );
+
+    if let Some(ref cfg_file) = cli_config_file {
+        let full = if cfg_file.is_absolute() {
+            cfg_file.clone()
+        } else {
+            let under_root = root_canon.join(cfg_file);
+            if under_root.is_file() {
+                under_root
+            } else {
+                cfg_file.clone()
+            }
+        };
+        load_explicit_pytest_config_file(
+            &mut cfg,
+            &full,
+            &mut explicit_testpaths,
+            &mut config_addopts_tokens,
+        );
+    } else {
+        inspect_project_pytest_configs(
+            root_canon,
+            &mut cfg,
+            &mut explicit_testpaths,
+            &mut config_addopts_tokens,
+        );
+    }
+
+    let mut addopts_doctest = config_addopts_tokens
+        .iter()
+        .any(|t| t == "--doctest-modules");
+
+    // Apply `-o key=val` overrides in CLI order (last wins, matching pytest).
+    for (key, val) in cli_overrides {
+        match key.as_str() {
+            "testpaths" => {
+                let v = split_ini_values(&val);
+                if !v.is_empty() {
+                    cfg.testpaths = v;
+                    explicit_testpaths = true;
+                }
+            }
+            "python_files" => {
+                let v = split_ini_values(&val);
+                if !v.is_empty() {
+                    cfg.python_files = v;
+                }
+            }
+            "python_classes" => {
+                let v = split_ini_values(&val);
+                if !v.is_empty() {
+                    cfg.python_classes = v;
+                }
+            }
+            "python_functions" => {
+                let v = split_ini_values(&val);
+                if !v.is_empty() {
+                    cfg.python_functions = v;
+                }
+            }
+            "norecursedirs" => {
+                let v = split_ini_values(&val);
+                if !v.is_empty() {
+                    cfg.norecursedirs = v;
+                }
+            }
+            "addopts" => {
+                let toks = split_shell_tokens(&val);
+                addopts_doctest = toks.iter().any(|t| t == "--doctest-modules");
+            }
+            _ => {}
+        }
+    }
+
+    EffectiveDiscoveryConfig {
+        config: cfg,
+        doctest_modules: cli_doctest_modules || addopts_doctest,
+        explicit_testpaths,
+    }
+}
+
+/// Apply `-c <config>`, `-o <key=val>`, `--doctest-modules`, and pytest 9 native TOML fallbacks
+/// on top of `base`, returning `(effective_config, doctest_modules_enabled)`.
+#[must_use]
+pub fn apply_pytest_cli_overrides(
+    project_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+) -> (PyrnConfig, bool) {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let eff = resolve_effective_discovery_config(
+        &root_canon,
+        base,
+        &DiscoveryOptions {
+            config_file,
+            extra_pytest_args,
+            doctest_modules: false,
+        },
+    );
+    (eff.config, eff.doctest_modules)
+}
+
+/// Extract `-c`/`--config-file`, `-o`/`--override-ini`, and post-`--` passthrough pytest args
+/// from a `pyrn run` CLI argument vector so callers using `discover_test_files_with_targets`
+/// automatically stay in sync with pytest config/flag overrides.
+#[must_use]
+pub fn parse_pyrn_run_cli_discovery_args(
+    argv: &[String],
+) -> Option<(Option<PathBuf>, Vec<String>)> {
+    if argv.len() < 2 {
+        return None;
+    }
+    let is_pyrn_bin = Path::new(&argv[0])
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("pyrn"));
+    if !is_pyrn_bin {
+        return None;
+    }
+
+    // Skip global flags (such as `--plain`) before the subcommand name.
+    let mut i = 1usize;
+    while i < argv.len() && argv[i].starts_with('-') {
+        if argv[i] == "--" {
+            return None;
+        }
+        i += 1;
+    }
+    if argv.get(i).map(String::as_str) != Some("run") {
+        return None;
+    }
+    i += 1;
+
+    let mut config_file: Option<PathBuf> = None;
+    let mut extra: Vec<String> = Vec::new();
+    let mut after_sep = false;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        if after_sep {
+            extra.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if tok == "-c" || tok == "--config-file" {
+            if let Some(val) = argv.get(i + 1) {
+                config_file = Some(PathBuf::from(val));
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok.strip_prefix("--config-file=") {
+            if !rest.is_empty() {
+                config_file = Some(PathBuf::from(rest));
+            }
+            i += 1;
+            continue;
+        } else if tok.starts_with("-c") && !tok.starts_with("--") && tok.len() > 2 {
+            config_file = Some(PathBuf::from(&tok[2..]));
+            i += 1;
+            continue;
+        }
+        if tok == "-o" || tok == "--override-ini" {
+            if let Some(val) = argv.get(i + 1) {
+                extra.push("-o".to_owned());
+                extra.push(val.clone());
+                i += 2;
+                continue;
+            }
+        } else if tok.starts_with("--override-ini=")
+            || (tok.starts_with("-o") && !tok.starts_with("--") && tok.contains('='))
+        {
+            extra.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if tok == "--cov" {
+            if argv.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(
+            tok,
+            "--repo"
+                | "--project"
+                | "--rootdir"
+                | "--python"
+                | "--base"
+                | "--changed"
+                | "--role"
+                | "--tier"
+                | "-w"
+                | "-n"
+                | "--workers"
+                | "--cov-out"
+                | "--cov-source"
+                | "--cov-include"
+                | "--cov-omit"
+                | "--cov-config"
+                | "--cov-report"
+                | "--cov-fail-under"
+                | "--metrics-prefix"
+                | "--receipt-out"
+                | "--json-out"
+                | "--junitxml"
+                | "--junit-suite-name"
+                | "--reruns"
+                | "--maxfail"
+                | "--lfnf"
+                | "--test-timeout"
+                | "-m"
+                | "--markers"
+                | "-k"
+                | "--keyword"
+                | "--ignore"
+                | "--ignore-glob"
+                | "--deselect"
+                | "--no-tests-exit-code"
+                | "--cache-dir"
+                | "--trace-in"
+                | "--trace-out"
+                | "--trace-granularity"
+                | "--commit-sha"
+                | "--top-slow"
+                | "--durations"
+                | "--show-failures"
+                | "--tb"
+                | "--capture"
+                | "-W"
+                | "--pythonwarnings"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if config_file.is_none() && extra.is_empty() {
+        None
+    } else {
+        Some((config_file, extra))
+    }
+}
+
+fn process_cli_discovery_args() -> Option<(Option<PathBuf>, Vec<String>)> {
+    let argv: Vec<String> = std::env::args().collect();
+    parse_pyrn_run_cli_discovery_args(&argv)
+}
+
+#[derive(Clone, Debug)]
+struct GitIgnoreRule {
+    pattern: String,
+    anchored: bool,
+    dir_only: bool,
+    negated: bool,
+}
+
+fn find_git_root_and_dirs(start: &Path) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
+    for ancestor in start.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_dir() {
+            let root = clean_canonical_path(
+                fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf()),
+            );
+            let git_dir = clean_canonical_path(fs::canonicalize(&dot_git).unwrap_or(dot_git));
+            return Some((root, git_dir, None));
+        }
+        if dot_git.is_file()
+            && let Some(text) = read_text_lossy(&dot_git)
+        {
+            for line in text.lines() {
+                if let Some(raw) = line.trim().strip_prefix("gitdir:") {
+                    let raw_path = PathBuf::from(raw.trim());
+                    let resolved = if raw_path.is_absolute() {
+                        raw_path
+                    } else {
+                        ancestor.join(raw_path)
+                    };
+                    let git_dir =
+                        clean_canonical_path(fs::canonicalize(&resolved).unwrap_or(resolved));
+                    let common_dir = read_text_lossy(&git_dir.join("commondir")).and_then(|c| {
+                        let trimmed = c.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        let cp = PathBuf::from(trimmed);
+                        let abs = if cp.is_absolute() {
+                            cp
+                        } else {
+                            git_dir.join(cp)
+                        };
+                        Some(clean_canonical_path(fs::canonicalize(&abs).unwrap_or(abs)))
+                    });
+                    let root = clean_canonical_path(
+                        fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf()),
+                    );
+                    return Some((root, git_dir, common_dir));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_unescaped_trailing_spaces(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
+        let mut backslashes = 0usize;
+        let mut idx = end - 1;
+        while idx > 0 && bytes[idx - 1] == b'\\' {
+            backslashes += 1;
+            idx -= 1;
+        }
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &line[..end]
+}
+
+fn parse_gitignore_content(text: &str) -> Vec<GitIgnoreRule> {
+    let mut rules = Vec::new();
+    for raw_line in text.lines() {
+        let no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = strip_unescaped_trailing_spaces(no_cr);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (negated, rest) = if let Some(after) = line.strip_prefix('!') {
+            (true, after)
+        } else {
+            (false, line)
+        };
+        let rest = if let Some(after) = rest.strip_prefix("\\#") {
+            format!("#{after}")
+        } else if let Some(after) = rest.strip_prefix("\\!") {
+            format!("!{after}")
+        } else {
+            rest.to_owned()
+        };
+        let mut pat = rest.as_str();
+        let dir_only = pat.ends_with('/') && !pat.ends_with("\\/");
+        while pat.ends_with('/') && !pat.ends_with("\\/") {
+            pat = &pat[..pat.len() - 1];
+        }
+        if pat.is_empty() {
+            continue;
+        }
+        let anchored = pat.contains('/');
+        let pat = pat.strip_prefix('/').unwrap_or(pat);
+        if pat.is_empty() {
+            continue;
+        }
+        rules.push(GitIgnoreRule {
+            pattern: pat.to_owned(),
+            anchored,
+            dir_only,
+            negated,
+        });
+    }
+    rules
+}
+
+fn match_char_class(pat: &[char], open_idx: usize, ch: char) -> Option<(usize, bool)> {
+    let len = pat.len();
+    let mut i = open_idx + 1;
+    if i >= len {
+        return None;
+    }
+    let negate = matches!(pat[i], '!' | '^');
+    if negate {
+        i += 1;
+    }
+    let start = i;
+    let mut matched = false;
+    while i < len {
+        if pat[i] == ']' && i > start {
+            return Some((i + 1, if negate { !matched } else { matched }));
+        }
+        let c1 = if pat[i] == '\\' && i + 1 < len {
+            i += 1;
+            pat[i]
+        } else {
+            pat[i]
+        };
+        if i + 2 < len && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            let mut end_idx = i + 2;
+            let c2 = if pat[end_idx] == '\\' && end_idx + 1 < len {
+                end_idx += 1;
+                pat[end_idx]
+            } else {
+                pat[end_idx]
+            };
+            if c1 <= ch && ch <= c2 {
+                matched = true;
+            }
+            i = end_idx + 1;
+        } else {
+            if ch == c1 {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn gitignore_glob_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let plen = pat.len();
+    let tlen = txt.len();
+    let cols = tlen + 1;
+    let mut memo = vec![0u8; (plen + 1) * cols];
+
+    fn rec(pat: &[char], txt: &[char], pi: usize, ti: usize, cols: usize, memo: &mut [u8]) -> bool {
+        let key = pi * cols + ti;
+        if memo[key] != 0 {
+            return memo[key] == 2;
+        }
+        let res = if pi == pat.len() {
+            ti == txt.len()
+        } else if pi + 2 < pat.len()
+            && pat[pi] == '*'
+            && pat[pi + 1] == '*'
+            && pat[pi + 2] == '/'
+            && (pi == 0 || pat[pi - 1] == '/')
+        {
+            let at_boundary = ti == 0 || txt[ti - 1] == '/';
+            (at_boundary && rec(pat, txt, pi + 3, ti, cols, memo))
+                || (ti < txt.len() && rec(pat, txt, pi, ti + 1, cols, memo))
+        } else if pi + 1 < pat.len() && pat[pi] == '*' && pat[pi + 1] == '*' {
+            rec(pat, txt, pi + 2, ti, cols, memo)
+                || (ti < txt.len() && rec(pat, txt, pi, ti + 1, cols, memo))
+        } else if pat[pi] == '*' {
+            rec(pat, txt, pi + 1, ti, cols, memo)
+                || (ti < txt.len() && txt[ti] != '/' && rec(pat, txt, pi, ti + 1, cols, memo))
+        } else if pat[pi] == '?' {
+            ti < txt.len() && txt[ti] != '/' && rec(pat, txt, pi + 1, ti + 1, cols, memo)
+        } else if pat[pi] == '[' {
+            if ti < txt.len()
+                && txt[ti] != '/'
+                && let Some((next_pi, ok)) = match_char_class(pat, pi, txt[ti])
+            {
+                ok && rec(pat, txt, next_pi, ti + 1, cols, memo)
+            } else if match_char_class(pat, pi, 'a').is_some() {
+                false
+            } else {
+                ti < txt.len() && txt[ti] == '[' && rec(pat, txt, pi + 1, ti + 1, cols, memo)
+            }
+        } else if pat[pi] == '\\' && pi + 1 < pat.len() {
+            ti < txt.len() && txt[ti] == pat[pi + 1] && rec(pat, txt, pi + 2, ti + 1, cols, memo)
+        } else {
+            ti < txt.len() && txt[ti] == pat[pi] && rec(pat, txt, pi + 1, ti + 1, cols, memo)
+        };
+        memo[key] = if res { 2 } else { 1 };
+        res
+    }
+
+    rec(&pat, &txt, 0, 0, cols, &mut memo)
+}
+
+struct GitIgnoreMatcher {
+    git_root: PathBuf,
+    exclude_rules: Vec<GitIgnoreRule>,
+    dir_rules: RefCell<HashMap<String, Vec<GitIgnoreRule>>>,
+}
+
+impl GitIgnoreMatcher {
+    fn for_repo(root_canon: &Path) -> Option<Self> {
+        let (git_root, git_dir, common_dir) = find_git_root_and_dirs(root_canon)?;
+        let mut exclude_rules = Vec::new();
+        if let Some(ref common) = common_dir
+            && common != &git_dir
+            && let Some(text) = read_text_lossy(&common.join("info").join("exclude"))
+        {
+            exclude_rules.extend(parse_gitignore_content(&text));
+        }
+        if let Some(text) = read_text_lossy(&git_dir.join("info").join("exclude")) {
+            exclude_rules.extend(parse_gitignore_content(&text));
+        }
+        Some(Self {
+            git_root,
+            exclude_rules,
+            dir_rules: RefCell::new(HashMap::new()),
+        })
+    }
+
+    fn ensure_dir_loaded(&self, dir_rel: &str) {
+        if self.dir_rules.borrow().contains_key(dir_rel) {
+            return;
+        }
+        let gi_path = if dir_rel.is_empty() {
+            self.git_root.join(".gitignore")
+        } else {
+            self.git_root.join(dir_rel).join(".gitignore")
+        };
+        let rules = read_text_lossy(&gi_path)
+            .map(|text| parse_gitignore_content(&text))
+            .unwrap_or_default();
+        self.dir_rules
+            .borrow_mut()
+            .insert(dir_rel.to_owned(), rules);
+    }
+
+    fn eval_rules(rules: &[GitIgnoreRule], sub_rel: &str, is_dir: bool, ignored: &mut bool) {
+        let basename = sub_rel.rsplit('/').next().unwrap_or(sub_rel);
+        for rule in rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let matched = if rule.anchored {
+                gitignore_glob_match(&rule.pattern, sub_rel)
+            } else {
+                gitignore_glob_match(&rule.pattern, basename)
+            };
+            if matched {
+                *ignored = !rule.negated;
+            }
+        }
+    }
+
+    fn is_single_path_ignored(&self, rel: &str, is_dir: bool) -> bool {
+        let mut ignored = false;
+        Self::eval_rules(&self.exclude_rules, rel, is_dir, &mut ignored);
+
+        self.ensure_dir_loaded("");
+        if let Some(root_rules) = self.dir_rules.borrow().get("") {
+            Self::eval_rules(root_rules, rel, is_dir, &mut ignored);
+        }
+
+        let mut search_from = 0usize;
+        while let Some(slash_offset) = rel[search_from..].find('/') {
+            let dir_end = search_from + slash_offset;
+            let dir_rel = &rel[..dir_end];
+            let sub_rel = &rel[dir_end + 1..];
+            if !sub_rel.is_empty() {
+                self.ensure_dir_loaded(dir_rel);
+                if let Some(rules) = self.dir_rules.borrow().get(dir_rel) {
+                    Self::eval_rules(rules, sub_rel, is_dir, &mut ignored);
+                }
+            }
+            search_from = dir_end + 1;
+        }
+
+        ignored
+    }
+
+    fn is_ignored(&self, abs_path: &Path, is_dir: bool) -> bool {
+        let Ok(rel_os) = abs_path.strip_prefix(&self.git_root) else {
+            return false;
+        };
+        let rel = normalize_rel_path(&rel_os.to_string_lossy());
+        if rel.is_empty() {
+            return false;
+        }
+        // Check ancestor directories first (matching git's directory-pruning semantics).
+        let mut search_from = 0usize;
+        while let Some(slash_offset) = rel[search_from..].find('/') {
+            let dir_end = search_from + slash_offset;
+            let ancestor_rel = &rel[..dir_end];
+            if self.is_single_path_ignored(ancestor_rel, true) {
+                return true;
+            }
+            search_from = dir_end + 1;
+        }
+        self.is_single_path_ignored(&rel, is_dir)
+    }
+}
+
 /// Discover test files under `targets` (files, directories, or `file::nodeid` targets) honoring
 /// `PyrnConfig` (`testpaths` and `python_files`, e.g. `test_*.py` AND `*_test.py`), returning both
 /// discovered files and the resolved target restrictions.
@@ -408,17 +1637,64 @@ pub fn discover_test_files_with_targets(
     exclude_markers: Option<&str>,
     config: &PyrnConfig,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
+    if let Some((cli_cfg, cli_extra)) = process_cli_discovery_args() {
+        return discover_test_files_with_options(
+            project_root,
+            targets,
+            exclude_markers,
+            config,
+            &DiscoveryOptions {
+                config_file: cli_cfg.as_deref(),
+                extra_pytest_args: &cli_extra,
+                doctest_modules: false,
+            },
+        );
+    }
+    discover_test_files_with_options(
+        project_root,
+        targets,
+        exclude_markers,
+        config,
+        &DiscoveryOptions::default(),
+    )
+}
+
+/// Discover test files with explicit CLI/config discovery overrides (`-c`, `-o`,
+/// `--doctest-modules`, pytest 9 `pytest.toml`/`[tool.pytest]`, and missing-`tests/` root
+/// fallback).
+pub fn discover_test_files_with_options(
+    project_root: &Path,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
     let resolved = resolve_targets(&root_canon, targets)?;
+    let effective = resolve_effective_discovery_config(&root_canon, config, options);
+    let cfg = &effective.config;
+    let doctest_modules = effective.doctest_modules;
+    let gitignore = GitIgnoreMatcher::for_repo(&root_canon);
 
     let mut seen = BTreeMap::<String, PathBuf>::new();
     let effective_targets: Vec<String> = if resolved.is_empty() {
-        if config.testpaths.is_empty() {
-            vec!["tests".to_owned()]
+        if cfg.testpaths.is_empty() {
+            vec![".".to_owned()]
+        } else if doctest_modules && !effective.explicit_testpaths {
+            // `--doctest-modules` without explicit `testpaths` searches the whole repo root so
+            // source packages (e.g. `src/`) are discovered alongside `tests/`.
+            vec![".".to_owned()]
+        } else if !effective.explicit_testpaths
+            && cfg.testpaths.len() == 1
+            && cfg.testpaths[0] == "tests"
+            && !root_canon.join("tests").exists()
+        {
+            // Default `["tests"]` falls back to repo root `.` when no `tests/` directory exists.
+            vec![".".to_owned()]
         } else {
-            config.testpaths.clone()
+            cfg.testpaths.clone()
         }
     } else {
         resolved.file_targets.clone()
@@ -434,8 +1710,7 @@ pub fn discover_test_files_with_targets(
         if full.is_file() {
             let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
             let rel = to_rel_posix(&root_canon, &canon);
-            if canon.extension().and_then(|e| e.to_str()) == Some("py") && !config.is_ignored(&rel)
-            {
+            if canon.extension().and_then(|e| e.to_str()) == Some("py") && !cfg.is_ignored(&rel) {
                 seen.insert(rel, canon);
             }
             continue;
@@ -443,7 +1718,12 @@ pub fn discover_test_files_with_targets(
         if full.is_dir() {
             let full = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
             let dir_rel = to_rel_posix(&root_canon, &full);
-            if !dir_rel.is_empty() && config.is_ignored(&dir_rel) {
+            if !dir_rel.is_empty()
+                && (cfg.is_ignored(&dir_rel)
+                    || gitignore
+                        .as_ref()
+                        .is_some_and(|gi| gi.is_ignored(&full, true)))
+            {
                 continue;
             }
             for entry in WalkDir::new(&full)
@@ -455,7 +1735,12 @@ pub fn discover_test_files_with_targets(
                     let name = e.file_name().to_str().unwrap_or("");
                     if e.depth() > 0 && e.file_type().is_dir() {
                         let rel = to_rel_posix(&root_canon, e.path());
-                        if config.is_ignored(&rel) || config.is_norecursedir(name, Some(&rel)) {
+                        if cfg.is_ignored(&rel)
+                            || cfg.is_norecursedir(name, Some(&rel))
+                            || gitignore
+                                .as_ref()
+                                .is_some_and(|gi| gi.is_ignored(e.path(), true))
+                        {
                             return false;
                         }
                     }
@@ -465,9 +1750,14 @@ pub fn discover_test_files_with_targets(
             {
                 if entry.file_type().is_file() {
                     let rel = to_rel_posix(&root_canon, entry.path());
-                    if config.matches_test_filename(&rel)
-                        && !config.is_ignored(&rel)
-                        && !config.has_norecursedir_ancestor(&rel)
+                    let matches_file = cfg.matches_test_filename(&rel)
+                        || (doctest_modules && rel.ends_with(".py") && !is_conftest_rel(&rel));
+                    if matches_file
+                        && !cfg.is_ignored(&rel)
+                        && !cfg.has_norecursedir_ancestor(&rel)
+                        && !gitignore
+                            .as_ref()
+                            .is_some_and(|gi| gi.is_ignored(entry.path(), false))
                     {
                         seen.insert(rel, entry.path().to_path_buf());
                     }
@@ -476,21 +1766,29 @@ pub fn discover_test_files_with_targets(
         }
     }
 
-    let expr_forces_serial = exclude_markers
-        .is_some_and(|expr| expr_requires_serial_marker(expr, &config.serial_markers));
+    let expr_forces_serial =
+        exclude_markers.is_some_and(|expr| expr_requires_serial_marker(expr, &cfg.serial_markers));
 
     let mut out = Vec::with_capacity(seen.len());
+    let mut hint_entries = Vec::with_capacity(seen.len());
+    let mut io_heavy_files = 0usize;
+    let mut cold_work_ms = 0.0f64;
+
     for (rel_path, abs_path) in seen {
-        let content = fs::read_to_string(&abs_path)
+        // PEP 263 allows Latin-1 / CP1252 / non-UTF-8 source encodings in valid Python files;
+        // decode lossily so static classification never crashes on non-UTF-8 test files.
+        let raw_bytes = fs::read(&abs_path)
             .with_context(|| format!("read discovered test file {}", abs_path.display()))?;
+        let content = String::from_utf8_lossy(&raw_bytes);
         let line_count = content.lines().count();
         let estimated_tests = estimate_test_count(&content);
         let has_module_fixture = MODULE_FIXTURE_INDICATORS
             .iter()
             .any(|pat| content.contains(pat));
+        let file_hints = detect_file_hints(&content);
 
         let has_serial = expr_forces_serial
-            || config.serial_markers.iter().any(|marker| {
+            || cfg.serial_markers.iter().any(|marker| {
                 let m = marker.trim();
                 !m.is_empty()
                     && marker_used_in_source(&content, m)
@@ -506,6 +1804,20 @@ pub fn discover_test_files_with_targets(
             ResourceLane::Hermetic
         };
 
+        if lane != ResourceLane::SerialExternal {
+            if file_hints.has_blocking_io {
+                io_heavy_files += 1;
+            }
+            if lane == ResourceLane::SqliteDjango {
+                cold_work_ms += (estimated_tests as f64) * 22.0 + (line_count as f64) * 0.08 + 20.0;
+            } else if file_hints.has_blocking_io {
+                cold_work_ms += (estimated_tests as f64) * 120.0 + (line_count as f64) * 0.08;
+            } else {
+                cold_work_ms += (estimated_tests as f64) * 1.5 + (line_count as f64) * 0.08 + 9.0;
+            }
+        }
+
+        hint_entries.push((abs_path.clone(), file_hints));
         out.push(DiscoveredFile {
             rel_path,
             abs_path,
@@ -515,6 +1827,18 @@ pub fn discover_test_files_with_targets(
             has_module_fixture,
         });
     }
+
+    record_file_hints(&hint_entries);
+    record_project_workload_hints(
+        root_canon,
+        ProjectWorkloadHints {
+            file_count: out.len(),
+            io_heavy_files,
+            cold_work_ms,
+            is_auto_mode: None,
+            planned_auto_workers: None,
+        },
+    );
 
     Ok((out, resolved))
 }
@@ -949,20 +2273,43 @@ pub struct RepoFingerprint {
 /// and respects `PyrnConfig.python_files` globs like `test_*.py` and `*_test.py`).
 #[must_use]
 pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFingerprint {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let gitignore = GitIgnoreMatcher::for_repo(&root_canon);
     let mut core_entries: Vec<(String, [u8; 32])> = Vec::new();
     let mut test_files = BTreeMap::new();
 
-    for entry in WalkDir::new(project_root)
+    for entry in WalkDir::new(&root_canon)
         .max_depth(7)
         .into_iter()
-        .filter_entry(|e| !should_skip_walk_dir(project_root, e))
+        .filter_entry(|e| {
+            if should_skip_walk_dir(&root_canon, e) {
+                return false;
+            }
+            if e.depth() > 0
+                && e.file_type().is_dir()
+                && gitignore
+                    .as_ref()
+                    .is_some_and(|gi| gi.is_ignored(e.path(), true))
+            {
+                return false;
+            }
+            true
+        })
         .flatten()
     {
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
-        let rel = to_rel_posix(project_root, path);
+        if gitignore
+            .as_ref()
+            .is_some_and(|gi| gi.is_ignored(path, false))
+        {
+            continue;
+        }
+        let rel = to_rel_posix(&root_canon, path);
         let is_py = rel.ends_with(".py");
         let is_cfg = rel == "pyproject.toml"
             || rel == ".pyrn.toml"

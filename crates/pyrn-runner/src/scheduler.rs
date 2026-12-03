@@ -288,12 +288,31 @@ impl AffinityWorkQueue {
 
         let mut next_id = 1usize;
 
+        let is_auto = crate::discovery::project_is_auto_mode_for_files(files);
+        let planning_workers = if is_auto {
+            recommend_worker_count(files, history, workers).max(1)
+        } else {
+            workers.max(1)
+        };
+
         let file_count = files.len();
-        let total_est_ms: f64 = files
-            .iter()
-            .filter(|f| f.lane != ResourceLane::SerialExternal)
-            .map(|f| estimate_file_ms(f, history))
-            .sum();
+        let mut parallel_test_counts = Vec::with_capacity(files.len());
+        let mut total_est_ms = 0.0f64;
+        let mut total_tests = 0usize;
+        for f in files {
+            if f.lane != ResourceLane::SerialExternal {
+                total_est_ms += estimate_file_ms(f, history);
+                total_tests += f.estimated_tests;
+                parallel_test_counts.push(f.estimated_tests);
+            }
+        }
+        let median_tests = if parallel_test_counts.is_empty() {
+            1
+        } else {
+            parallel_test_counts.sort_unstable();
+            parallel_test_counts[parallel_test_counts.len() / 2].max(1)
+        };
+        let worker_test_share = (total_tests as f64) / (planning_workers as f64);
 
         for f in files {
             let explicit = nodeid_filters_by_file
@@ -316,14 +335,22 @@ impl AffinityWorkQueue {
             // Split large explicit nodeid subsets cleanly across shards too.
             if let Some(nids) = explicit {
                 let shards = if shard_heavy
-                    && workers >= 2
+                    && planning_workers >= 2
                     && f.lane != ResourceLane::SerialExternal
-                    && !f.has_module_fixture
                     && nids.len() >= 8
                 {
-                    compute_shard_count(f, est_ms, workers, total_est_ms, file_count)
-                        .min(nids.len() / 4)
-                        .max(1)
+                    compute_file_shard_count(
+                        f,
+                        est_ms,
+                        history,
+                        planning_workers,
+                        total_est_ms,
+                        file_count,
+                        median_tests,
+                        worker_test_share,
+                    )
+                    .min(nids.len() / 4)
+                    .max(1)
                 } else {
                     1
                 };
@@ -384,15 +411,21 @@ impl AffinityWorkQueue {
                 continue;
             }
 
-            let shards = if shard_heavy
-                && workers >= 2
-                && f.lane != ResourceLane::SerialExternal
-                && !f.has_module_fixture
-            {
-                compute_shard_count(f, est_ms, workers, total_est_ms, file_count)
-            } else {
-                1
-            };
+            let shards =
+                if shard_heavy && planning_workers >= 2 && f.lane != ResourceLane::SerialExternal {
+                    compute_file_shard_count(
+                        f,
+                        est_ms,
+                        history,
+                        planning_workers,
+                        total_est_ms,
+                        file_count,
+                        median_tests,
+                        worker_test_share,
+                    )
+                } else {
+                    1
+                };
 
             for shard_idx in 0..shards {
                 let unit = WorkUnit {
@@ -416,10 +449,10 @@ impl AffinityWorkQueue {
             }
         }
 
-        // Batch tiny unsharded single-file units in large suites to cut repeated pytest
+        // Batch tiny unsharded single-file units smoothly to cut repeated pytest
         // collection and fixture-manager setup overhead while preserving LPT load balance.
-        hermetic_units = batch_small_units(hermetic_units, workers, &mut next_id);
-        sqlite_units = batch_small_units(sqlite_units, workers, &mut next_id);
+        hermetic_units = batch_small_units(hermetic_units, planning_workers, history, &mut next_id);
+        sqlite_units = batch_small_units(sqlite_units, planning_workers, history, &mut next_id);
         hermetic_units.extend(batch_empty_candidate_units(empty_herm_units, &mut next_id));
         sqlite_units.extend(batch_empty_candidate_units(
             empty_sqlite_units,
@@ -440,6 +473,10 @@ impl AffinityWorkQueue {
 
         let total_hermetic = hermetic_units.len();
         let total_sqlite = sqlite_units.len();
+
+        if is_auto {
+            crate::discovery::record_project_auto_plan_for_files(files, planning_workers);
+        }
 
         let queue = Self {
             hermetic: VecDeque::from(hermetic_units),
@@ -546,9 +583,109 @@ pub fn plan_worker_split(
     (herm_w, sqlite_w)
 }
 
+/// Recommend an auto worker count for `files` bounded by `max_workers` so tiny/fast suites do
+/// not pay 16-32 cold interpreter spawn overhead while skewed, DB, or I/O-heavy suites saturate
+/// the available pool.
+#[must_use]
+pub fn recommend_worker_count(
+    files: &[DiscoveredFile],
+    history: &TimingHistory,
+    max_workers: usize,
+) -> usize {
+    let mut parallel_count = 0usize;
+    let mut measured_count = 0usize;
+    let mut measured_total_ms = 0.0f64;
+    let mut cold_total_ms = 0.0f64;
+    let mut io_count = 0usize;
+    let mut db_count = 0usize;
+    let mut max_file_tests = 0usize;
+    let mut test_counts = Vec::with_capacity(files.len());
+
+    for f in files {
+        if f.lane == ResourceLane::SerialExternal {
+            continue;
+        }
+        parallel_count += 1;
+        test_counts.push(f.estimated_tests);
+        max_file_tests = max_file_tests.max(f.estimated_tests);
+        if let Some(&hist_ms) = history.file_ms.get(&f.rel_path) {
+            measured_count += 1;
+            measured_total_ms += hist_ms.max(0.0);
+        }
+        let is_io = crate::discovery::file_has_blocking_io(&f.abs_path);
+        if is_io {
+            io_count += 1;
+        }
+        if f.lane == ResourceLane::SqliteDjango {
+            db_count += 1;
+            cold_total_ms +=
+                (f.estimated_tests as f64) * 22.0 + (f.line_count as f64) * 0.08 + 20.0;
+        } else if is_io {
+            cold_total_ms += (f.estimated_tests as f64) * 120.0 + (f.line_count as f64) * 0.08;
+        } else {
+            cold_total_ms += (f.estimated_tests as f64) * 1.5 + (f.line_count as f64) * 0.08 + 9.0;
+        }
+    }
+
+    if parallel_count == 0 {
+        return 0;
+    }
+    let cap = max_workers.max(1);
+    if cap == 1 {
+        return 1;
+    }
+
+    // Warm run: use actual measured durations plus realistic per-file collection/import cost
+    // so multi-file fast suites (40-100 files) never collapse down to 2-3 workers.
+    if measured_count.saturating_mul(4) >= parallel_count.saturating_mul(3) {
+        let work_ms = measured_total_ms + (parallel_count as f64) * 14.0;
+        let target_per_worker = if cap > 16 && measured_total_ms < (cap as f64) * 500.0 {
+            350.0
+        } else {
+            170.0
+        };
+        let ideal = (work_ms / target_per_worker).ceil().max(1.0) as usize;
+        let floor = if parallel_count >= 64 {
+            6.min(cap)
+        } else if parallel_count >= 16 {
+            4.min(cap)
+        } else if parallel_count >= 4 {
+            2.min(cap)
+        } else {
+            1
+        };
+        return ideal.clamp(floor, cap);
+    }
+
+    // Cold run: I/O-bound and DB-heavy suites get full concurrency; pure-CPU fast suites scale
+    // proportionally to estimated work so we do not over-spawn 16 cold workers for <1s suites.
+    if io_count > 0 || db_count.saturating_mul(2) >= parallel_count {
+        let ideal = (cold_total_ms / 180.0).ceil().max(1.0) as usize;
+        return ideal.clamp(4.min(cap), cap);
+    }
+
+    test_counts.sort_unstable();
+    let median_tests = test_counts[test_counts.len() / 2].max(1);
+    if max_file_tests >= 24 && max_file_tests >= median_tests.saturating_mul(8) {
+        return cap;
+    }
+
+    let ideal = (cold_total_ms / 200.0).ceil().max(1.0) as usize;
+    let floor = if max_file_tests >= 24 && max_file_tests >= median_tests.saturating_mul(4) {
+        8.min(cap)
+    } else if parallel_count >= 16 {
+        4.min(cap)
+    } else if parallel_count >= 4 {
+        2.min(cap)
+    } else {
+        1
+    };
+    ideal.clamp(floor, cap)
+}
+
 fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
     if let Some(&hist_ms) = history.file_ms.get(&f.rel_path) {
-        return hist_ms.max(10.0);
+        return hist_ms.max(1.0);
     }
     let per_test = match f.lane {
         ResourceLane::Hermetic => 1.5,
@@ -559,14 +696,17 @@ fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
     (f.estimated_tests as f64 * per_test + import_prior).max(15.0)
 }
 
-fn batch_small_units(units: Vec<WorkUnit>, workers: usize, next_id: &mut usize) -> Vec<WorkUnit> {
-    let min_unbatched = workers.max(1) * 6;
-    if units.len() <= min_unbatched {
+fn batch_small_units(
+    units: Vec<WorkUnit>,
+    workers: usize,
+    history: &TimingHistory,
+    next_id: &mut usize,
+) -> Vec<WorkUnit> {
+    if units.len() <= 1 {
         return units;
     }
 
     const SMALL_UNIT_MAX_MS: f64 = 400.0;
-    const BATCH_MAX_FILES: usize = 6;
     const BATCH_MAX_MS: f64 = 1200.0;
 
     let mut kept = Vec::with_capacity(units.len());
@@ -585,7 +725,42 @@ fn batch_small_units(units: Vec<WorkUnit>, workers: usize, next_id: &mut usize) 
         }
     }
 
-    if small.len() <= workers.max(1) * 2 {
+    const MIN_FILES_TO_BATCH: usize = 8;
+    let w = workers.max(1);
+    let all_warm = !small.is_empty()
+        && small
+            .iter()
+            .all(|u| history.file_ms.contains_key(&u.paths[0]));
+
+    // Defense in depth on cold runs: never glue two heavier static-outlier files (e.g. two
+    // adjacent 20-test files in a sea of 5-test files) into the same multi-file batch.
+    if !all_warm && small.len() >= 6 {
+        let mut ests: Vec<f64> = small.iter().map(|u| u.estimated_ms).collect();
+        ests.sort_by(f64::total_cmp);
+        let median_ms = ests[ests.len() / 2];
+        let outlier_cutoff = (median_ms * 1.75).max(30.0);
+        let mut filtered = Vec::with_capacity(small.len());
+        for u in small {
+            if u.estimated_ms > outlier_cutoff {
+                kept.push(u);
+            } else {
+                filtered.push(u);
+            }
+        }
+        small = filtered;
+    }
+
+    // Smooth monotonic target unit count (~3x workers up to 8w, then tapering gently so high
+    // worker counts like 16-32 never hit a sudden batching cliff while preserving >=3-4 waves
+    // on smaller pools to prevent cold straggler imbalance). Never batch tiny <=8-file suites
+    // so `-x`/`--maxfail` early-stop and crash isolation retain single-file granularity.
+    let target_batches = if all_warm {
+        (w * 2).min(w + 16).max(w).max(MIN_FILES_TO_BATCH)
+    } else {
+        (w * 3).min(w + 24).max(MIN_FILES_TO_BATCH)
+    };
+
+    if small.len() <= target_batches {
         kept.extend(small);
         return kept;
     }
@@ -593,9 +768,14 @@ fn batch_small_units(units: Vec<WorkUnit>, workers: usize, next_id: &mut usize) 
     // Group tiny files deterministically by parent directory/path order so conftest locality is high.
     small.sort_by(|a, b| a.paths.cmp(&b.paths));
 
-    let mut current_paths: Vec<String> = Vec::new();
-    let mut current_ms = 0.0f64;
-    let mut current_lane = small[0].lane;
+    let max_files_per_batch = if all_warm { 8 } else { 6 };
+    let n = small.len();
+    let num_batches = target_batches
+        .max(n.div_ceil(max_files_per_batch))
+        .min(n)
+        .max(1);
+    let base_size = n / num_batches;
+    let remainder = n % num_batches;
 
     let flush = |paths: &mut Vec<String>,
                  ms: &mut f64,
@@ -621,31 +801,40 @@ fn batch_small_units(units: Vec<WorkUnit>, workers: usize, next_id: &mut usize) 
         *ms = 0.0;
     };
 
-    for u in small {
-        let would_exceed = !current_paths.is_empty()
-            && (current_paths.len() >= BATCH_MAX_FILES
-                || current_ms + u.estimated_ms > BATCH_MAX_MS
-                || current_lane != u.lane);
-        if would_exceed {
-            flush(
-                &mut current_paths,
-                &mut current_ms,
-                current_lane,
-                &mut kept,
-                next_id,
-            );
+    let mut small_iter = small.into_iter();
+    for batch_idx in 0..num_batches {
+        let target_len = base_size + usize::from(batch_idx < remainder);
+        let mut current_paths: Vec<String> = Vec::with_capacity(target_len);
+        let mut current_ms = 0.0f64;
+        let mut current_lane = ResourceLane::Hermetic;
+
+        for _ in 0..target_len {
+            let Some(u) = small_iter.next() else {
+                break;
+            };
+            let would_exceed = !current_paths.is_empty()
+                && (current_ms + u.estimated_ms > BATCH_MAX_MS || current_lane != u.lane);
+            if would_exceed {
+                flush(
+                    &mut current_paths,
+                    &mut current_ms,
+                    current_lane,
+                    &mut kept,
+                    next_id,
+                );
+            }
+            current_lane = u.lane;
+            current_paths.extend(u.paths);
+            current_ms += u.estimated_ms;
         }
-        current_lane = u.lane;
-        current_paths.extend(u.paths);
-        current_ms += u.estimated_ms;
+        flush(
+            &mut current_paths,
+            &mut current_ms,
+            current_lane,
+            &mut kept,
+            next_id,
+        );
     }
-    flush(
-        &mut current_paths,
-        &mut current_ms,
-        current_lane,
-        &mut kept,
-        next_id,
-    );
 
     kept
 }
@@ -698,20 +887,191 @@ fn batch_empty_candidate_units(mut units: Vec<WorkUnit>, next_id: &mut usize) ->
     out
 }
 
-fn compute_shard_count(
+fn file_test_durations(history: &TimingHistory, rel_path: &str) -> Vec<f64> {
+    let prefix = format!("{rel_path}::");
+    history
+        .test_ms
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .map(|(_, &ms)| ms.max(0.0))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_file_shard_count(
     f: &DiscoveredFile,
     est_ms: f64,
+    history: &TimingHistory,
     workers: usize,
     total_est_ms: f64,
     file_count: usize,
+    median_tests: usize,
+    worker_test_share: f64,
 ) -> usize {
-    let max_shards = (workers / 2).clamp(2, 8);
-    // When there are already plenty of files to saturate every worker, avoid re-collecting
-    // medium files multiple times unless a file is a genuine tail-skew risk relative to the
-    // per-worker share of the run.
+    let has_history = history.file_ms.contains_key(&f.rel_path);
+    if f.has_module_fixture {
+        if crate::discovery::has_strict_module_hook(&f.abs_path) {
+            return 1;
+        }
+        return compute_module_fixture_shard_count(
+            f,
+            est_ms,
+            has_history,
+            history,
+            workers,
+            total_est_ms,
+            file_count,
+            median_tests,
+            worker_test_share,
+        );
+    }
+
+    compute_shard_count(
+        f,
+        est_ms,
+        has_history,
+        history,
+        workers,
+        total_est_ms,
+        file_count,
+        median_tests,
+        worker_test_share,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_module_fixture_shard_count(
+    f: &DiscoveredFile,
+    est_ms: f64,
+    has_history: bool,
+    history: &TimingHistory,
+    workers: usize,
+    total_est_ms: f64,
+    file_count: usize,
+    median_tests: usize,
+    worker_test_share: f64,
+) -> usize {
+    let max_shards = workers.clamp(2, 32);
+    let worker_share_ms = total_est_ms / (workers.max(1) as f64);
+
+    if has_history {
+        let mut durs = file_test_durations(history, &f.rel_path);
+        let item_count = if durs.len() >= 4 {
+            durs.len()
+        } else {
+            f.estimated_tests
+        };
+        if item_count < 8 {
+            return 1;
+        }
+
+        let (est_fixture_ms, parallel_work_ms) = if durs.len() >= 4 {
+            durs.sort_by(f64::total_cmp);
+            let median_test = durs[durs.len() / 2];
+            let max_test = *durs.last().unwrap_or(&0.0);
+            let fixture_ms = (max_test - median_test).max(0.0);
+            let body_ms = (est_ms - fixture_ms).max(0.0);
+            if body_ms < fixture_ms * 2.5 {
+                // Module fixture setup dominates test execution; duplicating it would not pay off.
+                return 1;
+            }
+            (fixture_ms, body_ms)
+        } else {
+            if est_ms < 3000.0 || f.estimated_tests < 16 {
+                return 1;
+            }
+            (0.0, est_ms)
+        };
+
+        if est_ms < (worker_share_ms * 1.5).max(1500.0) {
+            return 1;
+        }
+        let target_ms = (worker_share_ms * 0.6).max(est_fixture_ms * 2.0).max(400.0);
+        let needed = (parallel_work_ms / target_ms).ceil() as usize;
+        let item_cap = (item_count / 4).max(2);
+        return needed.clamp(2, max_shards.min(item_cap));
+    }
+
+    // Cold run on a `@pytest.fixture(scope="module")` file (already verified to have no
+    // imperative `setUpModule`/`setup_module`/`scope="package"` hook): only shard when the file
+    // is an extreme static test-count skew outlier relative to the rest of the suite.
+    if file_count >= 6 && f.estimated_tests >= 24 {
+        let test_skew = (f.estimated_tests as f64) / (median_tests.max(1) as f64);
+        let share_ratio = (f.estimated_tests as f64) / worker_test_share.max(1.0);
+        if test_skew >= 8.0 && share_ratio >= 2.0 {
+            let target_tests = (worker_test_share * 0.5).max(4.0);
+            let needed = ((f.estimated_tests as f64) / target_tests).ceil() as usize;
+            let cold_cap = (workers / 2)
+                .clamp(2, 16)
+                .min((f.estimated_tests / 4).max(2));
+            return needed.clamp(2, cold_cap);
+        }
+    }
+
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_shard_count(
+    f: &DiscoveredFile,
+    est_ms: f64,
+    has_history: bool,
+    history: &TimingHistory,
+    workers: usize,
+    total_est_ms: f64,
+    file_count: usize,
+    median_tests: usize,
+    worker_test_share: f64,
+) -> usize {
+    let max_shards = workers.clamp(2, 32);
+    let worker_share_ms = total_est_ms / (workers.max(1) as f64);
+
+    if has_history {
+        // Warm runs have measured per-file durations: shard any genuine tail straggler that
+        // exceeds a worker's fair share (without the old punitive 3,000 ms floor!).
+        let tail_threshold = (worker_share_ms * 1.15).max(450.0);
+        if est_ms < tail_threshold {
+            return 1;
+        }
+        let item_count = file_test_durations(history, &f.rel_path)
+            .len()
+            .max(f.estimated_tests);
+        let item_cap = item_count / 2;
+        if item_cap < 2 {
+            return 1;
+        }
+        let target_shard_ms = (worker_share_ms * 0.6).max(350.0);
+        let needed = (est_ms / target_shard_ms).ceil() as usize;
+        return needed.clamp(2, max_shards.min(item_cap));
+    }
+
+    // Cold-run static test-count skew heuristic: proactively shard extreme outlier files
+    // (e.g. a 30-test file alongside 30 1-test files, or two 20-test heavy files alongside
+    // 68 5-test files) even before timing history exists.
+    if file_count >= 6 && f.estimated_tests >= 16 {
+        let test_skew = (f.estimated_tests as f64) / (median_tests.max(1) as f64);
+        let share_ratio = (f.estimated_tests as f64) / worker_test_share.max(1.0);
+        if test_skew >= 3.5 && share_ratio >= 1.4 {
+            let target_tests = (worker_test_share * 0.5).max(4.0);
+            let needed = ((f.estimated_tests as f64) / target_tests).ceil() as usize;
+            let item_cap = (f.estimated_tests / 4).max(2);
+            return needed.clamp(2, max_shards.min(item_cap));
+        }
+        if f.lane == ResourceLane::Hermetic
+            && f.estimated_tests >= 20
+            && test_skew >= 3.5
+            && share_ratio >= 0.75
+        {
+            let needed = test_skew.floor() as usize;
+            let item_cap = (f.estimated_tests / 4).max(2);
+            return needed.clamp(2, max_shards.min(item_cap));
+        }
+    }
+
+    // When there are already plenty of cold unmeasured files without test-count skew, avoid
+    // over-sharding medium files until measured history proves a heavy tail.
     if file_count >= workers.max(1) * 4 {
-        let worker_share_ms = total_est_ms / (workers.max(1) as f64);
-        let tail_threshold = (worker_share_ms * 0.25).max(3000.0);
+        let tail_threshold = (worker_share_ms * 1.5).max(3000.0);
         if est_ms < tail_threshold {
             return 1;
         }
