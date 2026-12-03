@@ -331,18 +331,18 @@ impl PyrnConfig {
         {
             cfg.pytest_config_source = Some("pyproject.toml".to_string());
             explicit_testpaths |= cfg.apply_pyproject_pytest_options_tracking(text);
-        } else if let Some(ref text) = tox_ini {
-            let (found, set_tp) = cfg.apply_pytest_ini_tracking(text, "pytest");
-            if found {
-                cfg.pytest_config_source = Some("tox.ini".to_string());
-                explicit_testpaths |= set_tp;
-            }
-        } else if let Some(ref text) = setup_cfg {
-            let (found, set_tp) = cfg.apply_pytest_ini_tracking(text, "tool:pytest");
-            if found {
-                cfg.pytest_config_source = Some("setup.cfg".to_string());
-                explicit_testpaths |= set_tp;
-            }
+        } else if let Some(ref text) = tox_ini
+            && parse_ini_section(text, "pytest").is_some()
+        {
+            let (_, set_tp) = cfg.apply_pytest_ini_tracking(text, "pytest");
+            cfg.pytest_config_source = Some("tox.ini".to_string());
+            explicit_testpaths |= set_tp;
+        } else if let Some(ref text) = setup_cfg
+            && parse_ini_section(text, "tool:pytest").is_some()
+        {
+            let (_, set_tp) = cfg.apply_pytest_ini_tracking(text, "tool:pytest");
+            cfg.pytest_config_source = Some("setup.cfg".to_string());
+            explicit_testpaths |= set_tp;
         }
 
         // 2. Always apply `[tool.hatch.build.targets.wheel]`, `[tool.setuptools*]`,

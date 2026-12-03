@@ -1216,7 +1216,7 @@ impl DependencyGraph {
                 }
                 for dir in &agg.listed_dirs {
                     let norm_dir = normalize_rel_path(dir).trim_matches('/').to_string();
-                    if norm_dir.is_empty() || norm_dir == "." || is_broad_code_root(&norm_dir) {
+                    if norm_dir.is_empty() || norm_dir == "." {
                         continue;
                     }
                     dir_watchers
@@ -1697,7 +1697,9 @@ impl DependencyGraph {
                         }
                         if let Some(deps) = self.reverse_deps.get(&curr_ref) {
                             for d in deps {
-                                if seen_del.insert(d.clone()) {
+                                if !self.is_non_transitive_asset_edge(d, &curr_ref)
+                                    && seen_del.insert(d.clone())
+                                {
                                     q_del.push_back(d.clone());
                                 }
                             }
@@ -1989,7 +1991,9 @@ impl DependencyGraph {
                         }
                         if let Some(deps) = self.reverse_deps.get(&curr_w) {
                             for d in deps {
-                                if seen_w.insert(d.clone()) {
+                                if !self.is_non_transitive_asset_edge(d, &curr_w)
+                                    && seen_w.insert(d.clone())
+                                {
                                     q_w.push_back(d.clone());
                                 }
                             }
@@ -2056,7 +2060,9 @@ impl DependencyGraph {
                         }
                         if let Some(deps) = self.reverse_deps.get(&curr_ref) {
                             for d in deps {
-                                if seen_missing.insert(d.clone()) {
+                                if !self.is_non_transitive_asset_edge(d, &curr_ref)
+                                    && seen_missing.insert(d.clone())
+                                {
                                     q_missing.push_back(d.clone());
                                 }
                             }
@@ -2345,6 +2351,23 @@ impl DependencyGraph {
     #[must_use]
     pub fn has_pure_static_import_closure(&self, file_path: &str) -> bool {
         self.collection_import_closure(file_path).0
+    }
+
+    /// Return `true` iff `dep -> target` is strictly a non-executing repo-asset edge (so transitive
+    /// edits to `target`'s own dependencies should not propagate into `dep`).
+    fn is_non_transitive_asset_edge(&self, dep: &str, target: &str) -> bool {
+        let Some(detail) = self.forward_deps.get(dep).and_then(|m| m.get(target)) else {
+            return false;
+        };
+        if !edge_is_only_repo_asset(detail) {
+            return false;
+        }
+        let dep_can_exec_assets = self
+            .py_files
+            .get(dep)
+            .map(|p| p.parse_fallback || p.uses_dynamic_file_exec)
+            .unwrap_or(true);
+        !dep_can_exec_assets
     }
 
     /// Return `true` iff `start` is itself a test file or can reach at least one test file via
