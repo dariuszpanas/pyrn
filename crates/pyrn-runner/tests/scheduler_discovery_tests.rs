@@ -1296,3 +1296,79 @@ fn explicit_cli_config_file_overrides_pytest_addopts_config_file() {
         "cli.ini must replace env.ini addopts when CLI -c overrides PYTEST_ADDOPTS"
     );
 }
+
+#[test]
+fn addopts_only_reads_from_active_pytest_config_source_when_pytest_ini_and_pytest_toml_coexist() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(root.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        root.join("pytest.toml"),
+        "[pytest]\naddopts = [\"--doctest-modules\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/calc.py"),
+        "def add(a, b):\n    \"\"\"\n    >>> add(1, 2)\n    3\n    \"\"\"\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_ok.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    // When `pytest.ini` is the active config source, `pytest.toml`'s `--doctest-modules` must
+    // NOT leak into discovery or worker args.
+    let ini_active = PyrnConfig {
+        pytest_config_source: Some("pytest.ini".to_owned()),
+        ..PyrnConfig::default()
+    };
+    let ini_args = effective_worker_pytest_args(root, &ini_active, None, &[]);
+    assert!(
+        !ini_args.iter().any(|a| a == "--doctest-modules"),
+        "inactive pytest.toml addopts must not activate --doctest-modules when pytest.ini is active: {ini_args:?}"
+    );
+    let ini_files = discover_test_files(root, &[], None, &ini_active).expect("discover ini");
+    assert_eq!(
+        ini_files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tests/test_ok.py"]
+    );
+
+    // When `pytest.toml` is the active config source, its `--doctest-modules` applies cleanly.
+    let toml_active = PyrnConfig {
+        pytest_config_source: Some("pytest.toml".to_owned()),
+        ..PyrnConfig::default()
+    };
+    let toml_args = effective_worker_pytest_args(root, &toml_active, None, &[]);
+    assert!(
+        toml_args.iter().any(|a| a == "--doctest-modules"),
+        "active pytest.toml addopts must propagate --doctest-modules: {toml_args:?}"
+    );
+    let toml_files = discover_test_files(root, &[], None, &toml_active).expect("discover toml");
+    assert_eq!(
+        toml_files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["src/calc.py", "tests/test_ok.py"]
+    );
+
+    // Verify `PyrnConfig::load_from_dir` stays strictly consistent with its own `pytest_config_source`.
+    let loaded = PyrnConfig::load_from_dir(root);
+    let loaded_args = effective_worker_pytest_args(root, &loaded, None, &[]);
+    let expect_doctest = loaded.pytest_config_source.is_none()
+        || loaded.pytest_config_source.as_deref() == Some("pytest.toml");
+    assert_eq!(
+        loaded_args.iter().any(|a| a == "--doctest-modules"),
+        expect_doctest,
+        "worker args must match loaded active config source {:?}",
+        loaded.pytest_config_source
+    );
+}

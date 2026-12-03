@@ -934,13 +934,18 @@ fn inspect_project_pytest_configs(
         *explicit_testpaths = true;
     }
 
-    // Check pytest config files in pytest 9 precedence order:
+    // Check pytest config files in pytest 9 precedence order, staying strictly aligned with
+    // `cfg.pytest_config_source` when `PyrnConfig` already selected an active config file (so
+    // discovery and workers never mix `addopts` from an inactive file with settings from another):
     // `pytest.toml` / `.pytest.toml` (native TOML), `pytest.ini`, `.pytest.ini`,
     // `pyproject.toml` (`[tool.pytest.ini_options]` or `[tool.pytest]`), `tox.ini`, `setup.cfg`.
-    let apply_missing = cfg.pytest_config_source.is_none();
+    let active_source = cfg.pytest_config_source.clone();
+    let apply_missing = active_source.is_none();
+    let matches_active = |name: &str| active_source.as_deref().is_none_or(|src| src == name);
 
     for native_toml in ["pytest.toml", ".pytest.toml"] {
-        if let Some(text) = read_text_lossy(&root_canon.join(native_toml))
+        if matches_active(native_toml)
+            && let Some(text) = read_text_lossy(&root_canon.join(native_toml))
             && let Ok(val) = toml::from_str::<toml::Value>(&text)
             && let Some(tbl) = val.get("pytest").filter(|v| v.is_table())
         {
@@ -967,7 +972,8 @@ fn inspect_project_pytest_configs(
     }
 
     for ini_name in ["pytest.ini", ".pytest.ini"] {
-        if let Some(text) = read_text_lossy(&root_canon.join(ini_name))
+        if matches_active(ini_name)
+            && let Some(text) = read_text_lossy(&root_canon.join(ini_name))
             && let Some(entries) = parse_ini_section_entries(&text, "pytest")
         {
             if entries
@@ -983,7 +989,8 @@ fn inspect_project_pytest_configs(
         }
     }
 
-    if let Some(text) = read_text_lossy(&root_canon.join("pyproject.toml"))
+    if matches_active("pyproject.toml")
+        && let Some(text) = read_text_lossy(&root_canon.join("pyproject.toml"))
         && let Ok(val) = toml::from_str::<toml::Value>(&text)
     {
         if let Some(tbl) = val
@@ -1029,7 +1036,8 @@ fn inspect_project_pytest_configs(
     }
 
     for (fname, sec) in [("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")] {
-        if let Some(text) = read_text_lossy(&root_canon.join(fname))
+        if matches_active(fname)
+            && let Some(text) = read_text_lossy(&root_canon.join(fname))
             && let Some(entries) = parse_ini_section_entries(&text, sec)
         {
             if entries
