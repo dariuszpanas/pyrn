@@ -6345,6 +6345,74 @@ fn contains_pluginmanager_register(code: &str) -> bool {
         || contains_py_call_outside_strings(code, "pluginmanager.load_setuptools_entrypoints")
 }
 
+fn extract_def_inline_suite(code: &str) -> Option<&str> {
+    let bytes = code.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut saw_paren = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => {
+                saw_paren = true;
+                depth += 1;
+            }
+            '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ':' if saw_paren && depth == 0 => {
+                let tail = code[i + 1..].trim();
+                if tail.is_empty() || tail.starts_with('#') {
+                    return None;
+                }
+                return Some(tail);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn pytest_configure_stmt_is_dynamic(
+    code: &str,
+    dynamic_import_aliases: &HashSet<String>,
+    importlib_aliases: &HashSet<String>,
+    dynamic_exec_aliases: &HashSet<String>,
+) -> bool {
+    if contains_non_readonly_pluginmanager_access(code) {
+        return true;
+    }
+    module_level_simple_stmts(code).into_iter().any(|part| {
+        contains_dynamic_module_mutation(
+            part,
+            dynamic_import_aliases,
+            importlib_aliases,
+            dynamic_exec_aliases,
+        )
+    })
+}
+
 fn contains_non_readonly_pluginmanager_access(code: &str) -> bool {
     let bytes = code.as_bytes();
     let needle = b"pluginmanager";
@@ -6798,14 +6866,12 @@ fn scan_module_level_fixture_bindings(
         if let Some(cfg_indent) = in_pytest_configure_indent {
             if indent <= cfg_indent {
                 in_pytest_configure_indent = None;
-            } else if contains_non_readonly_pluginmanager_access(code)
-                || contains_dynamic_module_mutation(
-                    code,
-                    &dynamic_import_aliases,
-                    &importlib_aliases,
-                    &dynamic_exec_aliases,
-                )
-            {
+            } else if pytest_configure_stmt_is_dynamic(
+                code,
+                &dynamic_import_aliases,
+                &importlib_aliases,
+                &dynamic_exec_aliases,
+            ) {
                 summary.dynamic_module_scope = true;
                 summary.has_unresolved_wildcard_or_plugin = true;
             }
@@ -6822,8 +6888,21 @@ fn scan_module_level_fixture_bindings(
                     // Benign `def pytest_configure(config):` hooks (marker registration, ini
                     // reading, etc., used by nearly every pytest plugin) do not introduce
                     // module-scoped fixtures unless their body dynamically registers plugins or
-                    // mutates module globals, which we inspect directly inside the hook body.
-                    in_pytest_configure_indent = Some(indent);
+                    // mutates module globals, which we inspect directly (both inline single-line
+                    // suites and subsequent indented body lines).
+                    if let Some(inline_suite) = extract_def_inline_suite(code) {
+                        if pytest_configure_stmt_is_dynamic(
+                            inline_suite,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                        ) {
+                            summary.dynamic_module_scope = true;
+                            summary.has_unresolved_wildcard_or_plugin = true;
+                        }
+                    } else {
+                        in_pytest_configure_indent = Some(indent);
+                    }
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode
                     && (is_conftest_startup_hook_name(fn_name) || fn_name == "__getattr__")

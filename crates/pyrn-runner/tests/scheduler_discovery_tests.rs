@@ -2310,3 +2310,64 @@ fn gitignore_double_star_only_crosses_slashes_as_standalone_path_component() {
         "non-standalone ** and *** must not cross '/'; standalone /**/ and /** must match recursively"
     );
 }
+
+#[test]
+fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and_pin_when_dynamic()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("tests/benign")).unwrap();
+    fs::create_dir_all(root.join("tests/inline_dyn")).unwrap();
+    fs::create_dir_all(root.join("tests/inline_exec")).unwrap();
+
+    let sync_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+
+    // Benign single-line and multi-line pytest_configure hooks stay shardable.
+    fs::write(
+        root.join("tests/benign/conftest.py"),
+        "def pytest_configure(config): config.addinivalue_line('markers', 'fast: fast')\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/benign/test_ok.py"), &sync_32).unwrap();
+
+    // Single-line pytest_configure aliasing config.pluginmanager MUST fail closed and pin!
+    fs::write(
+        root.join("tests/inline_dyn/conftest.py"),
+        "def pytest_configure(config): pm = config.pluginmanager; pm.import_plugin('extra')\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/inline_dyn/test_pinned.py"), &sync_32).unwrap();
+
+    // Single-line pytest_configure mutating module globals MUST fail closed and pin!
+    fs::write(
+        root.join("tests/inline_exec/conftest.py"),
+        "def pytest_configure(config): globals()['x'] = 1\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/inline_exec/test_pinned.py"), &sync_32).unwrap();
+
+    let cfg = PyrnConfig::default();
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
+    let find = |rel: &str| {
+        files
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel} in {files:?}"))
+    };
+
+    assert!(
+        !find("tests/benign/test_ok.py").has_module_fixture,
+        "benign inline pytest_configure must preserve sharding"
+    );
+    assert!(
+        find("tests/inline_dyn/test_pinned.py").has_module_fixture,
+        "single-line pytest_configure aliasing config.pluginmanager must pin sharding"
+    );
+    assert!(
+        find("tests/inline_exec/test_pinned.py").has_module_fixture,
+        "single-line pytest_configure mutating globals() must pin sharding"
+    );
+}
