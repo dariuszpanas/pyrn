@@ -459,9 +459,6 @@ fn build_worker_command(
         cmd.env("PYTHONHASHSEED", "0");
     }
     sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
-    if use_selective_pycache && sandbox.pycache_prefix.is_some() {
-        cmd.env_remove("PYTHONPYCACHEPREFIX");
-    }
     let effective_addopts = match env_override_lookup(&spec.env_overrides, "PYTEST_ADDOPTS") {
         Some(v) if v == ENV_REMOVE_SENTINEL => None,
         Some(v) => Some(v.to_owned()),

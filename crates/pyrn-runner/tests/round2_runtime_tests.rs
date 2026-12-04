@@ -1339,3 +1339,138 @@ async fn cold_run_timeout_kills_worker_and_grandchild_process_tree() {
         "timeout must kill both worker ({worker_pid}) and grandchild ({grandchild_pid})"
     );
 }
+
+#[tokio::test]
+async fn sitecustomize_via_pythonpath_uses_managed_pycache_and_invalidates_same_mtime_edits() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("sitecustomize_pycache_repo");
+    let cache = tmp.path().join("cache");
+    let site_dir = repo.join("boot_site");
+    fs::create_dir_all(&site_dir).expect("boot_site");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    let sc_path = site_dir.join("sitecustomize.py");
+    let v1 = "BOOT_VAL = 1111\n";
+    let v2 = "BOOT_VAL = 2222\n";
+    assert_eq!(v1.len(), v2.len());
+    fs::write(&sc_path, v1).expect("write sitecustomize v1");
+    let orig_mtime = fs::metadata(&sc_path)
+        .expect("stat sitecustomize")
+        .modified()
+        .expect("mtime");
+
+    write_file(
+        &repo,
+        "tests/test_sitecustomize.py",
+        concat!(
+            "import os, sitecustomize\n",
+            "def test_sitecustomize_value():\n",
+            "    assert sitecustomize.BOOT_VAL == int(os.environ['EXP_BOOT_VAL'])\n",
+        ),
+    );
+
+    let run_with = |exp: &str| {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PYTHONPATH".to_owned(),
+            site_dir.to_string_lossy().into_owned(),
+        );
+        env.insert("EXP_BOOT_VAL".to_owned(), exp.to_owned());
+        RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            env_overrides: env,
+            ..RunConfig::default()
+        }
+    };
+
+    let r1 = execute_cold_run(&run_with("1111")).await.expect("run 1");
+    assert_eq!(r1.exit_code, 0, "run 1 failed: {:?}", r1.results);
+    assert!(
+        !site_dir.join("__pycache__").exists(),
+        "sitecustomize.py startup import must not write in-repo __pycache__"
+    );
+
+    // Same-size, preserved-mtime overwrite of `sitecustomize.py` must never execute stale `.pyc`.
+    fs::write(&sc_path, v2).expect("write sitecustomize v2");
+    fs::File::options()
+        .write(true)
+        .open(&sc_path)
+        .expect("open sitecustomize")
+        .set_modified(orig_mtime)
+        .expect("pin mtime");
+
+    let r2 = execute_cold_run(&run_with("2222")).await.expect("run 2");
+    assert_eq!(
+        r2.exit_code, 0,
+        "sitecustomize.py edit (1111 -> 2222) executed stale .pyc! results={:?}",
+        r2.results
+    );
+    assert!(
+        !site_dir.join("__pycache__").exists(),
+        "sitecustomize.py must stay out of in-repo __pycache__ across runs"
+    );
+}
+
+#[test]
+fn sanitize_pytest_addopts_quotes_backslashes_for_python_shlex_roundtrip() {
+    let raw =
+        r#"-n auto '--junitxml=C:\out\results.xml' "--basetemp=C:\it's\tmp" -W 'ignore:foo\bar'"#;
+    let sanitized = sanitize_pytest_addopts(raw);
+    assert!(
+        sanitized.contains(r"'--junitxml=C:\out\results.xml'"),
+        "expected single-quoted Windows backslash path, got: {sanitized}"
+    );
+    assert!(
+        sanitized.contains(r#""--basetemp=C:\\it's\\tmp""#),
+        "expected escaped double-quoted path with apostrophe, got: {sanitized}"
+    );
+    assert!(
+        sanitized.contains(r"'ignore:foo\bar'"),
+        "expected quoted backslash warning filter, got: {sanitized}"
+    );
+
+    if let Some(python) = find_test_python() {
+        let out = std::process::Command::new(&python)
+            .args([
+                "-c",
+                "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))",
+                &sanitized,
+            ])
+            .output()
+            .expect("run python shlex.split");
+        assert!(
+            out.status.success(),
+            "python shlex.split failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Vec<String> =
+            serde_json::from_slice(&out.stdout).expect("parse shlex JSON output");
+        assert_eq!(
+            parsed,
+            vec![
+                r"--junitxml=C:\out\results.xml",
+                r"--basetemp=C:\it's\tmp",
+                "-W",
+                r"ignore:foo\bar",
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        let unquoted = sanitize_pytest_addopts(r"-n auto --junitxml=C:\out\results.xml");
+        assert_eq!(unquoted, r"'--junitxml=C:\out\results.xml'");
+    }
+}
