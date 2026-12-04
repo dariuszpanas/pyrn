@@ -231,6 +231,13 @@ pub struct WorkerStats {
     pub restarts: u32,
 }
 
+/// Marker selection advertised by a daemon. An absent contract means an older daemon;
+/// `markers: None` means no startup override, while `Some("")` explicitly clears it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonMarkerSelection {
+    pub markers: Option<String>,
+}
+
 /// Complete run report returned by cold execution, warm daemon execution, and unified TIA+CAS runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunReport {
@@ -284,6 +291,9 @@ pub struct RunReport {
     /// daemon pool that executed this run (used to verify `--daemon --cache` seeding parity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_runtime_env_fp: Option<String>,
+    /// Effective marker override used by the daemon, including inherited startup defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_marker_selection: Option<DaemonMarkerSelection>,
     /// Warm daemon startup values for environment variables observed via `traces[*].env_vars_read`
     /// (plus `DJANGO_SETTINGS_MODULE`), captured before test execution so test-local mutations
     /// like `monkeypatch.setenv` do not cause false parity mismatches. `None` for cold runs.
@@ -366,6 +376,9 @@ pub enum DaemonResponse {
         code_epoch: String,
         migrations_hash: String,
         runs_served: u64,
+        /// Startup marker defaults, resolved before client cache lookup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        marker_selection: Option<DaemonMarkerSelection>,
     },
     Stopped,
     RunResult {

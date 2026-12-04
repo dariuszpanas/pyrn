@@ -191,6 +191,22 @@ pub async fn execute_unified_run(opts: &UnifiedRunOptions) -> Result<UnifiedRunO
     execute_unified_run_with_env(opts, None).await
 }
 
+// A daemon restart between preflight and execution must never combine cache hits with
+// a differently filtered run or seed those results under the preflight identity.
+fn verify_daemon_marker_contract(
+    report: &RunReport,
+    expected: Option<&protocol::DaemonMarkerSelection>,
+) -> Result<()> {
+    if let Some(expected) = expected
+        && report.daemon_marker_selection.as_ref() != Some(expected)
+    {
+        bail!(
+            "daemon marker selection changed after cache lookup; retry the run against the current daemon"
+        );
+    }
+    Ok(())
+}
+
 /// Like [`execute_unified_run`], allowing callers/tests to inject an explicit environment map
 /// (e.g. `DJANGO_SETTINGS_MODULE`) without mutating process-global environment variables.
 pub async fn execute_unified_run_with_env(
@@ -205,6 +221,37 @@ pub async fn execute_unified_run_with_env(
 
     let mut run_cfg = opts.run.clone();
     run_cfg.project_root = project_root.clone();
+    // Resolve inherited daemon defaults before discovery and every CAS lookup. Older
+    // daemons cannot attest to this contract, so they remain executable without CAS.
+    let daemon_marker_contract = if opts.daemon && opts.cache {
+        match daemon_status(
+            &project_root,
+            &run_cfg.python_exe,
+            run_cfg.role,
+            run_cfg.cache_dir.as_deref(),
+        )
+        .await?
+        {
+            DaemonResponse::Status {
+                marker_selection: Some(defaults),
+                ..
+            } => {
+                run_cfg.markers = run_cfg.markers.or(defaults.markers);
+                Some(protocol::DaemonMarkerSelection {
+                    markers: run_cfg.markers.clone(),
+                })
+            }
+            DaemonResponse::Status { .. } => {
+                eprintln!(
+                    "pyrn warning: daemon does not report its marker selection; disabling CAS until the daemon is restarted"
+                );
+                None
+            }
+            other => bail!("unable to resolve daemon cache selection: {other:?}"),
+        }
+    } else {
+        None
+    };
     if let Some(ref trace_out) = opts.trace_out {
         run_cfg.trace = true;
         let resolved_trace_out = if trace_out.is_absolute() {
@@ -563,7 +610,10 @@ pub async fn execute_unified_run_with_env(
     // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
     // CAS reads and seeding) when the interpreter environment or explicit config cannot be
     // fingerprinted soundly.
-    let runtime_fp_opt = if opts.cache && !run_cfg.collect_only {
+    let runtime_fp_opt = if opts.cache
+        && !run_cfg.collect_only
+        && (!opts.daemon || daemon_marker_contract.is_some())
+    {
         let indexed_repo_py_files: BTreeSet<String> = tree
             .paths()
             .iter()
@@ -962,6 +1012,7 @@ pub async fn execute_unified_run_with_env(
         let exclude_arg = (!exclude_by_file.is_empty()).then_some(&exclude_by_file);
         let mut rep = if opts.daemon {
             let r = execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?;
+            verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
             if !exec_cfg.trace {
                 mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
             }
@@ -997,7 +1048,9 @@ pub async fn execute_unified_run_with_env(
             fallback_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.clone();
 
             let pass2 = if opts.daemon {
-                execute_via_daemon_with_exclusions(&fallback_cfg, None).await?
+                let r = execute_via_daemon_with_exclusions(&fallback_cfg, None).await?;
+                verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
+                r
             } else {
                 execute_cold_run_with_exclusions(&fallback_cfg, None).await?
             };
@@ -1082,6 +1135,8 @@ pub async fn execute_unified_run_with_env(
     };
     let daemon_env_matches = if opts.daemon {
         daemon_traced_from_boot
+            && daemon_marker_contract.is_some()
+            && report.daemon_marker_selection == daemon_marker_contract
             && runtime_fp_opt.as_ref().is_some_and(|(_, client_rt_fp)| {
                 report.daemon_runtime_env_fp.as_deref() == Some(client_rt_fp.as_str())
                     && report.daemon_startup_env.as_ref().is_some_and(|startup| {
@@ -2156,7 +2211,7 @@ fn compute_cas_env_fingerprint(
         hasher.update(&(data.len() as u64).to_le_bytes());
         hasher.update(data);
     };
-    write_lp(&mut h, b"pyrn.cas-env.v2");
+    write_lp(&mut h, b"pyrn.cas-env.v3");
     write_lp(&mut h, base_env_fp.as_bytes());
     write_lp(&mut h, runtime_env_fp.as_bytes());
     match markers {
@@ -3489,6 +3544,7 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         collected_nodeids: pass2.collected_nodeids,
         traces,
         daemon_runtime_env_fp: pass2.daemon_runtime_env_fp,
+        daemon_marker_selection: pass2.daemon_marker_selection,
         daemon_startup_env: pass2.daemon_startup_env,
         empty_collected_files: Vec::new(),
         empty_collection_cached: 0,
@@ -3499,6 +3555,53 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
 #[cfg(test)]
 mod cas_config_tests {
     use super::*;
+
+    #[test]
+    fn daemon_marker_contract_distinguishes_legacy_inheritance_and_clear() {
+        let status = serde_json::json!({
+            "status": "status", "pid": 1, "project_root": "repo", "role": "verify",
+            "workers_total": 1, "workers_hermetic": 1, "workers_sqlite": 0,
+            "code_epoch": "a", "migrations_hash": "b", "runs_served": 0
+        });
+        let legacy: DaemonResponse = serde_json::from_value(status.clone()).unwrap();
+        assert!(matches!(
+            legacy,
+            DaemonResponse::Status {
+                marker_selection: None,
+                ..
+            }
+        ));
+        for markers in [None, Some(""), Some("fast")] {
+            let mut advertised = status.clone();
+            advertised["marker_selection"] = serde_json::json!({ "markers": markers });
+            let new: DaemonResponse = serde_json::from_value(advertised).unwrap();
+            let DaemonResponse::Status {
+                marker_selection: Some(selection),
+                ..
+            } = new
+            else {
+                panic!("missing marker selection contract");
+            };
+            assert_eq!(selection.markers.as_deref(), markers);
+            let mut report = empty_report(
+                "warm-daemon",
+                SlotRole::Verify,
+                ConfidenceTier::StrictImpacted,
+                1,
+                "test",
+                0,
+                0,
+            );
+            // Missing evidence (old/replaced daemon) fails closed even if no tests ran.
+            assert!(verify_daemon_marker_contract(&report, Some(&selection)).is_err());
+            report.daemon_marker_selection = Some(selection.clone());
+            assert!(verify_daemon_marker_contract(&report, Some(&selection)).is_ok());
+            report.daemon_marker_selection = Some(protocol::DaemonMarkerSelection {
+                markers: Some("other".to_owned()),
+            });
+            assert!(verify_daemon_marker_contract(&report, Some(&selection)).is_err());
+        }
+    }
 
     #[test]
     fn explicit_config_location_and_pythonpath_targets_are_fingerprinted_soundly() {
