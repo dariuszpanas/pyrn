@@ -2862,49 +2862,84 @@ fn parse_custom_collector_hook(conftest_path: &Path) -> Option<CustomCollectorHo
     let mut seq_consts = HashMap::new();
     let mut bool_helpers = HashMap::new();
 
-    // First pass: capture top-level constants and 1-arg pure boolean helper functions.
+    // First pass: capture top-level constants and 1-arg pure boolean helper functions,
+    // invalidating any previous binding whenever a name is reassigned (including conditional
+    // module-level rebindings or unsupported dynamic expressions).
     let mut i = 0usize;
+    let mut in_def_or_class = false;
     while i < lines.len() {
         let (indent, ref stmt) = lines[i];
         if indent == 0 {
+            in_def_or_class = stmt.starts_with("def ")
+                || stmt.starts_with("async def ")
+                || stmt.starts_with("class ");
             if let Some((name, rhs)) = find_top_level_assign(stmt) {
+                str_consts.remove(name);
+                seq_consts.remove(name);
+                bool_helpers.remove(name);
                 if let Some(s) = strip_python_string_literal(rhs) {
                     str_consts.insert(name.to_owned(), s);
                 } else if let Some(seq) = parse_string_sequence_literal(rhs) {
                     seq_consts.insert(name.to_owned(), seq);
                 }
+            } else if let Some(del_rest) = stmt.strip_prefix("del ") {
+                for name in split_top_level_args(del_rest) {
+                    let clean = name.trim();
+                    str_consts.remove(clean);
+                    seq_consts.remove(clean);
+                    bool_helpers.remove(clean);
+                }
             } else if stmt.starts_with("def ")
                 && !stmt.starts_with("def pytest_collect_file")
                 && let Some((fn_name, params)) = parse_def_name_and_params(stmt)
-                && params.len() == 1
-                && let Some(colon_pos) = find_top_level_colon(stmt)
             {
-                let inline_tail = stmt[colon_pos + 1..].trim();
-                let mut ret_expr = None;
-                if let Some(r) = inline_tail.strip_prefix("return ") {
-                    ret_expr = Some(r.trim().to_owned());
-                } else if i + 1 < lines.len() && lines[i + 1].0 > 0 {
-                    let body_indent = lines[i + 1].0;
-                    let mut j = i + 1;
-                    let mut body_stmts = Vec::new();
-                    while j < lines.len() && lines[j].0 >= body_indent {
-                        let s = lines[j].1.trim();
-                        if !s.starts_with("\"\"\"")
-                            && !s.starts_with("'''")
-                            && strip_python_string_literal(s).is_none()
-                        {
-                            body_stmts.push(s);
-                        }
-                        j += 1;
-                    }
-                    if body_stmts.len() == 1
-                        && let Some(r) = body_stmts[0].strip_prefix("return ")
-                    {
+                str_consts.remove(&fn_name);
+                seq_consts.remove(&fn_name);
+                bool_helpers.remove(&fn_name);
+                if params.len() == 1
+                    && let Some(colon_pos) = find_top_level_colon(stmt)
+                {
+                    let inline_tail = stmt[colon_pos + 1..].trim();
+                    let mut ret_expr = None;
+                    if let Some(r) = inline_tail.strip_prefix("return ") {
                         ret_expr = Some(r.trim().to_owned());
+                    } else if i + 1 < lines.len() && lines[i + 1].0 > 0 {
+                        let body_indent = lines[i + 1].0;
+                        let mut j = i + 1;
+                        let mut body_stmts = Vec::new();
+                        while j < lines.len() && lines[j].0 >= body_indent {
+                            let s = lines[j].1.trim();
+                            if !s.starts_with("\"\"\"")
+                                && !s.starts_with("'''")
+                                && strip_python_string_literal(s).is_none()
+                            {
+                                body_stmts.push(s);
+                            }
+                            j += 1;
+                        }
+                        if body_stmts.len() == 1
+                            && let Some(r) = body_stmts[0].strip_prefix("return ")
+                        {
+                            ret_expr = Some(r.trim().to_owned());
+                        }
+                    }
+                    if let Some(expr) = ret_expr {
+                        bool_helpers.insert(fn_name, (params[0].clone(), expr));
                     }
                 }
-                if let Some(expr) = ret_expr {
-                    bool_helpers.insert(fn_name, (params[0].clone(), expr));
+            }
+        } else if !in_def_or_class {
+            // Conditional/loop module-level reassignment invalidates any previously static binding.
+            if let Some((name, _)) = find_top_level_assign(stmt) {
+                str_consts.remove(name);
+                seq_consts.remove(name);
+                bool_helpers.remove(name);
+            } else if let Some(del_rest) = stmt.strip_prefix("del ") {
+                for name in split_top_level_args(del_rest) {
+                    let clean = name.trim();
+                    str_consts.remove(clean);
+                    seq_consts.remove(clean);
+                    bool_helpers.remove(clean);
                 }
             }
         }
@@ -4292,7 +4327,8 @@ fn parse_module_fixtures_recursive(
     root_canon: &Path,
     file_path: &Path,
     pythonpath: &[String],
-    visited: &mut HashSet<PathBuf>,
+    active_stack: &mut HashSet<PathBuf>,
+    memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     depth: usize,
 ) -> ConftestFixtureSummary {
     if depth >= 8 {
@@ -4301,15 +4337,21 @@ fn parse_module_fixtures_recursive(
     let canon = clean_canonical_path(
         fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf()),
     );
-    if !visited.insert(canon) {
+    if let Some(cached) = memo.get(&canon) {
+        return cached.clone();
+    }
+    if !active_stack.insert(canon.clone()) {
         return ConftestFixtureSummary::default();
     }
     let Some(content) = read_text_lossy(file_path) else {
+        active_stack.remove(&canon);
         return ConftestFixtureSummary::default();
     };
 
     let mut summary = parse_conftest_module_fixtures(&content);
     if !content.contains("import") && !content.contains("pytest_plugins") {
+        active_stack.remove(&canon);
+        memo.insert(canon, summary.clone());
         return summary;
     }
 
@@ -4330,7 +4372,8 @@ fn parse_module_fixtures_recursive(
                         root_canon,
                         &target,
                         pythonpath,
-                        visited,
+                        active_stack,
+                        memo,
                         depth + 1,
                     );
                     summary.dynamic_module_scope |= sub.dynamic_module_scope;
@@ -4363,7 +4406,8 @@ fn parse_module_fixtures_recursive(
                     root_canon,
                     &target,
                     pythonpath,
-                    visited,
+                    active_stack,
+                    memo,
                     depth + 1,
                 );
                 match items {
@@ -4422,6 +4466,8 @@ fn parse_module_fixtures_recursive(
         }
     }
 
+    active_stack.remove(&canon);
+    memo.insert(canon, summary.clone());
     summary
 }
 
@@ -4554,7 +4600,8 @@ fn resolve_test_file_direct_fixture_imports(
     }
 
     let mut summary = ConftestFixtureSummary::default();
-    let mut visited = HashSet::new();
+    let mut active_stack = HashSet::new();
+    let mut memo = HashMap::new();
     let logical_lines = split_python_logical_lines(content);
     for (indent, stmt) in logical_lines {
         if indent != 0 {
@@ -4572,7 +4619,8 @@ fn resolve_test_file_direct_fixture_imports(
                         root_canon,
                         &target,
                         pythonpath,
-                        &mut visited,
+                        &mut active_stack,
+                        &mut memo,
                         0,
                     );
                     summary.dynamic_module_scope |= sub.dynamic_module_scope;
@@ -4613,7 +4661,8 @@ fn resolve_test_file_direct_fixture_imports(
                     root_canon,
                     &target,
                     pythonpath,
-                    &mut visited,
+                    &mut active_stack,
+                    &mut memo,
                     0,
                 );
                 match items {
@@ -4765,16 +4814,18 @@ fn resolve_effective_conftest_module_scope<'a>(
         let mut unresolved_imported_names = BTreeSet::new();
         let mut has_unresolved_wildcard_or_plugin = false;
 
+        let mut module_memo = HashMap::new();
         for dir in chain_dirs {
             let summary = file_summary_cache.entry(dir.clone()).or_insert_with(|| {
                 let conftest = dir.join("conftest.py");
                 if conftest.is_file() {
-                    let mut visited = HashSet::new();
+                    let mut active_stack = HashSet::new();
                     parse_module_fixtures_recursive(
                         root_canon,
                         &conftest,
                         pythonpath,
-                        &mut visited,
+                        &mut active_stack,
+                        &mut module_memo,
                         0,
                     )
                 } else {
