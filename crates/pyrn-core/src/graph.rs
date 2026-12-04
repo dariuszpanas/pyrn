@@ -368,6 +368,9 @@ impl DependencyGraph {
             if config.project.source_roots.is_empty() {
                 config.project.source_roots = detected_proj.source_roots;
             }
+            if config.project.package_dir_aliases.is_empty() {
+                config.project.package_dir_aliases = detected_proj.package_dir_aliases;
+            }
             if config.project.pure_autouse_guards.is_empty() {
                 config.project.pure_autouse_guards = detected_proj.pure_autouse_guards;
             }
@@ -447,11 +450,17 @@ impl DependencyGraph {
         // 2. Discover Python source roots (`src/` layout via pyproject.toml + auto-detect)
         let source_roots = detect_source_roots(&config.project, &py_files);
 
-        // 3. Build module <-> path index across all configured source roots plus repo root.
+        // 3. Build module <-> path index across all configured source roots, setuptools
+        //    package-dir aliases, and repo root.
         let mut module_to_path = BTreeMap::new();
         let mut path_to_module = BTreeMap::new();
         for rel in py_files.keys() {
-            let candidates = rel_path_to_module_candidates(rel, &source_roots, &py_files);
+            let candidates = rel_path_to_module_candidates(
+                rel,
+                &source_roots,
+                &config.project.package_dir_aliases,
+                &py_files,
+            );
             if let Some(primary) = candidates.first() {
                 path_to_module.insert(rel.clone(), primary.clone());
             }
@@ -499,7 +508,11 @@ impl DependencyGraph {
             {
                 django_url_view_files.insert(rel.clone());
             }
-            if rel.contains("/templates/") || rel.contains("/static/") {
+            if rel.starts_with("templates/")
+                || rel.contains("/templates/")
+                || rel.starts_with("static/")
+                || rel.contains("/static/")
+            {
                 django_template_files.insert(rel.clone());
             }
             if let Some(idx) = rel.find("/management/commands/") {
@@ -808,6 +821,40 @@ impl DependencyGraph {
                         None,
                     );
                 }
+                // Check under configured source roots (`src/respkg/sub/VERSION_TAG`) and
+                // setuptools `[tool.setuptools.package-dir]` aliases (`myalias/data` -> `custom_code/data`).
+                for sr in &source_roots {
+                    if sr.is_empty() {
+                        continue;
+                    }
+                    let cand = format!("{sr}/{norm}");
+                    if raw_hashes.contains_key(&cand) {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            &cand,
+                            EdgeKind::RepoAssetLiteral,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
+                }
+                for (pkg_alias, dir_prefix) in &config.project.package_dir_aliases {
+                    let alias_slash = pkg_alias.replace('.', "/");
+                    if let Some(rest) = norm.strip_prefix(&format!("{alias_slash}/")) {
+                        let cand = format!("{dir_prefix}/{rest}");
+                        if raw_hashes.contains_key(&cand) {
+                            add_edge(
+                                &mut forward_deps,
+                                rel,
+                                &cand,
+                                EdgeKind::RepoAssetLiteral,
+                                SymbolFilter::All,
+                                None,
+                            );
+                        }
+                    }
+                }
                 // Check relative to the referencing file's directory and every ancestor directory
                 // (collapsing `..` segments, e.g. `Path(__file__).parent / ".." / "fixtures" / "expected.yaml"`).
                 let mut cur_dir = parent_dir(rel);
@@ -881,6 +928,72 @@ impl DependencyGraph {
                                     None,
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5f. Jinja2 / Django template transitive edges (`{% extends %}`, `{% include %}`,
+        //     `{% import %}`, `{% from ... import ... %}`): link child templates to parent/partial
+        //     templates across both standard `templates/` and custom Flask `template_folder` dirs.
+        for rel in all_paths {
+            if !is_jinja_template_file(rel) {
+                continue;
+            }
+            let Some(bytes) = tree.get(rel) else {
+                continue;
+            };
+            if bytes.len() > 512 * 1024 {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            for tpl_ref in extract_jinja_template_refs(text) {
+                let norm = normalize_rel_path(&tpl_ref).trim_matches('/').to_string();
+                if norm.is_empty() {
+                    continue;
+                }
+                if raw_hashes.contains_key(&norm) {
+                    add_edge(
+                        &mut forward_deps,
+                        rel,
+                        &norm,
+                        EdgeKind::DjangoUrlsTemplates,
+                        SymbolFilter::All,
+                        None,
+                    );
+                }
+                let mut cur_dir = parent_dir(rel);
+                while !cur_dir.is_empty() {
+                    if let Some(candidate) = join_and_collapse_posix(&cur_dir, &norm)
+                        && raw_hashes.contains_key(&candidate)
+                    {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            &candidate,
+                            EdgeKind::DjangoUrlsTemplates,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
+                    cur_dir = parent_dir(&cur_dir);
+                }
+                let target_base = norm.rsplit('/').next().unwrap_or(norm.as_str());
+                if let Some(bucket) = paths_by_basename.get(target_base) {
+                    let suffix = format!("/{norm}");
+                    for &path in bucket {
+                        if path == norm.as_str() || path.ends_with(&suffix) {
+                            add_edge(
+                                &mut forward_deps,
+                                rel,
+                                path,
+                                EdgeKind::DjangoUrlsTemplates,
+                                SymbolFilter::All,
+                                None,
+                            );
                         }
                     }
                 }
@@ -977,6 +1090,24 @@ impl DependencyGraph {
                 for p in &fx.params {
                     if seen_fixtures.insert(p.clone()) {
                         fixture_queue.push_back(p.clone());
+                    }
+                }
+            }
+            // Seed active `autouse=True` fixtures from in-scope `conftest.py` / `pytest_plugins`
+            // providers so `autouse -> non-autouse` fixture chains propagate local imports soundly
+            // under `ConftestPolicy::SmartFixtureScoped`.
+            for cf_path in &in_scope_fixture_providers {
+                if let Some(cf_parsed) = py_files.get(cf_path) {
+                    for fx in &cf_parsed.fixtures {
+                        if !fx.autouse || fx.is_cache_reset_only {
+                            continue;
+                        }
+                        if fx.is_db_conditional && !file_uses_db {
+                            continue;
+                        }
+                        if seen_fixtures.insert(fx.name.clone()) {
+                            fixture_queue.push_back(fx.name.clone());
+                        }
                     }
                 }
             }
@@ -1236,6 +1367,18 @@ impl DependencyGraph {
                             filter,
                             None,
                         );
+                    } else if raw_hashes.contains_key(&norm_py) {
+                        // Compiled templates (e.g. Jinja2/Mako `.html` code objects whose
+                        // `co_filename` resolves to an indexed non-Python asset) appear in
+                        // PEP 669 `executed_py_files`; wire them into TIA and CAS closures.
+                        add_edge(
+                            &mut forward_deps,
+                            test_file,
+                            &norm_py,
+                            EdgeKind::DynamicTraceAsset,
+                            SymbolFilter::All,
+                            None,
+                        );
                     }
                 }
                 for asset_dep in &agg.read_assets {
@@ -1259,7 +1402,26 @@ impl DependencyGraph {
                 }
                 for dir in &agg.listed_dirs {
                     let norm_dir = normalize_rel_path(dir).trim_matches('/').to_string();
-                    if norm_dir.is_empty() || norm_dir == "." {
+                    if norm_dir.is_empty() {
+                        continue;
+                    }
+                    if norm_dir == "." {
+                        dir_watchers
+                            .entry(".".to_owned())
+                            .or_default()
+                            .insert(test_file.clone());
+                        for &path in &sorted_paths {
+                            if !path.contains('/') {
+                                add_edge(
+                                    &mut forward_deps,
+                                    test_file,
+                                    path,
+                                    EdgeKind::DynamicTraceAsset,
+                                    SymbolFilter::All,
+                                    None,
+                                );
+                            }
+                        }
                         continue;
                     }
                     dir_watchers
@@ -1330,6 +1492,15 @@ impl DependencyGraph {
                     for k in d.env_vars_read.keys() {
                         env_keys.insert(k.clone());
                     }
+                    for py_dep in &d.executed_py_files {
+                        let norm_py = normalize_rel_path(py_dep);
+                        if !norm_py.is_empty()
+                            && !py_files.contains_key(&norm_py)
+                            && !raw_hashes.contains_key(&norm_py)
+                        {
+                            taint_reasons.insert(format!("unindexed_executed_py_file:{norm_py}"));
+                        }
+                    }
                     for asset_dep in &d.read_assets {
                         let norm_asset = normalize_rel_path(asset_dep);
                         if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
@@ -1337,6 +1508,15 @@ impl DependencyGraph {
                         }
                     }
                 } else if let Some(file_d) = dyn_idx.by_test_file.get(&t.file_path) {
+                    for py_dep in &file_d.executed_py_files {
+                        let norm_py = normalize_rel_path(py_dep);
+                        if !norm_py.is_empty()
+                            && !py_files.contains_key(&norm_py)
+                            && !raw_hashes.contains_key(&norm_py)
+                        {
+                            taint_reasons.insert(format!("unindexed_executed_py_file:{norm_py}"));
+                        }
+                    }
                     for asset_dep in &file_d.read_assets {
                         let norm_asset = normalize_rel_path(asset_dep);
                         if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
@@ -1516,10 +1696,13 @@ impl DependencyGraph {
                     continue;
                 }
 
-                // Non-executing callers referencing another file solely via string path literals
+                // Non-executing callers referencing another Python file solely via string path literals
                 // (`RepoAssetLiteral`/`RepoAssetDirPrefix`) depend on that file's direct bytes,
-                // not on its transitive Python imports.
-                let want_expand = !(edge_is_only_repo_asset(detail) && !curr_can_exec_assets);
+                // not on its transitive Python imports. Non-Python template assets (e.g. Jinja2
+                // `child.html -> base.html`) remain expandable for full TIA/CAS duality.
+                let want_expand = !(edge_is_only_repo_asset(detail)
+                    && !curr_can_exec_assets
+                    && self.py_files.contains_key(next));
 
                 let edge_is_only_settings =
                     detail.kinds.len() == 1 && detail.kinds.contains(&EdgeKind::DjangoSettings);
@@ -1892,6 +2075,39 @@ impl DependencyGraph {
             visited.insert(changed.clone(), root_state.clone());
             queue.push_back((changed.clone(), 0, root_state));
 
+            // Directory / Git submodule gitlink expansion: when `changed` names an indexed
+            // directory prefix (e.g. a Git submodule gitlink `"vendor_sub"`), seed the BFS
+            // with every indexed path under `<changed>/` so dependents are found under both
+            // `UnknownPathPolicy::MappedOnly` and `UnknownPathPolicy::Full`.
+            if !self.raw_hashes.contains_key(changed) && !self.py_files.contains_key(changed) {
+                let dir_prefix = format!("{changed}/");
+                let sub_paths: Vec<String> = self
+                    .raw_hashes
+                    .range(dir_prefix.clone()..)
+                    .take_while(|(k, _)| k.starts_with(&dir_prefix))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for sub_path in sub_paths {
+                    if self.tests_by_file.contains_key(&sub_path) {
+                        matched_any = true;
+                        impacted_map
+                            .entry(sub_path.clone())
+                            .or_default()
+                            .insert(format!("submodule_dir_edit:{changed}"));
+                    }
+                    let sub_state = VisitState {
+                        only_static_or_init: true,
+                        affected_exports: None,
+                    };
+                    if visited
+                        .insert(sub_path.clone(), sub_state.clone())
+                        .is_none()
+                    {
+                        queue.push_back((sub_path, 0, sub_state));
+                    }
+                }
+            }
+
             while let Some((curr, depth, state)) = queue.pop_front() {
                 let Some(dependents) = self.reverse_deps.get(&curr) else {
                     continue;
@@ -1903,10 +2119,15 @@ impl DependencyGraph {
                         continue;
                     };
 
-                    // 0. Non-executing callers referencing `curr` solely via string path literals
-                    // (`RepoAssetLiteral`/`RepoAssetDirPrefix`) observe direct edits to `curr`
-                    // (`depth == 0`), never transitive Python imports of `curr` (`depth > 0`).
-                    if depth > 0 && edge_is_only_repo_asset(detail) {
+                    // 0. Non-executing callers referencing a Python file `curr` solely via string
+                    // path literals (`RepoAssetLiteral`/`RepoAssetDirPrefix`) observe direct edits
+                    // to `curr` (`depth == 0`), never transitive Python imports of `curr` (`depth > 0`).
+                    // Non-Python template assets (e.g. `base.html -> child.html -> app.py`) still
+                    // propagate transitively.
+                    if depth > 0
+                        && edge_is_only_repo_asset(detail)
+                        && self.py_files.contains_key(&curr)
+                    {
                         let dep_can_exec_assets = self
                             .py_files
                             .get(dep)
@@ -2086,9 +2307,13 @@ impl DependencyGraph {
                 }
             }
 
-            // Directory watchers (covers NEW files added to watched dirs, including transitive
-            // tests of non-test modules watching a package dir via `pkgutil.iter_modules`).
-            for dir in ancestor_dirs(changed) {
+            // Directory watchers (covers NEW files added to watched dirs, including root `.`
+            // watchers from `os.listdir(".")` and transitive tests of modules watching a package dir).
+            let mut watch_dirs = ancestor_dirs(changed);
+            if !changed.contains('/') {
+                watch_dirs.push(".".to_owned());
+            }
+            for dir in watch_dirs {
                 if let Some(watchers) = self.dir_watchers.get(&dir) {
                     let mut seen_w: BTreeSet<String> = BTreeSet::new();
                     let mut q_w: VecDeque<String> = VecDeque::new();
@@ -2184,6 +2409,25 @@ impl DependencyGraph {
                             }
                         }
                     }
+                }
+            }
+
+            // Any test reaching an unresolved dynamic importer (`import_module(var)`, dynamic
+            // file exec, or parse fallback) can load any modified non-test Python module at
+            // runtime even when other tests already statically import `changed` (`matched_any`).
+            // Attach those dynamic-importer tests without mutating `matched_any` so unmapped
+            // modules still fail closed under `unknown_path_policy=full`.
+            if self.py_files.contains_key(changed)
+                && !self.tests_by_file.contains_key(changed)
+                && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
+            {
+                let dyn_tests = cached_dyn_importer_tests
+                    .get_or_insert_with(|| self.unresolved_dynamic_importer_tests());
+                for tf in dyn_tests.iter() {
+                    impacted_map
+                        .entry(tf.clone())
+                        .or_default()
+                        .insert(format!("dynamic_import_suspect:{changed}"));
                 }
             }
 
@@ -2488,13 +2732,14 @@ impl DependencyGraph {
         self.collection_import_closure(file_path).0
     }
 
-    /// Return `true` iff `dep -> target` is strictly a non-executing repo-asset edge (so transitive
-    /// edits to `target`'s own dependencies should not propagate into `dep`).
+    /// Return `true` iff `dep -> target` is strictly a non-executing repo-asset edge to a Python
+    /// file (so transitive edits to `target`'s own Python dependencies should not propagate into
+    /// `dep`, while template-to-template chains on non-Python assets continue propagating).
     fn is_non_transitive_asset_edge(&self, dep: &str, target: &str) -> bool {
         let Some(detail) = self.forward_deps.get(dep).and_then(|m| m.get(target)) else {
             return false;
         };
-        if !edge_is_only_repo_asset(detail) {
+        if !edge_is_only_repo_asset(detail) || !self.py_files.contains_key(target) {
             return false;
         }
         let dep_can_exec_assets = self
@@ -2708,9 +2953,14 @@ impl DependencyGraph {
             .map(|s| format!("{s}.py"))
             .unwrap_or_else(|| deleted.to_string());
         let cand_mods: BTreeSet<String> = if is_deleted_py {
-            rel_path_to_module_candidates(&py_equiv, &self.source_roots, &self.py_files)
-                .into_iter()
-                .collect()
+            rel_path_to_module_candidates(
+                &py_equiv,
+                &self.source_roots,
+                &self.config.project.package_dir_aliases,
+                &self.py_files,
+            )
+            .into_iter()
+            .collect()
         } else {
             BTreeSet::new()
         };
@@ -3095,16 +3345,34 @@ fn stripped_path_to_module(stripped: &str) -> Option<String> {
     Some(mod_path.replace('/', "."))
 }
 
-/// Return all candidate dotted Python module names for `rel` across `source_roots`
-/// (primary module name first for relative-import resolution, followed by aliases).
+/// Return all candidate dotted Python module names for `rel` across `package_dir_aliases`,
+/// `source_roots`, and repo root (primary module name first for relative-import resolution,
+/// followed by aliases).
 fn rel_path_to_module_candidates(
     rel: &str,
     source_roots: &[String],
+    package_dir_aliases: &BTreeMap<String, String>,
     py_files: &BTreeMap<String, ParsedPyFile>,
 ) -> Vec<String> {
     if !rel.ends_with(".py") {
         return Vec::new();
     }
+    let mut pkg_dir_mods = Vec::new();
+    for (pkg_alias, dir_prefix) in package_dir_aliases {
+        if rel == format!("{dir_prefix}/__init__.py") {
+            if !pkg_dir_mods.contains(pkg_alias) {
+                pkg_dir_mods.push(pkg_alias.clone());
+            }
+        } else if let Some(rest) = rel.strip_prefix(&format!("{dir_prefix}/"))
+            && let Some(sub_mod) = stripped_path_to_module(rest)
+        {
+            let full = format!("{pkg_alias}.{sub_mod}");
+            if !pkg_dir_mods.contains(&full) {
+                pkg_dir_mods.push(full);
+            }
+        }
+    }
+
     let mut container_mods = Vec::new();
     let mut package_root_stripped = Vec::new();
     let mut repo_root_mod = None;
@@ -3132,12 +3400,14 @@ fn rel_path_to_module_candidates(
         }
     }
 
-    // Prefer pure container-root stripped names (e.g. `src/pkg/mod.py` -> `pkg.mod`) as primary,
-    // then repo-root names (preserving relative imports when a configured source root itself has
-    // `__init__.py`), then stripped aliases under package source roots.
+    // Prefer setuptools `[tool.setuptools.package-dir]` aliases and pure container-root stripped
+    // names (e.g. `src/pkg/mod.py` -> `pkg.mod`) as primary, then repo-root names (preserving
+    // relative imports when a configured source root itself has `__init__.py`), then stripped
+    // aliases under package source roots.
     let mut out = Vec::new();
-    for m in container_mods
+    for m in pkg_dir_mods
         .into_iter()
+        .chain(container_mods)
         .chain(repo_root_mod)
         .chain(package_root_stripped)
     {
@@ -3310,6 +3580,15 @@ fn resolve_dotted_module(
 /// 4. `<exact_module>.<existing_Class_or_runtime_obj>.<attr>`.
 ///
 /// Never strips unknown suffixes to match a parent package!
+fn is_valid_attr_ident(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn resolve_bare_dotted_module_strict(
     dotted: &str,
     module_to_path: &BTreeMap<String, String>,
@@ -3322,38 +3601,54 @@ fn resolve_bare_dotted_module_strict(
     if let Some((mod_part, sym_part)) = s.rsplit_once('.') {
         if let Some(p) = module_to_path.get(mod_part)
             && let Some(parsed) = py_files.get(p)
-            && !parsed.parse_fallback
         {
-            if parsed.symbols.contains_key(sym_part) {
-                return Some((
-                    p.clone(),
-                    SymbolFilter::Named(BTreeSet::from([sym_part.to_string()])),
-                ));
-            }
-            if parsed.module_bound_names.contains(sym_part) {
-                return Some((p.clone(), SymbolFilter::All));
+            if parsed.parse_fallback {
+                if is_valid_attr_ident(sym_part) {
+                    return Some((p.clone(), SymbolFilter::All));
+                }
+            } else {
+                if parsed.symbols.contains_key(sym_part) {
+                    return Some((
+                        p.clone(),
+                        SymbolFilter::Named(BTreeSet::from([sym_part.to_string()])),
+                    ));
+                }
+                if parsed.module_bound_names.contains(sym_part)
+                    || (is_valid_attr_ident(sym_part)
+                        && parsed.imports.iter().any(|imp| imp.is_wildcard))
+                {
+                    return Some((p.clone(), SymbolFilter::All));
+                }
             }
         }
         // Check `<exact_module>.<existing_Class_or_runtime_obj>.<method_or_attr>`
         if let Some((mod2, cls_part)) = mod_part.rsplit_once('.')
             && let Some(p) = module_to_path.get(mod2)
             && let Some(parsed) = py_files.get(p)
-            && !parsed.parse_fallback
         {
-            if parsed
-                .symbols
-                .get(cls_part)
-                .is_some_and(|d| d.kind == SymbolKind::Class)
-            {
-                return Some((
-                    p.clone(),
-                    SymbolFilter::Named(BTreeSet::from([cls_part.to_string()])),
-                ));
-            }
-            if !parsed.symbols.contains_key(cls_part)
-                && parsed.module_bound_names.contains(cls_part)
-            {
-                return Some((p.clone(), SymbolFilter::All));
+            if parsed.parse_fallback {
+                if is_valid_attr_ident(cls_part) && is_valid_attr_ident(sym_part) {
+                    return Some((p.clone(), SymbolFilter::All));
+                }
+            } else {
+                if parsed
+                    .symbols
+                    .get(cls_part)
+                    .is_some_and(|d| d.kind == SymbolKind::Class)
+                {
+                    return Some((
+                        p.clone(),
+                        SymbolFilter::Named(BTreeSet::from([cls_part.to_string()])),
+                    ));
+                }
+                if (!parsed.symbols.contains_key(cls_part)
+                    && parsed.module_bound_names.contains(cls_part))
+                    || (is_valid_attr_ident(cls_part)
+                        && is_valid_attr_ident(sym_part)
+                        && parsed.imports.iter().any(|imp| imp.is_wildcard))
+                {
+                    return Some((p.clone(), SymbolFilter::All));
+                }
             }
         }
     }
@@ -3590,44 +3885,118 @@ fn is_known_unreferenced_safe_file(rel: &str) -> bool {
         || lower == ".editorconfig"
 }
 
+fn is_jinja_template_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".j2")
+        || lower.ends_with(".jinja")
+        || lower.ends_with(".jinja2")
+}
+
+/// Extract quoted template path references from Jinja2 / Django template directives
+/// (`{% extends 'base.html' %}`, `{% include "part.html" %}`, `{% import 'macros.html' as m %}`,
+/// `{% from 'macros.html' import btn %}`).
+fn extract_jinja_template_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("{%") {
+        rest = &rest[open + 2..];
+        let Some(close) = rest.find("%}") else {
+            break;
+        };
+        let tag = rest[..close].trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '+');
+        rest = &rest[close + 2..];
+
+        let Some(first_word) = tag.split_whitespace().next() else {
+            continue;
+        };
+        if !matches!(first_word, "extends" | "include" | "import" | "from") {
+            continue;
+        }
+        let after_kw = tag[first_word.len()..].trim_start();
+        let bytes = after_kw.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\'' || b == b'"' {
+                let quote = b;
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() && i > start {
+                    let cand = after_kw[start..i].trim();
+                    if !cand.is_empty()
+                        && !cand.contains("{{")
+                        && !cand.contains("{%")
+                        && !cand.starts_with("http://")
+                        && !cand.starts_with("https://")
+                    {
+                        out.push(cand.to_owned());
+                    }
+                }
+                i = (i + 1).min(bytes.len());
+                // For `from 'macros.html' import ...` or `extends 'base.html'`, only the leading
+                // template string (or bracketed list of strings) specifies template files.
+                if matches!(first_word, "extends" | "import" | "from") {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 fn is_suffix_matchable_asset(norm: &str) -> bool {
     let lower = norm.to_ascii_lowercase();
-    let Some((_, ext)) = lower.rsplit_once('.') else {
-        return false;
-    };
-    matches!(
-        ext,
-        "yml"
-            | "yaml"
-            | "json"
-            | "toml"
-            | "ini"
-            | "cfg"
-            | "conf"
-            | "sql"
-            | "html"
-            | "htm"
-            | "j2"
-            | "jinja"
-            | "jinja2"
-            | "txt"
-            | "md"
-            | "rst"
-            | "csv"
-            | "tsv"
-            | "xml"
-            | "svg"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "css"
-            | "js"
-            | "mjs"
-            | "dat"
-            | "bin"
-            | "pdf"
-    )
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if let Some((_, ext)) = base.rsplit_once('.') {
+        return matches!(
+            ext,
+            "yml"
+                | "yaml"
+                | "json"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "sql"
+                | "html"
+                | "htm"
+                | "j2"
+                | "jinja"
+                | "jinja2"
+                | "txt"
+                | "md"
+                | "rst"
+                | "csv"
+                | "tsv"
+                | "xml"
+                | "svg"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "css"
+                | "js"
+                | "mjs"
+                | "dat"
+                | "bin"
+                | "pdf"
+        );
+    }
+    // Allow extensionless multi-segment resource paths (e.g. `respkg/sub/VERSION_TAG` from
+    // `importlib.resources.files("respkg.sub") / "VERSION_TAG"` or `pkgutil.get_data`), while
+    // keeping single bare extensionless words (`"VERSION"`) excluded from broad suffix matching.
+    norm.contains('/') && !base.is_empty() && base != "." && base != ".."
 }
 
 /// Join a repo-relative directory `base_dir` and a relative asset path `rel_asset`, collapsing

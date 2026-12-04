@@ -16,6 +16,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{CacheSafety, DependencyGraph, SymbolFilter, edge_is_only_repo_asset};
+use crate::parser::is_sandbox_managed_env_key;
 use crate::receipt::ConfidenceTier;
 use crate::tree::{DOMAIN_COLLECTION_KEY, DOMAIN_TEST_KEY};
 
@@ -212,7 +213,7 @@ impl DependencyGraph {
             // Hash explicitly read environment variables (static AST + dynamic `os.environ` proxy)
             if let CacheSafety::EnvDependentCacheable { ref env_keys } = safety {
                 for k in env_keys {
-                    if hashed_env_keys.contains(k.as_str()) {
+                    if hashed_env_keys.contains(k.as_str()) || is_sandbox_managed_env_key(k) {
                         continue;
                     }
                     key_hasher.update(b"READ:");
@@ -341,7 +342,7 @@ impl DependencyGraph {
             key_hasher.update(b"\n");
         }
         for k in closure_env_keys {
-            if hashed_env_keys.contains(k) {
+            if hashed_env_keys.contains(k) || is_sandbox_managed_env_key(k) {
                 continue;
             }
             key_hasher.update(b"READ:");

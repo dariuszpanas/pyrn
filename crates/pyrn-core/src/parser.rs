@@ -2134,7 +2134,12 @@ impl ExtractCtx<'_> {
     /// Track simple alias assignments (`load = importlib.import_module`, `il = importlib`).
     /// Returns `true` iff all targets were simple `Expr::Name`s and the RHS was a direct
     /// canonical loader module or callable (so the RHS does not need escaping-value flagging).
-    fn record_loader_assign(&mut self, targets: &[Expr], value: &Expr) -> bool {
+    ///
+    /// When `allow_erase` is `false` (module-wide metadata pre-scan and top-level non-local
+    /// statements), non-loader reassignments never erase earlier loader aliases so dead/conditional
+    /// or post-definition reassignments (e.g. `if False: load_mod = None`) cannot hide dynamic
+    /// imports inside functions that capture the alias.
+    fn record_loader_assign(&mut self, targets: &[Expr], value: &Expr, allow_erase: bool) -> bool {
         let simple_names: Vec<&str> = targets
             .iter()
             .filter_map(|t| match t {
@@ -2164,10 +2169,11 @@ impl ExtractCtx<'_> {
                 return true;
             }
         }
-        // Any other assignment to a previously aliased name clears that alias.
-        for name in simple_names {
-            self.loader_fn_aliases.remove(name);
-            self.loader_module_aliases.remove(name);
+        if allow_erase {
+            for name in simple_names {
+                self.loader_fn_aliases.remove(name);
+                self.loader_module_aliases.remove(name);
+            }
         }
         false
     }
@@ -2181,7 +2187,7 @@ impl ExtractCtx<'_> {
                 self.record_loader_import_from(imp);
             }
             Stmt::Assign(a) => {
-                self.record_loader_assign(&a.targets, &a.value);
+                self.record_loader_assign(&a.targets, &a.value, false);
                 for target in &a.targets {
                     if let Expr::Name(n) = target {
                         match n.id.as_str() {
@@ -2204,7 +2210,7 @@ impl ExtractCtx<'_> {
             }
             Stmt::AnnAssign(a) => {
                 if let Some(val) = &a.value {
-                    self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), val);
+                    self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), val, false);
                 }
                 if let Expr::Name(n) = a.target.as_ref()
                     && let Some(val) = &a.value
@@ -2707,15 +2713,18 @@ impl ExtractCtx<'_> {
             Stmt::Delete(d) => {
                 for t in &d.targets {
                     if let Expr::Name(n) = t {
-                        self.loader_fn_aliases.remove(n.id.as_str());
-                        self.loader_module_aliases.remove(n.id.as_str());
+                        if is_local {
+                            self.loader_fn_aliases.remove(n.id.as_str());
+                            self.loader_module_aliases.remove(n.id.as_str());
+                        }
                     } else {
                         self.visit_expr(t, taints);
                     }
                 }
             }
             Stmt::Assign(a) => {
-                let tracked_loader_alias = self.record_loader_assign(&a.targets, &a.value);
+                let tracked_loader_alias =
+                    self.record_loader_assign(&a.targets, &a.value, is_local);
                 for t in &a.targets {
                     if !matches!(t, Expr::Name(_)) {
                         self.visit_expr(t, taints);
@@ -2733,7 +2742,7 @@ impl ExtractCtx<'_> {
             }
             Stmt::AnnAssign(a) => {
                 let tracked_loader_alias = a.value.as_ref().is_some_and(|v| {
-                    self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), v)
+                    self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), v, is_local)
                 });
                 if !matches!(a.target.as_ref(), Expr::Name(_)) {
                     self.visit_expr(&a.target, taints);
@@ -3065,6 +3074,7 @@ impl ExtractCtx<'_> {
                     || callee == "environ.get")
                     && let Some(Expr::Constant(c)) = call.args.first()
                     && let Constant::Str(ref k) = c.value
+                    && !is_sandbox_managed_env_key(k)
                 {
                     self.env_vars_read.insert(k.clone());
                 }
@@ -3218,6 +3228,7 @@ impl ExtractCtx<'_> {
                 if (base == "os.environ" || base == "environ")
                     && let Expr::Constant(c) = sub.slice.as_ref()
                     && let Constant::Str(ref k) = c.value
+                    && !is_sandbox_managed_env_key(k)
                 {
                     self.env_vars_read.insert(k.clone());
                 }
@@ -3730,18 +3741,26 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
         }
         if !tail_parts.is_empty() {
             tail_parts.reverse();
-            let joined = tail_parts.join("/");
-            record_io_asset_path(&joined, out);
+            let tail_joined = tail_parts.join("/");
+            // Handle `importlib.resources.files("pkg.sub").joinpath("VERSION_TAG")`.
+            if callee.ends_with(".joinpath")
+                && let Expr::Attribute(attr) = call.func.as_ref()
+                && let Some(pkg_dir) = extract_resources_files_pkg_dir(&attr.value)
+            {
+                let full = format!("{pkg_dir}/{tail_joined}");
+                record_io_asset_path(&full, out);
+            }
+            record_io_asset_path(&tail_joined, out);
         }
         return;
     }
 
     // 2. Two-argument directory+filename helpers (`send_from_directory("static", "app.js")`,
-    //    `pkgutil.get_data("myapp", "data/rules.json")`).
+    //    `pkgutil.get_data("myapp.sub", "data/rules.json")`).
+    let is_pkgutil_get_data = callee == "pkgutil.get_data" || callee == "get_data";
     if callee == "send_from_directory"
         || callee.ends_with(".send_from_directory")
-        || callee == "pkgutil.get_data"
-        || callee == "get_data"
+        || is_pkgutil_get_data
     {
         let mut parts: Vec<&str> = Vec::new();
         for arg in call.args.iter().take(2) {
@@ -3753,13 +3772,16 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
             }
         }
         if parts.len() == 2 {
-            let joined = format!("{}/{}", parts[0].trim_end_matches('/'), parts[1]);
-            if is_valid_io_asset_path(&joined) {
-                out.insert(joined);
-            }
-            out.insert(parts[1].to_string());
+            let base_dir = if is_pkgutil_get_data {
+                parts[0].replace('.', "/")
+            } else {
+                parts[0].to_owned()
+            };
+            let joined = format!("{}/{}", base_dir.trim_end_matches('/'), parts[1]);
+            record_io_asset_path(&joined, out);
+            record_io_asset_path(parts[1], out);
         } else if let Some(&single) = parts.first() {
-            out.insert(single.to_string());
+            record_io_asset_path(single, out);
         }
         return;
     }
@@ -3864,10 +3886,66 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
             }
         }
     }
+
+    // 4. Web framework folder kwargs (`Flask(__name__, template_folder="views", static_folder="assets")`,
+    //    `Blueprint(..., template_folder="views")`).
+    for kw in &call.keywords {
+        if let Some(ref arg_name) = kw.arg
+            && matches!(arg_name.as_str(), "template_folder" | "static_folder")
+        {
+            collect_io_path_arg(&kw.value, out);
+        }
+    }
+}
+
+/// Environment variables unconditionally overridden or managed by `pyrn`'s `WorkerSandbox`
+/// (and excluded by `pyrn_worker.py:_IGNORED_TRACE_ENV_KEYS`). Excluding them from static AST
+/// env extraction and cache-key hashing prevents spurious CAS misses when the caller's shell
+/// environment differs from the worker sandbox.
+pub(crate) fn is_sandbox_managed_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "PYTHONPYCACHEPREFIX"
+            | "PYTEST_CURRENT_TEST"
+            | "PYRN_WORKER_ID"
+            | "PYRN_LANE"
+            | "PYRN_ROLE"
+            | "PYRN_SQLITE_TEMPLATE"
+            | "PYRN_SQLITE_FILE_TEMPLATE"
+            | "PYRN_TRACE"
+            | "PYRN_TRACE_GRANULARITY"
+            | "PYRN_TRACE_SYMBOLS"
+            | "PYRN_COV_SHARD_DIR"
+            | "COVERAGE_FILE"
+            | "COVERAGE_CORE"
+    )
+}
+
+/// Extract a slash-separated package directory when `expr` is a call to
+/// `importlib.resources.files("pkg.sub")` (or aliased `ir.files("pkg.sub")` / `files("pkg.sub")`).
+fn extract_resources_files_pkg_dir(expr: &Expr) -> Option<String> {
+    let Expr::Call(call) = expr else {
+        return None;
+    };
+    let callee = dotted_expr_name(&call.func)?;
+    if callee != "files" && !callee.ends_with(".files") {
+        return None;
+    }
+    let Some(Expr::Constant(c)) = call.args.first() else {
+        return None;
+    };
+    let Constant::Str(ref pkg) = c.value else {
+        return None;
+    };
+    let trimmed = pkg.trim();
+    if trimmed.is_empty() || !trimmed.split('.').all(is_valid_py_ident) {
+        return None;
+    }
+    Some(trimmed.replace('.', "/"))
 }
 
 fn extract_path_div_chain(expr: &Expr) -> Option<(String, &Expr)> {
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     let mut cur = expr;
     while let Expr::BinOp(b) = cur {
         if !matches!(b.op, Operator::Div) {
@@ -3876,7 +3954,7 @@ fn extract_path_div_chain(expr: &Expr) -> Option<(String, &Expr)> {
         if let Expr::Constant(c) = b.right.as_ref()
             && let Constant::Str(ref s) = c.value
         {
-            parts.push(s.as_str());
+            parts.push(s.clone());
             cur = &b.left;
             continue;
         }
@@ -3885,9 +3963,17 @@ fn extract_path_div_chain(expr: &Expr) -> Option<(String, &Expr)> {
     if parts.is_empty() {
         return None;
     }
-    // If the chain starts from `Path("a", "b") / "c"`, prepend its literal string segments too.
+    // If the chain starts from `Path("a", "b") / "c"` or `importlib.resources.files("pkg.sub") / "TAG"`,
+    // prepend its literal path / package segments too.
     let mut base_expr = cur;
-    if let Expr::Call(call) = cur
+    if let Some(pkg_dir) = extract_resources_files_pkg_dir(cur) {
+        for seg in pkg_dir.split('/').rev() {
+            parts.push(seg.to_owned());
+        }
+        if let Expr::Call(call) = cur {
+            base_expr = &call.func;
+        }
+    } else if let Expr::Call(call) = cur
         && let Some(callee) = dotted_expr_name(&call.func)
         && matches!(
             callee.as_str(),
@@ -3918,7 +4004,7 @@ fn extract_path_div_chain(expr: &Expr) -> Option<(String, &Expr)> {
         }
         if all_str && !prefix_parts.is_empty() {
             for p in prefix_parts.into_iter().rev() {
-                parts.push(p);
+                parts.push(p.to_owned());
             }
             base_expr = &call.func;
         }

@@ -153,22 +153,26 @@ pub fn git_changed_specs_against_base(
             continue;
         }
         if status.starts_with('D') {
-            if repo_root.join(&norm1).exists() {
+            if exact_case_path_exists(repo_root, &norm1) {
                 modified_paths.insert(norm1);
             } else {
                 deleted_paths.insert(norm1);
             }
         } else if status.starts_with('R') {
-            if !repo_root.join(&norm1).exists() {
+            let norm2_opt = parts
+                .next()
+                .map(normalize_rel_path)
+                .filter(|s| !s.is_empty());
+            let is_case_only_rename = norm2_opt
+                .as_deref()
+                .is_some_and(|n2| n2 != norm1 && n2.eq_ignore_ascii_case(&norm1));
+            if is_case_only_rename || !exact_case_path_exists(repo_root, &norm1) {
                 deleted_paths.insert(norm1);
             } else {
                 modified_paths.insert(norm1);
             }
-            if let Some(p2) = parts.next() {
-                let norm2 = normalize_rel_path(p2);
-                if !norm2.is_empty() {
-                    added_paths.insert(norm2);
-                }
+            if let Some(norm2) = norm2_opt {
+                added_paths.insert(norm2);
             }
         } else if status.starts_with('C') {
             if let Some(p2) = parts.next() {
@@ -181,6 +185,20 @@ pub fn git_changed_specs_against_base(
             }
         } else if status.starts_with('A') {
             added_paths.insert(norm1);
+        } else if repo_root.join(&norm1).is_dir() {
+            // Dirty git submodule gitlink: expand concrete dirty/committed files inside the
+            // submodule against the recorded gitlink SHA at `resolved_base` when available; fall
+            // back to keeping the gitlink directory path so `DependencyGraph` expands all indexed
+            // nodes under `<submodule>/`.
+            let (sub_mod, sub_add, sub_del, exact_diff_ok) =
+                collect_dirty_submodule_paths(repo_root, &resolved_base, &git_prefix, &norm1);
+            if !exact_diff_ok {
+                modified_paths.insert(norm1);
+            } else {
+                modified_paths.extend(sub_mod);
+                added_paths.extend(sub_add);
+                deleted_paths.extend(sub_del);
+            }
         } else {
             modified_paths.insert(norm1);
         }
@@ -193,7 +211,10 @@ pub fn git_changed_specs_against_base(
                 continue;
             }
             let norm = normalize_rel_path(trimmed);
-            if norm.is_empty() || repo_root.join(&norm).is_dir() {
+            if norm.is_empty()
+                || repo_root.join(&norm).is_dir()
+                || is_untracked_build_or_cache_noise(&norm)
+            {
                 continue;
             }
             added_paths.insert(norm);
@@ -792,4 +813,194 @@ fn git_cat_file_batch(repo_root: &Path, specs: &[String]) -> Vec<Option<Vec<u8>>
         results[orig_idx] = blob;
     }
     results
+}
+
+/// Check whether `norm_rel` exists on disk under `repo_root` with **exact path casing**.
+///
+/// On case-insensitive filesystems (Windows NTFS, macOS APFS), `Path::exists()` returns `true`
+/// for the old path of a case-only rename (`git mv src/helper.py src/Helper.py`), whereas Python
+/// module imports are case-sensitive. Verifying each segment against its parent directory listing
+/// guarantees case-only renames are properly classified as `Deleted` for the old-case path.
+fn exact_case_path_exists(repo_root: &Path, norm_rel: &str) -> bool {
+    let abs = repo_root.join(norm_rel);
+    if !abs.exists() {
+        return false;
+    }
+    if !cfg!(any(windows, target_os = "macos")) {
+        return true;
+    }
+    let mut cur = repo_root.to_path_buf();
+    for seg in norm_rel.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            return false;
+        };
+        let mut matched = false;
+        for entry in entries.flatten() {
+            if entry.file_name() == std::ffi::OsStr::new(seg) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+        cur.push(seg);
+    }
+    true
+}
+
+/// Return `true` for untracked Python bytecode, test cache, or packaging metadata artifacts
+/// (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `*.egg-info/`, `.pyrn-cache/`) that are never
+/// indexed by `InMemoryTree` and must not force false `full_verified` TIA fallbacks in repos
+/// whose `.gitignore` omits them.
+fn is_untracked_build_or_cache_noise(norm: &str) -> bool {
+    if !crate::tree::should_index_file(norm) {
+        return true;
+    }
+    let mut segments = norm.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_some() {
+            let lower = seg.to_ascii_lowercase();
+            if lower.ends_with(".egg-info")
+                || lower.ends_with(".dist-info")
+                || lower == ".pyrn-cache"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inspect a dirty Git submodule directory `sub_rel` under `repo_root` against the recorded
+/// gitlink commit at `resolved_base` and return `(modified, added, deleted, diff_succeeded)`
+/// repository-relative paths prefixed with `sub_rel/`.
+fn collect_dirty_submodule_paths(
+    repo_root: &Path,
+    resolved_base: &str,
+    git_prefix: &str,
+    sub_rel: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
+    let sub_root = repo_root.join(sub_rel);
+    let mut modified = Vec::new();
+    let mut added = Vec::new();
+    let mut deleted = Vec::new();
+
+    // Resolve the superproject's recorded gitlink commit at `resolved_base` so both committed
+    // submodule pointer updates and uncommitted working-tree edits inside `sub_rel` are diffed.
+    let sub_base_opt = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "rev-parse",
+            &format!("{resolved_base}:{git_prefix}{sub_rel}"),
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let Some(sub_base) = sub_base_opt else {
+        return (modified, added, deleted, false);
+    };
+
+    let diff_ok = if let Ok(diff_out) = Command::new("git")
+        .arg("-C")
+        .arg(&sub_root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            &sub_base,
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        && diff_out.status.success()
+    {
+        for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
+            let mut parts = line.split('\t');
+            let Some(status) = parts.next() else {
+                continue;
+            };
+            let Some(p1) = parts.next() else {
+                continue;
+            };
+            let sub1 = normalize_rel_path(p1);
+            if sub1.is_empty() {
+                continue;
+            }
+            let full1 = format!("{sub_rel}/{sub1}");
+            if status.starts_with('D') {
+                if exact_case_path_exists(&sub_root, &sub1) {
+                    modified.push(full1);
+                } else {
+                    deleted.push(full1);
+                }
+            } else if status.starts_with('R') {
+                let sub2_opt = parts
+                    .next()
+                    .map(normalize_rel_path)
+                    .filter(|s| !s.is_empty());
+                let is_case_only_rename = sub2_opt
+                    .as_deref()
+                    .is_some_and(|s2| s2 != sub1 && s2.eq_ignore_ascii_case(&sub1));
+                if is_case_only_rename || !exact_case_path_exists(&sub_root, &sub1) {
+                    deleted.push(full1);
+                } else {
+                    modified.push(full1);
+                }
+                if let Some(sub2) = sub2_opt {
+                    added.push(format!("{sub_rel}/{sub2}"));
+                }
+            } else if status.starts_with('A') {
+                added.push(full1);
+            } else {
+                modified.push(full1);
+            }
+        }
+        true
+    } else {
+        false
+    };
+
+    if let Ok(untracked_out) = Command::new("git")
+        .arg("-C")
+        .arg(&sub_root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        && untracked_out.status.success()
+    {
+        for raw_line in String::from_utf8_lossy(&untracked_out.stdout).lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
+                continue;
+            }
+            let sub = normalize_rel_path(trimmed);
+            if sub.is_empty() || sub_root.join(&sub).is_dir() {
+                continue;
+            }
+            let full = format!("{sub_rel}/{sub}");
+            if !is_untracked_build_or_cache_noise(&full) {
+                added.push(full);
+            }
+        }
+    }
+
+    (modified, added, deleted, diff_ok)
 }
