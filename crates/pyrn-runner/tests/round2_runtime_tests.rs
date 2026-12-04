@@ -2,14 +2,23 @@
 //! combining/reporting/error surfacing, streaming worker pool dispatch, `PYTEST_ADDOPTS`
 //! forwarding, warm daemon hardening, and supervisor crash/timeout/conftest edge cases.
 
-use pyrn_runner::isolation::{
-    invalidate_stale_pycache, prepare_pycache_prefix, short_pycache_prefix,
+use pyrn_runner::daemon::{
+    DaemonServeConfig, DaemonStateFile, daemon_status, daemon_stop, execute_via_daemon,
+    send_daemon_request, serve_daemon,
 };
-use pyrn_runner::protocol::{ExecVerdict, SlotRole};
-use pyrn_runner::supervisor::{RunConfig, execute_cold_run};
+use pyrn_runner::discovery::DiscoveredFile;
+use pyrn_runner::isolation::{
+    CacheLayout, invalidate_stale_pycache, prepare_pycache_prefix, sanitize_pytest_addopts,
+    short_pycache_prefix,
+};
+use pyrn_runner::protocol::{DaemonRequest, DaemonResponse, ExecVerdict, ResourceLane, SlotRole};
+use pyrn_runner::supervisor::{RunConfig, execute_cold_run, find_conftest_seed_dir};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 
 fn find_test_python() -> Option<String> {
     if let Ok(explicit) = std::env::var("PYRN_TEST_PYTHON")
@@ -315,4 +324,813 @@ async fn streaming_worker_pool_executes_parallel_files_and_collects_all_results(
     assert_eq!(rep.passed, 8);
     assert_eq!(rep.failed, 0);
     assert_eq!(rep.worker_stats.len(), 4);
+}
+
+async fn wait_for_daemon_ready(
+    repo: &Path,
+    python: &str,
+    role: SlotRole,
+    cache_dir: &Path,
+) -> bool {
+    for _ in 0..80 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) =
+            daemon_status(repo, python, role, Some(cache_dir)).await
+            && workers_total >= 1
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    false
+}
+
+#[test]
+fn sanitize_pytest_addopts_strips_conflicts_and_preserves_compatible_flags() {
+    let cleaned = sanitize_pytest_addopts(
+        "-n auto --dist=loadscope --maxschedchunk 2 --testrunuid=abc123 --cov=pkg --cov-report=term -c alt.ini -W error -o xfail_strict=true -m 'not slow'",
+    );
+    assert!(!cleaned.contains("-n"), "got: {cleaned}");
+    assert!(!cleaned.contains("--dist"), "got: {cleaned}");
+    assert!(!cleaned.contains("--maxschedchunk"), "got: {cleaned}");
+    assert!(!cleaned.contains("--testrunuid"), "got: {cleaned}");
+    assert!(!cleaned.contains("--cov"), "got: {cleaned}");
+    assert!(cleaned.contains("-c alt.ini"), "got: {cleaned}");
+    assert!(cleaned.contains("-W error"), "got: {cleaned}");
+    assert!(cleaned.contains("-o xfail_strict=true"), "got: {cleaned}");
+    assert!(cleaned.contains("-m 'not slow'"), "got: {cleaned}");
+
+    assert_eq!(sanitize_pytest_addopts("-n 4 --cov --cov-branch"), "");
+}
+
+#[tokio::test]
+async fn pytest_addopts_alt_config_file_is_forwarded_to_workers() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("addopts_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo,
+        "alt.ini",
+        "[pytest]\ntestpaths = alt_tests\nfilterwarnings =\n    error\n",
+    );
+    write_file(
+        &repo,
+        "alt_tests/test_alt.py",
+        "import warnings\ndef test_warns():\n    warnings.warn('boom', UserWarning)\n",
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert("PYTEST_ADDOPTS".to_owned(), "-n auto -c alt.ini".to_owned());
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache),
+        test_timeout_secs: 20,
+        env_overrides: env,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with PYTEST_ADDOPTS");
+    assert_eq!(
+        rep.exit_code, 1,
+        "worker must honor `-c alt.ini` filterwarnings=error from PYTEST_ADDOPTS: {rep:?}"
+    );
+    assert_eq!(rep.failed, 1);
+}
+
+#[tokio::test]
+async fn daemon_executes_serial_markers_instead_of_silently_dropping_them() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("daemon_serial_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nmarkers = [\"serial: serial external test\"]\n",
+    );
+    write_file(
+        &repo,
+        ".pyrn.toml",
+        "[runner]\nserial_markers = [\"serial\"]\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_normal.py",
+        "def test_normal():\n    assert True\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_serial.py",
+        "import pytest\n\n@pytest.mark.serial\ndef test_serial_must_fail():\n    assert False\n",
+    );
+
+    let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    }));
+    assert!(
+        wait_for_daemon_ready(&repo, &python, SlotRole::Agent, &cache).await,
+        "daemon failed to start"
+    );
+
+    // Full suite must run BOTH normal and serial tests (exit 1, passed=1, failed=1).
+    let full = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon full run");
+    assert_eq!(full.exit_code, 1, "{full:?}");
+    assert_eq!(full.passed, 1, "{full:?}");
+    assert_eq!(full.failed, 1, "{full:?}");
+
+    // Explicit serial target must run and fail (exit 1, failed=1).
+    let targeted = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_serial.py".to_owned()],
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon targeted serial run");
+    assert_eq!(targeted.exit_code, 1, "{targeted:?}");
+    assert_eq!(targeted.failed, 1, "{targeted:?}");
+
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn daemon_scopes_conftest_and_recovers_from_malformed_tcp_and_transient_errors() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("daemon_hardening_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    // Broken `tests/conftest.py` must NOT block daemon startup or running `other/test_other.py`!
+    write_file(
+        &repo,
+        "tests/conftest.py",
+        "raise RuntimeError('broken tests conftest must not load at boot')\n",
+    );
+    write_file(
+        &repo,
+        "other/test_other.py",
+        "def test_other_ok():\n    assert True\n",
+    );
+    write_file(
+        &repo,
+        "pkg_a/conftest.py",
+        "import os\nos.environ['PKG_A_CONFTEST_LOADED'] = 'YES'\n",
+    );
+    write_file(
+        &repo,
+        "pkg_a/test_a.py",
+        "import os\ndef test_a():\n    assert os.environ.get('PKG_A_CONFTEST_LOADED') == 'YES'\n",
+    );
+    write_file(&repo, "pkg_b/conftest.py", "PKG_B = True\n");
+    write_file(
+        &repo,
+        "pkg_b/test_b.py",
+        "import os\ndef test_b():\n    assert 'PKG_A_CONFTEST_LOADED' not in os.environ\n",
+    );
+
+    let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    }));
+    assert!(
+        wait_for_daemon_ready(&repo, &python, SlotRole::Agent, &cache).await,
+        "daemon must boot even when tests/conftest.py is broken"
+    );
+
+    // 1. Duplicate `serve_daemon` must fail fast without overwriting live `daemon.json`.
+    let dup = serve_daemon(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    })
+    .await;
+    assert!(dup.is_err(), "duplicate daemon start must be rejected");
+
+    // 2. Running `other/test_other.py` succeeds without loading broken `tests/conftest.py`.
+    let rep_other = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["other/test_other.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run other/test_other.py");
+    assert_eq!(rep_other.exit_code, 0, "{rep_other:?}");
+
+    // 3. Running `pkg_a/test_a.py` then `pkg_b/test_b.py` must NOT leak `pkg_a/conftest.py`!
+    let rep_a = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["pkg_a/test_a.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run pkg_a");
+    assert_eq!(rep_a.exit_code, 0, "{rep_a:?}");
+
+    let rep_b = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["pkg_b/test_b.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run pkg_b");
+    assert_eq!(
+        rep_b.exit_code, 0,
+        "pkg_a/conftest.py must not leak into pkg_b/test_b.py: {rep_b:?}"
+    );
+
+    // 4. Sending malformed non-UTF8 bytes over raw TCP must return Error without crashing daemon!
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Agent, &repo, &python, "")
+        .expect("cache layout");
+    let state: DaemonStateFile =
+        serde_json::from_str(&fs::read_to_string(&layout.daemon_state_path).unwrap()).unwrap();
+    {
+        let mut s = TcpStream::connect((state.host.as_str(), state.port))
+            .await
+            .expect("raw tcp connect");
+        s.write_all(&[0xff, 0xfe, 0xfd, b'\n']).await.unwrap();
+        s.flush().await.unwrap();
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        let n = r.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "expected error response for non-UTF8 TCP bytes");
+        assert!(line.contains("error"), "unexpected response: {line}");
+    }
+    assert!(
+        daemon_status(&repo, &python, SlotRole::Agent, Some(&cache))
+            .await
+            .is_ok(),
+        "daemon must stay alive after malformed non-UTF8 TCP request"
+    );
+
+    // 5. Transient root `conftest.py` syntax error during recycle must return Err without killing daemon.
+    write_file(&repo, "conftest.py", "def broken(:\n");
+    let err_run = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["other/test_other.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await;
+    assert!(err_run.is_err(), "broken root conftest should fail request");
+    assert!(
+        daemon_status(&repo, &python, SlotRole::Agent, Some(&cache))
+            .await
+            .is_ok(),
+        "daemon must stay alive after transient conftest syntax error"
+    );
+
+    // Fix root `conftest.py` -> next run recovers cleanly!
+    write_file(&repo, "conftest.py", "FIXED = True\n");
+    let recovered = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["other/test_other.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon should recover after conftest fix");
+    assert_eq!(recovered.exit_code, 0, "{recovered:?}");
+
+    // 6. Forward-slash vs backslash `--python` spelling finds the exact same live daemon!
+    #[cfg(windows)]
+    {
+        let alt_python = python.replace('\\', "/");
+        assert!(
+            daemon_status(&repo, &alt_python, SlotRole::Agent, Some(&cache))
+                .await
+                .is_ok(),
+            "forward-slash --python must hash identically to backslash --python"
+        );
+    }
+
+    // 7. `daemon_status` must NOT block while a slow test run is active!
+    write_file(
+        &repo,
+        "other/test_slow.py",
+        "import time\ndef test_slow():\n    time.sleep(1.5)\n",
+    );
+    let slow_repo = repo.clone();
+    let slow_py = python.clone();
+    let slow_cache = cache.clone();
+    let slow_task = tokio::spawn(async move {
+        execute_via_daemon(&RunConfig {
+            project_root: slow_repo,
+            python_exe: slow_py,
+            targets: vec!["other/test_slow.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(slow_cache),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let t_status = Instant::now();
+    let st = daemon_status(&repo, &python, SlotRole::Agent, Some(&cache))
+        .await
+        .expect("non-blocking daemon status during active run");
+    let status_ms = t_status.elapsed().as_millis();
+    assert!(matches!(st, DaemonResponse::Status { .. }));
+    assert!(
+        status_ms < 800,
+        "daemon status blocked on active run ({status_ms} ms)"
+    );
+    let slow_rep = slow_task.await.unwrap().expect("slow run");
+    assert_eq!(slow_rep.exit_code, 0, "{slow_rep:?}");
+
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
+    let _ = server.await;
+
+    // 8. Stale `daemon.json` pointing to a closed loopback port is auto-cleaned on access.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let stale_path = tmp.path().join("stale_daemon.json");
+    let stale_state = DaemonStateFile {
+        pid: 999_999,
+        host: "127.0.0.1".to_owned(),
+        port: dead_port,
+        auth_token: "dead".to_owned(),
+        project_root: repo.to_string_lossy().into_owned(),
+        role: SlotRole::Agent,
+        workers: 1,
+    };
+    fs::write(&stale_path, serde_json::to_string(&stale_state).unwrap()).unwrap();
+    let stale_res = send_daemon_request(&stale_path, |auth_token| DaemonRequest::Status {
+        auth_token,
+    })
+    .await;
+    assert!(stale_res.is_err());
+    assert!(
+        !stale_path.exists(),
+        "stale daemon.json should be auto-removed on connection refused"
+    );
+}
+
+#[tokio::test]
+async fn daemon_forwards_client_env_flags_and_preserves_cov_accuracy_and_respawn_shards() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("daemon_cov_env_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\".\"]\n",
+    );
+    write_file(&repo, "pkg/__init__.py", "");
+    write_file(
+        &repo,
+        "pkg/mod_a.py",
+        concat!(
+            "CONST_1 = 1\n",
+            "CONST_2 = 2\n",
+            "CONST_3 = 3\n",
+            "CONST_4 = 4\n",
+            "CONST_5 = 5\n",
+            "class Helper:\n",
+            "    def compute(self, x):\n",
+            "        return x + CONST_1 + CONST_2 + CONST_3 + CONST_4 + CONST_5\n",
+            "def run_a(x):\n",
+            "    return Helper().compute(x)\n",
+        ),
+    );
+    write_file(&repo, "pkg/mod_b.py", "def run_b(x):\n    return x * 2\n");
+    write_file(
+        &repo,
+        "tests/test_01_a.py",
+        "import os, warnings\nfrom pkg.mod_a import run_a\n\ndef test_a():\n    if os.environ.get('TRIGGER_WARN') == '1':\n        warnings.warn('client flag check', UserWarning)\n    expected = os.environ.get('DAEMON_CLIENT_KEY', 'default')\n    assert expected in ('default', 'client_override')\n    assert run_a(10) == 25\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_02_crash.py",
+        "import os\ndef test_crash():\n    if os.environ.get('DO_CRASH') == '1':\n        os._exit(1)\n    assert True\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_03_b.py",
+        "from pkg.mod_b import run_b\ndef test_b():\n    assert run_b(5) == 10\n",
+    );
+
+    let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    }));
+    assert!(
+        wait_for_daemon_ready(&repo, &python, SlotRole::Agent, &cache).await,
+        "daemon failed to start"
+    );
+
+    // 1. Warm non-cov run imports `pkg.mod_a`.
+    let r1 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_01_a.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("warm non-cov run");
+    assert_eq!(r1.exit_code, 0, "{r1:?}");
+
+    // 2. Subsequent `--cov` run must still measure import-time definitions (`100%` for `pkg/mod_a.py`).
+    let cov_json = tmp.path().join("daemon_full_cov.json");
+    let r2 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_01_a.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        cov_source: vec!["pkg.mod_a".to_owned()],
+        cov_report: vec![format!("json:{}", cov_json.display())],
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon cov run after warm non-cov");
+    assert_eq!(r2.exit_code, 0, "{r2:?}");
+    let cov_data: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cov_json).unwrap()).unwrap();
+    let pct = cov_data["totals"]["percent_covered"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        pct >= 99.0,
+        "daemon --cov after warm run must capture import-time definitions (expected ~100%, got {pct}%): {cov_data}"
+    );
+
+    // 3. Client env + `-W error` forwarding causes warning test to fail.
+    let mut env_warn = BTreeMap::new();
+    env_warn.insert("TRIGGER_WARN".to_owned(), "1".to_owned());
+    env_warn.insert("DAEMON_CLIENT_KEY".to_owned(), "client_override".to_owned());
+    let r3 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_01_a.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        extra_pytest_args: vec!["-W".to_owned(), "error".to_owned()],
+        env_overrides: env_warn,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run with -W error");
+    assert_eq!(
+        r3.exit_code, 1,
+        "daemon must forward client env and -W error flag: {r3:?}"
+    );
+
+    // 4. Daemon `--cov` worker respawn after `os._exit(1)` must NOT overwrite prior passing unit's shard!
+    let cov_respawn_json = tmp.path().join("daemon_respawn_cov.json");
+    let mut env_crash = BTreeMap::new();
+    env_crash.insert("DO_CRASH".to_owned(), "1".to_owned());
+    let r4 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/test_01_a.py".to_owned(),
+            "tests/test_02_crash.py".to_owned(),
+            "tests/test_03_b.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec![format!("json:{}", cov_respawn_json.display())],
+        env_overrides: env_crash,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon cov respawn run");
+    assert_eq!(r4.exit_code, 1, "{r4:?}");
+    assert_eq!(r4.passed, 2, "{r4:?}");
+    assert_eq!(r4.crashed, 1, "{r4:?}");
+    let cov_respawn: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cov_respawn_json).unwrap()).unwrap();
+    let files_obj = cov_respawn["files"].as_object().expect("files object");
+    let mod_a_cov = files_obj
+        .iter()
+        .find(|(k, _)| k.replace('\\', "/").ends_with("pkg/mod_a.py"))
+        .and_then(|(_, v)| v["summary"]["percent_covered"].as_f64())
+        .unwrap_or(0.0);
+    let mod_b_cov = files_obj
+        .iter()
+        .find(|(k, _)| k.replace('\\', "/").ends_with("pkg/mod_b.py"))
+        .and_then(|(_, v)| v["summary"]["percent_covered"].as_f64())
+        .unwrap_or(0.0);
+    assert!(
+        mod_a_cov > 0.0 && mod_b_cov > 0.0,
+        "respawned daemon worker must preserve both pre-crash and post-crash coverage shards (mod_a={mod_a_cov}%, mod_b={mod_b_cov}%)"
+    );
+
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn batch_collection_crash_bisects_siblings_and_names_crashing_file() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("batch_bisect_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    for i in 0..12 {
+        if i == 5 {
+            write_file(&repo, "tests/test_05.py", "import os\nos._exit(1)\n");
+        } else {
+            write_file(
+                &repo,
+                &format!("tests/test_{i:02}.py"),
+                &format!("def test_ok_{i:02}():\n    assert True\n"),
+            );
+        }
+    }
+
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with batch collection crash");
+    assert_eq!(rep.exit_code, 1, "{rep:?}");
+    assert_eq!(
+        rep.passed, 11,
+        "all 11 healthy sibling files must run after bisecting crashing batch: {rep:?}"
+    );
+    assert!(
+        rep.collection_errors
+            .iter()
+            .any(|e| e.replace('\\', "/").contains("tests/test_05.py")),
+        "collection_errors must name the crashing file tests/test_05.py: {:?}",
+        rep.collection_errors
+    );
+}
+
+#[tokio::test]
+async fn find_conftest_seed_dir_never_leaks_sibling_subdir_conftest_when_root_has_no_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("sibling_conftest_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("repo");
+
+    // Deliberately ZERO regular files in `repo/` or `repo/tests/`!
+    write_file(
+        &repo,
+        "tests/a_sub/conftest.py",
+        "import os\nos.environ['SUBDIR_A_CONFTEST_LOADED'] = 'YES'\n",
+    );
+    write_file(
+        &repo,
+        "tests/a_sub/test_a.py",
+        "import os\ndef test_a():\n    assert os.environ.get('SUBDIR_A_CONFTEST_LOADED') == 'YES'\n",
+    );
+    write_file(&repo, "tests/b_sub/conftest.py", "B = 1\n");
+    write_file(
+        &repo,
+        "tests/b_sub/test_b.py",
+        "import os\ndef test_b():\n    assert 'SUBDIR_A_CONFTEST_LOADED' not in os.environ\n",
+    );
+
+    let files = vec![
+        DiscoveredFile {
+            rel_path: "tests/a_sub/test_a.py".to_owned(),
+            abs_path: repo.join("tests/a_sub/test_a.py"),
+            lane: ResourceLane::Hermetic,
+            line_count: 3,
+            estimated_tests: 1,
+            has_module_fixture: false,
+        },
+        DiscoveredFile {
+            rel_path: "tests/b_sub/test_b.py".to_owned(),
+            abs_path: repo.join("tests/b_sub/test_b.py"),
+            lane: ResourceLane::Hermetic,
+            line_count: 3,
+            estimated_tests: 1,
+            has_module_fixture: false,
+        },
+    ];
+    assert_eq!(
+        find_conftest_seed_dir(&repo, &files),
+        None,
+        "must not fall back to tests/a_sub/test_a.py or tests/ directory"
+    );
+
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with isolated sibling conftests");
+    assert_eq!(
+        rep.exit_code, 0,
+        "a_sub/conftest.py must not leak onto b_sub worker: {:?}",
+        rep.results
+    );
+    assert_eq!(rep.passed, 2);
+}
+
+#[tokio::test]
+async fn maxfail_cancels_slow_siblings_and_collection_hang_honors_small_timeout() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+
+    // Part A: `-x` / `--maxfail 1` cancels in-flight 10-second sibling workers immediately.
+    let tmp_a = tempfile::tempdir().expect("tempdir a");
+    let repo_a = tmp_a.path().join("maxfail_cancel_repo");
+    let cache_a = tmp_a.path().join("cache_a");
+    fs::create_dir_all(&repo_a).expect("repo_a");
+    write_file(
+        &repo_a,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo_a,
+        "tests/test_00_fast_fail.py",
+        "def test_fast_fail():\n    assert False\n",
+    );
+    for i in 1..=3 {
+        write_file(
+            &repo_a,
+            &format!("tests/test_{i:02}_slow.py"),
+            &format!("import time\ndef test_slow_{i}():\n    time.sleep(10.0)\n"),
+        );
+    }
+    let t0 = Instant::now();
+    let rep_a = execute_cold_run(&RunConfig {
+        project_root: repo_a,
+        python_exe: python.clone(),
+        workers: Some(4),
+        maxfail: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_a),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("maxfail run");
+    let elapsed_a = t0.elapsed();
+    assert_eq!(rep_a.exit_code, 1, "{rep_a:?}");
+    assert!(
+        elapsed_a < Duration::from_secs(6),
+        "maxfail=1 should cancel slow 10s sibling workers instead of waiting {elapsed_a:?}"
+    );
+
+    // Part B: collection hang respects small `--test-timeout 2` (does NOT wait 45 seconds!).
+    let tmp_b = tempfile::tempdir().expect("tempdir b");
+    let repo_b = tmp_b.path().join("collect_hang_repo");
+    let cache_b = tmp_b.path().join("cache_b");
+    fs::create_dir_all(&repo_b).expect("repo_b");
+    write_file(
+        &repo_b,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo_b,
+        "tests/test_hang_collect.py",
+        "import time\ntime.sleep(30.0)\ndef test_never():\n    assert True\n",
+    );
+    let t1 = Instant::now();
+    let rep_b = execute_cold_run(&RunConfig {
+        project_root: repo_b,
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_b),
+        test_timeout_secs: 2,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("collection hang run");
+    let elapsed_b = t1.elapsed();
+    assert_ne!(rep_b.exit_code, 0, "{rep_b:?}");
+    assert!(
+        elapsed_b < Duration::from_secs(12),
+        "collection hang with --test-timeout 2 should time out near 4s, not 45s (took {elapsed_b:?})"
+    );
 }

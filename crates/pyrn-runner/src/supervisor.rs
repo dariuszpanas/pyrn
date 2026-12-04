@@ -14,11 +14,12 @@ use crate::discovery::{
 };
 use crate::isolation::{
     CacheLayout, CoverageReportKind, SELECTIVE_PYCACHE_BOOTSTRAP_PY, WorkerSandbox,
-    clean_canonical_path, generate_auth_token, generate_coverage_reports,
-    has_non_empty_cov_filters, invalidate_pycache_for_rel_paths, invalidate_stale_pycache,
-    merge_and_report_coverage_shards, prepare_pycache_prefix, resolve_cov_config,
-    short_sandbox_root, should_use_selective_pycache_bootstrap, spawn_stale_sandbox_sweep,
-    validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
+    clean_canonical_path, extract_config_file_from_addopts, extract_config_file_from_args,
+    generate_auth_token, generate_coverage_reports, has_non_empty_cov_filters,
+    invalidate_pycache_for_rel_paths, invalidate_stale_pycache, merge_and_report_coverage_shards,
+    prepare_pycache_prefix, resolve_cov_config, sanitize_pytest_addopts, short_sandbox_root,
+    should_use_selective_pycache_bootstrap, spawn_stale_sandbox_sweep, validate_cov_fail_under,
+    validate_cov_filters, validate_cov_report_specs,
 };
 use crate::progress::LiveProgress;
 use crate::protocol::{
@@ -358,16 +359,24 @@ pub struct WorkerSpawnSpec {
     pub auth_token: String,
 }
 
-fn should_default_pythonhashseed(overrides: &BTreeMap<String, String>) -> bool {
-    let override_val = overrides.iter().find_map(|(k, v)| {
+/// Internal sentinel value in `WorkerSpawnSpec::env_overrides` instructing `build_worker_command`
+/// to unset an inherited environment variable (`cmd.env_remove(k)`). Contains NUL bytes so it can
+/// never collide with any valid OS environment variable value.
+pub(crate) const ENV_REMOVE_SENTINEL: &str = "\0__PYRN_UNSET__\0";
+
+fn env_override_lookup<'a>(overrides: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    overrides.iter().find_map(|(k, v)| {
         #[cfg(windows)]
-        let matched = k.eq_ignore_ascii_case("PYTHONHASHSEED");
+        let matched = k.eq_ignore_ascii_case(key);
         #[cfg(not(windows))]
-        let matched = k == "PYTHONHASHSEED";
+        let matched = k == key;
         matched.then_some(v.as_str())
-    });
-    match override_val {
-        Some(v) => v.trim().is_empty(),
+    })
+}
+
+fn should_default_pythonhashseed(overrides: &BTreeMap<String, String>) -> bool {
+    match env_override_lookup(overrides, "PYTHONHASHSEED") {
+        Some(v) => v == ENV_REMOVE_SENTINEL || v.trim().is_empty(),
         None => std::env::var("PYTHONHASHSEED")
             .map(|v| v.trim().is_empty())
             .unwrap_or(true),
@@ -397,8 +406,15 @@ fn build_worker_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    #[cfg(unix)]
+    cmd.process_group(0);
+
     for (k, v) in &spec.env_overrides {
-        cmd.env(k, v);
+        if v == ENV_REMOVE_SENTINEL {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
     }
     if should_default_pythonhashseed(&spec.env_overrides) {
         cmd.env("PYTHONHASHSEED", "0");
@@ -406,6 +422,19 @@ fn build_worker_command(
     sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
     if use_selective_pycache && sandbox.pycache_prefix.is_some() {
         cmd.env_remove("PYTHONPYCACHEPREFIX");
+    }
+    let effective_addopts = match env_override_lookup(&spec.env_overrides, "PYTEST_ADDOPTS") {
+        Some(v) if v == ENV_REMOVE_SENTINEL => None,
+        Some(v) => Some(v.to_owned()),
+        None => std::env::var("PYTEST_ADDOPTS").ok(),
+    };
+    if let Some(raw_addopts) = effective_addopts {
+        let sanitized = sanitize_pytest_addopts(&raw_addopts);
+        if sanitized.is_empty() {
+            cmd.env_remove("PYTEST_ADDOPTS");
+        } else {
+            cmd.env("PYTEST_ADDOPTS", sanitized);
+        }
     }
     cmd
 }
@@ -479,6 +508,22 @@ fn build_worker_boot_json(
     lane: ResourceLane,
     sandbox: &WorkerSandbox,
 ) -> String {
+    // When `conftest_seed_dir` is `None` (no shared ancestor `conftest.py` and no non-conftest
+    // regular anchor file in `start_dir..=project_root`), pass a 0-byte anchor file inside the
+    // worker's ephemeral sandbox so pytest never falls back to `testpaths` or globs unrelated
+    // sibling `test*/conftest.py` directories at boot.
+    let effective_seed = match spec.conftest_seed_dir {
+        Some(ref p) => Some(p.to_string_lossy().into_owned()),
+        None => {
+            let anchor = sandbox.tmp_dir.join("_seed");
+            if !anchor.is_file() {
+                let _ = std::fs::write(&anchor, b"");
+            }
+            anchor
+                .is_file()
+                .then(|| anchor.to_string_lossy().into_owned())
+        }
+    };
     json!({
         "host": spec.host,
         "port": spec.port,
@@ -487,7 +532,7 @@ fn build_worker_boot_json(
         "lane": lane.as_str(),
         "project_root": spec.project_root.to_string_lossy(),
         "config_file": spec.config_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        "conftest_seed_dir": spec.conftest_seed_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "conftest_seed_dir": effective_seed,
         "markers": spec.markers,
         "sqlite_template_path": spec.sqlite_template_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "pure_autouse_guards": spec.pure_autouse_guards,
@@ -871,7 +916,25 @@ pub async fn kill_process_tree(pid: u32, child: &mut Child) {
     }
     #[cfg(not(windows))]
     {
-        let _ = pid;
+        let mut pgids = Vec::new();
+        if let Some(child_pid) = child.id()
+            && child_pid != 0
+        {
+            pgids.push(child_pid);
+        }
+        if pid != 0 && !pgids.contains(&pid) {
+            pgids.push(pid);
+        }
+        for pgid in pgids {
+            let target = format!("-{pgid}");
+            let _ = Command::new("kill")
+                .args(["-9", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -1083,6 +1146,12 @@ pub async fn execute_cold_run_with_exclusions(
     let config_file = cfg
         .config_file
         .clone()
+        .or_else(|| extract_config_file_from_args(&cfg.extra_pytest_args, &cfg.project_root))
+        .or_else(|| {
+            env_addopts
+                .as_deref()
+                .and_then(|raw| extract_config_file_from_addopts(raw, &cfg.project_root))
+        })
         .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
 
     let cov_shard_dir = if effective_cov_sysmon {
@@ -1318,11 +1387,37 @@ struct PoolExecState {
     shared_failures: Arc<AtomicUsize>,
     next_recovery_id: Arc<AtomicUsize>,
     abort_flag: Arc<AtomicBool>,
+    maxfail_notify: Arc<Notify>,
+    booting_general: Arc<AtomicUsize>,
+    boot_notify: Arc<Notify>,
     effective_maxfail: Option<usize>,
     collect_only: bool,
     progress: Arc<LiveProgress>,
     progress_ticker: Option<tokio::task::JoinHandle<()>>,
     cov_filters: CoverageFilterOptions,
+}
+
+/// Releases one still-booting general-lane slot as soon as the worker pops its first unit or exits.
+struct BootSlotGuard {
+    active: bool,
+    booting_general: Arc<AtomicUsize>,
+    boot_notify: Arc<Notify>,
+}
+
+impl BootSlotGuard {
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.booting_general.fetch_sub(1, Ordering::AcqRel);
+            self.boot_notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for BootSlotGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl PoolExecState {
@@ -1380,12 +1475,19 @@ impl PoolExecState {
             shared_failures: Arc::new(AtomicUsize::new(0)),
             next_recovery_id: Arc::new(AtomicUsize::new(1)),
             abort_flag: Arc::new(AtomicBool::new(false)),
+            maxfail_notify: Arc::new(Notify::new()),
+            booting_general: Arc::new(AtomicUsize::new(0)),
+            boot_notify: Arc::new(Notify::new()),
             effective_maxfail,
             collect_only,
             progress,
             progress_ticker,
             cov_filters,
         }
+    }
+
+    fn set_booting_general(&self, count: usize) {
+        self.booting_general.store(count, Ordering::Release);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1397,6 +1499,7 @@ impl PoolExecState {
         cfg: &RunConfig,
         changed_paths: &[String],
         run_cov_shard_dir: Option<&Path>,
+        is_initial_boot: bool,
     ) -> tokio::task::JoinHandle<(Option<LiveWorker>, WorkerStats)> {
         let q = Arc::clone(&self.shared_queue);
         let res_store = Arc::clone(&self.shared_results);
@@ -1409,6 +1512,9 @@ impl PoolExecState {
         let fail_cnt = Arc::clone(&self.shared_failures);
         let rec_seq = Arc::clone(&self.next_recovery_id);
         let abort_flag = Arc::clone(&self.abort_flag);
+        let maxfail_notify = Arc::clone(&self.maxfail_notify);
+        let booting_general = Arc::clone(&self.booting_general);
+        let boot_notify = Arc::clone(&self.boot_notify);
         let prog = Arc::clone(&self.progress);
         let spec = spawn_spec.clone();
         let lst = Arc::clone(listener);
@@ -1422,18 +1528,7 @@ impl PoolExecState {
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
         let changed = changed_paths.to_vec();
-        let worker_cov_file = worker
-            .sandbox
-            .cov_data_file
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| {
-                run_cov_shard_dir.map(|d| {
-                    d.join(format!(".coverage.{}", worker.worker_id))
-                        .to_string_lossy()
-                        .into_owned()
-                })
-            });
+        let run_cov_dir = run_cov_shard_dir.map(Path::to_path_buf);
         let cov_filters = self.cov_filters.clone();
         let effective_maxfail = self.effective_maxfail;
         let collect_only = self.collect_only;
@@ -1451,6 +1546,10 @@ impl PoolExecState {
                 desel,
                 fail_cnt,
                 abort_flag,
+                maxfail_notify,
+                booting_general,
+                boot_notify,
+                is_initial_boot,
                 effective_maxfail,
                 reruns,
                 collect_only,
@@ -1465,7 +1564,7 @@ impl PoolExecState {
                 trace,
                 trace_granularity,
                 trace_symbols,
-                worker_cov_file,
+                run_cov_dir,
                 cov_filters,
                 changed,
                 prog,
@@ -1479,6 +1578,9 @@ impl PoolExecState {
         handles: Vec<tokio::task::JoinHandle<(Option<LiveWorker>, WorkerStats)>>,
     ) {
         self.abort_flag.store(true, Ordering::Release);
+        self.booting_general.store(0, Ordering::Release);
+        self.maxfail_notify.notify_waiters();
+        self.boot_notify.notify_waiters();
         if let Some(ticker) = self.progress_ticker {
             ticker.abort();
         }
@@ -1676,7 +1778,16 @@ impl PoolExecState {
         all_results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
         worker_stats.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
 
-        let collect_errors = self.shared_collect_errors.lock().await.clone();
+        let mut collect_errors = self.shared_collect_errors.lock().await.clone();
+        let leftover_units = self.shared_queue.lock().await.remaining();
+        if leftover_units > 0
+            && !maxfail_reached(&self.shared_failures, self.effective_maxfail)
+            && !self.abort_flag.load(Ordering::Acquire)
+        {
+            collect_errors.push(format!(
+                "{leftover_units} scheduled test unit(s) were not executed (no compatible worker lane available or workers terminated)"
+            ));
+        }
         let deselected = self.shared_deselected.load(Ordering::Relaxed);
 
         let mut passed = 0usize;
@@ -1853,11 +1964,23 @@ async fn spawn_and_execute_cold_streaming(
     }
 
     let state = PoolExecState::new(queue, &respawn_spec, cfg, expected_count, t_start);
+    let initial_general_workers = lanes
+        .iter()
+        .filter(|lane| **lane != ResourceLane::SerialExternal)
+        .count();
+    state.set_booting_general(initial_general_workers);
     let mut handles = Vec::with_capacity(expected_count);
     let mut emitted_started = false;
     let deadline = Instant::now() + Duration::from_secs(60);
 
     while !booting.is_empty() {
+        if maxfail_reached(&state.shared_failures, state.effective_maxfail) {
+            let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
+            kill_launched_workers(&mut rem).await;
+            state.booting_general.store(0, Ordering::Release);
+            state.boot_notify.notify_waiters();
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             let mut details = Vec::new();
@@ -1969,6 +2092,7 @@ async fn spawn_and_execute_cold_streaming(
                             cfg,
                             &[],
                             run_cov_shard_dir,
+                            true,
                         ));
                         continue;
                     }
@@ -2068,6 +2192,7 @@ pub async fn execute_on_pool(
             cfg,
             changed_paths,
             run_cov_shard_dir,
+            false,
         ));
     }
 
@@ -2112,6 +2237,37 @@ fn maxfail_reached(failure_count: &AtomicUsize, maxfail: Option<usize>) -> bool 
     maxfail.is_some_and(|limit| failure_count.load(Ordering::Acquire) >= limit)
 }
 
+fn record_failure_and_notify(
+    failure_count: &AtomicUsize,
+    maxfail: Option<usize>,
+    maxfail_notify: &Notify,
+    delta: usize,
+) -> bool {
+    let prev = failure_count.fetch_add(delta, Ordering::AcqRel);
+    let reached = maxfail.is_some_and(|limit| prev.saturating_add(delta) >= limit);
+    if reached {
+        maxfail_notify.notify_waiters();
+    }
+    reached
+}
+
+fn filter_nodeids_for_paths(
+    nodeids: Option<&Vec<String>>,
+    paths: &[String],
+) -> Option<Vec<String>> {
+    let list = nodeids?;
+    let path_set: HashSet<String> = paths.iter().map(|p| p.replace('\\', "/")).collect();
+    let filtered: Vec<String> = list
+        .iter()
+        .filter(|nid| {
+            let file = nid.split("::").next().unwrap_or("").replace('\\', "/");
+            path_set.contains(&file)
+        })
+        .cloned()
+        .collect();
+    (!filtered.is_empty()).then_some(filtered)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_loop(
     mut worker: LiveWorker,
@@ -2125,6 +2281,10 @@ async fn run_worker_loop(
     deselected_counter: Arc<AtomicUsize>,
     failure_count: Arc<AtomicUsize>,
     abort_flag: Arc<AtomicBool>,
+    maxfail_notify: Arc<Notify>,
+    booting_general: Arc<AtomicUsize>,
+    boot_notify: Arc<Notify>,
+    is_initial_boot: bool,
     maxfail: Option<usize>,
     reruns: u32,
     collect_only: bool,
@@ -2139,7 +2299,7 @@ async fn run_worker_loop(
     trace: bool,
     trace_granularity: String,
     trace_symbols: bool,
-    cov_data_file: Option<String>,
+    run_cov_shard_dir: Option<PathBuf>,
     cov_filters: CoverageFilterOptions,
     mut pending_changed_paths: Vec<String>,
     progress: Arc<LiveProgress>,
@@ -2154,10 +2314,59 @@ async fn run_worker_loop(
     let mut worker_alive = true;
     let active_t0 = Instant::now();
     let mut did_work = false;
+    let mut boot_guard = BootSlotGuard {
+        active: is_initial_boot && worker.lane != ResourceLane::SerialExternal,
+        booting_general: Arc::clone(&booting_general),
+        boot_notify: Arc::clone(&boot_notify),
+    };
 
     loop {
         if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
             break;
+        }
+        // Under streaming cold dispatch, if this worker has already run a unit and remaining units
+        // can be absorbed 1-to-1 by sibling workers that are already booting, yield so those fresh
+        // workers receive isolated units (avoiding unnecessary cross-directory conftest reuse when
+        // a 0.1ms unit finishes before sibling workers complete `Hello`).
+        if did_work && !boot_guard.active && worker.lane != ResourceLane::SerialExternal {
+            loop {
+                if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
+                    break;
+                }
+                let observed_booting = {
+                    let q = queue.lock().await;
+                    if q.has_serial_external() {
+                        0
+                    } else {
+                        let rem = q.remaining();
+                        let booting = booting_general.load(Ordering::Acquire);
+                        if rem > 0 && booting > 0 && rem <= booting {
+                            booting
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if observed_booting == 0 {
+                    break;
+                }
+                let boot_fut = boot_notify.notified();
+                let mf_fut = maxfail_notify.notified();
+                tokio::pin!(boot_fut);
+                tokio::pin!(mf_fut);
+                boot_fut.as_mut().enable();
+                mf_fut.as_mut().enable();
+                if abort_flag.load(Ordering::Acquire)
+                    || maxfail_reached(&failure_count, maxfail)
+                    || booting_general.load(Ordering::Acquire) != observed_booting
+                {
+                    break;
+                }
+                tokio::select! {
+                    () = boot_fut => {}
+                    () = mf_fut => {}
+                }
+            }
         }
         let maybe_unit = {
             let mut q = queue.lock().await;
@@ -2167,6 +2376,7 @@ async fn run_worker_loop(
                 q.pop_for_sticky(worker.lane, &worker.warm_files)
             }
         };
+        boot_guard.release();
         let Some(unit) = maybe_unit else {
             break;
         };
@@ -2177,12 +2387,23 @@ async fn run_worker_loop(
         for p in &changed_to_send {
             worker.warm_files.remove(p);
         }
+        // In daemon mode, `worker.sandbox.cov_data_file` is `None`; append `.g<restarts>` so a
+        // respawned worker writes to a fresh shard instead of overwriting prior passing coverage.
         let unit_cov = worker
             .sandbox
             .cov_data_file
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| cov_data_file.clone());
+            .or_else(|| {
+                run_cov_shard_dir.as_ref().map(|d| {
+                    d.join(format!(
+                        ".coverage.{}.g{}",
+                        worker.worker_id, worker.restarts
+                    ))
+                    .to_string_lossy()
+                    .into_owned()
+                })
+            });
         let unit_maxfail = if reruns == 0 {
             maxfail.map(|limit| {
                 let remaining = limit.saturating_sub(failure_count.load(Ordering::Acquire));
@@ -2234,18 +2455,46 @@ async fn run_worker_loop(
         let mut current_test: Option<String> = None;
         let mut unit_finished = false;
         let mut fault_kind: Option<(&'static str, String)> = None;
+        let mut hit_maxfail_locally = false;
+        let mut cancelled_by_sibling = false;
 
-        let collect_deadline = Duration::from_secs((timeout_secs * 2).max(45));
+        let collect_deadline = Duration::from_secs(timeout_secs.saturating_mul(2).max(2));
         let test_deadline = Duration::from_secs(timeout_secs);
 
         while !unit_finished {
-            let deadline = if current_test.is_some() {
+            let cancel_on_maxfail = !hit_maxfail_locally && !collect_only && maxfail.is_some();
+            let notified = maxfail_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if abort_flag.load(Ordering::Acquire)
+                || (cancel_on_maxfail && maxfail_reached(&failure_count, maxfail))
+            {
+                cancelled_by_sibling = true;
+                break;
+            }
+
+            let deadline = if hit_maxfail_locally {
+                Duration::from_secs(2).min(test_deadline)
+            } else if current_test.is_some() {
                 test_deadline
             } else {
                 collect_deadline
             };
 
-            match tokio::time::timeout(deadline, worker.read_event()).await {
+            let read_res = tokio::select! {
+                res = tokio::time::timeout(deadline, worker.read_event()) => res,
+                () = &mut notified, if !hit_maxfail_locally => {
+                    if abort_flag.load(Ordering::Acquire)
+                        || (cancel_on_maxfail && maxfail_reached(&failure_count, maxfail))
+                    {
+                        cancelled_by_sibling = true;
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            match read_res {
                 Ok(Ok(Some(ev))) => match ev {
                     WorkerEvent::UnitCollected {
                         nodeids,
@@ -2283,7 +2532,9 @@ async fn run_worker_loop(
                             .lock()
                             .await
                             .push(format!("{}: {error}", unit.paths.join(",")));
-                        failure_count.fetch_add(1, Ordering::AcqRel);
+                        if record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1) {
+                            hit_maxfail_locally = true;
+                        }
                         progress.on_unit_finished();
                         unit_finished = true;
                     }
@@ -2325,7 +2576,14 @@ async fn run_worker_loop(
                         }
                         if outcome.is_failure() {
                             if reruns == 0 || outcome == TestOutcome::TimedOut {
-                                failure_count.fetch_add(1, Ordering::AcqRel);
+                                if record_failure_and_notify(
+                                    &failure_count,
+                                    maxfail,
+                                    &maxfail_notify,
+                                    1,
+                                ) {
+                                    hit_maxfail_locally = true;
+                                }
                             } else if maxfail.is_some() {
                                 unit_failures_to_verify.push(nodeid.clone());
                             }
@@ -2372,7 +2630,9 @@ async fn run_worker_loop(
                     }
                     WorkerEvent::WorkerError { message } => {
                         collect_errors.lock().await.push(message);
-                        failure_count.fetch_add(1, Ordering::AcqRel);
+                        if record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1) {
+                            hit_maxfail_locally = true;
+                        }
                         unit_finished = true;
                     }
                     _ => {}
@@ -2400,6 +2660,10 @@ async fn run_worker_loop(
                     break;
                 }
                 Err(_) => {
+                    if hit_maxfail_locally {
+                        cancelled_by_sibling = true;
+                        break;
+                    }
                     let msg = match &current_test {
                         Some(nid) => format!(
                             "test `{nid}` exceeded hard watchdog timeout of {timeout_secs}s on worker {}",
@@ -2418,10 +2682,17 @@ async fn run_worker_loop(
             }
         }
 
+        if cancelled_by_sibling {
+            worker.hard_kill().await;
+            worker_alive = false;
+            break;
+        }
+
         if let Some((kind, reason)) = fault_kind {
             worker.hard_kill().await;
 
             let blamed = current_test.clone();
+            let mut bisected_count = 0usize;
             if let Some(ref culprit_nodeid) = blamed {
                 let outcome = if kind == "timed_out" {
                     TestOutcome::TimedOut
@@ -2435,7 +2706,7 @@ async fn run_worker_loop(
                     0.0
                 };
                 if kind == "timed_out" || reruns == 0 {
-                    failure_count.fetch_add(1, Ordering::AcqRel);
+                    record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1);
                 } else if maxfail.is_some() {
                     unit_failures_to_verify.push(culprit_nodeid.clone());
                 }
@@ -2453,22 +2724,63 @@ async fn run_worker_loop(
                     attempts: 1,
                     longrepr: Some(reason.clone()),
                 });
+            } else if collected_nodeids.is_empty()
+                && unit.paths.len() > 1
+                && unit.retry_attempt < 8
+                && !maxfail_reached(&failure_count, maxfail)
+            {
+                // Pre-`UnitCollected` crash/timeout on a multi-file batch: bisect and requeue both
+                // halves so healthy sibling files still execute and the single crashing file is
+                // isolated cleanly instead of silently dropping siblings.
+                let mid = unit.paths.len() / 2;
+                let left_paths = unit.paths[..mid].to_vec();
+                let right_paths = unit.paths[mid..].to_vec();
+                let mut q = queue.lock().await;
+                for half_paths in [right_paths, left_paths] {
+                    let half_explicit =
+                        filter_nodeids_for_paths(unit.explicit_nodeids.as_ref(), &half_paths);
+                    if unit.explicit_nodeids.is_some() && half_explicit.is_none() {
+                        continue;
+                    }
+                    let half_exclude =
+                        filter_nodeids_for_paths(unit.exclude_nodeids.as_ref(), &half_paths);
+                    let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
+                    bisected_count += half_paths.len();
+                    q.push_front(WorkUnit {
+                        unit_id: format!("bisect-{rseq:04}"),
+                        lane: unit.lane,
+                        paths: half_paths,
+                        shard_index: 0,
+                        shard_total: 1,
+                        explicit_nodeids: half_explicit,
+                        exclude_nodeids: half_exclude,
+                        estimated_ms: (unit.estimated_ms / 2.0).max(1.0),
+                        retry_attempt: unit.retry_attempt + 1,
+                        priority: true,
+                    });
+                }
             } else {
-                collect_errors.lock().await.push(reason.clone());
-                failure_count.fetch_add(1, Ordering::AcqRel);
+                let paths_label = unit.paths.join(",");
+                let annotated = if paths_label.is_empty() || reason.contains(&paths_label) {
+                    reason.clone()
+                } else {
+                    format!("{paths_label}: {reason}")
+                };
+                collect_errors.lock().await.push(annotated);
+                record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1);
             }
 
             let remaining_nodeids: Vec<String> = collected_nodeids
                 .into_iter()
                 .filter(|nid| !completed_nodeids.contains(nid))
                 .collect();
-            let requeued_count = if maxfail_reached(&failure_count, maxfail) {
+            let requeued_nodeids = if maxfail_reached(&failure_count, maxfail) {
                 0
             } else {
                 remaining_nodeids.len()
             };
 
-            if requeued_count > 0 {
+            if requeued_nodeids > 0 {
                 let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
                 queue.lock().await.push_front(WorkUnit {
                     unit_id: format!("recover-{rseq:04}"),
@@ -2484,6 +2796,8 @@ async fn run_worker_loop(
                 });
             }
 
+            let requeued_count = requeued_nodeids + bisected_count;
+
             if ndjson {
                 emit_stream(&StreamEvent::WorkerFault {
                     worker_id: worker.worker_id.clone(),
@@ -2498,7 +2812,12 @@ async fn run_worker_loop(
             {
                 worker_alive = false;
                 if !unit_failures_to_verify.is_empty() {
-                    failure_count.fetch_add(unit_failures_to_verify.len(), Ordering::AcqRel);
+                    record_failure_and_notify(
+                        &failure_count,
+                        maxfail,
+                        &maxfail_notify,
+                        unit_failures_to_verify.len(),
+                    );
                 }
                 break;
             }
@@ -2580,7 +2899,12 @@ async fn run_worker_loop(
                                     if rerun.fault_kind == Some("timed_out") {
                                         rec.outcome = TestOutcome::TimedOut;
                                         remaining.retain(|x| x != blamed);
-                                        failure_count.fetch_add(1, Ordering::AcqRel);
+                                        record_failure_and_notify(
+                                            &failure_count,
+                                            maxfail,
+                                            &maxfail_notify,
+                                            1,
+                                        );
                                     } else {
                                         rec.outcome = TestOutcome::Crashed;
                                     }
@@ -2609,7 +2933,12 @@ async fn run_worker_loop(
                 }
 
                 if !remaining.is_empty() {
-                    failure_count.fetch_add(remaining.len(), Ordering::AcqRel);
+                    record_failure_and_notify(
+                        &failure_count,
+                        maxfail,
+                        &maxfail_notify,
+                        remaining.len(),
+                    );
                 }
             }
         }
@@ -2629,16 +2958,29 @@ async fn try_respawn(
     worker: &mut LiveWorker,
     stats: &mut WorkerStats,
     spawn_spec: &WorkerSpawnSpec,
-    listener: &Arc<Mutex<TcpListener>>,
+    fallback_listener: &Arc<Mutex<TcpListener>>,
     _reason: &str,
 ) -> bool {
     if worker.restarts >= MAX_RESTARTS_PER_SLOT {
         return false;
     }
     let next_restarts = worker.restarts + 1;
+    // Bind a dedicated ephemeral loopback listener per respawn so concurrent worker respawns can
+    // never steal each other's `Hello` handshake on a shared listener.
+    let (respawn_spec, respawn_listener) = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => match l.local_addr() {
+            Ok(addr) => {
+                let mut spec = spawn_spec.clone();
+                spec.port = addr.port();
+                (spec, Arc::new(Mutex::new(l)))
+            }
+            Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
+        },
+        Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
+    };
     match spawn_worker(
-        spawn_spec,
-        listener,
+        &respawn_spec,
+        &respawn_listener,
         worker.slot_index,
         worker.lane,
         next_restarts,
@@ -2920,15 +3262,31 @@ pub fn find_conftest_seed_dir(project_root: &Path, files: &[DiscoveredFile]) -> 
     if let Some(anchor) = find_non_conftest_anchor_file(&start_dir, &canon_root) {
         return Some(map_to_project_root(project_root, &canon_root, &anchor));
     }
-    // 3. Fall back to the first existing targeted file, or `start_dir` if none exist on disk.
-    if let Some(first_existing) = canon_files.iter().find(|p| p.is_file()) {
+    // 3. No shared ancestor `conftest.py`, no conftest-free targeted file, and no regular anchor
+    // file exist along `start_dir..=canon_root`. Return `None` (never a leaf test file under a
+    // sibling `conftest.py` and never a directory that globs child `test*/conftest.py`); worker
+    // boot automatically supplies an isolated empty sandbox anchor file.
+    None
+}
+
+/// Compute a repository-root seed anchor for persistent warm daemon worker startup.
+/// Loads a root-level `conftest.py` if present, otherwise anchors on a non-`conftest.py` root
+/// config/regular file (or `None` -> sandbox `_seed` anchor), NEVER unconditionally seeding
+/// `tests/conftest.py`.
+pub(crate) fn find_daemon_root_seed_anchor(project_root: &Path) -> Option<PathBuf> {
+    let canon_root = clean_canonical_path(
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let root_conftest = canon_root.join("conftest.py");
+    if root_conftest.is_file() {
         return Some(map_to_project_root(
             project_root,
             &canon_root,
-            first_existing,
+            &root_conftest,
         ));
     }
-    Some(map_to_project_root(project_root, &canon_root, &start_dir))
+    find_non_conftest_anchor_file(&canon_root, &canon_root)
+        .map(|anchor| map_to_project_root(project_root, &canon_root, &anchor))
 }
 
 pub fn emit_stream(ev: &StreamEvent) {

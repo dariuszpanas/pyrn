@@ -22,12 +22,14 @@ pub const EMBEDDED_WORKER_PY: &str = include_str!("../python/pyrn_worker.py");
 pub const EMBEDDED_TRACE_PLUGIN_PY: &str = include_str!("../python/pytest_pyrn_trace.py");
 
 /// Env vars stripped from every worker to eliminate xdist/pytest/ambient bleed.
+/// Note: `PYTEST_ADDOPTS` is intentionally NOT stripped here; it is sanitized via
+/// [`sanitize_pytest_addopts`] so non-conflicting user flags (`-c`, `-o`, `-W`, `-m`, `-k`, etc.)
+/// reach pytest workers while xdist/pytest-cov parallel conflicts are removed.
 const STRIPPED_ENV_KEYS: &[&str] = &[
     "PYTEST_CURRENT_TEST",
     "PYTEST_XDIST_WORKER",
     "PYTEST_XDIST_WORKER_COUNT",
     "PYTEST_XDIST_TESTRUNUID",
-    "PYTEST_ADDOPTS",
     "PYTHONDONTWRITEBYTECODE",
     "COVERAGE_FILE",
     "COVERAGE_CORE",
@@ -37,6 +39,219 @@ const STRIPPED_ENV_KEYS: &[&str] = &[
     "FORCE_COLOR",
     "CLICOLOR_FORCE",
 ];
+
+/// Split a `PYTEST_ADDOPTS` string into shell-like tokens while preserving Windows backslashes
+/// outside quotes and handling single/double quoted arguments cleanly.
+fn split_addopts_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            '\\' => {
+                #[cfg(not(windows))]
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    has_token = true;
+                    continue;
+                }
+                cur.push(ch);
+                has_token = true;
+            }
+            other => {
+                cur.push(other);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn format_addopts_token(tok: &str) -> String {
+    if tok.is_empty() {
+        return "\"\"".to_owned();
+    }
+    let needs_quote = tok
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\''));
+    if !needs_quote {
+        return tok.to_owned();
+    }
+    if !tok.contains('\'') {
+        return format!("'{tok}'");
+    }
+    let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Sanitize a `PYTEST_ADDOPTS` string for `pyrn` workers by stripping flags that conflict with
+/// `pyrn`'s worker harness (`pytest-xdist` including 3.x flags, and `pytest-cov`) while preserving
+/// all compatible pytest flags (`-c`, `-o`, `-W`, `-m`, `-k`, `--strict-markers`, etc.).
+#[must_use]
+pub fn sanitize_pytest_addopts(raw: &str) -> String {
+    const VALUE_FLAGS: &[&str] = &[
+        "-n",
+        "--numprocesses",
+        "--dist",
+        "--tx",
+        "--maxprocesses",
+        "--max-worker-restart",
+        "--maxschedchunk",
+        "--testrunuid",
+        "--rsyncdir",
+        "--rsyncignore",
+        "--cov-report",
+        "--cov-config",
+        "--cov-fail-under",
+        "--cov-context",
+    ];
+    const BOOL_FLAGS: &[&str] = &[
+        "--loadscope-reorder",
+        "--worksteal",
+        "--looponfail",
+        "-f",
+        "--boxed",
+        "--forked",
+        "--cov-branch",
+        "--cov-append",
+        "--no-cov",
+        "--no-cov-on-fail",
+        "--cov-reset",
+    ];
+
+    let tokens = split_addopts_tokens(raw);
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--" {
+            kept.extend(tokens[i..].iter().cloned());
+            break;
+        }
+        if BOOL_FLAGS.contains(&tok.as_str()) {
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&tok.as_str()) {
+            i += if i + 1 < tokens.len() { 2 } else { 1 };
+            continue;
+        }
+        if tok == "--cov" {
+            // `--cov` may be bare or followed by a source module/path (never consume another flag).
+            if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if tok.starts_with("-n") && tok.len() > 2 && !tok.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if let Some((flag, _)) = tok.split_once('=')
+            && (VALUE_FLAGS.contains(&flag) || flag == "--cov")
+        {
+            i += 1;
+            continue;
+        }
+        kept.push(tok.clone());
+        i += 1;
+    }
+
+    kept.iter()
+        .map(|t| format_addopts_token(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extract an explicit `-c`/`--config-file` path from a slice of pytest arguments, resolved
+/// against `project_root` when relative.
+pub(crate) fn extract_config_file_from_args(
+    args: &[String],
+    project_root: &Path,
+) -> Option<PathBuf> {
+    let mut found: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "-c" || tok == "--config-file" {
+            if let Some(next) = args.get(i + 1) {
+                found = Some(next.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok.strip_prefix("--config-file=") {
+            if !rest.is_empty() {
+                found = Some(rest.to_owned());
+            }
+        } else if let Some(rest) = tok.strip_prefix("-c")
+            && !rest.is_empty()
+            && !tok.starts_with("--")
+        {
+            found = Some(rest.to_owned());
+        }
+        i += 1;
+    }
+    found.map(|raw| {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            project_root.join(p)
+        }
+    })
+}
+
+/// Extract an explicit `-c`/`--config-file` path from a raw `PYTEST_ADDOPTS` string, resolved
+/// against `project_root` when relative.
+pub(crate) fn extract_config_file_from_addopts(raw: &str, project_root: &Path) -> Option<PathBuf> {
+    let tokens = split_addopts_tokens(raw);
+    extract_config_file_from_args(&tokens, project_root)
+}
 
 /// Base port for per-worker disjoint 100-port ranges (`[20000..49000)` stays below Windows'
 /// dynamic ephemeral range `49152..65535`).
@@ -1330,16 +1545,38 @@ impl CacheLayout {
             .as_str()[..16]
             .to_owned();
 
-        // Runtime fingerprint (OS + ARCH + python_exe) is stable across code/conftest/migration
-        // edits so `run --daemon` and `daemon stop` ALWAYS discover the live daemon and let it
-        // recycle workers cleanly on `core_epoch` / `migrations_hash` changes.
+        // Runtime fingerprint (OS + ARCH + canonical python_exe) is stable across code/conftest/
+        // migration edits AND separator/casing spellings (`C:/.../python.exe` vs `C:\...\python.exe`)
+        // so `run --daemon`, `daemon status`, and `daemon stop` ALWAYS discover the live daemon.
+        let py_path = Path::new(python_exe);
+        let normalized_py = if py_path.is_absolute() || python_exe.contains(['/', '\\']) {
+            let candidate = if py_path.is_absolute() {
+                py_path.to_path_buf()
+            } else {
+                project_canon.join(py_path)
+            };
+            let canon = clean_canonical_path(fs::canonicalize(&candidate).unwrap_or(candidate));
+            #[cfg(windows)]
+            {
+                canon
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                canon.to_string_lossy().into_owned()
+            }
+        } else {
+            python_exe.to_owned()
+        };
         let mut rt_h = blake3::Hasher::new();
         rt_h.update(b"pyrn.runtime.v1\0");
         rt_h.update(std::env::consts::OS.as_bytes());
         rt_h.update(b"\0");
         rt_h.update(std::env::consts::ARCH.as_bytes());
         rt_h.update(b"\0");
-        rt_h.update(python_exe.as_bytes());
+        rt_h.update(normalized_py.as_bytes());
         let runtime_fp = rt_h.finalize().to_hex().to_string();
         let runtime_short = &runtime_fp[..16];
 
