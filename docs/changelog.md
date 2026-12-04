@@ -23,6 +23,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   targets normalized by the parser. Exhaustive field/variant handling requires an audit
   when the parser schema changes. Version AST, symbol-slice, result and empty-collection
   key domains to v2; existing v1 entries are invalidated at all confidence tiers.
+- Resolve constant namespace lookups into symbol dependencies and fail closed for computed or
+  escaped reflective dispatch: affected consumers always run and cannot reuse passing cache entries.
+  Include generic type-parameter bounds, class keywords, match patterns, exception types, and
+  loop/context-manager targets in dependency and input analysis. Cover indirect attribute access,
+  builtin namespace mappings, and annotation inspectors in the conservative fallback (`#109`).
 - Preserve raw Python source dependencies across imported helpers, fixtures, mixed import/data-read
   edges, and dynamic asset traces. Comment-only edits now select affected tests and invalidate their
   cache keys; execution-reachable source-introspecting helpers conservatively observe the full

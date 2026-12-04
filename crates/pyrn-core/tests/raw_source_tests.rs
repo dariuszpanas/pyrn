@@ -36,6 +36,16 @@ fn assert_observed(
     replacement: &str,
     dynamic: Option<&DynamicTraceIndex>,
 ) {
+    assert_observed_with_namespace_policy(base, changed, replacement, dynamic, false);
+}
+
+fn assert_observed_with_namespace_policy(
+    base: &InMemoryTree,
+    changed: &str,
+    replacement: &str,
+    dynamic: Option<&DynamicTraceIndex>,
+    unresolved_helper: bool,
+) {
     for symbols in [true, false] {
         let mut base = base.clone();
         base.insert(
@@ -65,10 +75,18 @@ fn assert_observed(
                 key(&after, TEST),
                 "{tier:?}, symbols={symbols}"
             );
-            assert!(matches!(
-                after.cache_keys[0].safety,
-                CacheSafety::DeterministicCacheable
-            ));
+            if unresolved_helper {
+                assert!(matches!(
+                    &after.cache_keys[0].safety,
+                    CacheSafety::TaintedAlwaysRun { reasons }
+                        if reasons.iter().any(|reason| reason == "unresolved_namespace:helper.py")
+                ));
+            } else {
+                assert!(matches!(
+                    after.cache_keys[0].safety,
+                    CacheSafety::DeterministicCacheable
+                ));
+            }
         }
     }
 }
@@ -176,8 +194,23 @@ fn aliased_source_readers_observe_comments_through_helper_closures() {
                 ("helper.py", &helper),
                 ("payload.py", before),
             ]);
-            assert_observed(&base, "payload.py", after, None);
-            assert_observed(&base, "helper.py", &format!("{helper}#changed\n"), None);
+            // Literal source-reader lookup still observes raw bytes, while the generic
+            // getattr operation independently invokes the conservative namespace policy.
+            let unresolved_helper = helper.contains("getattr(");
+            assert_observed_with_namespace_policy(
+                &base,
+                "payload.py",
+                after,
+                None,
+                unresolved_helper,
+            );
+            assert_observed_with_namespace_policy(
+                &base,
+                "helper.py",
+                &format!("{helper}#changed\n"),
+                None,
+                unresolved_helper,
+            );
             let graph = DependencyGraph::build(&base, None, GraphConfig::default());
             let parsed = &graph.py_files["helper.py"];
             assert!(parsed.uses_source_introspection, "{helper}");
