@@ -2833,3 +2833,207 @@ async fn pr92_unicode_identifiers_strings_and_comments_never_panic_in_discovery_
         assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
     }
 }
+
+#[tokio::test]
+async fn pr92_fixture_decorator_aliases_partials_and_structural_scope_kwargs() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests/cf_alias")).unwrap();
+
+    // 1. Exact Codex repro: `conftest.py` using `from pytest import fixture as fx` and
+    //    `@fx(scope=("module"))`, plus a dependent 32-test file and an unrelated stateless file.
+    fs::write(
+        root.join("tests/cf_alias/conftest.py"),
+        concat!(
+            "from pytest import fixture as fx\n\n",
+            "@fx(scope=(\"module\"))\n",
+            "def cf_aliased_lease():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n",
+        ),
+    )
+    .unwrap();
+    let mut cf_dep = String::new();
+    for i in 0..32 {
+        cf_dep.push_str(&format!(
+            "def test_cf_alias_{i:02}(cf_aliased_lease):\n    cf_aliased_lease['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/cf_alias/test_cf_alias_dep.py"), cf_dep).unwrap();
+    let mut cf_indep = String::new();
+    for i in 0..32 {
+        cf_indep.push_str(&format!("def test_indep_{i:02}():\n    assert True\n"));
+    }
+    fs::write(root.join("tests/cf_alias/test_cf_alias_indep.py"), cf_indep).unwrap();
+
+    // 2. Inline `from pytest import fixture as fx` + multiline parenthesized `@fx(scope=("module"))`.
+    let mut inline_fx = String::from(concat!(
+        "from pytest import fixture as fx\n\n",
+        "@fx(\n",
+        "    scope=\n",
+        "    ('module'),\n",
+        ")\n",
+        "def shared_fx():\n",
+        "    state = {'calls': 0}\n",
+        "    yield state\n",
+        "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+    ));
+    for i in 0..32 {
+        inline_fx.push_str(&format!(
+            "def test_fx_{i:02}(shared_fx):\n    shared_fx['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_inline_fx_alias.py"), inline_fx).unwrap();
+
+    // 3. Inline `import pytest as pt` + `@pt.fixture(scope="module")`.
+    let mut inline_pt = String::from(concat!(
+        "import pytest as pt\n\n",
+        "@pt.fixture(scope=('module'))\n",
+        "def shared_pt():\n",
+        "    state = {'calls': 0}\n",
+        "    yield state\n",
+        "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+    ));
+    for i in 0..32 {
+        inline_pt.push_str(&format!(
+            "def test_pt_{i:02}(shared_pt):\n    shared_pt['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_inline_pt_alias.py"), inline_pt).unwrap();
+
+    // 4. Inline `fx = functools.partial(pytest.fixture, scope="module")` + bare `@fx`.
+    let mut inline_partial = String::from(concat!(
+        "import functools\n",
+        "import pytest\n\n",
+        "mod_fx = functools.partial(pytest.fixture, scope=('module'))\n\n",
+        "@mod_fx\n",
+        "def shared_partial():\n",
+        "    state = {'calls': 0}\n",
+        "    yield state\n",
+        "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+    ));
+    for i in 0..32 {
+        inline_partial.push_str(&format!(
+            "def test_part_{i:02}(shared_partial):\n    shared_partial['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_inline_partial_fx.py"), inline_partial).unwrap();
+
+    // 5. Structural `scope=` on an arbitrary custom wrapper decorator `@custom_dec(scope=("module"))`.
+    let mut custom_dec = String::from(concat!(
+        "def custom_dec(*args, **kwargs):\n",
+        "    import pytest\n",
+        "    return pytest.fixture(*args, **kwargs)\n\n",
+        "@custom_dec(\n",
+        "    scope=\n",
+        "    ('module'),\n",
+        ")\n",
+        "def shared_custom():\n",
+        "    return {'ok': True}\n\n",
+    ));
+    for i in 0..32 {
+        custom_dec.push_str(&format!(
+            "def test_custom_{i:02}(shared_custom):\n    assert shared_custom['ok']\n"
+        ));
+    }
+    fs::write(root.join("tests/test_custom_scope_dec.py"), custom_dec).unwrap();
+
+    // 6. Benign `@fx(scope=("function"))` and `functools.partial(pytest.fixture, scope=("function"))`
+    //    must remain stateless and shard cleanly across workers.
+    let mut benign_fx = String::from(concat!(
+        "import functools\n",
+        "import pytest\n",
+        "from pytest import fixture as fx\n\n",
+        "fn_fx = functools.partial(pytest.fixture, scope=('function'))\n\n",
+        "@fx(scope=('function'))\n",
+        "def fresh_a():\n",
+        "    return 1\n\n",
+        "@fn_fx\n",
+        "def fresh_b():\n",
+        "    return 2\n\n",
+    ));
+    for i in 0..32 {
+        benign_fx.push_str(&format!(
+            "def test_benign_{i:02}(fresh_a, fresh_b):\n    assert fresh_a + fresh_b == 3\n"
+        ));
+    }
+    fs::write(root.join("tests/test_benign_fx_alias.py"), benign_fx).unwrap();
+
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    for rel in [
+        "tests/cf_alias/test_cf_alias_dep.py",
+        "tests/test_inline_fx_alias.py",
+        "tests/test_inline_pt_alias.py",
+        "tests/test_inline_partial_fx.py",
+        "tests/test_custom_scope_dec.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            f.has_module_fixture,
+            "{rel} must detect aliased/partial/structural module fixture scope"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+        let rec = recommend_worker_count(std::slice::from_ref(&f), &TimingHistory::default(), 16);
+        assert_eq!(rec, 1, "{rel} must recommend 1 worker on cold run");
+    }
+
+    for rel in [
+        "tests/cf_alias/test_cf_alias_indep.py",
+        "tests/test_benign_fx_alias.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            !f.has_module_fixture && !has_stateful_class(&f.abs_path),
+            "{rel} must stay stateless"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            units >= 4,
+            "{rel} must still cold-shard across workers, got {units}"
+        );
+    }
+
+    for target in [
+        "tests/cf_alias/test_cf_alias_dep.py",
+        "tests/test_inline_fx_alias.py",
+        "tests/test_inline_pt_alias.py",
+        "tests/test_inline_partial_fx.py",
+    ] {
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("aliased fixture cold run");
+        assert_eq!(r_cold.exit_code, 0, "{target} cold run failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
+    }
+}

@@ -3760,15 +3760,6 @@ struct EffectiveConftestModuleScope {
     has_unresolved_wildcard_or_plugin: bool,
 }
 
-fn is_fixture_decorator(code: &str) -> bool {
-    let Some(rest) = code.trim_start().strip_prefix('@') else {
-        return false;
-    };
-    let callee = rest.split('(').next().unwrap_or(rest).trim();
-    let tail = callee.rsplit('.').next().unwrap_or(callee).trim();
-    tail == "fixture" || tail.ends_with("_fixture")
-}
-
 fn is_known_static_fixture_scope(scope: &str) -> bool {
     matches!(
         scope,
@@ -3783,6 +3774,285 @@ struct ParsedFixtureDecoratorArgs {
     autouse: bool,
     name_override: Option<String>,
     name_is_dynamic: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FixtureDecoratorBindings {
+    fixture_modules: HashSet<String>,
+    direct_aliases: HashMap<String, ParsedFixtureDecoratorArgs>,
+    functools_modules: HashSet<String>,
+    partial_aliases: HashSet<String>,
+}
+
+impl Default for FixtureDecoratorBindings {
+    fn default() -> Self {
+        Self {
+            fixture_modules: ["pytest", "pytest_asyncio", "anyio", "_pytest.fixtures"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            direct_aliases: HashMap::new(),
+            functools_modules: ["functools"].into_iter().map(str::to_owned).collect(),
+            partial_aliases: HashSet::new(),
+        }
+    }
+}
+
+fn merge_fixture_decorator_args(
+    base: &ParsedFixtureDecoratorArgs,
+    call: &ParsedFixtureDecoratorArgs,
+) -> ParsedFixtureDecoratorArgs {
+    let (scope, scope_is_dynamic) = if call.scope_is_dynamic {
+        (None, true)
+    } else if call.scope.is_some() {
+        (call.scope.clone(), false)
+    } else {
+        (base.scope.clone(), base.scope_is_dynamic)
+    };
+    let (name_override, name_is_dynamic) = if call.name_is_dynamic {
+        (None, true)
+    } else if call.name_override.is_some() {
+        (call.name_override.clone(), false)
+    } else {
+        (base.name_override.clone(), base.name_is_dynamic)
+    };
+    ParsedFixtureDecoratorArgs {
+        scope,
+        scope_is_dynamic,
+        autouse: base.autouse || call.autouse,
+        name_override,
+        name_is_dynamic,
+    }
+}
+
+fn resolve_fixture_decorator_expr(
+    expr: &str,
+    bindings: &FixtureDecoratorBindings,
+) -> Option<ParsedFixtureDecoratorArgs> {
+    let clean = expr.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(meta) = bindings.direct_aliases.get(clean) {
+        return Some(meta.clone());
+    }
+    if let Some((prefix, attr)) = clean.rsplit_once('.') {
+        let mod_name = prefix.trim();
+        let attr_name = attr.trim();
+        if (bindings.fixture_modules.contains(mod_name)
+            && matches!(attr_name, "fixture" | "yield_fixture" | "async_fixture"))
+            || matches!(attr_name, "fixture" | "yield_fixture")
+            || attr_name.ends_with("_fixture")
+        {
+            return Some(ParsedFixtureDecoratorArgs::default());
+        }
+        return None;
+    }
+    if matches!(clean, "fixture" | "yield_fixture") || clean.ends_with("_fixture") {
+        return Some(ParsedFixtureDecoratorArgs::default());
+    }
+    None
+}
+
+fn is_partial_callee(callee: &str, bindings: &FixtureDecoratorBindings) -> bool {
+    let clean = callee.trim();
+    if bindings.partial_aliases.contains(clean) {
+        return true;
+    }
+    if let Some((mod_part, attr)) = clean.rsplit_once('.') {
+        return attr.trim() == "partial" && bindings.functools_modules.contains(mod_part.trim());
+    }
+    false
+}
+
+/// Update `bindings` from an import or local alias/partial/wrapper assignment statement.
+/// Returns `true` when `code` is a pure fixture-alias/partial definition (so callers can avoid
+/// double-counting the alias definition line as an unmatched non-decorator fixture registration).
+fn update_fixture_bindings_from_stmt(code: &str, bindings: &mut FixtureDecoratorBindings) -> bool {
+    if code.starts_with("import ") {
+        for (alias, mod_name) in parse_import_stmt_aliases(code) {
+            if matches!(
+                mod_name.as_str(),
+                "pytest" | "pytest_asyncio" | "anyio" | "_pytest.fixtures"
+            ) {
+                bindings.fixture_modules.insert(alias);
+            } else if mod_name == "functools" {
+                bindings.functools_modules.insert(alias);
+            }
+        }
+        return true;
+    }
+
+    if let Some((dots, mod_name, items)) = parse_from_import_stmt(code) {
+        if dots == 0
+            && let ParsedFromImportItems::Named(pairs) = items
+        {
+            match mod_name.as_str() {
+                "pytest" | "pytest_asyncio" | "anyio" | "_pytest.fixtures" => {
+                    for (orig, alias) in pairs {
+                        if matches!(orig.as_str(), "fixture" | "yield_fixture" | "async_fixture") {
+                            bindings
+                                .direct_aliases
+                                .insert(alias, ParsedFixtureDecoratorArgs::default());
+                        }
+                    }
+                }
+                "_pytest" => {
+                    for (orig, alias) in pairs {
+                        if orig == "fixtures" {
+                            bindings.fixture_modules.insert(alias);
+                        }
+                    }
+                }
+                "functools" => {
+                    for (orig, alias) in pairs {
+                        if orig == "partial" {
+                            bindings.partial_aliases.insert(alias);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return true;
+    }
+
+    if let Some((lhs, rhs)) = find_top_level_assign(code) {
+        let rhs_clean = strip_balanced_outer_parens(rhs);
+        // 1. Direct alias: `fx = pytest.fixture` / `fx = pt.fixture` / `fx2 = fx`.
+        if let Some(bound_meta) = resolve_fixture_decorator_expr(rhs_clean, bindings) {
+            bindings.direct_aliases.insert(lhs.to_owned(), bound_meta);
+            return true;
+        }
+        if let Some((callee, args_str)) = split_trailing_call(rhs_clean) {
+            // 2. `fx = functools.partial(pytest.fixture, ...)` or `partial(fx, ...)`.
+            if is_partial_callee(callee, bindings) {
+                let args = split_top_level_args(args_str);
+                if let Some(first_raw) = args.first() {
+                    let target = strip_balanced_outer_parens(first_raw.trim());
+                    if let Some(base_meta) = resolve_fixture_decorator_expr(target, bindings) {
+                        let rest = args[1..].join(", ");
+                        let part_meta = parse_fixture_decorator_args(&rest);
+                        let merged = merge_fixture_decorator_args(&base_meta, &part_meta);
+                        bindings.direct_aliases.insert(lhs.to_owned(), merged);
+                        return true;
+                    }
+                }
+            }
+            // 3. `fx = pytest.fixture(scope="module")` / `fx = pt.fixture(scope=("function"))`
+            //    (only when callee itself is a direct fixture decorator expression, not a double
+            //    call `pytest.fixture(scope="module")(_impl)` which registers a fixture directly).
+            if let Some(base_meta) = resolve_fixture_decorator_expr(callee, bindings) {
+                let call_meta = parse_fixture_decorator_args(args_str);
+                let merged = merge_fixture_decorator_args(&base_meta, &call_meta);
+                bindings.direct_aliases.insert(lhs.to_owned(), merged);
+                return true;
+            }
+            // 4. Opaque wrapper call passing a known fixture decorator expression as an argument
+            //    (e.g. `fx = wrap_fixture(pytest.fixture, ...)`): fail closed conservatively.
+            let args = split_top_level_args(args_str);
+            if args.iter().any(|a| {
+                let clean_arg = strip_balanced_outer_parens(a.trim());
+                resolve_fixture_decorator_expr(clean_arg, bindings).is_some()
+            }) {
+                bindings.direct_aliases.insert(
+                    lhs.to_owned(),
+                    ParsedFixtureDecoratorArgs {
+                        scope_is_dynamic: true,
+                        ..ParsedFixtureDecoratorArgs::default()
+                    },
+                );
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn parse_arbitrary_decorator_scope_kwarg(args_str: &str) -> Option<ParsedFixtureDecoratorArgs> {
+    let mut saw_scope_kw = false;
+    for raw_arg in split_top_level_args(args_str) {
+        let arg = raw_arg.trim();
+        if let Some((k, _)) = arg.split_once('=')
+            && k.trim() == "scope"
+        {
+            saw_scope_kw = true;
+            break;
+        }
+    }
+    if !saw_scope_kw {
+        return None;
+    }
+    // Parse keyword args (`scope`, `autouse`, `name`) without treating unrelated positional args
+    // on a custom wrapper decorator as positional `scope`.
+    let mut parsed = ParsedFixtureDecoratorArgs::default();
+    for raw_arg in split_top_level_args(args_str) {
+        let arg = raw_arg.trim();
+        if let Some((k, v)) = arg.split_once('=')
+            && !k.trim().is_empty()
+            && k.trim().chars().all(is_py_ident_char)
+        {
+            let key = k.trim();
+            let val = strip_balanced_outer_parens(v.trim());
+            match key {
+                "scope" => {
+                    if let Some(s) = strip_python_string_literal(val)
+                        && is_known_static_fixture_scope(&s)
+                    {
+                        parsed.scope = Some(s);
+                    } else {
+                        parsed.scope_is_dynamic = true;
+                    }
+                }
+                "autouse" => {
+                    if val != "False" && val != "0" && val != "None" {
+                        parsed.autouse = true;
+                    }
+                }
+                "name" => {
+                    if let Some(n) = strip_python_string_literal(val) {
+                        parsed.name_override = Some(n);
+                    } else if val != "None" {
+                        parsed.name_is_dynamic = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(parsed)
+}
+
+fn parse_decorator_fixture_meta(
+    code: &str,
+    bindings: &FixtureDecoratorBindings,
+) -> Option<ParsedFixtureDecoratorArgs> {
+    let rest = code.trim_start().strip_prefix('@')?.trim_start();
+    let (callee, open_pos) = match rest.find('(') {
+        Some(rel) => (rest[..rel].trim(), Some(code.len() - rest.len() + rel)),
+        None => (rest.trim(), None),
+    };
+
+    if let Some(base_meta) = resolve_fixture_decorator_expr(callee, bindings) {
+        if let Some(open) = open_pos {
+            if let Some(inner) = extract_balanced_paren_inner(code, open) {
+                let call_meta = parse_fixture_decorator_args(inner);
+                return Some(merge_fixture_decorator_args(&base_meta, &call_meta));
+            }
+            return Some(ParsedFixtureDecoratorArgs {
+                scope_is_dynamic: true,
+                ..base_meta
+            });
+        }
+        return Some(base_meta);
+    }
+
+    // Even for unknown/imported custom wrapper decorators (`@custom_fixture(scope=("module"))`),
+    // inspect any explicit `scope=...` keyword argument structurally.
+    let open = open_pos?;
+    let inner = extract_balanced_paren_inner(code, open)?;
+    parse_arbitrary_decorator_scope_kwarg(inner)
 }
 
 fn split_top_level_args(args: &str) -> Vec<String> {
@@ -3843,6 +4113,7 @@ struct ParsedFileFixtureScopes {
 fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
     let mut parsed = ParsedFixtureDecoratorArgs::default();
     let mut pos_idx = 0usize;
+    let mut saw_explicit_scope_kw = false;
 
     for raw_arg in split_top_level_args(args_str) {
         let arg = raw_arg.trim();
@@ -3861,11 +4132,14 @@ fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
             let val = strip_balanced_outer_parens(v.trim());
             match key {
                 "scope" => {
+                    saw_explicit_scope_kw = true;
                     if let Some(s) = strip_python_string_literal(val)
                         && is_known_static_fixture_scope(&s)
                     {
                         parsed.scope = Some(s);
+                        parsed.scope_is_dynamic = false;
                     } else {
+                        parsed.scope = None;
                         parsed.scope_is_dynamic = true;
                     }
                 }
@@ -3884,9 +4158,11 @@ fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
                 _ => {}
             }
         } else {
-            if pos_idx == 0 {
+            if pos_idx == 0 && !saw_explicit_scope_kw {
                 let unparen = strip_balanced_outer_parens(arg);
-                if let Some(s) = strip_python_string_literal(unparen)
+                if unparen == "None" {
+                    // `fixture_function=None` placeholder (e.g. `partial(pytest.fixture, None, scope=...)`).
+                } else if let Some(s) = strip_python_string_literal(unparen)
                     && is_known_static_fixture_scope(&s)
                 {
                     parsed.scope = Some(s);
@@ -3949,8 +4225,25 @@ fn extract_balanced_paren_inner(code: &str, open_idx: usize) -> Option<&str> {
     None
 }
 
-fn inspect_non_decorator_fixture_calls(code: &str, out: &mut ParsedFileFixtureScopes) {
-    if !code.contains("fixture(") {
+fn extract_preceding_callee(prefix: &str) -> &str {
+    let trimmed = prefix.trim_end();
+    let mut start = trimmed.len();
+    for (idx, ch) in trimmed.char_indices().rev() {
+        if is_py_ident_char(ch) || ch == '.' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    trimmed[start..].trim_matches('.')
+}
+
+fn inspect_non_decorator_fixture_calls(
+    code: &str,
+    bindings: &FixtureDecoratorBindings,
+    out: &mut ParsedFileFixtureScopes,
+) {
+    if !code.contains('(') {
         return;
     }
     let mut quote: Option<char> = None;
@@ -3970,69 +4263,65 @@ fn inspect_non_decorator_fixture_calls(code: &str, out: &mut ParsedFileFixtureSc
             quote = Some(ch);
             continue;
         }
-        if ch == 'f'
-            && code[i..].starts_with("fixture(")
-            && (i == 0 || !code[..i].chars().next_back().is_some_and(is_py_ident_char))
-        {
-            let before = &code[..i];
-            let is_known_pytest_fixture_call = before.ends_with("pytest.")
-                || before.ends_with("pytest_asyncio.")
-                || before.ends_with("anyio.");
-            let open_idx = i + "fixture".len();
-            if let Some(inner) = extract_balanced_paren_inner(code, open_idx) {
-                for raw_arg in split_top_level_args(inner) {
-                    let arg = raw_arg.trim();
-                    if arg.starts_with('*') && is_known_pytest_fixture_call {
-                        out.has_module_or_dynamic = true;
-                        continue;
-                    }
-                    if let Some((k, v)) = arg.split_once('=')
-                        && k.trim() == "scope"
-                    {
-                        let val = strip_balanced_outer_parens(v.trim());
-                        match strip_python_string_literal(val).as_deref() {
-                            Some("function" | "session") => {}
-                            Some("module") => out.has_module_or_dynamic = true,
-                            Some("package") => {
-                                out.has_module_or_dynamic = true;
-                                out.has_package = true;
-                            }
-                            Some("class") => out.has_class = true,
-                            _ => out.has_module_or_dynamic = true,
-                        }
-                    }
+        if ch != '(' {
+            continue;
+        }
+        let callee = extract_preceding_callee(&code[..i]);
+        let Some(base_meta) = resolve_fixture_decorator_expr(callee, bindings) else {
+            continue;
+        };
+        let Some(inner) = extract_balanced_paren_inner(code, i) else {
+            out.has_module_or_dynamic = true;
+            continue;
+        };
+        let mut call_meta = ParsedFixtureDecoratorArgs::default();
+        for raw_arg in split_top_level_args(inner) {
+            let arg = raw_arg.trim();
+            if arg.starts_with('*') {
+                call_meta.scope_is_dynamic = true;
+                continue;
+            }
+            if let Some((k, v)) = arg.split_once('=')
+                && k.trim() == "scope"
+            {
+                let val = strip_balanced_outer_parens(v.trim());
+                if let Some(s) = strip_python_string_literal(val)
+                    && is_known_static_fixture_scope(&s)
+                {
+                    call_meta.scope = Some(s);
+                    call_meta.scope_is_dynamic = false;
+                } else {
+                    call_meta.scope = None;
+                    call_meta.scope_is_dynamic = true;
                 }
-            } else if is_known_pytest_fixture_call {
-                out.has_module_or_dynamic = true;
             }
         }
+        let merged = merge_fixture_decorator_args(&base_meta, &call_meta);
+        record_parsed_decorator_scope(&merged, out);
     }
 }
 
 fn classify_parsed_fixture_scopes(content: &str) -> ParsedFileFixtureScopes {
-    if !content.contains("fixture") {
+    if !content.contains("fixture") && !content.contains("scope") {
         return ParsedFileFixtureScopes::default();
     }
     let mut out = ParsedFileFixtureScopes::default();
+    let mut bindings = FixtureDecoratorBindings::default();
     for (_, stmt) in split_python_logical_lines(content) {
         let code = stmt.trim();
         if code.is_empty() {
             continue;
         }
         if code.starts_with('@') {
-            if is_fixture_decorator(code)
-                && let Some(open) = code.find('(')
-            {
-                if let Some(inner) = extract_balanced_paren_inner(code, open) {
-                    let meta = parse_fixture_decorator_args(inner);
-                    record_parsed_decorator_scope(&meta, &mut out);
-                } else {
-                    out.has_module_or_dynamic = true;
-                }
+            if let Some(meta) = parse_decorator_fixture_meta(code, &bindings) {
+                record_parsed_decorator_scope(&meta, &mut out);
             }
-        } else {
-            inspect_non_decorator_fixture_calls(code, &mut out);
+            continue;
         }
+        if update_fixture_bindings_from_stmt(code, &mut bindings) {
+            continue;
+        }
+        inspect_non_decorator_fixture_calls(code, &bindings, &mut out);
     }
     out
 }
@@ -4096,7 +4385,11 @@ fn parse_def_name_and_params(sig: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
-    if !content.contains("fixture") && !content.contains("module") && !content.contains("package") {
+    if !content.contains("fixture")
+        && !content.contains("scope")
+        && !content.contains("module")
+        && !content.contains("package")
+    {
         return ConftestFixtureSummary::default();
     }
 
@@ -4104,6 +4397,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
     let mut pending_fixture: Option<ParsedFixtureDecoratorArgs> = None;
     let mut unmatched_scopes = ParsedFileFixtureScopes::default();
     let mut non_decorator_scopes = ParsedFileFixtureScopes::default();
+    let mut bindings = FixtureDecoratorBindings::default();
 
     for (_, stmt) in split_python_logical_lines(content) {
         let code = stmt.trim();
@@ -4112,22 +4406,11 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         }
 
         if code.starts_with('@') {
-            if is_fixture_decorator(code) {
+            if let Some(meta) = parse_decorator_fixture_meta(code, &bindings) {
                 if let Some(prev) = pending_fixture.take() {
                     record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
                 }
-                if let Some(open_pos) = code.find('(') {
-                    if let Some(inner) = extract_balanced_paren_inner(code, open_pos) {
-                        pending_fixture = Some(parse_fixture_decorator_args(inner));
-                    } else {
-                        pending_fixture = Some(ParsedFixtureDecoratorArgs {
-                            scope_is_dynamic: true,
-                            ..ParsedFixtureDecoratorArgs::default()
-                        });
-                    }
-                } else {
-                    pending_fixture = Some(ParsedFixtureDecoratorArgs::default());
-                }
+                pending_fixture = Some(meta);
             }
             continue;
         }
@@ -4163,12 +4446,14 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
             continue;
         }
 
-        // Non-decorator, non-def statement clears any stray pending decorator and inspects
-        // non-decorator `pytest.fixture(...)` calls.
+        // Non-decorator, non-def statement clears any stray pending decorator, updates fixture
+        // decorator aliases/partials, and inspects non-decorator fixture calls.
         if let Some(prev) = pending_fixture.take() {
             record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
         }
-        inspect_non_decorator_fixture_calls(code, &mut non_decorator_scopes);
+        if !update_fixture_bindings_from_stmt(code, &mut bindings) {
+            inspect_non_decorator_fixture_calls(code, &bindings, &mut non_decorator_scopes);
+        }
     }
 
     if let Some(prev) = pending_fixture.take() {
@@ -5267,17 +5552,10 @@ fn parse_class_header(stmt: &str) -> Option<(String, Vec<String>)> {
     }
 }
 
-fn decorator_has_stateful_fixture_scope(code: &str) -> bool {
-    if !is_fixture_decorator(code) {
-        return false;
-    }
-    let Some(open) = code.find('(') else {
+fn decorator_has_stateful_fixture_scope(code: &str, bindings: &FixtureDecoratorBindings) -> bool {
+    let Some(meta) = parse_decorator_fixture_meta(code, bindings) else {
         return false;
     };
-    let Some(inner) = extract_balanced_paren_inner(code, open) else {
-        return true;
-    };
-    let meta = parse_fixture_decorator_args(inner);
     meta.scope_is_dynamic || matches!(meta.scope.as_deref(), Some("class" | "module" | "package"))
 }
 
@@ -5286,6 +5564,7 @@ fn parse_module_classes(content: &str) -> ParsedModuleClasses {
     let logical_lines = split_python_logical_lines(content);
     let mut class_stack: Vec<(usize, ParsedClassDef)> = Vec::new();
     let mut pending_class_decorators: Vec<(usize, String)> = Vec::new();
+    let mut fixture_bindings = FixtureDecoratorBindings::default();
 
     let flush_finished = |cur_indent: usize,
                           stack: &mut Vec<(usize, ParsedClassDef)>,
@@ -5320,7 +5599,7 @@ fn parse_module_classes(content: &str) -> ParsedModuleClasses {
             if let Some((_, active_cls)) = class_stack.last_mut() {
                 if contains_class_fixture(code)
                     || contains_module_or_package_fixture(code)
-                    || decorator_has_stateful_fixture_scope(code)
+                    || decorator_has_stateful_fixture_scope(code, &fixture_bindings)
                 {
                     active_cls.has_own_stateful_hook = true;
                 }
@@ -5334,6 +5613,7 @@ fn parse_module_classes(content: &str) -> ParsedModuleClasses {
         }
 
         if indent == 0 {
+            let _ = update_fixture_bindings_from_stmt(code, &mut fixture_bindings);
             if let Some((dots, mod_name, items)) = parse_from_import_stmt(code) {
                 pending_class_decorators.clear();
                 match items {
