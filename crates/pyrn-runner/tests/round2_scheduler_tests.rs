@@ -6505,3 +6505,153 @@ async fn pr94_warm_daemon_reuses_worker_pids_with_cli_and_ini_log_file() {
         let _ = server.await;
     }
 }
+
+#[tokio::test]
+async fn pr94_warm_daemon_reuses_worker_pids_with_in_repo_cache_dir() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("in-repo cache daemon tempdir");
+    let root = dir.path();
+    let in_repo_cache = root.join("run-cache");
+    let external = tempfile::tempdir().expect("external pid log tempdir");
+    let pid_log = external.path().join("worker_pids.log");
+    let pid_log_py = pid_log.to_string_lossy().replace('\\', "/");
+
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("data/app.json"), "{\"mode\": \"v1\"}\n").unwrap();
+    fs::write(
+        root.join("tests/test_in_repo_cache.py"),
+        format!(
+            concat!(
+                "import json, os, pathlib\n",
+                "PID_LOG = pathlib.Path({pid_log:?})\n",
+                "def test_record_pid():\n",
+                "    with PID_LOG.open('a', encoding='utf-8') as f:\n",
+                "        f.write(f'{{os.getpid()}}\\n')\n",
+                "    cfg = json.loads(pathlib.Path('data/app.json').read_text(encoding='utf-8'))\n",
+                "    assert cfg['mode'] in ('v1', 'v2')\n",
+            ),
+            pid_log = pid_log_py,
+        ),
+    )
+    .unwrap();
+
+    let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(in_repo_cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    }));
+
+    let mut ready = false;
+    for _ in 0..100 {
+        if matches!(
+            daemon_status(root, &py, SlotRole::Agent, Some(in_repo_cache.as_path())).await,
+            Ok(DaemonResponse::Status { .. })
+        ) {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "warm daemon with in-repo cache_dir failed to start");
+
+    let make_run_cfg = || RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(in_repo_cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+    let get_code_epoch = || async {
+        match daemon_status(root, &py, SlotRole::Agent, Some(in_repo_cache.as_path()))
+            .await
+            .expect("daemon_status")
+        {
+            DaemonResponse::Status { code_epoch, .. } => code_epoch,
+            other => panic!("unexpected daemon status: {other:?}"),
+        }
+    };
+
+    // Run 1: daemon.json was written inside `run-cache/` after boot; Run 1 must STILL reuse the
+    // booted pool (pool_ready_ms == 0) and write `timings.json` + `last_failed.json` inside it.
+    let r1 = execute_via_daemon(&make_run_cfg()).await.expect("run 1");
+    assert_eq!(r1.exit_code, 0, "{r1:?}");
+    assert_eq!(r1.passed, 1);
+    assert_eq!(
+        r1.pool_ready_ms, 0,
+        "Run 1 with in-repo cache_dir must reuse booted daemon pool"
+    );
+    let epoch1 = get_code_epoch().await;
+    assert!(
+        in_repo_cache.is_dir(),
+        "in-repo cache_dir must exist inside repository"
+    );
+
+    // Run 2 & Run 3: timings.json / last_failed.json / extra cache writes inside `run-cache/`
+    // must keep `code_epoch` identical and reuse the exact same warm worker PID.
+    let r2 = execute_via_daemon(&make_run_cfg()).await.expect("run 2");
+    assert_eq!(r2.exit_code, 0, "{r2:?}");
+    assert_eq!(r2.passed, 1);
+    assert_eq!(
+        r2.pool_ready_ms, 0,
+        "Run 2 must not recycle warm workers after Run 1 wrote cache state in run-cache/"
+    );
+    assert_eq!(get_code_epoch().await, epoch1);
+
+    fs::write(in_repo_cache.join("extra_state.json"), "{\"tick\": 3}\n").unwrap();
+    let r3 = execute_via_daemon(&make_run_cfg()).await.expect("run 3");
+    assert_eq!(r3.exit_code, 0, "{r3:?}");
+    assert_eq!(r3.passed, 1);
+    assert_eq!(
+        r3.pool_ready_ms, 0,
+        "Run 3 must not recycle warm workers after extra state writes in run-cache/"
+    );
+    assert_eq!(get_code_epoch().await, epoch1);
+
+    let pids_1_to_3: Vec<String> = fs::read_to_string(&pid_log)
+        .expect("read pid_log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pids_1_to_3.len(), 3, "expected 3 runs: {pids_1_to_3:?}");
+    assert_eq!(
+        pids_1_to_3[0], pids_1_to_3[1],
+        "Run 2 must reuse Run 1 worker PID"
+    );
+    assert_eq!(
+        pids_1_to_3[0], pids_1_to_3[2],
+        "Run 3 must reuse Run 1 worker PID"
+    );
+
+    // Editing an unrelated in-repo data asset MUST still recycle the pool & advance code_epoch.
+    fs::write(root.join("data/app.json"), "{\"mode\": \"v2\"}\n").unwrap();
+    let r4 = execute_via_daemon(&make_run_cfg()).await.expect("run 4");
+    assert_eq!(r4.exit_code, 0, "{r4:?}");
+    assert_eq!(r4.passed, 1);
+    assert_ne!(
+        get_code_epoch().await,
+        epoch1,
+        "editing unrelated data/app.json must advance code_epoch"
+    );
+    let pids_all: Vec<String> = fs::read_to_string(&pid_log)
+        .expect("read pid_log after run 4")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pids_all.len(), 4);
+    assert_ne!(
+        pids_all[3], pids_all[0],
+        "editing unrelated data/app.json must recycle worker PID"
+    );
+
+    let _ = daemon_stop(root, &py, SlotRole::Agent, Some(in_repo_cache.as_path())).await;
+    let _ = server.await;
+}
