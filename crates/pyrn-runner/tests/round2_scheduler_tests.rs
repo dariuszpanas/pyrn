@@ -6252,3 +6252,256 @@ async fn pr94_module_attr_rebindings_factories_and_dynamic_plugins_e2e() {
         }
     }
 }
+
+#[tokio::test]
+async fn pr94_warm_daemon_reuses_worker_pids_with_cli_and_ini_log_file() {
+    let py = test_python();
+
+    // Case A: `--log-file=reports/run.log` passed via CLI `extra_pytest_args`.
+    {
+        let dir = tempfile::tempdir().expect("daemon cli log_file repo");
+        let root = dir.path();
+        let cache = tempfile::tempdir().expect("daemon cli log_file cache");
+        let external = tempfile::tempdir().expect("external pid log");
+        let pid_log = external.path().join("worker_pids.log");
+        let pid_log_py = pid_log.to_string_lossy().replace('\\', "/");
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/test_cli_log_file.py"),
+            format!(
+                concat!(
+                    "import logging, os, pathlib\n",
+                    "PID_LOG = pathlib.Path({pid_log:?})\n",
+                    "LOGGER = logging.getLogger('pyrn.cli_log')\n",
+                    "def test_logs_and_records_pid():\n",
+                    "    LOGGER.warning('cli-log-entry-from-%s', os.getpid())\n",
+                    "    with PID_LOG.open('a', encoding='utf-8') as f:\n",
+                    "        f.write(f'{{os.getpid()}}\\n')\n",
+                    "    assert True\n",
+                ),
+                pid_log = pid_log_py,
+            ),
+        )
+        .unwrap();
+
+        let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            config_file: None,
+            markers: None,
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.path().to_path_buf()),
+            sqlite_template: false,
+            extra_pytest_args: vec!["--log-file=reports/run.log".to_owned()],
+        }));
+
+        let mut ready = false;
+        for _ in 0..100 {
+            if matches!(
+                daemon_status(root, &py, SlotRole::Agent, Some(cache.path())).await,
+                Ok(DaemonResponse::Status { .. })
+            ) {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(ready, "warm daemon (CLI --log-file) failed to start");
+
+        let make_run_cfg = || RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.path().to_path_buf()),
+            extra_pytest_args: vec!["--log-file=reports/run.log".to_owned()],
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        };
+        let get_code_epoch = || async {
+            match daemon_status(root, &py, SlotRole::Agent, Some(cache.path()))
+                .await
+                .expect("daemon_status")
+            {
+                DaemonResponse::Status { code_epoch, .. } => code_epoch,
+                other => panic!("unexpected daemon status: {other:?}"),
+            }
+        };
+
+        let r1 = execute_via_daemon(&make_run_cfg()).await.expect("run 1");
+        assert_eq!(r1.exit_code, 0, "{r1:?}");
+        assert_eq!(r1.passed, 1);
+        assert_eq!(r1.pool_ready_ms, 0, "run 1 should reuse booted daemon pool");
+        let epoch1 = get_code_epoch().await;
+        assert!(
+            root.join("reports/run.log").is_file(),
+            "pytest --log-file=reports/run.log should have created reports/run.log"
+        );
+
+        let r2 = execute_via_daemon(&make_run_cfg()).await.expect("run 2");
+        assert_eq!(r2.exit_code, 0, "{r2:?}");
+        assert_eq!(r2.passed, 1);
+        assert_eq!(
+            r2.pool_ready_ms, 0,
+            "run 2 with --log-file=reports/run.log must not recycle warm workers"
+        );
+        assert_eq!(get_code_epoch().await, epoch1);
+
+        // Mutate the configured log file and verify Run 3 still reuses the exact same PID.
+        fs::write(root.join("reports/run.log"), "updated-log-content-run-3\n").unwrap();
+        let r3 = execute_via_daemon(&make_run_cfg()).await.expect("run 3");
+        assert_eq!(r3.exit_code, 0, "{r3:?}");
+        assert_eq!(r3.passed, 1);
+        assert_eq!(
+            r3.pool_ready_ms, 0,
+            "run 3 after updating reports/run.log must not recycle warm workers"
+        );
+        assert_eq!(get_code_epoch().await, epoch1);
+
+        let pids: Vec<String> = fs::read_to_string(&pid_log)
+            .expect("read pid_log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pids.len(), 3, "expected 3 runs: {pids:?}");
+        assert_eq!(pids[0], pids[1], "Run 2 must reuse Run 1 worker PID");
+        assert_eq!(pids[0], pids[2], "Run 3 must reuse Run 1 worker PID");
+
+        let _ = daemon_stop(root, &py, SlotRole::Agent, Some(cache.path())).await;
+        let _ = server.await;
+    }
+
+    // Case B: `pytest.ini` configuring `log_file = reports/ini.log`.
+    {
+        let dir = tempfile::tempdir().expect("daemon ini log_file repo");
+        let root = dir.path();
+        let cache = tempfile::tempdir().expect("daemon ini log_file cache");
+        let external = tempfile::tempdir().expect("external ini pid log");
+        let pid_log = external.path().join("worker_pids.log");
+        let pid_log_py = pid_log.to_string_lossy().replace('\\', "/");
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nlog_file = reports/ini.log\nlog_file_level = INFO\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_ini_log_file.py"),
+            format!(
+                concat!(
+                    "import logging, os, pathlib\n",
+                    "PID_LOG = pathlib.Path({pid_log:?})\n",
+                    "LOGGER = logging.getLogger('pyrn.ini_log')\n",
+                    "def test_logs_and_records_pid():\n",
+                    "    LOGGER.info('ini-log-entry-from-%s', os.getpid())\n",
+                    "    with PID_LOG.open('a', encoding='utf-8') as f:\n",
+                    "        f.write(f'{{os.getpid()}}\\n')\n",
+                    "    assert True\n",
+                ),
+                pid_log = pid_log_py,
+            ),
+        )
+        .unwrap();
+
+        let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            config_file: None,
+            markers: None,
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.path().to_path_buf()),
+            sqlite_template: false,
+            extra_pytest_args: Vec::new(),
+        }));
+
+        let mut ready = false;
+        for _ in 0..100 {
+            if matches!(
+                daemon_status(root, &py, SlotRole::Agent, Some(cache.path())).await,
+                Ok(DaemonResponse::Status { .. })
+            ) {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(ready, "warm daemon (pytest.ini log_file) failed to start");
+
+        let make_run_cfg = || RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        };
+        let get_code_epoch = || async {
+            match daemon_status(root, &py, SlotRole::Agent, Some(cache.path()))
+                .await
+                .expect("daemon_status")
+            {
+                DaemonResponse::Status { code_epoch, .. } => code_epoch,
+                other => panic!("unexpected daemon status: {other:?}"),
+            }
+        };
+
+        let r1 = execute_via_daemon(&make_run_cfg())
+            .await
+            .expect("ini run 1");
+        assert_eq!(r1.exit_code, 0, "{r1:?}");
+        assert_eq!(r1.passed, 1);
+        assert_eq!(
+            r1.pool_ready_ms, 0,
+            "ini run 1 should reuse booted daemon pool"
+        );
+        let epoch1 = get_code_epoch().await;
+        assert!(
+            root.join("reports/ini.log").is_file(),
+            "pytest.ini log_file = reports/ini.log should have created reports/ini.log"
+        );
+
+        let r2 = execute_via_daemon(&make_run_cfg())
+            .await
+            .expect("ini run 2");
+        assert_eq!(r2.exit_code, 0, "{r2:?}");
+        assert_eq!(r2.passed, 1);
+        assert_eq!(
+            r2.pool_ready_ms, 0,
+            "ini run 2 must reuse warm workers when pytest.ini writes reports/ini.log"
+        );
+        assert_eq!(get_code_epoch().await, epoch1);
+
+        fs::write(
+            root.join("reports/ini.log"),
+            "updated-ini-log-content-run-3\n",
+        )
+        .unwrap();
+        let r3 = execute_via_daemon(&make_run_cfg())
+            .await
+            .expect("ini run 3");
+        assert_eq!(r3.exit_code, 0, "{r3:?}");
+        assert_eq!(r3.passed, 1);
+        assert_eq!(
+            r3.pool_ready_ms, 0,
+            "ini run 3 after updating reports/ini.log must reuse warm workers"
+        );
+        assert_eq!(get_code_epoch().await, epoch1);
+
+        let pids: Vec<String> = fs::read_to_string(&pid_log)
+            .expect("read ini pid_log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pids.len(), 3, "expected 3 ini runs: {pids:?}");
+        assert_eq!(pids[0], pids[1], "ini Run 2 must reuse Run 1 worker PID");
+        assert_eq!(pids[0], pids[2], "ini Run 3 must reuse Run 1 worker PID");
+
+        let _ = daemon_stop(root, &py, SlotRole::Agent, Some(cache.path())).await;
+        let _ = server.await;
+    }
+}

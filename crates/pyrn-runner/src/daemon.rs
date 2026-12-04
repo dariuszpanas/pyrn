@@ -14,9 +14,9 @@
 use crate::compute_runtime_env_fingerprint;
 use crate::discovery::{
     DiscoveredFile, DiscoveryEnv, DiscoveryOptions, RepoFingerprint,
-    collect_configured_report_output_paths, compute_migrations_hash, diff_changed_test_files,
-    discover_test_files_with_options_and_env, merge_explicit_allowlists, normalize_ignore_entries,
-    resolve_targets, scan_repo_fingerprint_excluding,
+    collect_configured_report_output_paths_with_env, compute_migrations_hash,
+    diff_changed_test_files, discover_test_files_with_options_and_env, merge_explicit_allowlists,
+    normalize_ignore_entries, resolve_targets, scan_repo_fingerprint_excluding,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -478,12 +478,14 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
     let t_boot = Instant::now();
     let pool = spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?;
     let initial_env_addopts = env_fp::env_get(&active_env_normalized, "PYTEST_ADDOPTS");
-    let initial_excluded_outputs = collect_configured_report_output_paths(
+    let initial_env_cov_file = env_fp::env_get(&active_env_normalized, "COVERAGE_FILE");
+    let initial_excluded_outputs = collect_configured_report_output_paths_with_env(
         &cfg.project_root,
         &pyrn_cfg,
         config_file.as_deref(),
         &cfg.extra_pytest_args,
         initial_env_addopts,
+        initial_env_cov_file,
         &[],
         &[],
     );
@@ -1029,18 +1031,15 @@ async fn execute_daemon_run_locked(
         params.report_outputs.iter().map(PathBuf::from).collect();
     if let Some(ref cov_out) = params.cov_out {
         req_report_outputs.push(PathBuf::from(cov_out));
-    } else if effective_cov_sysmon
-        && let Some(env_cov_file) = env_fp::env_get(&effective_env_normalized, "COVERAGE_FILE")
-        && !env_cov_file.trim().is_empty()
-    {
-        req_report_outputs.push(PathBuf::from(env_cov_file));
     }
-    let configured_outputs = collect_configured_report_output_paths(
+    let effective_env_cov_file = env_fp::env_get(&effective_env_normalized, "COVERAGE_FILE");
+    let configured_outputs = collect_configured_report_output_paths_with_env(
         &rt.cfg.project_root,
         &rt.pyrn_cfg,
         effective_config_file.as_deref(),
         &effective_raw_extra_args,
         effective_env_addopts,
+        effective_env_cov_file,
         &req_report_outputs,
         &params.cov_report,
     );

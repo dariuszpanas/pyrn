@@ -1001,6 +1001,13 @@ struct ExtraPytestDiscoveryOpts {
     usefixtures: Vec<String>,
     asyncio_fixture_loop_scope: Option<String>,
     asyncio_test_loop_scope: Option<String>,
+    log_file: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+}
+
+fn parse_optional_config_output_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
 fn is_stateful_asyncio_loop_scope(raw: &str) -> bool {
@@ -1018,6 +1025,8 @@ impl ExtraPytestDiscoveryOpts {
         self.usefixtures.clear();
         self.asyncio_fixture_loop_scope = None;
         self.asyncio_test_loop_scope = None;
+        self.log_file = None;
+        self.cache_dir = None;
     }
 
     fn apply_from_toml_table(&mut self, table: &toml::Value) {
@@ -1036,6 +1045,12 @@ impl ExtraPytestDiscoveryOpts {
         {
             self.asyncio_test_loop_scope = Some(s.trim().to_owned());
         }
+        if let Some(s) = table.get("log_file").and_then(toml::Value::as_str) {
+            self.log_file = parse_optional_config_output_path(s);
+        }
+        if let Some(s) = table.get("cache_dir").and_then(toml::Value::as_str) {
+            self.cache_dir = parse_optional_config_output_path(s);
+        }
     }
 
     fn apply_from_ini_entries(&mut self, entries: &BTreeMap<String, String>) {
@@ -1047,6 +1062,12 @@ impl ExtraPytestDiscoveryOpts {
         }
         if let Some(raw) = entries.get("asyncio_default_test_loop_scope") {
             self.asyncio_test_loop_scope = Some(raw.trim().to_owned());
+        }
+        if let Some(raw) = entries.get("log_file") {
+            self.log_file = parse_optional_config_output_path(raw);
+        }
+        if let Some(raw) = entries.get("cache_dir") {
+            self.cache_dir = parse_optional_config_output_path(raw);
         }
     }
 
@@ -1715,6 +1736,12 @@ fn resolve_effective_discovery_config_with_env(
                     "asyncio_default_test_loop_scope" => {
                         extra_opts.asyncio_test_loop_scope = Some(val.trim().to_owned());
                     }
+                    "log_file" => {
+                        extra_opts.log_file = parse_optional_config_output_path(&val);
+                    }
+                    "cache_dir" => {
+                        extra_opts.cache_dir = parse_optional_config_output_path(&val);
+                    }
                     _ => {}
                 }
             }
@@ -1767,6 +1794,12 @@ fn resolve_effective_discovery_config_with_env(
             "asyncio_default_test_loop_scope" => {
                 extra_opts.asyncio_test_loop_scope = Some(val.trim().to_owned());
             }
+            "log_file" => {
+                extra_opts.log_file = parse_optional_config_output_path(&val);
+            }
+            "cache_dir" => {
+                extra_opts.cache_dir = parse_optional_config_output_path(&val);
+            }
             "addopts" => {
                 config_addopts_tokens = split_shell_tokens(&val);
                 addopts_doctest = config_addopts_tokens
@@ -1795,6 +1828,12 @@ fn resolve_effective_discovery_config_with_env(
     active_plugins.retain(|p| !disabled_plugins.contains(p));
 
     let mut configured_report_outputs = Vec::new();
+    if let Some(ref p) = extra_opts.log_file {
+        push_unique_report_path(&mut configured_report_outputs, p.clone());
+    }
+    if let Some(ref p) = extra_opts.cache_dir {
+        push_unique_report_path(&mut configured_report_outputs, p.clone());
+    }
     collect_report_outputs_from_tokens(&config_addopts_tokens, &mut configured_report_outputs);
     collect_report_outputs_from_tokens(&env_tokens, &mut configured_report_outputs);
     collect_report_outputs_from_tokens(options.extra_pytest_args, &mut configured_report_outputs);
@@ -10054,17 +10093,27 @@ fn push_unique_report_path(out: &mut Vec<PathBuf>, p: PathBuf) {
 
 fn collect_report_outputs_from_tokens(tokens: &[String], out: &mut Vec<PathBuf>) {
     let mut i = 0usize;
+    let mut saw_json_report_flag = false;
+    let mut saw_json_report_file = false;
     while i < tokens.len() {
         let tok = tokens[i].trim();
         if tok == "--" {
             break;
         }
+        if tok == "--json-report" {
+            saw_json_report_flag = true;
+            i += 1;
+            continue;
+        }
         if let Some(val) = tok
             .strip_prefix("--junitxml=")
             .or_else(|| tok.strip_prefix("--junit-xml="))
+            .or_else(|| tok.strip_prefix("--log-file="))
             .or_else(|| tok.strip_prefix("--report-log="))
             .or_else(|| tok.strip_prefix("--result-log="))
+            .or_else(|| tok.strip_prefix("--resultlog="))
             .or_else(|| tok.strip_prefix("--html="))
+            .or_else(|| tok.strip_prefix("--alluredir="))
         {
             let clean = val.trim();
             if !clean.is_empty() {
@@ -10074,6 +10123,7 @@ fn collect_report_outputs_from_tokens(tokens: &[String], out: &mut Vec<PathBuf>)
             continue;
         }
         if let Some(val) = tok.strip_prefix("--json-report-file=") {
+            saw_json_report_file = true;
             let clean = val.trim();
             if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") {
                 push_unique_report_path(out, PathBuf::from(clean));
@@ -10090,7 +10140,14 @@ fn collect_report_outputs_from_tokens(tokens: &[String], out: &mut Vec<PathBuf>)
         }
         if matches!(
             tok,
-            "--junitxml" | "--junit-xml" | "--report-log" | "--result-log" | "--html"
+            "--junitxml"
+                | "--junit-xml"
+                | "--log-file"
+                | "--report-log"
+                | "--result-log"
+                | "--resultlog"
+                | "--html"
+                | "--alluredir"
         ) && let Some(next) = tokens.get(i + 1)
         {
             let clean = next.trim();
@@ -10103,6 +10160,7 @@ fn collect_report_outputs_from_tokens(tokens: &[String], out: &mut Vec<PathBuf>)
         if tok == "--json-report-file"
             && let Some(next) = tokens.get(i + 1)
         {
+            saw_json_report_file = true;
             let clean = next.trim();
             if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") {
                 push_unique_report_path(out, PathBuf::from(clean));
@@ -10121,11 +10179,14 @@ fn collect_report_outputs_from_tokens(tokens: &[String], out: &mut Vec<PathBuf>)
         }
         i += 1;
     }
+    if saw_json_report_flag && !saw_json_report_file {
+        push_unique_report_path(out, PathBuf::from(".report.json"));
+    }
 }
 
-/// Collect explicitly configured report/coverage output paths from CLI/caller options,
-/// `--cov-report` specs, pytest config `addopts` (honoring `-c` and `-o addopts=...`),
-/// `PYTEST_ADDOPTS`, and passthrough `extra_pytest_args`.
+/// Collect explicitly configured report/coverage/log output paths from CLI/caller options,
+/// `--cov-report` specs, pytest config options (`log_file`, `cache_dir`, `addopts`, honoring `-c`
+/// and `-o`), `PYTEST_ADDOPTS`, passthrough `extra_pytest_args`, and `COVERAGE_FILE`.
 #[must_use]
 pub fn collect_configured_report_output_paths(
     project_root: &Path,
@@ -10133,6 +10194,30 @@ pub fn collect_configured_report_output_paths(
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
     env_addopts: Option<&str>,
+    explicit_report_outputs: &[PathBuf],
+    cov_report_specs: &[String],
+) -> Vec<PathBuf> {
+    let env_cov_file = std::env::var("COVERAGE_FILE").ok();
+    collect_configured_report_output_paths_with_env(
+        project_root,
+        base,
+        config_file,
+        extra_pytest_args,
+        env_addopts,
+        env_cov_file.as_deref(),
+        explicit_report_outputs,
+        cov_report_specs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_configured_report_output_paths_with_env(
+    project_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+    env_coverage_file: Option<&str>,
     explicit_report_outputs: &[PathBuf],
     cov_report_specs: &[String],
 ) -> Vec<PathBuf> {
@@ -10151,6 +10236,9 @@ pub fn collect_configured_report_output_paths(
         None,
     );
     let mut out = eff.configured_report_outputs;
+    if let Some(cov_file) = env_coverage_file.and_then(parse_optional_config_output_path) {
+        push_unique_report_path(&mut out, cov_file);
+    }
     for path in explicit_report_outputs {
         push_unique_report_path(&mut out, path.clone());
     }
@@ -12112,5 +12200,164 @@ mod tests {
                 "{shardable_target} must cold-shard (>= 4 units), got {units}"
             );
         }
+    }
+
+    #[test]
+    fn pr94_collect_configured_report_output_paths_covers_log_file_cache_dir_and_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(
+            root.join("tests/test_ok.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(root.join("data/app.log"), "unrelated=1\n").unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            concat!(
+                "[pytest]\n",
+                "log_file = reports/ini.log\n",
+                "cache_dir = custom_cache_ini\n",
+                "addopts = --log-file reports/addopts.log --html=reports/site.html\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = PyrnConfig::load_from_dir(root);
+        let extra_args = vec![
+            "--log-file=reports/cli_eq.log".to_owned(),
+            "--log-file".to_owned(),
+            "reports/cli_sp.log".to_owned(),
+            "--resultlog=reports/res.log".to_owned(),
+            "--alluredir".to_owned(),
+            "reports/allure".to_owned(),
+        ];
+        let env_addopts = Some(
+            "--log-file=reports/env.log --json-report-file=reports/report.json --result-log reports/res2.log",
+        );
+
+        let excluded = collect_configured_report_output_paths_with_env(
+            root,
+            &cfg,
+            None,
+            &extra_args,
+            env_addopts,
+            Some("reports/env.coverage"),
+            &[],
+            &[],
+        );
+
+        let fp0 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+
+        fs::create_dir_all(root.join("reports/allure")).unwrap();
+        fs::create_dir_all(root.join("custom_cache_ini/v/cache")).unwrap();
+        for rel in [
+            "reports/ini.log",
+            "reports/addopts.log",
+            "reports/cli_eq.log",
+            "reports/cli_sp.log",
+            "reports/env.log",
+            "reports/site.html",
+            "reports/res.log",
+            "reports/res2.log",
+            "reports/report.json",
+            "reports/allure/result.json",
+            "reports/env.coverage",
+            "custom_cache_ini/v/cache/lastfailed",
+        ] {
+            fs::write(root.join(rel), "run1\n").unwrap();
+        }
+        let fp1 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+        assert_eq!(
+            fp1.core_epoch, fp0.core_epoch,
+            "creating configured log_file/cache_dir/report/COVERAGE_FILE outputs must not change core_epoch"
+        );
+
+        for rel in [
+            "reports/ini.log",
+            "reports/cli_eq.log",
+            "reports/env.coverage",
+            "custom_cache_ini/v/cache/lastfailed",
+        ] {
+            fs::write(root.join(rel), "run2-much-longer-payload\n").unwrap();
+        }
+        let fp2 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+        assert_eq!(
+            fp2.core_epoch, fp0.core_epoch,
+            "updating configured log_file/cache_dir/COVERAGE_FILE outputs must not change core_epoch"
+        );
+
+        // Also verify `-o log_file=...` / `-o cache_dir=...` override config values cleanly.
+        let o_args = vec![
+            "-o".to_owned(),
+            "log_file=reports/override.log".to_owned(),
+            "-o".to_owned(),
+            "cache_dir=custom_cache_override".to_owned(),
+        ];
+        let excluded_o = collect_configured_report_output_paths_with_env(
+            root,
+            &cfg,
+            None,
+            &o_args,
+            None,
+            None,
+            &[],
+            &[],
+        );
+        let fp_o0 = scan_repo_fingerprint_excluding(root, &cfg, &excluded_o);
+        fs::create_dir_all(root.join("custom_cache_override")).unwrap();
+        fs::write(root.join("reports/override.log"), "override-log-1\n").unwrap();
+        fs::write(root.join("custom_cache_override/state.json"), "{}\n").unwrap();
+        let fp_o1 = scan_repo_fingerprint_excluding(root, &cfg, &excluded_o);
+        assert_eq!(
+            fp_o1.core_epoch, fp_o0.core_epoch,
+            "-o log_file and -o cache_dir outputs must not change core_epoch"
+        );
+
+        // Also verify `pyproject.toml` `[tool.pytest.ini_options]` `log_file` and `cache_dir`.
+        let toml_dir = tempfile::tempdir().unwrap();
+        let troot = toml_dir.path();
+        fs::create_dir_all(troot.join("tests")).unwrap();
+        fs::write(
+            troot.join("tests/test_ok.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            troot.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\nlog_file = \"reports/toml.log\"\ncache_dir = \"toml_cache\"\n",
+        )
+        .unwrap();
+        let tcfg = PyrnConfig::load_from_dir(troot);
+        let texcluded = collect_configured_report_output_paths_with_env(
+            troot,
+            &tcfg,
+            None,
+            &[],
+            None,
+            None,
+            &[],
+            &[],
+        );
+        let tfp0 = scan_repo_fingerprint_excluding(troot, &tcfg, &texcluded);
+        fs::create_dir_all(troot.join("reports")).unwrap();
+        fs::create_dir_all(troot.join("toml_cache")).unwrap();
+        fs::write(troot.join("reports/toml.log"), "toml-log\n").unwrap();
+        fs::write(troot.join("toml_cache/nodeids"), "[]\n").unwrap();
+        let tfp1 = scan_repo_fingerprint_excluding(troot, &tcfg, &texcluded);
+        assert_eq!(
+            tfp1.core_epoch, tfp0.core_epoch,
+            "pyproject.toml log_file and cache_dir outputs must not change core_epoch"
+        );
+
+        // Editing an unrelated `.log` asset inside the repo MUST still invalidate core_epoch.
+        fs::write(root.join("data/app.log"), "unrelated=2\n").unwrap();
+        let fp3 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+        assert_ne!(
+            fp3.core_epoch, fp0.core_epoch,
+            "editing an unrelated in-repo .log file must still change core_epoch"
+        );
     }
 }
