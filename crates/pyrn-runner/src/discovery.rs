@@ -233,11 +233,13 @@ fn contains_imported_or_assigned_module_hook(content: &str) -> bool {
     {
         return false;
     }
+    let mut scope_tracker = ModuleScopeTracker::default();
     for (indent, stmt) in split_python_logical_lines(content) {
-        if indent != 0 {
+        let code = stmt.trim();
+        if code.is_empty() || !scope_tracker.step(indent, code) {
             continue;
         }
-        for part in split_top_level_semicolons(stmt.trim()) {
+        for part in module_level_simple_stmts(code) {
             if let Some((lhs, _)) = find_top_level_assign(part)
                 && is_module_hook_name(lhs)
             {
@@ -3301,6 +3303,7 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
 }
 
 fn find_top_level_colon(stmt: &str) -> Option<usize> {
+    let bytes = stmt.as_bytes();
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
     let mut escape = false;
@@ -3319,7 +3322,7 @@ fn find_top_level_colon(stmt: &str) -> Option<usize> {
             '"' | '\'' => quote = Some(ch),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 => return Some(idx),
+            ':' if depth == 0 && bytes.get(idx + 1) != Some(&b'=') => return Some(idx),
             _ => {}
         }
     }
@@ -3330,6 +3333,160 @@ fn extract_header_inline_suite(code: &str) -> Option<&str> {
     let colon_pos = find_top_level_colon(code)?;
     let suite = code[colon_pos + 1..].trim();
     (!suite.is_empty()).then_some(suite)
+}
+
+fn is_type_checking_guard(code: &str) -> bool {
+    let kw_len = if code.starts_with("elif ") || code.starts_with("elif(") {
+        4
+    } else if code.starts_with("if ") || code.starts_with("if(") {
+        2
+    } else {
+        return false;
+    };
+    let Some(colon_pos) = find_top_level_colon(code) else {
+        return false;
+    };
+    if colon_pos <= kw_len {
+        return false;
+    }
+    let cond = strip_balanced_outer_parens(code[kw_len..colon_pos].trim());
+    if cond == "TYPE_CHECKING" || cond == "typing.TYPE_CHECKING" {
+        return true;
+    }
+    if let Some(after_tc) = cond
+        .strip_prefix("TYPE_CHECKING")
+        .or_else(|| cond.strip_prefix("typing.TYPE_CHECKING"))
+    {
+        let after = after_tc.trim_start();
+        if after.starts_with("and ") || after.starts_with("and(") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_control_flow_header(code: &str) -> bool {
+    if find_top_level_colon(code).is_none() {
+        return false;
+    }
+    let has_hard_kw = |kw: &str| {
+        code.strip_prefix(kw)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| !is_py_ident_char(c)))
+    };
+    let has_soft_kw = |kw: &str| {
+        code.strip_prefix(kw)
+            .is_some_and(|rest| rest.starts_with([' ', '\t', '(', '[']))
+    };
+    has_hard_kw("if")
+        || has_hard_kw("elif")
+        || has_hard_kw("else")
+        || has_hard_kw("try")
+        || has_hard_kw("except")
+        || has_hard_kw("finally")
+        || has_hard_kw("with")
+        || has_hard_kw("for")
+        || has_hard_kw("while")
+        || has_soft_kw("match")
+        || has_soft_kw("case")
+}
+
+/// Tracks `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` blocks so static scanners skip
+/// typing-only statements while keeping runtime branches (`else:`, module-level `if`/`try`/etc.)
+/// active.
+#[derive(Default)]
+struct TypeCheckingTracker {
+    skip_stack: Vec<usize>,
+}
+
+impl TypeCheckingTracker {
+    /// Return `true` iff `(indent, code)` is inside a `TYPE_CHECKING` guard and should be skipped.
+    fn should_skip(&mut self, indent: usize, code: &str) -> bool {
+        while self
+            .skip_stack
+            .last()
+            .is_some_and(|&blk_indent| blk_indent >= indent)
+        {
+            self.skip_stack.pop();
+        }
+        if !self.skip_stack.is_empty() {
+            return true;
+        }
+        if is_type_checking_guard(code) {
+            if extract_header_inline_suite(code).is_none() {
+                self.skip_stack.push(indent);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Tracks Python module-scope statements across module-level control-flow blocks
+/// (`if`/`elif`/`else`/`try`/`except`/`finally`/`with`/`match`/`case`/`for`/`while`) while
+/// skipping statements nested inside `def`/`async def`/`class` bodies and `if TYPE_CHECKING:`
+/// blocks.
+#[derive(Default)]
+struct ModuleScopeTracker {
+    skip_stack: Vec<usize>,
+}
+
+impl ModuleScopeTracker {
+    fn step(&mut self, indent: usize, code: &str) -> bool {
+        while self
+            .skip_stack
+            .last()
+            .is_some_and(|&blk_indent| blk_indent >= indent)
+        {
+            self.skip_stack.pop();
+        }
+        if !self.skip_stack.is_empty() {
+            return false;
+        }
+        if is_type_checking_guard(code) {
+            if extract_header_inline_suite(code).is_none() {
+                self.skip_stack.push(indent);
+            }
+            return false;
+        }
+        if code.starts_with("def ") || code.starts_with("async def ") || code.starts_with("class ")
+        {
+            if extract_header_inline_suite(code).is_none() {
+                self.skip_stack.push(indent);
+            }
+            return true;
+        }
+        true
+    }
+}
+
+fn module_level_simple_stmts(code: &str) -> Vec<&str> {
+    if code.starts_with("def ")
+        || code.starts_with("async def ")
+        || code.starts_with("class ")
+        || code.starts_with('@')
+    {
+        return Vec::new();
+    }
+    let body = if is_control_flow_header(code) {
+        match extract_header_inline_suite(code) {
+            Some(suite) => suite,
+            None => return Vec::new(),
+        }
+    } else {
+        code
+    };
+    split_top_level_semicolons(body)
+}
+
+fn is_pytest_plugins_mutation(part: &str) -> bool {
+    let Some(rest) = part.strip_prefix("pytest_plugins") else {
+        return false;
+    };
+    let trimmed = rest.trim_start();
+    trimmed.starts_with("+=")
+        || trimmed.starts_with(".append(")
+        || trimmed.starts_with(".extend(")
+        || trimmed.starts_with(".insert(")
 }
 
 fn split_top_level_semicolons(suite: &str) -> Vec<&str> {
@@ -4981,9 +5138,10 @@ fn classify_parsed_fixture_scopes(content: &str) -> ParsedFileFixtureScopes {
     }
     let mut out = ParsedFileFixtureScopes::default();
     let mut bindings = FixtureDecoratorBindings::default();
-    for (_, stmt) in split_python_logical_lines(content) {
+    let mut tc_tracker = TypeCheckingTracker::default();
+    for (indent, stmt) in split_python_logical_lines(content) {
         let code = stmt.trim();
-        if code.is_empty() {
+        if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
         }
         if code.starts_with('@') {
@@ -5003,7 +5161,7 @@ fn classify_parsed_fixture_scopes(content: &str) -> ParsedFileFixtureScopes {
             }
             continue;
         }
-        for part in split_top_level_semicolons(code) {
+        for part in module_level_simple_stmts(code) {
             if !update_fixture_bindings_from_stmt(part, &mut bindings) {
                 inspect_non_decorator_fixture_calls(part, &bindings, &mut out);
             }
@@ -5085,10 +5243,11 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
     let mut unmatched_scopes = ParsedFileFixtureScopes::default();
     let mut non_decorator_scopes = ParsedFileFixtureScopes::default();
     let mut bindings = FixtureDecoratorBindings::default();
+    let mut tc_tracker = TypeCheckingTracker::default();
 
     for (indent, stmt) in split_python_logical_lines(content) {
         let code = stmt.trim();
-        if code.is_empty() {
+        if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
         }
         if active_fixture_def.is_some_and(|(def_indent, _)| indent <= def_indent) {
@@ -5175,24 +5334,24 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         if let Some(prev) = pending_fixture.take() {
             record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
         }
-        for part in split_top_level_semicolons(code) {
-            if part.contains("getfixturevalue(") {
-                let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(part);
-                if let Some((_, def_idx)) = active_fixture_def {
-                    if let Some(def) = defs.get_mut(def_idx) {
-                        for name in gv_names {
-                            if !def.params.contains(&name) {
-                                def.params.push(name);
-                            }
-                        }
-                        if gv_dynamic {
-                            def.is_module_scope = true;
+        if code.contains("getfixturevalue(") {
+            let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(code);
+            if let Some((_, def_idx)) = active_fixture_def {
+                if let Some(def) = defs.get_mut(def_idx) {
+                    for name in gv_names {
+                        if !def.params.contains(&name) {
+                            def.params.push(name);
                         }
                     }
-                } else if gv_dynamic {
-                    unmatched_scopes.has_module_or_dynamic = true;
+                    if gv_dynamic {
+                        def.is_module_scope = true;
+                    }
                 }
+            } else if gv_dynamic {
+                unmatched_scopes.has_module_or_dynamic = true;
             }
+        }
+        for part in module_level_simple_stmts(code) {
             if !update_fixture_bindings_from_stmt(part, &mut bindings) {
                 inspect_non_decorator_fixture_calls(part, &bindings, &mut non_decorator_scopes);
             }
@@ -5695,118 +5854,131 @@ fn parse_module_fixtures_recursive(
     }
 
     let logical_lines = split_python_logical_lines(&content);
+    let mut scope_tracker = ModuleScopeTracker::default();
     for (indent, stmt) in logical_lines {
-        if indent != 0 {
+        let code = stmt.trim();
+        if code.is_empty() || !scope_tracker.step(indent, code) {
             continue;
         }
-        if let Some((lhs, _)) = find_top_level_assign(&stmt)
-            && lhs == "pytest_plugins"
-        {
-            if let Some(plugins) = parse_pytest_plugins_stmt(&stmt) {
-                for plug in plugins {
-                    if matches!(plug.as_str(), "pytester" | "_pytest.pytester") {
-                        continue;
-                    }
-                    if let Some(target) =
-                        resolve_module_file_in_repo(root_canon, file_path, 0, &plug, pythonpath)
-                    {
-                        let sub = parse_module_fixtures_recursive(
-                            root_canon,
-                            &target,
-                            pythonpath,
-                            active_stack,
-                            memo,
-                            depth + 1,
-                        );
-                        summary.dynamic_module_scope |= sub.dynamic_module_scope;
-                        summary.dynamic_package_scope |= sub.dynamic_package_scope;
-                        summary.dynamic_class_scope |= sub.dynamic_class_scope;
-                        summary.has_unresolved_wildcard_or_plugin |=
-                            sub.has_unresolved_wildcard_or_plugin;
-                        summary
-                            .unresolved_imported_names
-                            .extend(sub.unresolved_imported_names);
-                        summary.defs.extend(sub.defs);
-                    } else {
-                        // An unresolvable external `pytest_plugins` module may register
-                        // `autouse=True` module/package-scoped fixtures that affect even
-                        // parameterless tests; fail closed like unresolved `-p <plugin>`.
-                        summary.has_unresolved_wildcard_or_plugin = true;
-                        summary.dynamic_module_scope = true;
-                    }
-                }
-            } else {
+        for part in module_level_simple_stmts(code) {
+            if is_pytest_plugins_mutation(part) {
                 summary.has_unresolved_wildcard_or_plugin = true;
                 summary.dynamic_module_scope = true;
+                continue;
             }
-            continue;
-        }
-
-        if let Some((dots, mod_name, items)) = parse_from_import_stmt(&stmt) {
-            if dots == 0 {
-                let top_pkg = mod_name.split('.').next().unwrap_or("");
-                if is_known_non_fixture_module_root(top_pkg) {
-                    continue;
-                }
-            }
-            if let Some(target) =
-                resolve_module_file_in_repo(root_canon, file_path, dots, &mod_name, pythonpath)
+            if let Some((lhs, _)) = find_top_level_assign(part)
+                && lhs == "pytest_plugins"
             {
-                let sub = parse_module_fixtures_recursive(
-                    root_canon,
-                    &target,
-                    pythonpath,
-                    active_stack,
-                    memo,
-                    depth + 1,
-                );
-                match items {
-                    ParsedFromImportItems::Wildcard => {
-                        summary.dynamic_module_scope |= sub.dynamic_module_scope;
-                        summary.dynamic_package_scope |= sub.dynamic_package_scope;
-                        summary.dynamic_class_scope |= sub.dynamic_class_scope;
-                        summary.has_unresolved_wildcard_or_plugin |=
-                            sub.has_unresolved_wildcard_or_plugin;
-                        summary
-                            .unresolved_imported_names
-                            .extend(sub.unresolved_imported_names);
-                        summary.defs.extend(sub.defs);
-                    }
-                    ParsedFromImportItems::Named(pairs) => {
-                        for (orig, alias) in pairs {
-                            if import_named_fixture_binding(&orig, &alias, &sub, &mut summary.defs)
-                            {
-                                continue;
-                            }
-                            if sub.unresolved_imported_names.contains(&orig)
-                                || sub.has_unresolved_wildcard_or_plugin
-                                || sub.dynamic_module_scope
-                                || sub.dynamic_package_scope
-                                || sub.dynamic_class_scope
-                            {
-                                summary.unresolved_imported_names.insert(alias);
-                                summary.dynamic_module_scope = true;
-                            }
+                if let Some(plugins) = parse_pytest_plugins_stmt(part) {
+                    for plug in plugins {
+                        if matches!(plug.as_str(), "pytester" | "_pytest.pytester") {
+                            continue;
                         }
-                    }
-                }
-            } else {
-                match items {
-                    ParsedFromImportItems::Wildcard => {
-                        // An unresolvable wildcard import into a `conftest.py` or plugin module
-                        // may introduce `autouse=True` module/package-scoped fixtures.
-                        summary.has_unresolved_wildcard_or_plugin = true;
-                        summary.dynamic_module_scope = true;
-                    }
-                    ParsedFromImportItems::Named(pairs) => {
-                        // An unresolvable external `from <pkg> import <sym>` into `conftest.py` or
-                        // a plugin module may bind an `autouse=True` module/package-scoped fixture
-                        // into module globals (activating even for parameterless tests).
-                        if !pairs.is_empty() {
+                        if let Some(target) =
+                            resolve_module_file_in_repo(root_canon, file_path, 0, &plug, pythonpath)
+                        {
+                            let sub = parse_module_fixtures_recursive(
+                                root_canon,
+                                &target,
+                                pythonpath,
+                                active_stack,
+                                memo,
+                                depth + 1,
+                            );
+                            summary.dynamic_module_scope |= sub.dynamic_module_scope;
+                            summary.dynamic_package_scope |= sub.dynamic_package_scope;
+                            summary.dynamic_class_scope |= sub.dynamic_class_scope;
+                            summary.has_unresolved_wildcard_or_plugin |=
+                                sub.has_unresolved_wildcard_or_plugin;
+                            summary
+                                .unresolved_imported_names
+                                .extend(sub.unresolved_imported_names);
+                            summary.defs.extend(sub.defs);
+                        } else {
+                            // An unresolvable external `pytest_plugins` module may register
+                            // `autouse=True` module/package-scoped fixtures that affect even
+                            // parameterless tests; fail closed like unresolved `-p <plugin>`.
+                            summary.has_unresolved_wildcard_or_plugin = true;
                             summary.dynamic_module_scope = true;
                         }
-                        for (_, alias) in pairs {
-                            summary.unresolved_imported_names.insert(alias);
+                    }
+                } else {
+                    summary.has_unresolved_wildcard_or_plugin = true;
+                    summary.dynamic_module_scope = true;
+                }
+                continue;
+            }
+
+            if let Some((dots, mod_name, items)) = parse_from_import_stmt(part) {
+                if dots == 0 {
+                    let top_pkg = mod_name.split('.').next().unwrap_or("");
+                    if is_known_non_fixture_module_root(top_pkg) {
+                        continue;
+                    }
+                }
+                if let Some(target) =
+                    resolve_module_file_in_repo(root_canon, file_path, dots, &mod_name, pythonpath)
+                {
+                    let sub = parse_module_fixtures_recursive(
+                        root_canon,
+                        &target,
+                        pythonpath,
+                        active_stack,
+                        memo,
+                        depth + 1,
+                    );
+                    match items {
+                        ParsedFromImportItems::Wildcard => {
+                            summary.dynamic_module_scope |= sub.dynamic_module_scope;
+                            summary.dynamic_package_scope |= sub.dynamic_package_scope;
+                            summary.dynamic_class_scope |= sub.dynamic_class_scope;
+                            summary.has_unresolved_wildcard_or_plugin |=
+                                sub.has_unresolved_wildcard_or_plugin;
+                            summary
+                                .unresolved_imported_names
+                                .extend(sub.unresolved_imported_names);
+                            summary.defs.extend(sub.defs);
+                        }
+                        ParsedFromImportItems::Named(pairs) => {
+                            for (orig, alias) in pairs {
+                                if import_named_fixture_binding(
+                                    &orig,
+                                    &alias,
+                                    &sub,
+                                    &mut summary.defs,
+                                ) {
+                                    continue;
+                                }
+                                if sub.unresolved_imported_names.contains(&orig)
+                                    || sub.has_unresolved_wildcard_or_plugin
+                                    || sub.dynamic_module_scope
+                                    || sub.dynamic_package_scope
+                                    || sub.dynamic_class_scope
+                                {
+                                    summary.unresolved_imported_names.insert(alias);
+                                    summary.dynamic_module_scope = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match items {
+                        ParsedFromImportItems::Wildcard => {
+                            // An unresolvable wildcard import into a `conftest.py` or plugin module
+                            // may introduce `autouse=True` module/package-scoped fixtures.
+                            summary.has_unresolved_wildcard_or_plugin = true;
+                            summary.dynamic_module_scope = true;
+                        }
+                        ParsedFromImportItems::Named(pairs) => {
+                            // An unresolvable external `from <pkg> import <sym>` into `conftest.py` or
+                            // a plugin module may bind an `autouse=True` module/package-scoped fixture
+                            // into module globals (activating even for parameterless tests).
+                            if !pairs.is_empty() {
+                                summary.dynamic_module_scope = true;
+                            }
+                            for (_, alias) in pairs {
+                                summary.unresolved_imported_names.insert(alias);
+                            }
                         }
                     }
                 }
@@ -6099,12 +6271,15 @@ fn extract_test_requested_fixtures(
     let mut pending_is_fixture = false;
     let mut pending_indent: Option<usize> = None;
     let mut fixture_bindings = FixtureDecoratorBindings::default();
+    let mut tc_tracker = TypeCheckingTracker::default();
+    let mut scope_tracker = ModuleScopeTracker::default();
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
-        if code.is_empty() {
+        if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
         }
+        let is_module_scope = scope_tracker.step(indent, code);
 
         if code.contains("usefixtures(") {
             let (names, dyn_use) = extract_usefixtures_targets(code);
@@ -6142,21 +6317,25 @@ fn extract_test_requested_fixtures(
             continue;
         }
 
-        if indent == 0 {
-            let _ = update_fixture_bindings_from_stmt(code, &mut fixture_bindings);
-        }
-
-        if indent == 0
-            && let Some((lhs, rhs)) = find_top_level_assign(code)
-            && lhs == "pytestmark"
-        {
-            if rhs.contains("parametrize(") {
-                module_param_names.extend(extract_parametrize_calls_direct_argnames(rhs));
+        if is_module_scope {
+            let mut handled_pytestmark = false;
+            for part in module_level_simple_stmts(code) {
+                let _ = update_fixture_bindings_from_stmt(part, &mut fixture_bindings);
+                if let Some((lhs, rhs)) = find_top_level_assign(part)
+                    && lhs == "pytestmark"
+                {
+                    if rhs.contains("parametrize(") {
+                        module_param_names.extend(extract_parametrize_calls_direct_argnames(rhs));
+                    }
+                    handled_pytestmark = true;
+                }
             }
-            pending_param_names.clear();
-            pending_is_fixture = false;
-            pending_indent = None;
-            continue;
+            if handled_pytestmark {
+                pending_param_names.clear();
+                pending_is_fixture = false;
+                pending_indent = None;
+                continue;
+            }
         }
 
         if code.starts_with("class ") {
@@ -6252,96 +6431,109 @@ fn resolve_test_file_direct_fixture_imports(
     let mut active_stack = HashSet::new();
     let mut memo = HashMap::new();
     let logical_lines = split_python_logical_lines(content);
+    let mut scope_tracker = ModuleScopeTracker::default();
     for (indent, stmt) in logical_lines {
-        if indent != 0 {
+        let code = stmt.trim();
+        if code.is_empty() || !scope_tracker.step(indent, code) {
             continue;
         }
-        if let Some((lhs, _)) = find_top_level_assign(&stmt) {
-            if lhs == "pytest_plugins" {
-                // Any `pytest_plugins = ...` assignment in a test file loads plugins dynamically
-                // at module import/collection time; fail closed conservatively.
+        for part in module_level_simple_stmts(code) {
+            if is_pytest_plugins_mutation(part) {
                 summary.dynamic_module_scope = true;
                 summary.has_unresolved_wildcard_or_plugin = true;
                 continue;
             }
-            if is_module_hook_name(lhs) {
-                summary.dynamic_module_scope = true;
-                summary.dynamic_package_scope = true;
-                continue;
-            }
-        }
-        if let Some((dots, mod_name, items)) = parse_from_import_stmt(&stmt) {
-            if let ParsedFromImportItems::Named(ref pairs) = items
-                && pairs.iter().any(|(_, alias)| is_module_hook_name(alias))
-            {
-                summary.dynamic_module_scope = true;
-                summary.dynamic_package_scope = true;
-            }
-            if dots == 0 {
-                let top_pkg = mod_name.split('.').next().unwrap_or("");
-                if is_known_non_fixture_module_root(top_pkg) {
+            if let Some((lhs, _)) = find_top_level_assign(part) {
+                if lhs == "pytest_plugins" {
+                    // Any `pytest_plugins = ...` assignment in a test file loads plugins dynamically
+                    // at module import/collection time; fail closed conservatively.
+                    summary.dynamic_module_scope = true;
+                    summary.has_unresolved_wildcard_or_plugin = true;
+                    continue;
+                }
+                if is_module_hook_name(lhs) {
+                    summary.dynamic_module_scope = true;
+                    summary.dynamic_package_scope = true;
                     continue;
                 }
             }
-            if let Some(target) =
-                resolve_module_file_in_repo(root_canon, abs_path, dots, &mod_name, pythonpath)
-            {
-                let sub = parse_module_fixtures_recursive(
-                    root_canon,
-                    &target,
-                    pythonpath,
-                    &mut active_stack,
-                    &mut memo,
-                    0,
-                );
-                match items {
-                    ParsedFromImportItems::Wildcard => {
-                        summary.dynamic_module_scope |= sub.dynamic_module_scope;
-                        summary.dynamic_package_scope |= sub.dynamic_package_scope;
-                        summary.dynamic_class_scope |= sub.dynamic_class_scope;
-                        summary.has_unresolved_wildcard_or_plugin |=
-                            sub.has_unresolved_wildcard_or_plugin;
-                        summary
-                            .unresolved_imported_names
-                            .extend(sub.unresolved_imported_names);
-                        summary.defs.extend(sub.defs);
-                    }
-                    ParsedFromImportItems::Named(pairs) => {
-                        for (orig, alias) in pairs {
-                            if import_named_fixture_binding(&orig, &alias, &sub, &mut summary.defs)
-                            {
-                                continue;
-                            }
-                            if sub.unresolved_imported_names.contains(&orig)
-                                || sub.has_unresolved_wildcard_or_plugin
-                                || sub.dynamic_module_scope
-                                || sub.dynamic_package_scope
-                                || sub.dynamic_class_scope
-                            {
-                                summary.unresolved_imported_names.insert(alias);
-                                summary.dynamic_module_scope = true;
-                            }
-                        }
+            if let Some((dots, mod_name, items)) = parse_from_import_stmt(part) {
+                if let ParsedFromImportItems::Named(ref pairs) = items
+                    && pairs.iter().any(|(_, alias)| is_module_hook_name(alias))
+                {
+                    summary.dynamic_module_scope = true;
+                    summary.dynamic_package_scope = true;
+                }
+                if dots == 0 {
+                    let top_pkg = mod_name.split('.').next().unwrap_or("");
+                    if is_known_non_fixture_module_root(top_pkg) {
+                        continue;
                     }
                 }
-            } else {
-                match items {
-                    ParsedFromImportItems::Wildcard => {
-                        // An unresolvable wildcard import directly in a test file may pull in
-                        // `autouse=True` module-scoped fixtures or module hooks (`setup_module`),
-                        // affecting even parameterless tests; fail closed.
-                        summary.has_unresolved_wildcard_or_plugin = true;
-                        summary.dynamic_module_scope = true;
+                if let Some(target) =
+                    resolve_module_file_in_repo(root_canon, abs_path, dots, &mod_name, pythonpath)
+                {
+                    let sub = parse_module_fixtures_recursive(
+                        root_canon,
+                        &target,
+                        pythonpath,
+                        &mut active_stack,
+                        &mut memo,
+                        0,
+                    );
+                    match items {
+                        ParsedFromImportItems::Wildcard => {
+                            summary.dynamic_module_scope |= sub.dynamic_module_scope;
+                            summary.dynamic_package_scope |= sub.dynamic_package_scope;
+                            summary.dynamic_class_scope |= sub.dynamic_class_scope;
+                            summary.has_unresolved_wildcard_or_plugin |=
+                                sub.has_unresolved_wildcard_or_plugin;
+                            summary
+                                .unresolved_imported_names
+                                .extend(sub.unresolved_imported_names);
+                            summary.defs.extend(sub.defs);
+                        }
+                        ParsedFromImportItems::Named(pairs) => {
+                            for (orig, alias) in pairs {
+                                if import_named_fixture_binding(
+                                    &orig,
+                                    &alias,
+                                    &sub,
+                                    &mut summary.defs,
+                                ) {
+                                    continue;
+                                }
+                                if sub.unresolved_imported_names.contains(&orig)
+                                    || sub.has_unresolved_wildcard_or_plugin
+                                    || sub.dynamic_module_scope
+                                    || sub.dynamic_package_scope
+                                    || sub.dynamic_class_scope
+                                {
+                                    summary.unresolved_imported_names.insert(alias);
+                                    summary.dynamic_module_scope = true;
+                                }
+                            }
+                        }
                     }
-                    ParsedFromImportItems::Named(pairs) => {
-                        // An unresolvable external `from <pkg> import <sym>` directly in a test
-                        // file may bind an `autouse=True` module-scoped fixture into module
-                        // globals (activating even for parameterless tests); fail closed.
-                        if !pairs.is_empty() {
+                } else {
+                    match items {
+                        ParsedFromImportItems::Wildcard => {
+                            // An unresolvable wildcard import directly in a test file may pull in
+                            // `autouse=True` module-scoped fixtures or module hooks (`setup_module`),
+                            // affecting even parameterless tests; fail closed.
+                            summary.has_unresolved_wildcard_or_plugin = true;
                             summary.dynamic_module_scope = true;
                         }
-                        for (_, alias) in pairs {
-                            summary.unresolved_imported_names.insert(alias);
+                        ParsedFromImportItems::Named(pairs) => {
+                            // An unresolvable external `from <pkg> import <sym>` directly in a test
+                            // file may bind an `autouse=True` module-scoped fixture into module
+                            // globals (activating even for parameterless tests); fail closed.
+                            if !pairs.is_empty() {
+                                summary.dynamic_module_scope = true;
+                            }
+                            for (_, alias) in pairs {
+                                summary.unresolved_imported_names.insert(alias);
+                            }
                         }
                     }
                 }
@@ -6636,6 +6828,8 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
     let mut class_stack: Vec<(usize, ParsedClassDef)> = Vec::new();
     let mut pending_class_decorators: Vec<(usize, String)> = Vec::new();
     let mut fixture_bindings = FixtureDecoratorBindings::default();
+    let mut tc_tracker = TypeCheckingTracker::default();
+    let mut fn_skip_stack: Vec<usize> = Vec::new();
 
     let flush_finished = |cur_indent: usize,
                           stack: &mut Vec<(usize, ParsedClassDef)>,
@@ -6661,7 +6855,16 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
-        if code.is_empty() {
+        if code.is_empty() || tc_tracker.should_skip(indent, code) {
+            continue;
+        }
+        while fn_skip_stack
+            .last()
+            .is_some_and(|&fn_indent| fn_indent >= indent)
+        {
+            fn_skip_stack.pop();
+        }
+        if !fn_skip_stack.is_empty() {
             continue;
         }
         flush_finished(indent, &mut class_stack, &mut parsed.classes);
@@ -6683,29 +6886,35 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
             continue;
         }
 
-        if indent == 0 {
-            let _ = update_fixture_bindings_from_stmt(code, &mut fixture_bindings);
-            if let Some((dots, mod_name, items)) = parse_from_import_stmt(code) {
-                pending_class_decorators.clear();
-                match items {
-                    ParsedFromImportItems::Wildcard => {
-                        parsed.wildcard_imports.push((dots, mod_name));
-                    }
-                    ParsedFromImportItems::Named(pairs) => {
-                        for (orig, alias) in pairs {
-                            parsed
-                                .from_imports
-                                .insert(alias, (dots, mod_name.clone(), orig));
+        if class_stack.is_empty() {
+            let mut saw_import = false;
+            for part in module_level_simple_stmts(code) {
+                let _ = update_fixture_bindings_from_stmt(part, &mut fixture_bindings);
+                if let Some((dots, mod_name, items)) = parse_from_import_stmt(part) {
+                    saw_import = true;
+                    match items {
+                        ParsedFromImportItems::Wildcard => {
+                            parsed.wildcard_imports.push((dots, mod_name));
+                        }
+                        ParsedFromImportItems::Named(pairs) => {
+                            for (orig, alias) in pairs {
+                                parsed
+                                    .from_imports
+                                    .insert(alias, (dots, mod_name.clone(), orig));
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
+                if part.starts_with("import ") {
+                    saw_import = true;
+                    for (alias, mod_name) in parse_import_stmt_aliases(part) {
+                        parsed.module_imports.insert(alias, mod_name);
+                    }
+                }
             }
-            if code.starts_with("import ") {
+            if saw_import {
                 pending_class_decorators.clear();
-                for (alias, mod_name) in parse_import_stmt_aliases(code) {
-                    parsed.module_imports.insert(alias, mod_name);
-                }
                 continue;
             }
         }
@@ -6742,11 +6951,11 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
 
         pending_class_decorators.clear();
 
-        if let Some((_, active_cls)) = class_stack.last_mut() {
-            if let Some(rest) = code
-                .strip_prefix("def ")
-                .or_else(|| code.strip_prefix("async def "))
-            {
+        if let Some(rest) = code
+            .strip_prefix("def ")
+            .or_else(|| code.strip_prefix("async def "))
+        {
+            if let Some((_, active_cls)) = class_stack.last_mut() {
                 let mname = rest
                     .trim_start()
                     .split(|c: char| !is_py_ident_char(c))
@@ -6763,10 +6972,13 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
                 {
                     active_cls.has_test_method = true;
                 }
-            } else {
-                for part in split_top_level_semicolons(code) {
-                    inspect_class_body_simple_stmt(part, active_cls);
-                }
+            }
+            if extract_header_inline_suite(code).is_none() {
+                fn_skip_stack.push(indent);
+            }
+        } else if let Some((_, active_cls)) = class_stack.last_mut() {
+            for part in module_level_simple_stmts(code) {
+                inspect_class_body_simple_stmt(part, active_cls);
             }
         }
     }
@@ -10252,5 +10464,328 @@ mod tests {
         )
         .unwrap();
         assert!(f_egg[0].has_module_fixture);
+    }
+
+    #[test]
+    fn pr93_module_level_control_flow_blocks_and_type_checking_guard() {
+        use crate::scheduler::{AffinityWorkQueue, TimingHistory};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = PyrnConfig::default();
+
+        let paramless_32: String = (0..32)
+            .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+            .collect();
+
+        // 1. `conftest.py` with `try: from ext_guard import guard`.
+        fs::create_dir_all(root.join("cf_try")).unwrap();
+        fs::write(
+            root.join("cf_try/conftest.py"),
+            "try:\n    from ext_guard_pkg import guard\nexcept ImportError:\n    pass\n",
+        )
+        .unwrap();
+        fs::write(root.join("cf_try/test_a.py"), &paramless_32).unwrap();
+
+        // 2. `conftest.py` with `if True: @pytest.fixture(scope="module", autouse=True)`.
+        fs::create_dir_all(root.join("cf_if_fixture")).unwrap();
+        fs::write(
+            root.join("cf_if_fixture/conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "if True:\n",
+                "    @pytest.fixture(scope='module', autouse=True)\n",
+                "    def _cond_guard():\n",
+                "        yield\n",
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("cf_if_fixture/test_a.py"), &paramless_32).unwrap();
+
+        // 3. `conftest.py` with inline `if True: from ext_guard_pkg import guard`.
+        fs::create_dir_all(root.join("cf_inline_if")).unwrap();
+        fs::write(
+            root.join("cf_inline_if/conftest.py"),
+            "if True: from ext_guard_pkg import guard\n",
+        )
+        .unwrap();
+        fs::write(root.join("cf_inline_if/test_a.py"), &paramless_32).unwrap();
+
+        // 4. `conftest.py` with conditional `pytest_plugins` assignment and `.append(...)`.
+        fs::create_dir_all(root.join("cf_if_plugins")).unwrap();
+        fs::write(
+            root.join("cf_if_plugins/conftest.py"),
+            "if True:\n    pytest_plugins = ['ext_plugin_pkg']\n",
+        )
+        .unwrap();
+        fs::write(root.join("cf_if_plugins/test_a.py"), &paramless_32).unwrap();
+
+        fs::create_dir_all(root.join("cf_append_plugins")).unwrap();
+        fs::write(
+            root.join("cf_append_plugins/conftest.py"),
+            "pytest_plugins = []\nif True:\n    pytest_plugins.append('ext_plugin_pkg')\n",
+        )
+        .unwrap();
+        fs::write(root.join("cf_append_plugins/test_a.py"), &paramless_32).unwrap();
+
+        // 5. Test file with `try: from ext_guard_pkg import guard`.
+        fs::create_dir_all(root.join("file_try")).unwrap();
+        fs::write(
+            root.join("file_try/test_a.py"),
+            format!(
+                "try:\n    from ext_guard_pkg import guard\nexcept ImportError:\n    pass\n\n{paramless_32}"
+            ),
+        )
+        .unwrap();
+
+        // 6. Test file with `if True: setup_module = make_hook()`.
+        fs::create_dir_all(root.join("file_if_hook")).unwrap();
+        fs::write(
+            root.join("file_if_hook/test_a.py"),
+            format!("def _h(m): pass\nif True:\n    setup_module = _h\n\n{paramless_32}"),
+        )
+        .unwrap();
+
+        // 7. Test file with `match`/`case` import at module scope.
+        fs::create_dir_all(root.join("file_match")).unwrap();
+        fs::write(
+            root.join("file_match/test_a.py"),
+            format!(
+                "import sys\nmatch sys.platform:\n    case _:\n        from ext_guard_pkg import guard\n\n{paramless_32}"
+            ),
+        )
+        .unwrap();
+
+        // 8. Test file with `if TYPE_CHECKING:` followed by runtime `else:` import -> pinned.
+        fs::create_dir_all(root.join("file_tc_else")).unwrap();
+        fs::write(
+            root.join("file_tc_else/test_a.py"),
+            format!(
+                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from typing_only_pkg import Foo\nelse:\n    from ext_guard_pkg import guard\n\n{paramless_32}"
+            ),
+        )
+        .unwrap();
+
+        // 9. `conftest.py` + test file with `if TYPE_CHECKING:` only -> stays shardable!
+        fs::create_dir_all(root.join("tc_only")).unwrap();
+        fs::write(
+            root.join("tc_only/conftest.py"),
+            concat!(
+                "from typing import TYPE_CHECKING\n",
+                "import typing\n",
+                "if TYPE_CHECKING:\n",
+                "    from nonexistent_typing_pkg import SomeType\n",
+                "if typing.TYPE_CHECKING: from nonexistent_typing_pkg import OtherType\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tc_only/test_a.py"),
+            concat!(
+                "from typing import TYPE_CHECKING\n",
+                "if TYPE_CHECKING:\n",
+                "    from nonexistent_typing_pkg import SomeType\n\n",
+                "def _helper():\n",
+                "    from lazy_non_fixture_pkg import helper_fn\n",
+                "    return helper_fn\n\n",
+            )
+            .to_owned()
+                + &paramless_32,
+        )
+        .unwrap();
+
+        // 10. Test file with conditional base-class import `if True: from base_mod import StatefulBase`.
+        fs::create_dir_all(root.join("cls_if_base")).unwrap();
+        fs::write(
+            root.join("cls_if_base/base_mod.py"),
+            "class StatefulBase:\n    @classmethod\n    def setup_class(cls):\n        pass\n",
+        )
+        .unwrap();
+        let mut cls_test = String::from(
+            "if True:\n    from base_mod import StatefulBase\n\nclass TestChild(StatefulBase):\n",
+        );
+        for i in 0..32 {
+            cls_test.push_str(&format!(
+                "    def test_m_{i:02}(self):\n        assert {i} >= 0\n"
+            ));
+        }
+        fs::write(root.join("cls_if_base/test_a.py"), cls_test).unwrap();
+
+        for pinned_target in [
+            "cf_try/test_a.py",
+            "cf_if_fixture/test_a.py",
+            "cf_inline_if/test_a.py",
+            "cf_if_plugins/test_a.py",
+            "cf_append_plugins/test_a.py",
+            "file_try/test_a.py",
+            "file_if_hook/test_a.py",
+            "file_match/test_a.py",
+            "file_tc_else/test_a.py",
+        ] {
+            let (files, _) = discover_test_files_with_options_and_env(
+                root,
+                &[pinned_target.to_owned()],
+                None,
+                &cfg,
+                &DiscoveryOptions::default(),
+                &DiscoveryEnv::default(),
+            )
+            .unwrap();
+            assert_eq!(files.len(), 1, "{pinned_target}");
+            assert!(
+                files[0].has_module_fixture,
+                "{pinned_target} must be pinned when module-level control-flow block binds fixture/plugin/hook"
+            );
+            let (_q, units, _) =
+                AffinityWorkQueue::build(&files, &TimingHistory::default(), 16, true, None, None);
+            assert_eq!(units, 1, "{pinned_target} must schedule 1 unsharded unit");
+        }
+
+        // `tc_only/test_a.py` must remain cold-shardable!
+        let (f_tc, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tc_only/test_a.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(f_tc.len(), 1);
+        assert!(
+            !f_tc[0].has_module_fixture,
+            "TYPE_CHECKING-only and function-local imports must not pin sharding"
+        );
+        let (_q, u_tc, _) =
+            AffinityWorkQueue::build(&f_tc, &TimingHistory::default(), 16, true, None, None);
+        assert!(u_tc >= 4, "tc_only must shard (>= 4 units), got {u_tc}");
+
+        // `cls_if_base/test_a.py` must detect StatefulBase imported inside `if True:`.
+        let (f_cls, _) = discover_test_files_with_options_and_env(
+            root,
+            &["cls_if_base/test_a.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                pythonpath: Some(&root.join("cls_if_base").to_string_lossy()),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(f_cls.len(), 1);
+        assert!(
+            has_stateful_class(&f_cls[0].abs_path),
+            "class inheriting from base imported inside `if True:` must flag stateful class"
+        );
+        let (_q, u_cls, _) =
+            AffinityWorkQueue::build(&f_cls, &TimingHistory::default(), 16, true, None, None);
+        assert_eq!(u_cls, 1, "cls_if_base must schedule 1 unsharded unit");
+    }
+
+    #[test]
+    fn pr93_env_map_path_resolves_venv_pytest11_plugins() {
+        use crate::scheduler::{AffinityWorkQueue, TimingHistory};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = PyrnConfig::default();
+
+        // Build a synthetic venv NOT on parent PATH with a `[pytest11]` autouse module fixture.
+        let venv = tempfile::tempdir().unwrap();
+        let bin_dir = if cfg!(windows) {
+            venv.path().join("Scripts")
+        } else {
+            venv.path().join("bin")
+        };
+        let site_dir = if cfg!(windows) {
+            venv.path().join("Lib/site-packages")
+        } else {
+            venv.path().join("lib/python3.12/site-packages")
+        };
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(site_dir.join("path_guard-0.1.0.dist-info")).unwrap();
+        fs::write(
+            venv.path().join("pyvenv.cfg"),
+            "include-system-site-packages = false\nversion = 3.12.0\n",
+        )
+        .unwrap();
+        let fake_py = if cfg!(windows) {
+            bin_dir.join("pyrn_fake_venv_py.exe")
+        } else {
+            bin_dir.join("pyrn_fake_venv_py")
+        };
+        fs::write(&fake_py, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_py).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_py, perms).unwrap();
+        }
+        fs::write(
+            site_dir.join("path_guard-0.1.0.dist-info/entry_points.txt"),
+            "[pytest11]\npath_guard = path_guard_mod\n",
+        )
+        .unwrap();
+        fs::write(
+            site_dir.join("path_guard_mod.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def _path_guard():\n",
+                "    yield\n",
+            ),
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let paramless_32: String = (0..32)
+            .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+            .collect();
+        fs::write(root.join("tests/test_paramless.py"), paramless_32).unwrap();
+
+        // Without `env_map`, bare `pyrn_fake_venv_py` is not on parent PATH -> stays shardable.
+        let (f_without, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                python_exe: Some("pyrn_fake_venv_py"),
+                env_map: None,
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(!f_without[0].has_module_fixture);
+        let (_q, u_without, _) =
+            AffinityWorkQueue::build(&f_without, &TimingHistory::default(), 16, true, None, None);
+        assert!(u_without >= 4);
+
+        // With `env_map` carrying overridden `PATH` -> resolves synthetic venv and pins to 1 unit!
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_owned(), bin_dir.to_string_lossy().into_owned());
+        let (f_with, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                python_exe: Some("pyrn_fake_venv_py"),
+                env_map: Some(&env_map),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            f_with[0].has_module_fixture,
+            "env_map PATH must resolve venv site-packages [pytest11] autouse module fixture"
+        );
+        let (_q, u_with, _) =
+            AffinityWorkQueue::build(&f_with, &TimingHistory::default(), 16, true, None, None);
+        assert_eq!(u_with, 1);
     }
 }

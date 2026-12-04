@@ -5670,3 +5670,325 @@ async fn pr93_pytest11_autoload_entry_points_guard_cold_sharding() {
     assert_eq!(r_benign.exit_code, 0, "{r_benign:?}");
     assert_eq!(r_benign.passed, 32);
 }
+
+#[tokio::test]
+async fn pr93_control_flow_module_imports_and_type_checking_e2e() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let ext_site = tempfile::tempdir().expect("ext_site");
+    let root = dir.path();
+
+    // External site-packages module exporting an `autouse=True, scope="module"` fixture that
+    // fails immediately if module setup runs more than once across workers.
+    let cf_log = root.join("cf_try_setup.log");
+    let file_log = root.join("file_try_setup.log");
+    let hook_log = root.join("file_hook_setup.log");
+    let cf_log_lit = cf_log.to_string_lossy().replace('\\', "\\\\");
+    let file_log_lit = file_log.to_string_lossy().replace('\\', "\\\\");
+    let hook_log_lit = hook_log.to_string_lossy().replace('\\', "\\\\");
+
+    fs::write(
+        ext_site.path().join("ext_cf_guard.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{cf_log_lit}'\n\n\
+             @pytest.fixture(scope='module', autouse=True)\n\
+             def _ext_cf_guard():\n\
+             \x20   fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20   os.write(fd, b'once\\n')\n\
+             \x20   os.close(fd)\n\
+             \x20   yield\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ext_site.path().join("ext_file_guard.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{file_log_lit}'\n\n\
+             @pytest.fixture(scope='module', autouse=True)\n\
+             def _ext_file_guard():\n\
+             \x20   fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20   os.write(fd, b'once\\n')\n\
+             \x20   os.close(fd)\n\
+             \x20   yield\n"
+        ),
+    )
+    .unwrap();
+
+    let paramless_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+
+    // 1. `conftest.py` with `try: from ext_cf_guard import _ext_cf_guard`.
+    fs::create_dir_all(root.join("tests/cf_try")).unwrap();
+    fs::write(
+        root.join("tests/cf_try/conftest.py"),
+        "try:\n    from ext_cf_guard import _ext_cf_guard\nexcept ImportError:\n    pass\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/cf_try/test_suite.py"), &paramless_32).unwrap();
+
+    // 2. `conftest.py` with `if True: @pytest.fixture(scope='module', autouse=True)`.
+    let cond_log = root.join("cond_if_setup.log");
+    let cond_log_lit = cond_log.to_string_lossy().replace('\\', "\\\\");
+    fs::create_dir_all(root.join("tests/cf_if")).unwrap();
+    fs::write(
+        root.join("tests/cf_if/conftest.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{cond_log_lit}'\n\n\
+             if True:\n\
+             \x20   @pytest.fixture(scope='module', autouse=True)\n\
+             \x20   def _cond_guard():\n\
+             \x20       fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20       os.write(fd, b'once\\n')\n\
+             \x20       os.close(fd)\n\
+             \x20       yield\n"
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("tests/cf_if/test_suite.py"), &paramless_32).unwrap();
+
+    // 3. Test file with `try: from ext_file_guard import _ext_file_guard`.
+    fs::create_dir_all(root.join("tests/file_try")).unwrap();
+    fs::write(
+        root.join("tests/file_try/test_suite.py"),
+        format!(
+            "try:\n    from ext_file_guard import _ext_file_guard\nexcept ImportError:\n    pass\n\n{paramless_32}"
+        ),
+    )
+    .unwrap();
+
+    // 4. Test file with `if True: setup_module = _make_hook()`.
+    fs::create_dir_all(root.join("tests/file_hook")).unwrap();
+    fs::write(
+        root.join("tests/file_hook/test_suite.py"),
+        format!(
+            "import os\n\
+             _LOG = '{hook_log_lit}'\n\n\
+             def _once(module):\n\
+             \x20   fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20   os.write(fd, b'once\\n')\n\
+             \x20   os.close(fd)\n\n\
+             if True:\n\
+             \x20   setup_module = _once\n\n\
+             {paramless_32}"
+        ),
+    )
+    .unwrap();
+
+    // 5. `if TYPE_CHECKING:` typing-only imports in conftest + test file -> stays cold-shardable!
+    fs::create_dir_all(root.join("tests/tc_only")).unwrap();
+    fs::write(
+        root.join("tests/tc_only/conftest.py"),
+        concat!(
+            "from typing import TYPE_CHECKING\n",
+            "if TYPE_CHECKING:\n",
+            "    from nonexistent_typing_pkg import SomeType\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/tc_only/test_suite.py"),
+        format!(
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from nonexistent_typing_pkg import OtherType\n\n{paramless_32}"
+        ),
+    )
+    .unwrap();
+
+    // Verify `tc_only` remains cold-shardable (>= 4 units).
+    let tc_files = discover_test_files(
+        root,
+        &["tests/tc_only/test_suite.py".to_owned()],
+        None,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(tc_files.len(), 1);
+    assert!(!tc_files[0].has_module_fixture);
+    let (_q, tc_units, _) =
+        AffinityWorkQueue::build(&tc_files, &TimingHistory::default(), 16, true, None, None);
+    assert!(
+        tc_units >= 4,
+        "tc_only must shard (>= 4 units), got {tc_units}"
+    );
+
+    let pp_val = match std::env::var("PYTHONPATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            format!("{}{sep}{existing}", ext_site.path().to_string_lossy())
+        }
+        _ => ext_site.path().to_string_lossy().into_owned(),
+    };
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("PYTHONPATH".to_owned(), pp_val);
+
+    for (target, expected_log) in [
+        ("tests/cf_try/test_suite.py", Some(&cf_log)),
+        ("tests/cf_if/test_suite.py", Some(&cond_log)),
+        ("tests/file_try/test_suite.py", Some(&file_log)),
+        ("tests/file_hook/test_suite.py", Some(&hook_log)),
+        ("tests/tc_only/test_suite.py", None),
+    ] {
+        let r = execute_cold_run(&RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            env_overrides: env.clone(),
+            test_timeout_secs: 30,
+            ..RunConfig::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("cold run failed for {target}: {e}"));
+        assert_eq!(r.exit_code, 0, "{target} failed: {r:?}");
+        assert_eq!(r.passed, 32, "{target} expected 32 passed");
+        if let Some(log) = expected_log {
+            assert!(
+                log.is_file(),
+                "{target} expected single-setup lockfile to exist"
+            );
+            let distinct_workers: std::collections::BTreeSet<&str> =
+                r.results.iter().map(|rec| rec.worker_id.as_str()).collect();
+            assert_eq!(
+                distinct_workers.len(),
+                1,
+                "{target} must run all 32 tests on 1 unsharded worker, got {distinct_workers:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pr93_cold_run_env_overrides_path_resolves_venv_pytest11_e2e() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let venv_dir = tempfile::tempdir().expect("venv_dir");
+    let root = dir.path();
+
+    // Create a real lightweight virtualenv (no pip) so `execute_cold_run` can resolve bare
+    // `"python"` solely through `env_overrides["PATH"]` and spawn that interpreter live.
+    let status = std::process::Command::new(&py)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(venv_dir.path())
+        .status()
+        .expect("create lightweight venv");
+    assert!(status.success(), "python -m venv --without-pip failed");
+
+    // Query `test_python()` site-packages so the child venv can import pytest via a `.pth` file.
+    let out = std::process::Command::new(&py)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ])
+        .output()
+        .expect("query test python purelib");
+    assert!(out.status.success(), "sysconfig purelib query failed");
+    let parent_purelib = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+
+    let venv_bin = if cfg!(windows) {
+        venv_dir.path().join("Scripts")
+    } else {
+        venv_dir.path().join("bin")
+    };
+    let venv_py = if cfg!(windows) {
+        venv_bin.join("python.exe")
+    } else {
+        venv_bin.join("python")
+    };
+    let venv_site_out = std::process::Command::new(&venv_py)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ])
+        .output()
+        .expect("query venv purelib");
+    assert!(venv_site_out.status.success(), "venv purelib query failed");
+    let venv_site = PathBuf::from(String::from_utf8_lossy(&venv_site_out.stdout).trim());
+    fs::create_dir_all(&venv_site).unwrap();
+    fs::write(
+        venv_site.join("parent_pytest_env.pth"),
+        format!("{parent_purelib}\n"),
+    )
+    .unwrap();
+
+    // Install a `[pytest11]` autouse module-scoped plugin ONLY inside this venv's site-packages
+    // (not on PYTHONPATH, not passed via -p or PYTEST_PLUGINS, and not on parent PATH).
+    let setup_log = root.join("venv_path_guard.log");
+    let setup_log_lit = setup_log.to_string_lossy().replace('\\', "\\\\");
+    fs::create_dir_all(venv_site.join("env_path_guard-0.1.0.dist-info")).unwrap();
+    fs::write(
+        venv_site.join("env_path_guard-0.1.0.dist-info/METADATA"),
+        "Metadata-Version: 2.1\nName: env-path-guard\nVersion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        venv_site.join("env_path_guard-0.1.0.dist-info/entry_points.txt"),
+        "[pytest11]\nenv_path_guard = env_path_guard_mod\n",
+    )
+    .unwrap();
+    fs::write(
+        venv_site.join("env_path_guard_mod.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{setup_log_lit}'\n\n\
+             @pytest.fixture(scope='module', autouse=True)\n\
+             def _env_path_guard():\n\
+             \x20   fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20   os.write(fd, b'once\\n')\n\
+             \x20   os.close(fd)\n\
+             \x20   yield\n"
+        ),
+    )
+    .unwrap();
+
+    fs::create_dir_all(root.join("tests")).unwrap();
+    let paramless_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+    fs::write(root.join("tests/test_paramless.py"), paramless_32).unwrap();
+
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path_override = match std::env::var("PATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            format!("{}{sep}{existing}", venv_bin.to_string_lossy())
+        }
+        _ => venv_bin.to_string_lossy().into_owned(),
+    };
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("PATH".to_owned(), path_override);
+
+    let r = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: "python".to_owned(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("4w cold run with PATH-overridden venv pytest11 plugin");
+    assert_eq!(r.exit_code, 0, "{r:?}");
+    assert_eq!(r.passed, 32);
+    assert!(
+        setup_log.is_file(),
+        "venv [pytest11] plugin resolved via env_overrides PATH must actually have been loaded"
+    );
+    let distinct_workers: std::collections::BTreeSet<&str> =
+        r.results.iter().map(|rec| rec.worker_id.as_str()).collect();
+    assert_eq!(
+        distinct_workers.len(),
+        1,
+        "file must stay unsharded on 1 worker when env_overrides PATH venv exposes autouse module fixture, got {distinct_workers:?}"
+    );
+}
