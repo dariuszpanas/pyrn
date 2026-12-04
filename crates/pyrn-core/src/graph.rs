@@ -222,6 +222,12 @@ pub struct GraphConfig {
     /// (e.g. from authoritative `base_tree`, `-c custom.ini`, or `-o` CLI overrides) and
     /// `DependencyGraph::build` preserves it verbatim without merging `PyrnConfig::from_tree`.
     pub project_resolved: bool,
+    /// Optional trusted Helm chart root directories derived from `base_tree` so candidate PRs
+    /// cannot drop Django template edges by injecting a new `Chart.yaml` beside `templates/`.
+    pub trusted_helm_chart_roots: Option<BTreeSet<String>>,
+    /// When `true` (set from authoritative `base_tree`), forces Django project detection on so
+    /// candidate PRs cannot disable Django semantic edges by deleting `manage.py`.
+    pub trusted_is_django_project: bool,
 }
 
 impl Default for GraphConfig {
@@ -236,6 +242,8 @@ impl Default for GraphConfig {
             python_version: "3.12".to_string(),
             django_settings_module: "default".to_string(),
             project_resolved: false,
+            trusted_helm_chart_roots: None,
+            trusted_is_django_project: false,
         }
     }
 }
@@ -530,8 +538,12 @@ impl DependencyGraph {
             }
         }
 
-        // 4. Identify Helm chart roots and (only for Django projects) Django semantic groups
-        let helm_chart_roots = collect_helm_chart_roots(all_paths);
+        // 4. Identify Helm chart roots (preferring trusted base roots when supplied) and, only
+        //    for Django projects, Django semantic groups.
+        let helm_chart_roots = config
+            .trusted_helm_chart_roots
+            .clone()
+            .unwrap_or_else(|| collect_helm_chart_roots(all_paths));
         let is_django_project = detect_django_project(tree, all_paths, &py_files, &config);
         let mut django_models_files = BTreeSet::new();
         let mut django_migration_files = BTreeSet::new();
@@ -1983,6 +1995,16 @@ impl DependencyGraph {
             {
                 effective_tier = ConfidenceTier::FullVerified;
                 full_fallback_reasons.push(format!("global trigger modified: {changed}"));
+                continue;
+            }
+            if self.is_django_project
+                && self.config.trusted_helm_chart_roots.is_none()
+                && is_helm_chart_marker_path(changed)
+            {
+                effective_tier = ConfidenceTier::FullVerified;
+                full_fallback_reasons.push(format!(
+                    "Helm chart marker modified in Django project without trusted base roots: {changed}"
+                ));
                 continue;
             }
             if is_conftest_path(changed) {
@@ -3934,11 +3956,15 @@ fn is_broad_code_root(dir: &str) -> bool {
     false
 }
 
-fn collect_helm_chart_roots(all_paths: &[String]) -> BTreeSet<String> {
+pub(crate) fn is_helm_chart_marker_path(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    base.eq_ignore_ascii_case("chart.yaml") || base.eq_ignore_ascii_case("chart.yml")
+}
+
+pub(crate) fn collect_helm_chart_roots(all_paths: &[String]) -> BTreeSet<String> {
     let mut roots = BTreeSet::new();
     for rel in all_paths {
-        let base = rel.rsplit('/').next().unwrap_or(rel.as_str());
-        if base.eq_ignore_ascii_case("chart.yaml") || base.eq_ignore_ascii_case("chart.yml") {
+        if is_helm_chart_marker_path(rel) {
             roots.insert(parent_dir(rel));
         }
     }
@@ -3983,12 +4009,47 @@ fn is_helm_template_path(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool
     false
 }
 
+pub(crate) fn tree_has_django_marker_files(tree: &dyn TreeSource) -> bool {
+    for rel in tree.paths() {
+        if (rel == "manage.py" || rel.ends_with("/manage.py"))
+            && let Some(bytes) = tree.get(rel)
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && (text.contains("DJANGO_SETTINGS_MODULE") || text.contains("django"))
+        {
+            return true;
+        }
+    }
+    for cfg_path in [
+        "pyproject.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "setup.cfg",
+        "tox.ini",
+    ] {
+        if let Some(bytes) = tree.get(cfg_path)
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && text.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.starts_with('#')
+                    && !trimmed.starts_with(';')
+                    && trimmed.contains("DJANGO_SETTINGS_MODULE")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_django_project(
     tree: &dyn TreeSource,
-    all_paths: &[String],
+    _all_paths: &[String],
     py_files: &BTreeMap<String, ParsedPyFile>,
     config: &GraphConfig,
 ) -> bool {
+    if config.trusted_is_django_project {
+        return true;
+    }
     let dsm = config.django_settings_module.trim();
     if !dsm.is_empty() && dsm != "default" {
         return true;
@@ -4025,37 +4086,7 @@ fn detect_django_project(
         }
     }
 
-    for rel in all_paths {
-        if (rel == "manage.py" || rel.ends_with("/manage.py"))
-            && let Some(bytes) = tree.get(rel)
-            && let Ok(text) = std::str::from_utf8(bytes)
-            && (text.contains("DJANGO_SETTINGS_MODULE") || text.contains("django"))
-        {
-            return true;
-        }
-    }
-
-    for cfg_path in [
-        "pyproject.toml",
-        "pytest.ini",
-        ".pytest.ini",
-        "setup.cfg",
-        "tox.ini",
-    ] {
-        if let Some(bytes) = tree.get(cfg_path)
-            && let Ok(text) = std::str::from_utf8(bytes)
-            && text.lines().any(|line| {
-                let trimmed = line.trim();
-                !trimmed.starts_with('#')
-                    && !trimmed.starts_with(';')
-                    && trimmed.contains("DJANGO_SETTINGS_MODULE")
-            })
-        {
-            return true;
-        }
-    }
-
-    false
+    tree_has_django_marker_files(tree)
 }
 
 fn parent_dir(rel: &str) -> String {
