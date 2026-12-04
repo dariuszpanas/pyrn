@@ -2707,12 +2707,20 @@ fn collect_executed_full_files(
 ) -> BTreeSet<String> {
     let effective_option_tokens = collect_effective_pytest_option_tokens(run_cfg);
     let total_failures = report.failed + report.errors + report.timed_out + report.crashed;
+    let executed_non_cached = report
+        .results
+        .iter()
+        .filter(|r| {
+            !matches!(r.outcome, TestOutcome::Cached) && !r.nodeid.starts_with("<session teardown:")
+        })
+        .count();
     let aborted = run_cfg
         .maxfail
         .is_some_and(|m| m > 0 && total_failures >= m)
         || (total_failures > 0 && extra_args_have_maxfail(&effective_option_tokens))
         || report.crashed > 0
-        || report.timed_out > 0;
+        || report.timed_out > 0
+        || (report.total_collected > 0 && executed_non_cached < report.total_collected);
     if aborted
         || run_cfg.collect_only
         || run_cfg.last_failed
@@ -3869,5 +3877,92 @@ mod cas_config_tests {
             rep_missing.collection_errors,
             vec!["ERROR: not found: tests/test_ok.py::test_ok".to_owned()]
         );
+    }
+
+    #[test]
+    fn collect_executed_full_files_skips_incomplete_pytest_exit_zero_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path();
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(
+            proj.join("tests/test_early_exit.py"),
+            "def test_a(): pass\ndef test_b(): pass\n",
+        )
+        .unwrap();
+        let resolved = resolve_targets(proj, &[]).expect("resolve");
+        let run_cfg = RunConfig {
+            project_root: proj.to_path_buf(),
+            ..RunConfig::default()
+        };
+
+        let make_rec = |nodeid: &str, outcome: TestOutcome| TestRecord {
+            nodeid: nodeid.to_owned(),
+            outcome,
+            setup_ms: 0.1,
+            call_ms: 0.1,
+            teardown_ms: 0.0,
+            total_ms: 0.2,
+            worker_id: "w0".to_owned(),
+            lane: ResourceLane::Hermetic,
+            fast_path: false,
+            attempts: 1,
+            longrepr: None,
+        };
+
+        // 1. Early `pytest.exit(..., returncode=0)`: 2 collected, only 1 executed, 0 failures.
+        //    Must return empty so unexecuted tests in `test_early_exit.py` keep their prior traces.
+        let mut incomplete = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "ok",
+            1,
+            0,
+        );
+        incomplete.total_collected = 2;
+        incomplete.passed = 1;
+        incomplete.results = vec![make_rec(
+            "tests/test_early_exit.py::test_a",
+            TestOutcome::Passed,
+        )];
+        assert!(
+            collect_executed_full_files(&incomplete, &resolved, &run_cfg, None, None).is_empty(),
+            "incomplete pytest.exit(returncode=0) run must not mark file as fully executed"
+        );
+
+        // 2. Even when cached results from other files push `results.len() >= total_collected`,
+        //    `executed_non_cached < total_collected` still catches the incomplete execution.
+        incomplete.results.push(make_rec(
+            "tests/test_cached.py::test_c1",
+            TestOutcome::Cached,
+        ));
+        incomplete.results.push(make_rec(
+            "tests/test_cached.py::test_c2",
+            TestOutcome::Cached,
+        ));
+        assert!(
+            collect_executed_full_files(&incomplete, &resolved, &run_cfg, None, None).is_empty(),
+            "cached hits from other files must not mask incomplete execution"
+        );
+
+        // 3. Complete run (`executed_non_cached == total_collected`) marks the file for trace pruning.
+        let mut complete = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "ok",
+            1,
+            0,
+        );
+        complete.total_collected = 2;
+        complete.passed = 2;
+        complete.results = vec![
+            make_rec("tests/test_early_exit.py::test_a", TestOutcome::Passed),
+            make_rec("tests/test_early_exit.py::test_b", TestOutcome::Passed),
+        ];
+        let full = collect_executed_full_files(&complete, &resolved, &run_cfg, None, None);
+        assert!(full.contains("tests/test_early_exit.py"));
     }
 }
