@@ -48,6 +48,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   workers on the next request. Such runs do not seed test or empty-collection caches;
   older cached passes are invalidated. Shutdown timeouts fail instead of returning success
   while validation remains unfinished, and older daemons must be restarted (`#114`).
+- The `pyrn-tia` pre-push hook now validates pre-commit's outgoing revision range instead of
+  comparing committed changes against `HEAD`. New or unavailable bases trigger a full uncached
+  run; dirty checkouts and nonchecked-out candidates are rejected. Added `pyrn pre-push --git-hook`
+  for complete native push input, including conservative validation of multiple ref updates
+  before any tests execute. The pre-commit integration's single-pair scope is documented (#115).
 
 ## [0.4.0] - 2026-12-04
 

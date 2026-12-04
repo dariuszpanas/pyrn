@@ -8,6 +8,7 @@
 //! - `1`: Deterministic test failure, timeout, or crash (`failed` / `timed_out`).
 //! - `2`: Configuration, CLI argument, or operational/runtime error.
 
+mod pre_push;
 mod presentation;
 mod self_manage;
 
@@ -58,6 +59,8 @@ struct Cli {
 enum Commands {
     /// Execute tests using isolated cold or warm-daemon workers with optional TIA and CAS caching.
     Run(Box<RunArgs>),
+    /// Validate outgoing commits using pre-commit metadata or native Git pre-push input.
+    PrePush(pre_push::PrePushArgs),
     /// Run pure in-memory symbol-level Python Test Impact Analysis without executing tests.
     Plan(PlanArgs),
     /// Manage the persistent warm Python worker pool daemon (`start`, `status`, `stop`).
@@ -1790,6 +1793,16 @@ async fn run_cli(cli: Cli) -> Result<i32> {
     let plain = cli.plain;
     match cli.command {
         Commands::Run(args) => cmd_run(*args, plain).await,
+        Commands::PrePush(args) => {
+            let Some(run_args) = pre_push::run_arguments(args)? else {
+                return Ok(0);
+            };
+            let parsed = Cli::try_parse_from(run_args)?;
+            let Commands::Run(args) = parsed.command else {
+                unreachable!("pre-push builds a run invocation")
+            };
+            cmd_run(*args, plain).await
+        }
         Commands::Plan(args) => cmd_plan(args, plain),
         Commands::Daemon(args) => cmd_daemon(args).await,
         Commands::Cache(args) => cmd_cache(args, plain),
