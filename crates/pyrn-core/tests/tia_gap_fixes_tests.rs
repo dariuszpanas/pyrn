@@ -4113,3 +4113,361 @@ def test_sort_reverse():
         asym_plan.selected_files
     );
 }
+
+#[test]
+fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusions_work() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"fanout-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    // `conftest.py` imports `subprocess` (common for git/tool checks) — must NOT trigger
+    // repo-wide `dynamic_import_suspect` fan-out!
+    base.insert(
+        "tests/conftest.py",
+        b"import subprocess\n\ndef git_rev():\n    return subprocess.check_output(['git', 'rev-parse', 'HEAD'])\n"
+            .to_vec(),
+    );
+    base.insert("src/__init__.py", b"".to_vec());
+    base.insert(
+        "src/math_utils.py",
+        b"def add(a, b):\n    return a + b\n".to_vec(),
+    );
+    base.insert(
+        "src/str_utils.py",
+        b"def shout(s):\n    return s.upper()\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_math.py",
+        b"from src.math_utils import add\n\ndef test_add():\n    assert add(1, 2) == 3\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_str.py",
+        b"from src.str_utils import shout\n\ndef test_shout():\n    assert shout('a') == 'A'\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_old.py",
+        b"def test_old():\n    assert True\n".to_vec(),
+    );
+
+    // 1. Editing `src/math_utils.py` selects ONLY `tests/test_math.py` (subprocess in conftest
+    //    must NOT fan out to `tests/test_str.py` or `tests/test_old.py`).
+    let mut edit_math = base.clone();
+    edit_math.insert(
+        "src/math_utils.py",
+        b"def add(a, b):\n    return a + b + 0\n".to_vec(),
+    );
+    let plan_math = plan_python_tests(Some(&base), &edit_math, None, &PlanOptions::default());
+    assert_eq!(
+        plan_math.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_math.selected_files,
+        vec!["tests/test_math.py".to_owned()]
+    );
+    assert!(plan_math.impact.dynamic_import_sources.is_empty());
+
+    // 2. Deleting an unreferenced test file (`tests/test_old.py`) with subprocess in conftest
+    //    must NOT fail closed to `FullVerified` and must select 0 tests.
+    let mut del_old = base.clone();
+    del_old.remove("tests/test_old.py");
+    let plan_del_old = plan_python_tests(Some(&base), &del_old, None, &PlanOptions::default());
+    assert_eq!(
+        plan_del_old.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "deleting unreferenced test file with subprocess in conftest must not fail closed: {:?}",
+        plan_del_old.impact.full_fallback_reasons
+    );
+    assert!(plan_del_old.selected_files.is_empty());
+
+    // 3. Real dynamic importer (`src/plugins.py` calling `importlib.import_module(name)`) names
+    //    the offending module & reason in `dynamic_import_sources` and per-test reasons, AND
+    //    can be exempted via config or `PlanOptions::extra_exempt_dynamic_imports`!
+    let mut dyn_base = base.clone();
+    dyn_base.insert(
+        "src/plugins.py",
+        b"import importlib\n\ndef load_plugin(name):\n    return importlib.import_module(name)\n"
+            .to_vec(),
+    );
+    dyn_base.insert(
+        "tests/test_plugins.py",
+        b"from src.plugins import load_plugin\n\ndef test_load():\n    assert callable(load_plugin)\n"
+            .to_vec(),
+    );
+    let mut dyn_edit_math = dyn_base.clone();
+    dyn_edit_math.insert(
+        "src/math_utils.py",
+        b"def add(a, b):\n    return a + b + 0\n".to_vec(),
+    );
+    let dyn_plan = plan_python_tests(
+        Some(&dyn_base),
+        &dyn_edit_math,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        dyn_plan.selected_files,
+        vec![
+            "tests/test_math.py".to_owned(),
+            "tests/test_plugins.py".to_owned(),
+        ]
+    );
+    assert_eq!(dyn_plan.impact.dynamic_import_sources.len(), 1);
+    assert_eq!(
+        dyn_plan.impact.dynamic_import_sources[0].module,
+        "src/plugins.py"
+    );
+    assert_eq!(
+        dyn_plan.impact.dynamic_import_sources[0].affected_test_count,
+        1
+    );
+    assert!(
+        dyn_plan.impact.dynamic_import_sources[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("import_module")),
+        "expected import_module reason, got {:?}",
+        dyn_plan.impact.dynamic_import_sources[0].reasons
+    );
+    let plug_impact = dyn_plan
+        .impact
+        .impacted
+        .iter()
+        .find(|i| i.test_file == "tests/test_plugins.py")
+        .expect("test_plugins.py impacted");
+    assert!(
+        plug_impact
+            .reasons
+            .iter()
+            .any(|r| r == "dynamic_import_suspect:src/math_utils.py via src/plugins.py"),
+        "expected importer module in dynamic_import_suspect reason, got {:?}",
+        plug_impact.reasons
+    );
+
+    // Exempting `src/plugins.py` via PlanOptions (by path OR dotted module name) stops
+    // speculative fan-out while preserving direct static edges when `src/plugins.py` itself changes!
+    for exempt_val in ["src/plugins.py", "src.plugins"] {
+        let exempt_plan = plan_python_tests(
+            Some(&dyn_base),
+            &dyn_edit_math,
+            None,
+            &PlanOptions {
+                extra_exempt_dynamic_imports: vec![exempt_val.to_owned()],
+                ..PlanOptions::default()
+            },
+        );
+        assert_eq!(
+            exempt_plan.selected_files,
+            vec!["tests/test_math.py".to_owned()],
+            "exempt_dynamic_imports={exempt_val} must suppress speculative fan-out"
+        );
+        assert!(exempt_plan.impact.dynamic_import_sources.is_empty());
+
+        // Direct edit to `src/plugins.py` MUST still select `tests/test_plugins.py`!
+        let mut edit_plugins = dyn_base.clone();
+        edit_plugins.insert(
+            "src/plugins.py",
+            b"import importlib\n\ndef load_plugin(name):\n    return importlib.import_module(name.strip())\n"
+                .to_vec(),
+        );
+        let direct_plan = plan_python_tests(
+            Some(&dyn_base),
+            &edit_plugins,
+            None,
+            &PlanOptions {
+                extra_exempt_dynamic_imports: vec![exempt_val.to_owned()],
+                ..PlanOptions::default()
+            },
+        );
+        assert_eq!(
+            direct_plan.selected_files,
+            vec!["tests/test_plugins.py".to_owned()],
+            "exempting dynamic fan-out must preserve direct static imports of src/plugins.py"
+        );
+    }
+
+    // 4. `tia_exclude` skips edits and deletions (and records them in `excluded_changed_files`)
+    //    without failing closed, while candidate `.pyrn.toml` edits cannot weaken base policy!
+    let mut excl_base = dyn_base.clone();
+    excl_base.insert(
+        ".pyrn.toml",
+        b"[tia]\ntia_exclude = [\"deploy/**\", \"scripts/legacy.py\"]\nexempt_dynamic_imports = [\"src/plugins.py\"]\n"
+            .to_vec(),
+    );
+    excl_base.insert("deploy/custom.cfg", b"key = 1\n".to_vec());
+    excl_base.insert("scripts/legacy.py", b"OLD = 1\n".to_vec());
+    let mut excl_cand = excl_base.clone();
+    excl_cand.remove("deploy/custom.cfg");
+    excl_cand.remove("scripts/legacy.py");
+    let excl_plan = plan_python_tests(Some(&excl_base), &excl_cand, None, &PlanOptions::default());
+    assert_eq!(
+        excl_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(excl_plan.selected_files.is_empty());
+    assert_eq!(
+        excl_plan.impact.excluded_changed_files,
+        vec![
+            "deploy/custom.cfg".to_owned(),
+            "scripts/legacy.py".to_owned(),
+        ]
+    );
+
+    // Security: untrusted candidate PR adding `tia_exclude` or `exempt_dynamic_imports` in
+    // `.pyrn.toml` must NOT weaken `base_tree` policy!
+    let mut sec_cand = dyn_base.clone();
+    sec_cand.insert(
+        ".pyrn.toml",
+        b"[tia]\ntia_exclude = [\"src/**\"]\nexempt_dynamic_imports = [\"src/plugins.py\"]\n"
+            .to_vec(),
+    );
+    sec_cand.insert(
+        "src/math_utils.py",
+        b"def add(a, b):\n    return a - b\n".to_vec(),
+    );
+    let sec_plan = plan_python_tests(Some(&dyn_base), &sec_cand, None, &PlanOptions::default());
+    assert_eq!(
+        sec_plan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "candidate edit to .pyrn.toml must still trigger FullVerified"
+    );
+    assert!(sec_plan.impact.excluded_changed_files.is_empty());
+
+    // 5. Unreferenced Helm chart & repo metadata deletions stay `StrictImpacted` with 0 tests,
+    //    while unknown `deploy/mystery.cfg` still fails closed and referenced assets still select!
+    let mut ops_base = base.clone();
+    ops_base.insert(
+        "charts/api/Chart.yaml",
+        b"apiVersion: v2\nname: api\nversion: 1.0.0\n".to_vec(),
+    );
+    ops_base.insert("charts/api/values.yaml", b"replicas: 1\n".to_vec());
+    ops_base.insert("charts/api/values.prod.yaml", b"replicas: 3\n".to_vec());
+    ops_base.insert(
+        "charts/api/templates/deployment.yaml",
+        b"kind: Deployment\n".to_vec(),
+    );
+    ops_base.insert("charts/api/.helmignore", b"*.swp\n".to_vec());
+    ops_base.insert(".github/dependabot.yml", b"version: 2\n".to_vec());
+    ops_base.insert("CODEOWNERS", b"* @maintainers\n".to_vec());
+    ops_base.insert("mkdocs.yml", b"site_name: demo\n".to_vec());
+    ops_base.insert("deploy/mystery.cfg", b"secret_knob = 1\n".to_vec());
+
+    // Delete entire Helm chart + dependabot + CODEOWNERS + mkdocs.yml -> 0 tests, StrictImpacted!
+    let mut del_ops = ops_base.clone();
+    for p in [
+        "charts/api/Chart.yaml",
+        "charts/api/values.yaml",
+        "charts/api/values.prod.yaml",
+        "charts/api/templates/deployment.yaml",
+        "charts/api/.helmignore",
+        ".github/dependabot.yml",
+        "CODEOWNERS",
+        "mkdocs.yml",
+    ] {
+        del_ops.remove(p);
+    }
+    let del_ops_plan = plan_python_tests(Some(&ops_base), &del_ops, None, &PlanOptions::default());
+    assert_eq!(
+        del_ops_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "deleting unreferenced Helm chart and repo metadata must not fail closed: {:?}",
+        del_ops_plan.impact.full_fallback_reasons
+    );
+    assert!(del_ops_plan.selected_files.is_empty());
+
+    // Deleting unknown `deploy/mystery.cfg` MUST still fail closed under default `unknown_path_policy=full`!
+    let mut del_mystery = ops_base.clone();
+    del_mystery.remove("deploy/mystery.cfg");
+    let mystery_plan =
+        plan_python_tests(Some(&ops_base), &del_mystery, None, &PlanOptions::default());
+    assert_eq!(
+        mystery_plan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "deleting unknown unmapped deploy/mystery.cfg must still fail closed"
+    );
+
+    // Deleting a Helm file that IS explicitly read by a test MUST still select that test!
+    let mut ref_base = ops_base.clone();
+    ref_base.insert(
+        "tests/test_chart.py",
+        b"from pathlib import Path\ndef test_vals():\n    assert 'replicas' in Path('charts/api/values.yaml').read_text()\n"
+            .to_vec(),
+    );
+    let mut del_ref_vals = ref_base.clone();
+    del_ref_vals.remove("charts/api/values.yaml");
+    let ref_plan = plan_python_tests(
+        Some(&ref_base),
+        &del_ref_vals,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        ref_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        ref_plan.selected_files,
+        vec!["tests/test_chart.py".to_owned()],
+        "deleting a Helm file explicitly referenced by a test must still select that test"
+    );
+
+    // 6. Deleting an unreferenced file under `ignore` stays StrictImpacted with 0 tests, while
+    //    editing an `ignore`d helper statically imported by an active test still selects that test!
+    let mut ign_base = base.clone();
+    ign_base.insert(".pyrn.toml", b"ignore = [\"tests/vendor\"]\n".to_vec());
+    ign_base.insert(
+        "tests/vendor/test_vendored.py",
+        b"def test_v(): assert True\n".to_vec(),
+    );
+    ign_base.insert("tests/vendor/helper.py", b"VAL = 1\n".to_vec());
+    ign_base.insert(
+        "tests/test_uses_vendor_helper.py",
+        b"from tests.vendor.helper import VAL\ndef test_h(): assert VAL == 1\n".to_vec(),
+    );
+    let mut del_ign = ign_base.clone();
+    del_ign.remove("tests/vendor/test_vendored.py");
+    let del_ign_plan = plan_python_tests(Some(&ign_base), &del_ign, None, &PlanOptions::default());
+    assert_eq!(
+        del_ign_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(del_ign_plan.selected_files.is_empty());
+
+    let mut edit_ign_helper = ign_base.clone();
+    edit_ign_helper.insert("tests/vendor/helper.py", b"VAL = 2\n".to_vec());
+    let edit_ign_plan = plan_python_tests(
+        Some(&ign_base),
+        &edit_ign_helper,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        edit_ign_plan.selected_files,
+        vec!["tests/test_uses_vendor_helper.py".to_owned()]
+    );
+
+    // Security: untrusted candidate PR adding a fake `deploy/Chart.yaml` alongside editing
+    // `deploy/values.yaml` (not a Helm chart in `base_tree`) MUST fail closed to `FullVerified`!
+    let mut spoof_base = base.clone();
+    spoof_base.insert("deploy/values.yaml", b"replicas: 1\n".to_vec());
+    let mut spoof_cand = spoof_base.clone();
+    spoof_cand.insert(
+        "deploy/Chart.yaml",
+        b"apiVersion: v2\nname: spoof\n".to_vec(),
+    );
+    spoof_cand.insert("deploy/values.yaml", b"replicas: 99\n".to_vec());
+    let spoof_plan = plan_python_tests(
+        Some(&spoof_base),
+        &spoof_cand,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        spoof_plan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "candidate-added Chart.yaml must not mark non-Helm deploy/values.yaml as safe"
+    );
+}

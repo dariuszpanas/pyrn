@@ -349,6 +349,18 @@ pub struct ImpactedTestFile {
     pub has_tainted_tests: bool,
 }
 
+/// A module whose unresolved dynamic import(s) triggered speculative
+/// `dynamic_import_suspect` / `deleted_dynamic_import_suspect` fan-out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicImportSource {
+    /// Repository-relative path to the dynamic-importing module.
+    pub module: String,
+    /// Static trigger reason(s) detected in `module` (e.g. `importlib.import_module(<dynamic>)`).
+    pub reasons: Vec<String>,
+    /// Number of test files reachable from this module.
+    pub affected_test_count: usize,
+}
+
 /// Full impact analysis result for a set of changed files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactResult {
@@ -358,6 +370,13 @@ pub struct ImpactResult {
     pub changed_files: Vec<String>,
     pub semantic_changed_files: Vec<String>,
     pub comment_or_format_only_files: Vec<String>,
+    /// Changed or deleted paths skipped by `tia_exclude` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_changed_files: Vec<String>,
+    /// Dynamic-importing modules responsible for any `dynamic_import_suspect` /
+    /// `deleted_dynamic_import_suspect` fan-out that fired during this plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_import_sources: Vec<DynamicImportSource>,
     pub symbol_pruned_edges: usize,
     pub total_test_files: usize,
     pub impacted_test_files: usize,
@@ -1959,9 +1978,16 @@ impl DependencyGraph {
 
         let mut semantic_specs: Vec<(String, ChangedSymbols)> = Vec::new();
         let mut comment_or_format_only = Vec::new();
+        let mut excluded_changed_files: Vec<String> = Vec::new();
 
         for spec in changed_specs {
             let norm = normalize_rel_path(&spec.path);
+            let is_global = !matches!(spec.symbols, ChangedSymbols::NonGlobalAssetOnly)
+                && self.global_trigger_files.contains(&norm);
+            if !is_global && self.config.project.is_tia_excluded(&norm) {
+                excluded_changed_files.push(norm);
+                continue;
+            }
             if requested_tier == ConfidenceTier::StrictImpacted
                 && spec.symbols == ChangedSymbols::None
             {
@@ -1987,7 +2013,20 @@ impl DependencyGraph {
         }
 
         let mut impacted_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut cached_dyn_importer_tests: Option<BTreeSet<String>> = None;
+        let mut cached_dyn_analysis: Option<DynamicImporterAnalysis> = None;
+        let mut dynamic_fanout_triggered = false;
+        let mut effective_helm_roots = self.helm_chart_roots.clone();
+        if self.config.trusted_helm_chart_roots.is_none() {
+            for (changed, changed_syms) in &semantic_specs {
+                if is_helm_chart_marker_path(changed) {
+                    if matches!(changed_syms, ChangedSymbols::Deleted) {
+                        effective_helm_roots.insert(parent_dir(changed));
+                    } else {
+                        effective_helm_roots.remove(&parent_dir(changed));
+                    }
+                }
+            }
+        }
 
         for (changed, changed_syms) in &semantic_specs {
             if !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
@@ -2117,36 +2156,39 @@ impl DependencyGraph {
                     del_matched_any = true;
                     impacted_map.entry(tf).or_default().insert(reason);
                 }
-                if is_deleted_py {
-                    // Always union test-reachable unresolved dynamic/exec/parse-fallback
-                    // importers on Python deletions, even when a static referencer also
-                    // matched, without marking `del_matched_any` so unmapped deletions still
-                    // fail closed under `unknown_path_policy=full`.
-                    let dyn_tests = cached_dyn_importer_tests
-                        .get_or_insert_with(|| self.unresolved_dynamic_importer_tests());
-                    for tf in dyn_tests.iter() {
-                        impacted_map
-                            .entry(tf.clone())
-                            .or_default()
-                            .insert(format!("deleted_dynamic_import_suspect:{changed}"));
+                if is_deleted_py && !self.config.project.is_ignored(changed) {
+                    // Always union test-reachable unresolved dynamic/parse-fallback importers on
+                    // Python deletions (excluding modules explicitly exempted via
+                    // `exempt_dynamic_imports`), without marking `del_matched_any` so unmapped
+                    // deletions still fail closed under `unknown_path_policy=full`.
+                    let dyn_info = cached_dyn_analysis
+                        .get_or_insert_with(|| self.unresolved_dynamic_importer_analysis());
+                    if !dyn_info.test_to_importers.is_empty() {
+                        dynamic_fanout_triggered = true;
+                        for (tf, importers) in &dyn_info.test_to_importers {
+                            impacted_map.entry(tf.clone()).or_default().insert(
+                                format_dynamic_import_reason(
+                                    "deleted_dynamic_import_suspect",
+                                    changed,
+                                    importers,
+                                ),
+                            );
+                        }
                     }
                 }
                 if !del_matched_any {
                     let has_dyn_tests = is_deleted_py
-                        && cached_dyn_importer_tests
+                        && cached_dyn_analysis
                             .as_ref()
-                            .is_some_and(|s| !s.is_empty());
-                    // Only exempt unreferenced deleted TEST files (when all remaining Python
-                    // files parsed cleanly and no test-reachable unresolved dynamic importers
-                    // exist) and known unreferenced safe doc files.
-                    // Unmapped deleted non-test Python modules (or deleted test files when
-                    // unresolved dynamic importers can reach tests) remain fail-closed under
-                    // `unknown_path_policy=full` so dynamically loaded modules (e.g.
-                    // `import_module(f"tests.test_{name}")`) are never silently skipped.
+                            .is_some_and(|info| !info.test_to_importers.is_empty());
+                    // Exempt unreferenced deleted TEST files (when all remaining Python files
+                    // parsed cleanly and no unexempted test-reachable dynamic importers exist),
+                    // unreferenced ignored files, and known unreferenced safe non-code/Helm files.
                     let is_safe_deleted = (is_deleted_test_file
                         && self.timings.py_parse_fallbacks == 0
                         && !has_dyn_tests)
-                        || is_known_unreferenced_safe_file(changed);
+                        || self.config.project.is_ignored(changed)
+                        || is_known_unreferenced_safe_file(changed, &effective_helm_roots);
                     if !is_safe_deleted
                         && self.config.unknown_path_policy == UnknownPathPolicy::Full
                     {
@@ -2535,37 +2577,46 @@ impl DependencyGraph {
                 }
             }
 
-            // Any test reaching an unresolved dynamic importer (`import_module(var)`, dynamic
-            // file exec, or parse fallback) can load any modified non-test Python module at
-            // runtime even when other tests already statically import `changed` (`matched_any`).
+            // Any test reaching an unexempted unresolved dynamic importer (`import_module(var)`,
+            // `runpy`, `exec`/`eval`, or parse fallback) can load any modified non-test Python
+            // module at runtime even when other tests already statically import `changed`.
             // Attach those dynamic-importer tests without mutating `matched_any` so unmapped
             // modules still fail closed under `unknown_path_policy=full`.
             if self.py_files.contains_key(changed)
                 && !self.tests_by_file.contains_key(changed)
+                && !self.config.project.is_ignored(changed)
                 && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
             {
-                let dyn_tests = cached_dyn_importer_tests
-                    .get_or_insert_with(|| self.unresolved_dynamic_importer_tests());
-                for tf in dyn_tests.iter() {
-                    impacted_map
-                        .entry(tf.clone())
-                        .or_default()
-                        .insert(format!("dynamic_import_suspect:{changed}"));
+                let dyn_info = cached_dyn_analysis
+                    .get_or_insert_with(|| self.unresolved_dynamic_importer_analysis());
+                if !dyn_info.test_to_importers.is_empty() {
+                    dynamic_fanout_triggered = true;
+                    for (tf, importers) in &dyn_info.test_to_importers {
+                        impacted_map.entry(tf.clone()).or_default().insert(
+                            format_dynamic_import_reason(
+                                "dynamic_import_suspect",
+                                changed,
+                                importers,
+                            ),
+                        );
+                    }
                 }
             }
 
-            // Fail closed on unmapped files (unless a known non-impacting file, a non-global
-            // linter config edit, a `TYPE_CHECKING`-only module with no test-reachable
-            // unresolved dynamic importers, or THIS file itself pruned at least one
-            // test-reachable symbol edge!)
+            // Fail closed on unmapped files (unless a known non-impacting/Helm file, an
+            // unreferenced ignored file, a non-global linter config edit, a `TYPE_CHECKING`-only
+            // module with no test-reachable unresolved dynamic importers, or THIS file itself
+            // pruned at least one test-reachable symbol edge!)
             if !matched_any {
                 let is_known_py = self.py_files.contains_key(changed);
                 let is_tc_only = self.type_checking_only_files.contains(changed);
                 let has_dyn_tests = is_known_py
-                    && !cached_dyn_importer_tests
-                        .get_or_insert_with(|| self.unresolved_dynamic_importer_tests())
+                    && !cached_dyn_analysis
+                        .get_or_insert_with(|| self.unresolved_dynamic_importer_analysis())
+                        .test_to_importers
                         .is_empty();
-                let is_safe = is_known_unreferenced_safe_file(changed)
+                let is_safe = is_known_unreferenced_safe_file(changed, &effective_helm_roots)
+                    || self.config.project.is_ignored(changed)
                     || matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
                     || (is_known_py && file_symbol_pruned > 0)
                     || (is_tc_only && !has_dyn_tests);
@@ -2575,14 +2626,16 @@ impl DependencyGraph {
                         full_fallback_reasons.push(format!(
                             "unmapped file under fail-closed unknown_path_policy=full: {changed}"
                         ));
-                    } else if has_dyn_tests
-                        && let Some(dyn_tests) = cached_dyn_importer_tests.as_ref()
-                    {
-                        for tf in dyn_tests {
-                            impacted_map
-                                .entry(tf.clone())
-                                .or_default()
-                                .insert(format!("dynamic_import_suspect:{changed}"));
+                    } else if has_dyn_tests && let Some(dyn_info) = cached_dyn_analysis.as_ref() {
+                        dynamic_fanout_triggered = true;
+                        for (tf, importers) in &dyn_info.test_to_importers {
+                            impacted_map.entry(tf.clone()).or_default().insert(
+                                format_dynamic_import_reason(
+                                    "dynamic_import_suspect",
+                                    changed,
+                                    importers,
+                                ),
+                            );
                         }
                     }
                 }
@@ -2671,6 +2724,12 @@ impl DependencyGraph {
             0.0
         };
 
+        let dynamic_import_sources = if dynamic_fanout_triggered {
+            cached_dyn_analysis.map(|a| a.sources).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         ImpactResult {
             requested_tier,
             effective_tier,
@@ -2678,6 +2737,8 @@ impl DependencyGraph {
             changed_files: normalized_changed,
             semantic_changed_files: semantic_changed,
             comment_or_format_only_files: comment_or_format_only,
+            excluded_changed_files,
+            dynamic_import_sources,
             symbol_pruned_edges,
             total_test_files,
             impacted_test_files: impacted.len(),
@@ -2872,35 +2933,81 @@ impl DependencyGraph {
         !dep_can_exec_assets
     }
 
-    /// Return all test files reachable (directly or transitively via non-asset reverse edges)
-    /// from Python files performing unresolvable dynamic imports, dynamic file execution, or
-    /// parse fallbacks.
-    fn unresolved_dynamic_importer_tests(&self) -> BTreeSet<String> {
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut q: VecDeque<String> = VecDeque::new();
+    /// Analyze all unexempted Python files performing unresolvable dynamic imports or parse
+    /// fallbacks, returning both per-test triggering importers and a sorted summary of sources.
+    ///
+    /// External subprocess execution (`subprocess.run`, `Popen`, `os.system`, etc.) stays tracked
+    /// on `uses_dynamic_file_exec` for transitive `RepoAssetLiteral` edges and CAS tainting, but
+    /// does NOT cause speculative repo-wide `dynamic_import_suspect` fan-out.
+    fn unresolved_dynamic_importer_analysis(&self) -> DynamicImporterAnalysis {
+        let mut test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut sources: Vec<DynamicImportSource> = Vec::new();
+
         for (importer, parsed) in &self.py_files {
-            if (parsed.uses_unresolvable_dynamic_import
-                || parsed.uses_dynamic_file_exec
-                || parsed.parse_fallback)
-                && seen.insert(importer.clone())
+            if !(parsed.uses_unresolvable_dynamic_import || parsed.parse_fallback) {
+                continue;
+            }
+            let mod_name = self.path_to_module.get(importer).map(String::as_str);
+            if self
+                .config
+                .project
+                .is_dynamic_import_exempt(importer, mod_name)
             {
-                q.push_back(importer.clone());
+                continue;
             }
-        }
-        let mut tests: BTreeSet<String> = BTreeSet::new();
-        while let Some(curr) = q.pop_front() {
-            if self.tests_by_file.contains_key(&curr) {
-                tests.insert(curr.clone());
-            }
-            if let Some(deps) = self.reverse_deps.get(&curr) {
-                for d in deps {
-                    if !self.is_non_transitive_asset_edge(d, &curr) && seen.insert(d.clone()) {
-                        q.push_back(d.clone());
+
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut q: VecDeque<String> = VecDeque::new();
+            seen.insert(importer.clone());
+            q.push_back(importer.clone());
+            let mut reached_tests: BTreeSet<String> = BTreeSet::new();
+            while let Some(curr) = q.pop_front() {
+                if self.tests_by_file.contains_key(&curr) {
+                    reached_tests.insert(curr.clone());
+                }
+                if let Some(deps) = self.reverse_deps.get(&curr) {
+                    for d in deps {
+                        if !self.is_non_transitive_asset_edge(d, &curr) && seen.insert(d.clone()) {
+                            q.push_back(d.clone());
+                        }
                     }
                 }
             }
+            if reached_tests.is_empty() {
+                continue;
+            }
+            let affected_test_count = reached_tests.len();
+            for tf in reached_tests {
+                test_to_importers
+                    .entry(tf)
+                    .or_default()
+                    .insert(importer.clone());
+            }
+            let mut reasons = parsed.dynamic_import_reasons.clone();
+            if reasons.is_empty() {
+                if parsed.parse_fallback {
+                    reasons.push("parse_fallback".to_string());
+                } else {
+                    reasons.push("dynamic_import".to_string());
+                }
+            }
+            sources.push(DynamicImportSource {
+                module: importer.clone(),
+                reasons,
+                affected_test_count,
+            });
         }
-        tests
+
+        sources.sort_by(|a, b| {
+            b.affected_test_count
+                .cmp(&a.affected_test_count)
+                .then_with(|| a.module.cmp(&b.module))
+        });
+
+        DynamicImporterAnalysis {
+            test_to_importers,
+            sources,
+        }
     }
 
     /// Return `true` iff `start` is itself a test file or can reach at least one test file via
@@ -4188,7 +4295,47 @@ fn ancestor_dirs(rel: &str) -> Vec<String> {
     dirs
 }
 
-fn is_known_unreferenced_safe_file(rel: &str) -> bool {
+struct DynamicImporterAnalysis {
+    test_to_importers: BTreeMap<String, BTreeSet<String>>,
+    sources: Vec<DynamicImportSource>,
+}
+
+fn format_dynamic_import_reason(
+    prefix: &str,
+    changed: &str,
+    importers: &BTreeSet<String>,
+) -> String {
+    if importers.is_empty() {
+        return format!("{prefix}:{changed}");
+    }
+    let mut it = importers.iter();
+    let first = it.next().expect("non-empty");
+    match (it.next(), importers.len()) {
+        (None, _) => format!("{prefix}:{changed} via {first}"),
+        (Some(second), 2) => format!("{prefix}:{changed} via {first}, {second}"),
+        (Some(second), n) => {
+            format!("{prefix}:{changed} via {first}, {second} (+{} more)", n - 2)
+        }
+    }
+}
+
+fn is_helm_chart_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
+    if is_helm_template_path(rel, helm_chart_roots) {
+        return true;
+    }
+    let dir = parent_dir(rel);
+    if !helm_chart_roots.contains(&dir) {
+        return false;
+    }
+    let fname = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    matches!(
+        fname.as_str(),
+        "chart.yaml" | "chart.yml" | "chart.lock" | "values.yaml" | "values.yml" | ".helmignore"
+    ) || ((fname.starts_with("values.") || fname.starts_with("values-"))
+        && (fname.ends_with(".yaml") || fname.ends_with(".yml")))
+}
+
+fn is_known_unreferenced_safe_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
     let lower = rel.to_ascii_lowercase();
     // Never treat files inside test/fixture directories as unconditionally safe doc/image noise.
     if lower.starts_with("tests/")
@@ -4200,17 +4347,81 @@ fn is_known_unreferenced_safe_file(rel: &str) -> bool {
     {
         return false;
     }
-    lower.ends_with(".md")
+    if is_helm_chart_file(rel, helm_chart_roots) {
+        return true;
+    }
+    if lower.starts_with(".github/issue_template/")
+        || lower.starts_with(".github/pull_request_template/")
+        || matches!(
+            lower.as_str(),
+            ".github/codeowners"
+                | ".github/dependabot.yml"
+                | ".github/dependabot.yaml"
+                | ".github/funding.yml"
+                | ".github/pull_request_template.md"
+                | "mkdocs.yml"
+                | "mkdocs.yaml"
+                | "renovate.json"
+                | ".renovaterc"
+                | ".renovaterc.json"
+        )
+    {
+        return true;
+    }
+    if lower.ends_with(".md")
+        || lower.ends_with(".markdown")
+        || lower.ends_with(".mdx")
         || lower.ends_with(".txt")
         || lower.ends_with(".rst")
+        || lower.ends_with(".adoc")
         || lower.ends_with(".png")
         || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".ico")
         || lower.ends_with(".svg")
-        || lower == "license"
-        || lower == ".gitignore"
-        || lower == ".gitattributes"
-        || lower == ".gitmessage"
-        || lower == ".editorconfig"
+        || lower.ends_with(".pdf")
+    {
+        return true;
+    }
+    let fname = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        fname,
+        "license"
+            | "copying"
+            | "notice"
+            | "authors"
+            | "contributors"
+            | "changelog"
+            | "changes"
+            | "contributing"
+            | "code_of_conduct"
+            | "security"
+            | "codeowners"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".gitmessage"
+            | ".dockerignore"
+            | ".helmignore"
+            | ".editorconfig"
+            | ".mailmap"
+            | ".browserslistrc"
+            | ".prettierignore"
+            | ".eslintignore"
+    ) || fname.starts_with("license.")
+        || fname.starts_with("copying.")
+        || fname.starts_with("notice.")
+        || fname.starts_with("changelog.")
+        || fname.starts_with("changes.")
+        || fname.starts_with("history.")
+        || fname.starts_with("contributing.")
+        || fname.starts_with("code_of_conduct.")
+        || fname.starts_with("security.")
+        || fname.starts_with(".markdownlint")
+        || fname.starts_with(".yamllint")
+        || fname.starts_with(".prettierrc")
+        || fname.starts_with(".eslintrc")
 }
 
 fn is_jinja_template_file(rel: &str) -> bool {

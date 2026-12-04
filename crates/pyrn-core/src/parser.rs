@@ -155,10 +155,14 @@ pub struct ParsedPyFile {
     #[serde(default)]
     pub uses_dynamic_file_exec: bool,
     /// True when the file invokes a dynamic module loader (`import_module`, `__import__`,
-    /// `import_string`, `from_object`, `spec_from_file_location`, etc.) with a non-literal or
-    /// unresolvable target expression.
+    /// `import_string`, `from_object`, `spec_from_file_location`, `exec`, `eval`, etc.) with a
+    /// non-literal or unresolvable target expression.
     #[serde(default)]
     pub uses_unresolvable_dynamic_import: bool,
+    /// Human-readable static trigger reason(s) behind `uses_unresolvable_dynamic_import`
+    /// (e.g. `"importlib.import_module(<dynamic>)"`, `"runpy.run_path"`, `"exec"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_import_reasons: Vec<String>,
     pub module_taint_reasons: Vec<String>,
     /// True when this module's top-level collection surface (as a pytest test module) is provably
     /// static and side-effect-free (fail-closed for empty-collection caching).
@@ -527,6 +531,7 @@ pub fn parse_python_file(
         uses_source_introspection: false,
         uses_dynamic_file_exec: false,
         uses_unresolvable_dynamic_import: false,
+        dynamic_import_reasons: BTreeSet::new(),
         loader_module_aliases: BTreeMap::new(),
         loader_fn_aliases: BTreeMap::new(),
     };
@@ -610,6 +615,7 @@ pub fn parse_python_file(
         uses_source_introspection: ctx.uses_source_introspection,
         uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
         uses_unresolvable_dynamic_import: ctx.uses_unresolvable_dynamic_import,
+        dynamic_import_reasons: ctx.dynamic_import_reasons.into_iter().collect(),
         module_taint_reasons: mod_taints,
         has_pure_static_collection_surface: pure_surface.has_pure_static_collection_surface,
         has_pure_static_import_surface: pure_surface.has_pure_static_import_surface,
@@ -2071,6 +2077,7 @@ fn fallback_parsed(
         uses_source_introspection: true,
         uses_dynamic_file_exec: true,
         uses_unresolvable_dynamic_import: true,
+        dynamic_import_reasons: vec!["parse_fallback".to_string()],
         module_taint_reasons: vec!["parse_fallback".to_string()],
         has_pure_static_collection_surface: false,
         has_pure_static_import_surface: false,
@@ -2116,6 +2123,7 @@ struct ExtractCtx<'a> {
     uses_source_introspection: bool,
     uses_dynamic_file_exec: bool,
     uses_unresolvable_dynamic_import: bool,
+    dynamic_import_reasons: BTreeSet<String>,
     /// Local alias -> canonical dynamic loader module (e.g. `"il" -> "importlib"`).
     loader_module_aliases: BTreeMap<String, String>,
     /// Local alias -> canonical dynamic loader callable (e.g. `"load" -> "importlib.import_module"`).
@@ -2220,6 +2228,8 @@ impl ExtractCtx<'_> {
             if orig == "*" {
                 if is_dynamic_import_loader_module(mod_name) {
                     self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("wildcard_import:{mod_name}"));
                 }
                 continue;
             }
@@ -3230,6 +3240,8 @@ impl ExtractCtx<'_> {
                     && is_dynamic_import_loader_module(&canon_mod)
                 {
                     self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("getattr:{canon_mod}"));
                 }
 
                 let handled_explicit_module_arg = extract_explicit_module_call(
@@ -3239,6 +3251,7 @@ impl ExtractCtx<'_> {
                     &mut self.explicit_module_refs,
                     &mut self.pkgutil_package_refs,
                     &mut self.uses_unresolvable_dynamic_import,
+                    &mut self.dynamic_import_reasons,
                 );
 
                 extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
@@ -3316,6 +3329,16 @@ impl ExtractCtx<'_> {
                         taints.push(tag);
                     }
                 }
+                if callee == "exec"
+                    || callee == "eval"
+                    || callee == "pytest.main"
+                    || callee.ends_with(".runpytest_inprocess")
+                    || callee.ends_with(".runpython")
+                {
+                    self.uses_dynamic_file_exec = true;
+                    self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons.insert(callee.to_owned());
+                }
                 if callee == "subprocess.call"
                     || callee == "Popen"
                     || callee.ends_with(".Popen")
@@ -3332,13 +3355,8 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".spec_from_file_location")
                     || callee == "SourceFileLoader"
                     || callee.ends_with(".SourceFileLoader")
-                    || callee == "pytest.main"
                     || callee.ends_with(".runpytest")
                     || callee.ends_with(".runpytest_subprocess")
-                    || callee.ends_with(".runpytest_inprocess")
-                    || callee.ends_with(".runpython")
-                    || callee == "exec"
-                    || callee == "eval"
                     || callee == "compile"
                     || callee == "create_subprocess_exec"
                     || callee.ends_with(".create_subprocess_exec")
@@ -3463,9 +3481,11 @@ impl ExtractCtx<'_> {
                     self.uses_source_introspection = true;
                 }
                 if let Some(dotted) = dotted_expr_name(expr)
-                    && self.resolve_dynamic_import_callee(&dotted).is_some()
+                    && let Some(canon) = self.resolve_dynamic_import_callee(&dotted)
                 {
                     self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("loader_ref:{canon}"));
                 }
                 self.visit_expr(&a.value, taints);
             }
@@ -3587,8 +3607,10 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Name(n) => {
-                if self.resolve_dynamic_import_callee(n.id.as_str()).is_some() {
+                if let Some(canon) = self.resolve_dynamic_import_callee(n.id.as_str()) {
                     self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("loader_ref:{canon}"));
                 }
             }
         }
@@ -4522,6 +4544,7 @@ fn extract_explicit_module_call(
     explicit_out: &mut BTreeSet<(String, Option<String>)>,
     pkgutil_out: &mut BTreeSet<String>,
     uses_unresolvable_dynamic_import: &mut bool,
+    dynamic_import_reasons: &mut BTreeSet<String>,
 ) -> bool {
     // 1. `pkgutil.iter_modules(pkg.__path__)` / `pkgutil.walk_packages(pkg.__path__, prefix="pkg.")`
     if callee == "iter_modules"
@@ -4552,6 +4575,7 @@ fn extract_explicit_module_call(
         }
         if !extracted_any {
             *uses_unresolvable_dynamic_import = true;
+            dynamic_import_reasons.insert(format!("{callee}(<dynamic>)"));
         }
         return false;
     }
@@ -4567,6 +4591,7 @@ fn extract_explicit_module_call(
         || callee.ends_with(".run_path")
     {
         *uses_unresolvable_dynamic_import = true;
+        dynamic_import_reasons.insert(callee.to_owned());
         return false;
     }
 
@@ -4599,6 +4624,7 @@ fn extract_explicit_module_call(
             }
         }
         *uses_unresolvable_dynamic_import = true;
+        dynamic_import_reasons.insert(format!("{callee}(<dynamic>)"));
         return false;
     }
 
@@ -4612,6 +4638,7 @@ fn extract_explicit_module_call(
             }
         }
         *uses_unresolvable_dynamic_import = true;
+        dynamic_import_reasons.insert(format!("{callee}(<dynamic>)"));
         return false;
     }
 
@@ -4662,6 +4689,7 @@ fn extract_explicit_module_call(
         }
     } else if mark_unresolvable_kind == 1 {
         *uses_unresolvable_dynamic_import = true;
+        dynamic_import_reasons.insert(format!("{callee}(<dynamic>)"));
     } else if mark_unresolvable_kind == 2 {
         let arg_expr = call.args.first().or_else(|| {
             call.keywords
@@ -4673,6 +4701,7 @@ fn extract_explicit_module_call(
             && !matches!(expr, Expr::Name(_) | Expr::Attribute(_))
         {
             *uses_unresolvable_dynamic_import = true;
+            dynamic_import_reasons.insert(format!("{callee}(<dynamic>)"));
         }
     }
     false

@@ -34,8 +34,8 @@ pub use dynamic::{
     AggregatedDynamicDeps, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, base_nodeid,
 };
 pub use graph::{
-    BuildTimings, CacheSafety, ChangedFileSpec, DependencyGraph, EdgeDetail, EdgeKind, GraphConfig,
-    ImpactResult, ImpactedTestFile, SymbolFilter,
+    BuildTimings, CacheSafety, ChangedFileSpec, DependencyGraph, DynamicImportSource, EdgeDetail,
+    EdgeKind, GraphConfig, ImpactResult, ImpactedTestFile, SymbolFilter,
 };
 pub use key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 pub use parser::{
