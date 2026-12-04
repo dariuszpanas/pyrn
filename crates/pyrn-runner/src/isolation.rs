@@ -2199,6 +2199,7 @@ async fn invoke_coverage_batch(
     cov_omit: &[String],
     specs: &[CoverageReportKind],
     fail_under: Option<f64>,
+    env_overrides: &BTreeMap<String, String>,
 ) -> Result<CovBatchOutput> {
     let resolved_rc = cov_config.map(|rc| {
         if rc.is_absolute() {
@@ -2252,14 +2253,19 @@ async fn invoke_coverage_batch(
         .arg(COVERAGE_BATCH_PY)
         .arg(req_payload.to_string())
         .current_dir(project_root)
-        .env("COVERAGE_FILE", data_file)
-        .env("PYTHONUTF8", "1")
-        .env_remove("PYTHONDONTWRITEBYTECODE")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    if selective {
-        cmd.env_remove("PYTHONPYCACHEPREFIX");
-    } else if let Some(ref pycache) = pycache_prefix {
+    for (k, v) in env_overrides {
+        if v == crate::supervisor::ENV_REMOVE_SENTINEL {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env("COVERAGE_FILE", data_file)
+        .env("PYTHONUTF8", "1")
+        .env_remove("PYTHONDONTWRITEBYTECODE");
+    if let Some(ref pycache) = pycache_prefix {
         cmd.env("PYTHONPYCACHEPREFIX", pycache);
     }
 
@@ -2378,6 +2384,44 @@ pub async fn merge_and_report_coverage_shards(
     fail_under: Option<f64>,
     skip_reports: bool,
 ) -> Result<(Option<PathBuf>, CoverageReportOutcome)> {
+    let empty_env = BTreeMap::new();
+    merge_and_report_coverage_shards_with_env(
+        python_exe,
+        project_root,
+        shard_dir,
+        target_cov_file,
+        cov_config,
+        cov_append,
+        cov_source,
+        cov_include,
+        cov_omit,
+        specs,
+        fail_under,
+        skip_reports,
+        &empty_env,
+    )
+    .await
+}
+
+/// Like [`merge_and_report_coverage_shards`], applying per-run environment overrides (including
+/// [`crate::supervisor::ENV_REMOVE_SENTINEL`] removals) to the coverage subprocess so `.coveragerc`
+/// `${VAR}` substitutions and env-dependent output paths match the worker execution environment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn merge_and_report_coverage_shards_with_env(
+    python_exe: &str,
+    project_root: &Path,
+    shard_dir: &Path,
+    target_cov_file: &Path,
+    cov_config: Option<&Path>,
+    cov_append: bool,
+    cov_source: &[String],
+    cov_include: &[String],
+    cov_omit: &[String],
+    specs: &[CoverageReportKind],
+    fail_under: Option<f64>,
+    skip_reports: bool,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<(Option<PathBuf>, CoverageReportOutcome)> {
     let mut shards = Vec::new();
     if let Ok(entries) = fs::read_dir(shard_dir) {
         for entry in entries.flatten() {
@@ -2425,6 +2469,7 @@ pub async fn merge_and_report_coverage_shards(
         cov_omit,
         specs,
         fail_under,
+        env_overrides,
     )
     .await;
     // Always clean up ephemeral shard directory after combine finishes.
@@ -2562,6 +2607,37 @@ pub async fn generate_coverage_reports(
     specs: &[CoverageReportKind],
     fail_under: Option<f64>,
 ) -> Result<CoverageReportOutcome> {
+    let empty_env = BTreeMap::new();
+    generate_coverage_reports_with_env(
+        python_exe,
+        project_root,
+        data_file,
+        cov_config,
+        cov_source,
+        cov_include,
+        cov_omit,
+        specs,
+        fail_under,
+        &empty_env,
+    )
+    .await
+}
+
+/// Like [`generate_coverage_reports`], forwarding per-run environment overrides (including
+/// [`crate::supervisor::ENV_REMOVE_SENTINEL`] removals) to the coverage report subprocess.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_coverage_reports_with_env(
+    python_exe: &str,
+    project_root: &Path,
+    data_file: &Path,
+    cov_config: Option<&Path>,
+    cov_source: &[String],
+    cov_include: &[String],
+    cov_omit: &[String],
+    specs: &[CoverageReportKind],
+    fail_under: Option<f64>,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<CoverageReportOutcome> {
     let parsed = invoke_coverage_batch(
         python_exe,
         project_root,
@@ -2576,6 +2652,7 @@ pub async fn generate_coverage_reports(
         cov_omit,
         specs,
         fail_under,
+        env_overrides,
     )
     .await?;
 

@@ -15,11 +15,12 @@ use crate::discovery::{
 use crate::isolation::{
     CacheLayout, CoverageReportKind, SELECTIVE_PYCACHE_BOOTSTRAP_PY, WorkerSandbox,
     clean_canonical_path, extract_config_file_from_addopts, extract_config_file_from_args,
-    generate_auth_token, generate_coverage_reports, has_non_empty_cov_filters,
-    invalidate_pycache_for_rel_paths, invalidate_stale_pycache, merge_and_report_coverage_shards,
-    prepare_pycache_prefix, resolve_cov_config, sanitize_pytest_addopts, short_sandbox_root,
-    should_use_selective_pycache_bootstrap, spawn_stale_sandbox_sweep, validate_cov_fail_under,
-    validate_cov_filters, validate_cov_report_specs,
+    generate_auth_token, generate_coverage_reports_with_env, has_non_empty_cov_filters,
+    invalidate_pycache_for_rel_paths, invalidate_stale_pycache,
+    merge_and_report_coverage_shards_with_env, prepare_pycache_prefix, resolve_cov_config,
+    sanitize_pytest_addopts, short_sandbox_root, should_use_selective_pycache_bootstrap,
+    spawn_stale_sandbox_sweep, validate_cov_fail_under, validate_cov_filters,
+    validate_cov_report_specs,
 };
 use crate::progress::LiveProgress;
 use crate::protocol::{
@@ -1370,7 +1371,7 @@ pub async fn execute_cold_run_with_exclusions(
             .cov_out
             .clone()
             .unwrap_or_else(|| cache.default_cov_out_path.clone());
-        let (merged, cov_outcome) = merge_and_report_coverage_shards(
+        let (merged, cov_outcome) = merge_and_report_coverage_shards_with_env(
             &cfg.python_exe,
             &cfg.project_root,
             shard_dir,
@@ -1383,6 +1384,7 @@ pub async fn execute_cold_run_with_exclusions(
             &parsed_cov_reports,
             validated_fail_under,
             cfg.collect_only,
+            &cfg.env_overrides,
         )
         .await?;
         if let Some(merged_path) = merged {
@@ -3686,7 +3688,7 @@ pub(crate) async fn apply_coverage_reports(
         return Ok(());
     };
 
-    let outcome = generate_coverage_reports(
+    let outcome = generate_coverage_reports_with_env(
         &cfg.python_exe,
         &cfg.project_root,
         Path::new(cov_file),
@@ -3696,6 +3698,7 @@ pub(crate) async fn apply_coverage_reports(
         &cfg.cov_omit,
         parsed_reports,
         fail_under,
+        &cfg.env_overrides,
     )
     .await?;
 
