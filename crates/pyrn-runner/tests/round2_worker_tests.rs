@@ -1,0 +1,1609 @@
+//! Round 2 worker regression, soundness, parity, coverage, and performance tests
+//! for `pyrn_worker.py` and `pytest_pyrn_trace.py`.
+
+use pyrn_runner::{RunConfig, SlotRole, TestOutcome, execute_cold_run};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn find_test_python() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
+        && !p.is_empty()
+    {
+        return Some(p);
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        let base = PathBuf::from(venv);
+        for rel in [
+            Path::new("Scripts").join("python.exe"),
+            Path::new("bin").join("python"),
+        ] {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                candidates.push(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    candidates.push("python".to_owned());
+    candidates.push("python3".to_owned());
+    for cand in candidates {
+        if (cand.contains('\\') || cand.contains('/')) && !Path::new(&cand).is_file() {
+            continue;
+        }
+        let ok = Command::new(&cand)
+            .args(["-c", "import pytest"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn python_has_module(python: &str, module: &str) -> bool {
+    Command::new(python)
+        .args(["-c", &format!("import {module}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn worker_script_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("python")
+        .join("pyrn_worker.py")
+}
+
+struct WorkerHarness {
+    child: std::process::Child,
+    writer: std::net::TcpStream,
+    reader: BufReader<std::net::TcpStream>,
+}
+
+impl WorkerHarness {
+    fn spawn(python: &str, mut cfg: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let obj = cfg.as_object_mut().expect("cfg must be object");
+        obj.insert("host".to_owned(), Value::String("127.0.0.1".to_owned()));
+        obj.insert("port".to_owned(), Value::Number(port.into()));
+        obj.entry("auth_token".to_owned())
+            .or_insert_with(|| Value::String("tok-r2".to_owned()));
+        obj.entry("worker_id".to_owned())
+            .or_insert_with(|| Value::String("w0".to_owned()));
+        obj.entry("lane".to_owned())
+            .or_insert_with(|| Value::String("hermetic".to_owned()));
+
+        let child = Command::new(python)
+            .arg(worker_script_path())
+            .arg(cfg.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn worker");
+        let (stream, _) = listener.accept().expect("accept worker");
+        let writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read hello");
+        let hello: Value = serde_json::from_str(&line).expect("parse hello");
+        assert_eq!(hello["event"], "hello");
+        Self {
+            child,
+            writer,
+            reader,
+        }
+    }
+
+    fn send_cmd(&mut self, cmd: Value) {
+        writeln!(self.writer, "{cmd}").expect("write cmd");
+        self.writer.flush().expect("flush cmd");
+    }
+
+    fn read_event(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(serde_json::from_str(&line).expect("parse event")),
+        }
+    }
+
+    fn run_unit(&mut self, cmd: Value) -> Vec<Value> {
+        self.send_cmd(cmd);
+        let mut events = Vec::new();
+        while let Some(ev) = self.read_event() {
+            let kind = ev["event"].as_str().unwrap_or("").to_owned();
+            events.push(ev);
+            if matches!(
+                kind.as_str(),
+                "unit_done" | "unit_collect_error" | "worker_error"
+            ) {
+                break;
+            }
+        }
+        events
+    }
+
+    fn invalidate(&mut self, changed_paths: &[&str]) {
+        self.send_cmd(serde_json::json!({
+            "cmd": "invalidate",
+            "changed_paths": changed_paths,
+        }));
+        let ev = self.read_event().expect("invalidated event");
+        assert_eq!(ev["event"], "invalidated", "unexpected event: {ev}");
+    }
+
+    fn shutdown(mut self) -> (std::process::ExitStatus, Vec<Value>) {
+        self.send_cmd(serde_json::json!({"cmd": "shutdown"}));
+        let mut trailing = Vec::new();
+        while let Some(ev) = self.read_event() {
+            trailing.push(ev);
+        }
+        let status = self.child.wait().expect("wait worker");
+        (status, trailing)
+    }
+}
+
+#[tokio::test]
+async fn r2_16_collection_error_does_not_crash_terminal_reporter_sessionfinish() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_broken_import.py"),
+        "import nonexistent_module_r2_16_xyz\n\ndef test_never():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_pytest_exit.py"),
+        "import pytest\n\ndef test_exit_default():\n    pytest.exit('stop now')\n",
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_broken_import.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("broken import run");
+
+    assert_ne!(rep.exit_code, 0);
+    assert!(
+        !rep.collection_errors.is_empty(),
+        "expected real collection error"
+    );
+    let col_err = &rep.collection_errors[0];
+    assert!(
+        col_err.contains("nonexistent_module_r2_16_xyz"),
+        "expected real ModuleNotFoundError in collection_errors, got: {col_err}"
+    );
+    for r in &rep.results {
+        let lr = r.longrepr.as_deref().unwrap_or("");
+        assert!(
+            !lr.contains("pytest_sessionfinish") && !lr.contains("_report_keyboardinterrupt"),
+            "TerminalReporter.pytest_sessionfinish must NOT crash on collection error: {r:?}"
+        );
+    }
+
+    // Also verify pytest.exit() without explicit returncode does not crash TerminalReporter.
+    let rep_exit = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_pytest_exit.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("pytest.exit run");
+    assert_ne!(rep_exit.exit_code, 0);
+    for r in &rep_exit.results {
+        let lr = r.longrepr.as_deref().unwrap_or("");
+        assert!(
+            !lr.contains("AssertionError") && !lr.contains("_report_keyboardinterrupt"),
+            "pytest.exit() must not crash TerminalReporter.pytest_sessionfinish: {r:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r2_09_teardown_error_promoted_on_skip_and_xfail() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_skip_teardown.py"),
+        r#"import pytest
+
+@pytest.fixture
+def bad_teardown():
+    yield "ok"
+    raise RuntimeError("teardown boom r2_09")
+
+def test_skip_then_teardown_error(bad_teardown):
+    pytest.skip("skipping body")
+
+def test_imperative_xfail_then_teardown_error(bad_teardown):
+    pytest.xfail("imperative xfail")
+
+@pytest.mark.xfail(raises=ValueError, reason="xpass body then runtime teardown")
+def test_xpass_then_teardown_error(bad_teardown):
+    assert True
+"#,
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_skip_teardown.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("skip+teardown run");
+
+    assert_ne!(rep.exit_code, 0, "teardown errors must fail the run");
+    for name in [
+        "test_skip_then_teardown_error",
+        "test_imperative_xfail_then_teardown_error",
+        "test_xpass_then_teardown_error",
+    ] {
+        let r = rep
+            .results
+            .iter()
+            .find(|res| res.nodeid.ends_with(name))
+            .unwrap_or_else(|| panic!("missing result for {name}"));
+        assert_eq!(
+            r.outcome,
+            TestOutcome::Error,
+            "{name} must be promoted to Error on teardown failure: {r:?}"
+        );
+        assert!(
+            r.longrepr
+                .as_deref()
+                .unwrap_or("")
+                .contains("teardown boom r2_09"),
+            "{name} missing teardown traceback: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn r2_02_daemon_untraced_imports_taints_subsequent_traced_run() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_imp.py"),
+        "import os\nVAL = os.environ.get('R2_02_SECRET', 'default')\n\ndef test_ok():\n    assert VAL == 'default'\n",
+    )
+    .unwrap();
+
+    // Worker 1: untraced unit first, then traced unit -> MUST taint!
+    let mut w1 = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let _ = w1.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_imp.py"],
+        "trace": false,
+    }));
+    let u2 = w1.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u2",
+        "paths": ["tests/test_imp.py"],
+        "trace": true,
+    }));
+    let tr2 = u2
+        .iter()
+        .find(|e| e["event"] == "test_result")
+        .expect("u2 test_result");
+    let taints2: Vec<&str> = tr2["trace"]["taint_reasons"]
+        .as_array()
+        .expect("taint_reasons array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        taints2.contains(&"dynamic:daemon_untraced_imports"),
+        "traced unit after untraced unit must be tainted, got: {taints2:?}"
+    );
+    let (st1, _) = w1.shutdown();
+    assert!(st1.success());
+
+    // Worker 2 (control): traced from Unit 1 -> NO daemon_untraced_imports taint.
+    let mut w2 = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let u1_clean = w2.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_imp.py"],
+        "trace": true,
+    }));
+    let tr_clean = u1_clean
+        .iter()
+        .find(|e| e["event"] == "test_result")
+        .expect("clean test_result");
+    let taints_clean: Vec<&str> = tr_clean["trace"]["taint_reasons"]
+        .as_array()
+        .expect("taint_reasons array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !taints_clean.contains(&"dynamic:daemon_untraced_imports"),
+        "traced-from-start worker must not emit daemon_untraced_imports: {taints_clean:?}"
+    );
+    let (st2, _) = w2.shutdown();
+    assert!(st2.success());
+}
+
+#[test]
+fn r2_06_venv_src_editable_data_read_taints_external_file_read() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(repo.join(".venv/src/edep")).unwrap();
+    fs::write(repo.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    fs::write(repo.join(".venv/src/edep/data.json"), "{\"v\": 1}\n").unwrap();
+    fs::write(
+        repo.join("tests/test_venv_src.py"),
+        r#"from pathlib import Path
+
+def test_reads_venv_src_data():
+    p = Path(".venv/src/edep/data.json")
+    assert '"v": 1' in p.read_text(encoding="utf-8")
+
+def test_reads_pyvenv_cfg():
+    p = Path(".venv/pyvenv.cfg")
+    assert "home" in p.read_text(encoding="utf-8")
+"#,
+    )
+    .unwrap();
+
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let evs = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_venv_src.py"],
+        "trace": true,
+        "trace_granularity": "test",
+    }));
+    let results: Vec<&Value> = evs.iter().filter(|e| e["event"] == "test_result").collect();
+    let src_res = results
+        .iter()
+        .find(|e| {
+            e["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_reads_venv_src_data")
+        })
+        .expect("src_res");
+    let src_taints: Vec<&str> = src_res["trace"]["taint_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        src_taints.contains(&"dynamic:external_file_read"),
+        "<venv>/src/ data read must trigger dynamic:external_file_read, got: {src_taints:?}"
+    );
+
+    let cfg_res = results
+        .iter()
+        .find(|e| {
+            e["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_reads_pyvenv_cfg")
+        })
+        .expect("cfg_res");
+    let cfg_taints: Vec<&str> = cfg_res["trace"]["taint_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !cfg_taints.contains(&"dynamic:external_file_read"),
+        "pyvenv.cfg read should remain benign, got: {cfg_taints:?}"
+    );
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+}
+
+#[test]
+fn r2_08_worker_allows_custom_pytest_collect_file_non_py_targets() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests/specs")).unwrap();
+    fs::write(
+        repo.join("conftest.py"),
+        r#"import json
+import pytest
+
+class JsonSpecItem(pytest.Item):
+    def __init__(self, name, parent, expected):
+        super().__init__(name, parent)
+        self.expected = expected
+
+    def runtest(self):
+        assert self.expected is True
+
+class JsonSpecFile(pytest.File):
+    def collect(self):
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        for case in data:
+            yield JsonSpecItem.from_parent(self, name=case["name"], expected=case["ok"])
+
+def pytest_collect_file(file_path, parent):
+    if file_path.name.endswith(".spec.json"):
+        return JsonSpecFile.from_parent(parent, path=file_path)
+    return None
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/specs/math.spec.json"),
+        r#"[{"name": "pass_case", "ok": true}, {"name": "fail_case", "ok": false}]"#,
+    )
+    .unwrap();
+
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    // 1. Explicit non-.py target file.
+    let evs_file = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u_file",
+        "paths": ["tests/specs/math.spec.json"],
+    }));
+    let file_results: Vec<&Value> = evs_file
+        .iter()
+        .filter(|e| e["event"] == "test_result")
+        .collect();
+    assert_eq!(
+        file_results.len(),
+        2,
+        "expected 2 custom spec items: {evs_file:?}"
+    );
+    assert_eq!(file_results[0]["outcome"], "passed");
+    assert_eq!(file_results[1]["outcome"], "failed");
+
+    // 2. Directory target subtree containing non-.py spec file.
+    let evs_dir = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u_dir",
+        "paths": ["tests/specs"],
+    }));
+    let dir_results: Vec<&Value> = evs_dir
+        .iter()
+        .filter(|e| e["event"] == "test_result")
+        .collect();
+    assert_eq!(
+        dir_results.len(),
+        2,
+        "expected 2 custom spec items via dir target: {evs_dir:?}"
+    );
+
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+}
+
+#[test]
+fn r2_17_asyncio_socketpair_not_tainted_while_user_socket_connect_is_tainted() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_async_vs_socket.py"),
+        r#"import asyncio
+import socket
+import unittest
+
+async def _add(a, b):
+    await asyncio.sleep(0)
+    return a + b
+
+def test_pure_asyncio_run():
+    assert asyncio.run(_add(2, 3)) == 5
+
+class TestIsolatedAsync(unittest.IsolatedAsyncioTestCase):
+    async def test_isolated_case(self):
+        assert await _add(10, 20) == 30
+
+def test_stdlib_socketpair():
+    s1, s2 = socket.socketpair()
+    try:
+        s1.sendall(b"hi")
+        assert s2.recv(2) == b"hi"
+    finally:
+        s1.close()
+        s2.close()
+
+def test_real_user_loopback_connect():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        cli.connect(("127.0.0.1", port))
+        conn, _ = srv.accept()
+        conn.close()
+    finally:
+        cli.close()
+        srv.close()
+"#,
+    )
+    .unwrap();
+
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let evs = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_async_vs_socket.py"],
+        "trace": true,
+        "trace_granularity": "test",
+    }));
+    let results: Vec<&Value> = evs.iter().filter(|e| e["event"] == "test_result").collect();
+    assert_eq!(results.len(), 4);
+
+    for clean_name in [
+        "test_pure_asyncio_run",
+        "test_isolated_case",
+        "test_stdlib_socketpair",
+    ] {
+        let r = results
+            .iter()
+            .find(|e| e["nodeid"].as_str().unwrap_or("").ends_with(clean_name))
+            .unwrap_or_else(|| panic!("missing {clean_name}"));
+        assert_eq!(r["outcome"], "passed", "{clean_name} failed: {r}");
+        let taints: Vec<&str> = r["trace"]["taint_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !taints.contains(&"dynamic:socket.connect"),
+            "{clean_name} must NOT be tainted with dynamic:socket.connect, got: {taints:?}"
+        );
+    }
+
+    let real_sock = results
+        .iter()
+        .find(|e| {
+            e["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_real_user_loopback_connect")
+        })
+        .expect("real_sock");
+    assert_eq!(real_sock["outcome"], "passed");
+    let sock_taints: Vec<&str> = real_sock["trace"]["taint_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        sock_taints.contains(&"dynamic:socket.connect"),
+        "real user socket.connect MUST remain tainted, got: {sock_taints:?}"
+    );
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+}
+
+#[tokio::test]
+async fn r2_21_fast_path_preserves_module_class_fixtures_and_reports_unit_teardown_error() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_scope_preserve.py"),
+        r#"import pytest
+
+MOD_SETUPS = 0
+CLS_SETUPS = 0
+
+@pytest.fixture(scope="module")
+def mod_fix():
+    global MOD_SETUPS
+    MOD_SETUPS += 1
+    return MOD_SETUPS
+
+@pytest.fixture(scope="class")
+def cls_fix():
+    global CLS_SETUPS
+    CLS_SETUPS += 1
+    return CLS_SETUPS
+
+def test_1_uses_mod(mod_fix):
+    assert mod_fix == 1
+
+def test_2_zero_fixtures_fast_path():
+    assert 1 + 1 == 2
+
+def test_3_still_same_mod(mod_fix):
+    assert mod_fix == 1
+
+class TestClassScope:
+    def test_a_uses_cls(self, cls_fix):
+        assert cls_fix == 1
+
+    def test_b_zero_fixtures(self):
+        assert 2 + 2 == 4
+
+    def test_c_still_same_cls(self, cls_fix):
+        assert cls_fix == 1
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_unit_teardown_err.py"),
+        r#"import pytest
+
+@pytest.fixture(scope="module")
+def exploding_mod():
+    yield "ok"
+    raise RuntimeError("unit end module teardown boom")
+
+def test_1_fail(exploding_mod):
+    assert False, "first failure triggers maxfail"
+
+def test_2_skipped_by_maxfail(exploding_mod):
+    assert True
+"#,
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_scope_preserve.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        fast_path: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("scope preserve run");
+    assert_eq!(
+        rep.exit_code, 0,
+        "fast-path must not tear down enclosing module/class fixtures: {:?}",
+        rep.results
+    );
+    assert_eq!(rep.passed, 6);
+    assert!(
+        rep.results
+            .iter()
+            .find(|r| r.nodeid.ends_with("test_2_zero_fixtures_fast_path"))
+            .is_some_and(|r| r.fast_path),
+        "test_2_zero_fixtures_fast_path must execute on fast path: {:?}",
+        rep.results
+    );
+
+    // Part B: maxfail breaks early before test_2, so exploding_mod tears down at unit end.
+    let rep_td = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_unit_teardown_err.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        maxfail: Some(1),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("unit teardown err run");
+    assert_ne!(rep_td.exit_code, 0);
+    assert!(
+        rep_td.results.iter().any(|r| {
+            r.outcome == TestOutcome::Error
+                && r.longrepr
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("unit end module teardown boom")
+        }),
+        "unit-end teardown error must be surfaced, got: {:?}",
+        rep_td.results
+    );
+}
+
+#[test]
+fn r2_23_daemon_invalidate_evicts_transitive_importers_and_parent_attrs() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    fs::write(repo.join("pkg/leaf.py"), "VAL = 1\n").unwrap();
+    fs::write(repo.join("pkg/mid.py"), "from pkg.leaf import VAL\n").unwrap();
+    fs::write(
+        repo.join("tests/test_chain.py"),
+        "from pkg import mid\n\ndef test_val():\n    assert mid.VAL == 1\n",
+    )
+    .unwrap();
+
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let ev1 = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_chain.py"],
+    }));
+    let r1 = ev1
+        .iter()
+        .find(|e| e["event"] == "test_result")
+        .expect("r1");
+    assert_eq!(r1["outcome"], "passed");
+
+    // Edit ONLY pkg/leaf.py and tests/test_chain.py (pkg/mid.py is untouched!).
+    fs::write(repo.join("pkg/leaf.py"), "VAL = 2\n").unwrap();
+    fs::write(
+        repo.join("tests/test_chain.py"),
+        "from pkg import mid\n\ndef test_val():\n    assert mid.VAL == 2\n",
+    )
+    .unwrap();
+    w.invalidate(&["pkg/leaf.py", "tests/test_chain.py"]);
+
+    let ev2 = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u2",
+        "paths": ["tests/test_chain.py"],
+    }));
+    let r2 = ev2
+        .iter()
+        .find(|e| e["event"] == "test_result")
+        .expect("r2");
+    assert_eq!(
+        r2["outcome"], "passed",
+        "transitive importer pkg.mid must be evicted on invalidate: {r2}"
+    );
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+}
+
+#[test]
+fn r2_25_and_r2_30_cov_cleanup_and_malformed_config_errors() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    if !python_has_module(&python, "coverage") {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("bad.coveragerc"), "[run\nbroken_syntax\n").unwrap();
+    fs::write(
+        repo.join("tests/test_broken.py"),
+        "import nonexistent_mod_r2_25\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_check_mon.py"),
+        r#"import sys
+
+def test_cov_tool_not_leaked():
+    if hasattr(sys, "monitoring"):
+        assert sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is None
+"#,
+    )
+    .unwrap();
+
+    // 1. R2-30 cold boot with malformed --cov-config must fail fast with exit 2 and stderr error.
+    let bad_cfg = serde_json::json!({
+        "host": "127.0.0.1",
+        "port": 1,
+        "auth_token": "tok",
+        "worker_id": "w0",
+        "lane": "hermetic",
+        "project_root": repo.to_string_lossy(),
+        "cov_data_file": repo.join(".coverage.bad").to_string_lossy(),
+        "cov_config": repo.join("bad.coveragerc").to_string_lossy(),
+    });
+    let out = Command::new(&python)
+        .arg(worker_script_path())
+        .arg(bad_cfg.to_string())
+        .output()
+        .expect("run malformed cov worker");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "malformed cov-config must exit 2, got: {:?}",
+        out.status
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("coverage initialization failed"),
+        "expected coverage initialization error on stderr, got: {stderr}"
+    );
+
+    // 2. R2-25 daemon collect error during --cov stops coverage cleanly before next non-cov unit,
+    // and R2-30 daemon malformed --cov-config emits worker_error.
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let ev_col = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u_cov_err",
+        "paths": ["tests/test_broken.py"],
+        "cov_data_file": repo.join(".coverage.u1").to_string_lossy(),
+    }));
+    assert!(
+        ev_col.iter().any(|e| e["event"] == "unit_collect_error"),
+        "expected unit_collect_error: {ev_col:?}"
+    );
+
+    let ev_non_cov = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u_non_cov",
+        "paths": ["tests/test_check_mon.py"],
+    }));
+    let r_nc = ev_non_cov
+        .iter()
+        .find(|e| e["event"] == "test_result")
+        .expect("non-cov test_result");
+    assert_eq!(
+        r_nc["outcome"], "passed",
+        "coverage must not leak onto subsequent non-cov unit after collect error: {r_nc}"
+    );
+
+    let ev_bad = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u_bad_cfg",
+        "paths": ["tests/test_check_mon.py"],
+        "cov_data_file": repo.join(".coverage.u3").to_string_lossy(),
+        "cov_config": repo.join("bad.coveragerc").to_string_lossy(),
+    }));
+    assert!(
+        ev_bad.iter().any(|e| {
+            e["event"] == "worker_error"
+                && e["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("coverage initialization failed")
+        }),
+        "expected worker_error on malformed daemon cov_config: {ev_bad:?}"
+    );
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+}
+
+#[test]
+fn r2_27_cold_cov_incremental_save_survives_hard_exit() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    if !python_has_module(&python, "coverage") {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    fs::write(repo.join("pkg/alpha.py"), "def ok_a():\n    return 1\n").unwrap();
+    fs::write(repo.join("pkg/beta.py"), "def ok_b():\n    return 2\n").unwrap();
+    fs::write(
+        repo.join("tests/test_1_alpha.py"),
+        "from pkg.alpha import ok_a\n\ndef test_a():\n    assert ok_a() == 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_2_crash.py"),
+        "import os\nfrom pkg.beta import ok_b\n\ndef test_b_before_crash():\n    assert ok_b() == 2\n\ndef test_c_hard_exit():\n    os._exit(1)\n",
+    )
+    .unwrap();
+
+    let cov_file = repo.join(".coverage.w0");
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({
+            "project_root": repo.to_string_lossy(),
+            "cov_data_file": cov_file.to_string_lossy(),
+            "cov_source": ["pkg"],
+        }),
+    );
+    // Run batched unit containing both files (alpha passes, beta passes, then os._exit(1)).
+    w.send_cmd(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_1_alpha.py", "tests/test_2_crash.py"],
+    }));
+    // Drain until EOF caused by os._exit(1).
+    while w.read_event().is_some() {}
+    let st = w.child.wait().expect("wait crashed worker");
+    assert!(!st.success(), "worker must exit non-zero via os._exit(1)");
+    assert!(
+        cov_file.is_file(),
+        "coverage shard file must exist after hard exit"
+    );
+
+    // Inspect recorded lines via coverage.CoverageData.
+    let inspect = Command::new(&python)
+        .args([
+            "-c",
+            "import coverage, json, pathlib, sys; d = coverage.CoverageData(basename=sys.argv[1]); d.read(); print(json.dumps({pathlib.Path(f).name: sorted(d.lines(f) or []) for f in d.measured_files()}))",
+            &cov_file.to_string_lossy(),
+        ])
+        .output()
+        .expect("inspect cov shard");
+    assert!(inspect.status.success());
+    let data: Value = serde_json::from_slice(&inspect.stdout).expect("parse cov inspection JSON");
+    assert!(
+        data["alpha.py"]
+            .as_array()
+            .is_some_and(|a| a.contains(&serde_json::json!(2))),
+        "alpha.py covered lines must survive hard exit: {data}"
+    );
+    assert!(
+        data["beta.py"]
+            .as_array()
+            .is_some_and(|a| a.contains(&serde_json::json!(2))),
+        "beta.py covered lines before hard exit must survive: {data}"
+    );
+}
+
+#[test]
+fn r2_34_parametrized_session_fixture_and_linked_conftest_across_units() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let log_path = tmp.path().join("sess_param.log");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        format!(
+            r#"import pytest
+from pathlib import Path
+
+LOG = Path({:?})
+
+@pytest.fixture(scope="session", params=["alpha", "beta"])
+def shared_param(request):
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(f"setup:{{request.param}}\n")
+    yield request.param
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(f"teardown:{{request.param}}\n")
+"#,
+            log_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_u1.py"),
+        "def test_1(shared_param):\n    assert shared_param in ('alpha', 'beta')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_u2.py"),
+        "def test_2(shared_param):\n    assert shared_param in ('alpha', 'beta')\n",
+    )
+    .unwrap();
+
+    // Also create a symlinked / junctioned test subdirectory with its own conftest.py.
+    let ext_sub = tmp.path().join("ext_sub");
+    fs::create_dir_all(&ext_sub).unwrap();
+    fs::write(
+        ext_sub.join("conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef jfix():\n    return 'from-linked'\n",
+    )
+    .unwrap();
+    fs::write(
+        ext_sub.join("test_ja.py"),
+        "def test_ja(jfix):\n    assert jfix == 'from-linked'\n",
+    )
+    .unwrap();
+    fs::write(
+        ext_sub.join("test_jb.py"),
+        "def test_jb(jfix):\n    assert jfix == 'from-linked'\n",
+    )
+    .unwrap();
+
+    let link_dir = repo.join("tests/linked_sub");
+    let link_created = {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_dir.to_string_lossy(),
+                    &ext_sub.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ext_sub, &link_dir).is_ok()
+        }
+    };
+
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({
+            "project_root": repo.to_string_lossy(),
+            "conftest_seed_dir": repo.join("tests").to_string_lossy(),
+        }),
+    );
+    for (uid, path) in [("u1", "tests/test_u1.py"), ("u2", "tests/test_u2.py")] {
+        let evs = w.run_unit(serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": uid,
+            "paths": [path],
+        }));
+        let res: Vec<&Value> = evs.iter().filter(|e| e["event"] == "test_result").collect();
+        assert_eq!(res.len(), 2, "{uid} expected 2 param tests: {evs:?}");
+        assert!(
+            res.iter().all(|r| r["outcome"] == "passed"),
+            "{uid}: {res:?}"
+        );
+    }
+
+    if link_created {
+        for (uid, path) in [
+            ("uj1", "tests/linked_sub/test_ja.py"),
+            ("uj2", "tests/linked_sub/test_jb.py"),
+        ] {
+            let evs = w.run_unit(serde_json::json!({
+                "cmd": "run_unit",
+                "unit_id": uid,
+                "paths": [path],
+            }));
+            let r = evs
+                .iter()
+                .find(|e| e["event"] == "test_result")
+                .unwrap_or_else(|| panic!("missing result for {uid}: {evs:?}"));
+            assert_eq!(
+                r["outcome"], "passed",
+                "linked conftest fixture must survive into {uid}: {r}"
+            );
+        }
+    }
+
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+
+    let log_lines: Vec<String> = fs::read_to_string(&log_path)
+        .expect("read log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let setups = log_lines.iter().filter(|l| l.starts_with("setup:")).count();
+    let teardowns = log_lines
+        .iter()
+        .filter(|l| l.starts_with("teardown:"))
+        .count();
+    assert_eq!(
+        setups, 2,
+        "parametrized session fixture must setup once per param across units, got: {log_lines:?}"
+    );
+    assert_eq!(
+        teardowns, 2,
+        "parametrized session fixture must teardown once per param at worker exit, got: {log_lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn r2_35_fast_path_respects_pyfunc_call_exception_interact_and_return_warning() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let hook_log = tmp.path().join("hooks.log");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nfilterwarnings = [\"error\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        format!(
+            r#"from pathlib import Path
+
+LOG = Path({:?})
+
+def pytest_pyfunc_call(pyfuncitem):
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(f"pyfunc_call:{{pyfuncitem.name}}\n")
+    return None
+
+def pytest_exception_interact(node, call, report):
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(f"exception_interact:{{node.name}}\n")
+"#,
+            hook_log.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_hooks.py"),
+        "def test_ok():\n    assert 1 == 1\n\ndef test_boom():\n    assert False\n",
+    )
+    .unwrap();
+
+    // Part A: custom pytest_pyfunc_call & pytest_exception_interact must fire with fast_path=true.
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_hooks.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        fast_path: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("hooks run");
+    assert_ne!(rep.exit_code, 0);
+    let logged = fs::read_to_string(&hook_log).expect("hook log");
+    assert!(
+        logged.contains("pyfunc_call:test_ok"),
+        "pytest_pyfunc_call was bypassed by fast-path: {logged}"
+    );
+    assert!(
+        logged.contains("exception_interact:test_boom"),
+        "pytest_exception_interact was bypassed by fast-path: {logged}"
+    );
+
+    // Part B: standalone repo with NO custom hooks (so direct fast-path runs) returning non-None
+    // under filterwarnings=["error"] MUST fail with PytestReturnNotNoneWarning!
+    let tmp_ret = tempfile::tempdir().expect("temp ret repo");
+    let repo_ret = tmp_ret.path().to_path_buf();
+    fs::create_dir_all(repo_ret.join("tests")).unwrap();
+    fs::write(
+        repo_ret.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nfilterwarnings = [\"error\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_ret.join("tests/test_ret.py"),
+        "def test_returns_value():\n    return 42\n",
+    )
+    .unwrap();
+    let rep_ret = execute_cold_run(&RunConfig {
+        project_root: repo_ret,
+        python_exe: python,
+        targets: vec!["tests/test_ret.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        fast_path: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("return non-none run");
+    assert_ne!(
+        rep_ret.exit_code, 0,
+        "non-None return under filterwarnings=error must fail in fast-path: {:?}",
+        rep_ret.results
+    );
+    let r = &rep_ret.results[0];
+    assert!(
+        r.fast_path,
+        "test_returns_value must execute on fast path: {r:?}"
+    );
+    assert_eq!(r.outcome, TestOutcome::Failed);
+    assert!(
+        r.longrepr
+            .as_deref()
+            .unwrap_or("")
+            .contains("PytestReturnNotNoneWarning"),
+        "expected PytestReturnNotNoneWarning, got: {r:?}"
+    );
+}
+
+#[tokio::test]
+async fn r2_36_multi_attempt_protocol_preserves_genuine_non_rerun_failure() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        r#"from _pytest.runner import runtestprotocol
+
+def pytest_runtest_protocol(item, nextitem):
+    # Attempt 1 logs a genuine non-rerun failure; attempt 2 passes.
+    runtestprotocol(item, nextitem=nextitem)
+    runtestprotocol(item, nextitem=nextitem)
+    return True
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_double.py"),
+        "COUNT = 0\n\ndef test_fail_then_pass():\n    global COUNT\n    COUNT += 1\n    assert COUNT >= 2, 'attempt 1 genuine failure'\n",
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_double.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("multi-attempt run");
+    assert_ne!(
+        rep.exit_code, 0,
+        "genuine non-rerun failure on attempt 1 must not be hidden by attempt 2 pass: {:?}",
+        rep.results
+    );
+    assert_eq!(rep.results[0].outcome, TestOutcome::Failed);
+}
+
+#[tokio::test]
+async fn r2_37_strip_xdist3_maxschedchunk_and_testrunuid_addopts() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        r#"[tool.pytest.ini_options]
+addopts = "-n auto --maxschedchunk 2 --maxschedchunk=4 --testrunuid=uid123 --testrunuid uid456 -m 'not slow'"
+markers = ["slow: slow test"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_xdist3.py"),
+        "import pytest\n\ndef test_fast():\n    assert True\n\n@pytest.mark.slow\ndef test_slow():\n    assert False\n",
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_xdist3.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("xdist3 addopts run");
+    assert_eq!(
+        rep.exit_code, 0,
+        "xdist 3.x addopts must be stripped cleanly: results={:?}, collect_errors={:?}",
+        rep.results, rep.collection_errors
+    );
+    assert_eq!(rep.passed, 1);
+    assert_eq!(rep.deselected, 1);
+}
+
+#[tokio::test]
+async fn r2_43_clean_skip_and_xfail_reason_formatting() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_reasons.py"),
+        r#"import pytest
+
+def test_skip_msg():
+    pytest.skip("clean skip message r2_43")
+
+@pytest.mark.xfail(reason="clean xfail reason r2_43")
+def test_xfail_msg():
+    assert 1 == 2
+"#,
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_reasons.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        fast_path: false,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("reasons run");
+    assert_eq!(rep.exit_code, 0);
+
+    let sk = rep
+        .results
+        .iter()
+        .find(|r| r.nodeid.ends_with("test_skip_msg"))
+        .expect("skip result");
+    let sk_lr = sk.longrepr.as_deref().unwrap_or("");
+    assert_eq!(
+        sk_lr, "clean skip message r2_43",
+        "skip reason must not leak raw Python 3-tuple repr"
+    );
+
+    let xf = rep
+        .results
+        .iter()
+        .find(|r| r.nodeid.ends_with("test_xfail_msg"))
+        .expect("xfail result");
+    let xf_lr = xf.longrepr.as_deref().unwrap_or("");
+    assert!(
+        xf_lr.contains("clean xfail reason r2_43"),
+        "xfail reason must preserve wasxfail message, got: {xf_lr}"
+    );
+}
+
+#[test]
+fn opt_2_select_shard_splits_oversized_stateless_class_and_keeps_stateful_class_intact() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    // Mixed file: TestHuge (24 stateless tests) + 4 TestTiny classes (1 test each).
+    let mut mixed = String::from("class TestHuge:\n");
+    for i in 0..24 {
+        mixed.push_str(&format!("    def test_h_{i}(self):\n        assert True\n"));
+    }
+    for i in 0..4 {
+        mixed.push_str(&format!(
+            "\nclass TestTiny{i}:\n    def test_t(self):\n        assert True\n"
+        ));
+    }
+    fs::write(repo.join("tests/test_mixed.py"), mixed).unwrap();
+
+    // Stateful class-fixture file: TestStateful (8 tests sharing scope="class" fixture).
+    let mut stateful = String::from(
+        "import pytest\n\n@pytest.fixture(scope='class')\ndef cls_state():\n    return []\n\nclass TestStateful:\n",
+    );
+    for i in 0..8 {
+        stateful.push_str(&format!(
+            "    def test_s_{i}(self, cls_state):\n        cls_state.append({i})\n        assert len(cls_state) == {n}\n",
+            n = i + 1
+        ));
+    }
+    stateful.push_str("\nclass TestOther:\n    def test_o(self):\n        assert True\n");
+    fs::write(repo.join("tests/test_stateful.py"), stateful).unwrap();
+
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let mut seen_mixed: HashSet<String> = HashSet::new();
+    let mut shard_sizes: Vec<usize> = Vec::new();
+    for shard_idx in 0..4 {
+        let evs = w.run_unit(serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": format!("mix_{shard_idx}"),
+            "paths": ["tests/test_mixed.py"],
+            "shard_index": shard_idx,
+            "shard_total": 4,
+            "collect_only": true,
+        }));
+        let col = evs
+            .iter()
+            .find(|e| e["event"] == "unit_collected")
+            .expect("unit_collected");
+        let nids: Vec<String> = col["nodeids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        shard_sizes.push(nids.len());
+        for nid in nids {
+            assert!(
+                seen_mixed.insert(nid.clone()),
+                "duplicate sharded nodeid: {nid}"
+            );
+        }
+    }
+    assert_eq!(seen_mixed.len(), 28, "all 28 mixed tests must be covered");
+    let max_shard = *shard_sizes.iter().max().unwrap();
+    assert!(
+        max_shard <= 9,
+        "TestHuge (24 items) must be split across shards, got shard sizes: {shard_sizes:?}"
+    );
+
+    // Stateful class must NOT be split across shards.
+    let mut stateful_shards_with_cls = 0usize;
+    for shard_idx in 0..2 {
+        let evs = w.run_unit(serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": format!("st_{shard_idx}"),
+            "paths": ["tests/test_stateful.py"],
+            "shard_index": shard_idx,
+            "shard_total": 2,
+        }));
+        let col = evs
+            .iter()
+            .find(|e| e["event"] == "unit_collected")
+            .expect("unit_collected");
+        let nids: Vec<&str> = col["nodeids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if nids.iter().any(|n| n.contains("TestStateful")) {
+            stateful_shards_with_cls += 1;
+        }
+        for r in evs.iter().filter(|e| e["event"] == "test_result") {
+            assert_eq!(r["outcome"], "passed", "stateful class test failed: {r}");
+        }
+    }
+    assert_eq!(
+        stateful_shards_with_cls, 1,
+        "stateful scope='class' fixture class must remain in a single shard"
+    );
+
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+}
+
+#[test]
+fn opt_12_two_tool_id_monitoring_captures_repo_code_per_test() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("pkg/util.py"),
+        "def shared_helper(x):\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_mon.py"),
+        r#"from pkg.util import shared_helper
+
+def test_one():
+    assert shared_helper(1) == 2
+
+def test_two():
+    assert shared_helper(2) == 4
+
+def test_three():
+    assert shared_helper(3) == 6
+"#,
+    )
+    .unwrap();
+
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let evs = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_mon.py"],
+        "trace": true,
+        "trace_granularity": "test",
+        "trace_symbols": true,
+    }));
+    let results: Vec<&Value> = evs.iter().filter(|e| e["event"] == "test_result").collect();
+    assert_eq!(results.len(), 3);
+    for r in results {
+        assert_eq!(r["outcome"], "passed");
+        let files: Vec<&str> = r["trace"]["executed_py_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let syms: Vec<&str> = r["trace"]["executed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            files.contains(&"pkg/util.py"),
+            "every test must capture pkg/util.py under two-tool-id monitoring: {r}"
+        );
+        assert!(
+            syms.contains(&"pkg/util.py::shared_helper"),
+            "every test must capture pkg/util.py::shared_helper symbol: {r}"
+        );
+    }
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+}
