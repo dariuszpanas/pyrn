@@ -16,7 +16,7 @@ Pin to a full commit SHA (recommended for supply-chain hygiene) or a release tag
 ```yaml
 - name: Run pytest suite via pyrn
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.3.1
+  uses: dariuszpanas/pyrn@v0.4.0
   with:
     command: run
     workers: "4"
@@ -45,7 +45,7 @@ Combine `actions/cache@v4` with `tia: "true"` and `cache: "true"` to skip unaffe
       pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-
 
 - name: Run impacted tests with CAS cache
-  uses: dariuszpanas/pyrn@v0.3.1
+  uses: dariuszpanas/pyrn@v0.4.0
   with:
     command: run
     tia: "true"
@@ -83,7 +83,7 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
 
 - name: Run impacted tests and update dynamic trace
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.3.1
+  uses: dariuszpanas/pyrn@v0.4.0
   with:
     command: run
     tia: "true"
@@ -175,7 +175,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `no-sqlite-template` | `"false"` | Disable SQLite migration template cloning (`--no-sqlite-template`). |
 | `all-files` | `"false"` | List every selected file in `plan` output (`--all-files`). |
 | `extra-args` | `""` | Extra pytest arguments forwarded after `--` (supports multiline inputs, quoted arguments, and Windows backslash paths). |
-| `version` | `"0.3.1"` | Verified release version of `pyrn` to install. |
+| `version` | `"0.4.0"` | Verified release version of `pyrn` to install. |
 | `step-summary` | `"true"` | Append a structured Markdown summary table to `$GITHUB_STEP_SUMMARY`. |
 
 ## Action outputs

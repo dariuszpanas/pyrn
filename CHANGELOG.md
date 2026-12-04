@@ -8,6 +8,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
 ### Added
 
 - **GitHub Action tracing and extended `run`/`plan` flag coverage (`action.yml`, `docs/github-actions.md`):**
