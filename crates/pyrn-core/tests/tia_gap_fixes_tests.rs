@@ -3859,4 +3859,51 @@ def test_sort_reverse():
         vec!["tests/test_views.py".to_owned()],
         "deleting real Django template must still select Django URL/template tests"
     );
+
+    // Non-Helm `.tpl` Django templates (e.g. `webapp/templates/email.tpl`) must still be tracked!
+    let mut tpl_base = base.clone();
+    tpl_base.insert("webapp/templates/email.tpl", b"Hello {{ user }}\n".to_vec());
+    let mut tpl_edit = tpl_base.clone();
+    tpl_edit.insert("webapp/templates/email.tpl", b"Hi {{ user }}\n".to_vec());
+    let tpl_plan = plan_python_tests(Some(&tpl_base), &tpl_edit, None, &PlanOptions::default());
+    assert_eq!(
+        tpl_plan.selected_files,
+        vec!["tests/test_views.py".to_owned()],
+        "Django .tpl template outside Helm context must still select Django URL/template tests"
+    );
+
+    // Re-exported Django `TestCase` (imported from a local helper module without direct django import
+    // in the test file) must remain classified as a DB test in a detected Django project!
+    let mut reexp_base = base.clone();
+    reexp_base.insert("webapp/__init__.py", b"".to_vec());
+    reexp_base.insert(
+        "webapp/models.py",
+        b"from django.db import models\nclass Item(models.Model):\n    pass\n".to_vec(),
+    );
+    reexp_base.insert(
+        "tests/testing_helpers.py",
+        b"from django.test import TestCase\n".to_vec(),
+    );
+    reexp_base.insert(
+        "tests/test_reexported_tc.py",
+        b"from tests.testing_helpers import TestCase\nclass ItemTests(TestCase):\n    def test_item(self):\n        self.assertTrue(True)\n".to_vec(),
+    );
+    let mut reexp_edit = reexp_base.clone();
+    reexp_edit.insert(
+        "webapp/models.py",
+        b"from django.db import models\nclass Item(models.Model):\n    name = models.CharField(max_length=10)\n".to_vec(),
+    );
+    let reexp_plan = plan_python_tests(
+        Some(&reexp_base),
+        &reexp_edit,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        reexp_plan
+            .selected_files
+            .contains(&"tests/test_reexported_tc.py".to_owned()),
+        "re-exported Django TestCase must remain DB-tracked on models.py edit, got {:?}",
+        reexp_plan.selected_files
+    );
 }
