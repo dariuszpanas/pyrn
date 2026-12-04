@@ -465,10 +465,49 @@ pub(crate) fn should_use_selective_pycache_bootstrap(
         || path_is_within(&resolved_raw, &raw_proj))
 }
 
+/// Normalize a Python interpreter path for cache/runtime keys by canonicalizing its parent
+/// directory while preserving the executable leaf filename.
+///
+/// Preserving the leaf keeps distinct virtual environments separate on Unix (where separate venvs
+/// symlink `bin/python` to the same base interpreter) while still normalizing separator, `.`/`..`,
+/// parent-symlink, and Windows casing variants to the exact same key.
+fn normalize_python_exe_preserving_leaf(project_canon: &Path, python_exe: &str) -> String {
+    let py_path = Path::new(python_exe);
+    if !(py_path.is_absolute() || python_exe.contains(['/', '\\'])) {
+        return python_exe.to_owned();
+    }
+    let candidate = if py_path.is_absolute() {
+        py_path.to_path_buf()
+    } else {
+        project_canon.join(py_path)
+    };
+    let normalized = candidate
+        .file_name()
+        .and_then(|leaf| {
+            candidate
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .map(|canon_parent| clean_canonical_path(canon_parent).join(leaf))
+        })
+        .unwrap_or_else(|| clean_canonical_path(candidate));
+    #[cfg(windows)]
+    {
+        normalized
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized.to_string_lossy().into_owned()
+    }
+}
+
 /// Compute an ultra-short, persistent `PYTHONPYCACHEPREFIX` directory outside the repository
-/// (`<temp_dir>/pc/<12hex>`), keyed by OS, arch, canonicalized Python executable, repository
-/// drive prefix, and canonical `project_root` so unrelated repositories never collide, delete
-/// each other's `.pyc` files, or accumulate unbounded walk overhead.
+/// (`<temp_dir>/pc/<12hex>`), keyed by OS, arch, normalized Python executable (preserving venv
+/// leaf identity), repository drive prefix, and canonical `project_root` so unrelated repositories
+/// never collide, delete each other's `.pyc` files, or accumulate unbounded walk overhead.
 ///
 /// Keeping the prefix ultra-short avoids Windows 260-char `MAX_PATH` silent `.pyc` write failures
 /// and `\\?\` stat overhead while keeping `__pycache__` completely out of the repository tree.
@@ -495,23 +534,7 @@ pub fn short_pycache_prefix(python_exe: &str, project_root: &Path) -> PathBuf {
 
     let py_path = Path::new(python_exe);
     let interp_key = if py_path.is_absolute() || python_exe.contains(['/', '\\']) {
-        let candidate = if py_path.is_absolute() {
-            py_path.to_path_buf()
-        } else {
-            proj_canon.join(py_path)
-        };
-        let canon = clean_canonical_path(fs::canonicalize(&candidate).unwrap_or(candidate));
-        #[cfg(windows)]
-        {
-            canon
-                .to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase()
-        }
-        #[cfg(not(windows))]
-        {
-            canon.to_string_lossy().into_owned()
-        }
+        normalize_python_exe_preserving_leaf(&proj_canon, python_exe)
     } else {
         let venv = std::env::var("VIRTUAL_ENV").unwrap_or_default();
         format!("{python_exe}\0{venv}")
@@ -1545,31 +1568,11 @@ impl CacheLayout {
             .as_str()[..16]
             .to_owned();
 
-        // Runtime fingerprint (OS + ARCH + canonical python_exe) is stable across code/conftest/
-        // migration edits AND separator/casing spellings (`C:/.../python.exe` vs `C:\...\python.exe`)
-        // so `run --daemon`, `daemon status`, and `daemon stop` ALWAYS discover the live daemon.
-        let py_path = Path::new(python_exe);
-        let normalized_py = if py_path.is_absolute() || python_exe.contains(['/', '\\']) {
-            let candidate = if py_path.is_absolute() {
-                py_path.to_path_buf()
-            } else {
-                project_canon.join(py_path)
-            };
-            let canon = clean_canonical_path(fs::canonicalize(&candidate).unwrap_or(candidate));
-            #[cfg(windows)]
-            {
-                canon
-                    .to_string_lossy()
-                    .replace('/', "\\")
-                    .to_ascii_lowercase()
-            }
-            #[cfg(not(windows))]
-            {
-                canon.to_string_lossy().into_owned()
-            }
-        } else {
-            python_exe.to_owned()
-        };
+        // Runtime fingerprint (OS + ARCH + parent-canonicalized python_exe preserving leaf) is
+        // stable across code/conftest/migration edits AND separator/casing spellings while keeping
+        // distinct Unix virtual environments (whose `bin/python` symlinks share a base binary)
+        // on distinct `runtime_fp` / `daemon.json` endpoints.
+        let normalized_py = normalize_python_exe_preserving_leaf(&project_canon, python_exe);
         let mut rt_h = blake3::Hasher::new();
         rt_h.update(b"pyrn.runtime.v1\0");
         rt_h.update(std::env::consts::OS.as_bytes());
@@ -2878,6 +2881,90 @@ mod tests {
         assert!(
             live_sb.tmp_dir.is_dir(),
             "live unmarked sandbox must still exist after sweeping abandoned deferred sandbox"
+        );
+    }
+
+    #[test]
+    fn runtime_fp_preserves_distinct_venv_symlinks_while_normalizing_path_spellings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj = tmp.path().join("proj");
+        let base_bin = tmp.path().join("base_python");
+        let venv_a_bin = tmp.path().join("venv_a").join("bin");
+        let venv_b_bin = tmp.path().join("venv_b").join("bin");
+        fs::create_dir_all(&proj).expect("proj");
+        fs::create_dir_all(&venv_a_bin).expect("venv_a/bin");
+        fs::create_dir_all(&venv_b_bin).expect("venv_b/bin");
+        fs::write(&base_bin, b"base").expect("base binary");
+
+        let py_a = venv_a_bin.join("python");
+        let py_b = venv_b_bin.join("python");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&base_bin, &py_a).expect("symlink py_a");
+            std::os::unix::fs::symlink(&base_bin, &py_b).expect("symlink py_b");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&base_bin, &py_a).is_err() {
+                fs::write(&py_a, b"shim-a").expect("write py_a");
+            }
+            if std::os::windows::fs::symlink_file(&base_bin, &py_b).is_err() {
+                fs::write(&py_b, b"shim-b").expect("write py_b");
+            }
+        }
+
+        let cache_base = tmp.path().join("cache");
+        let py_a_str = py_a.to_string_lossy().into_owned();
+        let py_b_str = py_b.to_string_lossy().into_owned();
+
+        let layout_a = CacheLayout::prepare(
+            Some(&cache_base),
+            SlotRole::Agent,
+            &proj,
+            &py_a_str,
+            "0000000000000000",
+        )
+        .expect("layout_a");
+        let layout_b = CacheLayout::prepare(
+            Some(&cache_base),
+            SlotRole::Agent,
+            &proj,
+            &py_b_str,
+            "0000000000000000",
+        )
+        .expect("layout_b");
+
+        assert_ne!(
+            layout_a.runtime_fp, layout_b.runtime_fp,
+            "distinct venv symlinks pointing to the same base interpreter must keep distinct runtime_fp"
+        );
+        assert_ne!(
+            layout_a.daemon_state_path, layout_b.daemon_state_path,
+            "distinct venvs must keep distinct daemon.json paths"
+        );
+        assert_ne!(
+            short_pycache_prefix(&py_a_str, &proj),
+            short_pycache_prefix(&py_b_str, &proj),
+            "distinct venvs must keep distinct PYTHONPYCACHEPREFIX paths"
+        );
+
+        // Equivalent path spellings (forward slashes, `.` segment, parent `..` segment) must still
+        // hash to the exact same `runtime_fp` and `daemon.json` path.
+        let dot_spelling = venv_a_bin.join(".").join("python");
+        let dot_str = dot_spelling.to_string_lossy().replace('\\', "/");
+        let layout_a_alt = CacheLayout::prepare(
+            Some(&cache_base),
+            SlotRole::Agent,
+            &proj,
+            &dot_str,
+            "0000000000000000",
+        )
+        .expect("layout_a_alt");
+        assert_eq!(layout_a.runtime_fp, layout_a_alt.runtime_fp);
+        assert_eq!(layout_a.daemon_state_path, layout_a_alt.daemon_state_path);
+        assert_eq!(
+            short_pycache_prefix(&py_a_str, &proj),
+            short_pycache_prefix(&dot_str, &proj)
         );
     }
 }

@@ -1250,3 +1250,92 @@ async fn daemon_resets_worker_abort_state_even_when_coverage_reporting_fails() {
     let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
     let _ = server.await;
 }
+
+fn pid_is_alive_for_test(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let pid_s = pid.to_string();
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .any(|tok| tok == pid_s)
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+#[tokio::test]
+async fn cold_run_timeout_kills_worker_and_grandchild_process_tree() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("grandchild_cleanup_repo");
+    let cache = tmp.path().join("cache");
+    let pid_file = tmp.path().join("grandchild_pids.txt");
+    fs::create_dir_all(&repo).expect("repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_spawn_child.py",
+        &format!(
+            concat!(
+                "import os, pathlib, subprocess, sys, time\n",
+                "def test_spawn_child():\n",
+                "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n",
+                "    pathlib.Path({:?}).write_text(f'{{os.getpid()}},{{p.pid}}', encoding='utf-8')\n",
+                "    time.sleep(60)\n",
+            ),
+            pid_file.to_string_lossy()
+        ),
+    );
+
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache),
+        test_timeout_secs: 2,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("timeout run");
+    assert_ne!(rep.exit_code, 0, "{rep:?}");
+
+    let raw = fs::read_to_string(&pid_file).expect("pids written");
+    let mut parts = raw.trim().split(',');
+    let worker_pid: u32 = parts.next().unwrap().parse().expect("worker pid");
+    let grandchild_pid: u32 = parts.next().unwrap().parse().expect("grandchild pid");
+    let mut both_dead = false;
+    for _ in 0..40 {
+        if !pid_is_alive_for_test(worker_pid) && !pid_is_alive_for_test(grandchild_pid) {
+            both_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        both_dead,
+        "timeout must kill both worker ({worker_pid}) and grandchild ({grandchild_pid})"
+    );
+}

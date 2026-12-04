@@ -328,6 +328,45 @@ impl LiveWorker {
     }
 }
 
+impl Drop for LiveWorker {
+    fn drop(&mut self) {
+        kill_process_tree_best_effort(self.pid, &mut self.child);
+    }
+}
+
+/// Best-effort synchronous process-tree cleanup used by `Drop` when a worker handle is discarded
+/// before normal exit (e.g. abrupt task/future cancellation). Zero-overhead no-op once reaped.
+fn kill_process_tree_best_effort(pid: u32, child: &mut Child) {
+    let Some(live_pid) = child.id() else {
+        return;
+    };
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let target_pid = if live_pid != 0 { live_pid } else { pid };
+    if target_pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &target_pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &format!("-{target_pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// Context needed to spawn or respawn a worker process.
 #[derive(Clone)]
 pub struct WorkerSpawnSpec {
@@ -627,19 +666,60 @@ fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> StderrPi
     }
 }
 
+struct LaunchedProcess {
+    pid: u32,
+    child: Option<Child>,
+}
+
+impl LaunchedProcess {
+    fn new(pid: u32, child: Child) -> Self {
+        Self {
+            pid,
+            child: Some(child),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(c) => c.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    async fn kill_tree(&mut self) {
+        if let Some(ref mut c) = self.child {
+            kill_process_tree(self.pid, c).await;
+        }
+    }
+
+    fn take_child(mut self) -> Child {
+        self.child
+            .take()
+            .expect("LaunchedProcess child taken at most once")
+    }
+}
+
+impl Drop for LaunchedProcess {
+    fn drop(&mut self) {
+        if let Some(ref mut c) = self.child {
+            kill_process_tree_best_effort(self.pid, c);
+        }
+    }
+}
+
 struct LaunchedWorker {
     slot_index: usize,
     lane: ResourceLane,
     worker_id: String,
     pid: u32,
-    child: Child,
+    proc: LaunchedProcess,
     sandbox: WorkerSandbox,
     stderr: StderrPipeCapture,
 }
 
 async fn kill_launched_workers(launched: &mut [LaunchedWorker]) {
     for lw in launched {
-        kill_process_tree(lw.pid, &mut lw.child).await;
+        lw.proc.kill_tree().await;
     }
 }
 
@@ -679,7 +759,7 @@ fn launch_worker_processes(
             lane,
             worker_id,
             pid,
-            child,
+            proc: LaunchedProcess::new(pid, child),
             sandbox,
             stderr,
         });
@@ -793,7 +873,7 @@ pub async fn spawn_worker_pool(
             if pending.contains_key(&launched[idx].worker_id) {
                 continue;
             }
-            if let Ok(Some(status)) = launched[idx].child.try_wait() {
+            if let Ok(Some(status)) = launched[idx].proc.try_wait() {
                 let failed_wid = launched[idx].worker_id.clone();
                 let stderr_tail = launched[idx]
                     .stderr
@@ -822,7 +902,7 @@ pub async fn spawn_worker_pool(
             lane: lw.lane,
             pid: if remote_pid != 0 { remote_pid } else { lw.pid },
             boot_ms,
-            child: lw.child,
+            child: lw.proc.take_child(),
             reader: BufReader::new(r),
             writer: w,
             sandbox: lw.sandbox,
@@ -1597,7 +1677,101 @@ impl PoolExecState {
             }
         }
     }
+}
 
+/// Watches OS interruption signals (`SIGINT`/`SIGTERM` on Unix, `Ctrl-C` on Windows) so cold runs
+/// that isolate worker processes in dedicated process groups (`process_group(0)`) still terminate
+/// and reap every worker process group cleanly when interrupted.
+struct ColdInterruptWatcher {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+    cancel_notify: Option<Arc<Notify>>,
+}
+
+impl ColdInterruptWatcher {
+    fn register(cancel_notify: Option<Arc<Notify>>) -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                sigint: signal(SignalKind::interrupt()).ok(),
+                sigterm: signal(SignalKind::terminate()).ok(),
+                cancel_notify,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { cancel_notify }
+        }
+    }
+
+    async fn recv(&mut self) {
+        let notify = self.cancel_notify.clone();
+        let wait_notify = async move {
+            match notify {
+                Some(n) => n.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(unix)]
+        {
+            let wait_os = async {
+                match (&mut self.sigint, &mut self.sigterm) {
+                    (Some(i), Some(t)) => {
+                        tokio::select! {
+                            res = i.recv() => {
+                                if res.is_none() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                            res = t.recv() => {
+                                if res.is_none() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                    }
+                    (Some(i), None) => {
+                        if i.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    (None, Some(t)) => {
+                        if t.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    (None, None) => {
+                        if tokio::signal::ctrl_c().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                () = wait_os => {}
+                () = wait_notify => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let wait_os = async {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = wait_os => {}
+                () = wait_notify => {}
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl PoolExecState {
     #[allow(clippy::too_many_arguments)]
     async fn finalize(
         self,
@@ -1612,15 +1786,69 @@ impl PoolExecState {
         pool_ready_ms: u64,
         t_start: Instant,
     ) -> Result<(RunReport, Vec<LiveWorker>)> {
+        self.finalize_with_cancel(
+            handles,
+            spawn_spec,
+            listener,
+            cfg,
+            mode,
+            workers_requested,
+            worker_limit_reason,
+            discovery_ms,
+            pool_ready_ms,
+            t_start,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_with_cancel(
+        self,
+        handles: Vec<tokio::task::JoinHandle<(Option<LiveWorker>, WorkerStats)>>,
+        spawn_spec: &WorkerSpawnSpec,
+        listener: &Arc<Mutex<TcpListener>>,
+        cfg: &RunConfig,
+        mode: &str,
+        workers_requested: usize,
+        worker_limit_reason: &str,
+        discovery_ms: u64,
+        pool_ready_ms: u64,
+        t_start: Instant,
+        mut interrupt: Option<&mut ColdInterruptWatcher>,
+    ) -> Result<(RunReport, Vec<LiveWorker>)> {
         let mut surviving_workers = Vec::new();
         let mut worker_stats = Vec::new();
 
-        for h in handles {
-            let (maybe_worker, stats) = h.await.context("worker supervisor task panicked")?;
-            if let Some(w) = maybe_worker {
-                surviving_workers.push(w);
+        let mut iter = handles.into_iter();
+        while let Some(mut h) = iter.next() {
+            let join_res = if let Some(ref mut watcher) = interrupt {
+                tokio::select! {
+                    res = &mut h => Some(res),
+                    () = watcher.recv() => None,
+                }
+            } else {
+                Some((&mut h).await)
+            };
+            match join_res {
+                Some(res) => {
+                    let (maybe_worker, stats) = res.context("worker supervisor task panicked")?;
+                    if let Some(w) = maybe_worker {
+                        surviving_workers.push(w);
+                    }
+                    worker_stats.push(stats);
+                }
+                None => {
+                    for mut w in surviving_workers {
+                        w.hard_kill().await;
+                    }
+                    let mut remaining = Vec::with_capacity(1 + iter.len());
+                    remaining.push(h);
+                    remaining.extend(iter);
+                    self.abort_and_cleanup(remaining).await;
+                    bail!("test run interrupted by signal");
+                }
             }
-            worker_stats.push(stats);
         }
 
         let mut all_results = {
@@ -1687,18 +1915,45 @@ impl PoolExecState {
                                 retry_attempt: attempt,
                                 priority: true,
                             };
-                            let rerun = run_single_unit_for_flake(
-                                &mut w,
-                                &unit,
-                                cfg.markers.as_deref(),
-                                cfg.keyword.as_deref(),
-                                cfg.test_timeout_secs.max(1),
-                                cfg.fast_path,
-                                cfg.trace,
-                                &cfg.trace_granularity,
-                                cfg.trace_symbols,
-                            )
-                            .await;
+                            let rerun = if let Some(ref mut watcher) = interrupt {
+                                tokio::select! {
+                                    res = run_single_unit_for_flake(
+                                        &mut w,
+                                        &unit,
+                                        cfg.markers.as_deref(),
+                                        cfg.keyword.as_deref(),
+                                        cfg.test_timeout_secs.max(1),
+                                        cfg.fast_path,
+                                        cfg.trace,
+                                        &cfg.trace_granularity,
+                                        cfg.trace_symbols,
+                                    ) => res,
+                                    () = watcher.recv() => {
+                                        w.hard_kill().await;
+                                        for mut pw in worker_pool {
+                                            pw.hard_kill().await;
+                                        }
+                                        if let Some(ticker) = self.progress_ticker {
+                                            ticker.abort();
+                                        }
+                                        self.progress.finish();
+                                        bail!("test run interrupted by signal");
+                                    }
+                                }
+                            } else {
+                                run_single_unit_for_flake(
+                                    &mut w,
+                                    &unit,
+                                    cfg.markers.as_deref(),
+                                    cfg.keyword.as_deref(),
+                                    cfg.test_timeout_secs.max(1),
+                                    cfg.fast_path,
+                                    cfg.trace,
+                                    &cfg.trace_granularity,
+                                    cfg.trace_symbols,
+                                )
+                                .await
+                            };
                             if rerun.dynamic_plugin_registered {
                                 self.shared_dynamic_plugin.store(true, Ordering::Release);
                             }
@@ -1927,7 +2182,7 @@ impl PoolExecState {
 
 /// Spawn cold workers concurrently and dispatch units to each worker the instant its `Hello`
 /// handshake arrives, eliminating the hard all-`W`-workers boot barrier while keeping startup
-/// failure detection deterministic.
+/// failure detection deterministic and terminating/reaping all worker process groups on interrupt.
 #[allow(clippy::too_many_arguments)]
 async fn spawn_and_execute_cold_streaming(
     base_spec: &WorkerSpawnSpec,
@@ -1941,8 +2196,39 @@ async fn spawn_and_execute_cold_streaming(
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
 ) -> Result<(RunReport, Vec<LiveWorker>)> {
+    spawn_and_execute_cold_streaming_with_cancel(
+        base_spec,
+        lanes,
+        queue,
+        cfg,
+        files_discovered,
+        worker_limit_reason,
+        discovery_ms,
+        t_pool,
+        t_start,
+        run_cov_shard_dir,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_and_execute_cold_streaming_with_cancel(
+    base_spec: &WorkerSpawnSpec,
+    lanes: &[ResourceLane],
+    queue: AffinityWorkQueue,
+    cfg: &RunConfig,
+    files_discovered: usize,
+    worker_limit_reason: &str,
+    discovery_ms: u64,
+    t_pool: Instant,
+    t_start: Instant,
+    run_cov_shard_dir: Option<&Path>,
+    cancel_notify: Option<Arc<Notify>>,
+) -> Result<(RunReport, Vec<LiveWorker>)> {
     let expected_count = lanes.len();
     let total_units = queue.remaining();
+    let mut interrupt = ColdInterruptWatcher::register(cancel_notify);
 
     // Separate listeners for initial boot vs mid-run respawns guarantee that an early worker
     // crashing and respawning while sibling workers are still booting can never steal a `Hello`.
@@ -2010,7 +2296,16 @@ async fn spawn_and_execute_cold_streaming(
         }
 
         let poll_slice = Duration::from_millis(50).min(remaining);
-        let accept_res = tokio::time::timeout(poll_slice, boot_listener.accept()).await;
+        let accept_res = tokio::select! {
+            res = tokio::time::timeout(poll_slice, boot_listener.accept()) => Some(res),
+            () = interrupt.recv() => None,
+        };
+        let Some(accept_res) = accept_res else {
+            let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
+            kill_launched_workers(&mut rem).await;
+            state.abort_and_cleanup(handles).await;
+            bail!("test run interrupted by signal");
+        };
 
         match accept_res {
             Ok(Ok((mut stream, _))) => {
@@ -2018,8 +2313,16 @@ async fn spawn_and_execute_cold_streaming(
                 let mut reader = BufReader::new(&mut stream);
                 let mut line = String::new();
                 let read_timeout = Duration::from_secs(30).min(remaining);
-                let read_res =
-                    tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await;
+                let read_res = tokio::select! {
+                    res = tokio::time::timeout(read_timeout, reader.read_line(&mut line)) => Some(res),
+                    () = interrupt.recv() => None,
+                };
+                let Some(read_res) = read_res else {
+                    let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
+                    kill_launched_workers(&mut rem).await;
+                    state.abort_and_cleanup(handles).await;
+                    bail!("test run interrupted by signal");
+                };
                 let n = match read_res {
                     Ok(Ok(n)) => n,
                     Ok(Err(e)) => {
@@ -2077,7 +2380,7 @@ async fn spawn_and_execute_cold_streaming(
                             lane: lw.lane,
                             pid: if pid != 0 { pid } else { lw.pid },
                             boot_ms,
-                            child: lw.child,
+                            child: lw.proc.take_child(),
                             reader: BufReader::new(r),
                             writer: w,
                             sandbox: lw.sandbox,
@@ -2111,7 +2414,7 @@ async fn spawn_and_execute_cold_streaming(
 
         let mut failed_info: Option<(String, std::process::ExitStatus)> = None;
         for lw in booting.values_mut() {
-            if let Ok(Some(status)) = lw.child.try_wait() {
+            if let Ok(Some(status)) = lw.proc.try_wait() {
                 failed_info = Some((lw.worker_id.clone(), status));
                 break;
             }
@@ -2138,7 +2441,7 @@ async fn spawn_and_execute_cold_streaming(
 
     let pool_ready_ms = t_pool.elapsed().as_millis() as u64;
     state
-        .finalize(
+        .finalize_with_cancel(
             handles,
             &respawn_spec,
             &respawn_listener,
@@ -2149,6 +2452,7 @@ async fn spawn_and_execute_cold_streaming(
             discovery_ms,
             pool_ready_ms,
             t_start,
+            Some(&mut interrupt),
         )
         .await
 }
@@ -2483,7 +2787,7 @@ async fn run_worker_loop(
 
             let read_res = tokio::select! {
                 res = tokio::time::timeout(deadline, worker.read_event()) => res,
-                () = &mut notified, if !hit_maxfail_locally => {
+                () = &mut notified => {
                     if abort_flag.load(Ordering::Acquire)
                         || (cancel_on_maxfail && maxfail_reached(&failure_count, maxfail))
                     {
@@ -2807,7 +3111,8 @@ async fn run_worker_loop(
                 });
             }
 
-            if (maxfail_reached(&failure_count, maxfail) && unit_failures_to_verify.is_empty())
+            if abort_flag.load(Ordering::Acquire)
+                || (maxfail_reached(&failure_count, maxfail) && unit_failures_to_verify.is_empty())
                 || !try_respawn(&mut worker, &mut stats, &spawn_spec, &listener, &reason).await
             {
                 worker_alive = false;
@@ -3418,6 +3723,7 @@ fn round3(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn utf8_stderr_tail_and_ring_trim_never_split_multibyte_chars() {
@@ -3442,5 +3748,188 @@ mod tests {
 
         assert_eq!(tail_utf8_slice("", 2048), "");
         assert_eq!(tail_utf8_slice("short", 2048), "short");
+    }
+
+    fn test_pid_is_alive(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            let pid_s = pid.to_string();
+            std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+                .is_some_and(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .split_whitespace()
+                        .any(|tok| tok == pid_s)
+                })
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_interrupt_watcher_kills_and_reaps_worker_and_grandchild_process_groups() {
+        let Some(python) = std::env::var("PYRN_TEST_PYTHON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("interrupt_pg_repo");
+        let cache_dir = tmp.path().join("cache");
+        let pid_file = tmp.path().join("pids.txt");
+        fs::create_dir_all(repo.join("tests")).expect("tests dir");
+        fs::write(
+            repo.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .expect("pyproject");
+        fs::write(
+            repo.join("tests/test_grandchild.py"),
+            format!(
+                concat!(
+                    "import os, pathlib, subprocess, sys, time\n",
+                    "def test_spawn_grandchild():\n",
+                    "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n",
+                    "    pathlib.Path({:?}).write_text(f'{{os.getpid()}},{{p.pid}}', encoding='utf-8')\n",
+                    "    time.sleep(60)\n",
+                ),
+                pid_file.to_string_lossy()
+            ),
+        )
+        .expect("test file");
+
+        let cfg = RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.clone()),
+            test_timeout_secs: 60,
+            ..RunConfig::default()
+        };
+        let layout = CacheLayout::prepare(
+            Some(&cache_dir),
+            SlotRole::Agent,
+            &repo,
+            &python,
+            "0000000000000000",
+        )
+        .expect("cache layout");
+        let discovered = DiscoveredFile {
+            rel_path: "tests/test_grandchild.py".to_owned(),
+            abs_path: repo.join("tests/test_grandchild.py"),
+            lane: ResourceLane::Hermetic,
+            line_count: 5,
+            estimated_tests: 1,
+            has_module_fixture: false,
+        };
+        let (queue, _, _) = AffinityWorkQueue::build(
+            &[discovered],
+            &TimingHistory::default(),
+            1,
+            false,
+            None,
+            None,
+        );
+        let spec = WorkerSpawnSpec {
+            project_root: repo.clone(),
+            python_exe: python,
+            worker_script: layout.worker_script.clone(),
+            sandbox_parent: short_sandbox_root(),
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            auth_token: generate_auth_token(),
+            config_file: Some(repo.join("pyproject.toml")),
+            conftest_seed_dir: Some(repo.join("pyproject.toml")),
+            markers: None,
+            sqlite_template_path: None,
+            cov_sysmon: false,
+            cov_branch: false,
+            cov_shard_dir: None,
+            cov_config: None,
+            cov_source: Vec::new(),
+            cov_include: Vec::new(),
+            cov_omit: Vec::new(),
+            pure_autouse_guards: Vec::new(),
+            pure_collection_hooks: Vec::new(),
+            pure_static_collection_files: Vec::new(),
+            tainted_markers: Vec::new(),
+            tainted_fixtures: Vec::new(),
+            extra_pytest_args: Vec::new(),
+            env_overrides: BTreeMap::new(),
+            passthrough_stdout: false,
+        };
+
+        let cancel = Arc::new(Notify::new());
+        let cancel_trigger = Arc::clone(&cancel);
+        let pid_file_watch = pid_file.clone();
+        let trigger_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if let Ok(raw) = fs::read_to_string(&pid_file_watch)
+                    && raw.contains(',')
+                {
+                    cancel_trigger.notify_waiters();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            cancel_trigger.notify_waiters();
+        });
+
+        let t0 = Instant::now();
+        let res = spawn_and_execute_cold_streaming_with_cancel(
+            &spec,
+            &[ResourceLane::Hermetic],
+            queue,
+            &cfg,
+            1,
+            "explicit_cli",
+            0,
+            t0,
+            t0,
+            None,
+            Some(cancel),
+        )
+        .await;
+        let _ = trigger_task.await;
+
+        assert!(res.is_err(), "expected signal cancellation error, got Ok");
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "interrupted cold run should terminate promptly (took {:?})",
+            t0.elapsed()
+        );
+
+        let raw = fs::read_to_string(&pid_file).expect("worker should have written pid file");
+        let mut parts = raw.trim().split(',');
+        let worker_pid: u32 = parts.next().unwrap().parse().expect("worker pid");
+        let grandchild_pid: u32 = parts.next().unwrap().parse().expect("grandchild pid");
+
+        let mut both_dead = false;
+        for _ in 0..40 {
+            if !test_pid_is_alive(worker_pid) && !test_pid_is_alive(grandchild_pid) {
+                both_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            both_dead,
+            "worker ({worker_pid}, alive={}) and grandchild ({grandchild_pid}, alive={}) must both be terminated and reaped on interrupt",
+            test_pid_is_alive(worker_pid),
+            test_pid_is_alive(grandchild_pid)
+        );
     }
 }
