@@ -1258,7 +1258,7 @@ def shared_param(request):
         "parametrized session fixture must finalize prior param before switching while reusing active same-param across units"
     );
     if link_created {
-        let _ = fs::remove_dir(&link_dir);
+        let _ = remove_dir_link(&link_dir);
     }
 }
 
@@ -1970,8 +1970,8 @@ def test_out_of_repo_linked_pkg():
         "standalone tracer must keep out-of-repo lexical path: {st_out_files:?}"
     );
 
-    let _ = fs::remove_dir(&in_repo_link);
-    let _ = fs::remove_dir(&out_repo_link);
+    let _ = remove_dir_link(&in_repo_link);
+    let _ = remove_dir_link(&out_repo_link);
 }
 
 #[test]
@@ -2112,6 +2112,17 @@ def test_3_only_b():
             .expect("parse trace json");
     let standalone_tests = trace_doc["tests"].as_array().expect("tests array");
     assert_trace_separation("pytest_pyrn_trace", standalone_tests);
+}
+
+fn remove_dir_link(link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(link)
+    }
+    #[cfg(windows)]
+    {
+        fs::remove_dir(link)
+    }
 }
 
 fn create_file_symlink(link: &Path, target: &Path) -> bool {
@@ -2334,7 +2345,7 @@ def test_file_symlink_read():
     );
 
     // Retarget symlinks to dir_b / b.json while leaving dir_a / a.json untouched.
-    fs::remove_dir(&active_dir).unwrap();
+    remove_dir_link(&active_dir).unwrap();
     assert!(create_dir_link(&active_dir, &repo.join("dir_b")));
     if file_link_ok {
         fs::remove_file(&active_json).unwrap();
@@ -2349,8 +2360,478 @@ def test_file_symlink_read():
     );
     assert_eq!(run2.report.tests_cached, 0, "must have zero stale CAS hits");
 
-    let _ = fs::remove_dir(&active_dir);
+    let _ = remove_dir_link(&active_dir);
     if file_link_ok {
         let _ = fs::remove_file(&active_json);
     }
+}
+
+#[tokio::test]
+async fn r2_23_conftest_dependency_eviction_restarts_worker_and_preserves_exception_identity() {
+    use pyrn_runner::{
+        DaemonResponse, DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon,
+        serve_daemon,
+    };
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+
+    // Part 1: Direct worker protocol check reproducing `pkg/__init__.py` importing `leaf`,
+    // `pkg/errors.py` defining `AppError`, and `tests/conftest.py` + `tests/test_err.py`
+    // both importing `AppError` from `pkg.errors`. Invalidating `pkg/leaf.py` evicts `pkg`
+    // and its child `pkg.errors`, so the worker must request restart instead of leaving a
+    // stale `AppError` reference bound in `conftest.py`.
+    {
+        let tmp = tempfile::tempdir().expect("temp repo");
+        let repo = tmp.path().to_path_buf();
+        fs::create_dir_all(repo.join("pkg")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::write(repo.join("pkg/__init__.py"), "from . import leaf\n").unwrap();
+        fs::write(repo.join("pkg/leaf.py"), "VAL = 1\n").unwrap();
+        fs::write(
+            repo.join("pkg/errors.py"),
+            "class AppError(Exception):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/conftest.py"),
+            r#"import pytest
+from pkg.errors import AppError
+
+@pytest.fixture
+def raise_app_error():
+    def _boom():
+        raise AppError("boom")
+    return _boom
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/test_err.py"),
+            r#"import pytest
+from pkg import leaf
+from pkg.errors import AppError
+
+def test_raises_same_error_class(raise_app_error):
+    assert leaf.VAL == 1
+    with pytest.raises(AppError):
+        raise_app_error()
+"#,
+        )
+        .unwrap();
+
+        let mut w1 = WorkerHarness::spawn(
+            &python,
+            serde_json::json!({ "project_root": repo.to_string_lossy() }),
+        );
+        let ev1 = w1.run_unit(serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": "u1",
+            "paths": ["tests/test_err.py"],
+        }));
+        let r1 = ev1
+            .iter()
+            .find(|e| e["event"] == "test_result")
+            .expect("r1");
+        assert_eq!(r1["outcome"], "passed", "initial run failed: {r1}");
+
+        // Same-size edit with pinned mtime to `pkg/leaf.py` and `tests/test_err.py`.
+        let leaf_path = repo.join("pkg/leaf.py");
+        let test_path = repo.join("tests/test_err.py");
+        let leaf_mtime = fs::metadata(&leaf_path).unwrap().modified().unwrap();
+        let test_mtime = fs::metadata(&test_path).unwrap().modified().unwrap();
+        fs::write(&leaf_path, "VAL = 2\n").unwrap();
+        fs::write(
+            &test_path,
+            r#"import pytest
+from pkg import leaf
+from pkg.errors import AppError
+
+def test_raises_same_error_class(raise_app_error):
+    assert leaf.VAL == 2
+    with pytest.raises(AppError):
+        raise_app_error()
+"#,
+        )
+        .unwrap();
+        let _ = fs::File::options()
+            .write(true)
+            .open(&leaf_path)
+            .and_then(|f| f.set_modified(leaf_mtime));
+        let _ = fs::File::options()
+            .write(true)
+            .open(&test_path)
+            .and_then(|f| f.set_modified(test_mtime));
+
+        w1.send_cmd(serde_json::json!({
+            "cmd": "invalidate",
+            "changed_paths": ["pkg/leaf.py"],
+        }));
+        let inv_ev = w1.read_event().expect("restart signal event");
+        assert_eq!(
+            inv_ev["event"], "worker_error",
+            "evicting a conftest dependency must trigger restart instead of invalidated: {inv_ev}"
+        );
+        assert!(
+            inv_ev["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("conftest"),
+            "restart reason should mention conftest: {inv_ev}"
+        );
+        let st1 = w1.child.wait().expect("wait recycled worker");
+        assert!(
+            st1.success(),
+            "recycled worker must exit cleanly after teardown: {st1}"
+        );
+
+        // Respawned worker loads fresh `pkg.errors.AppError` in both conftest and test.
+        let mut w2 = WorkerHarness::spawn(
+            &python,
+            serde_json::json!({ "project_root": repo.to_string_lossy() }),
+        );
+        let ev2 = w2.run_unit(serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": "u2",
+            "paths": ["tests/test_err.py"],
+        }));
+        let r2 = ev2
+            .iter()
+            .find(|e| e["event"] == "test_result")
+            .expect("r2");
+        assert_eq!(
+            r2["outcome"], "passed",
+            "respawned worker must pass pytest.raises(AppError) with updated leaf.VAL: {r2}"
+        );
+        let (st2, _) = w2.shutdown();
+        assert!(st2.success());
+    }
+
+    // Part 2: Negative check — unrelated conftest stays warm without restart on plain test edit.
+    {
+        let tmp = tempfile::tempdir().expect("temp repo");
+        let repo = tmp.path().to_path_buf();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::write(
+            repo.join("tests/conftest.py"),
+            "import pytest\n\n@pytest.fixture\ndef answer():\n    return 42\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/test_plain.py"),
+            "def test_ok(answer):\n    assert answer == 42\n",
+        )
+        .unwrap();
+
+        let mut w = WorkerHarness::spawn(
+            &python,
+            serde_json::json!({ "project_root": repo.to_string_lossy() }),
+        );
+        let ev1 = w.run_unit(serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": "u1",
+            "paths": ["tests/test_plain.py"],
+        }));
+        assert_eq!(
+            ev1.iter().find(|e| e["event"] == "test_result").unwrap()["outcome"],
+            "passed"
+        );
+        fs::write(
+            repo.join("tests/test_plain.py"),
+            "def test_ok(answer):\n    assert answer == 40 + 2\n",
+        )
+        .unwrap();
+        w.invalidate(&["tests/test_plain.py"]);
+        let ev2 = w.run_unit(serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": "u2",
+            "paths": ["tests/test_plain.py"],
+        }));
+        assert_eq!(
+            ev2.iter().find(|e| e["event"] == "test_result").unwrap()["outcome"],
+            "passed"
+        );
+        let (st, _) = w.shutdown();
+        assert!(st.success());
+    }
+
+    // Part 3: Live warm-daemon E2E — editing `tests/pkg/test_leaf.py` (which lives in
+    // `test_files`, keeping `core_epoch` unchanged so daemon uses `broadcast_invalidate_all`)
+    // transitively evicts `tests.pkg` and `tests.pkg.errors` referenced by `tests/conftest.py`.
+    // The daemon must transparently recycle the worker and pass `pytest.raises(AppError)`.
+    {
+        let tmp = tempfile::tempdir().expect("temp repo");
+        let repo = tmp.path().to_path_buf();
+        let cache_dir = tempfile::tempdir().expect("cache dir");
+        fs::create_dir_all(repo.join("tests/pkg")).unwrap();
+        fs::write(
+            repo.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npython_files = [\"test_*.py\"]\n",
+        )
+        .unwrap();
+        fs::write(repo.join("tests/__init__.py"), "").unwrap();
+        fs::write(
+            repo.join("tests/pkg/__init__.py"),
+            "from . import test_leaf\n",
+        )
+        .unwrap();
+        fs::write(repo.join("tests/pkg/test_leaf.py"), "VAL = 1\n").unwrap();
+        fs::write(
+            repo.join("tests/pkg/errors.py"),
+            "class AppError(Exception):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/conftest.py"),
+            r#"import pytest
+from tests.pkg.errors import AppError
+
+@pytest.fixture
+def raise_app_error():
+    def _boom():
+        raise AppError("boom")
+    return _boom
+"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/test_err.py"),
+            r#"import pytest
+from tests.pkg import test_leaf
+from tests.pkg.errors import AppError
+
+def test_raises_same_error_class(raise_app_error):
+    assert test_leaf.VAL == 1
+    with pytest.raises(AppError):
+        raise_app_error()
+"#,
+        )
+        .unwrap();
+
+        let daemon_cfg = DaemonServeConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            config_file: None,
+            markers: None,
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            sqlite_template: false,
+            extra_pytest_args: Vec::new(),
+        };
+        let server_handle = tokio::spawn(async move {
+            let _ = serve_daemon(daemon_cfg).await;
+        });
+
+        let mut initial_epoch = String::new();
+        for _ in 0..60 {
+            if let Ok(DaemonResponse::Status {
+                workers_total,
+                code_epoch,
+                ..
+            }) = daemon_status(&repo, &python, SlotRole::Agent, Some(cache_dir.path())).await
+                && workers_total == 1
+            {
+                initial_epoch = code_epoch;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert!(!initial_epoch.is_empty(), "warm daemon failed to start");
+
+        let run_cfg = RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_err.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        };
+
+        let r1 = execute_via_daemon(&run_cfg).await.expect("daemon run 1");
+        assert_eq!(r1.exit_code, 0, "daemon run 1 failed: {:?}", r1.results);
+        assert_eq!(r1.passed, 1);
+
+        // Edit ONLY test files (`tests/pkg/test_leaf.py` and `tests/test_err.py`), leaving
+        // `core_epoch` identical so daemon takes `broadcast_invalidate_all`.
+        fs::write(repo.join("tests/pkg/test_leaf.py"), "VAL = 2\n").unwrap();
+        fs::write(
+            repo.join("tests/test_err.py"),
+            r#"import pytest
+from tests.pkg import test_leaf
+from tests.pkg.errors import AppError
+
+def test_raises_same_error_class(raise_app_error):
+    assert test_leaf.VAL == 2
+    with pytest.raises(AppError):
+        raise_app_error()
+"#,
+        )
+        .unwrap();
+
+        let r2 = execute_via_daemon(&run_cfg).await.expect("daemon run 2");
+        assert_eq!(
+            r2.exit_code, 0,
+            "daemon run 2 must recycle worker and pass pytest.raises(AppError): {:?}",
+            r2.results
+        );
+        assert_eq!(r2.passed, 1);
+
+        let after_status = daemon_status(&repo, &python, SlotRole::Agent, Some(cache_dir.path()))
+            .await
+            .expect("daemon status after run 2");
+        if let DaemonResponse::Status { code_epoch, .. } = after_status {
+            assert_eq!(
+                code_epoch, initial_epoch,
+                "core_epoch must be unchanged so test exercises broadcast_invalidate_all recycle"
+            );
+        } else {
+            panic!("unexpected daemon status: {after_status:?}");
+        }
+
+        let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(cache_dir.path())).await;
+        let _ = server_handle.await;
+    }
+}
+
+#[tokio::test]
+async fn r2_explicit_nodeids_reports_matching_plugin_deselections() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        r#"def pytest_collection_modifyitems(config, items):
+    selected = []
+    deselected = []
+    for item in items:
+        if (
+            item.name in ("test_target_deselected", "test_sibling_deselected", "test_cls_desel")
+            or item.nodeid.endswith("test_param[drop]")
+        ):
+            deselected.append(item)
+        else:
+            selected.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_desel.py"),
+        r#"import pytest
+
+def test_target_deselected():
+    assert True
+
+def test_sibling_deselected():
+    assert True
+
+def test_kept():
+    assert True
+
+@pytest.mark.parametrize("kind", ["keep", "drop"])
+def test_param(kind):
+    assert kind in ("keep", "drop")
+
+class TestGroup:
+    def test_cls_keep(self):
+        assert True
+
+    def test_cls_desel(self):
+        assert True
+"#,
+    )
+    .unwrap();
+
+    // 1. Explicitly requested deselected test -> deselected == 1 (siblings ignored).
+    let rep_desel = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_desel.py::test_target_deselected".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("explicit deselected run");
+    assert_eq!(rep_desel.passed, 0);
+    assert_eq!(
+        rep_desel.deselected, 1,
+        "explicitly requested test deselected by hook must report deselected=1: {:?}",
+        rep_desel
+    );
+
+    // 2. Explicitly requested kept test -> deselected == 0 (unrelated deselected siblings ignored).
+    let rep_kept = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_desel.py::test_kept".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("explicit kept run");
+    assert_eq!(rep_kept.exit_code, 0);
+    assert_eq!(rep_kept.passed, 1);
+    assert_eq!(
+        rep_kept.deselected, 0,
+        "unrelated deselected siblings must not count toward explicit kept test: {:?}",
+        rep_kept
+    );
+
+    // 3. Explicit parametrized base target with 1 of 2 params deselected -> deselected == 1, passed == 1.
+    let rep_param = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_desel.py::test_param".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("explicit param run");
+    assert_eq!(rep_param.exit_code, 0);
+    assert_eq!(rep_param.passed, 1);
+    assert_eq!(
+        rep_param.deselected, 1,
+        "parametrized explicit target must report matching deselected param: {:?}",
+        rep_param
+    );
+
+    // 4. Explicit class target with 1 of 2 methods deselected -> deselected == 1, passed == 1.
+    let rep_cls = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_desel.py::TestGroup".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("explicit class run");
+    assert_eq!(rep_cls.exit_code, 0);
+    assert_eq!(rep_cls.passed, 1);
+    assert_eq!(
+        rep_cls.deselected, 1,
+        "class explicit target must report matching deselected method: {:?}",
+        rep_cls
+    );
 }
