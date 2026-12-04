@@ -26,6 +26,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   and source-reader attributes passed as values, including literal `getattr`, so comment edits
   still invalidate dependent
   tests through imported helpers. Python files read only as data remain terminal dependencies.
+- Verify decorator binding provenance and supported argument forms before pruning import-time
+  effects. Shadowed/rebound decorators, class decorators, and uncertain class bases stay in
+  the module preamble. Include the preamble's transitive local helper symbols in its cache
+  digest, so selected tests cannot reuse passes after import-time helper changes (#110).
 
 ## [0.4.0] - 2026-12-04
 

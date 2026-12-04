@@ -56,6 +56,20 @@ Hub modules (shared helpers, settings utilities, re-export barrels) cause massiv
   - Every other top-level statement (module-level side-effect calls, import-time decorators, metaclasses, `__init_subclass__`, class-body side effects, eager annotations and non-constant parameter defaults when `from __future__ import annotations` is not active, dynamic assignments, wildcard imports, non-stdlib imports).
   - Non-import-time `if` guards (`if __name__ == "__main__":`, plus `if TYPE_CHECKING:` and `if <alias>.TYPE_CHECKING:` with empty `else` only when provenance confirms an unmodified module-scope import from `typing` or `typing_extensions`), module docstrings at statement index `0`, and `__all__ = [...]` are still hashed into `module_preamble_hash` (direct edits fail closed to `All`), but their identifiers are excluded from `preamble_referenced_names` so editing a function referenced only inside `if __name__ == "__main__":` does not falsely trigger import-time fanout. Rebound, shadowed, conditional, or custom-object `TYPE_CHECKING` guards traverse conservatively as runtime dependencies.
 
+Function decorators are exempted from import-time effects only when a unique, unshadowed
+import or builtin binding and its supported application are established. Aliases are supported;
+conditional rebindings, wildcard imports, mutated module attributes, arbitrary property-like
+receivers, and stacked decorators remain conservative. Supported `functools.lru_cache` factories
+require portable bounded literal `maxsize` and boolean `typed` options; calls, unpacking, and unknown options stay
+in the preamble. Class decorators and bases beyond unshadowed builtins also stay there.
+If an indexed repository module or package can shadow a trusted decorator library, its
+importers use a full-module preamble. This includes same-name modules under test directories
+that pytest can prepend to its import path; ambiguous locations conservatively increase selection.
+
+The preamble digest includes the transitive local symbol dependencies of its executable
+statements. A changed helper invoked during decorator evaluation therefore changes both
+selection and cache identity, even when the importing test uses a different export.
+
 ### `diff_python_symbols(before, after)` rules
 
 | Condition | Result (`ChangedSymbols`) |
