@@ -35,14 +35,28 @@ const DB_INDICATORS: &[&str] = &[
     "live_server",
     "MigrationExecutor",
     "TransactionTestCase",
-    "TestCase)",
-    "(TestCase",
+    "LiveServerTestCase",
+    "StaticLiveServerTestCase",
+    "APITestCase",
+    "APITransactionTestCase",
+    "django.test.TestCase",
     "(db)",
     "(db,",
     ", db)",
     ", db,",
     "db:",
 ];
+
+fn has_django_db_indicator(content: &str) -> bool {
+    if DB_INDICATORS.iter().any(|pat| content.contains(pat)) {
+        return true;
+    }
+    // Distinguish Django `TestCase` subclasses from plain stdlib `unittest.TestCase`.
+    (content.contains("TestCase)") || content.contains("(TestCase"))
+        && (content.contains("django.test")
+            || content.contains("rest_framework.test")
+            || content.contains("from django"))
+}
 
 const MODULE_FIXTURE_INDICATORS: &[&str] = &[
     "scope=\"module\"",
@@ -63,6 +77,52 @@ const STRICT_MODULE_HOOK_INDICATORS: &[&str] = &[
     "def setUpModule",
     "def tearDownModule",
 ];
+
+fn contains_scope_assignment(content: &str, scope_name: &str) -> bool {
+    let dq = format!("\"{scope_name}\"");
+    let sq = format!("'{scope_name}'");
+    if content.contains(&format!("scope={dq}"))
+        || content.contains(&format!("scope={sq}"))
+        || content.contains(&format!("fixture({dq}"))
+        || content.contains(&format!("fixture({sq}"))
+    {
+        return true;
+    }
+    if !content.contains(scope_name) {
+        return false;
+    }
+    // Whitespace-tolerant `scope = "module"` or `fixture( "module"` check.
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains(&format!("scope={dq}"))
+            || compact.contains(&format!("scope={sq}"))
+            || compact.contains(&format!("fixture({dq}"))
+            || compact.contains(&format!("fixture({sq}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_module_or_package_fixture(content: &str) -> bool {
+    MODULE_FIXTURE_INDICATORS
+        .iter()
+        .any(|pat| content.contains(pat))
+        || contains_scope_assignment(content, "module")
+        || contains_scope_assignment(content, "package")
+}
+
+fn contains_strict_module_hook(content: &str) -> bool {
+    STRICT_MODULE_HOOK_INDICATORS
+        .iter()
+        .any(|pat| content.contains(pat))
+        || contains_scope_assignment(content, "package")
+}
 
 const BLOCKING_IO_INDICATORS: &[&str] = &[
     "time.sleep(",
@@ -109,9 +169,7 @@ fn project_hints_cache() -> &'static RwLock<HashMap<PathBuf, ProjectWorkloadHint
 }
 
 fn detect_file_hints(content: &str) -> FileHints {
-    let has_strict_module_hook = STRICT_MODULE_HOOK_INDICATORS
-        .iter()
-        .any(|pat| content.contains(pat));
+    let has_strict_module_hook = contains_strict_module_hook(content);
     let has_blocking_io = BLOCKING_IO_INDICATORS
         .iter()
         .any(|pat| content.contains(pat))
@@ -521,13 +579,14 @@ pub fn resolve_targets(project_root: &Path, targets: &[String]) -> Result<Resolv
             }
         } else if canon.is_file() {
             if let Some(selector) = selector_opt {
-                if canon.extension().and_then(|e| e.to_str()) != Some("py") {
-                    bail!("invalid nodeid target '{raw}': '{raw_path}' is not a Python (.py) file");
-                }
                 if !is_inside_root {
                     bail!(
                         "invalid nodeid target '{raw}': target file must be inside the repository root"
                     );
+                }
+                let is_py = canon.extension().and_then(|e| e.to_str()) == Some("py");
+                if !is_py && !has_ancestor_custom_collector(&root_canon, &canon) {
+                    bail!("invalid nodeid target '{raw}': '{raw_path}' is not a Python (.py) file");
                 }
                 let canonical_nodeid = format!("{rel}::{selector}");
                 let entry = raw_nodeids_by_file.entry(rel.clone()).or_default();
@@ -919,6 +978,8 @@ fn inspect_project_pytest_configs(
     {
         pyrn_overrides.record_from_pyrn_table(tbl);
     }
+    // Apply `pyrn.toml` then `.pyrn.toml` so `.pyrn.toml` consistently takes precedence over
+    // `pyrn.toml` (aligned with `pyrn_core::config::PyrnConfig`).
     for pyrn_file in ["pyrn.toml", ".pyrn.toml"] {
         if let Some(text) = read_text_lossy(&root_canon.join(pyrn_file))
             && let Ok(val) = toml::from_str::<toml::Value>(&text)
@@ -1324,6 +1385,146 @@ pub fn effective_worker_pytest_args(
     )
 }
 
+fn has_explicit_config_file_arg(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "-c"
+            || tok == "--config-file"
+            || tok.starts_with("--config-file=")
+            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Sanitize `PYTEST_ADDOPTS` tokens before forwarding to Python workers: preserve user flags
+/// (`-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, `--strict-markers`, `--deselect`, etc.)
+/// while stripping only parallel/xdist/cov/cacheprovider/junit flags that conflict with `pyrn`.
+pub(crate) fn sanitize_pytest_addopts_tokens(
+    tokens: &[String],
+    strip_config_file: bool,
+) -> Vec<String> {
+    const CONFLICTING_BOOL: &[&str] = &[
+        "--looponfail",
+        "--boxed",
+        "--forked",
+        "--loadscope-reorder",
+        "--worksteal",
+        "--cov-reset",
+        "--no-cov-on-fail",
+        "--no-cov",
+        "--cov-append",
+        "--cov-branch",
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--nf",
+        "--new-first",
+        "--cache-clear",
+    ];
+    const CONFLICTING_WITH_ARG: &[&str] = &[
+        "-n",
+        "--numprocesses",
+        "--maxprocesses",
+        "--max-worker-restart",
+        "--maxschedchunk",
+        "--testrunuid",
+        "--dist",
+        "--tx",
+        "--rsyncdir",
+        "--rsyncignore",
+        "--cov-report",
+        "--cov-config",
+        "--cov-fail-under",
+        "--cov-context",
+        "--lfnf",
+        "--last-failed-no-failures",
+        "--junitxml",
+        "--junit-xml",
+        "--junit-prefix",
+        "--junitprefix",
+    ];
+    const CONFLICTING_OPTIONAL_ARG: &[&str] = &["--cov", "--cache-show"];
+    const DISABLED_PLUGINS: &[&str] = &[
+        "xdist",
+        "xdist.looponfail",
+        "cov",
+        "pytest_cov",
+        "cacheprovider",
+    ];
+
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    let n = tokens.len();
+    while i < n {
+        let tok = tokens[i].as_str();
+        let (flag, has_eq) = match tok.split_once('=') {
+            Some((f, _)) => (f, true),
+            None => (tok, false),
+        };
+
+        if strip_config_file {
+            if tok == "-c" || tok == "--config-file" {
+                if i + 1 < n {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if tok.starts_with("--config-file=")
+                || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+            {
+                i += 1;
+                continue;
+            }
+        }
+
+        if CONFLICTING_BOOL.contains(&tok) {
+            i += 1;
+            continue;
+        }
+        if CONFLICTING_WITH_ARG.contains(&flag) || CONFLICTING_OPTIONAL_ARG.contains(&flag) {
+            if has_eq {
+                i += 1;
+            } else if i + 1 < n && !tokens[i + 1].starts_with('-') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if tok.starts_with("-n") && tok.len() > 2 && !tok.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if tok == "-p" && i + 1 < n && DISABLED_PLUGINS.contains(&tokens[i + 1].as_str()) {
+            i += 2;
+            continue;
+        }
+        if let Some(plugin) = tok.strip_prefix("-p")
+            && !plugin.is_empty()
+            && !tok.starts_with("--")
+            && DISABLED_PLUGINS.contains(&plugin)
+        {
+            i += 1;
+            continue;
+        }
+
+        kept.push(tok.to_owned());
+        i += 1;
+    }
+    kept
+}
+
 #[must_use]
 pub(crate) fn effective_worker_pytest_args_with_env(
     project_root: &Path,
@@ -1339,7 +1540,13 @@ pub(crate) fn effective_worker_pytest_args_with_env(
         extra_pytest_args,
         env_addopts,
     );
-    let mut out = extra_pytest_args.to_vec();
+    let mut out = Vec::new();
+    if let Some(raw_env) = env_addopts {
+        let env_tokens = split_shell_tokens(raw_env);
+        let strip_cfg = config_file.is_some() || has_explicit_config_file_arg(extra_pytest_args);
+        out.extend(sanitize_pytest_addopts_tokens(&env_tokens, strip_cfg));
+    }
+    out.extend(extra_pytest_args.iter().cloned());
     if doctest_modules && !out.iter().any(|arg| arg == "--doctest-modules") {
         out.push("--doctest-modules".to_owned());
     }
@@ -1948,6 +2155,493 @@ pub fn discover_test_files_with_options(
     )
 }
 
+fn identifier_in_source(content: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = content[start..].find(ident) {
+        let abs_start = start + pos;
+        let abs_end = abs_start + ident.len();
+        let prev_ident = abs_start > 0
+            && content[..abs_start]
+                .chars()
+                .next_back()
+                .is_some_and(is_py_ident_char);
+        let next_ident = content[abs_end..]
+            .chars()
+            .next()
+            .is_some_and(is_py_ident_char);
+        if !prev_ident && !next_ident {
+            return true;
+        }
+        start = abs_end;
+    }
+    false
+}
+
+fn conftest_defines_custom_collector(conftest_path: &Path) -> bool {
+    let Some(content) = read_text_lossy(conftest_path) else {
+        return false;
+    };
+    if !content.contains("pytest_collect_file") {
+        return false;
+    }
+    for line in content.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        if identifier_in_source(code, "pytest_collect_file") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_ancestor_custom_collector(root_canon: &Path, file_canon: &Path) -> bool {
+    let mut cur = file_canon.parent();
+    while let Some(dir) = cur {
+        let conftest = dir.join("conftest.py");
+        if conftest.is_file() && conftest_defines_custom_collector(&conftest) {
+            return true;
+        }
+        if dir == root_canon {
+            break;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn is_candidate_custom_collector_file(path: &Path, rel: &str) -> bool {
+    const MAX_CUSTOM_COLLECT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    const SKIPPED_EXTS: &[&str] = &[
+        "py", "pyc", "pyo", "pyd", "so", "dll", "dylib", "exe", "o", "a", "lib", "obj", "pdb",
+        "wasm", "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "pdf", "zip", "tar", "gz",
+        "bz2", "xz", "7z", "whl", "egg", "sqlite", "sqlite3", "db", "lock",
+    ];
+    const SKIPPED_NAMES: &[&str] = &[
+        "pyproject.toml",
+        "pytest.toml",
+        "pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+        "pyrn.toml",
+        "Pipfile",
+        "Cargo.toml",
+        "Cargo.lock",
+        "package-lock.json",
+        "uv.lock",
+        "poetry.lock",
+        "Makefile",
+        "LICENSE",
+    ];
+
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name.starts_with('.') || SKIPPED_NAMES.contains(&file_name) {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && SKIPPED_EXTS.iter().any(|s| s.eq_ignore_ascii_case(ext))
+    {
+        return false;
+    }
+    if rel.ends_with(".py") {
+        return false;
+    }
+    path.metadata()
+        .is_ok_and(|m| m.len() <= MAX_CUSTOM_COLLECT_FILE_BYTES)
+}
+
+#[derive(Clone, Debug)]
+struct ConftestFixtureDef {
+    name: String,
+    is_module_scope: bool,
+    is_package_scope: bool,
+    autouse: bool,
+    params: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConftestFixtureSummary {
+    defs: Vec<ConftestFixtureDef>,
+    dynamic_module_scope: bool,
+    dynamic_package_scope: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct EffectiveConftestModuleScope {
+    module_names: BTreeSet<String>,
+    package_names: BTreeSet<String>,
+    applies_to_all_module: bool,
+    applies_to_all_package: bool,
+}
+
+fn extract_quoted_string_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let quote = trimmed.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_owned())
+}
+
+fn split_top_level_args(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in args.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                let piece = cur.trim();
+                if !piece.is_empty() {
+                    out.push(piece.to_owned());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+    out
+}
+
+fn parse_fixture_decorator_args(args_str: &str) -> (Option<String>, bool, Option<String>) {
+    let mut scope: Option<String> = None;
+    let mut autouse = false;
+    let mut name_override: Option<String> = None;
+    let mut pos_idx = 0usize;
+
+    for raw_arg in split_top_level_args(args_str) {
+        let arg = raw_arg.trim();
+        if let Some((k, v)) = arg.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "scope" => {
+                    if let Some(s) = extract_quoted_string_value(val) {
+                        scope = Some(s);
+                    }
+                }
+                "autouse" => {
+                    if val == "True" || val == "1" {
+                        autouse = true;
+                    }
+                }
+                "name" => {
+                    if let Some(n) = extract_quoted_string_value(val) {
+                        name_override = Some(n);
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            if pos_idx == 0
+                && let Some(s) = extract_quoted_string_value(arg)
+            {
+                scope = Some(s);
+            }
+            pos_idx += 1;
+        }
+    }
+    (scope, autouse, name_override)
+}
+
+fn parse_def_name_and_params(sig: &str) -> Option<(String, Vec<String>)> {
+    let rest = sig
+        .trim_start()
+        .strip_prefix("async def ")
+        .or_else(|| sig.trim_start().strip_prefix("def "))?;
+    let open = rest.find('(')?;
+    let fn_name = rest[..open].trim();
+    if fn_name.is_empty() || !fn_name.chars().all(is_py_ident_char) {
+        return None;
+    }
+    let after_open = &rest[open + 1..];
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut close_idx = None;
+    for (idx, ch) in after_open.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let params_str = &after_open[..close_idx.unwrap_or(after_open.len())];
+    let mut params = Vec::new();
+    for raw_p in split_top_level_args(params_str) {
+        let no_default = raw_p.split('=').next().unwrap_or("").trim();
+        let no_annot = no_default.split(':').next().unwrap_or("").trim();
+        let clean = no_annot.trim_start_matches('*').trim();
+        if !clean.is_empty()
+            && clean != "/"
+            && clean != "self"
+            && clean != "cls"
+            && clean != "request"
+            && clean.chars().all(is_py_ident_char)
+        {
+            params.push(clean.to_owned());
+        }
+    }
+    Some((fn_name.to_owned(), params))
+}
+
+fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
+    if !content.contains("fixture") && !content.contains("module") && !content.contains("package") {
+        return ConftestFixtureSummary::default();
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    let mut defs = Vec::new();
+    let mut i = 0usize;
+    let mut pending_fixture: Option<(Option<String>, bool, Option<String>)> = None;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+
+        if trimmed.starts_with('@') {
+            let code = trimmed.split('#').next().unwrap_or(trimmed).trim();
+            if code.contains("fixture") {
+                let mut combined = code.to_owned();
+                if let Some(open_pos) = combined.find('(') {
+                    let mut depth = 0isize;
+                    for ch in combined[open_pos..].chars() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    while depth > 0 && i + 1 < lines.len() {
+                        i += 1;
+                        let next_code = lines[i].split('#').next().unwrap_or(lines[i]).trim();
+                        combined.push(' ');
+                        combined.push_str(next_code);
+                        for ch in next_code.chars() {
+                            match ch {
+                                '(' => depth += 1,
+                                ')' => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(close_pos) = combined.rfind(')')
+                        && close_pos > open_pos
+                    {
+                        let inner = &combined[open_pos + 1..close_pos];
+                        pending_fixture = Some(parse_fixture_decorator_args(inner));
+                    } else {
+                        pending_fixture = Some((None, false, None));
+                    }
+                } else {
+                    pending_fixture = Some((None, false, None));
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+            if let Some((scope, autouse, name_override)) = pending_fixture.take() {
+                let mut sig = trimmed.split('#').next().unwrap_or(trimmed).to_owned();
+                let mut depth = 0isize;
+                for ch in sig.chars() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                while depth > 0 && i + 1 < lines.len() {
+                    i += 1;
+                    let next_code = lines[i].split('#').next().unwrap_or(lines[i]).trim();
+                    sig.push(' ');
+                    sig.push_str(next_code);
+                    for ch in next_code.chars() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some((fn_name, params)) = parse_def_name_and_params(&sig) {
+                    let is_module_scope = matches!(scope.as_deref(), Some("module"));
+                    let is_package_scope = matches!(scope.as_deref(), Some("package"));
+                    defs.push(ConftestFixtureDef {
+                        name: name_override.unwrap_or(fn_name),
+                        is_module_scope,
+                        is_package_scope,
+                        autouse,
+                        params,
+                    });
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Non-decorator, non-def statement clears any stray pending decorator.
+        pending_fixture = None;
+        i += 1;
+    }
+
+    let has_parsed_mod_or_pkg = defs.iter().any(|d| d.is_module_scope || d.is_package_scope);
+    let has_parsed_pkg = defs.iter().any(|d| d.is_package_scope);
+    let dynamic_module_scope =
+        contains_module_or_package_fixture(content) && !has_parsed_mod_or_pkg;
+    let dynamic_package_scope = contains_strict_module_hook(content) && !has_parsed_pkg;
+
+    ConftestFixtureSummary {
+        defs,
+        dynamic_module_scope,
+        dynamic_package_scope,
+    }
+}
+
+fn resolve_effective_conftest_module_scope<'a>(
+    root_canon: &Path,
+    file_dir: &Path,
+    file_summary_cache: &mut HashMap<PathBuf, ConftestFixtureSummary>,
+    dir_effective_cache: &'a mut HashMap<PathBuf, EffectiveConftestModuleScope>,
+) -> &'a EffectiveConftestModuleScope {
+    if !dir_effective_cache.contains_key(file_dir) {
+        let mut chain_dirs = Vec::new();
+        let mut cur = Some(file_dir);
+        while let Some(d) = cur {
+            chain_dirs.push(d.to_path_buf());
+            if d == root_canon {
+                break;
+            }
+            cur = d.parent();
+        }
+        chain_dirs.reverse();
+
+        let mut all_defs = Vec::new();
+        let mut dynamic_mod = false;
+        let mut dynamic_pkg = false;
+
+        for dir in chain_dirs {
+            let summary = file_summary_cache.entry(dir.clone()).or_insert_with(|| {
+                let conftest = dir.join("conftest.py");
+                read_text_lossy(&conftest)
+                    .map(|c| parse_conftest_module_fixtures(&c))
+                    .unwrap_or_default()
+            });
+            dynamic_mod |= summary.dynamic_module_scope;
+            dynamic_pkg |= summary.dynamic_package_scope;
+            all_defs.extend(summary.defs.iter().cloned());
+        }
+
+        let mut module_names: BTreeSet<String> = BTreeSet::new();
+        let mut package_names: BTreeSet<String> = BTreeSet::new();
+        for d in &all_defs {
+            if d.is_module_scope || d.is_package_scope {
+                module_names.insert(d.name.clone());
+            }
+            if d.is_package_scope {
+                package_names.insert(d.name.clone());
+            }
+        }
+
+        // Fixed-point transitive propagation through dependent fixtures (e.g. a function-scoped
+        // or autouse fixture requesting a `scope="module"` or `scope="package"` fixture).
+        loop {
+            let mut changed = false;
+            for d in &all_defs {
+                if d.params.iter().any(|p| module_names.contains(p))
+                    && module_names.insert(d.name.clone())
+                {
+                    changed = true;
+                }
+                if d.params.iter().any(|p| package_names.contains(p))
+                    && package_names.insert(d.name.clone())
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let applies_to_all_module = dynamic_mod
+            || all_defs
+                .iter()
+                .any(|d| d.autouse && module_names.contains(&d.name));
+        let applies_to_all_package = dynamic_pkg
+            || all_defs
+                .iter()
+                .any(|d| d.autouse && package_names.contains(&d.name));
+
+        dir_effective_cache.insert(
+            file_dir.to_path_buf(),
+            EffectiveConftestModuleScope {
+                module_names,
+                package_names,
+                applies_to_all_module,
+                applies_to_all_package,
+            },
+        );
+    }
+    dir_effective_cache
+        .get(file_dir)
+        .expect("effective conftest cache populated")
+}
+
 pub(crate) fn collect_matching_test_paths(
     root_canon: &Path,
     resolved: &ResolvedTargets,
@@ -1959,6 +2653,25 @@ pub(crate) fn collect_matching_test_paths(
 
     let mut seen = BTreeMap::<String, PathBuf>::new();
     let effective_targets = resolve_effective_discovery_targets(root_canon, resolved, effective);
+    let mut conftest_collector_cache = HashMap::<PathBuf, bool>::new();
+
+    let dir_has_custom_collector = |dir: &Path, cache: &mut HashMap<PathBuf, bool>| -> bool {
+        let mut cur = Some(dir);
+        while let Some(d) = cur {
+            let has_here = *cache.entry(d.to_path_buf()).or_insert_with(|| {
+                let cf = d.join("conftest.py");
+                cf.is_file() && conftest_defines_custom_collector(&cf)
+            });
+            if has_here {
+                return true;
+            }
+            if d == root_canon {
+                break;
+            }
+            cur = d.parent();
+        }
+        false
+    };
 
     for raw in &effective_targets {
         let p = PathBuf::from(raw);
@@ -1970,7 +2683,7 @@ pub(crate) fn collect_matching_test_paths(
         if full.is_file() {
             let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
             let rel = to_rel_posix(root_canon, &canon);
-            if canon.extension().and_then(|e| e.to_str()) == Some("py") && !cfg.is_ignored(&rel) {
+            if !cfg.is_ignored(&rel) {
                 seen.insert(rel, canon);
             }
             continue;
@@ -2010,9 +2723,15 @@ pub(crate) fn collect_matching_test_paths(
             {
                 if entry.file_type().is_file() {
                     let rel = to_rel_posix(root_canon, entry.path());
-                    let matches_file = cfg.matches_test_filename(&rel)
+                    let matches_py = cfg.matches_test_filename(&rel)
                         || (doctest_modules && rel.ends_with(".py"));
-                    if matches_file
+                    let matches_custom = !matches_py
+                        && !rel.ends_with(".py")
+                        && entry.path().parent().is_some_and(|parent| {
+                            dir_has_custom_collector(parent, &mut conftest_collector_cache)
+                        })
+                        && is_candidate_custom_collector_file(entry.path(), &rel);
+                    if (matches_py || matches_custom)
                         && !cfg.is_ignored(&rel)
                         && !cfg.has_norecursedir_ancestor(&rel)
                         && !gitignore
@@ -2048,32 +2767,72 @@ pub(crate) fn discover_test_files_with_options_and_env(
     let expr_forces_serial =
         exclude_markers.is_some_and(|expr| expr_requires_serial_marker(expr, &cfg.serial_markers));
 
-    let mut out = Vec::with_capacity(seen.len());
-    let mut hint_entries = Vec::with_capacity(seen.len());
-    let mut io_heavy_files = 0usize;
-    let mut cold_work_ms = 0.0f64;
+    let seen_entries: Vec<(String, PathBuf)> = seen.into_iter().collect();
+    let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
+    let mut conftest_effective_cache = HashMap::<PathBuf, EffectiveConftestModuleScope>::new();
+    for (_, abs_path) in &seen_entries {
+        let parent_dir = abs_path.parent().unwrap_or(&root_canon);
+        let _ = resolve_effective_conftest_module_scope(
+            &root_canon,
+            parent_dir,
+            &mut conftest_summary_cache,
+            &mut conftest_effective_cache,
+        );
+    }
 
-    for (rel_path, abs_path) in seen {
+    let classify_one = |(rel_path, abs_path): &(String, PathBuf)| -> Result<(DiscoveredFile, FileHints, bool, f64)> {
         // PEP 263 allows Latin-1 / CP1252 / non-UTF-8 source encodings in valid Python files;
         // decode lossily so static classification never crashes on non-UTF-8 test files.
-        let raw_bytes = fs::read(&abs_path)
+        let raw_bytes = fs::read(abs_path)
             .with_context(|| format!("read discovered test file {}", abs_path.display()))?;
         let content = String::from_utf8_lossy(&raw_bytes);
+        let is_py = rel_path.ends_with(".py");
         let line_count = content.lines().count();
-        let estimated_tests = estimate_test_count(&content);
-        let has_module_fixture = MODULE_FIXTURE_INDICATORS
-            .iter()
-            .any(|pat| content.contains(pat));
-        let file_hints = detect_file_hints(&content);
+        let estimated_tests = if is_py {
+            estimate_test_count(&content)
+        } else {
+            1
+        };
+
+        let parent_dir = abs_path.parent().unwrap_or(&root_canon);
+        let conftest_scope = conftest_effective_cache.get(parent_dir);
+        let uses_conftest_module = conftest_scope.is_some_and(|scope| {
+            scope.applies_to_all_module
+                || (is_py
+                    && scope
+                        .module_names
+                        .iter()
+                        .any(|name| identifier_in_source(&content, name)))
+        });
+        let uses_conftest_package = conftest_scope.is_some_and(|scope| {
+            scope.applies_to_all_package
+                || (is_py
+                    && scope
+                        .package_names
+                        .iter()
+                        .any(|name| identifier_in_source(&content, name)))
+        });
+
+        let inline_module_fixture = is_py && contains_module_or_package_fixture(&content);
+        let has_module_fixture = inline_module_fixture || uses_conftest_module;
+        let mut file_hints = if is_py {
+            detect_file_hints(&content)
+        } else {
+            FileHints::default()
+        };
+        if uses_conftest_package {
+            file_hints.has_strict_module_hook = true;
+        }
 
         let has_serial = expr_forces_serial
-            || cfg.serial_markers.iter().any(|marker| {
-                let m = marker.trim();
-                !m.is_empty()
-                    && marker_used_in_source(&content, m)
-                    && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
-            });
-        let has_db = DB_INDICATORS.iter().any(|pat| content.contains(pat));
+            || (is_py
+                && cfg.serial_markers.iter().any(|marker| {
+                    let m = marker.trim();
+                    !m.is_empty()
+                        && marker_used_in_source(&content, m)
+                        && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
+                }));
+        let has_db = is_py && has_django_db_indicator(&content);
 
         let lane = if has_serial {
             ResourceLane::SerialExternal
@@ -2083,28 +2842,80 @@ pub(crate) fn discover_test_files_with_options_and_env(
             ResourceLane::Hermetic
         };
 
-        if lane != ResourceLane::SerialExternal {
-            if file_hints.has_blocking_io {
-                io_heavy_files += 1;
-            }
-            if lane == ResourceLane::SqliteDjango {
-                cold_work_ms += (estimated_tests as f64) * 22.0 + (line_count as f64) * 0.08 + 20.0;
+        let (is_io_heavy, work_ms) = if lane != ResourceLane::SerialExternal {
+            let ms = if lane == ResourceLane::SqliteDjango {
+                (estimated_tests as f64) * 22.0 + (line_count as f64) * 0.08 + 20.0
             } else if file_hints.has_blocking_io {
-                cold_work_ms += (estimated_tests as f64) * 120.0 + (line_count as f64) * 0.08;
+                (estimated_tests as f64) * 120.0 + (line_count as f64) * 0.08
             } else {
-                cold_work_ms += (estimated_tests as f64) * 1.5 + (line_count as f64) * 0.08 + 9.0;
-            }
-        }
+                (estimated_tests as f64) * 1.5 + (line_count as f64) * 0.08 + 9.0
+            };
+            (file_hints.has_blocking_io, ms)
+        } else {
+            (false, 0.0)
+        };
 
-        hint_entries.push((abs_path.clone(), file_hints));
-        out.push(DiscoveredFile {
-            rel_path,
-            abs_path,
-            lane,
-            estimated_tests,
-            line_count,
-            has_module_fixture,
-        });
+        Ok((
+            DiscoveredFile {
+                rel_path: rel_path.clone(),
+                abs_path: abs_path.clone(),
+                lane,
+                estimated_tests,
+                line_count,
+                has_module_fixture,
+            },
+            file_hints,
+            is_io_heavy,
+            work_ms,
+        ))
+    };
+
+    let classified: Vec<(DiscoveredFile, FileHints, bool, f64)> = if seen_entries.len() >= 64 {
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .min(8);
+        let chunk_size = seen_entries.len().div_ceil(threads);
+        std::thread::scope(|s| -> Result<Vec<(DiscoveredFile, FileHints, bool, f64)>> {
+            let mut handles = Vec::new();
+            for chunk in seen_entries.chunks(chunk_size) {
+                let classify_ref = &classify_one;
+                handles.push(s.spawn(move || {
+                    let mut part = Vec::with_capacity(chunk.len());
+                    for item in chunk {
+                        part.push(classify_ref(item)?);
+                    }
+                    Ok::<_, anyhow::Error>(part)
+                }));
+            }
+            let mut all = Vec::with_capacity(seen_entries.len());
+            for h in handles {
+                let part = h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("discovery worker thread panicked"))??;
+                all.extend(part);
+            }
+            Ok(all)
+        })?
+    } else {
+        let mut all = Vec::with_capacity(seen_entries.len());
+        for item in &seen_entries {
+            all.push(classify_one(item)?);
+        }
+        all
+    };
+
+    let mut out = Vec::with_capacity(classified.len());
+    let mut hint_entries = Vec::with_capacity(classified.len());
+    let mut io_heavy_files = 0usize;
+    let mut cold_work_ms = 0.0f64;
+    for (df, file_hints, is_io_heavy, work_ms) in classified {
+        if is_io_heavy {
+            io_heavy_files += 1;
+        }
+        cold_work_ms += work_ms;
+        hint_entries.push((df.abs_path.clone(), file_hints));
+        out.push(df);
     }
 
     record_file_hints(&hint_entries);
@@ -2466,18 +3277,420 @@ fn should_skip_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
     false
 }
 
-fn estimate_test_count(content: &str) -> usize {
-    let mut defs = 0usize;
-    let mut param_boost = 0usize;
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("def test_") || trimmed.starts_with("async def test_") {
-            defs += 1;
-        } else if trimmed.starts_with("@pytest.mark.parametrize") {
-            param_boost += 4;
+const MAX_SINGLE_PARAMETRIZE_CASES: usize = 4096;
+const MAX_STACKED_PARAMETRIZE_CASES: usize = 8192;
+
+fn parse_py_int(raw: &str) -> Option<i64> {
+    let clean: String = raw.trim().chars().filter(|&c| c != '_').collect();
+    clean.parse::<i64>().ok()
+}
+
+fn eval_py_range_len(inner: &str) -> Option<usize> {
+    let args = split_top_level_args(inner);
+    let len_i64 = match args.as_slice() {
+        [stop] => parse_py_int(stop)?.max(0),
+        [start, stop] => (parse_py_int(stop)? - parse_py_int(start)?).max(0),
+        [start, stop, step] => {
+            let s = parse_py_int(start)?;
+            let e = parse_py_int(stop)?;
+            let st = parse_py_int(step)?;
+            if st == 0 {
+                return None;
+            }
+            if st > 0 {
+                if e <= s { 0 } else { (e - s - 1) / st + 1 }
+            } else if e >= s {
+                0
+            } else {
+                (s - e - 1) / (-st) + 1
+            }
+        }
+        _ => return None,
+    };
+    usize::try_from(len_i64)
+        .ok()
+        .map(|n| n.min(MAX_SINGLE_PARAMETRIZE_CASES))
+}
+
+fn eval_py_argvalues_len(expr: &str, constants: &HashMap<String, usize>) -> Option<usize> {
+    let e = expr.trim();
+    if e.is_empty() {
+        return None;
+    }
+
+    // Unwrap `list(...)`, `tuple(...)`, `set(...)`, `frozenset(...)`, `reversed(...)`, `sorted(...)`.
+    for wrapper in [
+        "list(",
+        "tuple(",
+        "set(",
+        "frozenset(",
+        "reversed(",
+        "sorted(",
+    ] {
+        if let Some(rest) = e.strip_prefix(wrapper)
+            && let Some(inner) = rest.strip_suffix(')')
+        {
+            return eval_py_argvalues_len(inner, constants);
         }
     }
-    (defs + param_boost).max(1)
+
+    if let Some(rest) = e.strip_prefix("range(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return eval_py_range_len(inner);
+    }
+
+    // Handle simple multiplication: `[x] * 64`, `64 * [x]`, `CASES * 4`.
+    if let Some((lhs, rhs)) = split_top_level_mul(e) {
+        if let (Some(n), Some(m)) = (parse_py_int(lhs), eval_py_argvalues_len(rhs, constants)) {
+            return usize::try_from(n.max(0))
+                .ok()
+                .map(|k| k.saturating_mul(m).min(MAX_SINGLE_PARAMETRIZE_CASES));
+        }
+        if let (Some(m), Some(n)) = (eval_py_argvalues_len(lhs, constants), parse_py_int(rhs)) {
+            return usize::try_from(n.max(0))
+                .ok()
+                .map(|k| m.saturating_mul(k).min(MAX_SINGLE_PARAMETRIZE_CASES));
+        }
+    }
+
+    // Literal list or tuple `[...]` / `(...)` (including comprehensions `[... for x in range(N)]`).
+    let inner_seq = e
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .or_else(|| e.strip_prefix('(').and_then(|r| r.strip_suffix(')')));
+    if let Some(inner) = inner_seq {
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        if let Some(comp_len) = eval_simple_comprehension_len(trimmed, constants) {
+            return Some(comp_len);
+        }
+        let items = split_top_level_args(trimmed);
+        if !items.is_empty() {
+            return Some(items.len().min(MAX_SINGLE_PARAMETRIZE_CASES));
+        }
+    }
+
+    // Same-file top-level constant reference (e.g. `CASES = list(range(128))`).
+    if e.chars().all(is_py_ident_char)
+        && let Some(&n) = constants.get(e)
+    {
+        return Some(n);
+    }
+
+    None
+}
+
+fn split_top_level_mul(expr: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let bytes = expr.as_bytes();
+    for (idx, ch) in expr.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '*' if depth == 0 => {
+                // Ignore `**` power operator.
+                let prev_star = idx > 0 && bytes[idx - 1] == b'*';
+                let next_star = bytes.get(idx + 1) == Some(&b'*');
+                if !prev_star && !next_star {
+                    return Some((expr[..idx].trim(), expr[idx + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn eval_simple_comprehension_len(inner: &str, constants: &HashMap<String, usize>) -> Option<usize> {
+    let for_pos = find_top_level_keyword(inner, "for")?;
+    let after_for = &inner[for_pos + 3..];
+    let in_pos = find_top_level_keyword(after_for, "in")?;
+    let iterable_tail = after_for[in_pos + 2..].trim();
+    // Bail out on filtered (`if`) or nested (`for`) comprehensions so we don't misestimate.
+    if find_top_level_keyword(iterable_tail, "for").is_some()
+        || find_top_level_keyword(iterable_tail, "if").is_some()
+    {
+        return None;
+    }
+    eval_py_argvalues_len(iterable_tail, constants)
+}
+
+fn find_top_level_keyword(input: &str, kw: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let bytes = input.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next()?;
+        let char_len = ch.len_utf8();
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += char_len;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && bytes[i..].starts_with(kw_bytes) => {
+                let prev_ok =
+                    i == 0 || !input[..i].chars().next_back().is_some_and(is_py_ident_char);
+                let end = i + kw_bytes.len();
+                let next_ok = end == bytes.len()
+                    || !input[end..].chars().next().is_some_and(is_py_ident_char);
+                if prev_ok && next_ok {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += char_len;
+    }
+    None
+}
+
+fn strip_py_line_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn paren_bracket_delta(s: &str) -> isize {
+    let mut delta = 0isize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => delta += 1,
+            ')' | ']' | '}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn parse_parametrize_call_cardinality(call_str: &str, constants: &HashMap<String, usize>) -> usize {
+    let Some(open) = call_str.find('(') else {
+        return 4;
+    };
+    let Some(close) = call_str.rfind(')') else {
+        return 4;
+    };
+    if close <= open {
+        return 4;
+    }
+    let args = split_top_level_args(&call_str[open + 1..close]);
+    let mut positional_idx = 0usize;
+    let mut argvalues_expr: Option<&str> = None;
+    for arg in &args {
+        if let Some((k, v)) = arg.split_once('=') {
+            let key = k.trim();
+            if key == "argvalues" {
+                argvalues_expr = Some(v.trim());
+                break;
+            }
+            if key == "argnames" || key == "ids" || key == "indirect" || key == "scope" {
+                continue;
+            }
+        }
+        if positional_idx == 1 {
+            argvalues_expr = Some(arg.trim());
+            break;
+        }
+        positional_idx += 1;
+    }
+    argvalues_expr
+        .and_then(|e| eval_py_argvalues_len(e, constants))
+        .unwrap_or(4)
+        .max(1)
+}
+
+fn estimate_test_count(content: &str) -> usize {
+    // Fast path for non-parametrized files (avoids scanning expressions on large repos).
+    if !content.contains("parametrize") {
+        let mut defs = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("def test_") || trimmed.starts_with("async def test_") {
+                defs += 1;
+            }
+        }
+        return defs.max(1);
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    let mut constants: HashMap<String, usize> = HashMap::new();
+    let mut total_tests = 0usize;
+    let mut pending_param_mult = 1usize;
+    let mut pending_indent: Option<usize> = None;
+    let mut class_stack: Vec<(usize, usize)> = Vec::new();
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw_line = lines[i];
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let indent = raw_line.len() - trimmed.len();
+        let code = strip_py_line_comment(trimmed).trim();
+
+        while class_stack
+            .last()
+            .is_some_and(|&(cls_indent, _)| indent <= cls_indent)
+        {
+            class_stack.pop();
+        }
+
+        // Capture simple module-level constant sequences (e.g. `CASES = list(range(128))`).
+        if indent == 0
+            && !code.starts_with('@')
+            && !code.starts_with("def ")
+            && !code.starts_with("async def ")
+            && !code.starts_with("class ")
+            && let Some((lhs, rhs)) = code.split_once('=')
+            && !rhs.starts_with('=')
+        {
+            let name = lhs.split(':').next().unwrap_or(lhs).trim();
+            if !name.is_empty() && name.chars().all(is_py_ident_char) {
+                let mut expr = rhs.trim().to_owned();
+                let mut depth = paren_bracket_delta(&expr);
+                let mut j = i;
+                while depth > 0 && j + 1 < lines.len() && j - i < 256 {
+                    j += 1;
+                    let next_code = strip_py_line_comment(lines[j]).trim();
+                    expr.push(' ');
+                    expr.push_str(next_code);
+                    depth += paren_bracket_delta(next_code);
+                }
+                if let Some(len) = eval_py_argvalues_len(&expr, &constants) {
+                    constants.insert(name.to_owned(), len);
+                }
+                i = j + 1;
+                pending_param_mult = 1;
+                pending_indent = None;
+                continue;
+            }
+        }
+
+        if code.starts_with('@') {
+            if pending_indent.is_some_and(|pi| pi != indent) {
+                pending_param_mult = 1;
+            }
+            pending_indent = Some(indent);
+            if code.contains("parametrize") {
+                let mut call = code.to_owned();
+                let mut depth = paren_bracket_delta(&call);
+                let mut j = i;
+                while depth > 0 && j + 1 < lines.len() && j - i < 256 {
+                    j += 1;
+                    let next_code = strip_py_line_comment(lines[j]).trim();
+                    call.push(' ');
+                    call.push_str(next_code);
+                    depth += paren_bracket_delta(next_code);
+                }
+                let card = parse_parametrize_call_cardinality(&call, &constants);
+                pending_param_mult = pending_param_mult
+                    .saturating_mul(card)
+                    .min(MAX_STACKED_PARAMETRIZE_CASES);
+                i = j + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if code.starts_with("class ") {
+            let cls_mult = if pending_indent == Some(indent) {
+                pending_param_mult
+            } else {
+                1
+            };
+            class_stack.push((indent, cls_mult));
+            pending_param_mult = 1;
+            pending_indent = None;
+            i += 1;
+            continue;
+        }
+
+        if code.starts_with("def test_") || code.starts_with("async def test_") {
+            let fn_mult = if pending_indent == Some(indent) {
+                pending_param_mult
+            } else {
+                1
+            };
+            let enclosing_mult = class_stack.iter().fold(1usize, |acc, &(_, m)| {
+                acc.saturating_mul(m).min(MAX_STACKED_PARAMETRIZE_CASES)
+            });
+            let cases = fn_mult
+                .saturating_mul(enclosing_mult)
+                .min(MAX_STACKED_PARAMETRIZE_CASES);
+            total_tests = total_tests.saturating_add(cases);
+            pending_param_mult = 1;
+            pending_indent = None;
+            i += 1;
+            continue;
+        }
+
+        pending_param_mult = 1;
+        pending_indent = None;
+        i += 1;
+    }
+
+    total_tests.max(1)
 }
 
 /// Compute deterministic BLAKE3 fingerprint of Django migrations, models, settings, and conftest
@@ -2491,7 +3704,6 @@ pub fn compute_migrations_hash(project_root: &Path, python_exe: &str) -> String 
 
     let mut files = Vec::new();
     for entry in WalkDir::new(project_root)
-        .max_depth(6)
         .into_iter()
         .filter_entry(|e| !should_skip_walk_dir(project_root, e))
         .flatten()
@@ -2509,6 +3721,8 @@ pub fn compute_migrations_hash(project_root: &Path, python_exe: &str) -> String 
             || rel == ".pytest.ini"
             || rel == "tox.ini"
             || rel == "setup.cfg"
+            || rel == "pyrn.toml"
+            || rel.ends_with("/pyrn.toml")
             || rel.ends_with(".pyrn.toml")
             || rel.ends_with("settings.py");
         if relevant {
@@ -2537,91 +3751,412 @@ pub struct FileContentSig {
     pub content_hash: [u8; 32],
 }
 
-/// Snapshot across source, config, and test `.py` files to detect edits and deletions
-/// for warm daemon module invalidation vs full worker recycle.
+/// Snapshot across source, config, non-Python data assets, and test `.py` files to detect edits
+/// and deletions for warm daemon module invalidation vs full worker recycle.
 #[derive(Clone, Debug, Default)]
 pub struct RepoFingerprint {
-    /// Content-hashed core epoch covering non-test `.py` files, `conftest.py`, `pyproject.toml`,
-    /// `.pyrn.toml`, `pytest.ini`, and lockfiles. Any change forces warm worker pool recycle.
+    /// Content-hashed core epoch covering non-test `.py` files, `conftest.py`, configs, and repo
+    /// data assets. Any change forces warm worker pool recycle.
     pub core_epoch: String,
     /// Per-test-file `(mtime_ns, size, content_blake3)` map for incremental module invalidation.
     pub test_files: BTreeMap<String, FileContentSig>,
 }
 
-/// Scan the repository with BLAKE3 content verification (catches equal-`(mtime_ns, size)` edits
-/// and respects `PyrnConfig.python_files` globs like `test_*.py` and `*_test.py`).
+#[cfg(unix)]
+const FINGERPRINT_RACY_WINDOW_NS: u128 = 2_500_000_000;
+const FINGERPRINT_MAX_ASSET_HASH_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_STAT_HASH_CACHE_ENTRIES: usize = 65_536;
+
+/// Stat-cached content digests are only sound when the OS exposes an unforgeable
+/// modification-sensitive stat identifier (`ctime_ns` + `(dev, ino)` on Unix). On Windows,
+/// `std::fs::Metadata` only exposes `mtime`, which `set_modified` / archive restores can pin to
+/// an old timestamp across a same-size overwrite, so Windows uses parallel BLAKE3 content hashing.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+struct StatHashEntry {
+    size: u64,
+    mtime_ns: u128,
+    dev: u64,
+    ino: u64,
+    ctime_ns: i128,
+    content_hash: [u8; 32],
+    was_racy: bool,
+}
+
+#[cfg(unix)]
+fn repo_stat_hash_cache() -> &'static RwLock<HashMap<PathBuf, StatHashEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, StatHashEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn is_fingerprint_ignored_artifact(rel: &str, file_name: &str) -> bool {
+    if file_name == ".DS_Store"
+        || file_name == "Thumbs.db"
+        || file_name == ".coverage"
+        || file_name.starts_with(".coverage.")
+    {
+        return true;
+    }
+    if rel.ends_with(".pyc")
+        || rel.ends_with(".pyo")
+        || rel.ends_with(".sqlite3-wal")
+        || rel.ends_with(".sqlite3-shm")
+        || rel.ends_with(".sqlite3-journal")
+    {
+        return true;
+    }
+    false
+}
+
+fn hash_file_for_fingerprint(path: &Path, size: u64, mtime_ns: u128) -> Option<[u8; 32]> {
+    if size > FINGERPRINT_MAX_ASSET_HASH_BYTES {
+        let mut h = blake3::Hasher::new();
+        h.update(b"pyrn.large-asset-meta.v1\0");
+        h.update(&size.to_le_bytes());
+        h.update(&mtime_ns.to_le_bytes());
+        return Some(*h.finalize().as_bytes());
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(*blake3::hash(&bytes).as_bytes())
+}
+
+/// Scan the repository with sound stat-cached BLAKE3 content verification (catches equal-
+/// `(mtime_ns, size)` edits within the racy window, follows symlinks without cycles, covers
+/// non-Python repo data assets and arbitrary directory depths, and respects
+/// `PyrnConfig.python_files` globs like `test_*.py` and `*_test.py`).
 #[must_use]
 pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFingerprint {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
+    #[cfg(unix)]
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    struct DiscoveredEntry {
+        rel: String,
+        abs: PathBuf,
+        is_test_case_file: bool,
+        #[cfg(unix)]
+        is_symlink: bool,
+        size: u64,
+        mtime_ns: u128,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        #[cfg(unix)]
+        ctime_ns: i128,
+    }
+
+    let mut entries: Vec<DiscoveredEntry> = Vec::new();
+    let mut seen_rels: HashSet<String> = HashSet::new();
+    let mut visited_canon_dirs: HashSet<PathBuf> = HashSet::new();
+    visited_canon_dirs.insert(root_canon.clone());
+
+    let mut dir_queue: Vec<(PathBuf, String)> = vec![(root_canon.clone(), String::new())];
+    while let Some((walk_root, rel_prefix)) = dir_queue.pop() {
+        for entry in WalkDir::new(&walk_root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                if !e.file_type().is_dir() {
+                    return true;
+                }
+                let name = e.file_name().to_str().unwrap_or("");
+                let depth_from_root = if rel_prefix.is_empty() {
+                    e.depth()
+                } else {
+                    e.depth() + 1
+                };
+                !pyrn_core::tree::should_skip_repo_dir(e.path(), name, depth_from_root)
+            })
+            .flatten()
+        {
+            if entry.depth() == 0 {
+                continue;
+            }
+            let path = entry.path();
+            let ftype = entry.file_type();
+            let is_symlink = ftype.is_symlink();
+
+            let rel = if rel_prefix.is_empty() {
+                to_rel_posix(&root_canon, path)
+            } else {
+                let sub = to_rel_posix(&walk_root, path);
+                if sub.is_empty() {
+                    rel_prefix.clone()
+                } else {
+                    format!("{rel_prefix}/{sub}")
+                }
+            };
+            if rel.is_empty() {
+                continue;
+            }
+
+            if is_symlink {
+                let Ok(meta) = fs::metadata(path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    let name = entry.file_name().to_str().unwrap_or("");
+                    if pyrn_core::tree::should_skip_repo_dir(path, name, entry.depth()) {
+                        continue;
+                    }
+                    let target_canon = clean_canonical_path(
+                        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+                    );
+                    if visited_canon_dirs.insert(target_canon) {
+                        dir_queue.push((path.to_path_buf(), rel));
+                    }
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name().to_str().unwrap_or("");
+                if is_fingerprint_ignored_artifact(&rel, file_name) {
+                    continue;
+                }
+                if !seen_rels.insert(rel.clone()) {
+                    continue;
+                }
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                let size = meta.len();
+                let is_py = rel.ends_with(".py");
+                let is_conftest = rel == "conftest.py" || rel.ends_with("/conftest.py");
+                let is_test_case_file = is_py && !is_conftest && config.matches_test_filename(&rel);
+                #[cfg(unix)]
+                let (dev, ino, ctime_ns) = {
+                    use std::os::unix::fs::MetadataExt;
+                    (
+                        meta.dev(),
+                        meta.ino(),
+                        i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+                    )
+                };
+                entries.push(DiscoveredEntry {
+                    rel,
+                    abs: path.to_path_buf(),
+                    is_test_case_file,
+                    #[cfg(unix)]
+                    is_symlink: true,
+                    size,
+                    mtime_ns,
+                    #[cfg(unix)]
+                    dev,
+                    #[cfg(unix)]
+                    ino,
+                    #[cfg(unix)]
+                    ctime_ns,
+                });
+                continue;
+            }
+
+            if !ftype.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_str().unwrap_or("");
+            if is_fingerprint_ignored_artifact(&rel, file_name) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !seen_rels.insert(rel.clone()) {
+                continue;
+            }
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            let size = meta.len();
+            let is_py = rel.ends_with(".py");
+            let is_conftest = rel == "conftest.py" || rel.ends_with("/conftest.py");
+            let is_test_case_file = is_py && !is_conftest && config.matches_test_filename(&rel);
+            #[cfg(unix)]
+            let (dev, ino, ctime_ns) = {
+                use std::os::unix::fs::MetadataExt;
+                (
+                    meta.dev(),
+                    meta.ino(),
+                    i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+                )
+            };
+            entries.push(DiscoveredEntry {
+                rel,
+                abs: path.to_path_buf(),
+                is_test_case_file,
+                #[cfg(unix)]
+                is_symlink: false,
+                size,
+                mtime_ns,
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+                #[cfg(unix)]
+                ctime_ns,
+            });
+        }
+    }
+
+    let mut resolved_hashes: Vec<Option<[u8; 32]>> = vec![None; entries.len()];
+    let mut miss_indices: Vec<(usize, bool)> = Vec::new();
+
+    #[cfg(unix)]
+    {
+        let cache_guard = repo_stat_hash_cache().read().ok();
+        for (idx, ent) in entries.iter().enumerate() {
+            let is_racy = ent.mtime_ns == 0
+                || now_ns <= ent.mtime_ns
+                || now_ns.saturating_sub(ent.mtime_ns) < FINGERPRINT_RACY_WINDOW_NS;
+            let cached_hit = if !ent.is_symlink && !is_racy {
+                cache_guard
+                    .as_ref()
+                    .and_then(|g| g.get(&ent.abs))
+                    .and_then(|c| {
+                        let stat_ok = !c.was_racy
+                            && c.size == ent.size
+                            && c.mtime_ns == ent.mtime_ns
+                            && c.dev == ent.dev
+                            && c.ino == ent.ino
+                            && c.ctime_ns == ent.ctime_ns;
+                        stat_ok.then_some(c.content_hash)
+                    })
+            } else {
+                None
+            };
+            if let Some(digest) = cached_hit {
+                resolved_hashes[idx] = Some(digest);
+            } else {
+                miss_indices.push((idx, is_racy));
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        miss_indices.extend((0..entries.len()).map(|idx| (idx, false)));
+    }
+
+    if !miss_indices.is_empty() {
+        let computed: Vec<(usize, bool, Option<[u8; 32]>)> = if miss_indices.len() >= 32 {
+            let threads = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .min(8);
+            let chunk_size = miss_indices.len().div_ceil(threads);
+            let entries_ref = &entries;
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for chunk in miss_indices.chunks(chunk_size) {
+                    handles.push(s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&(idx, is_racy)| {
+                                let ent = &entries_ref[idx];
+                                (
+                                    idx,
+                                    is_racy,
+                                    hash_file_for_fingerprint(&ent.abs, ent.size, ent.mtime_ns),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut all = Vec::with_capacity(miss_indices.len());
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        all.extend(part);
+                    }
+                }
+                all
+            })
+        } else {
+            miss_indices
+                .iter()
+                .map(|&(idx, is_racy)| {
+                    let ent = &entries[idx];
+                    (
+                        idx,
+                        is_racy,
+                        hash_file_for_fingerprint(&ent.abs, ent.size, ent.mtime_ns),
+                    )
+                })
+                .collect()
+        };
+
+        #[cfg(unix)]
+        if let Ok(mut cache_w) = repo_stat_hash_cache().write() {
+            if cache_w.len() + computed.len() > MAX_STAT_HASH_CACHE_ENTRIES {
+                cache_w.clear();
+            }
+            for (idx, is_racy, maybe_hash) in computed {
+                if let Some(digest) = maybe_hash {
+                    resolved_hashes[idx] = Some(digest);
+                    let ent = &entries[idx];
+                    if !ent.is_symlink {
+                        cache_w.insert(
+                            ent.abs.clone(),
+                            StatHashEntry {
+                                size: ent.size,
+                                mtime_ns: ent.mtime_ns,
+                                dev: ent.dev,
+                                ino: ent.ino,
+                                ctime_ns: ent.ctime_ns,
+                                content_hash: digest,
+                                was_racy: is_racy,
+                            },
+                        );
+                    }
+                }
+            }
+        } else {
+            for (idx, _, maybe_hash) in computed {
+                resolved_hashes[idx] = maybe_hash;
+            }
+        }
+
+        #[cfg(not(unix))]
+        for (idx, _, maybe_hash) in computed {
+            resolved_hashes[idx] = maybe_hash;
+        }
+    }
+
     let mut core_entries: Vec<(String, [u8; 32])> = Vec::new();
     let mut test_files = BTreeMap::new();
-
-    for entry in WalkDir::new(&root_canon)
-        .max_depth(7)
-        .into_iter()
-        .filter_entry(|e| !should_skip_walk_dir(&root_canon, e))
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let rel = to_rel_posix(&root_canon, path);
-        let is_py = rel.ends_with(".py");
-        let is_cfg = rel == "pyproject.toml"
-            || rel == ".pyrn.toml"
-            || rel == "pyrn.toml"
-            || rel == "pytest.toml"
-            || rel == ".pytest.toml"
-            || rel == "pytest.ini"
-            || rel == ".pytest.ini"
-            || rel == "tox.ini"
-            || rel == "setup.cfg"
-            || rel == "uv.lock";
-        if !is_py && !is_cfg {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
+    for (ent, maybe_hash) in entries.into_iter().zip(resolved_hashes) {
+        let Some(content_hash) = maybe_hash else {
             continue;
         };
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        let size = meta.len();
-        let Ok(bytes) = fs::read(path) else {
-            continue;
-        };
-        let content_hash = *blake3::hash(&bytes).as_bytes();
-
-        let is_conftest = rel == "conftest.py" || rel.ends_with("/conftest.py");
-        let is_test_case_file = is_py && !is_conftest && config.matches_test_filename(&rel);
-
-        if is_test_case_file {
-            // Keep all test files (including gitignored files runnable via explicit file targets)
-            // in `test_files` so warm daemon invalidation always detects edits to them.
+        if ent.is_test_case_file {
             test_files.insert(
-                rel,
+                ent.rel,
                 FileContentSig {
-                    mtime_ns,
-                    size,
+                    mtime_ns: ent.mtime_ns,
+                    size: ent.size,
                     content_hash,
                 },
             );
         } else {
-            // Keep runtime Python modules (including gitignored generated modules imported by
-            // tracked tests), conftest files, and configs in `core_epoch` so warm daemon pools
-            // recycle instead of serving stale `sys.modules` code.
-            core_entries.push((rel, content_hash));
+            core_entries.push((ent.rel, content_hash));
         }
     }
 
     core_entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = blake3::Hasher::new();
-    h.update(b"pyrn.core-epoch.v2\0");
+    h.update(b"pyrn.core-epoch.v3\0");
     for (rel, digest) in core_entries {
         h.update(rel.as_bytes());
         h.update(b"\0");
@@ -3083,5 +4618,56 @@ mod tests {
             fp_v1.core_epoch, fp_v2.core_epoch,
             "scan_repo_fingerprint must include src/demo/target/models.py"
         );
+    }
+
+    #[test]
+    fn effective_worker_pytest_args_forwards_full_pytest_addopts_and_strips_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("alt.ini"),
+            "[pytest]\ntestpaths = alt_tests\nfilterwarnings = error\n",
+        )
+        .unwrap();
+        fs::write(root.join("cli.ini"), "[pytest]\ntestpaths = cli_tests\n").unwrap();
+        let base = PyrnConfig::load_from_dir(root);
+
+        let env_raw = "-c alt.ini -m smoke -k fast -W error -o filterwarnings=error --strict-markers -n auto --maxschedchunk=2 --testrunuid=abc --cov=pkg --cov-report=term --doctest-modules";
+        let forwarded = effective_worker_pytest_args_with_env(
+            root,
+            &base,
+            None,
+            &["--tb=short".to_owned()],
+            Some(env_raw),
+        );
+        assert_eq!(
+            forwarded,
+            vec![
+                "-c",
+                "alt.ini",
+                "-m",
+                "smoke",
+                "-k",
+                "fast",
+                "-W",
+                "error",
+                "-o",
+                "filterwarnings=error",
+                "--strict-markers",
+                "--doctest-modules",
+                "--tb=short",
+            ]
+        );
+
+        // Explicit CLI `-c cli.ini` must strip `-c alt.ini` from `PYTEST_ADDOPTS` so CLI wins.
+        let cli_cfg = root.join("cli.ini");
+        let with_cli_c = effective_worker_pytest_args_with_env(
+            root,
+            &base,
+            Some(&cli_cfg),
+            &[],
+            Some("-c alt.ini -W error"),
+        );
+        assert_eq!(with_cli_c, vec!["-W", "error"]);
     }
 }

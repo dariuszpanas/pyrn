@@ -347,20 +347,22 @@ fn module_fixture_heavy_tail_shards_only_when_body_work_dominates() {
     let cfg = PyrnConfig::default();
     let files = discover_test_files(dir.path(), &["tests".to_owned()], None, &cfg).unwrap();
 
-    // Cold extreme skew shards even with @pytest.fixture(scope="module").
+    // Sound default (R2-15): files using `@pytest.fixture(scope="module")` stay unsharded by
+    // default on both cold and warm runs so stateful module fixtures execute exactly once per file.
     let (mut q_cold, _, _) =
         AffinityWorkQueue::build(&files, &TimingHistory::default(), 16, true, None, None);
     let cold_units = drain_lane(&mut q_cold, ResourceLane::Hermetic);
     let h0_cold = cold_units
         .iter()
-        .filter(|u| u.paths == vec!["tests/test_heavy_00.py".to_owned()])
+        .filter(|u| u.paths.iter().any(|p| p == "tests/test_heavy_00.py"))
         .count();
-    assert!(
-        h0_cold >= 4,
-        "cold extreme-skew module-fixture file (M8a) should shard, got {h0_cold}"
+    assert_eq!(
+        h0_cold, 1,
+        "cold module-fixture file must stay unsharded by default (R2-15), got {h0_cold}"
     );
 
-    // Warm M8a: 32 x 200ms bodies, ~0ms fixture -> shards cleanly.
+    // Warm M8a: 32 x 200ms bodies, ~0ms fixture -> still unsharded by default so stateful
+    // `scope="module"` fixtures are never duplicated across parallel shards.
     let mut warm_m8a = TimingHistory::default();
     for h in 0..2 {
         let rel = format!("tests/test_heavy_{h:02}.py");
@@ -380,11 +382,11 @@ fn module_fixture_heavy_tail_shards_only_when_body_work_dominates() {
     let warm_units = drain_lane(&mut q_warm, ResourceLane::Hermetic);
     let h0_warm = warm_units
         .iter()
-        .filter(|u| u.paths == vec!["tests/test_heavy_00.py".to_owned()])
+        .filter(|u| u.paths.iter().any(|p| p == "tests/test_heavy_00.py"))
         .count();
-    assert!(
-        h0_warm >= 6,
-        "warm M8a heavy module-fixture file should shard to saturate pool, got {h0_warm}"
+    assert_eq!(
+        h0_warm, 1,
+        "warm module-fixture file must stay unsharded by default (R2-15), got {h0_warm}"
     );
 
     // Expensive module fixture dominating runtime (2000ms setup in test 0 + 31 x 1ms tests):
@@ -406,7 +408,7 @@ fn module_fixture_heavy_tail_shards_only_when_body_work_dominates() {
     let exp_units = drain_lane(&mut q_exp, ResourceLane::Hermetic);
     let h0_exp = exp_units
         .iter()
-        .filter(|u| u.paths == vec!["tests/test_heavy_00.py".to_owned()])
+        .filter(|u| u.paths.iter().any(|p| p == "tests/test_heavy_00.py"))
         .count();
     assert_eq!(
         h0_exp, 1,
