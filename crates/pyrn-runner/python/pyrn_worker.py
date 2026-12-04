@@ -223,15 +223,6 @@ def _normalize_repo_rel(
     return rel
 
 
-def _is_editable_staging_path(abs_path: str) -> bool:
-    """Return True only for setuptools `--editable-mode=strict` `__editable__.*` staging trees."""
-    norm = abs_path.replace("\\", "/")
-    return any(
-        part.startswith("__editable__.") or part == "__editable__"
-        for part in norm.split("/")
-    )
-
-
 def _normalize_trace_repo_rel(
     path_like: object,
     root_str: str,
@@ -248,13 +239,11 @@ def _normalize_trace_repo_rel(
     - Normal in-repo paths (no symlink traversed) return `(rel, False)`.
     - Paths aliased solely through a symlinked project root (e.g. macOS `/var` -> `/private/var`)
       where the lexical and real relative paths match return `(real_rel, False)`.
-    - `setuptools --editable-mode=strict` staging symlinks (`__editable__.*`) resolving inside
-      `real_root` (outside `.venv`/`.git`) canonicalize to `(real_rel, False)` because editable
-      metadata is already covered by `env_fp`.
-    - Any other symlink inside the repo (whether pointing to another in-repo file such as
-      `active.json -> a.json` or outside the repo such as `linked_pkg -> ../ext_linked`)
-      preserves the lexical in-repo path AND returns `(lex_rel, True)` so TIA/CAS never loses
-      the symlink dependency or serves a stale cached result after retargeting.
+    - Any symlink where lexical and canonical repo-relative paths diverge (including in-repo
+      `__editable__.*` symlinks, `active.json -> a.json`, out-of-repo junctions such as
+      `linked_pkg -> ../ext_linked`, or external symlinks pointing into the repo) returns
+      `is_symlink=True` (preserving the lexical in-repo path when present) so retargeting a
+      symlink can never serve a stale cached result.
     """
     if not isinstance(path_like, (str, os.PathLike)):
         return None, False
@@ -290,10 +279,10 @@ def _normalize_trace_repo_rel(
                 )
                 if same_rel:
                     return real_rel, False
-            if real_rel is not None and _is_editable_staging_path(abs_path):
-                return real_rel, False
             if raw_lex_rel is not None:
                 return raw_lex_rel, True
+            if real_rel is not None:
+                return real_rel, True
             return None, False
     return raw_lex_rel, False
 

@@ -1798,7 +1798,9 @@ def test_out_of_repo_linked_pkg():
     )
     .unwrap();
 
-    // 1. Verify pyrn_worker.py tracer canonicalizes in-repo symlinks and preserves out-of-repo lexical paths.
+    // 1. Verify pyrn_worker.py tracer preserves lexical paths and fails closed with symlink taint
+    // for BOTH in-repo `__editable__.*` symlinks AND out-of-repo symlinks (never allowing an
+    // arbitrary `__editable__.*` symlink to bypass CAS invalidation).
     let mut w = WorkerHarness::spawn(
         &python,
         serde_json::json!({ "project_root": repo.to_string_lossy() }),
@@ -1842,20 +1844,16 @@ def test_out_of_repo_linked_pkg():
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        in_files.contains(&"src/strict_app/__init__.py"),
-        "in-repo symlink must canonicalize to src/strict_app/__init__.py, got: {in_files:?}"
+        in_files.contains(&"build/__editable__.strict_app-0.1.0/strict_app/__init__.py"),
+        "in-repo __editable__ symlink must preserve lexical path, got: {in_files:?}"
     );
     assert!(
-        !in_files.iter().any(|f| f.starts_with("build/")),
-        "in-repo symlink must not emit unindexed build/ path, got: {in_files:?}"
+        in_assets.contains(&"build/__editable__.strict_app-0.1.0/strict_app/data.json"),
+        "asset opened via in-repo __editable__ symlink must preserve lexical path, got: {in_assets:?}"
     );
     assert!(
-        in_assets.contains(&"src/strict_app/data.json"),
-        "asset opened via in-repo symlink must canonicalize to src/strict_app/data.json, got: {in_assets:?}"
-    );
-    assert!(
-        in_taints.is_empty(),
-        "in-repo editable symlink test must not be tainted, got: {in_taints:?}"
+        in_taints.contains(&"dynamic:symlink_code") && in_taints.contains(&"dynamic:symlink_read"),
+        "in-repo __editable__ symlink must fail closed with symlink taints, got: {in_taints:?}"
     );
 
     let out_res = results
@@ -1880,6 +1878,12 @@ def test_out_of_repo_linked_pkg():
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    let out_taints: Vec<&str> = out_res["trace"]["taint_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     assert!(
         out_files.contains(&"linked_pkg/helper.py"),
         "out-of-repo link must preserve lexical linked_pkg/helper.py for R2-05 tainting, got: {out_files:?}"
@@ -1887,6 +1891,11 @@ def test_out_of_repo_linked_pkg():
     assert!(
         out_assets.contains(&"linked_pkg/ext.json"),
         "asset under out-of-repo link must preserve lexical linked_pkg/ext.json, got: {out_assets:?}"
+    );
+    assert!(
+        out_taints.contains(&"dynamic:symlink_code")
+            && out_taints.contains(&"dynamic:symlink_read"),
+        "out-of-repo link must emit symlink taints, got: {out_taints:?}"
     );
     let (st, _) = w.shutdown();
     assert!(st.success());
@@ -1940,14 +1949,24 @@ def test_out_of_repo_linked_pkg():
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    let st_in_taints: Vec<&str> = st_in["taint_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     assert!(
-        st_in_files.contains(&"src/strict_app/__init__.py")
-            && !st_in_files.iter().any(|f| f.starts_with("build/")),
-        "standalone tracer must canonicalize in-repo symlink: {st_in_files:?}"
+        st_in_files.contains(&"build/__editable__.strict_app-0.1.0/strict_app/__init__.py"),
+        "standalone tracer must preserve lexical __editable__ symlink path: {st_in_files:?}"
     );
     assert!(
-        st_in_assets.contains(&"src/strict_app/data.json"),
-        "standalone tracer must canonicalize in-repo symlink asset: {st_in_assets:?}"
+        st_in_assets.contains(&"build/__editable__.strict_app-0.1.0/strict_app/data.json"),
+        "standalone tracer must preserve lexical __editable__ symlink asset: {st_in_assets:?}"
+    );
+    assert!(
+        st_in_taints.contains(&"dynamic:symlink_code")
+            && st_in_taints.contains(&"dynamic:symlink_read"),
+        "standalone tracer must taint __editable__ symlink fail-closed: {st_in_taints:?}"
     );
 
     let st_out = tests
@@ -1965,9 +1984,20 @@ def test_out_of_repo_linked_pkg():
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    let st_out_taints: Vec<&str> = st_out["taint_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     assert!(
         st_out_files.contains(&"linked_pkg/helper.py"),
         "standalone tracer must keep out-of-repo lexical path: {st_out_files:?}"
+    );
+    assert!(
+        st_out_taints.contains(&"dynamic:symlink_code")
+            && st_out_taints.contains(&"dynamic:symlink_read"),
+        "standalone tracer must taint out-of-repo symlink: {st_out_taints:?}"
     );
 
     let _ = remove_dir_link(&in_repo_link);
