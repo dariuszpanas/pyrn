@@ -6,8 +6,8 @@
 use pyrn_core::config::PyrnConfig;
 use pyrn_runner::discovery::{
     DiscoveredFile, DiscoveryOptions, diff_changed_test_files, discover_test_files,
-    discover_test_files_with_options, effective_worker_pytest_args, has_strict_module_hook,
-    resolve_targets, scan_repo_fingerprint,
+    discover_test_files_with_options, effective_worker_pytest_args, has_stateful_class,
+    has_strict_module_hook, resolve_targets, scan_repo_fingerprint,
 };
 use pyrn_runner::protocol::{ResourceLane, TestOutcome, TestRecord};
 use pyrn_runner::resources::{
@@ -1074,4 +1074,249 @@ fn pr89_custom_collector_predicate_extraction_handles_idioms_and_fails_closed() 
         let explicit_rels: Vec<&str> = explicit_files.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(explicit_rels, vec!["tests/fixture.json"]);
     }
+}
+
+#[tokio::test]
+async fn pr89_stateful_classes_and_class_fixtures_never_split_across_shards() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    // 1. Unit scheduling: stateful class hooks (`setUpClass`, `setup_class`, inline `scope="class"`,
+    //    conftest `scope="class"`) never shard cold or warm, while a stateless 60-method sibling
+    //    class still shards cleanly.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='class')\n",
+                "def shared_cls_state():\n",
+                "    return {'calls': 0}\n",
+            ),
+        )
+        .unwrap();
+
+        let mut ut_cls = String::from(concat!(
+            "import unittest\n\n",
+            "class TestUnitStateful(unittest.TestCase):\n",
+            "    @classmethod\n",
+            "    def setUpClass(cls):\n",
+            "        cls.calls = 0\n",
+            "    @classmethod\n",
+            "    def tearDownClass(cls):\n",
+            "        assert cls.calls == 28\n",
+        ));
+        let mut py_cls = String::from(concat!(
+            "class TestPyStateful:\n",
+            "    @classmethod\n",
+            "    def setup_class(cls):\n",
+            "        cls.calls = 0\n",
+            "    @classmethod\n",
+            "    def teardown_class(cls):\n",
+            "        assert cls.calls == 28\n",
+        ));
+        let mut inline_fx = String::from(concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='class')\n",
+            "def cls_box():\n",
+            "    box = {'calls': 0}\n",
+            "    yield box\n",
+            "    assert box['calls'] == 28\n\n",
+            "class TestInlineClassFixture:\n",
+        ));
+        let mut conftest_fx = String::from("class TestConftestClassFixture:\n");
+        let mut stateless = String::from("class TestStatelessBig:\n");
+
+        for i in 0..28 {
+            ut_cls.push_str(&format!(
+                "    def test_u_{i:02}(self):\n        type(self).calls += 1\n"
+            ));
+            py_cls.push_str(&format!(
+                "    def test_p_{i:02}(self):\n        type(self).calls += 1\n"
+            ));
+            inline_fx.push_str(&format!(
+                "    def test_i_{i:02}(self, cls_box):\n        cls_box['calls'] += 1\n"
+            ));
+            conftest_fx.push_str(&format!(
+                "    def test_c_{i:02}(self, shared_cls_state):\n        shared_cls_state['calls'] += 1\n"
+            ));
+        }
+        for i in 0..60 {
+            stateless.push_str(&format!(
+                "    def test_s_{i:02}(self):\n        assert True\n"
+            ));
+        }
+
+        fs::write(root.join("tests/test_ut_cls.py"), ut_cls).unwrap();
+        fs::write(root.join("tests/test_py_cls.py"), py_cls).unwrap();
+        fs::write(root.join("tests/test_inline_cls_fx.py"), inline_fx).unwrap();
+        fs::write(root.join("tests/test_conftest_cls_fx.py"), conftest_fx).unwrap();
+        fs::write(root.join("tests/test_stateless_cls.py"), stateless).unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        for guarded in [
+            "tests/test_ut_cls.py",
+            "tests/test_py_cls.py",
+            "tests/test_inline_cls_fx.py",
+            "tests/test_conftest_cls_fx.py",
+        ] {
+            let f = find(guarded);
+            assert!(
+                has_stateful_class(&f.abs_path),
+                "{guarded} must be flagged as stateful class"
+            );
+            assert_eq!(
+                recommend_worker_count(std::slice::from_ref(&f), &TimingHistory::default(), 16),
+                1,
+                "single unshardable stateful-class file {guarded} must recommend 1 worker cold"
+            );
+            let (_q_cold, u_cold, _) = AffinityWorkQueue::build(
+                std::slice::from_ref(&f),
+                &TimingHistory::default(),
+                16,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(u_cold, 1, "{guarded} must stay 1 shard on cold run");
+
+            let mut warm = TimingHistory::default();
+            warm.file_ms.insert(f.rel_path.clone(), 4000.0);
+            let (_q_warm, u_warm, _) =
+                AffinityWorkQueue::build(std::slice::from_ref(&f), &warm, 16, true, None, None);
+            assert_eq!(u_warm, 1, "{guarded} must stay 1 shard on warm run");
+        }
+
+        let sl = find("tests/test_stateless_cls.py");
+        assert!(!has_stateful_class(&sl.abs_path));
+        let (_q_sl, u_sl, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&sl),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            u_sl >= 8,
+            "stateless 60-method class sibling must still shard cold, got {u_sl}"
+        );
+    }
+
+    // 2. End-to-end single-file `setUpClass`/`tearDownClass` (28 methods) with 4 workers cold & warm
+    //    must pass `assert cls.calls == 28` without splitting the class across workers.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let mut body = String::from(concat!(
+            "import unittest\n\n",
+            "class TestStatefulSetupClass(unittest.TestCase):\n",
+            "    @classmethod\n",
+            "    def setUpClass(cls):\n",
+            "        cls.calls = 0\n",
+            "    @classmethod\n",
+            "    def tearDownClass(cls):\n",
+            "        assert cls.calls == 28, f'expected 28 calls, got {cls.calls}'\n",
+        ));
+        for i in 0..28 {
+            body.push_str(&format!(
+                "    def test_step_{i:02}(self):\n        type(self).calls += 1\n"
+            ));
+        }
+        fs::write(root.join("tests/test_stateful_class.py"), body).unwrap();
+
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py,
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("stateful class cold run");
+        assert_eq!(r_cold.exit_code, 0, "cold run failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 28);
+        let r_warm = execute_cold_run(&run_cfg)
+            .await
+            .expect("stateful class warm run");
+        assert_eq!(r_warm.exit_code, 0, "warm run failed: {r_warm:?}");
+        assert_eq!(r_warm.passed, 28);
+    }
+}
+
+#[test]
+fn pr89_scan_repo_fingerprint_stream_hashes_files_over_16_mib() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    // Create both a >16 MiB source module and a >16 MiB test file.
+    let total_len: usize = 16 * 1024 * 1024 + 4096;
+    let mut big_src = vec![b'#'; total_len];
+    big_src[0..12].copy_from_slice(b"VAL = 1\n#   ");
+    big_src[total_len - 1] = b'\n';
+
+    let mut big_test = vec![b'#'; total_len];
+    big_test[0..28].copy_from_slice(b"def test_ok(): assert True\n#");
+    big_test[total_len - 1] = b'\n';
+
+    let src_path = root.join("big_mod.py");
+    let test_path = root.join("tests/test_big.py");
+    fs::write(&src_path, &big_src).unwrap();
+    fs::write(&test_path, &big_test).unwrap();
+
+    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    for p in [&src_path, &test_path] {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+    }
+
+    let cfg = PyrnConfig::default();
+    let fp1 = scan_repo_fingerprint(root, &cfg);
+
+    // Same-size, mtime-preserved 1-byte mutation past the 16 MiB boundary in `big_mod.py` MUST
+    // change `core_epoch`.
+    {
+        let mut f = fs::File::options().write(true).open(&src_path).unwrap();
+        f.seek(SeekFrom::Start(16 * 1024 * 1024 + 100)).unwrap();
+        f.write_all(b"X").unwrap();
+        f.flush().unwrap();
+        f.set_modified(old_mtime).unwrap();
+    }
+    let fp2 = scan_repo_fingerprint(root, &cfg);
+    assert_ne!(
+        fp1.core_epoch, fp2.core_epoch,
+        "same-size mtime-preserved edit past 16 MiB in source .py must change core_epoch"
+    );
+
+    // Same-size, mtime-preserved 1-byte mutation past the 16 MiB boundary in `tests/test_big.py`
+    // MUST be caught by `diff_changed_test_files`.
+    {
+        let mut f = fs::File::options().write(true).open(&test_path).unwrap();
+        f.seek(SeekFrom::Start(16 * 1024 * 1024 + 100)).unwrap();
+        f.write_all(b"Y").unwrap();
+        f.flush().unwrap();
+        f.set_modified(old_mtime).unwrap();
+    }
+    let fp3 = scan_repo_fingerprint(root, &cfg);
+    assert_eq!(
+        diff_changed_test_files(&fp2, &fp3),
+        vec!["tests/test_big.py".to_owned()],
+        "same-size mtime-preserved edit past 16 MiB in test .py must be detected"
+    );
 }
