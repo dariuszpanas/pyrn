@@ -510,6 +510,18 @@ impl RichOutput {
                 Style::new().foreground(Color::Yellow),
             );
         }
+        if report.xfailed > 0 {
+            outcome_text.push_styled(
+                format!(" · {} xfailed", report.xfailed),
+                Style::new().foreground(Color::Yellow),
+            );
+        }
+        if report.xpassed > 0 {
+            outcome_text.push_styled(
+                format!(" · {} xpassed", report.xpassed),
+                Style::new().foreground(Color::Yellow).bold(),
+            );
+        }
         if report.flaky > 0 {
             outcome_text.push_styled(
                 format!(" · {} flaky", report.flaky),
@@ -1064,6 +1076,13 @@ impl RichOutput {
                 Text::from(format!(
                     "{} cumulative hits across {} project(s)",
                     stats.total_hits, stats.distinct_projects
+                )),
+            ),
+            (
+                "Empty-collect",
+                Text::from(format!(
+                    "{} entries ({} cumulative hits)",
+                    stats.empty_collection_entries, stats.empty_collection_hits
                 )),
             ),
         ];

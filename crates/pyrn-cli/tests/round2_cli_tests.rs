@@ -1,0 +1,1138 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn find_test_python() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
+        && !p.is_empty()
+    {
+        return Some(p);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        let base = PathBuf::from(venv);
+        for rel in [
+            Path::new("Scripts").join("python.exe"),
+            Path::new("bin").join("python"),
+        ] {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                candidates.push(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    candidates.push("python".to_owned());
+    candidates.push("python3".to_owned());
+    for cand in candidates {
+        if (cand.contains('\\') || cand.contains('/')) && !Path::new(&cand).is_file() {
+            continue;
+        }
+        let ok = Command::new(&cand)
+            .args(["-c", "import pytest"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn python_has_coverage(python: &str) -> bool {
+    Command::new(python)
+        .args(["-c", "import coverage"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn parse_json_stdout(stdout: &[u8]) -> serde_json::Value {
+    let text = String::from_utf8_lossy(stdout);
+    serde_json::from_str(text.trim()).unwrap_or_else(|e| {
+        panic!("expected valid JSON stdout ({e}), got:\n{text}");
+    })
+}
+
+fn pyrn_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pyrn")
+}
+
+fn find_files_named(root: &Path, name: &str, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            find_files_named(&p, name, out);
+        } else if p.file_name().is_some_and(|n| n == name) {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn r2_03_maxfail_parametrize_does_not_poison_cas() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("tests/test_param.py"),
+        r#"import pytest
+
+@pytest.mark.parametrize("x", [1, 2, 3])
+def test_seq(x):
+    assert x != 2
+"#,
+    )
+    .unwrap();
+
+    // Run 1: `-x --cache` stops at x=2 (x=1 passed, x=2 failed, x=3 never ran).
+    let r1 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "-x",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(r1.status.code(), Some(1));
+    let j1 = parse_json_stdout(&r1.stdout);
+    assert_eq!(
+        j1["cache_seeded"].as_u64(),
+        Some(0),
+        "aborted parametrized family must not seed CAS: {j1}"
+    );
+
+    // Run 2: full `--cache` run must still fail (cannot serve stale passing hit).
+    let r2 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(r2.status.code(), Some(1));
+    let j2 = parse_json_stdout(&r2.stdout);
+    assert_eq!(j2["receipt"]["tests_cached"].as_u64(), Some(0));
+}
+
+#[test]
+fn r2_04_session_teardown_error_does_not_poison_cas() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("tests/conftest.py"),
+        r#"import pytest
+
+@pytest.fixture(scope="session")
+def broken_session():
+    yield "ok"
+    raise RuntimeError("session teardown boom")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_sess.py"),
+        r#"def test_uses_session(broken_session):
+    assert broken_session == "ok"
+"#,
+    )
+    .unwrap();
+
+    // Run 1: session teardown raises -> must fail and must NOT seed CAS.
+    let r1 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(
+        r1.status.code(),
+        Some(0),
+        "session teardown failure must fail"
+    );
+    let j1 = parse_json_stdout(&r1.stdout);
+    assert_eq!(
+        j1["cache_seeded"].as_u64(),
+        Some(0),
+        "session teardown error must block CAS seeding: {j1}"
+    );
+
+    // Run 2: repeating `--cache` must still fail (zero cached hits).
+    let r2 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(
+        r2.status.code(),
+        Some(0),
+        "second --cache run must still fail"
+    );
+    let j2 = parse_json_stdout(&r2.stdout);
+    assert_eq!(j2["receipt"]["tests_cached"].as_u64(), Some(0));
+}
+
+#[test]
+fn r2_19_tia_coverage_requires_allow_partial_cov() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    if !python_has_coverage(&python) {
+        eprintln!("skipping: coverage not installed");
+        return;
+    }
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(repo.path().join("pkg/__init__.py"), "").unwrap();
+    fs::write(repo.path().join("pkg/mod_a.py"), "def f():\n    return 1\n").unwrap();
+    fs::write(
+        repo.path().join("tests/test_a.py"),
+        "from pkg.mod_a import f\n\ndef test_f():\n    assert f() == 1\n",
+    )
+    .unwrap();
+
+    let blocked = Command::new(pyrn_bin())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--tia",
+            "--changed",
+            "pkg/mod_a.py",
+            "--cov=pkg",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("--allow-partial-cov"),
+        "expected --allow-partial-cov guidance, got:\n{stderr}"
+    );
+
+    let allowed = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--tia",
+            "--changed",
+            "pkg/mod_a.py",
+            "--cov=pkg",
+            "--cov-report=",
+            "--allow-partial-cov",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        allowed.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[test]
+fn r2_32_and_r2_46_corrupt_cas_recovery_cache_aliases_config_init_and_doctor() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npython_files = [\"check_*.py\", \"test_*.py\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_ok.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    // `config init` must preserve custom `python_files` from `pyproject.toml`.
+    let init = Command::new(pyrn_bin())
+        .args([
+            "config",
+            "init",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+    let pyrn_toml = fs::read_to_string(repo.path().join(".pyrn.toml")).unwrap();
+    assert!(
+        pyrn_toml.contains("check_*.py"),
+        "config init clobbered custom python_files:\n{pyrn_toml}"
+    );
+
+    // Seed CAS cache first so `cas_cache.sqlite3` exists on disk.
+    let seed = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(seed.status.code(), Some(0));
+
+    // `cache stats` alias displays empty-collection stats in human mode.
+    let stats_out = Command::new(pyrn_bin())
+        .args([
+            "--plain",
+            "cache",
+            "stats",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(stats_out.status.code(), Some(0));
+    let stats_txt = String::from_utf8_lossy(&stats_out.stdout);
+    assert!(
+        stats_txt.contains("Empty-collect"),
+        "expected empty-collection row in cache status:\n{stats_txt}"
+    );
+
+    // Corrupt every `cas_cache.sqlite3` in the cache dir.
+    let mut cas_dbs = Vec::new();
+    find_files_named(cache.path(), "cas_cache.sqlite3", &mut cas_dbs);
+    assert!(!cas_dbs.is_empty(), "expected cas_cache.sqlite3 to exist");
+    for db in &cas_dbs {
+        fs::write(db, b"NOT A VALID SQLITE DATABASE".repeat(100)).unwrap();
+    }
+
+    // `cache status`, `cache prune --max-age-days 0`, `run --cache`, and `cache clear` must recover cleanly.
+    let status_rec = Command::new(pyrn_bin())
+        .args([
+            "cache",
+            "status",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(status_rec.status.code(), Some(0));
+
+    // Re-corrupt and verify `cache prune --max-age-days 0` recovers.
+    for db in &cas_dbs {
+        fs::write(db, b"NOT A VALID SQLITE DATABASE".repeat(100)).unwrap();
+    }
+    let prune_rec = Command::new(pyrn_bin())
+        .args([
+            "cache",
+            "prune",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--max-age-days",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(prune_rec.status.code(), Some(0));
+
+    // Re-corrupt and verify `run --cache` recovers.
+    for db in &cas_dbs {
+        fs::write(db, b"NOT A VALID SQLITE DATABASE".repeat(100)).unwrap();
+    }
+    let run_rec = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(run_rec.status.code(), Some(0));
+
+    // `cache clear` removes the DB cleanly.
+    let clear_out = Command::new(pyrn_bin())
+        .args([
+            "cache",
+            "clear",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(clear_out.status.code(), Some(0));
+    let clear_j = parse_json_stdout(&clear_out.stdout);
+    assert_eq!(clear_j["cleared"].as_bool(), Some(true));
+
+    // `doctor` exits non-zero and sets `"ok": false` when Python is missing.
+    let bad_doc = Command::new(pyrn_bin())
+        .args([
+            "doctor",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            "nonexistent_python_binary_for_r2_46",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_doc.status.code(), Some(1));
+    let bad_doc_j = parse_json_stdout(&bad_doc.stdout);
+    assert_eq!(bad_doc_j["ok"].as_bool(), Some(false));
+}
+
+#[test]
+fn r2_33_relative_python_with_repo_from_different_cwd() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let parent = tempfile::tempdir().unwrap();
+    let repo = parent.path().join("proj");
+    let cache = parent.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(repo.join("bin")).unwrap();
+    fs::write(
+        repo.join("tests/test_a.py"),
+        "def test_a():\n    assert True\n",
+    )
+    .unwrap();
+
+    #[cfg(windows)]
+    let (shim_rel, shim_path) = {
+        let p = repo.join("bin").join("py_shim.cmd");
+        fs::write(&p, format!("@echo off\r\n\"{python}\" %*\r\n")).unwrap();
+        ("bin\\py_shim.cmd", p)
+    };
+    #[cfg(not(windows))]
+    let (shim_rel, shim_path) = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = repo.join("bin").join("py_shim.sh");
+        fs::write(&p, format!("#!/bin/sh\nexec \"{python}\" \"$@\"\n")).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        ("bin/py_shim.sh", p)
+    };
+    assert!(shim_path.is_file());
+
+    // Invoke both `doctor` and uncached `run` from `parent` (cwd != repo).
+    let doc = Command::new(pyrn_bin())
+        .current_dir(parent.path())
+        .args([
+            "doctor",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--python",
+            shim_rel,
+            "--cache-dir",
+            cache.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        doc.status.code(),
+        Some(0),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let doc_j = parse_json_stdout(&doc.stdout);
+    assert!(doc_j["doctor"]["python_version"].is_string());
+    assert!(doc_j["doctor"]["pytest_version"].is_string());
+
+    let run = Command::new(pyrn_bin())
+        .current_dir(parent.path())
+        .args([
+            "run",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--python",
+            shim_rel,
+            "--cache-dir",
+            cache.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn r2_40_exit_code_parity_nonexistent_nodeid_invalid_marker_and_collection_error() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("tests/test_ok.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_syntax_bad.py"),
+        "def test_broken(:\n    pass\n",
+    )
+    .unwrap();
+
+    // 1. Nonexistent explicit nodeid in an existing file -> exit code 4 (not 0).
+    let missing_nodeid = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "tests/test_ok.py::test_does_not_exist",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        missing_nodeid.status.code(),
+        Some(4),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&missing_nodeid.stdout),
+        String::from_utf8_lossy(&missing_nodeid.stderr)
+    );
+
+    // 2. Invalid `-m` expression -> exit code 4.
+    let bad_marker = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "-m",
+            "(((",
+            "tests/test_ok.py",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_marker.status.code(),
+        Some(4),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&bad_marker.stdout),
+        String::from_utf8_lossy(&bad_marker.stderr)
+    );
+
+    // 3. Collection error (SyntaxError) -> exit code 2.
+    let collect_err = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "tests/test_syntax_bad.py",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        collect_err.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&collect_err.stdout),
+        String::from_utf8_lossy(&collect_err.stderr)
+    );
+}
+
+#[test]
+fn r2_42_r2_43_and_r2_44_deselect_bare_cov_xfail_xpass_ndjson_junit_and_json_out() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_outcomes.py"),
+        r#"import pytest
+
+def test_pass():
+    assert True
+
+@pytest.mark.skip(reason="explicit skip note")
+def test_skip():
+    assert True
+
+@pytest.mark.xfail(reason="expected issue")
+def test_xfail():
+    assert False
+
+@pytest.mark.xfail(reason="surprise pass")
+def test_xpass():
+    assert True
+"#,
+    )
+    .unwrap();
+
+    // 1. Human output displays xfailed & xpassed; receipt/JUnit/NDJSON schemas include them cleanly.
+    let junit_path = repo.path().join("out/junit.xml");
+    let receipt_path = repo.path().join("out/receipt.json");
+    let human = Command::new(pyrn_bin())
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--top-slow",
+            "0",
+            "--junitxml",
+            junit_path.to_str().unwrap(),
+            "--receipt-out",
+            receipt_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0));
+    let human_s = String::from_utf8_lossy(&human.stdout);
+    assert!(human_s.contains("xfailed"), "missing xfailed:\n{human_s}");
+    assert!(human_s.contains("xpassed"), "missing xpassed:\n{human_s}");
+
+    let receipt_j: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt_j["tests_xfailed"].as_u64(), Some(1));
+    assert_eq!(receipt_j["tests_xpassed"].as_u64(), Some(1));
+
+    let junit_xml = fs::read_to_string(&junit_path).unwrap();
+    assert!(
+        junit_xml.contains("message=\"explicit skip note\""),
+        "JUnit skip message was not cleaned:\n{junit_xml}"
+    );
+    assert!(
+        !junit_xml.contains("Skipped: explicit skip note')"),
+        "raw Python skip tuple leaked into JUnit XML:\n{junit_xml}"
+    );
+
+    // 2. `--ndjson --metrics-kv` emits pure valid JSONL with xfailed/xpassed/errors on `run_finished`.
+    let ndjson = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--ndjson",
+            "--metrics-kv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ndjson.status.code(), Some(0));
+    let ndjson_s = String::from_utf8_lossy(&ndjson.stdout);
+    let mut finished = None;
+    for line in ndjson_s.lines().filter(|l| !l.trim().is_empty()) {
+        let parsed: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("corrupt NDJSON line ({e}): {line}"));
+        if parsed["type"] == "run_finished" {
+            finished = Some(parsed);
+        }
+    }
+    let finished = finished.expect("expected run_finished NDJSON event");
+    assert_eq!(finished["xfailed"].as_u64(), Some(1));
+    assert_eq!(finished["xpassed"].as_u64(), Some(1));
+    assert_eq!(finished["errors"].as_u64(), Some(0));
+
+    // 3. First-class `--deselect` skips the specified test.
+    let desel = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--deselect",
+            "tests/test_outcomes.py::test_xpass",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(desel.status.code(), Some(0));
+    let desel_j = parse_json_stdout(&desel.stdout);
+    assert_eq!(desel_j["receipt"]["tests_xpassed"].as_u64(), Some(0));
+    assert_eq!(desel_j["receipt"]["tests_total"].as_u64(), Some(3));
+
+    // 4. Bare `--cov` does not swallow positional target `tests/test_outcomes.py::test_pass`.
+    if python_has_coverage(&python) {
+        let bare_cov = Command::new(pyrn_bin())
+            .args([
+                "run",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "--cov",
+                "tests/test_outcomes.py::test_pass",
+                "--cov-report=",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            bare_cov.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&bare_cov.stderr)
+        );
+        let bare_cov_j = parse_json_stdout(&bare_cov.stdout);
+        assert_eq!(bare_cov_j["receipt"]["tests_total"].as_u64(), Some(1));
+    }
+
+    // 5. `--json-out` includes `impact` and `full_fallback_reasons` under `--tia`.
+    let json_out_path = repo.path().join("out/report.json");
+    let tia_out = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--tia",
+            "--changed",
+            "pyproject.toml",
+            "--json-out",
+            json_out_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(tia_out.status.code(), Some(0));
+    let file_j: serde_json::Value =
+        serde_json::from_slice(&fs::read(&json_out_path).unwrap()).unwrap();
+    assert!(file_j.get("impact").is_some(), "missing impact: {file_j}");
+    assert!(
+        file_j["full_fallback_reasons"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "missing non-empty full_fallback_reasons: {file_j}"
+    );
+}
+
+#[test]
+fn r2_49_trace_export_prunes_deleted_and_renamed_tests() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("tests/test_keep.py"),
+        "def test_old_name():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_deleted.py"),
+        "def test_gone():\n    assert True\n",
+    )
+    .unwrap();
+
+    let trace1 = repo.path().join("traces/t1.json");
+    let r1 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--trace-out",
+            trace1.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+
+    // Delete `tests/test_deleted.py` and rename `test_old_name` -> `test_new_name`.
+    fs::remove_file(repo.path().join("tests/test_deleted.py")).unwrap();
+    fs::write(
+        repo.path().join("tests/test_keep.py"),
+        "def test_new_name():\n    assert True\n",
+    )
+    .unwrap();
+
+    let trace2 = repo.path().join("traces/t2.json");
+    let r2 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--trace-in",
+            trace1.to_str().unwrap(),
+            "--trace-out",
+            trace2.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+
+    let exported: serde_json::Value = serde_json::from_slice(&fs::read(&trace2).unwrap()).unwrap();
+    let nodeids: Vec<&str> = exported["tests"]
+        .as_array()
+        .expect("tests array")
+        .iter()
+        .filter_map(|t| t["nodeid"].as_str())
+        .collect();
+    assert!(
+        nodeids.contains(&"tests/test_keep.py::test_new_name"),
+        "missing renamed test in trace export: {nodeids:?}"
+    );
+    assert!(
+        !nodeids.contains(&"tests/test_keep.py::test_old_name"),
+        "stale renamed test was not pruned: {nodeids:?}"
+    );
+    assert!(
+        !nodeids.contains(&"tests/test_deleted.py::test_gone"),
+        "deleted file test was not pruned: {nodeids:?}"
+    );
+}
+
+#[test]
+fn r2_02_daemon_untraced_run_does_not_poison_cold_cas() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("tests/test_dyn_env.py"),
+        r#"import os
+
+def test_secret_env():
+    assert os.environ.get("PYRN_R2_02_GATE", "ok") == "ok"
+"#,
+    )
+    .unwrap();
+
+    // Start warm daemon in the background.
+    let mut daemon_child = Command::new(pyrn_bin())
+        .args([
+            "daemon",
+            "start",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "-w",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    struct DaemonGuard<'a> {
+        child: &'a mut std::process::Child,
+        repo: &'a Path,
+        python: &'a str,
+        cache: &'a Path,
+    }
+    impl Drop for DaemonGuard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(pyrn_bin())
+                .args([
+                    "daemon",
+                    "stop",
+                    "--repo",
+                    self.repo.to_str().unwrap(),
+                    "--python",
+                    self.python,
+                    "--cache-dir",
+                    self.cache.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+    let _guard = DaemonGuard {
+        child: &mut daemon_child,
+        repo: repo.path(),
+        python: &python,
+        cache: cache.path(),
+    };
+
+    // Wait for daemon readiness.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let st = Command::new(pyrn_bin())
+            .args([
+                "daemon",
+                "status",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        if st.success() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(ready, "daemon failed to become ready in time");
+
+    // Step 1: untraced `--daemon` run imports modules before tracing starts.
+    let r1 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--daemon",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+
+    // Step 2: `--daemon --cache` on the already-untraced daemon MUST NOT seed CAS.
+    let r2 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--daemon",
+            "--cache",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+    let j2 = parse_json_stdout(&r2.stdout);
+    assert_eq!(
+        j2["cache_seeded"].as_u64(),
+        Some(0),
+        "daemon with prior untraced runs must not seed CAS: {j2}"
+    );
+
+    // Step 3: cold `--cache` with breaking env var MUST fail (not serve poisoned pass).
+    let r3 = Command::new(pyrn_bin())
+        .env("PYRN_R2_02_GATE", "broken")
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--cache",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r3.status.code(),
+        Some(1),
+        "cold --cache must fail with broken env var"
+    );
+}
+
+#[test]
+fn r2_50_action_yml_windows_extra_args_preserves_backslashes() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python found");
+        return;
+    };
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let action_yml = manifest_dir.join("../../action.yml");
+    let text = fs::read_to_string(&action_yml).expect("read action.yml");
+
+    // Verify `action.yml` uses backslash-preserving `shlex` splitting on Windows.
+    assert!(
+        text.contains("lex.escape = \"\""),
+        "action.yml must disable backslash escape stripping on Windows"
+    );
+    let script = r#"
+import json, shlex
+
+def split_extra_args(raw, is_windows):
+    if is_windows:
+        lex = shlex.shlex(raw, posix=True)
+        lex.whitespace_split = True
+        lex.escape = ""
+        lex.commenters = ""
+        return list(lex)
+    return shlex.split(raw)
+
+res = split_extra_args(r'--basetemp=C:\temp\pytest_out -k "foo bar" --opt="C:\dir with space\x"', True)
+print(json.dumps(res))
+"#;
+    let out = Command::new(&python).args(["-c", script]).output().unwrap();
+    assert!(out.status.success());
+    let parsed: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed,
+        vec![
+            r"--basetemp=C:\temp\pytest_out",
+            "-k",
+            "foo bar",
+            r"--opt=C:\dir with space\x",
+        ]
+    );
+}

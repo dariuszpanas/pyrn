@@ -760,8 +760,16 @@ runs:
                 if ! "$PY_EXE" -c '
         import os, shlex, sys
         raw = os.environ.get("PYRN_INPUT_EXTRA_ARGS", "").replace("\r\n", "\n").replace("\r", "\n")
+        is_windows = os.name == "nt" or os.environ.get("RUNNER_OS", "").lower() == "windows"
         try:
-            parts = shlex.split(raw)
+            if is_windows:
+                lex = shlex.shlex(raw, posix=True)
+                lex.whitespace_split = True
+                lex.escape = ""
+                lex.commenters = ""
+                parts = list(lex)
+            else:
+                parts = shlex.split(raw)
         except ValueError as exc:
             sys.stderr.write(f"::error title=pyrn action::Invalid extra-args quoting: {exc}\n")
             sys.exit(2)

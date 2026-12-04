@@ -16,16 +16,16 @@ use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum, error
 use clap_complete::Shell;
 use presentation::{RichOutput, TracebackStyle};
 use pyrn_core::{
-    CasTestCache, ChangedFileSpec, ConfidenceTier, DEFAULT_METRICS_PREFIX, DependencyGraph,
-    DynamicTraceIndex, ExecVerdict, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig, SlotRole,
+    ChangedFileSpec, ConfidenceTier, DEFAULT_METRICS_PREFIX, DependencyGraph, DynamicTraceIndex,
+    ExecVerdict, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig, SlotRole,
     git_changed_specs_against_base, plan_python_tests, replay_git_history,
 };
 use pyrn_runner::{
     CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, TimingHistory,
     UnifiedRunOptions, build_compact_receipt, clean_canonical_path, collect_doctor_report,
-    compute_migrations_hash, daemon_status, daemon_stop, detect_live_progress_enabled,
-    emit_metrics_kv, execute_unified_run, format_metrics_kv, normalize_ignore_entries,
-    serve_daemon, write_junit_xml,
+    daemon_status, daemon_stop, detect_live_progress_enabled, emit_metrics_kv, execute_unified_run,
+    format_metrics_kv, normalize_ignore_entries, open_cas_cache_recovering, remove_cas_db_files,
+    resolve_python_exe_for_project, serve_daemon, write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -156,8 +156,18 @@ struct RunArgs {
     #[arg(long)]
     cov_out: Option<PathBuf>,
 
-    /// Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated; alias `--cov`). Implies `--cov-sysmon`.
-    #[arg(long = "cov-source", alias = "cov", value_delimiter = ',')]
+    /// Enable coverage (bare `--cov` or `--cov=PKG[,PKG2]`, repeatable; requires `=` when passing a target so positional test paths are never swallowed). Implies `--cov-sysmon`.
+    #[arg(
+        long = "cov",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = true,
+        value_delimiter = ','
+    )]
+    cov: Vec<String>,
+
+    /// Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated). Implies `--cov-sysmon`.
+    #[arg(long = "cov-source", value_delimiter = ',')]
     cov_source: Vec<String>,
 
     /// Filename glob patterns to include under `--cov-sysmon` (repeatable or comma-separated). Implies `--cov-sysmon`.
@@ -251,6 +261,10 @@ struct RunArgs {
     /// Pytest keyword expression (`-k`).
     #[arg(short = 'k', long = "keyword")]
     keyword: Option<String>,
+
+    /// Deselect a specific pytest nodeid during collection (repeatable, forwarded to pytest).
+    #[arg(long = "deselect")]
+    deselect: Vec<String>,
 
     /// Exclude a test file or directory from discovery and TIA (repeatable).
     #[arg(long = "ignore")]
@@ -486,6 +500,7 @@ struct CacheArgs {
 #[derive(Subcommand, Debug)]
 enum CacheAction {
     /// Show SQLite WAL content-addressed test cache statistics and disk footprint.
+    #[command(alias = "stats")]
     Status {
         #[arg(long, alias = "project", default_value = ".")]
         repo: PathBuf,
@@ -514,6 +529,19 @@ enum CacheAction {
         /// Restrict pruning strictly to `--role` (`agent` or `verify`) instead of all roles.
         #[arg(long)]
         only_role: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the SQLite CAS cache database (and WAL/SHM sidecars), recovering even corrupt databases.
+    Clear {
+        #[arg(long, alias = "project", default_value = ".")]
+        repo: PathBuf,
+        #[arg(long, env = "PYRN_PYTHON")]
+        python: Option<String>,
+        #[arg(long, default_value = "agent")]
+        role: String,
+        #[arg(long, env = "PYRN_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -637,6 +665,23 @@ fn resolve_repo_root(repo: &Path) -> Result<PathBuf> {
 
 fn resolve_python_exe(project_root: &Path, explicit: Option<&str>) -> String {
     if let Some(py) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        // Resolve explicit relative `--python` paths (containing a path separator) into an
+        // absolute path upfront so Windows `CreateProcessW` (which resolves relative paths
+        // against the parent CWD rather than `current_dir(project_root)`) behaves identically
+        // across `run`, `doctor`, `daemon`, and `cache` regardless of caller CWD (`R2-33`).
+        let raw = Path::new(py);
+        let has_sep = py.contains('/') || py.contains('\\');
+        if !raw.is_absolute() && has_sep {
+            let env_map = collect_env_map();
+            if let Some(resolved) = resolve_python_exe_for_project(py, project_root, &env_map) {
+                return resolved.to_string_lossy().into_owned();
+            }
+            if let Ok(cwd) = std::env::current_dir()
+                && let Some(resolved) = resolve_python_exe_for_project(py, &cwd, &env_map)
+            {
+                return resolved.to_string_lossy().into_owned();
+            }
+        }
         return py.to_owned();
     }
     let venv_candidates = [
@@ -796,6 +841,13 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         .collect();
     let targets = args.targets;
     let mut extra_pytest_args = Vec::new();
+    for item in args.deselect {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() {
+            extra_pytest_args.push("--deselect".to_owned());
+            extra_pytest_args.push(trimmed.to_owned());
+        }
+    }
     for item in args.override_ini {
         let trimmed = item.trim();
         if !trimmed.is_empty() {
@@ -847,9 +899,11 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             None,
         )
     } else {
+        let cov_flag_passed = !args.cov.is_empty();
         let cov_source: Vec<String> = args
-            .cov_source
+            .cov
             .into_iter()
+            .chain(args.cov_source)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect();
@@ -873,6 +927,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             .map(|s| s.trim().to_owned())
             .collect();
         let cov_sysmon = args.cov_sysmon
+            || cov_flag_passed
             || args.cov_branch
             || args.cov_append
             || args.cov_out.is_some()
@@ -996,7 +1051,23 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         write_bytes_creating_parents(receipt_path, &receipt_bytes)?;
     }
     if let Some(ref json_path) = args.json_out {
-        let full = serde_json::to_vec_pretty(&outcome.report)?;
+        let mut full_val = serde_json::to_value(&outcome.report)?;
+        if let Some(obj) = full_val.as_object_mut() {
+            if let Some(ref impact) = outcome.impact {
+                obj.insert("impact".to_owned(), serde_json::to_value(impact)?);
+                obj.insert(
+                    "full_fallback_reasons".to_owned(),
+                    serde_json::to_value(&impact.full_fallback_reasons)?,
+                );
+            }
+            if args.cache || outcome.cas_reads_bypassed {
+                obj.insert(
+                    "cas_reads_bypassed".to_owned(),
+                    json!(outcome.cas_reads_bypassed),
+                );
+            }
+        }
+        let full = serde_json::to_vec_pretty(&full_val)?;
         write_bytes_creating_parents(json_path, &full)?;
     }
     if let Some(ref junit_path) = args.junitxml {
@@ -1028,6 +1099,9 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             );
         }
         if let Some(obj) = envelope.as_object_mut() {
+            if outcome.cas_reads_bypassed {
+                obj.insert("cas_reads_bypassed".to_owned(), json!(true));
+            }
             if !outcome.report.coverage_reports.is_empty() {
                 obj.insert(
                     "coverage_reports".to_owned(),
@@ -1062,7 +1136,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         print!("{}", out.finish());
     }
 
-    if args.metrics_kv && !args.json {
+    if args.metrics_kv && !args.json && !args.ndjson {
         emit_metrics_kv(&outcome.report, &args.metrics_prefix);
     }
 
@@ -1297,15 +1371,9 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
             let project_root = resolve_repo_root(&repo)?;
             let python_exe = resolve_python_exe(&project_root, python.as_deref());
             let role = SlotRole::parse(&role)?;
-            let mig_hash = compute_migrations_hash(&project_root, &python_exe);
-            let layout = CacheLayout::prepare(
-                cache_dir.as_deref(),
-                role,
-                &project_root,
-                &python_exe,
-                &mig_hash,
-            )?;
-            let cas = CasTestCache::open(&layout.cas_db_path)?;
+            let layout =
+                CacheLayout::prepare(cache_dir.as_deref(), role, &project_root, &python_exe, "")?;
+            let cas = open_cas_cache_recovering(&layout.cas_db_path)?;
             let stats = cas.stats()?;
             let db_bytes = fs::metadata(&layout.cas_db_path)
                 .map(|m| m.len())
@@ -1342,15 +1410,9 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
             let project_root = resolve_repo_root(&repo)?;
             let python_exe = resolve_python_exe(&project_root, python.as_deref());
             let role = SlotRole::parse(&role)?;
-            let mig_hash = compute_migrations_hash(&project_root, &python_exe);
-            let layout = CacheLayout::prepare(
-                cache_dir.as_deref(),
-                role,
-                &project_root,
-                &python_exe,
-                &mig_hash,
-            )?;
-            let mut cas = CasTestCache::open(&layout.cas_db_path)?;
+            let layout =
+                CacheLayout::prepare(cache_dir.as_deref(), role, &project_root, &python_exe, "")?;
+            let mut cas = open_cas_cache_recovering(&layout.cas_db_path)?;
             let role_filter = only_role.then_some(role);
             let removed = cas.prune_older_than_days(max_age_days, role_filter)?;
             let stats = cas.stats()?;
@@ -1373,6 +1435,43 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
                     "Pruned {removed} CAS cache entries (max_age_days={max_age_days}, role_filter={:?}); {} remaining.",
                     role_filter.map(SlotRole::as_str),
                     stats.total_entries
+                );
+            }
+            Ok(0)
+        }
+        CacheAction::Clear {
+            repo,
+            python,
+            role,
+            cache_dir,
+            json: as_json,
+        } => {
+            let project_root = resolve_repo_root(&repo)?;
+            let python_exe = resolve_python_exe(&project_root, python.as_deref());
+            let role = SlotRole::parse(&role)?;
+            let layout =
+                CacheLayout::prepare(cache_dir.as_deref(), role, &project_root, &python_exe, "")?;
+            let cleared = remove_cas_db_files(&layout.cas_db_path)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "schema_version": "pyrn.v1",
+                        "command": "cache.clear",
+                        "ok": true,
+                        "cas_db_path": layout.cas_db_path,
+                        "cleared": cleared,
+                    }))?
+                );
+            } else if cleared {
+                println!(
+                    "Cleared CAS cache database at {}",
+                    layout.cas_db_path.display()
+                );
+            } else {
+                println!(
+                    "CAS cache database already absent at {}",
+                    layout.cas_db_path.display()
                 );
             }
             Ok(0)
@@ -1449,10 +1548,20 @@ fn cmd_config(args: ConfigArgs, plain: bool) -> Result<i32> {
                 .map(|p| format!("{p:?}"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let python_files = if existing.python_files.is_empty() {
+                vec!["test_*.py".to_owned(), "*_test.py".to_owned()]
+            } else {
+                existing.python_files
+            };
+            let python_files_toml = python_files
+                .iter()
+                .map(|p| format!("{p:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             let starter = format!(
                 "# pyrn configuration — https://dariuszpanas.github.io/pyrn/configuration.html\n\
 testpaths = [{testpaths_toml}]\n\
-python_files = [\"test_*.py\", \"*_test.py\"]\n\
+python_files = [{python_files_toml}]\n\
 ignore = []\n\
 ignore_globs = []\n\
 \n\
@@ -1556,15 +1665,13 @@ async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
     let report =
         collect_doctor_report(&project_root, &python_exe, role, args.cache_dir.as_deref()).await?;
 
-    let mig_hash = compute_migrations_hash(&project_root, &python_exe);
-    let layout = CacheLayout::prepare(
-        args.cache_dir.as_deref(),
-        role,
-        &project_root,
-        &python_exe,
-        &mig_hash,
-    )?;
-    let history = TimingHistory::load(&layout.timings_path);
+    let timings_path = Path::new(&report.cas_db_path)
+        .parent()
+        .map(|dir| dir.join("timings.json"));
+    let history = timings_path
+        .as_deref()
+        .map(TimingHistory::load)
+        .unwrap_or_default();
     let mut slowest_files: Vec<(String, f64)> = history
         .file_ms
         .iter()
@@ -1574,13 +1681,15 @@ async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
     let top_slow_files: Vec<(String, f64)> =
         slowest_files.into_iter().take(args.top_slow).collect();
 
+    let healthy = report.python_version.is_some() && report.pytest_version.is_some();
+
     if args.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "schema_version": "pyrn.v1",
                 "command": "doctor",
-                "ok": true,
+                "ok": healthy,
                 "doctor": report,
                 "slowest_historical_files_ms": top_slow_files,
             }))?
@@ -1591,7 +1700,7 @@ async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
         print!("{}", out.finish());
     }
 
-    Ok(0)
+    Ok(if healthy { 0 } else { 1 })
 }
 
 fn cmd_replay_git(args: ReplayGitArgs, plain: bool) -> Result<i32> {
@@ -1849,7 +1958,8 @@ mod tests {
                 assert_eq!(r.targets, vec!["tests/a.py", "tests/b.py"]);
                 assert_eq!(r.markers.as_deref(), Some("not slow"));
                 assert_eq!(parse_workers(&r.workers).unwrap(), Some(4));
-                assert_eq!(r.cov_source, vec!["pkg"]);
+                assert_eq!(r.cov, vec!["pkg"]);
+                assert!(r.cov_source.is_empty());
                 assert_eq!(r.cov_report, vec!["term"]);
                 assert_eq!(r.top_slow, Some(20));
                 assert_eq!(r.verbose, 2);
@@ -1858,6 +1968,25 @@ mod tests {
                 assert_eq!(r.override_ini, vec!["faulthandler_timeout=90"]);
                 assert_eq!(r.pythonwarnings, vec!["error"]);
                 assert_eq!(r.extra_pytest_args, vec!["--setup-show"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Bare `--cov` does not swallow positional targets, and `--deselect` is first-class.
+        let bare_cov = Cli::try_parse_from([
+            "pyrn",
+            "run",
+            "--cov",
+            "tests/test_only.py",
+            "--deselect",
+            "tests/test_only.py::test_skip_me",
+        ])
+        .expect("parse bare --cov and --deselect");
+        match bare_cov.command {
+            Commands::Run(r) => {
+                assert_eq!(r.cov, vec![""]);
+                assert_eq!(r.targets, vec!["tests/test_only.py"]);
+                assert_eq!(r.deselect, vec!["tests/test_only.py::test_skip_me"]);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -1903,6 +2032,8 @@ mod tests {
         assert!(Cli::try_parse_from(["pyrn", "daemon", "status", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["pyrn", "daemon", "stop"]).is_ok());
         assert!(Cli::try_parse_from(["pyrn", "cache", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["pyrn", "cache", "stats", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["pyrn", "cache", "clear", "--json"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "pyrn",
@@ -2024,10 +2155,27 @@ mod tests {
         )
         .unwrap();
 
+        let test_python = std::env::var("PYRN_TEST_PYTHON")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| {
+                for cand in ["python", "python3"] {
+                    let ok = std::process::Command::new(cand)
+                        .args(["-c", "import pytest"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if ok {
+                        return Some(cand.to_owned());
+                    }
+                }
+                None
+            });
         let code = cmd_doctor(
             DoctorArgs {
                 repo: repo.path().to_path_buf(),
-                python: None,
+                python: test_python.clone(),
                 role: "agent".to_owned(),
                 cache_dir: Some(cache.path().to_path_buf()),
                 top_slow: 5,
@@ -2037,7 +2185,26 @@ mod tests {
         )
         .await
         .expect("cmd_doctor");
-        assert_eq!(code, 0);
+        if test_python.is_some() {
+            assert_eq!(code, 0);
+        } else {
+            assert!(code == 0 || code == 1);
+        }
+
+        let missing_code = cmd_doctor(
+            DoctorArgs {
+                repo: repo.path().to_path_buf(),
+                python: Some("definitely_not_a_python_binary_xyz".to_owned()),
+                role: "agent".to_owned(),
+                cache_dir: Some(cache.path().to_path_buf()),
+                top_slow: 5,
+                json: true,
+            },
+            true,
+        )
+        .await
+        .expect("cmd_doctor missing python");
+        assert_eq!(missing_code, 1);
     }
 
     #[test]
