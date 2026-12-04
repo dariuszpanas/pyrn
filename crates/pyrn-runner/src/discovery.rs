@@ -25,14 +25,13 @@ pub struct DiscoveredFile {
     pub has_module_fixture: bool,
 }
 
-const DB_INDICATORS: &[&str] = &[
+const UNAMBIGUOUS_DJANGO_DB_INDICATORS: &[&str] = &[
     "django_db",
     "transactional_db",
     "django_db_reset_sequences",
     "django_db_serialized_rollback",
     "admin_client",
     "admin_user",
-    "live_server",
     "MigrationExecutor",
     "TransactionTestCase",
     "LiveServerTestCase",
@@ -40,22 +39,123 @@ const DB_INDICATORS: &[&str] = &[
     "APITestCase",
     "APITransactionTestCase",
     "django.test.TestCase",
-    "(db)",
-    "(db,",
-    ", db)",
-    ", db,",
-    "db:",
 ];
 
-fn has_django_db_indicator(content: &str) -> bool {
-    if DB_INDICATORS.iter().any(|pat| content.contains(pat)) {
+const CONTEXTUAL_DJANGO_DB_INDICATORS: &[&str] =
+    &["(db)", "(db,", ", db)", ", db,", "db:", "live_server"];
+
+fn file_mentions_django(content: &str) -> bool {
+    content.contains("from django")
+        || content.contains("import django")
+        || content.contains("django.test")
+        || content.contains("django.db")
+        || content.contains("rest_framework.test")
+        || content.contains("pytest_django")
+}
+
+fn has_django_db_indicator(content: &str, project_uses_django: bool) -> bool {
+    if UNAMBIGUOUS_DJANGO_DB_INDICATORS
+        .iter()
+        .any(|pat| content.contains(pat))
+    {
+        return true;
+    }
+    let django_context = project_uses_django || file_mentions_django(content);
+    if django_context
+        && CONTEXTUAL_DJANGO_DB_INDICATORS
+            .iter()
+            .any(|pat| content.contains(pat))
+    {
         return true;
     }
     // Distinguish Django `TestCase` subclasses from plain stdlib `unittest.TestCase`.
     (content.contains("TestCase)") || content.contains("(TestCase"))
-        && (content.contains("django.test")
-            || content.contains("rest_framework.test")
-            || content.contains("from django"))
+        && file_mentions_django(content)
+}
+
+pub(crate) fn detect_django_project_on_disk(
+    root_canon: &Path,
+    env_map: Option<&BTreeMap<String, String>>,
+    explicit_active_plugins: &[String],
+    testpaths: &[String],
+) -> bool {
+    let has_dsm_env = env_map
+        .and_then(|m| crate::env_fp::env_get(m, "DJANGO_SETTINGS_MODULE"))
+        .is_some_and(|v| !v.trim().is_empty())
+        || (env_map.is_none()
+            && std::env::var("DJANGO_SETTINGS_MODULE")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty()));
+    if has_dsm_env {
+        return true;
+    }
+
+    if explicit_active_plugins.iter().any(|p| {
+        let low = p.to_ascii_lowercase();
+        low == "django" || low == "pytest_django" || low.starts_with("pytest_django.")
+    }) {
+        return true;
+    }
+
+    let manage_py = root_canon.join("manage.py");
+    if manage_py.is_file()
+        && let Some(text) = read_text_lossy(&manage_py)
+        && (text.contains("DJANGO_SETTINGS_MODULE") || text.contains("django"))
+    {
+        return true;
+    }
+
+    for cfg_name in [
+        "pyproject.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "setup.cfg",
+        "tox.ini",
+    ] {
+        let cfg_path = root_canon.join(cfg_name);
+        if cfg_path.is_file()
+            && let Some(text) = read_text_lossy(&cfg_path)
+            && text.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.starts_with('#')
+                    && !trimmed.starts_with(';')
+                    && (trimmed.contains("DJANGO_SETTINGS_MODULE")
+                        || trimmed.contains("pytest-django")
+                        || trimmed.contains("pytest_django"))
+            })
+        {
+            return true;
+        }
+    }
+
+    let mut conftest_candidates: Vec<PathBuf> = vec![
+        root_canon.join("conftest.py"),
+        root_canon.join("tests").join("conftest.py"),
+    ];
+    for tp in testpaths {
+        let trimmed = tp.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            let abs = if p.is_absolute() {
+                p.join("conftest.py")
+            } else {
+                root_canon.join(p).join("conftest.py")
+            };
+            if !conftest_candidates.contains(&abs) {
+                conftest_candidates.push(abs);
+            }
+        }
+    }
+    for cf_path in conftest_candidates {
+        if cf_path.is_file()
+            && let Some(text) = read_text_lossy(&cf_path)
+            && (file_mentions_django(&text) || text.contains("django_db"))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 const MODULE_FIXTURE_INDICATORS: &[&str] = &[
@@ -8894,6 +8994,13 @@ pub(crate) fn discover_test_files_with_options_and_env(
     let cli_plugin_summary =
         resolve_cli_plugins_fixture_summary(&root_canon, &all_active_plugins, &plugin_pythonpath);
 
+    let project_uses_django = detect_django_project_on_disk(
+        &root_canon,
+        env.env_map,
+        &effective.active_plugins,
+        &cfg.testpaths,
+    );
+
     let seen_entries: Vec<(String, PathBuf)> = seen.into_iter().collect();
     let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
     let mut conftest_effective_cache = HashMap::<PathBuf, EffectiveConftestModuleScope>::new();
@@ -9048,7 +9155,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                         && marker_used_in_source(&content, m)
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
-        let has_db = is_py && has_django_db_indicator(&content);
+        let has_db = is_py && has_django_db_indicator(&content, project_uses_django);
 
         let lane = if has_serial {
             ResourceLane::SerialExternal

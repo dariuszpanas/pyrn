@@ -9,7 +9,7 @@
 //!   a test or executable dependency uses source introspection (`inspect.getsource`, `__doc__`,
 //!   `ast.parse`), or the test has parse fallback. Asset reads hash bytes at any closure depth.
 //! - Hashes both test-observed `os.environ` keys (static + dynamic proxy) AND allowlisted environment
-//!   prefixes (e.g. `DJANGO_*`, `RAY_*`) from `PyrnConfig::env_allowlist_prefixes`.
+//!   prefixes (e.g. `DJANGO_*`) from `PyrnConfig::env_allowlist_prefixes`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,7 +53,7 @@ impl DependencyGraph {
         let force_raw_hashes = tier != ConfidenceTier::StrictImpacted;
         let symbol_aware = !force_raw_hashes && self.config.symbol_level_tia;
 
-        // Collect allowlisted env var keys present in `env_values` (e.g., `DJANGO_*`, `RAY_*`)
+        // Collect allowlisted env var keys present in `env_values` (e.g., `DJANGO_*`)
         let allowlisted_env: Vec<(&str, &str)> = env_values
             .iter()
             .filter(|(k, _)| {
@@ -199,7 +199,7 @@ impl DependencyGraph {
             key_hasher.update(closure_digest.as_bytes());
             key_hasher.update(b"\0");
 
-            // Hash allowlisted environment prefixes (`DJANGO_*`, `RAY_*`) deterministically
+            // Hash allowlisted environment prefixes (e.g., `DJANGO_*`) deterministically
             let mut hashed_env_keys: BTreeSet<&str> = BTreeSet::new();
             for &(k, v) in &allowlisted_env {
                 hashed_env_keys.insert(k);

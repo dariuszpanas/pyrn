@@ -14,7 +14,7 @@ Startup-only pytest wrappers barely move the needle on large Python suites, whil
    - Pure-Rust Python AST parsing (`rustpython-parser` + `rayon`) with symbol-level diffs (`def`/`class` granularity), fixture-scoped `conftest.py` resolution, Django settings/migration/template rules, and fail-closed `FullVerified` fallback (`UnknownPathPolicy::Full`).
    - Compiles cleanly with **`--no-default-features`** (zero subprocesses, zero SQLite/C FFI, zero filesystem walking) so host tools and CI services can [embed `pyrn-core`](https://dariuszpanas.github.io/pyrn/embedding.html) directly over in-memory or virtual repository trees via `TreeSource` and `plan_python_tests`.
 2. **[Role-Segregated BLAKE3 Content-Addressed Test Cache](https://dariuszpanas.github.io/pyrn/caching.html) (`CasTestCache`)**:
-   - Multi-process ACID SQLite WAL cache keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v2`), incorporating static and dynamic `os.environ` reads (`DJANGO_*`/`RAY_*` allowlist + runtime proxy) and PEP 669 `sys.monitoring` + PEP 578 audit traces.
+   - Multi-process ACID SQLite WAL cache keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v2`), incorporating static and dynamic `os.environ` reads (`DJANGO_*` allowlist + runtime proxy) and PEP 669 `sys.monitoring` + PEP 578 audit traces.
    - Strictly segregated by `SlotRole::{Agent, Verify}`: failed, skipped, errored, or tainted tests are never cached, and interactive `agent` entries never bleed into clean `verify` runs.
 3. **[Isolated Warm Execution Engine & SQLite Template Cloning](https://dariuszpanas.github.io/pyrn/execution-engine.html) (`crates/pyrn-runner`)**:
    - Affinity-partitioned persistent worker pool (`--daemon`) and cold pool with short isolated sandboxes (preventing Windows `MAX_PATH` failures), `:memory:` `sqlite3.backup()` + file-backed SQLite migration template cloning, automatic crash/timeout worker respawn + remaining-item requeue, `--reruns` flake detection (`ExecVerdict::Flaky`), and built-in `--cov-sysmon` (`COVERAGE_CORE=sysmon`).
@@ -142,7 +142,7 @@ python_files = ["test_*.py", "*_test.py"]
 symbol_level_tia = true
 conftest_policy = "smart_fixture_scoped"   # or "strict_all_imports"
 unknown_path_policy = "full"               # fail closed on unmapped files
-env_allowlist_prefixes = ["DJANGO_", "RAY_"]
+env_allowlist_prefixes = ["DJANGO_"]
 extra_full_triggers = []
 
 [runner]

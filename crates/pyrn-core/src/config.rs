@@ -89,7 +89,7 @@ pub struct PyrnConfig {
     pub max_workers: Option<usize>,
     /// Estimated per-worker memory budget in MiB for container OOM protection (default 300 MiB).
     pub worker_mem_mb: Option<u64>,
-    /// Environment variable prefixes/keys always hashed into the cache key (default: `["DJANGO_", "RAY_"]`).
+    /// Environment variable prefixes/keys always hashed into the cache key (default: `["DJANGO_"]`).
     pub env_allowlist_prefixes: Vec<String>,
     /// Extra repository-relative paths whose modification forces `FullVerified`.
     pub extra_full_triggers: Vec<String>,
@@ -122,7 +122,7 @@ impl Default for PyrnConfig {
             ignore_globs: Vec::new(),
             max_workers: None,
             worker_mem_mb: None,
-            env_allowlist_prefixes: vec!["DJANGO_".to_string(), "RAY_".to_string()],
+            env_allowlist_prefixes: vec!["DJANGO_".to_string()],
             extra_full_triggers: Vec::new(),
             conftest_policy: ConftestPolicy::SmartFixtureScoped,
             unknown_path_policy: UnknownPathPolicy::Full,

@@ -3622,3 +3622,241 @@ def test_e():
         );
     }
 }
+
+#[test]
+fn non_django_repo_helm_templates_list_reverse_and_db_fixture_do_not_trigger_django() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"helm-app\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    tree.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    tree.insert(
+        "charts/myservice/Chart.yaml",
+        b"apiVersion: v2\nname: myservice\nversion: 0.1.0\n".to_vec(),
+    );
+    tree.insert(
+        "charts/myservice/templates/deployment.yaml",
+        b"apiVersion: apps/v1\nkind: Deployment\n".to_vec(),
+    );
+    tree.insert(
+        "charts/myservice/templates/_helpers.tpl",
+        b"{{- define \"myservice.name\" -}}myservice{{- end -}}\n".to_vec(),
+    );
+    tree.insert("src/app/__init__.py", b"".to_vec());
+    tree.insert("src/app/models.py", b"class User:\n    pass\n".to_vec());
+    tree.insert(
+        "src/app/api.py",
+        b"def endpoint():\n    return 1\n".to_vec(),
+    );
+    tree.insert(
+        "src/app/api_boundary.py",
+        b"def guard():\n    return True\n".to_vec(),
+    );
+    tree.insert("src/app/route_policy.py", b"POLICY = 'strict'\n".to_vec());
+    tree.insert("src/app/conf/settings.py", b"DEBUG = False\n".to_vec());
+    tree.insert(
+        "tests/test_list_and_db.py",
+        br#"
+from unittest import TestCase
+
+def test_reverse_list():
+    items = [1, 2, 3]
+    items.reverse()
+    assert items == [3, 2, 1]
+
+def test_custom_db_and_client(db, client):
+    assert db is not None and client is not None
+
+def test_local_helper_not_tainted():
+    def init_local_ray():
+        return 1
+    assert init_local_ray() == 1
+
+class TestPureUnit(TestCase):
+    def test_math(self):
+        self.assertEqual(2 + 2, 4)
+"#
+        .to_vec(),
+    );
+
+    let g = DependencyGraph::build(&tree, None, GraphConfig::default());
+    assert!(
+        !g.is_django_project,
+        "non-Django repo must not set is_django_project"
+    );
+    assert_eq!(
+        PyrnConfig::default().env_allowlist_prefixes,
+        vec!["DJANGO_".to_owned()],
+        "default env_allowlist_prefixes must not contain hardcoded RAY_"
+    );
+
+    let parsed = g.py_files.get("tests/test_list_and_db.py").unwrap();
+    assert!(
+        !parsed.uses_django_client_or_url,
+        "list.reverse() must not set uses_django_client_or_url"
+    );
+    assert!(
+        parsed
+            .tests
+            .iter()
+            .find(|t| t.symbol_name == "test_local_helper_not_tainted")
+            .unwrap()
+            .taint_reasons
+            .is_empty(),
+        "init_local_ray must not be a hardcoded taint"
+    );
+    assert!(
+        !parsed
+            .tests
+            .iter()
+            .find(|t| t.symbol_name == "test_math")
+            .unwrap()
+            .uses_django_db,
+        "from unittest import TestCase must not set uses_django_db"
+    );
+
+    // Editing Helm templates or generic models/api/conf files must NOT wire to non-Django tests.
+    for path in [
+        "charts/myservice/templates/deployment.yaml",
+        "charts/myservice/templates/_helpers.tpl",
+        "src/app/models.py",
+        "src/app/api.py",
+        "src/app/api_boundary.py",
+        "src/app/route_policy.py",
+        "src/app/conf/settings.py",
+    ] {
+        let mut cand = tree.clone();
+        cand.insert(path, b"# edited\n".to_vec());
+        let plan = plan_python_tests(Some(&tree), &cand, None, &PlanOptions::default());
+        assert!(
+            plan.selected_files.is_empty(),
+            "non-Django repo editing {path} should select 0 tests under mapped_only, got {:?}",
+            plan.selected_files
+        );
+    }
+
+    // Deleting a Helm chart template must NOT report django_template_deleted.
+    let mut del_cand = tree.clone();
+    del_cand.remove("charts/myservice/templates/deployment.yaml");
+    let del_plan = plan_python_tests(Some(&tree), &del_cand, None, &PlanOptions::default());
+    assert!(
+        del_plan.selected_files.is_empty(),
+        "deleting Helm template in non-Django repo must not match django_template_deleted: {:?}",
+        del_plan.impact.impacted
+    );
+}
+
+#[test]
+fn django_monorepo_excludes_helm_templates_while_preserving_django_templates() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"dj-helm\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    base.insert(
+        "charts/api/Chart.yaml",
+        b"apiVersion: v2\nname: api\nversion: 1.0.0\n".to_vec(),
+    );
+    base.insert(
+        "charts/api/templates/deployment.yaml",
+        b"kind: Deployment\n".to_vec(),
+    );
+    base.insert(
+        "charts/api/templates/_helpers.tpl",
+        b"{{- define \"api.name\" -}}api{{- end -}}\n".to_vec(),
+    );
+    base.insert(
+        "webapp/templates/index.html",
+        b"<h1>Welcome</h1>\n".to_vec(),
+    );
+    // A Django app named `chart` with `.html` templates and NO Chart.yaml must still be treated as Django!
+    base.insert(
+        "apps/chart/templates/chart/bar.html",
+        b"<svg></svg>\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_views.py",
+        br#"
+from django.urls import reverse
+
+def test_home(client):
+    assert reverse("home") or client is not None
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_pure_reverse.py",
+        br#"
+def test_sort_reverse():
+    xs = [3, 1, 2]
+    xs.reverse()
+    assert xs == [2, 1, 3]
+"#
+        .to_vec(),
+    );
+
+    let g = DependencyGraph::build(&base, None, GraphConfig::default());
+    assert!(
+        g.is_django_project,
+        "Django repo must set is_django_project"
+    );
+
+    // Real Django templates MUST still select `tests/test_views.py` and NOT `tests/test_pure_reverse.py`.
+    for dj_tpl in [
+        "webapp/templates/index.html",
+        "apps/chart/templates/chart/bar.html",
+    ] {
+        let mut cand = base.clone();
+        cand.insert(dj_tpl, b"<h1>Updated</h1>\n".to_vec());
+        let plan = plan_python_tests(Some(&base), &cand, None, &PlanOptions::default());
+        assert_eq!(
+            plan.selected_files,
+            vec!["tests/test_views.py".to_owned()],
+            "editing real Django template {dj_tpl} must select only tests/test_views.py"
+        );
+    }
+
+    // Helm chart templates in the same Django monorepo must NEVER wire to Django URL/template tests!
+    for helm_tpl in [
+        "charts/api/templates/deployment.yaml",
+        "charts/api/templates/_helpers.tpl",
+    ] {
+        let mut cand = base.clone();
+        cand.insert(helm_tpl, b"# modified helm template\n".to_vec());
+        let plan = plan_python_tests(Some(&base), &cand, None, &PlanOptions::default());
+        assert!(
+            plan.selected_files.is_empty(),
+            "editing Helm template {helm_tpl} in Django monorepo must not select Django view tests, got {:?}",
+            plan.selected_files
+        );
+
+        let mut del_cand = base.clone();
+        del_cand.remove(helm_tpl);
+        let del_plan = plan_python_tests(Some(&base), &del_cand, None, &PlanOptions::default());
+        assert!(
+            del_plan.selected_files.is_empty(),
+            "deleting Helm template {helm_tpl} in Django monorepo must not trigger django_template_deleted: {:?}",
+            del_plan.impact.impacted
+        );
+    }
+
+    // Deleting a real Django template MUST still select `tests/test_views.py`.
+    let mut del_dj = base.clone();
+    del_dj.remove("webapp/templates/index.html");
+    let del_dj_plan = plan_python_tests(Some(&base), &del_dj, None, &PlanOptions::default());
+    assert_eq!(
+        del_dj_plan.selected_files,
+        vec!["tests/test_views.py".to_owned()],
+        "deleting real Django template must still select Django URL/template tests"
+    );
+}
