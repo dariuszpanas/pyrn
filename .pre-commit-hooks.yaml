@@ -10,9 +10,10 @@
 
 - id: pyrn-tia
   name: pyrn impacted tests (TIA)
-  description: Run symbol-level impacted pytest targets against HEAD with CAS caching.
-  entry: pyrn run --repo . --tia --base HEAD --cache --role agent
+  description: Validate pre-commit's outgoing revision range, falling back to a full uncached run.
+  entry: pyrn pre-push
   language: python
   pass_filenames: false
+  always_run: true
   stages: [pre-push]
   minimum_pre_commit_version: "3.2.0"

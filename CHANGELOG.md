@@ -19,6 +19,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   the module preamble. Include the preamble's transitive local helper symbols in its cache
   digest, preserving statement order so moving required imports or helpers below eager use cannot
   reuse a passing result. Require decorator imports to precede their definition (#110).
+- Corrected the `pyrn-tia` pre-push comparison to use outgoing refs, with full uncached fallback
+  for unavailable bases and a native `pyrn pre-push --git-hook` adapter for all push updates (#115).
 
 ## [0.4.0] - 2026-12-04
 

@@ -10,6 +10,7 @@ Run `pyrn <command> --help` (or `pyrn <group> <subcommand> --help`) to inspect t
 | --- | --- | --- | --- |
 | [`pyrn run`](#pyrn-run) | Execute tests in isolated cold or warm-daemon workers with optional `--tia` and `--cache`. | Yes (unless 100% CAS hit) | Only with `--tia`/`--base` (without `--changed`) |
 | [`pyrn plan`](#pyrn-plan) | Pure in-memory symbol-level TIA and cache-key planning. | No | Only with `--base` (without `--changed`) |
+| [`pyrn pre-push`](#pyrn-pre-push) | Validate the outgoing revision range supplied by pre-commit or Git. | Yes (unless no impact/CAS hit) | Yes (read-only) |
 | [`pyrn daemon start`](#pyrn-daemon-start) | Run a persistent warm Python worker pool in the foreground. | Serves `pyrn run --daemon` | No |
 | [`pyrn daemon status`](#pyrn-daemon-status) | Query liveness, worker split, and code/migration epoch of the active daemon. | No | No |
 | [`pyrn daemon stop`](#pyrn-daemon-stop) | Gracefully shut down the active warm daemon and its worker processes. | No | No |
@@ -31,6 +32,52 @@ Global flags accepted on every command:
 | `--plain` | — | Disable ANSI colors and Unicode box borders in human-readable output. |
 | `--help` | `-h` | Print Rich-formatted help and exit `0`. |
 | `--version` | `-V` | Print package version and exit `0`. |
+
+## `pyrn pre-push`
+
+The `pyrn-tia` hook in `.pre-commit-hooks.yaml` invokes `pyrn pre-push`. It reads
+`PRE_COMMIT_FROM_REF` and `PRE_COMMIT_TO_REF`, verifies that the outgoing candidate is the
+checked-out `HEAD`, and runs TIA against the supplied base with the agent CAS cache. It includes
+the complete outgoing range, even when the last commit changes only documentation. It never
+substitutes `HEAD` or `HEAD~1` for the supplied base.
+
+If no base is supplied, the base object is unavailable locally, or the native mode receives
+different bases for the same candidate, it runs the full suite without CAS reads. No fetch is
+performed. The checkout must have no tracked or untracked changes (Git-ignored files are allowed).
+An unavailable candidate or a candidate other than `HEAD` exits `2` before tests run: check out
+that candidate and push its ref separately. The adapter does not check out other revisions.
+
+| Flag | Effect |
+| --- | --- |
+| `--repo <PATH>` | Git repository root to validate; defaults to `.`. Subdirectories are rejected. |
+| `--python <EXE>` | Test interpreter; also accepts `PYRN_PYTHON`. Otherwise uses normal project detection. |
+| `-w`, `--workers <N\|auto>` | Normal worker budget; defaults to `auto`. |
+| `--json` | Emit the delegated run's JSON result. |
+| `--git-hook [REMOTE URL]` | Read every native pre-push update from stdin instead of pre-commit environment metadata. |
+
+**Scope of the pre-commit integration:** pre-commit exposes only one outgoing revision pair to
+its child hooks. Its current adapter selects the first applicable ref update; the remaining
+updates are not forwarded. Therefore `pyrn-tia` validates that supplied candidate and range, not
+an entire multi-ref push. Use the native mode below when a push can update several refs. See
+[pre-commit's environment contract](https://pre-commit.com/#pre-push) and
+[its push adapter](https://github.com/pre-commit/pre-commit/blob/main/pre_commit/commands/hook_impl.py).
+
+A dedicated native `.git/hooks/pre-push` can invoke:
+
+```sh
+#!/bin/sh
+exec pyrn pre-push --git-hook "$@"
+```
+
+Make the hook executable on POSIX systems. If another hook is already installed, integrate this
+invocation into that hook rather than replacing it. Native mode parses and validates **all**
+updates before executing tests. It allows multiple refs pointing at the checked-out candidate;
+if any outgoing candidate differs from `HEAD`, it rejects the push so each candidate can be
+checked out and pushed separately. Deleted refs need no test execution. Malformed input exits `2`.
+
+For pre-commit configurations, the supplied hook has `always_run: true`, so deleting a file does
+not make the framework skip the adapter just because there are no remaining filenames to pass.
+An explicit manual `pyrn pre-push` invocation without ref metadata runs the full uncached suite.
 
 ## Exit codes and stream contract
 
