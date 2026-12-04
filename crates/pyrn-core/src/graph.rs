@@ -3883,22 +3883,6 @@ fn is_known_unreferenced_safe_file(rel: &str) -> bool {
         || lower == ".gitattributes"
         || lower == ".gitmessage"
         || lower == ".editorconfig"
-        || is_packaging_metadata_path(&lower)
-}
-
-/// Return `true` for editable-install packaging metadata files under `*.egg-info/` or
-/// `*.dist-info/`. Keeping them indexed and retained by Git TIA while treating *unreferenced*
-/// metadata as safe avoids false `full_verified` fallbacks without dropping TIA/CAS tracking
-/// when a test explicitly reads e.g. `open("my_pkg.egg-info/PKG-INFO")`.
-fn is_packaging_metadata_path(lower: &str) -> bool {
-    let mut segments = lower.split('/').peekable();
-    while let Some(seg) = segments.next() {
-        if segments.peek().is_some() && (seg.ends_with(".egg-info") || seg.ends_with(".dist-info"))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn is_jinja_template_file(rel: &str) -> bool {

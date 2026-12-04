@@ -831,18 +831,15 @@ fn r2_20_and_r2_47_filter_untracked_bytecode_noise_and_expand_dirty_submodule() 
     git_in(&root, &["add", "."]);
     git_in(&root, &["commit", "-q", "-m", "super init"]);
 
-    // R2-20: Create untracked `__pycache__/*.pyc`, `.pytest_cache/`, `.pyrn-cache/`, and
-    // unreferenced `*.egg-info/` + edit `src/a.py`. Unindexed bytecode/cache files are filtered
-    // by `git_replay.rs`, while indexed `*.egg-info/` metadata stays visible to TIA without
-    // forcing a false `full_verified` fallback when unreferenced.
+    // R2-20: Create untracked `__pycache__/*.pyc`, `.pytest_cache/`, and `.pyrn-cache/` noise
+    // + edit `src/a.py`. Unindexed bytecode/cache files are filtered by `git_replay.rs`, so
+    // TIA stays `StrictImpacted` without false `full_verified` fallback.
     std::fs::create_dir_all(root.join("tests/__pycache__")).unwrap();
     std::fs::write(
         root.join("tests/__pycache__/test_a.cpython-312.pyc"),
         b"fake pyc",
     )
     .unwrap();
-    std::fs::create_dir_all(root.join("src/demo.egg-info")).unwrap();
-    std::fs::write(root.join("src/demo.egg-info/PKG-INFO"), "Name: demo\n").unwrap();
     std::fs::create_dir_all(root.join(".pytest_cache/v/cache")).unwrap();
     std::fs::write(root.join(".pytest_cache/v/cache/nodeids"), "[]\n").unwrap();
     std::fs::create_dir_all(root.join(".pyrn-cache/agent")).unwrap();
@@ -854,8 +851,8 @@ fn r2_20_and_r2_47_filter_untracked_bytecode_noise_and_expand_dirty_submodule() 
     let paths_noise: Vec<&str> = specs_noise.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(
         paths_noise,
-        vec!["src/a.py", "src/demo.egg-info/PKG-INFO"],
-        "unindexed bytecode/cache noise must be filtered while indexed egg-info metadata is retained"
+        vec!["src/a.py"],
+        "unindexed bytecode/cache noise must be filtered out"
     );
 
     let tree = InMemoryTree::load_from_fs(&root).expect("load_from_fs");
@@ -870,8 +867,7 @@ fn r2_20_and_r2_47_filter_untracked_bytecode_noise_and_expand_dirty_submodule() 
         .collect();
     assert_eq!(impacted_noise, vec!["tests/test_a.py"]);
 
-    // R2-47: Revert `src/a.py`, remove temp egg-info, and edit file inside git submodule `vendor_sub/lib.py`.
-    std::fs::remove_dir_all(root.join("src/demo.egg-info")).unwrap();
+    // R2-47: Revert `src/a.py` and edit file inside the git submodule `vendor_sub/lib.py`.
     std::fs::write(root.join("src/a.py"), "A = 1\n").unwrap();
     std::fs::write(
         root.join("vendor_sub/lib.py"),
@@ -1571,5 +1567,25 @@ fn r2_20_indexed_egg_info_metadata_read_by_test_is_selected_by_git_tia() {
     assert_eq!(
         keys_v1["tests/test_other.py::test_other"],
         keys_v2["tests/test_other.py::test_other"]
+    );
+
+    // Unreferenced repo-local `.dist-info/METADATA` or `.egg-info/PKG-INFO` must fail closed
+    // under `unknown_path_policy=full` so static-only TIA never skips `importlib.metadata` readers.
+    std::fs::create_dir_all(root.join("demo.dist-info")).unwrap();
+    std::fs::write(
+        root.join("demo.dist-info/METADATA"),
+        "Name: demo\nVersion: 1.0\n",
+    )
+    .unwrap();
+    let tree_v3 = InMemoryTree::load_from_fs(root).expect("load_from_fs v3");
+    let graph_v3 = DependencyGraph::build(&tree_v3, None, GraphConfig::default());
+    let impact_unreferenced = graph_v3.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("demo.dist-info/METADATA")],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(
+        impact_unreferenced.effective_tier,
+        ConfidenceTier::FullVerified,
+        "unreferenced repo-local .dist-info/METADATA must fail closed under unknown_path_policy=full"
     );
 }
