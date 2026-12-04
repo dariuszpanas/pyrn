@@ -222,6 +222,57 @@ fn annotation_introspection_keeps_string_namespace_dependencies() {
 }
 
 #[test]
+fn imported_namespace_containers_and_inspectors_cannot_escape_under_aliases() {
+    let before = "def seed():\n    pass\ndef helper():\n    return 1\n";
+    let after = "def seed():\n    pass\ndef helper():\n    return 2\n";
+    for (imports, access) in [
+        (
+            "from builtins import __dict__ as ns\n",
+            "ns['getattr'](seed, '__globals__')['helper']()",
+        ),
+        (
+            "from builtins import __getattribute__ as lookup\n",
+            "lookup('getattr')(seed, '__globals__')['helper']()",
+        ),
+        ("from payload import __dict__ as ns\n", "ns['helper']()"),
+        (
+            "from payload import __builtins__ as ns\n",
+            "ns['getattr'](seed, '__globals__')['helper']()",
+        ),
+        (
+            "from facade import namespace as ns\n",
+            "ns['getattr'](seed, '__globals__')['helper']()",
+        ),
+    ] {
+        let base = tree(&[
+            (
+                "mod.py",
+                &format!("from payload import seed\n{imports}def value():\n    return {access}\n"),
+            ),
+            ("payload.py", before),
+            ("facade.py", "from builtins import __dict__ as namespace\n"),
+        ]);
+        assert_change(&base, "payload.py", after, true);
+    }
+
+    for import in [
+        "from .payload import __dict__ as ns\n",
+        "from . import __dict__ as package_ns\nfrom .payload import __dict__ as ns\n",
+    ] {
+        let base = tree(&[
+            ("mod.py", "from pkg.reader import value\n"),
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/reader.py",
+                &format!("{import}def value():\n    return ns['helper']()\n"),
+            ),
+            ("pkg/payload.py", before),
+        ]);
+        assert_change(&base, "pkg/payload.py", after, true);
+    }
+}
+
+#[test]
 fn wildcard_shadowing_cannot_prove_a_namespace_builtin() {
     let base = tree(&[
         (
@@ -235,6 +286,123 @@ fn wildcard_shadowing_cannot_prove_a_namespace_builtin() {
         ("payload.py", "def helper():\n    return 1\n"),
     ]);
     assert_change(&base, "payload.py", "def helper():\n    return 2\n", true);
+}
+
+#[test]
+fn module_registry_dispatch_cannot_hide_local_symbols() {
+    for (imports, registry) in [
+        ("import sys\n", "sys.modules"),
+        ("import sys as runtime\n", "runtime.modules"),
+        ("from sys import modules as registry\n", "registry"),
+        ("from sys import *\n", "modules"),
+        ("import sys\nruntime = sys\n", "runtime.modules"),
+        ("from os import sys as runtime\n", "runtime.modules"),
+    ] {
+        let source = format!(
+            "{imports}def helper():\n    return 1\ndef value():\n    return {registry}[__name__].helper()\n"
+        );
+        let base = tree(&[("mod.py", &source)]);
+        assert_change(
+            &base,
+            "mod.py",
+            &source.replacen("return 1", "return 2", 1),
+            true,
+        );
+    }
+}
+
+#[test]
+fn module_registry_reexports_preserve_the_original_module_binding() {
+    for (bridge, binding) in [
+        ("import sys\n", "sys"),
+        ("import sys as renamed\n", "renamed"),
+    ] {
+        let reader = format!(
+            "from .bridge import {binding} as runtime\ndef helper():\n    return 1\ndef value():\n    return runtime.modules[__name__].helper()\n"
+        );
+        let base = tree(&[
+            ("mod.py", "from pkg.reader import value\n"),
+            ("pkg/__init__.py", ""),
+            ("pkg/bridge.py", bridge),
+            ("pkg/reader.py", &reader),
+        ]);
+        assert_change(
+            &base,
+            "pkg/reader.py",
+            &reader.replacen("return 1", "return 2", 1),
+            true,
+        );
+    }
+}
+
+#[test]
+fn object_module_inspection_cannot_hide_foreign_symbols() {
+    for (imports, access) in [
+        ("import inspect\n", "inspect.getmodule(seed)"),
+        (
+            "from inspect import getmodule as module_for\n",
+            "module_for(seed)",
+        ),
+    ] {
+        let base = tree(&[
+            (
+                "mod.py",
+                &format!(
+                    "from payload import seed\n{imports}def value():\n    return {access}.helper()\n"
+                ),
+            ),
+            (
+                "payload.py",
+                "def seed():\n    pass\ndef helper():\n    return 1\n",
+            ),
+        ]);
+        assert_change(
+            &base,
+            "payload.py",
+            "def seed():\n    pass\ndef helper():\n    return 2\n",
+            true,
+        );
+    }
+}
+
+#[test]
+fn ordinary_module_attributes_keep_static_symbol_precision() {
+    for (imports, expression) in [
+        ("import sys\n", "bool(sys.version)"),
+        ("import sys as runtime\n", "bool(runtime.version)"),
+        (
+            "from sys import version as runtime_version\n",
+            "bool(runtime_version)",
+        ),
+    ] {
+        let source = format!(
+            "{imports}def helper():\n    return 1\ndef value():\n    return int({expression})\n"
+        );
+        let base = tree(&[("mod.py", &source)]);
+        let candidate = tree(&[("mod.py", &source.replacen("return 1", "return 2", 1))]);
+        let before = plan(&base, &base, ConfidenceTier::StrictImpacted, None);
+        let after = plan(&base, &candidate, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            after.selected_files.is_empty(),
+            "{imports}: {:?}",
+            after.impact
+        );
+        assert_eq!(
+            before.cache_keys[0].cache_key,
+            after.cache_keys[0].cache_key
+        );
+        assert!(!after.cache_keys[0].safety.is_tainted());
+    }
+}
+
+#[test]
+fn ambiguous_application_modules_attributes_use_the_documented_fallback() {
+    let base = tree(&[(
+        "mod.py",
+        "class Model:\n    def modules(self):\n        return [1]\ndef value():\n    return len(Model().modules())\n",
+    )]);
+    let result = plan(&base, &base, ConfidenceTier::StrictImpacted, None);
+    assert!(result.cache_keys[0].safety.is_tainted());
 }
 
 #[test]

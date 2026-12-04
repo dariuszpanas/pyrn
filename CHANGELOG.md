@@ -19,7 +19,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   required code-review evidence and outstanding findings.
 - Track constant reflective symbol lookups and generic bounds; disable passing-result caching
   for unresolved namespace dispatch and select its consumers conservatively. Traverse metaclass
-  keywords, match patterns, exception types, and loop/context-manager targets for dependencies (`#109`).
+  keywords, match patterns, exception types, and loop/context-manager targets for dependencies.
+  Cover imported namespace aliases, module registries, and object-to-module inspection (`#109`).
 - Propagate raw-source dependency observation through helpers and fixtures so source-data and
   introspection tests rerun after comment edits and receive new cache keys (`#108`).
 - Verify decorator binding provenance and supported argument forms before pruning import-time
