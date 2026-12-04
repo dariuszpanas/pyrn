@@ -1865,6 +1865,7 @@ class _WorkerPlugin:
         self._module_cls = module_cls
         self.deselected_count: int = 0
         self.deselected_by_file: dict[str, int] = {}
+        self.deselected_nodeids: list[str] = []
         self.collection_errors: list[str] = []
         self.collected_modules: set[str] = set()
         self.any_non_module_collect_skipped: bool = False
@@ -1878,6 +1879,7 @@ class _WorkerPlugin:
     def reset_unit(self) -> None:
         self.deselected_count = 0
         self.deselected_by_file = {}
+        self.deselected_nodeids = []
         self.collection_errors = []
         self.collected_modules = set()
         self.any_non_module_collect_skipped = False
@@ -1994,6 +1996,9 @@ class _WorkerPlugin:
     def pytest_deselected(self, items: list[Any]) -> None:
         self.deselected_count += len(items)
         for it in items:
+            nid = getattr(it, "nodeid", None)
+            if isinstance(nid, str):
+                self.deselected_nodeids.append(nid)
             rel = _normalize_repo_rel(getattr(it, "path", None), self._root_str, self._root_lower)
             if rel is not None:
                 self.deselected_by_file[rel] = self.deselected_by_file.get(rel, 0) + 1
@@ -2781,6 +2786,14 @@ def _prepare_fixturemanager_for_unit(
 
 
 _IMPORT_TOKENS_CACHE: dict[int, frozenset[str]] = {}
+_CONFTEST_IMPORTS_CACHE: dict[int, tuple[frozenset[str], frozenset[str]] | None] = {}
+
+
+def _safe_getattr(obj: Any, attr: str) -> Any:
+    try:
+        return getattr(obj, attr, None)
+    except Exception:
+        return None
 
 
 def _extract_import_line_tokens(mod: Any, mod_file: str) -> frozenset[str]:
@@ -2804,10 +2817,252 @@ def _extract_import_line_tokens(mod: Any, mod_file: str) -> frozenset[str]:
     return frozen
 
 
-def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, session: Any) -> None:
-    """Purge modified/deleted repo modules, transitive importers, and stale parent package attrs."""
+def _extract_conftest_imports(
+    mod: Any, mod_file: str
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Return cached `(imported_modules, imported_stems)` parsed from a conftest AST, or None."""
+    mid = id(mod)
+    if mid in _CONFTEST_IMPORTS_CACHE:
+        return _CONFTEST_IMPORTS_CACHE[mid]
+    try:
+        import ast
+
+        src = Path(mod_file).read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(src, filename=mod_file)
+    except (OSError, SyntaxError, ValueError):
+        _CONFTEST_IMPORTS_CACHE[mid] = None
+        return None
+
+    modules: set[str] = set()
+    stems: set[str] = set()
+
+    def _add_dotted(dotted: str) -> None:
+        parts = [p for p in dotted.split(".") if p]
+        for i in range(1, len(parts) + 1):
+            modules.add(".".join(parts[:i]))
+        if parts:
+            stems.add(parts[0])
+            stems.add(parts[-1])
+
+    raw_pkg = _safe_getattr(mod, "__package__")
+    pkg_parts = (
+        [p for p in raw_pkg.split(".") if p] if isinstance(raw_pkg, str) and raw_pkg else []
+    )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name:
+                    _add_dotted(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base_pkg = ""
+            if node.level > 0 and pkg_parts:
+                keep = len(pkg_parts) - (node.level - 1)
+                if keep > 0:
+                    base_pkg = ".".join(pkg_parts[:keep])
+            mod_part = node.module or ""
+            if mod_part:
+                _add_dotted(mod_part)
+                if base_pkg:
+                    _add_dotted(f"{base_pkg}.{mod_part}")
+                for alias in node.names:
+                    if alias.name and alias.name != "*":
+                        _add_dotted(f"{mod_part}.{alias.name}")
+                        if base_pkg:
+                            _add_dotted(f"{base_pkg}.{mod_part}.{alias.name}")
+                        stems.add(alias.name)
+            else:
+                if base_pkg:
+                    _add_dotted(base_pkg)
+                for alias in node.names:
+                    if alias.name and alias.name != "*":
+                        if base_pkg:
+                            _add_dotted(f"{base_pkg}.{alias.name}")
+                        stems.add(alias.name)
+
+    res = (frozenset(modules), frozenset(stems))
+    _CONFTEST_IMPORTS_CACHE[mid] = res
+    return res
+
+
+def _obj_references_deleted(
+    val: Any,
+    deleted_ids: set[int],
+    to_delete: set[str],
+    depth: int = 0,
+) -> bool:
+    """Return True if a runtime object (or wrapped fixture/closure/container) references `to_delete`."""
+    if val is None or type(val) in (bool, int, float, str, bytes):
+        return False
+    if id(val) in deleted_ids:
+        return True
+    if getattr(type(val), "__module__", None) in to_delete:
+        return True
+    if _safe_getattr(val, "__module__") in to_delete:
+        return True
+    if depth >= 2:
+        return False
+    for attr in ("_fixture_function", "__wrapped__", "__func__", "func"):
+        inner = _safe_getattr(val, attr)
+        if inner is not None and inner is not val:
+            if _obj_references_deleted(inner, deleted_ids, to_delete, depth + 1):
+                return True
+    closure = _safe_getattr(val, "__closure__")
+    if isinstance(closure, tuple):
+        for cell in closure:
+            with contextlib.suppress(ValueError):
+                if _obj_references_deleted(cell.cell_contents, deleted_ids, to_delete, depth + 1):
+                    return True
+    defaults = _safe_getattr(val, "__defaults__")
+    if isinstance(defaults, tuple):
+        for dv in defaults:
+            if _obj_references_deleted(dv, deleted_ids, to_delete, depth + 1):
+                return True
+    kwdefaults = _safe_getattr(val, "__kwdefaults__")
+    if type(kwdefaults) is dict:
+        for dv in kwdefaults.values():
+            if _obj_references_deleted(dv, deleted_ids, to_delete, depth + 1):
+                return True
+    if depth == 0:
+        if type(val) in (tuple, list, set, frozenset):
+            for elem in val:
+                if _obj_references_deleted(elem, deleted_ids, to_delete, depth + 1):
+                    return True
+        elif type(val) is dict:
+            for k, v in val.items():
+                if _obj_references_deleted(
+                    k, deleted_ids, to_delete, depth + 1
+                ) or _obj_references_deleted(v, deleted_ids, to_delete, depth + 1):
+                    return True
+    return False
+
+
+def _conftest_or_plugin_affected(
+    session: Any,
+    repo_mods: dict[str, tuple[Any, str]],
+    direct_deleted: set[str],
+    to_delete: set[str],
+    normalized_targets: set[str],
+) -> bool:
+    """Return True if any retained conftest or registered repo plugin depends on invalidated modules."""
+    pm = getattr(getattr(session, "config", None), "pluginmanager", None)
+    conftest_mods: dict[int, Any] = {}
+    if pm is not None:
+        for cf_mod in getattr(pm, "_conftest_plugins", None) or ():
+            conftest_mods[id(cf_mod)] = cf_mod
+    for _, (cand_mod, cand_file) in repo_mods.items():
+        if os.path.basename(cand_file).lower() == "conftest.py":
+            conftest_mods[id(cand_mod)] = cand_mod
+
+    deleted_ids = {
+        id(mod_obj)
+        for m in to_delete
+        if (mod_obj := (repo_mods[m][0] if m in repo_mods else sys.modules.get(m))) is not None
+    }
+    deleted_prefixes = tuple(f"{m}." for m in to_delete)
+    deleted_stems = {m.rsplit(".", 1)[-1] for m in to_delete}
+
+    if pm is not None and to_delete:
+        for plugin in pm.get_plugins():
+            if id(plugin) in conftest_mods:
+                continue
+            if (
+                id(plugin) in deleted_ids
+                or _safe_getattr(plugin, "__name__") in to_delete
+                or getattr(type(plugin), "__module__", None) in to_delete
+            ):
+                return True
+
+    for cf_mod in conftest_mods.values():
+        cf_name = _safe_getattr(cf_mod, "__name__")
+        cf_file = _safe_getattr(cf_mod, "__file__")
+        if isinstance(cf_name, str) and cf_name in direct_deleted:
+            return True
+        if isinstance(cf_file, str) and cf_file:
+            norm_cf = os.path.normcase(os.path.normpath(os.path.abspath(cf_file)))
+            if norm_cf in normalized_targets:
+                return True
+            with contextlib.suppress(OSError):
+                if (
+                    os.path.normcase(os.path.normpath(os.path.realpath(cf_file)))
+                    in normalized_targets
+                ):
+                    return True
+
+        if not to_delete:
+            continue
+
+        if isinstance(cf_name, str) and cf_name and cf_name.startswith(deleted_prefixes):
+            return True
+
+        raw_plugins = _safe_getattr(cf_mod, "pytest_plugins")
+        if isinstance(raw_plugins, str):
+            if raw_plugins in to_delete or raw_plugins.startswith(deleted_prefixes):
+                return True
+        elif isinstance(raw_plugins, (list, tuple)):
+            for p_name in raw_plugins:
+                if isinstance(p_name, str) and (
+                    p_name in to_delete or p_name.startswith(deleted_prefixes)
+                ):
+                    return True
+
+        mod_dict = _safe_getattr(cf_mod, "__dict__")
+        if isinstance(mod_dict, dict):
+            for k, val in mod_dict.items():
+                if k == "__builtins__" or val is mod_dict or val is cf_mod:
+                    continue
+                if _obj_references_deleted(val, deleted_ids, to_delete):
+                    return True
+
+        if isinstance(cf_file, str) and cf_file:
+            ast_imports = _extract_conftest_imports(cf_mod, cf_file)
+            if ast_imports is not None:
+                imported_mods, _ = ast_imports
+                if imported_mods & to_delete:
+                    return True
+            elif deleted_stems & _extract_import_line_tokens(cf_mod, cf_file):
+                return True
+
+    return False
+
+
+def _unlink_cached_pyc_files(pyc_source_paths: set[str]) -> None:
+    """Remove cached CPython and pytest assertion-rewritten `.pyc` files for changed `.py` paths."""
+    import importlib.util
+
+    pyc_dir_entries: dict[Path, list[str]] = {}
+    for src_str in pyc_source_paths:
+        if not src_str.lower().endswith(".py"):
+            continue
+        with contextlib.suppress(Exception):
+            pyc_path = Path(importlib.util.cache_from_source(src_str))
+            with contextlib.suppress(OSError):
+                pyc_path.unlink()
+            pyc_dir = pyc_path.parent
+            if pyc_dir.is_dir():
+                entries = pyc_dir_entries.get(pyc_dir)
+                if entries is None:
+                    try:
+                        entries = os.listdir(pyc_dir)
+                    except OSError:
+                        entries = []
+                    pyc_dir_entries[pyc_dir] = entries
+                rw_prefix = f"{pyc_path.stem}-pytest-"
+                for entry in entries:
+                    if entry.startswith(rw_prefix) and entry.endswith(".pyc"):
+                        with contextlib.suppress(OSError):
+                            (pyc_dir / entry).unlink()
+
+
+def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, session: Any) -> bool:
+    """Purge modified/deleted repo modules, transitive importers, and stale parent package attrs.
+
+    Returns True when a retained registered `conftest.py` (or repo plugin) is modified or depends
+    on evicted modules, signalling that the worker must recycle instead of continuing with stale
+    conftest object/class references.
+    """
     if not changed_paths:
-        return
+        return False
     import importlib
 
     root_abs = os.path.normcase(os.path.normpath(os.path.abspath(str(project_root))))
@@ -2865,6 +3120,11 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
                 if os.path.normcase(os.path.normpath(os.path.realpath(mod_file))) in normalized_targets:
                     direct_deleted.add(mod_name)
 
+    for mod_name in direct_deleted:
+        entry = repo_mods.get(mod_name)
+        if entry is not None and entry[1]:
+            pyc_source_paths.add(entry[1])
+
     # Expand package deletions (both direct and transitive) to child submodules and find
     # transitive in-repo importers until fixed point so no retained child is orphaned from
     # a reloaded parent package.
@@ -2891,7 +3151,11 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
     changed = True
     while changed and to_delete:
         changed = False
-        deleted_ids = {id(repo_mods[m][0]) for m in to_delete if m in repo_mods}
+        deleted_ids = {
+            id(mod_obj)
+            for m in to_delete
+            if (mod_obj := (repo_mods[m][0] if m in repo_mods else sys.modules.get(m))) is not None
+        }
         deleted_stems = {m.rsplit(".", 1)[-1] for m in to_delete}
         for cand_name, (cand_mod, cand_file) in repo_mods.items():
             if cand_name in to_delete:
@@ -2903,7 +3167,11 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
             referenced = False
             if isinstance(mod_dict, dict):
                 for val in mod_dict.values():
-                    if id(val) in deleted_ids or getattr(val, "__module__", None) in to_delete:
+                    if (
+                        id(val) in deleted_ids
+                        or _safe_getattr(val, "__module__") in to_delete
+                        or getattr(type(val), "__module__", None) in to_delete
+                    ):
                         referenced = True
                         break
             if not referenced:
@@ -2916,14 +3184,20 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
         if changed:
             _expand_package_descendants()
 
+    # If any retained conftest.py or registered repo plugin was directly changed or depends on
+    # an evicted module (including package descendants), request a clean worker restart instead
+    # of leaving stale class/object references bound inside conftest fixtures/hooks.
+    if _conftest_or_plugin_affected(
+        session, repo_mods, direct_deleted, to_delete, normalized_targets
+    ):
+        _unlink_cached_pyc_files(pyc_source_paths)
+        importlib.invalidate_caches()
+        return True
+
     for mod_name in to_delete:
         mod_obj = sys.modules.pop(mod_name, None)
         if mod_obj is not None:
             _IMPORT_TOKENS_CACHE.pop(id(mod_obj), None)
-            if mod_name in direct_deleted:
-                mod_file = getattr(mod_obj, "__file__", None)
-                if isinstance(mod_file, str) and mod_file:
-                    pyc_source_paths.add(mod_file)
         if "." in mod_name:
             parent_name, child_attr = mod_name.rsplit(".", 1)
             parent_mod = sys.modules.get(parent_name)
@@ -2936,34 +3210,12 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
     # Remove cached CPython and pytest assertion-rewritten `.pyc` files for changed
     # `.py` paths so same-second, same-size edits never reload stale bytecode even when
     # a worker is invalidated directly without external PYTHONPYCACHEPREFIX pruning.
-    import importlib.util
-
-    pyc_dir_entries: dict[Path, list[str]] = {}
-    for src_str in pyc_source_paths:
-        if not src_str.lower().endswith(".py"):
-            continue
-        with contextlib.suppress(Exception):
-            pyc_path = Path(importlib.util.cache_from_source(src_str))
-            with contextlib.suppress(OSError):
-                pyc_path.unlink()
-            pyc_dir = pyc_path.parent
-            if pyc_dir.is_dir():
-                entries = pyc_dir_entries.get(pyc_dir)
-                if entries is None:
-                    try:
-                        entries = os.listdir(pyc_dir)
-                    except OSError:
-                        entries = []
-                    pyc_dir_entries[pyc_dir] = entries
-                rw_prefix = f"{pyc_path.stem}-pytest-"
-                for entry in entries:
-                    if entry.startswith(rw_prefix) and entry.endswith(".pyc"):
-                        with contextlib.suppress(OSError):
-                            (pyc_dir / entry).unlink()
+    _unlink_cached_pyc_files(pyc_source_paths)
 
     importlib.invalidate_caches()
     if hasattr(session, "_collection_cache"):
         session._collection_cache.clear()
+    return False
 
 
 def _normalize_cov_list(raw: Any) -> list[str]:
@@ -3585,6 +3837,7 @@ def main() -> int:
     )
 
     exit_code = 0
+    recycle_reason: str | None = None
     try:
         while True:
             msg = chan.recv()
@@ -3600,7 +3853,11 @@ def main() -> int:
                 inv_paths = msg.get("changed_paths") or []
                 if inv_paths:
                     worker_prior_non_static_files = True
-                    _invalidate_changed_modules(inv_paths, project_root, session)
+                    if _invalidate_changed_modules(inv_paths, project_root, session):
+                        recycle_reason = (
+                            "worker restart required: retained conftest depends on invalidated modules"
+                        )
+                        break
                     tracer.on_invalidate(inv_paths)
                     module_safe_cache.clear()
                     runtest_hook_cache.clear()
@@ -3678,7 +3935,11 @@ def main() -> int:
                 continue
 
             if changed_paths:
-                _invalidate_changed_modules(changed_paths, project_root, session)
+                if _invalidate_changed_modules(changed_paths, project_root, session):
+                    recycle_reason = (
+                        "worker restart required: retained conftest depends on invalidated modules"
+                    )
+                    break
                 tracer.on_invalidate(changed_paths)
                 module_safe_cache.clear()
                 runtest_hook_cache.clear()
@@ -3973,14 +4234,19 @@ def main() -> int:
                     return nid.startswith(wanted_prefixes)
 
                 items = [it for it in items if _matches_wanted(it.nodeid)]
-            elif shard_total > 1:
-                items = _select_shard(items, shard_index, shard_total)
-
-            reported_deselected = (
-                worker_plugin.deselected_count
-                if shard_index == 0 and explicit_nodeids is None
-                else 0
-            )
+                reported_deselected = (
+                    sum(
+                        1
+                        for nid in worker_plugin.deselected_nodeids
+                        if _matches_wanted(nid) and not (exclude_nodeids and _is_excluded(nid))
+                    )
+                    if shard_index == 0
+                    else 0
+                )
+            else:
+                if shard_total > 1:
+                    items = _select_shard(items, shard_index, shard_total)
+                reported_deselected = worker_plugin.deselected_count if shard_index == 0 else 0
 
             unit_collected_payload: dict[str, Any] = {
                 "event": "unit_collected",
@@ -4250,6 +4516,9 @@ def main() -> int:
             for err_msg in teardown_errors:
                 with contextlib.suppress(Exception):
                     chan.send({"event": "worker_error", "message": err_msg})
+        if recycle_reason is not None:
+            with contextlib.suppress(Exception):
+                chan.send({"event": "worker_error", "message": recycle_reason})
         chan.close()
 
     return exit_code
