@@ -36,6 +36,10 @@ Source-introspecting helpers can inspect objects supplied by their callers. Thei
 disables symbol pruning and uses raw bytes throughout the executable closure, including sibling
 dependencies. The same closure proof selects affected tests for comment, whitespace, and semantic
 edits, even when an AST or imported-symbol comparison alone would prune the change.
+This includes aliased imports of `inspect.getsource`, `getsourcelines`, `findsource`, and
+`getcomments`, source-reader attributes passed as values, and literal `getattr` access to those
+attributes. Importing a source
+reader conservatively activates this mode even when its alias is re-exported or called indirectly.
 
 ### Repository data and root-level files in cache closures
 

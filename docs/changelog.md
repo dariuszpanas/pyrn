@@ -13,6 +13,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   edges, and dynamic asset traces. Comment-only edits now select affected tests and invalidate their
   cache keys; execution-reachable source-introspecting helpers conservatively observe the full
   closure. Ordinary semantic dependencies retain strict-tier comment pruning (`#108`).
+- Recognize aliased `inspect.getsource`, `getsourcelines`, `findsource`, and `getcomments` imports
+  and source-reader attributes passed as values, including literal `getattr`, so comment edits
+  still invalidate dependent
+  tests through imported helpers. Python files read only as data remain terminal dependencies.
 
 ## [0.4.0] - 2026-12-04
 
