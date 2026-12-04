@@ -12,6 +12,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Update the repository's YAGA review actions to recognize authenticated clean Codex security
   receipts without treating them as code approval or clearing outstanding findings. Preserve
   the existing review policies, admission checks, and default-branch trust boundary.
+- **Canonical AST and cache soundness (#107):** Encode f-string conversions, generic
+  parameters/bounds, annotation-target semantics and fully framed nested AST fields so
+  distinct Python programs cannot share an encoding. Restore parenthesized annotation
+  targets normalized by the parser. Exhaustive field/variant handling requires an audit
+  when the parser schema changes. Version AST, symbol-slice, result and empty-collection
+  key domains to v2; existing v1 entries are invalidated at all confidence tiers.
 
 ## [0.4.0] - 2026-12-04
 

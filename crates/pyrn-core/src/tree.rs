@@ -501,15 +501,15 @@ pub fn blake3_domain_file_hex(domain: &str, path: &std::path::Path) -> std::io::
 /// Domain prefix for raw file content blobs.
 pub const DOMAIN_RAW_BLOB: &str = "pyrn.blob.raw.v1";
 /// Domain prefix for AST-canonicalized Python files (comment/whitespace invariant).
-pub const DOMAIN_AST_BLOB: &str = "pyrn.blob.ast.v1";
+pub const DOMAIN_AST_BLOB: &str = "pyrn.blob.ast.v2";
 /// Domain prefix for AST-canonicalized top-level symbols.
-pub const DOMAIN_AST_SYMBOL: &str = "pyrn.symbol.ast.v1";
+pub const DOMAIN_AST_SYMBOL: &str = "pyrn.symbol.ast.v2";
 /// Domain prefix for AST-canonicalized module preambles.
-pub const DOMAIN_AST_PREAMBLE: &str = "pyrn.preamble.ast.v1";
+pub const DOMAIN_AST_PREAMBLE: &str = "pyrn.preamble.ast.v2";
 /// Domain prefix for per-test content-addressed cache keys.
-pub const DOMAIN_TEST_KEY: &str = "pyrn.test-key.v1";
+pub const DOMAIN_TEST_KEY: &str = "pyrn.test-key.v2";
 /// Domain prefix for per-file empty-collection content-addressed cache keys.
-pub const DOMAIN_COLLECTION_KEY: &str = "pyrn.collection-key.v1";
+pub const DOMAIN_COLLECTION_KEY: &str = "pyrn.collection-key.v2";
 /// Domain prefix for environment fingerprint.
 pub const DOMAIN_ENV_FP: &str = "pyrn.env-fp.v1";
 /// Domain prefix for project fingerprint.

@@ -1,7 +1,7 @@
 //! Multi-process ACID SQLite WAL Content-Addressed Test Result Cache (`feature = "cache"`).
 //!
 //! Design guarantees:
-//! - Keyed strictly by 64-hex domain-separated BLAKE3 `pyrn.test-key.v1` keys (zero absolute paths),
+//! - Keyed strictly by 64-hex domain-separated BLAKE3 `pyrn.test-key.v2` keys (zero absolute paths),
 //!   enabling verified cross-commit and cross-worktree cache hits across git worktrees and branches.
 //! - Segregated by `(SlotRole::{Agent, Verify}, project_fp, env_fingerprint)` so interactive
 //!   development runs never bleed into clean verification pools.

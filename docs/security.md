@@ -35,7 +35,7 @@ verification gates (`--role verify`) across both storage layout and database key
   `daemon.json`, timing history, and SQLite DB templates.
 - SQLite WAL cache rows use the composite primary key
   `(role, project_fp, env_fingerprint, cache_key)`, where `cache_key` is a domain-separated 64-hex
-  BLAKE3 closure digest (`pyrn.test-key.v1`).
+  BLAKE3 closure digest (`pyrn.test-key.v2`).
 - Cache lookups (`lookup_passing_hits`) strictly serve only `outcome == "passed"` non-tainted rows.
   Failed, errored, skipped, flaky, or tainted tests are never served as cache hits, and `agent`
   entries never satisfy `verify` queries.

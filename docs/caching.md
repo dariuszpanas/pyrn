@@ -1,18 +1,31 @@
 # Content-addressed caching
 
-`pyrn --cache` avoids re-executing unchanged passing tests using a multi-process SQLite WAL cache (`CasTestCache`) keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v1`). Cache keys contain **zero absolute paths**, so entries remain portable across commits, branches, and Git worktrees.
+`pyrn --cache` avoids re-executing unchanged passing tests using a multi-process SQLite WAL cache (`CasTestCache`) keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v2`). Cache keys contain **zero absolute paths**, so entries remain portable across commits, branches, and Git worktrees.
 
-## Cache key construction (`pyrn.test-key.v1`)
+## Canonical AST and cache encoding migration
+
+The v2 AST encoding includes f-string conversions, generic type parameters and bounds,
+annotation-target semantics, and all other supported executable AST fields. Node tags,
+list/string lengths and optional-value tags preserve nested structure. Source positions,
+comments and equivalent literal spelling remain excluded. The encoder explicitly accounts
+for every parser field and variant, so dependency schema changes require an audit.
+
+The `pyrn.test-key.v2` and `pyrn.collection-key.v2` domains invalidate v1 passing results and
+empty-collection certificates at **every tier**, including tiers that hash source bytes.
+The first run after upgrading rebuilds those cache entries. Existing SQLite files remain
+readable; old entries can be pruned normally and are never reused as v2 evidence.
+
+## Cache key construction (`pyrn.test-key.v2`)
 
 `DependencyGraph::compute_all_cache_keys` computes a 64-hex BLAKE3 digest for each static test node by hashing these domain-separated components in deterministic order:
 
 | Component | Domain / Format | What invalidates it |
 | --- | --- | --- |
-| 1. Key domain | `pyrn.test-key.v1\0` | Cache key schema version bump. |
+| 1. Key domain | `pyrn.test-key.v2\0` | Cache key schema version bump. |
 | 2. Environment fingerprint | `pyrn.env-fp.v1` (64-hex BLAKE3 of `platform_tag`, `python_version`, `django_settings_module`, and raw hashes of `uv.lock`, `pyproject.toml`, `.python-version`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, `.pyrn.toml`, `pyrn.toml`, `tests/conftest.py`) | OS/arch change, Python version change, `DJANGO_SETTINGS_MODULE` change, lockfile/config/root conftest change. |
 | 3. Confidence tier | `strict_impacted` \| `transitive_impacted` \| `full_verified` | Switching `--tier`. |
 | 4. Test base nodeid | Repo-relative POSIX nodeid (without `[param]` suffix) | Renaming/moving test file, class, or function. |
-| 5. Test AST hash | `pyrn.symbol.ast.v1` of the test `def`/`async def` | Editing the test body, signature, or decorators. |
+| 5. Test AST hash | `pyrn.symbol.ast.v2` of the test `def`/`async def` | Editing the test body, signature, or decorators. |
 | 6. Transitive closure digest | `pyrn.closure.v1\0` + mode (`raw` \| `sym` \| `ast`) + sorted `<dep_rel_path>=<digest>\n` | Editing any transitive Python module, `conftest.py`, fixture, Django schema/template, or static/dynamic asset in the test's closure. |
 | 7. Allowlisted env vars | `ALLOW:<KEY>=<VALUE>\n` for every env var matching `env_allowlist_prefixes` (default `DJANGO_*`, `RAY_*`) | Adding, removing, or changing any allowlisted environment variable. |
 | 8. Test-read env vars | `READ:<KEY>=SET:<VALUE>\n` or `READ:<KEY>=UNSET\n` for every key in `CacheSafety::EnvDependentCacheable` | Changing or unsetting an environment variable statically or dynamically read by the test. |
@@ -22,7 +35,7 @@
 Under `StrictImpacted` with `symbol_level_tia = true`, the transitive closure digest uses `SymbolFilter` identically to `compute_impact_with_symbols`:
 
 - `SymbolFilter::All` -> hashes full `parsed.ast_hash`.
-- `SymbolFilter::Named(names)` -> hashes `parsed.symbol_scoped_digest(names)` (`pyrn.sym-slice.v1`: `module_preamble_hash` + intra-file symbol closure of `names`). Fails closed to full `ast_hash` if any requested name is unknown or `parse_fallback` is set.
+- `SymbolFilter::Named(names)` -> hashes `parsed.symbol_scoped_digest(names)` (`pyrn.sym-slice.v2`: `module_preamble_hash` + intra-file symbol closure of `names`). Fails closed to full `ast_hash` if any requested name is unknown or `parse_fallback` is set.
 - `SymbolFilter::PreambleOnly` -> hashes `init:<ast_hash>` for `__init__.py` or `pre:<module_preamble_hash>` for other modules.
 
 The closure automatically upgrades to **raw file hashing** (`raw_hash`, mode `raw`) whenever:
@@ -49,7 +62,7 @@ A verified passing cold run at a stronger confidence tier (`full` > `transitive`
 
 ### Fail-closed empty-collection caching (`collection_empty_cache`)
 
-Under selector-filtered runs (for example `-m "not slow and not postgresql"`), pure-static test files that cleanly collect zero items are cached in `collection_empty_cache` (`pyrn.collection-key.v1`, hashed over the file's static collection/import closure and `collection_env_fp`) so repeat runs skip importing those modules while preserving exact `deselected` counts and `--fail-on-empty` exit-code parity. Empty-collection caching fails closed whenever a module or ancestor `conftest.py` has non-static import-time behavior, unallowlisted pytest startup or collection hooks are active (opt in verified repo hooks via `[runner].pure_collection_hooks`), dynamic non-conftest plugins are registered, `PYTHONHASHSEED` is non-numeric, or inherited/nested/explicit pytest config overrides are present. Warm `--daemon` runs never seed `collection_empty_cache`.
+Under selector-filtered runs (for example `-m "not slow and not postgresql"`), pure-static test files that cleanly collect zero items are cached in `collection_empty_cache` (`pyrn.collection-key.v2`, hashed over the file's static collection/import closure and `collection_env_fp`) so repeat runs skip importing those modules while preserving exact `deselected` counts and `--fail-on-empty` exit-code parity. Empty-collection caching fails closed whenever a module or ancestor `conftest.py` has non-static import-time behavior, unallowlisted pytest startup or collection hooks are active (opt in verified repo hooks via `[runner].pure_collection_hooks`), dynamic non-conftest plugins are registered, `PYTHONHASHSEED` is non-numeric, or inherited/nested/explicit pytest config overrides are present. Warm `--daemon` runs never seed `collection_empty_cache`.
 
 ## SQLite WAL storage and concurrency
 
