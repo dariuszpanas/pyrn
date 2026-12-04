@@ -1540,3 +1540,95 @@ async fn pr89_imported_and_pytest_plugins_fixture_scopes_guard_cold_sharding() {
         );
     }
 }
+
+#[test]
+fn pr89_repeated_imports_preserve_fixture_summaries_and_reassigned_collector_consts_fail_closed() {
+    let cfg = PyrnConfig::default();
+
+    // 1. Separate imports from the same module in `conftest.py` (`ordinary` first, then `lease`):
+    //    the second import MUST still see the memoized summary for `shared_fixtures.py` and detect
+    //    that `lease` is `scope="module"`.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/shared_fixtures.py"),
+            concat!(
+                "import pytest\n\n",
+                "def ordinary():\n",
+                "    return 1\n\n",
+                "@pytest.fixture(scope='module')\n",
+                "def lease():\n",
+                "    return {'calls': 0}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "from shared_fixtures import ordinary\n",
+                "from shared_fixtures import lease\n",
+            ),
+        )
+        .unwrap();
+        let body: String = (0..64)
+            .map(|i| format!("def test_step_{i:02}(lease):\n    assert lease is not None\n"))
+            .collect();
+        fs::write(root.join("tests/test_repeated_import.py"), body).unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let f = files
+            .iter()
+            .find(|f| f.rel_path == "tests/test_repeated_import.py")
+            .unwrap();
+        assert!(
+            f.has_module_fixture,
+            "second import `from shared_fixtures import lease` must retain scope='module'"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1);
+    }
+
+    // 2. Reassigning a collector constant from a literal (`EXT = '.json'`) to an unsupported
+    //    dynamic expression (`EXT = '.txt'.lower()`) MUST invalidate the stale `'.json'` binding
+    //    so `fixture.json` is NOT falsely accepted as a custom collector target.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "EXT = '.json'\n",
+                "EXT = '.txt'.lower()\n\n",
+                "def pytest_collect_file(parent, file_path):\n",
+                "    if file_path.suffix == EXT:\n",
+                "        return SpecFile.from_parent(parent, path=file_path)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("tests/fixture.json"), "{}\n").unwrap();
+        fs::write(root.join("tests/actual.txt"), "ok\n").unwrap();
+        fs::write(
+            root.join("tests/test_py.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec!["tests/test_py.py"],
+            "reassigned collector constant must fail closed instead of retaining stale '.json'"
+        );
+    }
+}
