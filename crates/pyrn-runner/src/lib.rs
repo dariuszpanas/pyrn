@@ -2357,11 +2357,249 @@ fn extra_args_have_maxfail(extra_pytest_args: &[String]) -> bool {
     extra_args_maxfail_limit(extra_pytest_args).is_some()
 }
 
-fn extra_args_have_deselect(extra_pytest_args: &[String]) -> bool {
-    extra_pytest_args
-        .iter()
-        .take_while(|a| a.as_str() != "--")
-        .any(|a| a == "--deselect" || a.starts_with("--deselect="))
+fn split_addopts_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\'
+                && q == '"'
+                && let Some(&next) = chars.peek()
+                && (next == '"' || next == '\\')
+            {
+                cur.push(chars.next().unwrap());
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn extract_explicit_config_from_tokens(tokens: &[String]) -> Option<PathBuf> {
+    let mut found: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--" {
+            break;
+        }
+        if tok == "-c" || tok == "--config-file" {
+            if let Some(next) = tokens.get(i + 1) {
+                found = Some(PathBuf::from(next));
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok
+            .strip_prefix("-c=")
+            .or_else(|| tok.strip_prefix("--config-file="))
+            .or_else(|| {
+                tok.strip_prefix("-c")
+                    .filter(|r| !r.is_empty() && !tok.starts_with("--"))
+            })
+        {
+            found = Some(PathBuf::from(rest));
+        }
+        i += 1;
+    }
+    found
+}
+
+fn extract_override_addopts_from_tokens(tokens: &[String]) -> Option<Vec<String>> {
+    let mut override_tokens: Option<Vec<String>> = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--" {
+            break;
+        }
+        let spec_opt = if tok == "-o" || tok == "--override-ini" {
+            i += 1;
+            tokens.get(i).map(String::as_str)
+        } else {
+            tok.strip_prefix("-o=")
+                .or_else(|| tok.strip_prefix("--override-ini="))
+                .or_else(|| {
+                    tok.strip_prefix("-o")
+                        .filter(|r| !r.is_empty() && !tok.starts_with("--"))
+                })
+        };
+        if let Some(spec) = spec_opt
+            && let Some((k, v)) = spec.split_once('=')
+            && k.trim().eq_ignore_ascii_case("addopts")
+        {
+            override_tokens = Some(split_addopts_tokens(v));
+        }
+        i += 1;
+    }
+    override_tokens
+}
+
+fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let is_toml = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if is_toml {
+        let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+            return Vec::new();
+        };
+        let mut tables = Vec::new();
+        if let Some(t) = value.get("pytest").and_then(toml::Value::as_table) {
+            tables.push(t);
+        }
+        if let Some(tp) = value
+            .get("tool")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("pytest"))
+            .and_then(toml::Value::as_table)
+        {
+            tables.push(tp);
+            if let Some(ini) = tp.get("ini_options").and_then(toml::Value::as_table) {
+                tables.push(ini);
+            }
+        }
+        for table in tables {
+            if let Some(val) = table.get("addopts") {
+                match val {
+                    toml::Value::String(s) => return split_addopts_tokens(s),
+                    toml::Value::Array(arr) => {
+                        let mut toks = Vec::new();
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                toks.extend(split_addopts_tokens(s));
+                            }
+                        }
+                        return toks;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return Vec::new();
+    }
+
+    let mut in_pytest_section = false;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            in_pytest_section = sec == "pytest" || sec == "tool:pytest";
+            i += 1;
+            continue;
+        }
+        if in_pytest_section
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && let Some(sep_idx) = line.find(['=', ':'])
+            && line[..sep_idx].trim().eq_ignore_ascii_case("addopts")
+        {
+            let mut combined = line[sep_idx + 1..].trim().to_owned();
+            i += 1;
+            while i < lines.len() {
+                let cont = lines[i];
+                if cont.trim().is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if cont.starts_with(' ') || cont.starts_with('\t') {
+                    let ct = cont.trim();
+                    if !ct.starts_with('#') && !ct.starts_with(';') {
+                        combined.push(' ');
+                        combined.push_str(ct);
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            return split_addopts_tokens(&combined);
+        }
+        i += 1;
+    }
+    Vec::new()
+}
+
+fn collect_effective_pytest_option_tokens(run_cfg: &RunConfig) -> Vec<String> {
+    let env_addopts = env_fp::env_get(&run_cfg.env_overrides, "PYTEST_ADDOPTS")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("PYTEST_ADDOPTS").ok());
+    let env_tokens = env_addopts
+        .as_deref()
+        .map(split_addopts_tokens)
+        .unwrap_or_default();
+
+    let effective_cfg_path = run_cfg
+        .config_file
+        .clone()
+        .or_else(|| extract_explicit_config_from_tokens(&run_cfg.extra_pytest_args))
+        .or_else(|| extract_explicit_config_from_tokens(&env_tokens))
+        .map(|p| {
+            if p.is_absolute() {
+                p
+            } else {
+                run_cfg.project_root.join(p)
+            }
+        })
+        .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&run_cfg.project_root));
+
+    let mut config_tokens = effective_cfg_path
+        .as_deref()
+        .map(extract_config_addopts_tokens)
+        .unwrap_or_default();
+    if let Some(ov) = extract_override_addopts_from_tokens(&env_tokens) {
+        config_tokens = ov;
+    }
+    if let Some(ov) = extract_override_addopts_from_tokens(&run_cfg.extra_pytest_args) {
+        config_tokens = ov;
+    }
+
+    let mut all = config_tokens;
+    all.extend(env_tokens);
+    all.extend(run_cfg.extra_pytest_args.iter().cloned());
+    all
+}
+
+fn tokens_have_selection_filter(tokens: &[String]) -> bool {
+    tokens.iter().take_while(|a| a.as_str() != "--").any(|tok| {
+        tok == "-k"
+            || tok == "-m"
+            || tok == "--deselect"
+            || tok == "--ignore"
+            || tok == "--ignore-glob"
+            || tok == "--lf"
+            || tok == "--last-failed"
+            || tok.starts_with("--deselect=")
+            || tok.starts_with("--ignore=")
+            || tok.starts_with("--ignore-glob=")
+            || (tok.starts_with("-k") && !tok.starts_with("--"))
+            || (tok.starts_with("-m") && !tok.starts_with("--"))
+    })
 }
 
 fn is_pytest_usage_error_message(msg: &str) -> bool {
@@ -2396,10 +2634,11 @@ fn normalize_report_exit_code_and_errors(
         });
     }
 
+    let effective_option_tokens = collect_effective_pytest_option_tokens(run_cfg);
     let effective_maxfail = run_cfg
         .maxfail
         .filter(|&n| n > 0)
-        .or_else(|| extra_args_maxfail_limit(&run_cfg.extra_pytest_args));
+        .or_else(|| extra_args_maxfail_limit(&effective_option_tokens));
     let total_failures = report
         .failed
         .saturating_add(report.errors)
@@ -2415,9 +2654,12 @@ fn normalize_report_exit_code_and_errors(
     let can_check_missing_explicit_nodeids = !tia_enabled
         && !run_cfg.last_failed
         && !execution_aborted
+        && report.deselected == 0
         && run_cfg.markers.is_none()
         && run_cfg.keyword.is_none()
-        && !extra_args_have_deselect(&run_cfg.extra_pytest_args)
+        && run_cfg.ignore.is_empty()
+        && run_cfg.ignore_globs.is_empty()
+        && !tokens_have_selection_filter(&effective_option_tokens)
         && report.collection_errors.is_empty()
         && !resolved_targets.explicit_nodeids_by_file.is_empty();
 
@@ -2463,19 +2705,21 @@ fn collect_executed_full_files(
     exclude_by_file: Option<&BTreeMap<String, Vec<String>>>,
     cached_base_nodeids: Option<&BTreeSet<String>>,
 ) -> BTreeSet<String> {
+    let effective_option_tokens = collect_effective_pytest_option_tokens(run_cfg);
     let total_failures = report.failed + report.errors + report.timed_out + report.crashed;
     let aborted = run_cfg
         .maxfail
         .is_some_and(|m| m > 0 && total_failures >= m)
-        || (total_failures > 0 && extra_args_have_maxfail(&run_cfg.extra_pytest_args))
+        || (total_failures > 0 && extra_args_have_maxfail(&effective_option_tokens))
         || report.crashed > 0
         || report.timed_out > 0;
     if aborted
         || run_cfg.collect_only
         || run_cfg.last_failed
+        || report.deselected > 0
         || run_cfg.markers.is_some()
         || run_cfg.keyword.is_some()
-        || extra_args_have_deselect(&run_cfg.extra_pytest_args)
+        || tokens_have_selection_filter(&effective_option_tokens)
         || !report.collection_errors.is_empty()
     {
         return BTreeSet::new();
@@ -3533,6 +3777,97 @@ mod cas_config_tests {
         assert_ne!(
             h1, h2,
             "symlinked config <proj>/linked.ini -> <ext>/custom.ini must resolve pythonpath against <proj>/lib"
+        );
+    }
+
+    #[test]
+    fn normalize_exit_code_respects_config_addopts_and_pytest_addopts_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path();
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(
+            proj.join("tests/test_ok.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        let resolved =
+            resolve_targets(proj, &["tests/test_ok.py::test_ok".to_owned()]).expect("resolve");
+
+        // 1. Config-level `pytest.ini` `addopts = -k other` suppresses false `ERROR: not found`.
+        fs::write(proj.join("pytest.ini"), "[pytest]\naddopts = -k other\n").unwrap();
+        let cfg_ini = RunConfig {
+            project_root: proj.to_path_buf(),
+            ..RunConfig::default()
+        };
+        let mut rep_ini = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "ok",
+            1,
+            0,
+        );
+        normalize_report_exit_code_and_errors(&mut rep_ini, &resolved, &cfg_ini, false);
+        assert_eq!(rep_ini.exit_code, 0);
+        assert!(rep_ini.collection_errors.is_empty());
+
+        // 2. `PYTEST_ADDOPTS=-k other` suppresses false `ERROR: not found` even without pytest.ini.
+        fs::remove_file(proj.join("pytest.ini")).unwrap();
+        let mut env_overrides = BTreeMap::new();
+        env_overrides.insert("PYTEST_ADDOPTS".to_owned(), "-k other".to_owned());
+        let cfg_env = RunConfig {
+            project_root: proj.to_path_buf(),
+            env_overrides,
+            ..RunConfig::default()
+        };
+        let mut rep_env = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "ok",
+            1,
+            0,
+        );
+        normalize_report_exit_code_and_errors(&mut rep_env, &resolved, &cfg_env, false);
+        assert_eq!(rep_env.exit_code, 0);
+        assert!(rep_env.collection_errors.is_empty());
+
+        // 3. Deselected count > 0 also suppresses false `ERROR: not found`.
+        let cfg_plain = RunConfig {
+            project_root: proj.to_path_buf(),
+            ..RunConfig::default()
+        };
+        let mut rep_desel = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "ok",
+            1,
+            0,
+        );
+        rep_desel.deselected = 1;
+        normalize_report_exit_code_and_errors(&mut rep_desel, &resolved, &cfg_plain, false);
+        assert_eq!(rep_desel.exit_code, 0);
+        assert!(rep_desel.collection_errors.is_empty());
+
+        // 4. Without any filter or deselection, an unmatched explicit selector still exits 4.
+        let mut rep_missing = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "ok",
+            1,
+            0,
+        );
+        normalize_report_exit_code_and_errors(&mut rep_missing, &resolved, &cfg_plain, false);
+        assert_eq!(rep_missing.exit_code, 4);
+        assert_eq!(
+            rep_missing.collection_errors,
+            vec!["ERROR: not found: tests/test_ok.py::test_ok".to_owned()]
         );
     }
 }
