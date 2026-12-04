@@ -179,6 +179,8 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--deselect <NODEID>` | — | — | empty | Deselect a specific pytest nodeid during collection (repeatable; forwarded to pytest workers). |
 | `--ignore <PATH>` | — | — | empty | Exclude a test file or directory from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore`). |
 | `--ignore-glob <PATTERN>` | — | — | empty | Exclude test paths matching a wildcard glob from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore_globs`). |
+| `--tia-exclude <PATH_OR_GLOB>` | — | — | empty | Exclude changed or deleted paths/globs from TIA impact triggering (repeatable; merged with `.pyrn.toml` `[tia].tia_exclude`). |
+| `--exempt-dynamic-import <MODULE_OR_PATH>` | — | — | empty | Exempt a module path, dotted module name, or glob from speculative `dynamic_import_suspect` fan-out (repeatable; merged with `.pyrn.toml` `[tia].exempt_dynamic_imports`). |
 | `--collect-only` | `--co` | — | `false` | Collect exact pytest nodeids inside workers (honoring `conftest.py`, `-m`, `-k`, and parametrization) without executing any test bodies. |
 | `--fail-on-empty` | — | — | `false` | Exit with pytest exit code `5` (or `--no-tests-exit-code`) when a non-TIA run collects 0 tests and serves 0 cache hits. Legitimate 0-impact `--tia` runs continue to exit `0`. |
 | `--no-tests-exit-code <CODE>` | — | — | unset (`5` with `--fail-on-empty`) | Custom exit code returned when a non-TIA run collects 0 tests and serves 0 cache hits (`0` disables). |
@@ -235,6 +237,8 @@ If neither `--base` nor `--changed` is provided, `pyrn plan` conservatively sele
 | `--trace-in <PATH>` | — | — | unset | Optional `DynamicTraceFile` JSON to merge runtime Python, asset, directory, and env edges. |
 | `--ignore <PATH>` | — | — | empty | Exclude a test file or directory from planning (repeatable; merged with `.pyrn.toml` `ignore`). |
 | `--ignore-glob <PATTERN>` | — | — | empty | Exclude test paths matching a wildcard glob from planning (repeatable; merged with `.pyrn.toml` `ignore_globs`). |
+| `--tia-exclude <PATH_OR_GLOB>` | — | — | empty | Exclude changed or deleted paths/globs from TIA impact triggering (repeatable; merged with `.pyrn.toml` `[tia].tia_exclude`). |
+| `--exempt-dynamic-import <MODULE_OR_PATH>` | — | — | empty | Exempt a module path, dotted module name, or glob from speculative `dynamic_import_suspect` fan-out (repeatable; merged with `.pyrn.toml` `[tia].exempt_dynamic_imports`). |
 | `--json` | — | — | `false` | Emit structured `pyrn.v1` JSON plan to `stdout`. |
 | `--metrics-kv` | — | — | `false` | Emit `<PREFIX> key=<i64> ...` line to `stdout` (when `--json` is not set). |
 | `--metrics-prefix <PREFIX>` | — | `PYRN_METRICS_PREFIX` | `PYRN_METRIC` | Prefix for `--metrics-kv`. |

@@ -923,18 +923,119 @@ impl RichOutput {
                 )]),
             ));
         }
+        if !imp.excluded_changed_files.is_empty() {
+            let excl_limit = if all_files {
+                imp.excluded_changed_files.len()
+            } else {
+                8
+            };
+            let mut excl_text = Text::new();
+            for (idx, p) in imp
+                .excluded_changed_files
+                .iter()
+                .take(excl_limit)
+                .enumerate()
+            {
+                if idx > 0 {
+                    excl_text.push("\n");
+                }
+                excl_text.push_styled(p.clone(), Style::new().dim());
+            }
+            if imp.excluded_changed_files.len() > excl_limit {
+                excl_text.push_styled(
+                    format!(
+                        "\n... (+{} more excluded; pass --all-files or --json)",
+                        imp.excluded_changed_files.len() - excl_limit
+                    ),
+                    Style::new().dim(),
+                );
+            }
+            rows.push(("Excluded", excl_text));
+        }
+        if !imp.dynamic_import_sources.is_empty() {
+            let dyn_limit = if all_files {
+                imp.dynamic_import_sources.len()
+            } else {
+                10
+            };
+            let mut dyn_text = Text::new();
+            for (idx, src) in imp
+                .dynamic_import_sources
+                .iter()
+                .take(dyn_limit)
+                .enumerate()
+            {
+                if idx > 0 {
+                    dyn_text.push("\n");
+                }
+                dyn_text.push_styled(
+                    src.module.clone(),
+                    Style::new().foreground(Color::Yellow).bold(),
+                );
+                let reasons = src.reasons.join(", ");
+                let test_word = if src.affected_test_count == 1 {
+                    "test file"
+                } else {
+                    "test files"
+                };
+                dyn_text.push_styled(
+                    format!(
+                        " ({reasons} · reaches {} {test_word})",
+                        src.affected_test_count
+                    ),
+                    Style::new().dim(),
+                );
+            }
+            if imp.dynamic_import_sources.len() > dyn_limit {
+                dyn_text.push_styled(
+                    format!(
+                        "\n... (+{} more; pass --all-files or --json)",
+                        imp.dynamic_import_sources.len() - dyn_limit
+                    ),
+                    Style::new().dim(),
+                );
+            }
+            let sample = imp.dynamic_import_sources[0].module.as_str();
+            dyn_text.push_styled(
+                format!(
+                    "\nhint: pass --exempt-dynamic-import {sample} or add it to [tia].exempt_dynamic_imports in .pyrn.toml"
+                ),
+                Style::new().dim(),
+            );
+            rows.push(("Dynamic imports", dyn_text));
+        }
         let limit = if all_files {
             plan.selected_files.len()
         } else {
             30
         };
         if !plan.selected_files.is_empty() {
+            let reasons_by_file: BTreeMap<&str, &[String]> = imp
+                .impacted
+                .iter()
+                .map(|i| (i.test_file.as_str(), i.reasons.as_slice()))
+                .collect();
             let mut file_text = Text::new();
             for (idx, f) in plan.selected_files.iter().take(limit).enumerate() {
                 if idx > 0 {
                     file_text.push("\n");
                 }
                 file_text.push(f.clone());
+                if let Some(reasons) = reasons_by_file.get(f.as_str())
+                    && !reasons.is_empty()
+                {
+                    let summary = if reasons.len() <= 2 {
+                        reasons.join(", ")
+                    } else {
+                        format!(
+                            "{}, {} (+{} more)",
+                            reasons[0],
+                            reasons[1],
+                            reasons.len() - 2
+                        )
+                    };
+                    file_text.push_styled(format!("  [{summary}]"), Style::new().dim());
+                }
             }
             if plan.selected_files.len() > limit {
                 file_text.push_styled(
@@ -1189,6 +1290,11 @@ impl RichOutput {
             (
                 "ignore_globs",
                 Text::from(format!("{:?}", cfg.ignore_globs)),
+            ),
+            ("tia_exclude", Text::from(format!("{:?}", cfg.tia_exclude))),
+            (
+                "exempt_dynamic",
+                Text::from(format!("{:?}", cfg.exempt_dynamic_imports)),
             ),
             (
                 "source_roots",

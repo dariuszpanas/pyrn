@@ -891,3 +891,247 @@ fn cli_interspersed_flags_quiet_durations_warnings_override_ini_and_live_stdout(
         .expect("-o filterwarnings");
     assert_eq!(warn_o.status.code(), Some(1), "{warn_o:?}");
 }
+
+#[test]
+fn cli_plan_surfaces_dynamic_import_modules_and_honors_tia_exclude_and_exempt_flags() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("deploy")).unwrap();
+
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("src/math_utils.py"),
+        "def add(a, b):\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/plugins.py"),
+        "import importlib\n\ndef load_plugin(name):\n    return importlib.import_module(name)\n",
+    )
+    .unwrap();
+    fs::write(root.join("deploy/custom.cfg"), "mode = prod\n").unwrap();
+    fs::write(
+        root.join("tests/test_math.py"),
+        "from src.math_utils import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_plugins.py"),
+        "from src.plugins import load_plugin\n\ndef test_plug():\n    assert callable(load_plugin)\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = root.to_str().unwrap();
+
+    // 1. Human `pyrn plan` names the offending dynamic-import module, trigger reason, affected
+    //    test count, actionable `--exempt-dynamic-import` hint, and per-file selection reasons!
+    let plan_txt = Command::new(bin)
+        .args([
+            "--plain",
+            "plan",
+            "--repo",
+            repo_s,
+            "--changed",
+            "src/math_utils.py",
+        ])
+        .output()
+        .expect("pyrn plan text");
+    assert_eq!(plan_txt.status.code(), Some(0), "{plan_txt:?}");
+    let out_txt = String::from_utf8_lossy(&plan_txt.stdout);
+    let collapsed = out_txt
+        .replace('|', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        collapsed.contains("Dynamic imports"),
+        "expected Dynamic imports row in plan output:\n{out_txt}"
+    );
+    assert!(
+        collapsed.contains("src/plugins.py") && collapsed.contains("import_module"),
+        "expected offending module and trigger reason in plan output:\n{out_txt}"
+    );
+    assert!(
+        collapsed.contains("--exempt-dynamic-import src/plugins.py"),
+        "expected actionable exemption hint in plan output:\n{out_txt}"
+    );
+    assert!(
+        collapsed.contains("dynamic_import_suspect:src/math_utils.py via src/plugins.py"),
+        "expected per-file selection reason naming importer:\n{out_txt}"
+    );
+
+    // 2. `--exempt-dynamic-import src/plugins.py` removes speculative fan-out in `pyrn plan --json`.
+    let plan_exempt = Command::new(bin)
+        .args([
+            "plan",
+            "--repo",
+            repo_s,
+            "--changed",
+            "src/math_utils.py",
+            "--exempt-dynamic-import",
+            "src/plugins.py",
+            "--json",
+        ])
+        .output()
+        .expect("pyrn plan exempt json");
+    assert_eq!(plan_exempt.status.code(), Some(0), "{plan_exempt:?}");
+    let parsed_exempt: serde_json::Value =
+        serde_json::from_slice(&plan_exempt.stdout).expect("parse exempt json");
+    assert_eq!(
+        parsed_exempt["selected_files"],
+        serde_json::json!(["tests/test_math.py"])
+    );
+    assert!(
+        parsed_exempt["impact"]
+            .get("dynamic_import_sources")
+            .is_none()
+            || parsed_exempt["impact"]["dynamic_import_sources"] == serde_json::json!([]),
+        "expected no dynamic_import_sources after exemption: {parsed_exempt}"
+    );
+
+    // 3. `--tia-exclude deploy/**` skips unmapped config changes without `FullVerified` fallback
+    //    and renders the `Excluded` row in human mode and `excluded_changed_files` in JSON!
+    let plan_excl = Command::new(bin)
+        .args([
+            "--plain",
+            "plan",
+            "--repo",
+            repo_s,
+            "--changed",
+            "deploy/custom.cfg",
+            "--tia-exclude",
+            "deploy/**",
+        ])
+        .output()
+        .expect("pyrn plan tia-exclude");
+    assert_eq!(plan_excl.status.code(), Some(0), "{plan_excl:?}");
+    let out_excl = String::from_utf8_lossy(&plan_excl.stdout);
+    assert!(
+        out_excl.contains("Excluded") && out_excl.contains("deploy/custom.cfg"),
+        "expected Excluded row naming deploy/custom.cfg:\n{out_excl}"
+    );
+    assert!(
+        out_excl.contains("0/2 files"),
+        "expected 0 selected files when only excluded path changed:\n{out_excl}"
+    );
+
+    // 4. `pyrn config init` + `pyrn config show` expose `tia_exclude` and `exempt_dynamic_imports`.
+    let init_out = Command::new(bin)
+        .args(["--plain", "config", "init", "--repo", repo_s])
+        .output()
+        .expect("pyrn config init");
+    assert_eq!(init_out.status.code(), Some(0), "{init_out:?}");
+    let cfg_toml = fs::read_to_string(root.join(".pyrn.toml")).expect("read .pyrn.toml");
+    assert!(cfg_toml.contains("tia_exclude = []"), "{cfg_toml}");
+    assert!(
+        cfg_toml.contains("exempt_dynamic_imports = []"),
+        "{cfg_toml}"
+    );
+
+    let show_out = Command::new(bin)
+        .args(["--plain", "config", "show", "--repo", repo_s])
+        .output()
+        .expect("pyrn config show");
+    assert_eq!(show_out.status.code(), Some(0), "{show_out:?}");
+    let show_txt = String::from_utf8_lossy(&show_out.stdout);
+    assert!(
+        show_txt.contains("tia_exclude") && show_txt.contains("exempt_dynamic"),
+        "expected tia_exclude & exempt_dynamic in config show:\n{show_txt}"
+    );
+
+    // 5. `pyrn run --tia` also honors `--exempt-dynamic-import` and `--tia-exclude` end-to-end!
+    if let Some(python) = find_test_python() {
+        let cache = tempfile::tempdir().expect("cache");
+        let run_exempt = Command::new(bin)
+            .args([
+                "run",
+                "--repo",
+                repo_s,
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "-w",
+                "1",
+                "--tia",
+                "--changed",
+                "src/math_utils.py",
+                "--exempt-dynamic-import",
+                "src/plugins.py",
+                "--json",
+            ])
+            .output()
+            .expect("pyrn run --tia --exempt-dynamic-import");
+        assert_eq!(run_exempt.status.code(), Some(0), "{run_exempt:?}");
+        let parsed_run: serde_json::Value =
+            serde_json::from_slice(&run_exempt.stdout).expect("parse run json");
+        assert_eq!(parsed_run["ok"], serde_json::json!(true));
+        assert_eq!(
+            parsed_run["impact"]["impacted_test_files"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            parsed_run["impact"]["impacted"][0]["test_file"],
+            serde_json::json!("tests/test_math.py")
+        );
+
+        // `pyrn run --tia --tia-exclude` must also skip excluded changed paths even when a
+        // zero-static test file (e.g. inherited unittest.TestCase with no local `def test_*`)
+        // references the excluded path!
+        fs::write(
+            root.join("src/cfg_base.py"),
+            "import unittest\nclass CfgBase(unittest.TestCase):\n    def test_cfg(self):\n        assert open('deploy/custom.cfg').read()\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_zero_static_cfg.py"),
+            "from src.cfg_base import CfgBase\nclass CfgSuite(CfgBase):\n    pass\n",
+        )
+        .unwrap();
+        let run_excl = Command::new(bin)
+            .args([
+                "run",
+                "--repo",
+                repo_s,
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "-w",
+                "1",
+                "--tia",
+                "--changed",
+                "deploy/custom.cfg",
+                "--tia-exclude",
+                "deploy/**",
+                "--json",
+            ])
+            .output()
+            .expect("pyrn run --tia --tia-exclude");
+        assert_eq!(run_excl.status.code(), Some(0), "{run_excl:?}");
+        let parsed_excl: serde_json::Value =
+            serde_json::from_slice(&run_excl.stdout).expect("parse excl run json");
+        assert_eq!(parsed_excl["ok"], serde_json::json!(true));
+        assert_eq!(
+            parsed_excl["impact"]["excluded_changed_files"],
+            serde_json::json!(["deploy/custom.cfg"])
+        );
+        assert_eq!(
+            parsed_excl["impact"]["impacted_test_files"],
+            serde_json::json!(0)
+        );
+        assert_eq!(
+            parsed_excl["receipt"]["tests_selected"],
+            serde_json::json!(0)
+        );
+        assert_eq!(parsed_excl["receipt"]["tests_total"], serde_json::json!(0));
+    }
+}

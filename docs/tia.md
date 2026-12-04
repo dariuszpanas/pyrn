@@ -184,13 +184,15 @@ Exception for linter-only edits: when a modification to `pyproject.toml` touches
 If a semantically changed file reaches zero tests through dependency edges, directory watchers, or migration rules:
 
 - It is treated as non-impacting only if:
-  - it matches a known unreferenced documentation/metadata file (`.md`, `.txt`, `.rst`, `.png`, `.jpg`, `.svg`, `license`, `.gitignore`, `.gitattributes`, `.gitmessage`, `.editorconfig`),
+  - it matches a configured `[tia].tia_exclude` path/glob (or CLI `--tia-exclude`), in which case it is recorded under `excluded_changed_files` and skipped before impact propagation,
+  - it is an unreferenced file matching `ignore` / `ignore_globs` or a known unreferenced documentation/metadata/Helm chart file (`.md`, `.txt`, `.rst`, `.png`, `.jpg`, `.svg`, `.pdf`, `LICENSE`, `CODEOWNERS`, `mkdocs.yml`, `.github/dependabot.yml`, `.gitignore`, Helm `Chart.yaml`/`values*.yaml`/`templates/*`, etc.),
   - it is a `ChangedSymbols::NonGlobalAssetOnly` linter-only config edit,
   - it is a known Python module whose reverse edges were all legitimately pruned by symbol-level TIA (`file_symbol_pruned > 0`),
   - it is a `TYPE_CHECKING`-only module with zero runtime dependents and no test-reachable unresolved dynamic importers, or
-  - it is an unreferenced **deleted test file** (when all remaining Python files parse cleanly, `python_files` is not a catch-all, and no test-reachable unresolved dynamic importers exist—so deleting an unused test or renaming via `git mv` does not trigger a full fallback or wipe CAS).
-- Deleted non-test Python source modules remain fail-closed under `unknown_path_policy = "full"` (and retain wildcard `*`, Django synthetic, and unresolved dynamic importer dependents).
-- Otherwise, under `unknown_path_policy = "full"` (the default), `pyrn` fails closed and escalates to `full_verified`. Under `unknown_path_policy = "mapped_only"`, unmapped paths do not trigger full fallback (while still selecting test-reachable unresolved dynamic importers for affected Python files).
+  - it is an unreferenced **deleted test file** (when all remaining Python files parse cleanly, `python_files` is not a catch-all, and no unexempted test-reachable unresolved dynamic importers exist—so deleting an unused test or renaming via `git mv` does not trigger a full fallback or wipe CAS).
+- When an unresolved dynamic importer (such as `importlib.import_module(var)`) triggers `dynamic_import_suspect` fan-out, `pyrn plan` names each offending module, its trigger reason(s), and its affected test count under `Dynamic imports` (and in JSON `impact.dynamic_import_sources`) so you can inspect or selectively exempt it via `--exempt-dynamic-import <module>` or `[tia].exempt_dynamic_imports`.
+- Deleted non-test Python source modules remain fail-closed under `unknown_path_policy = "full"` (and retain wildcard `*`, Django synthetic, and unexempted unresolved dynamic importer dependents).
+- Otherwise, under `unknown_path_policy = "full"` (the default), `pyrn` fails closed and escalates to `full_verified`. Under `unknown_path_policy = "mapped_only"`, unmapped paths do not trigger full fallback (while still selecting test-reachable unexempted unresolved dynamic importers for affected Python files).
 
 ## Soundness limits and caveats
 
