@@ -3688,7 +3688,12 @@ fn is_candidate_custom_collector_file(path: &Path, rel: &str) -> bool {
 
 #[derive(Clone, Debug)]
 struct ConftestFixtureDef {
+    /// Exposed pytest fixture name (from `name=...` when specified, otherwise the function name).
     name: String,
+    /// Python module attribute / binding name (`def <binding_name>` or import alias).
+    binding_name: String,
+    /// Whether the `@pytest.fixture(name=...)` decorator explicitly fixed the pytest fixture name.
+    has_explicit_name: bool,
     is_module_scope: bool,
     is_package_scope: bool,
     is_class_scope: bool,
@@ -3964,8 +3969,12 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                     let is_module_scope = matches!(scope.as_deref(), Some("module"));
                     let is_package_scope = matches!(scope.as_deref(), Some("package"));
                     let is_class_scope = matches!(scope.as_deref(), Some("class"));
+                    let has_explicit_name = name_override.is_some();
+                    let exposed_name = name_override.unwrap_or_else(|| fn_name.clone());
                     defs.push(ConftestFixtureDef {
-                        name: name_override.unwrap_or(fn_name),
+                        name: exposed_name,
+                        binding_name: fn_name,
+                        has_explicit_name,
                         is_module_scope,
                         is_package_scope,
                         is_class_scope,
@@ -4295,12 +4304,11 @@ fn parse_pytest_plugins_stmt(stmt: &str) -> Option<Vec<String>> {
     parse_string_sequence_literal(rhs)
 }
 
-fn collect_transitive_fixture_deps(
-    root_name: &str,
+fn collect_transitive_fixture_deps_for_def(
+    root: &ConftestFixtureDef,
     sub_defs: &[ConftestFixtureDef],
 ) -> Vec<ConftestFixtureDef> {
-    let mut needed: BTreeSet<String> = BTreeSet::new();
-    needed.insert(root_name.to_owned());
+    let mut needed: BTreeSet<String> = root.params.iter().cloned().collect();
     loop {
         let mut changed = false;
         for d in sub_defs {
@@ -4319,8 +4327,38 @@ fn collect_transitive_fixture_deps(
     sub_defs
         .iter()
         .filter(|d| needed.contains(&d.name))
-        .cloned()
+        .map(|d| {
+            let mut dep = d.clone();
+            // Transitive dependencies pulled only to propagate scope should not falsely activate
+            // `autouse` unless they were themselves imported directly.
+            dep.autouse = false;
+            dep
+        })
         .collect()
+}
+
+fn import_named_fixture_binding(
+    orig: &str,
+    alias: &str,
+    sub: &ConftestFixtureSummary,
+    out_defs: &mut Vec<ConftestFixtureDef>,
+) -> bool {
+    let matching: Vec<&ConftestFixtureDef> =
+        sub.defs.iter().filter(|d| d.binding_name == orig).collect();
+    if matching.is_empty() {
+        return false;
+    }
+    for def in matching {
+        let mut imported = def.clone();
+        imported.binding_name = alias.to_owned();
+        if !imported.has_explicit_name {
+            imported.name = alias.to_owned();
+        }
+        let deps = collect_transitive_fixture_deps_for_def(def, &sub.defs);
+        out_defs.push(imported);
+        out_defs.extend(deps);
+    }
+    true
 }
 
 fn parse_module_fixtures_recursive(
@@ -4424,23 +4462,11 @@ fn parse_module_fixtures_recursive(
                     }
                     ParsedFromImportItems::Named(pairs) => {
                         for (orig, alias) in pairs {
-                            let matching: Vec<ConftestFixtureDef> = sub
-                                .defs
-                                .iter()
-                                .filter(|d| d.name == orig)
-                                .cloned()
-                                .collect();
-                            if !matching.is_empty() {
-                                let deps = collect_transitive_fixture_deps(&orig, &sub.defs);
-                                for dep in deps {
-                                    if dep.name == orig && alias != orig {
-                                        let mut aliased = dep.clone();
-                                        aliased.name = alias.clone();
-                                        summary.defs.push(aliased);
-                                    }
-                                    summary.defs.push(dep);
-                                }
-                            } else if sub.unresolved_imported_names.contains(&orig)
+                            if import_named_fixture_binding(&orig, &alias, &sub, &mut summary.defs)
+                            {
+                                continue;
+                            }
+                            if sub.unresolved_imported_names.contains(&orig)
                                 || sub.has_unresolved_wildcard_or_plugin
                                 || sub.dynamic_module_scope
                                 || sub.dynamic_package_scope
@@ -4595,7 +4621,9 @@ fn resolve_test_file_direct_fixture_imports(
     requested: &BTreeSet<String>,
 ) -> (bool, bool, bool) {
     // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture)`.
-    if !content.contains("pytest_plugins") && (requested.is_empty() || !content.contains("from ")) {
+    // Always inspect `from ... import ...` even when `requested` is empty so imported
+    // `autouse=True` fixtures and renamed `@pytest.fixture(name=...)` bindings are detected.
+    if !content.contains("pytest_plugins") && !content.contains("from ") {
         return (false, false, false);
     }
 
@@ -4639,15 +4667,6 @@ fn resolve_test_file_direct_fixture_imports(
             continue;
         }
         if let Some((dots, mod_name, items)) = parse_from_import_stmt(&stmt) {
-            let relevant = match &items {
-                ParsedFromImportItems::Wildcard => !requested.is_empty(),
-                ParsedFromImportItems::Named(pairs) => {
-                    pairs.iter().any(|(_, alias)| requested.contains(alias))
-                }
-            };
-            if !relevant {
-                continue;
-            }
             if dots == 0 {
                 let top_pkg = mod_name.split('.').next().unwrap_or("");
                 if is_known_non_fixture_module_root(top_pkg) {
@@ -4679,24 +4698,16 @@ fn resolve_test_file_direct_fixture_imports(
                     }
                     ParsedFromImportItems::Named(pairs) => {
                         for (orig, alias) in pairs {
-                            if !requested.contains(&alias) {
+                            if import_named_fixture_binding(&orig, &alias, &sub, &mut summary.defs)
+                            {
                                 continue;
                             }
-                            if sub.defs.iter().any(|d| d.name == orig) {
-                                let deps = collect_transitive_fixture_deps(&orig, &sub.defs);
-                                for dep in deps {
-                                    if dep.name == orig && alias != orig {
-                                        let mut aliased = dep.clone();
-                                        aliased.name = alias.clone();
-                                        summary.defs.push(aliased);
-                                    }
-                                    summary.defs.push(dep);
-                                }
-                            } else if sub.unresolved_imported_names.contains(&orig)
-                                || sub.has_unresolved_wildcard_or_plugin
-                                || sub.dynamic_module_scope
-                                || sub.dynamic_package_scope
-                                || sub.dynamic_class_scope
+                            if requested.contains(&alias)
+                                && (sub.unresolved_imported_names.contains(&orig)
+                                    || sub.has_unresolved_wildcard_or_plugin
+                                    || sub.dynamic_module_scope
+                                    || sub.dynamic_package_scope
+                                    || sub.dynamic_class_scope)
                             {
                                 summary.unresolved_imported_names.insert(alias);
                             }
@@ -4706,7 +4717,9 @@ fn resolve_test_file_direct_fixture_imports(
             } else {
                 match items {
                     ParsedFromImportItems::Wildcard => {
-                        summary.has_unresolved_wildcard_or_plugin = true;
+                        if !requested.is_empty() {
+                            summary.has_unresolved_wildcard_or_plugin = true;
+                        }
                     }
                     ParsedFromImportItems::Named(pairs) => {
                         for (_, alias) in pairs {
