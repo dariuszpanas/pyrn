@@ -2320,6 +2320,7 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     fs::create_dir_all(root.join("tests/benign")).unwrap();
     fs::create_dir_all(root.join("tests/inline_dyn")).unwrap();
     fs::create_dir_all(root.join("tests/inline_exec")).unwrap();
+    fs::create_dir_all(root.join("tests/helper_delegation")).unwrap();
 
     let sync_32: String = (0..32)
         .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
@@ -2349,6 +2350,18 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     .unwrap();
     fs::write(root.join("tests/inline_exec/test_pinned.py"), &sync_32).unwrap();
 
+    // pytest_configure delegating to an uninspected helper function MUST fail closed and pin!
+    fs::write(
+        root.join("tests/helper_delegation/conftest.py"),
+        "from ext_setup import install_extra\n\ndef pytest_configure(config):\n    install_extra(config)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/helper_delegation/test_pinned.py"),
+        &sync_32,
+    )
+    .unwrap();
+
     let cfg = PyrnConfig::default();
     let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
     let find = |rel: &str| {
@@ -2369,5 +2382,9 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     assert!(
         find("tests/inline_exec/test_pinned.py").has_module_fixture,
         "single-line pytest_configure mutating globals() must pin sharding"
+    );
+    assert!(
+        find("tests/helper_delegation/test_pinned.py").has_module_fixture,
+        "pytest_configure calling an uninspected helper must fail closed and pin sharding"
     );
 }
