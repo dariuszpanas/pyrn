@@ -2196,6 +2196,1344 @@ fn conftest_defines_custom_collector(conftest_path: &Path) -> bool {
     false
 }
 
+#[derive(Clone, Debug)]
+struct CustomCollectorHook {
+    path_param: String,
+    str_consts: HashMap<String, String>,
+    seq_consts: HashMap<String, Vec<String>>,
+    bool_helpers: HashMap<String, (String, String)>,
+    body: Vec<CollectorStmt>,
+}
+
+#[derive(Clone, Debug)]
+enum CollectorStmt {
+    If {
+        cond: String,
+        then_body: Vec<CollectorStmt>,
+        elifs: Vec<(String, Vec<CollectorStmt>)>,
+        else_body: Vec<CollectorStmt>,
+    },
+    Assign {
+        name: String,
+        expr: String,
+    },
+    Return(String),
+    Pass,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+enum EvalVal {
+    PathObj,
+    Str(String),
+    StrSeq(Vec<String>),
+    NonNoneCollector,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockOutcome {
+    ReturnsCollector,
+    ReturnsNone,
+    FallsThrough,
+    Unknown,
+}
+
+struct CandidatePath {
+    name: String,
+    stem: String,
+    suffix: String,
+    suffixes: Vec<String>,
+    posix_path: String,
+    parent_name: String,
+}
+
+impl CandidatePath {
+    fn from_path(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?.to_owned();
+        let suffix = py_path_suffix(&name).to_owned();
+        let stem = name[..name.len() - suffix.len()].to_owned();
+        let suffixes = py_path_suffixes(&name);
+        let posix_path = path.to_string_lossy().replace('\\', "/");
+        let parent_name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_owned();
+        Some(Self {
+            name,
+            stem,
+            suffix,
+            suffixes,
+            posix_path,
+            parent_name,
+        })
+    }
+}
+
+fn py_path_suffix(name: &str) -> &str {
+    let stripped = name.trim_start_matches('.');
+    match stripped.rfind('.') {
+        Some(i) if i > 0 && i + 1 < stripped.len() => &stripped[i..],
+        _ => "",
+    }
+}
+
+fn py_path_suffixes(name: &str) -> Vec<String> {
+    if name.ends_with('.') {
+        return Vec::new();
+    }
+    let stripped = name.trim_start_matches('.');
+    if stripped.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = stripped.split('.');
+    let _first = parts.next();
+    parts.map(|p| format!(".{p}")).collect()
+}
+
+fn py_fnmatch(text: &str, pattern: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let plen = pat.len();
+    let tlen = txt.len();
+    let cols = tlen + 1;
+    let mut memo = vec![0u8; (plen + 1) * cols];
+
+    fn rec(pat: &[char], txt: &[char], pi: usize, ti: usize, cols: usize, memo: &mut [u8]) -> bool {
+        let key = pi * cols + ti;
+        if memo[key] != 0 {
+            return memo[key] == 2;
+        }
+        let res = if pi == pat.len() {
+            ti == txt.len()
+        } else if pat[pi] == '*' {
+            rec(pat, txt, pi + 1, ti, cols, memo)
+                || (ti < txt.len() && rec(pat, txt, pi, ti + 1, cols, memo))
+        } else if pat[pi] == '?' {
+            ti < txt.len() && rec(pat, txt, pi + 1, ti + 1, cols, memo)
+        } else if pat[pi] == '[' {
+            if ti < txt.len()
+                && let Some((next_pi, ok)) = match_char_class(pat, pi, txt[ti])
+            {
+                ok && rec(pat, txt, next_pi, ti + 1, cols, memo)
+            } else if match_char_class(pat, pi, 'a').is_some() {
+                false
+            } else {
+                ti < txt.len() && txt[ti] == '[' && rec(pat, txt, pi + 1, ti + 1, cols, memo)
+            }
+        } else {
+            ti < txt.len() && txt[ti] == pat[pi] && rec(pat, txt, pi + 1, ti + 1, cols, memo)
+        };
+        memo[key] = if res { 2 } else { 1 };
+        res
+    }
+
+    rec(&pat, &txt, 0, 0, cols, &mut memo)
+}
+
+fn py_path_match(posix_path: &str, file_name: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    let norm_pat = pat.replace('\\', "/");
+    if !norm_pat.contains('/') {
+        return py_fnmatch(file_name, &norm_pat);
+    }
+    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = posix_path.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() || path_segs.len() < pat_segs.len() {
+        return false;
+    }
+    let tail = &path_segs[path_segs.len() - pat_segs.len()..];
+    pat_segs
+        .iter()
+        .zip(tail.iter())
+        .all(|(p, seg)| py_fnmatch(seg, p))
+}
+
+fn strip_python_string_literal(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let (is_raw, body) = if let Some(rest) = s
+        .strip_prefix("r\"")
+        .or_else(|| s.strip_prefix("R\""))
+        .or_else(|| s.strip_prefix("r'"))
+        .or_else(|| s.strip_prefix("R'"))
+    {
+        let q = &s[1..2];
+        (true, format!("{q}{rest}"))
+    } else {
+        (false, s.to_owned())
+    };
+    let bytes = body.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let q = bytes[0];
+    if (q != b'"' && q != b'\'') || *bytes.last()? != q {
+        return None;
+    }
+    // Reject concatenated/triple strings for literal extraction.
+    if bytes.len() >= 6 && bytes[1] == q && bytes[2] == q {
+        return None;
+    }
+    let inner = &body[1..body.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if !is_raw && ch == '\\' {
+            let next = chars.next()?;
+            match next {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '\'' => out.push('\''),
+                '"' => out.push('"'),
+                other => out.push(other),
+            }
+        } else if ch as u32 == u32::from(q) {
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn parse_string_sequence_literal(raw: &str) -> Option<Vec<String>> {
+    let s = raw.trim();
+    let (inner, require_comma_for_single) =
+        if let Some(r) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+            (r, true)
+        } else if let Some(r) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            (r, false)
+        } else {
+            let r = s.strip_prefix('{').and_then(|x| x.strip_suffix('}'))?;
+            (r, false)
+        };
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    let has_comma = split_top_level_args(trimmed).len() > 1 || trimmed.ends_with(',');
+    if require_comma_for_single && !has_comma {
+        return None;
+    }
+    let parts = split_top_level_args(trimmed);
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        out.push(strip_python_string_literal(&part)?);
+    }
+    Some(out)
+}
+
+fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_indent: Option<usize> = None;
+    let mut bracket_depth = 0usize;
+    let mut triple_quote: Option<&'static str> = None;
+
+    for raw_line in content.lines() {
+        if let Some(tq) = triple_quote {
+            if let Some(pos) = raw_line.find(tq) {
+                let after = &raw_line[pos + 3..];
+                triple_quote = None;
+                if !after.trim().is_empty() {
+                    cur.push(' ');
+                    cur.push_str(after.trim());
+                }
+            }
+            if triple_quote.is_none() && bracket_depth == 0 && !cur.trim().is_empty() {
+                out.push((cur_indent.unwrap_or(0), cur.trim().to_owned()));
+                cur.clear();
+                cur_indent = None;
+            }
+            continue;
+        }
+
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+
+        let indent = raw_line[..raw_line.len() - trimmed_start.len()]
+            .chars()
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum::<usize>();
+
+        // Strip trailing comment and track brackets/triple quotes on this physical line.
+        let mut piece = String::new();
+        let bytes = trimmed_start.as_bytes();
+        let mut i = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut escape = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                piece.push(b as char);
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 2 < bytes.len()
+                && (b == b'"' || b == b'\'')
+                && bytes[i + 1] == b
+                && bytes[i + 2] == b
+            {
+                let tq = if b == b'"' { "\"\"\"" } else { "'''" };
+                if let Some(rel_end) = trimmed_start[i + 3..].find(tq) {
+                    let end = i + 3 + rel_end + 3;
+                    piece.push_str(&trimmed_start[i..end]);
+                    i = end;
+                    continue;
+                }
+                triple_quote = Some(tq);
+                piece.push_str(&trimmed_start[i..]);
+                break;
+            }
+            match b {
+                b'#' => break,
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    piece.push(b as char);
+                }
+                b'(' | b'[' | b'{' => {
+                    bracket_depth += 1;
+                    piece.push(b as char);
+                }
+                b')' | b']' | b'}' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    piece.push(b as char);
+                }
+                _ => {
+                    let ch = trimmed_start[i..].chars().next().unwrap_or(' ');
+                    piece.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        let trimmed_piece = piece.trim_end();
+        if trimmed_piece.is_empty() {
+            continue;
+        }
+        let line_cont = trimmed_piece.ends_with('\\');
+        let clean_piece = if line_cont {
+            trimmed_piece.trim_end_matches('\\').trim_end()
+        } else {
+            trimmed_piece
+        };
+
+        if cur_indent.is_none() {
+            cur_indent = Some(indent);
+        } else if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(clean_piece);
+
+        if triple_quote.is_none() && bracket_depth == 0 && !line_cont {
+            let final_stmt = cur.trim();
+            if !final_stmt.is_empty() {
+                out.push((cur_indent.unwrap_or(0), final_stmt.to_owned()));
+            }
+            cur.clear();
+            cur_indent = None;
+        }
+    }
+
+    if !cur.trim().is_empty() {
+        out.push((cur_indent.unwrap_or(0), cur.trim().to_owned()));
+    }
+    out
+}
+
+fn find_top_level_colon(stmt: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (idx, ch) in stmt.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_top_level_assign(stmt: &str) -> Option<(&str, &str)> {
+    let bytes = stmt.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => {
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(i + 1).copied();
+                let is_non_assign = matches!(
+                    prev,
+                    Some(
+                        b'=' | b'!'
+                            | b'<'
+                            | b'>'
+                            | b':'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                    )
+                ) || next == Some(b'=');
+                if !is_non_assign {
+                    let lhs = stmt[..i].trim();
+                    let rhs = stmt[i + 1..].trim();
+                    // Allow optional type annotation `name: str = expr`.
+                    let lhs_name = lhs.split(':').next().unwrap_or("").trim();
+                    if !lhs_name.is_empty() && lhs_name.chars().all(is_py_ident_char) {
+                        return Some((lhs_name, rhs));
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_inline_simple_stmt(stmt: &str) -> CollectorStmt {
+    let s = stmt.trim();
+    if s.is_empty() || s == "pass" || s == "..." || strip_python_string_literal(s).is_some() {
+        return CollectorStmt::Pass;
+    }
+    if s == "return" {
+        return CollectorStmt::Return(String::new());
+    }
+    if let Some(rest) = s.strip_prefix("return ") {
+        return CollectorStmt::Return(rest.trim().to_owned());
+    }
+    if let Some((name, expr)) = find_top_level_assign(s) {
+        return CollectorStmt::Assign {
+            name: name.to_owned(),
+            expr: expr.to_owned(),
+        };
+    }
+    CollectorStmt::Unknown
+}
+
+fn skip_indented_block(lines: &[(usize, String)], idx: &mut usize, parent_indent: usize) {
+    while *idx < lines.len() && lines[*idx].0 > parent_indent {
+        *idx += 1;
+    }
+}
+
+fn parse_collector_block(
+    lines: &[(usize, String)],
+    idx: &mut usize,
+    min_indent: usize,
+) -> Vec<CollectorStmt> {
+    let mut out = Vec::new();
+    while *idx < lines.len() {
+        let (indent, ref stmt) = lines[*idx];
+        if indent < min_indent {
+            break;
+        }
+        let s = stmt.trim();
+        if s == "pass"
+            || s == "..."
+            || s.starts_with("\"\"\"")
+            || s.starts_with("'''")
+            || strip_python_string_literal(s).is_some()
+        {
+            out.push(CollectorStmt::Pass);
+            *idx += 1;
+            continue;
+        }
+        if s == "return" {
+            out.push(CollectorStmt::Return(String::new()));
+            *idx += 1;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("return ") {
+            out.push(CollectorStmt::Return(rest.trim().to_owned()));
+            *idx += 1;
+            continue;
+        }
+        if let Some(after_if) = s.strip_prefix("if ")
+            && let Some(colon_pos) = find_top_level_colon(after_if)
+        {
+            let cond = after_if[..colon_pos].trim().to_owned();
+            let inline_tail = after_if[colon_pos + 1..].trim();
+            *idx += 1;
+            let then_body = if !inline_tail.is_empty() {
+                vec![parse_inline_simple_stmt(inline_tail)]
+            } else if *idx < lines.len() && lines[*idx].0 > indent {
+                let child_indent = lines[*idx].0;
+                parse_collector_block(lines, idx, child_indent)
+            } else {
+                Vec::new()
+            };
+
+            let mut elifs = Vec::new();
+            let mut else_body = Vec::new();
+            while *idx < lines.len() && lines[*idx].0 == indent {
+                let next_s = lines[*idx].1.trim();
+                if let Some(after_elif) = next_s.strip_prefix("elif ")
+                    && let Some(ecolon) = find_top_level_colon(after_elif)
+                {
+                    let econd = after_elif[..ecolon].trim().to_owned();
+                    let etail = after_elif[ecolon + 1..].trim();
+                    *idx += 1;
+                    let ebody = if !etail.is_empty() {
+                        vec![parse_inline_simple_stmt(etail)]
+                    } else if *idx < lines.len() && lines[*idx].0 > indent {
+                        let child_indent = lines[*idx].0;
+                        parse_collector_block(lines, idx, child_indent)
+                    } else {
+                        Vec::new()
+                    };
+                    elifs.push((econd, ebody));
+                } else if let Some(after_else) = next_s.strip_prefix("else")
+                    && after_else.trim_start().starts_with(':')
+                {
+                    let etail = after_else
+                        .trim_start()
+                        .strip_prefix(':')
+                        .unwrap_or("")
+                        .trim();
+                    *idx += 1;
+                    else_body = if !etail.is_empty() {
+                        vec![parse_inline_simple_stmt(etail)]
+                    } else if *idx < lines.len() && lines[*idx].0 > indent {
+                        let child_indent = lines[*idx].0;
+                        parse_collector_block(lines, idx, child_indent)
+                    } else {
+                        Vec::new()
+                    };
+                    break;
+                } else {
+                    break;
+                }
+            }
+
+            out.push(CollectorStmt::If {
+                cond,
+                then_body,
+                elifs,
+                else_body,
+            });
+            continue;
+        }
+        if let Some((name, expr)) = find_top_level_assign(s) {
+            out.push(CollectorStmt::Assign {
+                name: name.to_owned(),
+                expr: expr.to_owned(),
+            });
+            *idx += 1;
+            continue;
+        }
+        // Any other compound/imperative statement fails closed.
+        *idx += 1;
+        skip_indented_block(lines, idx, indent);
+        out.push(CollectorStmt::Unknown);
+    }
+    out
+}
+
+fn parse_custom_collector_hook(conftest_path: &Path) -> Option<CustomCollectorHook> {
+    let content = read_text_lossy(conftest_path)?;
+    if !content.contains("pytest_collect_file") {
+        return None;
+    }
+    let lines = split_python_logical_lines(&content);
+    let mut str_consts = HashMap::new();
+    let mut seq_consts = HashMap::new();
+    let mut bool_helpers = HashMap::new();
+
+    // First pass: capture top-level constants and 1-arg pure boolean helper functions.
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (indent, ref stmt) = lines[i];
+        if indent == 0 {
+            if let Some((name, rhs)) = find_top_level_assign(stmt) {
+                if let Some(s) = strip_python_string_literal(rhs) {
+                    str_consts.insert(name.to_owned(), s);
+                } else if let Some(seq) = parse_string_sequence_literal(rhs) {
+                    seq_consts.insert(name.to_owned(), seq);
+                }
+            } else if stmt.starts_with("def ")
+                && !stmt.starts_with("def pytest_collect_file")
+                && let Some((fn_name, params)) = parse_def_name_and_params(stmt)
+                && params.len() == 1
+                && let Some(colon_pos) = find_top_level_colon(stmt)
+            {
+                let inline_tail = stmt[colon_pos + 1..].trim();
+                let mut ret_expr = None;
+                if let Some(r) = inline_tail.strip_prefix("return ") {
+                    ret_expr = Some(r.trim().to_owned());
+                } else if i + 1 < lines.len() && lines[i + 1].0 > 0 {
+                    let body_indent = lines[i + 1].0;
+                    let mut j = i + 1;
+                    let mut body_stmts = Vec::new();
+                    while j < lines.len() && lines[j].0 >= body_indent {
+                        let s = lines[j].1.trim();
+                        if !s.starts_with("\"\"\"")
+                            && !s.starts_with("'''")
+                            && strip_python_string_literal(s).is_none()
+                        {
+                            body_stmts.push(s);
+                        }
+                        j += 1;
+                    }
+                    if body_stmts.len() == 1
+                        && let Some(r) = body_stmts[0].strip_prefix("return ")
+                    {
+                        ret_expr = Some(r.trim().to_owned());
+                    }
+                }
+                if let Some(expr) = ret_expr {
+                    bool_helpers.insert(fn_name, (params[0].clone(), expr));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Second pass: locate top-level `def pytest_collect_file(...)`.
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let (indent, ref stmt) = lines[idx];
+        if indent == 0
+            && stmt.starts_with("def pytest_collect_file")
+            && let Some((fn_name, params)) = parse_def_name_and_params(stmt)
+            && fn_name == "pytest_collect_file"
+            && let Some(colon_pos) = find_top_level_colon(stmt)
+        {
+            let path_param = params
+                .iter()
+                .find(|p| p.as_str() == "file_path")
+                .or_else(|| params.iter().find(|p| p.as_str() == "path"))
+                .or_else(|| {
+                    params
+                        .iter()
+                        .find(|p| !matches!(p.as_str(), "self" | "parent" | "session" | "config"))
+                })?
+                .clone();
+
+            let inline_tail = stmt[colon_pos + 1..].trim();
+            idx += 1;
+            let body = if !inline_tail.is_empty() {
+                vec![parse_inline_simple_stmt(inline_tail)]
+            } else if idx < lines.len() && lines[idx].0 > 0 {
+                let body_indent = lines[idx].0;
+                parse_collector_block(&lines, &mut idx, body_indent)
+            } else {
+                Vec::new()
+            };
+
+            return Some(CustomCollectorHook {
+                path_param,
+                str_consts,
+                seq_consts,
+                bool_helpers,
+                body,
+            });
+        }
+        idx += 1;
+    }
+
+    None
+}
+
+fn strip_balanced_outer_parens(expr: &str) -> &str {
+    let mut cur = expr.trim();
+    loop {
+        if !(cur.starts_with('(') && cur.ends_with(')')) {
+            return cur;
+        }
+        let inner = &cur[1..cur.len() - 1];
+        let mut depth = 0usize;
+        let mut quote: Option<char> = None;
+        let mut escape = false;
+        let mut wraps_entire = true;
+        let mut has_top_level_comma = false;
+        for ch in inner.chars() {
+            if let Some(q) = quote {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    if depth == 0 {
+                        wraps_entire = false;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ',' if depth == 0 => has_top_level_comma = true,
+                _ => {}
+            }
+        }
+        if wraps_entire && depth == 0 && !has_top_level_comma {
+            cur = inner.trim();
+        } else {
+            return cur;
+        }
+    }
+}
+
+fn split_top_level_keyword_all<'a>(expr: &'a str, kw: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while let Some(rel) = find_top_level_keyword(&expr[start..], kw) {
+        let abs = start + rel;
+        parts.push(expr[start..abs].trim());
+        start = abs + kw.len();
+    }
+    parts.push(expr[start..].trim());
+    parts
+}
+
+fn split_top_level_comparison(expr: &str) -> Option<(&str, &'static str, &str)> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                if expr[i..].starts_with("==") {
+                    return Some((expr[..i].trim(), "==", expr[i + 2..].trim()));
+                }
+                if expr[i..].starts_with("!=") {
+                    return Some((expr[..i].trim(), "!=", expr[i + 2..].trim()));
+                }
+                let prev_ident =
+                    i > 0 && expr[..i].chars().next_back().is_some_and(is_py_ident_char);
+                if !prev_ident && expr[i..].starts_with("not ") {
+                    let after_not = expr[i + 4..].trim_start();
+                    if let Some(after_in) = after_not.strip_prefix("in")
+                        && !after_in.chars().next().is_some_and(is_py_ident_char)
+                    {
+                        return Some((expr[..i].trim(), "not in", after_in.trim()));
+                    }
+                }
+                if !prev_ident
+                    && let Some(after_in) = expr[i..].strip_prefix("in")
+                    && !after_in.chars().next().is_some_and(is_py_ident_char)
+                {
+                    return Some((expr[..i].trim(), "in", after_in.trim()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_trailing_call(expr: &str) -> Option<(&str, &str)> {
+    let s = expr.trim();
+    if !s.ends_with(')') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut open_idx = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i != bytes.len() - 1 {
+                    open_idx = None;
+                }
+            }
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let open = open_idx?;
+    let callee = s[..open].trim();
+    if callee.is_empty() {
+        return None;
+    }
+    let args = s[open + 1..s.len() - 1].trim();
+    Some((callee, args))
+}
+
+fn split_top_level_last_dot(expr: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut last_dot = None;
+    for (idx, ch) in expr.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => last_dot = Some(idx),
+            _ => {}
+        }
+    }
+    let dot = last_dot?;
+    Some((expr[..dot].trim(), expr[dot + 1..].trim()))
+}
+
+fn is_definitely_non_none_expr(expr: &str, env: &HashMap<String, EvalVal>) -> bool {
+    let e = strip_balanced_outer_parens(expr);
+    if e.is_empty() || e == "None" {
+        return false;
+    }
+    if matches!(env.get(e), Some(EvalVal::NonNoneCollector)) {
+        return true;
+    }
+    if let Some((callee, _)) = split_trailing_call(e) {
+        if callee.ends_with(".from_parent") {
+            return true;
+        }
+        let last_seg = callee.rsplit('.').next().unwrap_or(callee).trim();
+        if last_seg
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            && last_seg.chars().all(is_py_ident_char)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn eval_collector_val(
+    expr: &str,
+    hook: &CustomCollectorHook,
+    cand: &CandidatePath,
+    env: &HashMap<String, EvalVal>,
+    depth: usize,
+) -> EvalVal {
+    if depth > 16 {
+        return EvalVal::Unknown;
+    }
+    let e = strip_balanced_outer_parens(expr);
+    if e.is_empty() {
+        return EvalVal::Unknown;
+    }
+    if let Some(s) = strip_python_string_literal(e) {
+        return EvalVal::Str(s);
+    }
+    if let Some(seq) = parse_string_sequence_literal(e) {
+        return EvalVal::StrSeq(seq);
+    }
+    if let Some(v) = env.get(e) {
+        return v.clone();
+    }
+    if let Some(s) = hook.str_consts.get(e) {
+        return EvalVal::Str(s.clone());
+    }
+    if let Some(seq) = hook.seq_consts.get(e) {
+        return EvalVal::StrSeq(seq.clone());
+    }
+
+    // Handle `os.path.splitext(p)[1]` / `os.path.splitext(p)[0]` and `suffixes[-k:]`.
+    if let Some(inner_before_bracket) = e.strip_suffix(']')
+        && let Some(open_br) = inner_before_bracket.rfind('[')
+    {
+        let base_expr = inner_before_bracket[..open_br].trim();
+        let idx_expr = inner_before_bracket[open_br + 1..].trim();
+        if let Some((callee, args)) = split_trailing_call(base_expr)
+            && (callee == "os.path.splitext" || callee == "splitext")
+            && matches!(
+                eval_collector_val(args, hook, cand, env, depth + 1),
+                EvalVal::PathObj | EvalVal::Str(_)
+            )
+        {
+            return match idx_expr {
+                "1" => EvalVal::Str(cand.suffix.clone()),
+                "0" => EvalVal::Str(cand.stem.clone()),
+                _ => EvalVal::Unknown,
+            };
+        }
+        if let EvalVal::StrSeq(items) = eval_collector_val(base_expr, hook, cand, env, depth + 1)
+            && let Some(tail_start) = idx_expr.strip_suffix(':')
+            && let Some(n_str) = tail_start.trim().strip_prefix('-')
+            && let Ok(k) = n_str.trim().parse::<usize>()
+        {
+            let start = items.len().saturating_sub(k);
+            return EvalVal::StrSeq(items[start..].to_vec());
+        }
+    }
+
+    if let Some((callee, args)) = split_trailing_call(e) {
+        if callee == "str" || callee == "os.fspath" || callee == "fspath" {
+            return match eval_collector_val(args, hook, cand, env, depth + 1) {
+                EvalVal::PathObj => EvalVal::Str(cand.posix_path.clone()),
+                EvalVal::Str(s) => EvalVal::Str(s),
+                _ => EvalVal::Unknown,
+            };
+        }
+        if callee == "os.path.basename" || callee == "basename" {
+            return match eval_collector_val(args, hook, cand, env, depth + 1) {
+                EvalVal::PathObj => EvalVal::Str(cand.name.clone()),
+                _ => EvalVal::Unknown,
+            };
+        }
+        if args.is_empty()
+            && let Some((recv, method)) = split_top_level_last_dot(callee)
+        {
+            match (eval_collector_val(recv, hook, cand, env, depth + 1), method) {
+                (EvalVal::Str(s), "lower" | "casefold") => return EvalVal::Str(s.to_lowercase()),
+                (EvalVal::Str(s), "upper") => return EvalVal::Str(s.to_uppercase()),
+                (EvalVal::PathObj, "as_posix") => return EvalVal::Str(cand.posix_path.clone()),
+                _ => {}
+            }
+        }
+        if is_definitely_non_none_expr(e, env) {
+            return EvalVal::NonNoneCollector;
+        }
+        return EvalVal::Unknown;
+    }
+
+    if let Some((base, attr)) = split_top_level_last_dot(e) {
+        if attr == "name"
+            && let Some((grand, parent_attr)) = split_top_level_last_dot(base)
+            && parent_attr == "parent"
+            && matches!(
+                eval_collector_val(grand, hook, cand, env, depth + 1),
+                EvalVal::PathObj
+            )
+        {
+            return EvalVal::Str(cand.parent_name.clone());
+        }
+        if matches!(
+            eval_collector_val(base, hook, cand, env, depth + 1),
+            EvalVal::PathObj
+        ) {
+            return match attr {
+                "name" | "basename" => EvalVal::Str(cand.name.clone()),
+                "suffix" | "ext" => EvalVal::Str(cand.suffix.clone()),
+                "stem" | "purebasename" => EvalVal::Str(cand.stem.clone()),
+                "suffixes" => EvalVal::StrSeq(cand.suffixes.clone()),
+                _ => EvalVal::Unknown,
+            };
+        }
+    }
+
+    EvalVal::Unknown
+}
+
+fn eval_collector_tri_bool(
+    expr: &str,
+    hook: &CustomCollectorHook,
+    cand: &CandidatePath,
+    env: &HashMap<String, EvalVal>,
+    depth: usize,
+) -> TriBool {
+    if depth > 16 {
+        return TriBool::Unknown;
+    }
+    let e = strip_balanced_outer_parens(expr);
+    if e.is_empty() {
+        return TriBool::Unknown;
+    }
+
+    // Lowest precedence: `or`.
+    let or_parts = split_top_level_keyword_all(e, "or");
+    if or_parts.len() > 1 {
+        let mut saw_unknown = false;
+        for part in or_parts {
+            match eval_collector_tri_bool(part, hook, cand, env, depth + 1) {
+                TriBool::True => return TriBool::True,
+                TriBool::False => {}
+                TriBool::Unknown => saw_unknown = true,
+            }
+        }
+        return if saw_unknown {
+            TriBool::Unknown
+        } else {
+            TriBool::False
+        };
+    }
+
+    // Next precedence: `and`.
+    let and_parts = split_top_level_keyword_all(e, "and");
+    if and_parts.len() > 1 {
+        let mut saw_unknown = false;
+        for part in and_parts {
+            match eval_collector_tri_bool(part, hook, cand, env, depth + 1) {
+                TriBool::False => return TriBool::False,
+                TriBool::True => {}
+                TriBool::Unknown => saw_unknown = true,
+            }
+        }
+        return if saw_unknown {
+            TriBool::Unknown
+        } else {
+            TriBool::True
+        };
+    }
+
+    // Unary `not`.
+    if let Some(rest) = e.strip_prefix("not")
+        && rest.starts_with(|c: char| c.is_whitespace() || c == '(')
+    {
+        return match eval_collector_tri_bool(rest.trim(), hook, cand, env, depth + 1) {
+            TriBool::True => TriBool::False,
+            TriBool::False => TriBool::True,
+            TriBool::Unknown => TriBool::Unknown,
+        };
+    }
+
+    if e == "True" {
+        return TriBool::True;
+    }
+    if e == "False" {
+        return TriBool::False;
+    }
+
+    // Comparisons: `==`, `!=`, `in`, `not in`.
+    if let Some((lhs_s, op, rhs_s)) = split_top_level_comparison(e) {
+        let lhs = eval_collector_val(lhs_s, hook, cand, env, depth + 1);
+        let rhs = eval_collector_val(rhs_s, hook, cand, env, depth + 1);
+        let matched = match (op, lhs, rhs) {
+            ("==", EvalVal::Str(a), EvalVal::Str(b)) => Some(a == b),
+            ("!=", EvalVal::Str(a), EvalVal::Str(b)) => Some(a != b),
+            ("==", EvalVal::StrSeq(a), EvalVal::StrSeq(b)) => Some(a == b),
+            ("!=", EvalVal::StrSeq(a), EvalVal::StrSeq(b)) => Some(a != b),
+            ("in", EvalVal::Str(needle), EvalVal::Str(hay)) => Some(hay.contains(&needle)),
+            ("not in", EvalVal::Str(needle), EvalVal::Str(hay)) => Some(!hay.contains(&needle)),
+            ("in", EvalVal::Str(needle), EvalVal::StrSeq(seq)) => {
+                Some(seq.iter().any(|x| x == &needle))
+            }
+            ("not in", EvalVal::Str(needle), EvalVal::StrSeq(seq)) => {
+                Some(!seq.iter().any(|x| x == &needle))
+            }
+            _ => None,
+        };
+        return match matched {
+            Some(true) => TriBool::True,
+            Some(false) => TriBool::False,
+            None => TriBool::Unknown,
+        };
+    }
+
+    // Predicate calls: `.endswith(...)`, `.startswith(...)`, `.match(...)`, `fnmatch(...)`, local helpers.
+    if let Some((callee, args_str)) = split_trailing_call(e) {
+        if let Some((recv, method)) = split_top_level_last_dot(callee) {
+            match method {
+                "endswith" | "startswith" => {
+                    let EvalVal::Str(target) = eval_collector_val(recv, hook, cand, env, depth + 1)
+                    else {
+                        return TriBool::Unknown;
+                    };
+                    let check = |pat: &str| {
+                        if method == "endswith" {
+                            target.ends_with(pat)
+                        } else {
+                            target.starts_with(pat)
+                        }
+                    };
+                    return match eval_collector_val(args_str, hook, cand, env, depth + 1) {
+                        EvalVal::Str(pat) => {
+                            if check(&pat) {
+                                TriBool::True
+                            } else {
+                                TriBool::False
+                            }
+                        }
+                        EvalVal::StrSeq(pats) => {
+                            if pats.iter().any(|p| check(p)) {
+                                TriBool::True
+                            } else {
+                                TriBool::False
+                            }
+                        }
+                        _ => TriBool::Unknown,
+                    };
+                }
+                "match" => {
+                    let EvalVal::PathObj = eval_collector_val(recv, hook, cand, env, depth + 1)
+                    else {
+                        return TriBool::Unknown;
+                    };
+                    let EvalVal::Str(glob) =
+                        eval_collector_val(args_str, hook, cand, env, depth + 1)
+                    else {
+                        return TriBool::Unknown;
+                    };
+                    return if py_path_match(&cand.posix_path, &cand.name, &glob) {
+                        TriBool::True
+                    } else {
+                        TriBool::False
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        if matches!(
+            callee,
+            "fnmatch" | "fnmatch.fnmatch" | "fnmatch.fnmatchcase"
+        ) {
+            let args = split_top_level_args(args_str);
+            if args.len() == 2
+                && let (EvalVal::Str(text), EvalVal::Str(pat)) = (
+                    eval_collector_val(&args[0], hook, cand, env, depth + 1),
+                    eval_collector_val(&args[1], hook, cand, env, depth + 1),
+                )
+            {
+                return if py_fnmatch(&text, &pat) {
+                    TriBool::True
+                } else {
+                    TriBool::False
+                };
+            }
+            return TriBool::Unknown;
+        }
+
+        if let Some((param_name, helper_expr)) = hook.bool_helpers.get(callee) {
+            let args = split_top_level_args(args_str);
+            if args.len() == 1 {
+                let arg_val = eval_collector_val(&args[0], hook, cand, env, depth + 1);
+                if !matches!(arg_val, EvalVal::Unknown) {
+                    let mut helper_env = HashMap::new();
+                    helper_env.insert(param_name.clone(), arg_val);
+                    return eval_collector_tri_bool(
+                        helper_expr,
+                        hook,
+                        cand,
+                        &helper_env,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    }
+
+    TriBool::Unknown
+}
+
+fn eval_collector_return(
+    expr: &str,
+    hook: &CustomCollectorHook,
+    cand: &CandidatePath,
+    env: &HashMap<String, EvalVal>,
+    depth: usize,
+) -> BlockOutcome {
+    if depth > 16 {
+        return BlockOutcome::Unknown;
+    }
+    let e = strip_balanced_outer_parens(expr);
+    if e.is_empty() || e == "None" {
+        return BlockOutcome::ReturnsNone;
+    }
+    // Support Python ternary return: `<then_expr> if <cond> else <else_expr>`.
+    if let Some(if_pos) = find_top_level_keyword(e, "if") {
+        let after_if = &e[if_pos + 2..];
+        if let Some(else_rel) = find_top_level_keyword(after_if, "else") {
+            let then_expr = e[..if_pos].trim();
+            let cond_expr = after_if[..else_rel].trim();
+            let else_expr = after_if[else_rel + 4..].trim();
+            return match eval_collector_tri_bool(cond_expr, hook, cand, env, depth + 1) {
+                TriBool::True => eval_collector_return(then_expr, hook, cand, env, depth + 1),
+                TriBool::False => eval_collector_return(else_expr, hook, cand, env, depth + 1),
+                TriBool::Unknown => BlockOutcome::Unknown,
+            };
+        }
+    }
+    if is_definitely_non_none_expr(e, env) {
+        BlockOutcome::ReturnsCollector
+    } else {
+        BlockOutcome::Unknown
+    }
+}
+
+fn eval_collector_block(
+    stmts: &[CollectorStmt],
+    hook: &CustomCollectorHook,
+    cand: &CandidatePath,
+    env: &mut HashMap<String, EvalVal>,
+    depth: usize,
+) -> BlockOutcome {
+    if depth > 16 {
+        return BlockOutcome::Unknown;
+    }
+    for stmt in stmts {
+        match stmt {
+            CollectorStmt::Pass => {}
+            CollectorStmt::Assign { name, expr } => {
+                let val = eval_collector_val(expr, hook, cand, env, depth + 1);
+                if matches!(val, EvalVal::Unknown) {
+                    return BlockOutcome::Unknown;
+                }
+                env.insert(name.clone(), val);
+            }
+            CollectorStmt::Return(expr) => {
+                return eval_collector_return(expr, hook, cand, env, depth + 1);
+            }
+            CollectorStmt::If {
+                cond,
+                then_body,
+                elifs,
+                else_body,
+            } => {
+                let mut executed_branch = false;
+                match eval_collector_tri_bool(cond, hook, cand, env, depth + 1) {
+                    TriBool::True => {
+                        let res = eval_collector_block(then_body, hook, cand, env, depth + 1);
+                        if res != BlockOutcome::FallsThrough {
+                            return res;
+                        }
+                        executed_branch = true;
+                    }
+                    TriBool::Unknown => return BlockOutcome::Unknown,
+                    TriBool::False => {}
+                }
+                if !executed_branch {
+                    for (econd, ebody) in elifs {
+                        match eval_collector_tri_bool(econd, hook, cand, env, depth + 1) {
+                            TriBool::True => {
+                                let res = eval_collector_block(ebody, hook, cand, env, depth + 1);
+                                if res != BlockOutcome::FallsThrough {
+                                    return res;
+                                }
+                                executed_branch = true;
+                                break;
+                            }
+                            TriBool::Unknown => return BlockOutcome::Unknown,
+                            TriBool::False => {}
+                        }
+                    }
+                }
+                if !executed_branch && !else_body.is_empty() {
+                    let res = eval_collector_block(else_body, hook, cand, env, depth + 1);
+                    if res != BlockOutcome::FallsThrough {
+                        return res;
+                    }
+                }
+            }
+            CollectorStmt::Unknown => return BlockOutcome::Unknown,
+        }
+    }
+    BlockOutcome::FallsThrough
+}
+
+impl CustomCollectorHook {
+    fn definitely_accepts(&self, cand: &CandidatePath) -> bool {
+        let mut env = HashMap::new();
+        env.insert(self.path_param.clone(), EvalVal::PathObj);
+        matches!(
+            eval_collector_block(&self.body, self, cand, &mut env, 0),
+            BlockOutcome::ReturnsCollector
+        )
+    }
+}
+
 fn has_ancestor_custom_collector(root_canon: &Path, file_canon: &Path) -> bool {
     let mut cur = file_canon.parent();
     while let Some(dir) = cur {
@@ -2653,25 +3991,46 @@ pub(crate) fn collect_matching_test_paths(
 
     let mut seen = BTreeMap::<String, PathBuf>::new();
     let effective_targets = resolve_effective_discovery_targets(root_canon, resolved, effective);
-    let mut conftest_collector_cache = HashMap::<PathBuf, bool>::new();
+    let mut conftest_collector_cache = HashMap::<PathBuf, Option<CustomCollectorHook>>::new();
 
-    let dir_has_custom_collector = |dir: &Path, cache: &mut HashMap<PathBuf, bool>| -> bool {
-        let mut cur = Some(dir);
-        while let Some(d) = cur {
-            let has_here = *cache.entry(d.to_path_buf()).or_insert_with(|| {
-                let cf = d.join("conftest.py");
-                cf.is_file() && conftest_defines_custom_collector(&cf)
-            });
-            if has_here {
-                return true;
+    let dir_custom_collector_accepts =
+        |dir: &Path,
+         file_path: &Path,
+         cache: &mut HashMap<PathBuf, Option<CustomCollectorHook>>|
+         -> bool {
+            let mut cur = Some(dir);
+            let mut cand_opt: Option<CandidatePath> = None;
+            while let Some(d) = cur {
+                let has_hook = cache
+                    .entry(d.to_path_buf())
+                    .or_insert_with(|| {
+                        let cf = d.join("conftest.py");
+                        cf.is_file()
+                            .then(|| parse_custom_collector_hook(&cf))
+                            .flatten()
+                    })
+                    .is_some();
+                if has_hook {
+                    let cand = match cand_opt.as_ref() {
+                        Some(c) => c,
+                        None => match CandidatePath::from_path(file_path) {
+                            Some(c) => cand_opt.insert(c),
+                            None => return false,
+                        },
+                    };
+                    if let Some(Some(hook)) = cache.get(d)
+                        && hook.definitely_accepts(cand)
+                    {
+                        return true;
+                    }
+                }
+                if d == root_canon {
+                    break;
+                }
+                cur = d.parent();
             }
-            if d == root_canon {
-                break;
-            }
-            cur = d.parent();
-        }
-        false
-    };
+            false
+        };
 
     for raw in &effective_targets {
         let p = PathBuf::from(raw);
@@ -2728,7 +4087,11 @@ pub(crate) fn collect_matching_test_paths(
                     let matches_custom = !matches_py
                         && !rel.ends_with(".py")
                         && entry.path().parent().is_some_and(|parent| {
-                            dir_has_custom_collector(parent, &mut conftest_collector_cache)
+                            dir_custom_collector_accepts(
+                                parent,
+                                entry.path(),
+                                &mut conftest_collector_cache,
+                            )
                         })
                         && is_candidate_custom_collector_file(entry.path(), &rel);
                     if (matches_py || matches_custom)
