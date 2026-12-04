@@ -29,24 +29,13 @@ Key capabilities:
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import inspect
 import io
 import json
 import os
-import shlex
-import shutil
 import socket
-import sqlite3
 import sys
-import tempfile
 import time
-import traceback
-import unittest
-import warnings
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 
 # Built-in pytest-django / pytest autouse guards that are strict no-ops for pure tests in modules
@@ -234,12 +223,56 @@ def _normalize_repo_rel(
     return rel
 
 
+_STDLIB_DIR_NORM = (
+    os.path.normcase(os.path.normpath(os.path.dirname(os.__file__))).rstrip(os.sep) + os.sep
+)
+_STDLIB_DIR_REAL_NORM = (
+    os.path.normcase(os.path.normpath(os.path.realpath(os.path.dirname(os.__file__)))).rstrip(
+        os.sep
+    )
+    + os.sep
+)
+_SOCKETPAIR_STDLIB_FILES = frozenset(
+    {"socket.py", "windows_utils.py", "proactor_events.py", "selector_events.py"}
+)
+_SOCKETPAIR_FUNC_NAMES = frozenset({"socketpair", "_fallback_socketpair", "_make_self_pipe"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _build_non_benign_venv_src_prefixes(root: Path) -> tuple[str, ...]:
+    """Return normalized `<venv>/src/` prefixes for editable VCS checkouts inside virtualenvs.
+
+    `pip install -e git+...` installs editable checkouts under `<venv>/src/<pkg>/`.
+    Reads of non-code data files there MUST still trigger `dynamic:external_file_read`
+    even though the surrounding `sys.prefix` / `.venv` directory is otherwise benign.
+    """
+    root_norms: set[str] = set()
+    for variant in (os.path.abspath(str(root)), os.path.realpath(str(root))):
+        rn = os.path.normcase(os.path.normpath(variant))
+        if rn:
+            root_norms.add(rn)
+
+    venv_roots = (sys.prefix, sys.exec_prefix, str(root / ".venv"))
+    prefixes: set[str] = set()
+    for vroot in venv_roots:
+        if not vroot:
+            continue
+        for variant in (os.path.abspath(vroot), os.path.realpath(vroot)):
+            vnorm = os.path.normcase(os.path.normpath(variant))
+            if not vnorm or vnorm in root_norms:
+                continue
+            src_dir = os.path.join(vnorm, "src")
+            prefixes.add(src_dir if src_dir.endswith(os.sep) else src_dir + os.sep)
+    return tuple(sorted(prefixes))
+
+
 def _build_benign_external_prefixes(
     root: Path, extra_dirs: tuple[str, ...] = ()
 ) -> tuple[str, ...]:
     """Build normalized directory prefixes whose reads do not taint CAS caching."""
     import site
     import sysconfig
+    import tempfile
 
     candidates: list[str] = [
         sys.prefix,
@@ -309,6 +342,7 @@ def _is_benign_external_path(
     root_str: str,
     root_lower: str,
     benign_prefixes: tuple[str, ...],
+    non_benign_prefixes: tuple[str, ...] = (),
 ) -> bool:
     if not isinstance(path_like, (str, os.PathLike)):
         return True
@@ -339,6 +373,9 @@ def _is_benign_external_path(
         or ".egg-info" in norm
     ):
         return True
+    for nb_pref in non_benign_prefixes:
+        if norm.startswith(nb_pref) or norm == nb_pref.rstrip(os.sep):
+            return False
     root_norm = os.path.normcase(os.path.normpath(root_str.rstrip("\\/")))
     root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
     if norm == root_norm or norm.startswith(root_prefix):
@@ -350,12 +387,41 @@ def _is_benign_external_path(
         real = os.path.realpath(abs_path)
         norm_real = os.path.normcase(os.path.normpath(real))
         if norm_real != norm:
+            for nb_pref in non_benign_prefixes:
+                if norm_real.startswith(nb_pref) or norm_real == nb_pref.rstrip(os.sep):
+                    return False
             if norm_real == root_norm or norm_real.startswith(root_prefix):
                 return True
             for pref in benign_prefixes:
                 if norm_real.startswith(pref) or norm_real == pref.rstrip(os.sep):
                     return True
     return False
+
+
+def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
+    """Return True iff a `socket.connect` audit event is CPython stdlib `socketpair()` / asyncio self-pipe loopback setup."""
+    addr = args[1] if len(args) > 1 else None
+    if not isinstance(addr, tuple) or len(addr) < 2:
+        return False
+    host = addr[0]
+    if not isinstance(host, str) or host not in _LOOPBACK_HOSTS:
+        return False
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        return False
+    if frame is None:
+        return False
+    code = frame.f_code
+    if code.co_name not in _SOCKETPAIR_FUNC_NAMES:
+        return False
+    fname = code.co_filename
+    if not fname or fname.startswith("<"):
+        return False
+    norm_f = os.path.normcase(os.path.normpath(fname))
+    if os.path.basename(norm_f) not in _SOCKETPAIR_STDLIB_FILES:
+        return False
+    return norm_f.startswith(_STDLIB_DIR_NORM) or norm_f.startswith(_STDLIB_DIR_REAL_NORM)
 
 
 _WORKER_SELF_FILE = os.path.normcase(os.path.normpath(os.path.abspath(__file__)))
@@ -394,27 +460,51 @@ def _repo_caller_rel(root_str: str, root_lower: str) -> str | None:
     return None
 
 
-@dataclass
 class _ActiveTestCapture:
-    nodeid: str
-    file_path: str
-    executed_py_files: set[str] = field(default_factory=set)
-    executed_symbols: set[str] = field(default_factory=set)
-    read_assets: set[str] = field(default_factory=set)
-    listed_dirs: set[str] = field(default_factory=set)
-    env_vars_read: dict[str, str | None] = field(default_factory=dict)
-    taint_reasons: set[str] = field(default_factory=set)
-    fixtures: list[str] = field(default_factory=list)
-    markers: list[str] = field(default_factory=list)
-    start_ns: int = 0
+    __slots__ = (
+        "nodeid",
+        "file_path",
+        "executed_py_files",
+        "executed_symbols",
+        "read_assets",
+        "listed_dirs",
+        "env_vars_read",
+        "taint_reasons",
+        "fixtures",
+        "markers",
+        "start_ns",
+    )
+
+    def __init__(
+        self,
+        nodeid: str,
+        file_path: str,
+        fixtures: list[str],
+        markers: list[str],
+        taint_reasons: set[str],
+        start_ns: int,
+    ) -> None:
+        self.nodeid = nodeid
+        self.file_path = file_path
+        self.executed_py_files: set[str] = set()
+        self.executed_symbols: set[str] = set()
+        self.read_assets: set[str] = set()
+        self.listed_dirs: set[str] = set()
+        self.env_vars_read: dict[str, str | None] = {}
+        self.taint_reasons = taint_reasons
+        self.fixtures = fixtures
+        self.markers = markers
+        self.start_ns = start_ns
 
 
-@dataclass
 class _CollectionCapture:
-    read_assets: set[str] = field(default_factory=set)
-    listed_dirs: set[str] = field(default_factory=set)
-    env_vars_read: dict[str, str | None] = field(default_factory=dict)
-    taint_reasons: set[str] = field(default_factory=set)
+    __slots__ = ("read_assets", "listed_dirs", "env_vars_read", "taint_reasons")
+
+    def __init__(self) -> None:
+        self.read_assets: set[str] = set()
+        self.listed_dirs: set[str] = set()
+        self.env_vars_read: dict[str, str | None] = {}
+        self.taint_reasons: set[str] = set()
 
 
 _ACTIVE_TRACER: _WorkerTracer | None = None
@@ -442,7 +532,11 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     if not rel.endswith(".pyc"):
                         cap.read_assets.add(rel)
                 elif not _is_benign_external_path(
-                    path_arg, tracer.root_str, tracer.root_lower, tracer.benign_external_prefixes
+                    path_arg,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.benign_external_prefixes,
+                    tracer.non_benign_venv_src_prefixes,
                 ):
                     cap.taint_reasons.add("dynamic:external_file_read")
             elif col_cap is not None:
@@ -458,6 +552,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         tracer.root_str,
                         tracer.root_lower,
                         tracer.benign_external_prefixes,
+                        tracer.non_benign_venv_src_prefixes,
                     ):
                         col_cap.taint_reasons.add("dynamic:external_file_read")
                         tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
@@ -491,6 +586,8 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     if rel is not None:
                         target.read_assets.add(rel)
     elif event == "socket.connect":
+        if _is_stdlib_socketpair_connect(args):
+            return
         target = cap if cap is not None else col_cap
         if target is not None and (
             cap is not None or _repo_caller_rel(tracer.root_str, tracer.root_lower) is not None
@@ -571,9 +668,9 @@ class _WorkerTracer:
             root_s = root_s + os.sep
         self.root_str = root_s
         self.root_lower = root_s.lower()
-        self.benign_external_prefixes = _build_benign_external_prefixes(
-            self.root, extra_dirs=extra_benign_dirs
-        )
+        self._extra_benign_dirs = extra_benign_dirs
+        self._benign_external_prefixes: tuple[str, ...] | None = None
+        self._non_benign_venv_src_prefixes: tuple[str, ...] | None = None
         self.granularity = granularity
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         self.tainted_markers = tainted_markers
@@ -588,14 +685,33 @@ class _WorkerTracer:
         self._import_assets_by_file: dict[str, set[str]] = {}
         self._import_dirs_by_file: dict[str, set[str]] = {}
         self._import_taints_by_file: dict[str, set[str]] = {}
+        self.untraced_imports_occurred: bool = False
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
         self._needs_restart: bool = False
         self.tool_id: int | None = None
+        self.repo_tool_id: int | None = None
+        self._repo_code_rels: dict[Any, str] = {}
+        self._fired_repo_codes: set[Any] = set()
+        self._all_repo_codes: set[Any] = set()
         self.backend = "none"
         self._filename_cache: dict[str, str | None] = {}
         self._installed = False
+
+    @property
+    def benign_external_prefixes(self) -> tuple[str, ...]:
+        if self._benign_external_prefixes is None:
+            self._benign_external_prefixes = _build_benign_external_prefixes(
+                self.root, extra_dirs=self._extra_benign_dirs
+            )
+        return self._benign_external_prefixes
+
+    @property
+    def non_benign_venv_src_prefixes(self) -> tuple[str, ...]:
+        if self._non_benign_venv_src_prefixes is None:
+            self._non_benign_venv_src_prefixes = _build_non_benign_venv_src_prefixes(self.root)
+        return self._non_benign_venv_src_prefixes
 
     def record_import_env(self, caller_rel: str, key: str, val: str | None) -> None:
         bucket = self._import_env_by_file.setdefault(caller_rel, {})
@@ -641,20 +757,44 @@ class _WorkerTracer:
             return
         self._installed = True
         _ACTIVE_TRACER = self
+        # Materialize benign/non-benign prefixes once before enabling audit hook.
+        _ = self.benign_external_prefixes
+        _ = self.non_benign_venv_src_prefixes
 
         # Prefer OPTIMIZER_ID (5) and 4, 3, 2 — avoid COVERAGE_ID (1) so `--cov-sysmon`
         # can run concurrently without sys.monitoring tool ID collision!
+        # Allocate a second tool ID (`repo_tool_id`) for repo-scoped local PY_START events
+        # so stdlib/Flask/Django/site-packages code stays permanently disabled with zero
+        # global `restart_events()` re-arming tax in `test`/`symbol` granularity.
         if hasattr(sys, "monitoring"):
             mon = sys.monitoring
+            claimed: list[int] = []
             for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
                 try:
-                    mon.use_tool_id(candidate, "pyrn-worker-tia")
-                    self.tool_id = candidate
-                    break
+                    name = "pyrn-worker-tia" if not claimed else "pyrn-worker-tia-repo"
+                    mon.use_tool_id(candidate, name)
+                    claimed.append(candidate)
+                    if len(claimed) == 2:
+                        break
                 except ValueError:
                     continue
-            if self.tool_id is not None:
-                self.backend = f"sys.monitoring.PY_START+DISABLE({self.granularity})+audit+environ"
+            if len(claimed) == 2:
+                self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
+                self.backend = (
+                    f"sys.monitoring.PY_START+LOCAL({self.granularity})+audit+environ"
+                )
+                mon.register_callback(
+                    self.tool_id, mon.events.PY_START, self._on_discover_py_start
+                )
+                mon.register_callback(
+                    self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
+                )
+                mon.set_events(self.tool_id, mon.events.PY_START)
+            elif len(claimed) == 1:
+                self.tool_id = claimed[0]
+                self.backend = (
+                    f"sys.monitoring.PY_START+DISABLE({self.granularity})+audit+environ"
+                )
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
                 mon.set_events(self.tool_id, mon.events.PY_START)
 
@@ -679,8 +819,12 @@ class _WorkerTracer:
             self.install()
         else:
             _ACTIVE_TRACER = self
+            self._needs_restart = True
             if self.tool_id is not None:
-                self.backend = f"sys.monitoring.PY_START+DISABLE({self.granularity})+audit+environ"
+                mode = "LOCAL" if self.repo_tool_id is not None else "DISABLE"
+                self.backend = (
+                    f"sys.monitoring.PY_START+{mode}({self.granularity})+audit+environ"
+                )
 
     def begin_collect(self) -> None:
         """Start capturing import/collection-time env vars, file reads, and dir listings."""
@@ -701,13 +845,99 @@ class _WorkerTracer:
         self.collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
-        if self.tool_id is not None and hasattr(sys, "monitoring"):
+        if hasattr(sys, "monitoring"):
             mon = sys.monitoring
-            with contextlib.suppress(Exception):
-                mon.set_events(self.tool_id, 0)
-                mon.register_callback(self.tool_id, mon.events.PY_START, None)
-                mon.free_tool_id(self.tool_id)
-            self.tool_id = None
+            if self.repo_tool_id is not None:
+                with contextlib.suppress(Exception):
+                    for code in self._all_repo_codes:
+                        with contextlib.suppress(Exception):
+                            mon.set_local_events(self.repo_tool_id, code, 0)
+                    mon.set_events(self.repo_tool_id, 0)
+                    mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
+                    mon.free_tool_id(self.repo_tool_id)
+                self.repo_tool_id = None
+            if self.tool_id is not None:
+                with contextlib.suppress(Exception):
+                    mon.set_events(self.tool_id, 0)
+                    mon.register_callback(self.tool_id, mon.events.PY_START, None)
+                    mon.free_tool_id(self.tool_id)
+                self.tool_id = None
+        self._repo_code_rels.clear()
+        self._fired_repo_codes.clear()
+        self._all_repo_codes.clear()
+
+    def on_invalidate(self, changed_paths: list[str]) -> None:
+        """Drop stale per-file import captures and reloaded repo code objects on daemon invalidation."""
+        changed_rels: set[str] = set()
+        for raw_p in changed_paths:
+            cand = raw_p if os.path.isabs(raw_p) else str(self.root / raw_p)
+            rel = _normalize_repo_rel(cand, self.root_str, self.root_lower)
+            if rel is not None:
+                changed_rels.add(rel)
+        if not changed_rels:
+            return
+        for rel in changed_rels:
+            self._import_env_by_file.pop(rel, None)
+            self._import_assets_by_file.pop(rel, None)
+            self._import_dirs_by_file.pop(rel, None)
+            self._import_taints_by_file.pop(rel, None)
+        stale_codes = [c for c, rel in self._repo_code_rels.items() if rel in changed_rels]
+        if stale_codes:
+            repo_tid = self.repo_tool_id
+            mon = sys.monitoring if hasattr(sys, "monitoring") else None
+            for code in stale_codes:
+                self._repo_code_rels.pop(code, None)
+                self._fired_repo_codes.discard(code)
+                self._all_repo_codes.discard(code)
+                if repo_tid is not None and mon is not None:
+                    with contextlib.suppress(Exception):
+                        mon.set_local_events(repo_tid, code, 0)
+
+    def _record_repo_hit(self, cap: _ActiveTestCapture, rel: str, code: Any) -> None:
+        cap.executed_py_files.add(rel)
+        if self.granularity == "file":
+            self.file_py_accum.add(rel)
+        if self.capture_symbols:
+            sym = f"{rel}::{code.co_qualname}"
+            cap.executed_symbols.add(sym)
+            if self.granularity == "file":
+                self.file_sym_accum.add(sym)
+
+    def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
+        del instruction_offset
+        rel = self._rel_cached(code.co_filename)
+        if rel is not None:
+            self._repo_code_rels[code] = rel
+            self._all_repo_codes.add(code)
+            cap = self.active
+            if cap is not None:
+                self._fired_repo_codes.add(code)
+                self._record_repo_hit(cap, rel, code)
+            else:
+                repo_tid = self.repo_tool_id
+                if repo_tid is not None:
+                    sys.monitoring.set_local_events(
+                        repo_tid, code, sys.monitoring.events.PY_START
+                    )
+        return sys.monitoring.DISABLE
+
+    def _on_repo_py_start(self, code: Any, instruction_offset: int) -> Any:
+        del instruction_offset
+        cap = self.active
+        if cap is None:
+            return None
+        repo_tid = self.repo_tool_id
+        if repo_tid is not None:
+            sys.monitoring.set_local_events(repo_tid, code, 0)
+        self._fired_repo_codes.add(code)
+        rel = self._repo_code_rels.get(code)
+        if rel is None:
+            rel = self._rel_cached(code.co_filename)
+            if rel is not None:
+                self._repo_code_rels[code] = rel
+        if rel is not None:
+            self._record_repo_hit(cap, rel, code)
+        return None
 
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
@@ -716,18 +946,13 @@ class _WorkerTracer:
             return sys.monitoring.DISABLE
         rel = self._rel_cached(code.co_filename)
         if rel is not None:
-            cap.executed_py_files.add(rel)
-            if self.granularity == "file":
-                self.file_py_accum.add(rel)
-            if self.capture_symbols:
-                sym = f"{rel}::{code.co_qualname}"
-                cap.executed_symbols.add(sym)
-                if self.granularity == "file":
-                    self.file_sym_accum.add(sym)
+            self._record_repo_hit(cap, rel, code)
         return sys.monitoring.DISABLE
 
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
         """Merge boot, per-unit collection, and prior non-test import captures into `cap`."""
+        if self.untraced_imports_occurred:
+            cap.taint_reasons.add("dynamic:daemon_untraced_imports")
         for col in (self._boot_collect_cap, self._unit_collect_cap):
             if col is None:
                 continue
@@ -790,7 +1015,16 @@ class _WorkerTracer:
         )
 
         if should_restart and self.tool_id is not None and hasattr(sys, "monitoring"):
-            sys.monitoring.restart_events()
+            mon = sys.monitoring
+            if self.repo_tool_id is not None:
+                if self._fired_repo_codes:
+                    py_start = mon.events.PY_START
+                    repo_tid = self.repo_tool_id
+                    for code in self._fired_repo_codes:
+                        mon.set_local_events(repo_tid, code, py_start)
+                    self._fired_repo_codes.clear()
+            else:
+                mon.restart_events()
 
     def end_test(self, outcome: str) -> dict[str, Any] | None:
         cap = self.active
@@ -834,8 +1068,10 @@ def _looks_like_test_rel(rel_path: str) -> bool:
 # SQLite template cloning (both `:memory:` AND file-backed fresh SQLite DBs)
 # ---------------------------------------------------------------------------
 
-def _snapshot_sqlite_connection(src_conn: sqlite3.Connection, tpl_path: Path) -> None:
+def _snapshot_sqlite_connection(src_conn: Any, tpl_path: Path) -> None:
     """Atomically snapshot an open SQLite connection into `tpl_path`."""
+    import sqlite3
+
     tpl_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_tpl = tpl_path.with_name(f"{tpl_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
     dst_conn = sqlite3.connect(str(tmp_tpl))
@@ -873,6 +1109,8 @@ def _is_empty_sqlite_file(db_path: Path, django_conn: Any) -> bool:
             cur = django_conn.connection.execute("SELECT count(*) FROM sqlite_master")
             row = cur.fetchone()
             return bool(row is not None and row[0] == 0)
+        import sqlite3
+
         probe = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
         try:
             row = probe.execute("SELECT count(*) FROM sqlite_master").fetchone()
@@ -904,6 +1142,10 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
     """
     if not template_path:
         return
+    import hashlib
+    import shutil
+    import sqlite3
+
     try:
         from django.conf import settings as dj_settings
         from django.db import connections as dj_connections
@@ -1122,6 +1364,7 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
     if not tpl.is_file() or tpl.stat().st_size == 0:
         return
     try:
+        import sqlite3
         from django.db import connections
 
         conn = connections["default"]
@@ -1195,6 +1438,8 @@ def _has_unverified_collection_hooks(
     trusted_site_dirs: tuple[str, ...],
 ) -> bool:
     """Return True if any non-core/non-allowlisted plugin hooks pytest collection."""
+    import inspect
+
     hook_relay = getattr(py_config.pluginmanager, "hook", None)
     if hook_relay is None:
         return True
@@ -1246,6 +1491,8 @@ _PYTEST_RUNTEST_HOOK_NAMES = (
     "pytest_runtest_teardown",
     "pytest_runtest_makereport",
     "pytest_runtest_logreport",
+    "pytest_pyfunc_call",
+    "pytest_exception_interact",
 )
 
 _NON_FASTPATH_PYTEST_MODS = frozenset(
@@ -1321,6 +1568,8 @@ def _catch_warnings_context(
             item=item,
         )
     except Exception:
+        import warnings
+
         return warnings.catch_warnings()
 
 
@@ -1397,6 +1646,7 @@ class _WorkerPlugin:
         self._item_reports: list[Any] = []
         self._allowed_collect_files: set[str] | None = None
         self._allowed_collect_dirs: set[str] | None = None
+        self._allowed_collect_subtrees: tuple[tuple[str, str], ...] = ()
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
@@ -1407,45 +1657,69 @@ class _WorkerPlugin:
         self._collectors_by_nodeid = {}
         self._allowed_collect_files = None
         self._allowed_collect_dirs = None
+        self._allowed_collect_subtrees = ()
 
     def set_collect_targets(self, paths: list[str], project_root: Path) -> None:
-        """Constrain directory scans during perform_collect to explicit file targets and their ancestors."""
+        """Constrain directory scans during perform_collect to explicit file/dir targets and ancestors.
+
+        Supports both `.py` and custom `pytest_collect_file` non-`.py` targets as well as
+        directory subtrees (e.g. when a `conftest.py` defines `pytest_collect_file`).
+        """
         if not paths:
             self._allowed_collect_files = None
             self._allowed_collect_dirs = None
+            self._allowed_collect_subtrees = ()
             return
         allowed_files: set[str] = set()
         allowed_dirs: set[str] = set()
+        allowed_subtrees: set[tuple[str, str]] = set()
         for raw in paths:
             file_part = raw.split("::", 1)[0]
             if not file_part:
                 self._allowed_collect_files = None
                 self._allowed_collect_dirs = None
+                self._allowed_collect_subtrees = ()
                 return
             p = Path(file_part)
             if not p.is_absolute():
                 p = project_root / p
-            if not p.is_file():
-                # Directory target or nonexistent path -> let pytest traverse normally.
+            if p.is_file():
+                for variant in (os.path.abspath(str(p)), os.path.realpath(str(p))):
+                    norm_f = os.path.normcase(os.path.normpath(variant))
+                    allowed_files.add(norm_f)
+                    cur = os.path.dirname(norm_f)
+                    while cur and cur not in allowed_dirs:
+                        allowed_dirs.add(cur)
+                        parent = os.path.dirname(cur)
+                        if parent == cur:
+                            break
+                        cur = parent
+            elif p.is_dir():
+                for variant in (os.path.abspath(str(p)), os.path.realpath(str(p))):
+                    norm_d = os.path.normcase(os.path.normpath(variant))
+                    d_prefix = norm_d if norm_d.endswith(os.sep) else norm_d + os.sep
+                    allowed_subtrees.add((norm_d, d_prefix))
+                    cur = norm_d
+                    while cur and cur not in allowed_dirs:
+                        allowed_dirs.add(cur)
+                        parent = os.path.dirname(cur)
+                        if parent == cur:
+                            break
+                        cur = parent
+            else:
+                # Nonexistent path or glob/expression -> let pytest traverse & report normally.
                 self._allowed_collect_files = None
                 self._allowed_collect_dirs = None
+                self._allowed_collect_subtrees = ()
                 return
-            for variant in (os.path.abspath(str(p)), os.path.realpath(str(p))):
-                norm_f = os.path.normcase(os.path.normpath(variant))
-                allowed_files.add(norm_f)
-                cur = os.path.dirname(norm_f)
-                while cur and cur not in allowed_dirs:
-                    allowed_dirs.add(cur)
-                    parent = os.path.dirname(cur)
-                    if parent == cur:
-                        break
-                    cur = parent
         self._allowed_collect_files = allowed_files
         self._allowed_collect_dirs = allowed_dirs
+        self._allowed_collect_subtrees = tuple(sorted(allowed_subtrees))
 
     def clear_collect_targets(self) -> None:
         self._allowed_collect_files = None
         self._allowed_collect_dirs = None
+        self._allowed_collect_subtrees = ()
 
     def pytest_ignore_collect(self, collection_path: Path, config: Any) -> bool | None:
         del config
@@ -1456,6 +1730,11 @@ class _WorkerPlugin:
         norm = os.path.normcase(os.path.normpath(str(collection_path)))
         if norm in allowed_files or norm in allowed_dirs:
             return None
+        subtrees = self._allowed_collect_subtrees
+        if subtrees:
+            for d_norm, d_prefix in subtrees:
+                if norm == d_norm or norm.startswith(d_prefix):
+                    return None
         # Only fall back to realpath when collection_path is outside the resolved root
         # (e.g. an unresolved symlink like /var -> /private/var or a Windows 8.3 short path),
         # preserving O(1) zero-syscall checks for normal in-root sibling files.
@@ -1465,6 +1744,10 @@ class _WorkerPlugin:
                 norm_real = os.path.normcase(os.path.normpath(os.path.realpath(str(collection_path))))
                 if norm_real in allowed_files or norm_real in allowed_dirs:
                     return None
+                if subtrees:
+                    for d_norm, d_prefix in subtrees:
+                        if norm_real == d_norm or norm_real.startswith(d_prefix):
+                            return None
         return True
 
     def begin_item_reports(self) -> None:
@@ -1550,9 +1833,12 @@ def _check_fast_path(
     if _has_custom_runtest_hooks(item, worker_plugin, runtest_hook_cache):
         return False, []
 
+    import inspect
+
     cls = getattr(item, "cls", None)
     if cls is not None:
-        if issubclass(cls, unittest.TestCase):
+        ut_mod = sys.modules.get("unittest")
+        if ut_mod is not None and issubclass(cls, ut_mod.TestCase):
             return False, []
         for hook_name in (
             "setup_method",
@@ -1674,12 +1960,15 @@ def _check_fast_path(
 
 def _run_direct_fast_path(
     item: Any,
+    nextitem: Any,
     cleanup_funcs: list[Any],
     session: Any,
-    keepalive_sentinel: Any,
 ) -> dict[str, Any]:
-    """Execute a provably pure test directly with pytest warning, assertion, and env parity."""
+    """Execute a provably pure test directly with pytest warning, assertion, scope, and env parity."""
+    import inspect
     import pytest
+    import traceback
+    import warnings
 
     prev_current_test = os.environ.get("PYTEST_CURRENT_TEST")
     t_setup0 = time.perf_counter()
@@ -1687,8 +1976,10 @@ def _run_direct_fast_path(
         with _catch_warnings_context(item.config, item.ihook, "runtest", item):
             os.environ["PYTEST_CURRENT_TEST"] = f"{item.nodeid} (setup)"
             try:
+                # Only tear down scopes NOT shared with `item` (preserving enclosing
+                # Package / Module / Class fixtures across zero-fixture tests!).
                 if len(session._setupstate.stack) > 1:
-                    session._setupstate.teardown_exact(keepalive_sentinel)
+                    session._setupstate.teardown_exact(item)
                 for fn in cleanup_funcs:
                     fn()
                 cls = getattr(item, "cls", None)
@@ -1756,7 +2047,17 @@ def _run_direct_fast_path(
                     contextlib.redirect_stdout(buf_out),
                     contextlib.redirect_stderr(buf_err),
                 ):
-                    callable_obj(**kwargs)
+                    res = callable_obj(**kwargs)
+                    if res is not None:
+                        warn_cls = getattr(pytest, "PytestReturnNotNoneWarning", UserWarning)
+                        warnings.warn(
+                            warn_cls(
+                                f"Test functions should return None, but {item.nodeid} returned {type(res)}.\n"
+                                "Did you mean to use `assert` instead of `return`?\n"
+                                "See https://docs.pytest.org/en/stable/how-to/assert.html#return-not-none for more information."
+                            ),
+                            stacklevel=1,
+                        )
             except pytest.skip.Exception as exc:
                 outcome = "skipped"
                 longrepr = str(exc) if str(exc) else None
@@ -1778,11 +2079,28 @@ def _run_direct_fast_path(
                 longrepr = "\n".join(parts)
             call_ms = (time.perf_counter() - t_call0) * 1000.0
 
+            # Tear down any Module/Class/Package scopes that `nextitem` will exit
+            # during this item's teardown phase (exact pytest parity + error attribution).
+            teardown_ms = 0.0
+            if len(session._setupstate.stack) > 1:
+                os.environ["PYTEST_CURRENT_TEST"] = f"{item.nodeid} (teardown)"
+                t_td0 = time.perf_counter()
+                try:
+                    session._setupstate.teardown_exact(nextitem)
+                except BaseException as exc:
+                    if isinstance(exc, (KeyboardInterrupt, pytest.exit.Exception)):
+                        raise
+                    if outcome in ("passed", "skipped", "xfailed", "xpassed"):
+                        outcome = "error"
+                    td_txt = traceback.format_exc().rstrip()
+                    longrepr = f"{longrepr}\n--- teardown ---\n{td_txt}" if longrepr else td_txt
+                teardown_ms = (time.perf_counter() - t_td0) * 1000.0
+
             return {
                 "outcome": outcome,
                 "setup_ms": round(setup_ms, 3),
                 "call_ms": round(call_ms, 3),
-                "teardown_ms": 0.0,
+                "teardown_ms": round(teardown_ms, 3),
                 "fast_path": True,
                 "longrepr": longrepr,
             }
@@ -1839,6 +2157,36 @@ def _format_subtest_failure(sr: Any) -> str:
     return f"--- SUBFAILED {desc} ---"
 
 
+def _format_skip_or_xfail_reason(rep: Any, *, is_xfail: bool) -> str | None:
+    """Extract clean human/JUnit skip or xfail message without leaking raw 3-tuple reprs."""
+    if is_xfail:
+        wasxfail = getattr(rep, "wasxfail", None)
+        if isinstance(wasxfail, str):
+            reason = wasxfail.strip()
+            if reason.startswith("reason: "):
+                reason = reason[len("reason: ") :].strip()
+            if reason:
+                return reason
+    raw = getattr(rep, "longrepr", None)
+    if isinstance(raw, tuple) and len(raw) >= 3:
+        msg = str(raw[2]).strip()
+        if msg.startswith("Skipped: "):
+            trimmed = msg[len("Skipped: ") :].strip()
+            return trimmed or msg
+        return msg or None
+    if is_xfail:
+        return None
+    return str(raw).strip() if raw else None
+
+
+def _is_rerun_report(rep: Any) -> bool:
+    return getattr(rep, "outcome", None) == "rerun"
+
+
+def _attempt_has_genuine_failure(attempt: list[Any]) -> bool:
+    return any(getattr(rep, "failed", False) and not _is_rerun_report(rep) for rep in attempt)
+
+
 def _run_full_pytest_item(
     item: Any,
     nextitem: Any,
@@ -1851,8 +2199,9 @@ def _run_full_pytest_item(
     finally:
         reports = worker_plugin.finish_item_reports()
 
-    # Group logged reports by attempt so rerun plugins (e.g. pytest-rerunfailures)
-    # retain only the final attempt's setup/call/subtest/teardown outcome.
+    # Group logged reports by attempt so rerun plugins (e.g. pytest-rerunfailures, which emit
+    # `outcome == "rerun"` for intermediate attempts) retain the final attempt's outcome, while
+    # preserving any earlier genuine non-rerun `outcome == "failed"` report.
     attempts: list[list[Any]] = []
     for rep in reports:
         if not _is_subtest_report(rep) and getattr(rep, "when", None) == "setup":
@@ -1861,7 +2210,16 @@ def _run_full_pytest_item(
             attempts[-1].append(rep)
         else:
             attempts.append([rep])
-    final_reports = attempts[-1] if attempts else []
+
+    if not attempts:
+        final_reports: list[Any] = []
+    else:
+        final_reports = attempts[-1]
+        if len(attempts) > 1 and not _attempt_has_genuine_failure(final_reports):
+            for earlier in reversed(attempts[:-1]):
+                if _attempt_has_genuine_failure(earlier):
+                    final_reports = earlier
+                    break
 
     setup_r: Any = None
     call_r: Any = None
@@ -1889,9 +2247,10 @@ def _run_full_pytest_item(
     if setup_r and setup_r.skipped:
         if hasattr(setup_r, "wasxfail"):
             outcome = "xfailed"
+            longrepr = _format_skip_or_xfail_reason(setup_r, is_xfail=True)
         else:
             outcome = "skipped"
-        longrepr = str(setup_r.longrepr) if setup_r.longrepr else None
+            longrepr = _format_skip_or_xfail_reason(setup_r, is_xfail=False)
     elif setup_r and setup_r.failed:
         outcome = "error"
         longrepr = str(setup_r.longreprtext)
@@ -1902,9 +2261,10 @@ def _run_full_pytest_item(
         elif call_r.skipped:
             if hasattr(call_r, "wasxfail"):
                 outcome = "xfailed"
+                longrepr = _format_skip_or_xfail_reason(call_r, is_xfail=True)
             else:
                 outcome = "skipped"
-            longrepr = str(call_r.longrepr) if call_r.longrepr else None
+                longrepr = _format_skip_or_xfail_reason(call_r, is_xfail=False)
         elif call_r.passed:
             if hasattr(call_r, "wasxfail"):
                 outcome = "xpassed"
@@ -1919,7 +2279,7 @@ def _run_full_pytest_item(
         longrepr = f"{longrepr}\n{sub_text}" if longrepr else sub_text
 
     if teardown_r and teardown_r.failed:
-        if outcome == "passed":
+        if outcome in ("passed", "skipped", "xfailed", "xpassed"):
             outcome = "error"
         td_txt = str(teardown_r.longreprtext)
         longrepr = f"{longrepr}\n--- teardown ---\n{td_txt}" if longrepr else td_txt
@@ -1939,8 +2299,37 @@ def _run_full_pytest_item(
     }
 
 
+def _class_group_safe_to_split(grp: list[Any]) -> bool:
+    """Return True iff splitting a test class group across shards cannot break class-scoped state."""
+    if not grp:
+        return True
+    cls = getattr(grp[0], "cls", None)
+    if cls is None:
+        return True
+    # Guard against custom class-level setup/teardown hooks (ignoring unittest.TestCase's no-op base).
+    ut_mod = sys.modules.get("unittest")
+    ut_base = getattr(ut_mod, "TestCase", None) if ut_mod is not None else None
+    for base in getattr(cls, "__mro__", (cls,)):
+        if base is object or (ut_base is not None and base is ut_base):
+            continue
+        bdict = getattr(base, "__dict__", ())
+        for hook_name in ("setUpClass", "tearDownClass", "setup_class", "teardown_class"):
+            if hook_name in bdict:
+                return False
+    # Guard against any class-scoped fixture used by items in this class.
+    for it in grp:
+        fi = getattr(it, "_fixtureinfo", None)
+        name2defs = getattr(fi, "name2fixturedefs", None) if fi is not None else None
+        if not name2defs:
+            continue
+        for defs in name2defs.values():
+            if defs and getattr(defs[-1], "scope", None) == "class":
+                return False
+    return True
+
+
 def _select_shard(items: list[Any], shard_index: int, shard_total: int) -> list[Any]:
-    """Deterministic class-preserving sharding with 100% disjoint full coverage."""
+    """Deterministic sharding that preserves stateful classes while splitting oversized stateless classes."""
     if shard_total <= 1 or not items:
         return items
 
@@ -1962,8 +2351,25 @@ def _select_shard(items: list[Any], shard_index: int, shard_total: int) -> list[
         end = (n * (shard_index + 1)) // shard_total
         return items[start:end]
 
+    # Split oversized stateless groups (e.g. a 60-method `TestHuge` mixed with small classes)
+    # into balanced contiguous chunks <= ceil(len(items) / shard_total) before LPT bin-packing
+    # so one giant class never strands an entire shard on a single worker.
+    ideal = max((len(items) + shard_total - 1) // shard_total, 1)
+    pack_groups: list[list[Any]] = []
+    for grp in groups:
+        if len(grp) > ideal and _class_group_safe_to_split(grp):
+            chunks = (len(grp) + ideal - 1) // ideal
+            gn = len(grp)
+            for ci in range(chunks):
+                s = (gn * ci) // chunks
+                e = (gn * (ci + 1)) // chunks
+                if s < e:
+                    pack_groups.append(grp[s:e])
+        else:
+            pack_groups.append(grp)
+
     loads = [0] * shard_total
-    indexed_groups = sorted(enumerate(groups), key=lambda kv: (-len(kv[1]), kv[0]))
+    indexed_groups = sorted(enumerate(pack_groups), key=lambda kv: (-len(kv[1]), kv[0]))
     bucket_group_order: list[list[tuple[int, list[Any]]]] = [[] for _ in range(shard_total)]
     for orig_idx, grp in indexed_groups:
         target = min(range(shard_total), key=lambda b: (loads[b], b))
@@ -1999,55 +2405,226 @@ def _fixture_params_equal(a: Any, b: Any) -> bool:
         return False
 
 
+_NO_PARAM = object()
+
+
+def _cache_keys_equal(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        if len(a) != len(b):
+            return False
+        return all(_cache_keys_equal(x, y) for x, y in zip(a, b))
+    try:
+        return bool(a == b)
+    except Exception:
+        return a is b
+
+
+def _wrap_session_fdef_param_cache(
+    fdef: Any,
+    in_final_session_teardown: list[bool],
+) -> None:
+    """Wrap a `scope='session'` FixtureDef so parametrized session fixtures preserve all param instances across units."""
+    if getattr(fdef, "scope", None) != "session":
+        return
+    if getattr(fdef, "_pyrn_param_wrapped", False):
+        return
+    orig_execute = getattr(fdef, "execute", None)
+    orig_finish = getattr(fdef, "finish", None)
+    if not callable(orig_execute) or not callable(orig_finish):
+        return
+
+    import functools
+
+    # List of (composite_key, cached_result, finalizers, subrequest) — list handles unhashable params.
+    param_cache: list[tuple[Any, Any, list[Any], Any]] = []
+    fdef._pyrn_param_cache = param_cache
+    fdef._pyrn_active_key = _NO_PARAM
+    fdef._pyrn_active_req = None
+    fdef._pyrn_param_wrapped = True
+
+    def _teardown_non_session_child_finalizers(fins: list[Any]) -> list[Any]:
+        kept: list[Any] = []
+        to_run: list[Any] = []
+        for fn in fins:
+            if isinstance(fn, functools.partial):
+                bound_self = getattr(fn.func, "__self__", None)
+                if (
+                    bound_self is not None
+                    and hasattr(bound_self, "scope")
+                    and getattr(bound_self, "scope", None) != "session"
+                ):
+                    to_run.append(fn)
+                    continue
+            kept.append(fn)
+        for fn in reversed(to_run):
+            fn()
+        return kept
+
+    def _wrapped_execute(request: Any) -> Any:
+        parent_keys: list[Any] = []
+        for argname in getattr(fdef, "argnames", ()) or ():
+            pdef = request._get_active_fixturedef(argname)
+            parent_keys.append(getattr(pdef, "_pyrn_active_key", _NO_PARAM))
+
+        own_key = fdef.cache_key(request)
+        comp_key = (own_key, tuple(parent_keys))
+
+        if fdef.cached_result is not None:
+            cur_key = getattr(fdef, "_pyrn_active_key", _NO_PARAM)
+            if cur_key is _NO_PARAM:
+                # Populated before wrapper was attached (non-parametrized or initial param).
+                if _cache_keys_equal(fdef.cached_result[1], own_key) and all(
+                    pk is _NO_PARAM for pk in parent_keys
+                ):
+                    fdef._pyrn_active_key = comp_key
+                    if fdef.cached_result[2] is not None:
+                        exc, exc_tb = fdef.cached_result[2]
+                        raise exc.with_traceback(exc_tb)
+                    return fdef.cached_result[0]
+            elif _cache_keys_equal(cur_key, comp_key):
+                if fdef.cached_result[2] is not None:
+                    exc, exc_tb = fdef.cached_result[2]
+                    raise exc.with_traceback(exc_tb)
+                return fdef.cached_result[0]
+
+            # Switching between parametrized session instances: tear down any non-session
+            # dependent fixtures (module/class/function) and stash this session instance!
+            remaining_fins = _teardown_non_session_child_finalizers(list(fdef._finalizers))
+            param_cache.append(
+                (
+                    cur_key if cur_key is not _NO_PARAM else (fdef.cached_result[1], ()),
+                    fdef.cached_result,
+                    remaining_fins,
+                    getattr(fdef, "_pyrn_active_req", None),
+                )
+            )
+            fdef.cached_result = None
+            fdef._finalizers.clear()
+            fdef._pyrn_active_key = _NO_PARAM
+
+        # Check stashed param instances for a cache hit.
+        for idx, (stashed_key, stashed_res, stashed_fins, stashed_req) in enumerate(param_cache):
+            if _cache_keys_equal(stashed_key, comp_key):
+                param_cache.pop(idx)
+                fdef.cached_result = stashed_res
+                fdef._finalizers[:] = stashed_fins
+                fdef._pyrn_active_key = stashed_key
+                fdef._pyrn_active_req = stashed_req
+                if stashed_res[2] is not None:
+                    exc, exc_tb = stashed_res[2]
+                    raise exc.with_traceback(exc_tb)
+                return stashed_res[0]
+
+        # Cold setup for this param combination.
+        try:
+            return orig_execute(request)
+        finally:
+            if fdef.cached_result is not None:
+                fdef._pyrn_active_key = comp_key
+                fdef._pyrn_active_req = request
+
+    def _wrapped_finish(request: Any) -> None:
+        if not in_final_session_teardown[0]:
+            return orig_finish(request)
+        exceptions: list[BaseException] = []
+        if fdef.cached_result is not None:
+            try:
+                orig_finish(request)
+            except BaseException as exc:
+                exceptions.append(exc)
+        fdef._pyrn_active_key = _NO_PARAM
+        fdef._pyrn_active_req = None
+        while param_cache:
+            _, stashed_res, stashed_fins, stashed_req = param_cache.pop()
+            fdef.cached_result = stashed_res
+            fdef._finalizers[:] = stashed_fins
+            try:
+                orig_finish(stashed_req if stashed_req is not None else request)
+            except BaseException as exc:
+                exceptions.append(exc)
+        if len(exceptions) == 1:
+            raise exceptions[0]
+        if len(exceptions) > 1:
+            raise BaseExceptionGroup(
+                f'errors while tearing down session fixture "{getattr(fdef, "argname", "")}"',
+                exceptions,
+            )
+
+    fdef.execute = _wrapped_execute
+    fdef.finish = _wrapped_finish
+
+
 def _install_session_fixture_preserver(
     session: Any,
     saved_session_fdefs: dict[tuple[str, str], list[Any]],
+    in_final_session_teardown: list[bool],
 ) -> None:
-    """Wrap FixtureManager.parsefactories so saved scope='session' FixtureDefs keep cached_result across units."""
+    """Wrap FixtureManager.parsefactories so scope='session' FixtureDefs preserve cached instances across units."""
     fm = getattr(session, "_fixturemanager", None)
     if fm is None or not hasattr(fm, "_arg2node2fixturedefs"):
         return
+
+    # Wrap any scope='session' fixtures already loaded at boot (e.g. root/seed conftest.py).
+    arg2node2defs_init = getattr(fm, "_arg2node2fixturedefs", None)
+    if isinstance(arg2node2defs_init, dict):
+        for node_map in arg2node2defs_init.values():
+            if not isinstance(node_map, dict):
+                continue
+            for fdefs in node_map.values():
+                for fd in fdefs:
+                    if getattr(fd, "scope", None) == "session":
+                        _wrap_session_fdef_param_cache(fd, in_final_session_teardown)
+
     orig_parsefactories = fm.parsefactories
 
     def _reusing_parsefactories(*args: Any, **kwargs: Any) -> Any:
         res = orig_parsefactories(*args, **kwargs)
-        if not saved_session_fdefs:
-            return res
         node = kwargs.get("node")
         if node is None and len(args) == 1:
             node = args[0]
-        if node is None or node is session:
-            return res
-        dir_key = _normalize_collector_dir_key(node)
-        if dir_key is None:
+        if node is None:
             return res
         arg2node2defs = getattr(fm, "_arg2node2fixturedefs", None)
         if not isinstance(arg2node2defs, dict):
             return res
+        dir_key = _normalize_collector_dir_key(node) if node is not session else None
         for argname, node_map in arg2node2defs.items():
             if not isinstance(node_map, dict) or node not in node_map:
                 continue
-            saved_list = saved_session_fdefs.get((dir_key, argname))
-            if not saved_list:
-                continue
             current_list = node_map[node]
+            saved_list = (
+                saved_session_fdefs.get((dir_key, argname))
+                if (saved_session_fdefs and dir_key is not None)
+                else None
+            )
             updated = False
             for idx, new_fdef in enumerate(current_list):
                 if getattr(new_fdef, "scope", None) != "session":
                     continue
-                new_func = getattr(new_fdef, "func", None)
-                new_params = getattr(new_fdef, "params", None)
-                for old_fdef in saved_list:
-                    if (
-                        getattr(old_fdef, "scope", None) == "session"
-                        and getattr(old_fdef, "func", None) is new_func
-                        and _fixture_params_equal(getattr(old_fdef, "params", None), new_params)
-                    ):
-                        old_fdef.node = node
-                        old_fdef.baseid = getattr(node, "nodeid", old_fdef.baseid)
-                        current_list[idx] = old_fdef
-                        updated = True
-                        break
+                if saved_list:
+                    new_func = getattr(new_fdef, "func", None)
+                    new_params = getattr(new_fdef, "params", None)
+                    reused = False
+                    for old_fdef in saved_list:
+                        if (
+                            getattr(old_fdef, "scope", None) == "session"
+                            and getattr(old_fdef, "func", None) is new_func
+                            and _fixture_params_equal(
+                                getattr(old_fdef, "params", None), new_params
+                            )
+                        ):
+                            old_fdef.node = node
+                            old_fdef.baseid = getattr(node, "nodeid", old_fdef.baseid)
+                            _wrap_session_fdef_param_cache(old_fdef, in_final_session_teardown)
+                            current_list[idx] = old_fdef
+                            updated = True
+                            reused = True
+                            break
+                    if reused:
+                        continue
+                _wrap_session_fdef_param_cache(new_fdef, in_final_session_teardown)
             if updated:
                 node_map[node] = current_list
         return res
@@ -2094,47 +2671,179 @@ def _prepare_fixturemanager_for_unit(
                             saved_session_fdefs[(dir_key, argname)] = session_defs
 
     pending = getattr(fm, "_pending_conftests", None)
-    conftest_plugins = getattr(py_config.pluginmanager, "_conftest_plugins", None)
+    pm = py_config.pluginmanager
+    conftest_plugins = getattr(pm, "_conftest_plugins", None)
     if isinstance(pending, dict) and conftest_plugins:
-        rootpath = Path(str(py_config.rootpath)).resolve()
+        # Use pytest's registered (un-resolved) conftest path so symlinked/junctioned
+        # subdirectory conftest.py modules match pytest 9.2's un-resolved `collector.path`.
+        raw_rootpath = Path(os.path.abspath(str(py_config.rootpath)))
+        resolved_rootpath = Path(str(py_config.rootpath)).resolve()
         for cf_mod in conftest_plugins:
+            reg_name = pm.get_name(cf_mod) if hasattr(pm, "get_name") else None
             cf_file = getattr(cf_mod, "__file__", None)
-            if not cf_file:
-                continue
-            try:
-                cf_dir = Path(str(cf_file)).resolve().parent
-            except OSError:
-                continue
-            if cf_dir != rootpath:
+            placed = False
+            if isinstance(reg_name, str) and reg_name and os.path.isabs(reg_name):
+                cf_dir_raw = Path(os.path.abspath(reg_name)).parent
+                if cf_dir_raw != raw_rootpath:
+                    try:
+                        cf_dir_raw.relative_to(raw_rootpath)
+                        pending[cf_dir_raw] = cf_mod
+                        placed = True
+                    except ValueError:
+                        pass
+            if not placed and cf_file:
                 try:
-                    cf_dir.relative_to(rootpath)
-                    pending[cf_dir] = cf_mod
-                except ValueError:
-                    pass
+                    cf_dir_abs = Path(os.path.abspath(str(cf_file))).parent
+                except OSError:
+                    cf_dir_abs = None
+                if cf_dir_abs is not None and cf_dir_abs != raw_rootpath:
+                    try:
+                        cf_dir_abs.relative_to(raw_rootpath)
+                        pending[cf_dir_abs] = cf_mod
+                        placed = True
+                    except ValueError:
+                        pass
+                if not placed:
+                    try:
+                        cf_dir_res = Path(str(cf_file)).resolve().parent
+                    except OSError:
+                        continue
+                    if cf_dir_res != resolved_rootpath:
+                        try:
+                            cf_dir_res.relative_to(resolved_rootpath)
+                            pending[cf_dir_res] = cf_mod
+                        except ValueError:
+                            pass
+
+
+_IMPORT_TOKENS_CACHE: dict[int, frozenset[str]] = {}
+
+
+def _extract_import_line_tokens(mod: Any, mod_file: str) -> frozenset[str]:
+    """Return cached identifier tokens appearing on `import` statements of a repo module."""
+    mid = id(mod)
+    cached = _IMPORT_TOKENS_CACHE.get(mid)
+    if cached is not None:
+        return cached
+    tokens: set[str] = set()
+    try:
+        import re
+
+        src = Path(mod_file).read_text(encoding="utf-8", errors="ignore")
+        for line in src.splitlines():
+            if "import" in line:
+                tokens.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", line))
+    except OSError:
+        pass
+    frozen = frozenset(tokens)
+    _IMPORT_TOKENS_CACHE[mid] = frozen
+    return frozen
 
 
 def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, session: Any) -> None:
-    """Purge modified or deleted test modules from sys.modules and pytest caches."""
+    """Purge modified/deleted repo modules, transitive importers, and stale parent package attrs."""
     if not changed_paths:
         return
-    normalized_targets = {
-        str((project_root / p).resolve()).lower() if not os.path.isabs(p) else str(Path(p).resolve()).lower()
-        for p in changed_paths
+    import importlib
+
+    root_abs = os.path.normcase(os.path.normpath(os.path.abspath(str(project_root))))
+    root_real = os.path.normcase(os.path.normpath(os.path.realpath(str(project_root))))
+    root_prefixes = {
+        root_abs if root_abs.endswith(os.sep) else root_abs + os.sep,
+        root_real if root_real.endswith(os.sep) else root_real + os.sep,
     }
-    to_delete: list[str] = []
+    sys_skip_prefixes = tuple(
+        {
+            os.path.normcase(os.path.normpath(p)).rstrip(os.sep) + os.sep
+            for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
+            if p
+        }
+    )
+
+    normalized_targets: set[str] = set()
+    for p in changed_paths:
+        full = Path(p) if os.path.isabs(p) else (project_root / p)
+        normalized_targets.add(os.path.normcase(os.path.normpath(os.path.abspath(str(full)))))
+        with contextlib.suppress(OSError):
+            normalized_targets.add(os.path.normcase(os.path.normpath(os.path.realpath(str(full)))))
+
+    # Single O(N) scan filtering to in-repo modules without calling Path.resolve() on stdlib/site-packages.
+    repo_mods: dict[str, tuple[Any, str]] = {}
+    direct_deleted: set[str] = set()
     for mod_name, mod in list(sys.modules.items()):
         mod_file = getattr(mod, "__file__", None)
-        if not mod_file:
+        if not isinstance(mod_file, str) or not mod_file:
             continue
-        try:
-            resolved = str(Path(mod_file).resolve()).lower()
-        except OSError:
+        norm_f = os.path.normcase(os.path.normpath(mod_file))
+        in_repo = any(norm_f.startswith(rp) for rp in root_prefixes)
+        if not in_repo:
+            if any(norm_f.startswith(sp) for sp in sys_skip_prefixes):
+                continue
+            try:
+                norm_real = os.path.normcase(os.path.normpath(os.path.realpath(mod_file)))
+            except OSError:
+                continue
+            if not any(norm_real.startswith(rp) for rp in root_prefixes):
+                continue
+            norm_f = norm_real
+        if f"{os.sep}.venv{os.sep}" in norm_f:
             continue
-        if resolved in normalized_targets:
-            to_delete.append(mod_name)
-    for mod_name in to_delete:
-        sys.modules.pop(mod_name, None)
+        repo_mods[mod_name] = (mod, mod_file)
+        if norm_f in normalized_targets:
+            direct_deleted.add(mod_name)
+        else:
+            with contextlib.suppress(OSError):
+                if os.path.normcase(os.path.normpath(os.path.realpath(mod_file))) in normalized_targets:
+                    direct_deleted.add(mod_name)
 
+    # Expand package __init__.py deletions to child submodules and find transitive in-repo importers.
+    to_delete: set[str] = set(direct_deleted)
+    for mod_name in list(direct_deleted):
+        prefix = f"{mod_name}."
+        for candidate in repo_mods:
+            if candidate.startswith(prefix):
+                to_delete.add(candidate)
+
+    changed = True
+    while changed and to_delete:
+        changed = False
+        deleted_ids = {id(repo_mods[m][0]) for m in to_delete if m in repo_mods}
+        deleted_stems = {m.rsplit(".", 1)[-1] for m in to_delete}
+        for cand_name, (cand_mod, cand_file) in repo_mods.items():
+            if cand_name in to_delete:
+                continue
+            # Preserve unchanged conftest plugins registered with pytest's pluginmanager.
+            if os.path.basename(cand_file).lower() == "conftest.py":
+                continue
+            mod_dict = getattr(cand_mod, "__dict__", None)
+            referenced = False
+            if isinstance(mod_dict, dict):
+                for val in mod_dict.values():
+                    if id(val) in deleted_ids or getattr(val, "__module__", None) in to_delete:
+                        referenced = True
+                        break
+            if not referenced:
+                imp_tokens = _extract_import_line_tokens(cand_mod, cand_file)
+                if deleted_stems & imp_tokens:
+                    referenced = True
+            if referenced:
+                to_delete.add(cand_name)
+                changed = True
+
+    for mod_name in to_delete:
+        mod_obj = sys.modules.pop(mod_name, None)
+        if mod_obj is not None:
+            _IMPORT_TOKENS_CACHE.pop(id(mod_obj), None)
+        if "." in mod_name:
+            parent_name, child_attr = mod_name.rsplit(".", 1)
+            parent_mod = sys.modules.get(parent_name)
+            if parent_mod is not None and (
+                mod_obj is None or getattr(parent_mod, child_attr, None) is mod_obj
+            ):
+                with contextlib.suppress(AttributeError):
+                    delattr(parent_mod, child_attr)
+
+    importlib.invalidate_caches()
     if hasattr(session, "_collection_cache"):
         session._collection_cache.clear()
 
@@ -2145,6 +2854,23 @@ def _normalize_cov_list(raw: Any) -> list[str]:
     return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
 
 
+def _checkpoint_coverage_fast(cov: Any) -> None:
+    """Flush live coverage lines/arcs to disk without walking unexecuted source trees.
+
+    Full `cov.save()` runs `_post_save_work()`, which walks the entire `source=` tree
+    to touch 0%-covered files (~25 ms/call on 150+-file repos, compounding across 16
+    parallel workers). Intermediate crash-durability checkpoints only need executed
+    data flushed (~1.3 ms); final worker shutdown still runs `cov.stop(); cov.save()`.
+    """
+    collector = getattr(cov, "_collector", None)
+    data = getattr(cov, "_data", None)
+    if collector is not None and data is not None and hasattr(collector, "flush_data"):
+        collector.flush_data()
+        data.write()
+        return
+    cov.save()
+
+
 def _create_coverage_controller(
     cov_data_file: str | None,
     cov_source: list[str] | None = None,
@@ -2153,37 +2879,37 @@ def _create_coverage_controller(
     cov_config: str | None = None,
     cov_branch: bool = False,
 ) -> Any:
-    """Instantiate a CPython 3.12 sys.monitoring coverage controller when `--cov-sysmon` is enabled."""
+    """Instantiate a CPython 3.12 sys.monitoring coverage controller when `--cov-sysmon` is enabled.
+
+    Raises on missing `coverage` package or malformed `--cov-config` instead of silently returning None.
+    """
     if not cov_data_file:
         return None
-    try:
-        import coverage
+    import coverage
 
-        Path(cov_data_file).parent.mkdir(parents=True, exist_ok=True)
-        sources = _normalize_cov_list(cov_source)
-        includes = _normalize_cov_list(cov_include)
-        omits = _normalize_cov_list(cov_omit)
-        kwargs: dict[str, Any] = {
-            "data_file": cov_data_file,
-            "data_suffix": False,
-            "config_file": cov_config if cov_config else True,
-        }
-        if cov_branch:
-            kwargs["branch"] = True
-        if sources:
-            # Clear `source_pkgs` too so per-invocation `--cov-source` overrides pyproject `source_pkgs`.
-            kwargs["source"] = sources
-            kwargs["source_pkgs"] = []
-        elif includes:
-            # Clear config `source`/`source_pkgs` so coverage.py honors CLI `--cov-include`.
-            kwargs["source"] = []
-            kwargs["source_pkgs"] = []
-            kwargs["include"] = includes
-        if omits:
-            kwargs["omit"] = omits
-        return coverage.Coverage(**kwargs)
-    except Exception:
-        return None
+    Path(cov_data_file).parent.mkdir(parents=True, exist_ok=True)
+    sources = _normalize_cov_list(cov_source)
+    includes = _normalize_cov_list(cov_include)
+    omits = _normalize_cov_list(cov_omit)
+    kwargs: dict[str, Any] = {
+        "data_file": cov_data_file,
+        "data_suffix": False,
+        "config_file": cov_config if cov_config else True,
+    }
+    if cov_branch:
+        kwargs["branch"] = True
+    if sources:
+        # Clear `source_pkgs` too so per-invocation `--cov-source` overrides pyproject `source_pkgs`.
+        kwargs["source"] = sources
+        kwargs["source_pkgs"] = []
+    elif includes:
+        # Clear config `source`/`source_pkgs` so coverage.py honors CLI `--cov-include`.
+        kwargs["source"] = []
+        kwargs["source_pkgs"] = []
+        kwargs["include"] = includes
+    if omits:
+        kwargs["omit"] = omits
+    return coverage.Coverage(**kwargs)
 
 
 _CONFLICTING_ADDOPTS_WITH_ARG = frozenset(
@@ -2192,6 +2918,8 @@ _CONFLICTING_ADDOPTS_WITH_ARG = frozenset(
         "--numprocesses",
         "--maxprocesses",
         "--max-worker-restart",
+        "--maxschedchunk",
+        "--testrunuid",
         "--dist",
         "--tx",
         "--rsyncdir",
@@ -2232,6 +2960,43 @@ _CONFLICTING_ADDOPTS_BOOL = frozenset(
 )
 _DISABLED_WORKER_PLUGINS = frozenset(
     {"xdist", "xdist.looponfail", "cov", "pytest_cov", "cacheprovider"}
+)
+_ADDOPTS_CONFLICT_HINTS = (
+    "-n",
+    "--numprocesses",
+    "--maxprocesses",
+    "--max-worker-restart",
+    "--maxschedchunk",
+    "--testrunuid",
+    "--dist",
+    "--tx",
+    "--rsync",
+    "--cov",
+    "--no-cov",
+    "--lfnf",
+    "--last-failed",
+    "--junit",
+    "--looponfail",
+    "--boxed",
+    "--forked",
+    "--loadscope",
+    "--worksteal",
+    "--lf",
+    "--ff",
+    "--nf",
+    "--failed-first",
+    "--new-first",
+    "--cache-",
+    "-p",
+)
+_PYTEST_CONFIG_FILENAMES = (
+    "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
 )
 
 
@@ -2312,6 +3077,56 @@ def _extract_ini_overrides_and_inifile(
     return inifile, overrides
 
 
+def _may_have_conflicting_addopts(
+    project_root: Path,
+    inifile: str | None,
+    overrides: list[str],
+    seed_args: list[str],
+) -> bool:
+    """Fast pre-check before importing `determine_setup`: True iff active config/overrides may contain conflicting `addopts`."""
+    for ov in overrides:
+        if "addopts" in ov.lower():
+            return True
+
+    cand_files: list[Path] = []
+    if inifile:
+        p = Path(inifile)
+        if not p.is_absolute():
+            p = project_root / p
+        cand_files.append(p)
+    else:
+        seen_dirs: set[str] = set()
+        start_dirs: list[Path] = []
+        if seed_args:
+            sd = Path(seed_args[0])
+            start_dirs.append(sd if sd.is_dir() else sd.parent)
+        start_dirs.append(project_root)
+        for base in start_dirs:
+            cur = base
+            while True:
+                key = os.path.normcase(str(cur))
+                if key in seen_dirs:
+                    break
+                seen_dirs.add(key)
+                for fname in _PYTEST_CONFIG_FILENAMES:
+                    fp = cur / fname
+                    if fp.is_file():
+                        cand_files.append(fp)
+                parent = cur.parent
+                if parent == cur:
+                    break
+                cur = parent
+
+    for cfg_p in cand_files:
+        try:
+            text = cfg_p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return True
+        if "addopts" in text.lower() and any(h in text for h in _ADDOPTS_CONFLICT_HINTS):
+            return True
+    return False
+
+
 def _compute_sanitized_addopts_override(
     project_root: Path,
     config_file: str | None,
@@ -2319,22 +3134,27 @@ def _compute_sanitized_addopts_override(
     seed_args: list[str],
 ) -> str | None:
     """Inspect active pytest config `addopts`; return sanitized `-o addopts=...` value ONLY if conflicts exist."""
+    inifile, overrides = _extract_ini_overrides_and_inifile(config_file, extra_pytest_args)
+    if not _may_have_conflicting_addopts(project_root, inifile, overrides, seed_args):
+        return None
     try:
+        import shlex
         from _pytest.config.findpaths import determine_setup
     except Exception:
         return None
-    inifile, overrides = _extract_ini_overrides_and_inifile(config_file, extra_pytest_args)
     try:
-        sig = inspect.signature(determine_setup)
         kwargs: dict[str, Any] = {
             "inifile": inifile,
             "args": seed_args,
             "rootdir_cmd_arg": str(project_root),
             "invocation_dir": project_root,
+            "override_ini": overrides,
         }
-        if "override_ini" in sig.parameters:
-            kwargs["override_ini"] = overrides
-        _, _, inicfg, *_ = determine_setup(**kwargs)
+        try:
+            _, _, inicfg, *_ = determine_setup(**kwargs)
+        except TypeError:
+            kwargs.pop("override_ini", None)
+            _, _, inicfg, *_ = determine_setup(**kwargs)
     except Exception:
         return None
 
@@ -2429,23 +3249,6 @@ def main() -> int:
     if str(project_root) not in sys.path:
         sys.path.insert(0, str(project_root))
 
-    # Start coverage BEFORE importing pytest/Django/conftest or collecting test modules
-    # so top-level imports, class/function definitions, and module constants are measured
-    # with exact pytest-cov parity under CPython 3.12+ sys.monitoring.
-    cov_ctrl = _create_coverage_controller(
-        cov_data_file,
-        cov_source=boot_cov_source,
-        cov_include=boot_cov_include,
-        cov_omit=boot_cov_omit,
-        cov_config=boot_cov_config,
-        cov_branch=boot_cov_branch,
-    )
-    cov_running = False
-    if cov_ctrl is not None:
-        with contextlib.suppress(Exception):
-            cov_ctrl.start()
-            cov_running = True
-
     db_stats: dict[str, Any] = {
         "db_setup_ms": 0.0,
         "db_template_hit": False,
@@ -2454,27 +3257,59 @@ def main() -> int:
     if sqlite_template_path:
         _install_sqlite_template_hook(sqlite_template_path, db_stats)
 
+    import types
+
     import _pytest
     import pytest
-    import site
-    import sysconfig
     from _pytest.config import _prepareconfig
     from _pytest.main import Session
 
-    trusted_pytest_dir = os.path.realpath(os.path.dirname(_pytest.__file__))
-    _sc_paths = sysconfig.get_paths()
-    _site_candidates: list[str] = [
-        p for k in ("purelib", "platlib") for p in (_sc_paths.get(k),) if p
-    ]
-    if hasattr(site, "getsitepackages"):
-        with contextlib.suppress(Exception):
-            _site_candidates.extend(site.getsitepackages())
-    if hasattr(site, "getusersitepackages"):
-        with contextlib.suppress(Exception):
-            _usp = site.getusersitepackages()
-            if isinstance(_usp, str):
-                _site_candidates.append(_usp)
-    trusted_site_dirs = tuple(sorted({os.path.realpath(p) for p in _site_candidates if p}))
+    # Start coverage AFTER importing pytest internals (avoiding tracing ~150 pytest/pluggy
+    # modules during worker boot) and BEFORE `_prepareconfig`/conftest/Django/user code so
+    # all project imports, class/function definitions, and module constants are measured.
+    cov_ctrl: Any = None
+    cov_running = False
+    if cov_data_file:
+        try:
+            cov_ctrl = _create_coverage_controller(
+                cov_data_file,
+                cov_source=boot_cov_source,
+                cov_include=boot_cov_include,
+                cov_omit=boot_cov_omit,
+                cov_config=boot_cov_config,
+                cov_branch=boot_cov_branch,
+            )
+            if cov_ctrl is not None:
+                cov_ctrl.start()
+                cov_running = True
+        except Exception as exc:
+            sys.stderr.write(f"coverage initialization failed: {type(exc).__name__}: {exc}\n")
+            sys.stderr.flush()
+            return 2
+
+    _trusted_dirs_cache: list[tuple[str, tuple[str, ...]]] = []
+
+    def _get_trusted_dirs() -> tuple[str, tuple[str, ...]]:
+        if not _trusted_dirs_cache:
+            import site
+            import sysconfig
+
+            t_pytest = os.path.realpath(os.path.dirname(_pytest.__file__))
+            _sc_paths = sysconfig.get_paths()
+            _site_candidates: list[str] = [
+                p for k in ("purelib", "platlib") for p in (_sc_paths.get(k),) if p
+            ]
+            if hasattr(site, "getsitepackages"):
+                with contextlib.suppress(Exception):
+                    _site_candidates.extend(site.getsitepackages())
+            if hasattr(site, "getusersitepackages"):
+                with contextlib.suppress(Exception):
+                    _usp = site.getusersitepackages()
+                    if isinstance(_usp, str):
+                        _site_candidates.append(_usp)
+            t_site = tuple(sorted({os.path.realpath(p) for p in _site_candidates if p}))
+            _trusted_dirs_cache.append((t_pytest, t_site))
+        return _trusted_dirs_cache[0]
 
     root_s = str(project_root)
     if not root_s.endswith(os.sep):
@@ -2519,9 +3354,12 @@ def main() -> int:
     if conftest_seed_dir and Path(conftest_seed_dir).exists():
         seed_args.append(str(conftest_seed_dir))
 
-    sanitized_addopts = _compute_sanitized_addopts_override(
-        project_root, config_file, extra_pytest_args, seed_args
-    )
+    if "sanitized_addopts" in cfg:
+        sanitized_addopts: str | None = cfg.get("sanitized_addopts")
+    else:
+        sanitized_addopts = _compute_sanitized_addopts_override(
+            project_root, config_file, extra_pytest_args, seed_args
+        )
     if sanitized_addopts is not None:
         pytest_args.extend(["-o", f"addopts={sanitized_addopts}"])
 
@@ -2532,6 +3370,8 @@ def main() -> int:
     orig_env_addopts = os.environ.get("PYTEST_ADDOPTS")
     restored_env_addopts = False
     if orig_env_addopts:
+        import shlex
+
         with contextlib.suppress(ValueError):
             env_tokens = shlex.split(orig_env_addopts)
             kept_env_tokens = _strip_conflicting_addopts(env_tokens)
@@ -2570,7 +3410,7 @@ def main() -> int:
         conftest_mods = getattr(py_config.pluginmanager, "_conftest_plugins", None) or ()
         pfile = getattr(plugin, "__file__", None)
         is_repo_conftest = bool(
-            inspect.ismodule(plugin)
+            isinstance(plugin, types.ModuleType)
             and plugin in conftest_mods
             and isinstance(pfile, str)
             and Path(pfile).name == "conftest.py"
@@ -2604,9 +3444,13 @@ def main() -> int:
     module_safe_cache: dict[Path, bool] = {}
     runtest_hook_cache: dict[tuple[str, int], bool] = {}
     saved_session_fdefs: dict[tuple[str, str], list[Any]] = {}
-    _install_session_fixture_preserver(session, saved_session_fdefs)
+    in_final_session_teardown = [False]
+    _install_session_fixture_preserver(session, saved_session_fdefs, in_final_session_teardown)
     cached_collection_hooks_key: Any = None
     cached_has_unverified_hooks: bool = True
+    cov_save_count = 0
+    cov_save_budget_ms = 0.0
+    last_cov_save_t = time.perf_counter()
 
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 
@@ -2639,6 +3483,7 @@ def main() -> int:
                 if inv_paths:
                     worker_prior_non_static_files = True
                     _invalidate_changed_modules(inv_paths, project_root, session)
+                    tracer.on_invalidate(inv_paths)
                     module_safe_cache.clear()
                     runtest_hook_cache.clear()
                     cached_collection_hooks_key = None
@@ -2716,6 +3561,7 @@ def main() -> int:
 
             if changed_paths:
                 _invalidate_changed_modules(changed_paths, project_root, session)
+                tracer.on_invalidate(changed_paths)
                 module_safe_cache.clear()
                 runtest_hook_cache.clear()
                 cached_collection_hooks_key = None
@@ -2725,7 +3571,8 @@ def main() -> int:
             py_config.option.markexpr = markers if markers is not None else default_markexpr
             py_config.option.keyword = keyword if keyword is not None else default_keyword
 
-            # Ensure coverage is active BEFORE collection so module-import lines are captured.
+            # Ensure coverage is active BEFORE collection so module-import lines are captured,
+            # and always stop leftover coverage when a daemon unit runs without `--cov`.
             effective_cov_file = unit_cov_file or boot_cov_data_file
             if unit_cov_file is not None:
                 effective_cov_source = unit_cov_source
@@ -2746,28 +3593,50 @@ def main() -> int:
                 effective_cov_config,
                 effective_cov_branch,
             )
-            active_cov = cov_ctrl if effective_cov_file else None
-            if effective_cov_file and (
-                active_cov is None
-                or effective_cov_file != cov_data_file
-                or effective_cov_opts != cov_opts
-            ):
+            if not effective_cov_file:
                 if cov_ctrl is not None and cov_running:
                     with contextlib.suppress(Exception):
                         cov_ctrl.stop()
                         cov_ctrl.save()
                     cov_running = False
-                active_cov = _create_coverage_controller(
-                    effective_cov_file,
-                    cov_source=effective_cov_source,
-                    cov_include=effective_cov_include,
-                    cov_omit=effective_cov_omit,
-                    cov_config=effective_cov_config,
-                    cov_branch=effective_cov_branch,
-                )
-                cov_ctrl = active_cov
-                cov_data_file = effective_cov_file
-                cov_opts = effective_cov_opts
+                active_cov = None
+            else:
+                active_cov = cov_ctrl
+                if (
+                    active_cov is None
+                    or effective_cov_file != cov_data_file
+                    or effective_cov_opts != cov_opts
+                ):
+                    if cov_ctrl is not None and cov_running:
+                        with contextlib.suppress(Exception):
+                            cov_ctrl.stop()
+                            cov_ctrl.save()
+                        cov_running = False
+                    try:
+                        active_cov = _create_coverage_controller(
+                            effective_cov_file,
+                            cov_source=effective_cov_source,
+                            cov_include=effective_cov_include,
+                            cov_omit=effective_cov_omit,
+                            cov_config=effective_cov_config,
+                            cov_branch=effective_cov_branch,
+                        )
+                    except Exception as exc:
+                        cov_ctrl = None
+                        cov_data_file = None
+                        cov_running = False
+                        chan.send(
+                            {
+                                "event": "worker_error",
+                                "message": f"coverage initialization failed: {type(exc).__name__}: {exc}",
+                            }
+                        )
+                        continue
+                    cov_ctrl = active_cov
+                    cov_data_file = effective_cov_file
+                    cov_opts = effective_cov_opts
+                    cov_save_count = 0
+                    cov_save_budget_ms = 0.0
             continuous_cold_cov = bool(
                 boot_cov_data_file
                 and effective_cov_file == boot_cov_data_file
@@ -2775,9 +3644,18 @@ def main() -> int:
                 and active_cov is cov_ctrl
             )
             if active_cov is not None and not cov_running:
-                with contextlib.suppress(Exception):
+                try:
                     active_cov.start()
                     cov_running = True
+                except Exception as exc:
+                    cov_running = False
+                    chan.send(
+                        {
+                            "event": "worker_error",
+                            "message": f"coverage start failed: {type(exc).__name__}: {exc}",
+                        }
+                    )
+                    continue
 
             worker_plugin.reset_unit()
             worker_plugin.set_collect_targets(paths, project_root)
@@ -2790,6 +3668,7 @@ def main() -> int:
                 tracer.begin_collect()
             else:
                 tracer.pause()
+                tracer.untraced_imports_occurred = True
 
             t_col0 = time.perf_counter()
             collect_error: str | None = None
@@ -2804,6 +3683,8 @@ def main() -> int:
             except BaseException as exc:
                 if isinstance(exc, KeyboardInterrupt):
                     raise
+                import traceback
+
                 if isinstance(exc, pytest.exit.Exception):
                     exit_rc = getattr(exc, "returncode", None)
                     session_exited = (
@@ -2820,6 +3701,14 @@ def main() -> int:
 
             if collect_error or worker_plugin.collection_errors:
                 tracer.pause()
+                if active_cov is not None and cov_running:
+                    with contextlib.suppress(Exception):
+                        if not continuous_cold_cov:
+                            active_cov.stop()
+                            active_cov.save()
+                            cov_running = False
+                        else:
+                            _checkpoint_coverage_fast(active_cov)
                 worker_had_collect_errors = True
                 worker_prior_non_static_files = True
                 err_text = collect_error or "\n".join(worker_plugin.collection_errors)
@@ -2891,6 +3780,7 @@ def main() -> int:
                 if plugins_snapshot == cached_collection_hooks_key:
                     has_unverified_hooks = cached_has_unverified_hooks
                 else:
+                    trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
                     has_unverified_hooks = _has_unverified_collection_hooks(
                         py_config,
                         worker_plugin,
@@ -3008,6 +3898,8 @@ def main() -> int:
 
             total_items = len(items)
             unit_failures = 0
+            unit_teardown_error: str | None = None
+            last_cov_save_idx = -1
             capture_disabled = getattr(py_config.option, "capture", None) == "no"
             try:
                 for idx, item in enumerate(items):
@@ -3037,15 +3929,13 @@ def main() -> int:
 
                     aborted_by_exit = False
                     prev_testsfailed = getattr(session, "testsfailed", 0)
+                    nextitem = items[idx + 1] if idx + 1 < total_items else keepalive_sentinel
                     try:
                         if eligible:
                             res = _run_direct_fast_path(
-                                item, cleanup_funcs, session, keepalive_sentinel
+                                item, nextitem, cleanup_funcs, session
                             )
                         else:
-                            nextitem = (
-                                items[idx + 1] if idx + 1 < total_items else keepalive_sentinel
-                            )
                             res = _run_full_pytest_item(item, nextitem, worker_plugin)
                     except pytest.exit.Exception as exc:
                         exit_rc = getattr(exc, "returncode", None)
@@ -3082,6 +3972,31 @@ def main() -> int:
                         payload["trace"] = trace_rec
                     chan.send(payload)
 
+                    # Incrementally checkpoint coverage data so a later hard crash
+                    # (`os._exit(1)`) or `--test-timeout` preserves completed tests' coverage
+                    # while keeping cumulative checkpoint cost bounded on large suites.
+                    if active_cov is not None and cov_running:
+                        now_t = time.perf_counter()
+                        is_file_boundary = (
+                            idx + 1 < total_items
+                            and getattr(item, "path", None)
+                            != getattr(items[idx + 1], "path", None)
+                        )
+                        if (
+                            cov_save_count < 8
+                            or (is_file_boundary and cov_save_budget_ms < 25.0)
+                            or (now_t - last_cov_save_t) >= 0.25
+                        ):
+                            t_sv0 = time.perf_counter()
+                            with contextlib.suppress(Exception):
+                                _checkpoint_coverage_fast(active_cov)
+                            t_sv1 = time.perf_counter()
+                            if cov_save_count > 0:
+                                cov_save_budget_ms += (t_sv1 - t_sv0) * 1000.0
+                            cov_save_count += 1
+                            last_cov_save_t = t_sv1
+                            last_cov_save_idx = idx
+
                     if res["outcome"] in ("failed", "error"):
                         unit_failures += 1
                         worker_had_failures = True
@@ -3109,18 +4024,48 @@ def main() -> int:
                     os.chdir(project_root)
                 # Tear down module/class/function fixtures while coverage is still active so
                 # fixture-teardown paths are measured, while keeping session fixtures warm.
-                with contextlib.suppress(Exception):
+                try:
                     session._setupstate.teardown_exact(keepalive_sentinel)
-                # Keep cold-run worker coverage running continuously until worker shutdown so
-                # we avoid hundreds of redundant SQLite shard saves and sys.monitoring resets.
-                if active_cov is not None and cov_running and not continuous_cold_cov:
-                    with contextlib.suppress(Exception):
-                        active_cov.stop()
-                        active_cov.save()
-                    cov_running = False
+                except BaseException as exc:
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                    import traceback
+
+                    worker_had_failures = True
+                    unit_teardown_error = (
+                        f"unit teardown error: {traceback.format_exc().rstrip()}"
+                    )
+                # Keep cold-run worker coverage running continuously until worker shutdown,
+                # flushing a durable checkpoint at unit completion so a later worker crash
+                # preserves all earlier completed units' coverage.
+                if active_cov is not None and cov_running:
+                    if not continuous_cold_cov:
+                        with contextlib.suppress(Exception):
+                            active_cov.stop()
+                            active_cov.save()
+                        cov_running = False
+                    elif total_items == 0 or last_cov_save_idx != total_items - 1:
+                        with contextlib.suppress(Exception):
+                            _checkpoint_coverage_fast(active_cov)
+                        last_cov_save_t = time.perf_counter()
 
             if sqlite_template_path:
                 _reset_sqlite_from_template_if_active(sqlite_template_path)
+
+            if unit_teardown_error is not None:
+                chan.send(
+                    {
+                        "event": "test_result",
+                        "unit_id": unit_id,
+                        "nodeid": f"<unit teardown:{unit_id}>",
+                        "outcome": "error",
+                        "setup_ms": 0.0,
+                        "call_ms": 0.0,
+                        "teardown_ms": 0.0,
+                        "fast_path": False,
+                        "longrepr": unit_teardown_error,
+                    }
+                )
 
             db_delta_ms = round(max(0.0, float(db_stats["db_setup_ms"]) - db_before_ms), 3)
             hits_delta = max(0, int(db_stats["db_template_hits"]) - hits_before)
@@ -3141,17 +4086,20 @@ def main() -> int:
                 cov_ctrl.stop()
                 cov_ctrl.save()
         teardown_errors: list[str] = []
+        in_final_session_teardown[0] = True
         try:
             session._setupstate.teardown_exact(None)
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 raise
+            import traceback
+
             teardown_errors.append(f"session teardown error: {traceback.format_exc().rstrip()}")
 
         if session_exited is not None:
             session_exitstatus = session_exited
         elif worker_had_collect_errors:
-            session_exitstatus = int(pytest.ExitCode.INTERRUPTED)
+            session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
         elif worker_had_failures or teardown_errors:
             session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
         elif not worker_executed_any_test:
@@ -3159,12 +4107,22 @@ def main() -> int:
         else:
             session_exitstatus = int(pytest.ExitCode.OK)
 
+        # TerminalReporter.pytest_sessionfinish asserts `_keyboardinterrupt_memo is not None`
+        # whenever `exitstatus == ExitCode.INTERRUPTED`. Never pass INTERRUPTED unless pytest
+        # actually recorded a keyboard-interrupt exception memo.
+        if session_exitstatus == int(pytest.ExitCode.INTERRUPTED):
+            tr = py_config.pluginmanager.get_plugin("terminalreporter")
+            if tr is not None and getattr(tr, "_keyboardinterrupt_memo", None) is None:
+                session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
+
         session.exitstatus = session_exitstatus
         try:
             py_config.hook.pytest_sessionfinish(session=session, exitstatus=session_exitstatus)
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 raise
+            import traceback
+
             teardown_errors.append(
                 f"pytest_sessionfinish error: {traceback.format_exc().rstrip()}"
             )

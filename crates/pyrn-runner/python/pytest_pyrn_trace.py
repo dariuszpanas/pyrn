@@ -95,6 +95,44 @@ def _normalize_repo_rel(
     return rel
 
 
+_STDLIB_DIR_NORM = (
+    os.path.normcase(os.path.normpath(os.path.dirname(os.__file__))).rstrip(os.sep) + os.sep
+)
+_STDLIB_DIR_REAL_NORM = (
+    os.path.normcase(os.path.normpath(os.path.realpath(os.path.dirname(os.__file__)))).rstrip(
+        os.sep
+    )
+    + os.sep
+)
+_SOCKETPAIR_STDLIB_FILES = frozenset(
+    {"socket.py", "windows_utils.py", "proactor_events.py", "selector_events.py"}
+)
+_SOCKETPAIR_FUNC_NAMES = frozenset({"socketpair", "_fallback_socketpair", "_make_self_pipe"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _build_non_benign_venv_src_prefixes(root: Path) -> tuple[str, ...]:
+    """Return normalized `<venv>/src/` prefixes for editable VCS checkouts inside virtualenvs."""
+    root_norms: set[str] = set()
+    for variant in (os.path.abspath(str(root)), os.path.realpath(str(root))):
+        rn = os.path.normcase(os.path.normpath(variant))
+        if rn:
+            root_norms.add(rn)
+
+    venv_roots = (sys.prefix, sys.exec_prefix, str(root / ".venv"))
+    prefixes: set[str] = set()
+    for vroot in venv_roots:
+        if not vroot:
+            continue
+        for variant in (os.path.abspath(vroot), os.path.realpath(vroot)):
+            vnorm = os.path.normcase(os.path.normpath(variant))
+            if not vnorm or vnorm in root_norms:
+                continue
+            src_dir = os.path.join(vnorm, "src")
+            prefixes.add(src_dir if src_dir.endswith(os.sep) else src_dir + os.sep)
+    return tuple(sorted(prefixes))
+
+
 def _build_benign_external_prefixes(root: Path) -> tuple[str, ...]:
     import site
     import sysconfig
@@ -165,6 +203,7 @@ def _is_benign_external_path(
     root_str: str,
     root_lower: str,
     benign_prefixes: tuple[str, ...],
+    non_benign_prefixes: tuple[str, ...] = (),
 ) -> bool:
     if not isinstance(path_like, (str, os.PathLike)):
         return True
@@ -195,6 +234,9 @@ def _is_benign_external_path(
         or ".egg-info" in norm
     ):
         return True
+    for nb_pref in non_benign_prefixes:
+        if norm.startswith(nb_pref) or norm == nb_pref.rstrip(os.sep):
+            return False
     root_norm = os.path.normcase(os.path.normpath(root_str.rstrip("\\/")))
     root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
     if norm == root_norm or norm.startswith(root_prefix):
@@ -206,12 +248,41 @@ def _is_benign_external_path(
         real = os.path.realpath(abs_path)
         norm_real = os.path.normcase(os.path.normpath(real))
         if norm_real != norm:
+            for nb_pref in non_benign_prefixes:
+                if norm_real.startswith(nb_pref) or norm_real == nb_pref.rstrip(os.sep):
+                    return False
             if norm_real == root_norm or norm_real.startswith(root_prefix):
                 return True
             for pref in benign_prefixes:
                 if norm_real.startswith(pref) or norm_real == pref.rstrip(os.sep):
                     return True
     return False
+
+
+def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
+    """Return True iff a `socket.connect` audit event is CPython stdlib `socketpair()` / asyncio self-pipe loopback setup."""
+    addr = args[1] if len(args) > 1 else None
+    if not isinstance(addr, tuple) or len(addr) < 2:
+        return False
+    host = addr[0]
+    if not isinstance(host, str) or host not in _LOOPBACK_HOSTS:
+        return False
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        return False
+    if frame is None:
+        return False
+    code = frame.f_code
+    if code.co_name not in _SOCKETPAIR_FUNC_NAMES:
+        return False
+    fname = code.co_filename
+    if not fname or fname.startswith("<"):
+        return False
+    norm_f = os.path.normcase(os.path.normpath(fname))
+    if os.path.basename(norm_f) not in _SOCKETPAIR_STDLIB_FILES:
+        return False
+    return norm_f.startswith(_STDLIB_DIR_NORM) or norm_f.startswith(_STDLIB_DIR_REAL_NORM)
 
 
 @dataclass
@@ -253,7 +324,11 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 if not rel.endswith(".pyc"):
                     cap.read_assets.add(rel)
             elif not _is_benign_external_path(
-                path_arg, tracer.root_str, tracer.root_lower, tracer.benign_external_prefixes
+                path_arg,
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.benign_external_prefixes,
+                tracer.non_benign_venv_src_prefixes,
             ):
                 cap.taint_reasons.add("dynamic:external_file_read")
     elif event in ("os.listdir", "os.scandir"):
@@ -272,7 +347,8 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 if rel is not None:
                     cap.read_assets.add(rel)
     elif event == "socket.connect":
-        cap.taint_reasons.add("dynamic:socket.connect")
+        if not _is_stdlib_socketpair_connect(args):
+            cap.taint_reasons.add("dynamic:socket.connect")
 
 
 def _install_environ_read_proxy() -> None:
@@ -323,6 +399,7 @@ class _PyrnTracer:
         self.root_str = root_s
         self.root_lower = root_s.lower()
         self.benign_external_prefixes = _build_benign_external_prefixes(self.root)
+        self.non_benign_venv_src_prefixes = _build_non_benign_venv_src_prefixes(self.root)
         self.out_path = out_path
         self.granularity = granularity
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
@@ -336,6 +413,10 @@ class _PyrnTracer:
         self.records: list[dict[str, Any]] = []
         self.session_start_ns = time.perf_counter_ns()
         self.tool_id: int | None = None
+        self.repo_tool_id: int | None = None
+        self._repo_code_rels: dict[Any, str] = {}
+        self._fired_repo_codes: set[Any] = set()
+        self._all_repo_codes: set[Any] = set()
         self.backend = "none"
         self.restart_count = 0
         self._filename_cache: dict[str, str | None] = {}
@@ -358,15 +439,29 @@ class _PyrnTracer:
 
         if hasattr(sys, "monitoring"):
             mon = sys.monitoring
+            claimed: list[int] = []
             for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
                 try:
-                    mon.use_tool_id(candidate, "pyrn-tia")
-                    self.tool_id = candidate
-                    break
+                    name = "pyrn-tia" if not claimed else "pyrn-tia-repo"
+                    mon.use_tool_id(candidate, name)
+                    claimed.append(candidate)
+                    if len(claimed) == 2:
+                        break
                 except ValueError:
                     continue
-            if self.tool_id is not None:
-                audit_suffix = "+audit+environ" if self.enable_audit else "+environ"
+            audit_suffix = "+audit+environ" if self.enable_audit else "+environ"
+            if len(claimed) == 2:
+                self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
+                self.backend = f"sys.monitoring.PY_START+LOCAL({self.granularity}){audit_suffix}"
+                mon.register_callback(
+                    self.tool_id, mon.events.PY_START, self._on_discover_py_start
+                )
+                mon.register_callback(
+                    self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
+                )
+                mon.set_events(self.tool_id, mon.events.PY_START)
+            elif len(claimed) == 1:
+                self.tool_id = claimed[0]
                 self.backend = f"sys.monitoring.PY_START+DISABLE({self.granularity}){audit_suffix}"
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
                 mon.set_events(self.tool_id, mon.events.PY_START)
@@ -384,13 +479,72 @@ class _PyrnTracer:
         self._installed = False
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
-        if self.tool_id is not None and hasattr(sys, "monitoring"):
+        if hasattr(sys, "monitoring"):
             mon = sys.monitoring
-            with contextlib.suppress(Exception):
-                mon.set_events(self.tool_id, 0)
-                mon.register_callback(self.tool_id, mon.events.PY_START, None)
-                mon.free_tool_id(self.tool_id)
-            self.tool_id = None
+            if self.repo_tool_id is not None:
+                with contextlib.suppress(Exception):
+                    for code in self._all_repo_codes:
+                        with contextlib.suppress(Exception):
+                            mon.set_local_events(self.repo_tool_id, code, 0)
+                    mon.set_events(self.repo_tool_id, 0)
+                    mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
+                    mon.free_tool_id(self.repo_tool_id)
+                self.repo_tool_id = None
+            if self.tool_id is not None:
+                with contextlib.suppress(Exception):
+                    mon.set_events(self.tool_id, 0)
+                    mon.register_callback(self.tool_id, mon.events.PY_START, None)
+                    mon.free_tool_id(self.tool_id)
+                self.tool_id = None
+        self._repo_code_rels.clear()
+        self._fired_repo_codes.clear()
+        self._all_repo_codes.clear()
+
+    def _record_repo_hit(self, cap: _ActiveTestCapture, rel: str, code: Any) -> None:
+        cap.executed_py_files.add(rel)
+        if self.granularity == "file":
+            self.file_py_accum.add(rel)
+        if self.capture_symbols:
+            sym = f"{rel}::{code.co_qualname}"
+            cap.executed_symbols.add(sym)
+            if self.granularity == "file":
+                self.file_sym_accum.add(sym)
+
+    def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
+        del instruction_offset
+        rel = self._rel_cached(code.co_filename)
+        if rel is not None:
+            self._repo_code_rels[code] = rel
+            self._all_repo_codes.add(code)
+            cap = self.active
+            if cap is not None:
+                self._fired_repo_codes.add(code)
+                self._record_repo_hit(cap, rel, code)
+            else:
+                repo_tid = self.repo_tool_id
+                if repo_tid is not None:
+                    sys.monitoring.set_local_events(
+                        repo_tid, code, sys.monitoring.events.PY_START
+                    )
+        return sys.monitoring.DISABLE
+
+    def _on_repo_py_start(self, code: Any, instruction_offset: int) -> Any:
+        del instruction_offset
+        cap = self.active
+        if cap is None:
+            return None
+        repo_tid = self.repo_tool_id
+        if repo_tid is not None:
+            sys.monitoring.set_local_events(repo_tid, code, 0)
+        self._fired_repo_codes.add(code)
+        rel = self._repo_code_rels.get(code)
+        if rel is None:
+            rel = self._rel_cached(code.co_filename)
+            if rel is not None:
+                self._repo_code_rels[code] = rel
+        if rel is not None:
+            self._record_repo_hit(cap, rel, code)
+        return None
 
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
@@ -399,14 +553,7 @@ class _PyrnTracer:
             return sys.monitoring.DISABLE
         rel = self._rel_cached(code.co_filename)
         if rel is not None:
-            cap.executed_py_files.add(rel)
-            if self.granularity == "file":
-                self.file_py_accum.add(rel)
-            if self.capture_symbols:
-                sym = f"{rel}::{code.co_qualname}"
-                cap.executed_symbols.add(sym)
-                if self.granularity == "file":
-                    self.file_sym_accum.add(sym)
+            self._record_repo_hit(cap, rel, code)
         return sys.monitoring.DISABLE
 
     def begin_test(self, item: pytest.Item) -> None:
@@ -437,8 +584,18 @@ class _PyrnTracer:
         )
 
         if should_restart and self.tool_id is not None and hasattr(sys, "monitoring"):
-            sys.monitoring.restart_events()
-            self.restart_count += 1
+            mon = sys.monitoring
+            if self.repo_tool_id is not None:
+                if self._fired_repo_codes:
+                    py_start = mon.events.PY_START
+                    repo_tid = self.repo_tool_id
+                    for code in self._fired_repo_codes:
+                        mon.set_local_events(repo_tid, code, py_start)
+                    self._fired_repo_codes.clear()
+                    self.restart_count += 1
+            else:
+                mon.restart_events()
+                self.restart_count += 1
 
     def end_test(self, outcome: str) -> None:
         cap = self.active
