@@ -771,6 +771,7 @@ pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) explicit_testpaths: bool,
     pub(crate) active_plugins: Vec<String>,
     pub(crate) extra_pythonpath: Vec<String>,
+    pub(crate) configured_report_outputs: Vec<PathBuf>,
 }
 
 fn read_text_lossy(path: &Path) -> Option<String> {
@@ -1591,12 +1592,18 @@ fn resolve_effective_discovery_config_with_env(
     collect_active_plugins_from_tokens(&env_tokens, &mut active_plugins);
     collect_active_plugins_from_tokens(options.extra_pytest_args, &mut active_plugins);
 
+    let mut configured_report_outputs = Vec::new();
+    collect_report_outputs_from_tokens(&config_addopts_tokens, &mut configured_report_outputs);
+    collect_report_outputs_from_tokens(&env_tokens, &mut configured_report_outputs);
+    collect_report_outputs_from_tokens(options.extra_pytest_args, &mut configured_report_outputs);
+
     EffectiveDiscoveryConfig {
         config: cfg,
         doctest_modules: cli_doctest_modules || addopts_doctest,
         explicit_testpaths,
         active_plugins,
         extra_pythonpath,
+        configured_report_outputs,
     }
 }
 
@@ -5222,7 +5229,11 @@ fn parse_module_fixtures_recursive(
     depth: usize,
 ) -> ConftestFixtureSummary {
     if depth >= 8 {
-        return ConftestFixtureSummary::default();
+        return ConftestFixtureSummary {
+            dynamic_module_scope: true,
+            has_unresolved_wildcard_or_plugin: true,
+            ..ConftestFixtureSummary::default()
+        };
     }
     let canon = clean_canonical_path(
         fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf()),
@@ -5279,11 +5290,16 @@ fn parse_module_fixtures_recursive(
                             .extend(sub.unresolved_imported_names);
                         summary.defs.extend(sub.defs);
                     } else {
+                        // An unresolvable external `pytest_plugins` module may register
+                        // `autouse=True` module/package-scoped fixtures that affect even
+                        // parameterless tests; fail closed like unresolved `-p <plugin>`.
                         summary.has_unresolved_wildcard_or_plugin = true;
+                        summary.dynamic_module_scope = true;
                     }
                 }
             } else {
                 summary.has_unresolved_wildcard_or_plugin = true;
+                summary.dynamic_module_scope = true;
             }
             continue;
         }
@@ -5338,7 +5354,10 @@ fn parse_module_fixtures_recursive(
             } else {
                 match items {
                     ParsedFromImportItems::Wildcard => {
+                        // An unresolvable wildcard import into a `conftest.py` or plugin module
+                        // may introduce `autouse=True` module/package-scoped fixtures.
                         summary.has_unresolved_wildcard_or_plugin = true;
+                        summary.dynamic_module_scope = true;
                     }
                     ParsedFromImportItems::Named(pairs) => {
                         for (_, alias) in pairs {
@@ -5797,6 +5816,7 @@ fn resolve_test_file_direct_fixture_imports(
                 // Any `pytest_plugins = ...` assignment in a test file loads plugins dynamically
                 // at module import/collection time; fail closed conservatively.
                 summary.dynamic_module_scope = true;
+                summary.has_unresolved_wildcard_or_plugin = true;
                 continue;
             }
             if is_module_hook_name(lhs) {
@@ -5862,9 +5882,11 @@ fn resolve_test_file_direct_fixture_imports(
             } else {
                 match items {
                     ParsedFromImportItems::Wildcard => {
-                        if !requested.is_empty() {
-                            summary.has_unresolved_wildcard_or_plugin = true;
-                        }
+                        // An unresolvable wildcard import directly in a test file may pull in
+                        // `autouse=True` module-scoped fixtures or module hooks (`setup_module`),
+                        // affecting even parameterless tests; fail closed.
+                        summary.has_unresolved_wildcard_or_plugin = true;
+                        summary.dynamic_module_scope = true;
                     }
                     ParsedFromImportItems::Named(pairs) => {
                         for (_, alias) in pairs {
@@ -8140,15 +8162,303 @@ fn hash_file_for_fingerprint(path: &Path, size: u64) -> Option<[u8; 32]> {
     Some(*blake3::hash(&bytes).as_bytes())
 }
 
+fn extract_cov_report_output_path(spec: &str) -> Option<PathBuf> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let (head, tail) = match trimmed.split_once(':') {
+        Some((k, rest)) => (k.trim().to_ascii_lowercase(), Some(rest.trim())),
+        None => (trimmed.to_ascii_lowercase(), None),
+    };
+    match head.as_str() {
+        "xml" => Some(PathBuf::from(
+            tail.filter(|s| !s.is_empty()).unwrap_or("coverage.xml"),
+        )),
+        "json" => Some(PathBuf::from(
+            tail.filter(|s| !s.is_empty()).unwrap_or("coverage.json"),
+        )),
+        "html" => Some(PathBuf::from(
+            tail.filter(|s| !s.is_empty()).unwrap_or("htmlcov"),
+        )),
+        "lcov" => Some(PathBuf::from(
+            tail.filter(|s| !s.is_empty()).unwrap_or("coverage.lcov"),
+        )),
+        _ => None,
+    }
+}
+
+fn push_unique_report_path(out: &mut Vec<PathBuf>, p: PathBuf) {
+    if !p.as_os_str().is_empty() && !out.contains(&p) {
+        out.push(p);
+    }
+}
+
+fn collect_report_outputs_from_tokens(tokens: &[String], out: &mut Vec<PathBuf>) {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].trim();
+        if tok == "--" {
+            break;
+        }
+        if let Some(val) = tok
+            .strip_prefix("--junitxml=")
+            .or_else(|| tok.strip_prefix("--junit-xml="))
+            .or_else(|| tok.strip_prefix("--report-log="))
+            .or_else(|| tok.strip_prefix("--result-log="))
+            .or_else(|| tok.strip_prefix("--html="))
+        {
+            let clean = val.trim();
+            if !clean.is_empty() {
+                push_unique_report_path(out, PathBuf::from(clean));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--json-report-file=") {
+            let clean = val.trim();
+            if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") {
+                push_unique_report_path(out, PathBuf::from(clean));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--cov-report=") {
+            if let Some(p) = extract_cov_report_output_path(val) {
+                push_unique_report_path(out, p);
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--junitxml" | "--junit-xml" | "--report-log" | "--result-log" | "--html"
+        ) && let Some(next) = tokens.get(i + 1)
+        {
+            let clean = next.trim();
+            if !clean.is_empty() {
+                push_unique_report_path(out, PathBuf::from(clean));
+            }
+            i += 2;
+            continue;
+        }
+        if tok == "--json-report-file"
+            && let Some(next) = tokens.get(i + 1)
+        {
+            let clean = next.trim();
+            if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") {
+                push_unique_report_path(out, PathBuf::from(clean));
+            }
+            i += 2;
+            continue;
+        }
+        if tok == "--cov-report"
+            && let Some(next) = tokens.get(i + 1)
+        {
+            if let Some(p) = extract_cov_report_output_path(next) {
+                push_unique_report_path(out, p);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Collect explicitly configured report/coverage output paths from CLI/caller options,
+/// `--cov-report` specs, pytest config `addopts` (honoring `-c` and `-o addopts=...`),
+/// `PYTEST_ADDOPTS`, and passthrough `extra_pytest_args`.
+#[must_use]
+pub fn collect_configured_report_output_paths(
+    project_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+    explicit_report_outputs: &[PathBuf],
+    cov_report_specs: &[String],
+) -> Vec<PathBuf> {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let eff = resolve_effective_discovery_config_with_env(
+        &root_canon,
+        base,
+        &DiscoveryOptions {
+            config_file,
+            extra_pytest_args,
+            doctest_modules: false,
+        },
+        env_addopts,
+    );
+    let mut out = eff.configured_report_outputs;
+    for path in explicit_report_outputs {
+        push_unique_report_path(&mut out, path.clone());
+    }
+    for spec in cov_report_specs {
+        if let Some(p) = extract_cov_report_output_path(spec) {
+            push_unique_report_path(&mut out, p);
+        }
+    }
+    out
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn strip_repo_root_posix(root_canon: &Path, candidate: &Path) -> Option<String> {
+    if let Ok(rel) = candidate.strip_prefix(root_canon) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let clean = rel_str.trim_start_matches("./").trim_end_matches('/');
+        return (!clean.is_empty()).then(|| clean.to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let root_str = root_canon
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned();
+        let cand_str = candidate
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned();
+        let root_low = root_str.to_ascii_lowercase();
+        let cand_low = cand_str.to_ascii_lowercase();
+        if cand_low.len() > root_low.len()
+            && cand_low.starts_with(&root_low)
+            && cand_str.as_bytes()[root_str.len()] == b'/'
+        {
+            let tail = cand_str[root_str.len() + 1..].trim_end_matches('/');
+            if !tail.is_empty() {
+                return Some(tail.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_via_existing_ancestor(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let mut base = if cur.exists() {
+        clean_canonical_path(fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf()))
+    } else {
+        clean_canonical_path(cur.to_path_buf())
+    };
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    lexically_normalize_path(&base)
+}
+
+fn normalize_excluded_repo_rel_paths(
+    root_canon: &Path,
+    excluded_outputs: &[PathBuf],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_key = |rel: String| {
+        if rel.is_empty() || rel == "." {
+            return;
+        }
+        #[cfg(windows)]
+        let key = rel.to_ascii_lowercase();
+        #[cfg(not(windows))]
+        let key = rel;
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    };
+    for raw in excluded_outputs {
+        if raw.as_os_str().is_empty() {
+            continue;
+        }
+        let joined = if raw.is_absolute() {
+            clean_canonical_path(raw.to_path_buf())
+        } else {
+            root_canon.join(raw)
+        };
+        let lexical = lexically_normalize_path(&joined);
+        if let Some(rel) = strip_repo_root_posix(root_canon, &lexical) {
+            push_key(rel);
+        }
+        let via_ancestor = resolve_via_existing_ancestor(&lexical);
+        if let Some(rel) = strip_repo_root_posix(root_canon, &via_ancestor) {
+            push_key(rel);
+        }
+    }
+    out
+}
+
+fn is_excluded_report_output(rel: &str, excluded_rels: &[String]) -> bool {
+    if excluded_rels.is_empty() {
+        return false;
+    }
+    let trimmed = rel.trim_start_matches("./").trim_end_matches('/');
+    #[cfg(windows)]
+    let candidate = trimmed.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let candidate = trimmed;
+    excluded_rels.iter().any(|ex| {
+        candidate == ex.as_str()
+            || (candidate.len() > ex.len()
+                && candidate.starts_with(ex.as_str())
+                && candidate.as_bytes()[ex.len()] == b'/')
+    })
+}
+
 /// Scan the repository with sound stat-cached BLAKE3 content verification (catches equal-
 /// `(mtime_ns, size)` edits within the racy window, follows symlinks without cycles, covers
 /// non-Python repo data assets and arbitrary directory depths, and respects
 /// `PyrnConfig.python_files` globs like `test_*.py` and `*_test.py`).
 #[must_use]
 pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFingerprint {
+    scan_repo_fingerprint_excluding(project_root, config, &[])
+}
+
+/// Like [`scan_repo_fingerprint`], excluding explicitly configured in-repo report/coverage output
+/// files or directories so repeated daemon runs writing configured outputs do not change
+/// `core_epoch` or trigger warm worker pool recycling.
+#[must_use]
+pub fn scan_repo_fingerprint_excluding(
+    project_root: &Path,
+    config: &PyrnConfig,
+    excluded_outputs: &[PathBuf],
+) -> RepoFingerprint {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
+    let excluded_rels = normalize_excluded_repo_rel_paths(&root_canon, excluded_outputs);
     #[cfg(unix)]
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -8193,7 +8503,25 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
                 } else {
                     e.depth() + 1
                 };
-                !pyrn_core::tree::should_skip_repo_dir(e.path(), name, depth_from_root)
+                if pyrn_core::tree::should_skip_repo_dir(e.path(), name, depth_from_root) {
+                    return false;
+                }
+                if !excluded_rels.is_empty() {
+                    let dir_rel = if rel_prefix.is_empty() {
+                        to_rel_posix(&root_canon, e.path())
+                    } else {
+                        let sub = to_rel_posix(&walk_root, e.path());
+                        if sub.is_empty() {
+                            rel_prefix.clone()
+                        } else {
+                            format!("{rel_prefix}/{sub}")
+                        }
+                    };
+                    if !dir_rel.is_empty() && is_excluded_report_output(&dir_rel, &excluded_rels) {
+                        return false;
+                    }
+                }
+                true
             })
             .flatten()
         {
@@ -8214,7 +8542,7 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
                     format!("{rel_prefix}/{sub}")
                 }
             };
-            if rel.is_empty() {
+            if rel.is_empty() || is_excluded_report_output(&rel, &excluded_rels) {
                 continue;
             }
 

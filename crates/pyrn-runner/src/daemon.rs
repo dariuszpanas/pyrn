@@ -13,9 +13,10 @@
 
 use crate::compute_runtime_env_fingerprint;
 use crate::discovery::{
-    DiscoveredFile, DiscoveryOptions, RepoFingerprint, compute_migrations_hash,
-    diff_changed_test_files, discover_test_files_with_options_and_env, merge_explicit_allowlists,
-    normalize_ignore_entries, resolve_targets, scan_repo_fingerprint,
+    DiscoveredFile, DiscoveryOptions, RepoFingerprint, collect_configured_report_output_paths,
+    compute_migrations_hash, diff_changed_test_files, discover_test_files_with_options_and_env,
+    merge_explicit_allowlists, normalize_ignore_entries, resolve_targets,
+    scan_repo_fingerprint_excluding,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -161,6 +162,8 @@ struct DaemonRuntime {
     active_passthrough_stdout: bool,
     /// Subdirectory `conftest.py` parent directories loaded by warm workers since the last recycle.
     loaded_subdir_conftests: BTreeSet<PathBuf>,
+    /// Explicitly configured report/coverage output paths excluded from repository fingerprinting.
+    excluded_report_outputs: BTreeSet<PathBuf>,
     /// True once at least one run executed on the current warm pool (so subsequent `--cov` runs
     /// recycle fresh workers to measure module import-time definitions accurately).
     pool_has_executed_runs: bool,
@@ -473,7 +476,19 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
 
     let t_boot = Instant::now();
     let pool = spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?;
-    let repo_fp: RepoFingerprint = scan_repo_fingerprint(&cfg.project_root, &pyrn_cfg);
+    let initial_env_addopts = env_fp::env_get(&active_env_normalized, "PYTEST_ADDOPTS");
+    let initial_excluded_outputs = collect_configured_report_output_paths(
+        &cfg.project_root,
+        &pyrn_cfg,
+        config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        initial_env_addopts,
+        &[],
+        &[],
+    );
+    let repo_fp: RepoFingerprint =
+        scan_repo_fingerprint_excluding(&cfg.project_root, &pyrn_cfg, &initial_excluded_outputs);
+    let excluded_report_outputs: BTreeSet<PathBuf> = initial_excluded_outputs.into_iter().collect();
     let history = TimingHistory::load(&cache.timings_path);
 
     let rpc_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -531,6 +546,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         active_extra_pytest_args,
         active_passthrough_stdout: false,
         loaded_subdir_conftests: BTreeSet::new(),
+        excluded_report_outputs,
         pool_has_executed_runs: false,
     };
     let status_snapshot = Arc::new(StdRwLock::new(DaemonStatusSnapshot::from_runtime(&runtime)));
@@ -787,6 +803,7 @@ async fn handle_daemon_connection(
                 passthrough_stdout,
                 cov_report,
                 cov_fail_under,
+                report_outputs,
             } = *run_overrides;
 
             let mut rt = runtime.lock().await;
@@ -818,6 +835,7 @@ async fn handle_daemon_connection(
                 passthrough_stdout,
                 cov_report,
                 cov_fail_under,
+                report_outputs,
             };
 
             match execute_daemon_run_locked(&mut rt, run_params).await {
@@ -905,6 +923,27 @@ struct DaemonRunParams {
     passthrough_stdout: bool,
     cov_report: Vec<String>,
     cov_fail_under: Option<f64>,
+    report_outputs: Vec<String>,
+}
+
+fn record_generated_coverage_outputs(
+    excluded: &mut BTreeSet<PathBuf>,
+    coverage_file: Option<&str>,
+    coverage_reports: &[String],
+) {
+    if let Some(cov_file) = coverage_file
+        && !cov_file.trim().is_empty()
+    {
+        excluded.insert(PathBuf::from(cov_file));
+    }
+    for entry in coverage_reports {
+        if let Some((_, path_str)) = entry.split_once(" -> ") {
+            let trimmed = path_str.trim();
+            if !trimmed.is_empty() {
+                excluded.insert(PathBuf::from(trimmed));
+            }
+        }
+    }
 }
 
 async fn execute_daemon_run_locked(
@@ -941,11 +980,12 @@ async fn execute_daemon_run_locked(
     let t_run = Instant::now();
     let t_disc = Instant::now();
     rt.pyrn_cfg = PyrnConfig::load_from_dir(&rt.cfg.project_root);
-    let new_fp = scan_repo_fingerprint(&rt.cfg.project_root, &rt.pyrn_cfg);
     let mut changed_tests = Vec::new();
     let mut pool_ready_ms = 0u64;
 
-    // Resolve effective client environment, config file, and extra pytest args.
+    // Resolve effective client environment, config file, and extra pytest args before scanning
+    // the repository fingerprint so explicitly configured in-repo report/coverage outputs are
+    // excluded from `core_epoch`.
     let effective_raw_env = if params.client_env.is_empty() {
         rt.daemon_base_env.clone()
     } else {
@@ -982,6 +1022,30 @@ async fn execute_daemon_run_locked(
         .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&rt.cfg.project_root));
 
     let effective_markers = params.markers.or_else(|| rt.cfg.markers.clone());
+
+    let mut req_report_outputs: Vec<PathBuf> =
+        params.report_outputs.iter().map(PathBuf::from).collect();
+    if let Some(ref cov_out) = params.cov_out {
+        req_report_outputs.push(PathBuf::from(cov_out));
+    } else if effective_cov_sysmon
+        && let Some(env_cov_file) = env_fp::env_get(&effective_env_normalized, "COVERAGE_FILE")
+        && !env_cov_file.trim().is_empty()
+    {
+        req_report_outputs.push(PathBuf::from(env_cov_file));
+    }
+    let configured_outputs = collect_configured_report_output_paths(
+        &rt.cfg.project_root,
+        &rt.pyrn_cfg,
+        effective_config_file.as_deref(),
+        &effective_raw_extra_args,
+        effective_env_addopts,
+        &req_report_outputs,
+        &params.cov_report,
+    );
+    rt.excluded_report_outputs.extend(configured_outputs);
+    let excluded_outputs: Vec<PathBuf> = rt.excluded_report_outputs.iter().cloned().collect();
+    let new_fp =
+        scan_repo_fingerprint_excluding(&rt.cfg.project_root, &rt.pyrn_cfg, &excluded_outputs);
 
     let new_runtime_env = compute_runtime_env_fingerprint(
         &rt.cfg.project_root,
@@ -1105,6 +1169,11 @@ async fn execute_daemon_run_locked(
                 validated_fail_under,
             )
             .await?;
+            record_generated_coverage_outputs(
+                &mut rt.excluded_report_outputs,
+                rep.coverage_file.as_deref(),
+                &rep.coverage_reports,
+            );
         }
         return Ok((
             DaemonResponse::RunResult {
@@ -1239,6 +1308,11 @@ async fn execute_daemon_run_locked(
                 validated_fail_under,
             )
             .await?;
+            record_generated_coverage_outputs(
+                &mut rt.excluded_report_outputs,
+                rep.coverage_file.as_deref(),
+                &rep.coverage_reports,
+            );
         }
         return Ok((
             DaemonResponse::RunResult {
@@ -1324,6 +1398,7 @@ async fn execute_daemon_run_locked(
         cov_config: resolved_cov_config.clone(),
         cov_report: params.cov_report,
         cov_fail_under: validated_fail_under,
+        report_outputs: params.report_outputs.iter().map(PathBuf::from).collect(),
         extra_pytest_args: rt.spawn_spec.extra_pytest_args.clone(),
         env_overrides: rt.spawn_spec.env_overrides.clone(),
         explicit_nodeids_by_file: params.explicit_nodeids_by_file,
@@ -1378,6 +1453,11 @@ async fn execute_daemon_run_locked(
                 report.coverage_file = Some(merged.to_string_lossy().into_owned());
                 report.coverage_term_report = cov_outcome.term_report;
                 report.coverage_reports = cov_outcome.generated_reports;
+                record_generated_coverage_outputs(
+                    &mut rt.excluded_report_outputs,
+                    report.coverage_file.as_deref(),
+                    &report.coverage_reports,
+                );
                 if let Some(err) = cov_outcome.threshold_error {
                     report.coverage_threshold_error = Some(err);
                     if report.exit_code == 0 {
@@ -1741,6 +1821,11 @@ pub async fn execute_via_daemon_with_exclusions(
             passthrough_stdout: cfg.passthrough_stdout,
             cov_report: cfg.cov_report.clone(),
             cov_fail_under: validated_fail_under,
+            report_outputs: cfg
+                .report_outputs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
         }),
     })
     .await?;

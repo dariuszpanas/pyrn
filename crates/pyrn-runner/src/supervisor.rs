@@ -133,6 +133,9 @@ pub struct RunConfig {
     pub cov_config: Option<PathBuf>,
     pub cov_report: Vec<String>,
     pub cov_fail_under: Option<f64>,
+    /// Explicitly configured report/output paths (e.g. `--json-out`, `--junitxml`, `--receipt-out`,
+    /// `--trace-out`) that warm daemons exclude from repository `core_epoch` fingerprinting.
+    pub report_outputs: Vec<PathBuf>,
     pub extra_pytest_args: Vec<String>,
     /// Optional environment variable overrides applied to cold worker subprocesses.
     pub env_overrides: BTreeMap<String, String>,
@@ -201,6 +204,7 @@ impl Default for RunConfig {
             cov_config: None,
             cov_report: Vec::new(),
             cov_fail_under: None,
+            report_outputs: Vec::new(),
             extra_pytest_args: Vec::new(),
             env_overrides: BTreeMap::new(),
             explicit_nodeids_by_file: None,

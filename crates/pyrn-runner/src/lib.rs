@@ -34,10 +34,11 @@ pub use diagnostics::{
     print_human_summary, write_junit_xml,
 };
 pub use discovery::{
-    DiscoveredFile, FileContentSig, RepoFingerprint, ResolvedTargets, compute_migrations_hash,
-    diff_changed_test_files, discover_test_files, discover_test_files_with_targets,
-    intersect_nodeid_selectors, merge_explicit_allowlists, nodeid_matches_selector,
-    normalize_ignore_entries, resolve_targets, scan_repo_fingerprint, to_rel_posix,
+    DiscoveredFile, FileContentSig, RepoFingerprint, ResolvedTargets,
+    collect_configured_report_output_paths, compute_migrations_hash, diff_changed_test_files,
+    discover_test_files, discover_test_files_with_targets, intersect_nodeid_selectors,
+    merge_explicit_allowlists, nodeid_matches_selector, normalize_ignore_entries, resolve_targets,
+    scan_repo_fingerprint, scan_repo_fingerprint_excluding, to_rel_posix,
 };
 pub use env_fp::{
     InterpreterEnvFingerprint, compute_interpreter_env_fingerprint, resolve_python_exe_for_project,
@@ -204,8 +205,18 @@ pub async fn execute_unified_run_with_env(
 
     let mut run_cfg = opts.run.clone();
     run_cfg.project_root = project_root.clone();
-    if opts.trace_out.is_some() {
+    if let Some(ref trace_out) = opts.trace_out {
         run_cfg.trace = true;
+        let resolved_trace_out = if trace_out.is_absolute() {
+            trace_out.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(trace_out))
+                .unwrap_or_else(|_| trace_out.clone())
+        };
+        if !run_cfg.report_outputs.contains(&resolved_trace_out) {
+            run_cfg.report_outputs.push(resolved_trace_out);
+        }
     }
     if run_cfg.trace_granularity.eq_ignore_ascii_case("symbol") {
         run_cfg.trace_granularity = "test".to_owned();
