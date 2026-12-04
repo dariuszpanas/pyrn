@@ -1130,7 +1130,19 @@ async fn execute_cold_run_inner(
             env_map: Some(&merged_env),
         },
     )?;
-    let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
+    let needs_sqlite_template = cfg.sqlite_template
+        && (discovered_files
+            .iter()
+            .any(|f| f.lane == ResourceLane::SqliteDjango)
+            || crate::discovery::project_needs_django_sqlite_template(
+                &cfg.project_root,
+                Some(&merged_env),
+            ));
+    let migrations_hash = if needs_sqlite_template {
+        compute_migrations_hash(&cfg.project_root, &cfg.python_exe)
+    } else {
+        "no-django-sqlite".to_owned()
+    };
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
         cfg.role,
@@ -1331,9 +1343,7 @@ async fn execute_cold_run_inner(
         config_file,
         conftest_seed_dir,
         markers: cfg.markers.clone(),
-        sqlite_template_path: cfg
-            .sqlite_template
-            .then_some(cache.sqlite_template_path.clone()),
+        sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
         cov_shard_dir: cov_shard_dir.clone(),
         cov_sysmon: effective_cov_sysmon,

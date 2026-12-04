@@ -700,21 +700,23 @@ pub fn recommend_worker_count(
         return 1;
     }
 
-    // Warm run: use actual measured durations plus realistic per-file collection/import cost
-    // so multi-file fast suites (40-100 files) never collapse down to 2-3 workers.
+    // Warm run: use actual measured durations so genuinely fast suites stay on 1-2 workers
+    // (beating regular single-process pytest without multi-interpreter boot contention) while
+    // multi-second suites saturate available physical cores.
     if measured_count.saturating_mul(4) >= parallel_count.saturating_mul(3) {
-        let work_ms = measured_total_ms + (parallel_count as f64) * 14.0;
+        if measured_total_ms < 250.0 && parallel_count < 32 && io_count == 0 && db_count == 0 {
+            return 1;
+        }
+        let work_ms = measured_total_ms + (parallel_count as f64) * 5.0;
         let target_per_worker = if cap > 16 && measured_total_ms < (cap as f64) * 500.0 {
             350.0
         } else {
-            170.0
+            220.0
         };
         let ideal = (work_ms / target_per_worker).ceil().max(1.0) as usize;
-        let floor = if parallel_count >= 64 {
-            6.min(cap)
-        } else if parallel_count >= 16 {
+        let floor = if parallel_count >= 64 && measured_total_ms >= 600.0 {
             4.min(cap)
-        } else if parallel_count >= 4 {
+        } else if parallel_count >= 24 && measured_total_ms >= 350.0 {
             2.min(cap)
         } else {
             1
@@ -723,7 +725,7 @@ pub fn recommend_worker_count(
     }
 
     // Cold run: I/O-bound and DB-heavy suites get full concurrency; pure-CPU fast suites scale
-    // proportionally to estimated work so we do not over-spawn 16 cold workers for <1s suites.
+    // proportionally to estimated work so we do not over-spawn cold workers for <1s suites.
     if io_count > 0 || db_count.saturating_mul(2) >= parallel_count {
         let ideal = (cold_total_ms / 180.0).ceil().max(1.0) as usize;
         return ideal.clamp(4.min(cap), cap);
@@ -735,16 +737,16 @@ pub fn recommend_worker_count(
         return cap;
     }
 
-    let ideal = (cold_total_ms / 200.0).ceil().max(1.0) as usize;
+    let ideal = (cold_total_ms / 320.0).ceil().max(1.0) as usize;
     let floor = if max_shardable_tests >= 32 {
         // Cold single- or few-file large parametrized / class-heavy stateless suites shard on
         // Run 1 instead of running all 60-256 tests serially on 1 worker.
         (max_shardable_tests / 8).clamp(4.min(cap), cap)
     } else if max_shardable_tests >= 24 && max_shardable_tests >= median_tests.saturating_mul(4) {
         8.min(cap)
-    } else if parallel_count >= 16 {
+    } else if parallel_count >= 48 {
         4.min(cap)
-    } else if parallel_count >= 4 {
+    } else if parallel_count >= 20 && cold_total_ms >= 400.0 {
         2.min(cap)
     } else {
         1
@@ -820,14 +822,25 @@ fn batch_small_units(
         small = filtered;
     }
 
-    // Smooth monotonic target unit count (~3x workers up to 8w, then tapering gently so high
-    // worker counts like 16-32 never hit a sudden batching cliff while preserving >=3-4 waves
-    // on smaller pools to prevent cold straggler imbalance). Never batch tiny <=8-file suites
-    // so `-x`/`--maxfail` early-stop and crash isolation retain single-file granularity.
+    if small.len() <= MIN_FILES_TO_BATCH {
+        kept.extend(small);
+        return kept;
+    }
+
+    // Smooth monotonic target unit count (~2x-3x workers, and 1-2 batches on a single worker so
+    // small/fast suites execute in a single pytest collection pass instead of 8+ separate passes).
+    // Tiny <=8-file suites stay unbatched above so `-x`/`--maxfail` early-stop and crash isolation
+    // retain single-file granularity.
     let target_batches = if all_warm {
-        (w * 2).min(w + 16).max(w).max(MIN_FILES_TO_BATCH)
+        if w == 1 {
+            1
+        } else {
+            (w * 2).min(w + 16).max(w)
+        }
+    } else if w == 1 {
+        2
     } else {
-        (w * 3).min(w + 24).max(MIN_FILES_TO_BATCH)
+        (w * 3).min(w + 24).max(w)
     };
 
     if small.len() <= target_batches {
@@ -840,7 +853,9 @@ fn batch_small_units(
 
     let n = small.len();
     let avg_ms = small.iter().map(|u| u.estimated_ms).sum::<f64>() / (n as f64);
-    let max_files_per_batch = if avg_ms <= 60.0 && n >= 400 {
+    let max_files_per_batch = if w == 1 && avg_ms <= 60.0 {
+        32
+    } else if avg_ms <= 60.0 && n >= 400 {
         if all_warm { 24 } else { 16 }
     } else if avg_ms <= 60.0 && n >= 200 {
         if all_warm { 16 } else { 12 }
@@ -1694,6 +1709,34 @@ mod tests {
             ),
             1,
             "warm class-scoped fixture + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
+        );
+    }
+
+    #[test]
+    fn fast_warm_small_suite_uses_single_worker_and_single_batch() {
+        let files: Vec<DiscoveredFile> = (0..20)
+            .map(|i| DiscoveredFile {
+                rel_path: format!("tests/test_fast_{i:02}.py"),
+                abs_path: PathBuf::from(format!("tests/test_fast_{i:02}.py")),
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 5,
+                line_count: 30,
+                has_module_fixture: false,
+            })
+            .collect();
+        let mut warm = TimingHistory::default();
+        for f in &files {
+            warm.file_ms.insert(f.rel_path.clone(), 4.0);
+        }
+        assert_eq!(
+            recommend_worker_count(&files, &warm, 16),
+            1,
+            "20-file 80ms warm suite should stay on 1 worker to avoid multi-interpreter boot overhead"
+        );
+        let (_q, h_units, _) = AffinityWorkQueue::build(&files, &warm, 1, true, None, None);
+        assert_eq!(
+            h_units, 1,
+            "20 tiny warm files on 1 worker should execute in 1 batched collection pass, got {h_units}"
         );
     }
 }
