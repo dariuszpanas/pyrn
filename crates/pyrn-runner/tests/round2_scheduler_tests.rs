@@ -843,3 +843,235 @@ fn r2_29_pyrn_toml_and_dot_pyrn_toml_override_precedence_in_discovery() {
     let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
     assert_eq!(rels, vec!["specs/test_b.py"]);
 }
+
+#[test]
+fn pr89_cold_worker_floor_respects_low_worker_caps_without_panicking() {
+    let empty_hist = TimingHistory::default();
+    for test_count in [32usize, 60, 128, 256] {
+        let single = vec![synthetic_file(
+            "tests/test_big.py",
+            ResourceLane::Hermetic,
+            test_count,
+            80,
+            false,
+        )];
+        for cap in [0usize, 1, 2, 3, 4, 8, 16] {
+            let expected_max = cap.max(1);
+            let rec = recommend_worker_count(&single, &empty_hist, cap);
+            assert!(
+                (1..=expected_max).contains(&rec),
+                "recommend_worker_count(tests={test_count}, cap={cap}) returned {rec} outside 1..={expected_max}"
+            );
+            if cap == 2 {
+                assert_eq!(
+                    rec, 2,
+                    "2-core cap cold single-file >=32 tests must select 2 workers without panicking"
+                );
+            }
+            if cap == 3 {
+                assert_eq!(
+                    rec, 3,
+                    "3-core cap cold single-file >=32 tests must select 3 workers without panicking"
+                );
+            }
+        }
+
+        // Also ensure cold sharding builds cleanly under 2- and 3-worker caps.
+        let (_q2, u2, _) = AffinityWorkQueue::build(&single, &empty_hist, 2, true, None, None);
+        assert_eq!(u2, 2);
+        let (_q3, u3, _) = AffinityWorkQueue::build(&single, &empty_hist, 3, true, None, None);
+        assert_eq!(u3, 3);
+    }
+}
+
+#[tokio::test]
+async fn pr89_custom_collector_ignores_unrelated_readme_and_fixtures_end_to_end() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("tests/specs")).unwrap();
+    fs::create_dir_all(root.join("tests/fixtures")).unwrap();
+    fs::write(
+        root.join("tests/conftest.py"),
+        concat!(
+            "import json\n",
+            "import pytest\n\n",
+            "class SpecItem(pytest.Item):\n",
+            "    def __init__(self, name, parent, expr):\n",
+            "        super().__init__(name, parent)\n",
+            "        self.expr = expr\n",
+            "    def runtest(self):\n",
+            "        assert eval(self.expr), f'spec failed: {self.expr}'\n\n",
+            "class SpecJsonFile(pytest.File):\n",
+            "    def collect(self):\n",
+            "        data = json.loads(self.path.read_text(encoding='utf-8'))\n",
+            "        for name, expr in data.items():\n",
+            "            yield SpecItem.from_parent(self, name=name, expr=expr)\n\n",
+            "def pytest_collect_file(parent, file_path):\n",
+            "    if file_path.name.endswith('.spec.json'):\n",
+            "        return SpecJsonFile.from_parent(parent, path=file_path)\n",
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("tests/README.md"), "# Test suite documentation\n").unwrap();
+    fs::write(root.join("tests/specs/README.md"), "# Spec format notes\n").unwrap();
+    fs::write(
+        root.join("tests/fixtures/sample.json"),
+        "{\"not_a_spec\": true}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/specs/math.spec.json"),
+        "{\"add_ok\": \"1 + 1 == 2\", \"mul_ok\": \"2 * 3 == 6\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_regular.py"),
+        "def test_regular():\n    assert True\n",
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::default();
+    let discovered =
+        discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
+    let rels: Vec<&str> = discovered.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(
+        rels,
+        vec!["tests/specs/math.spec.json", "tests/test_regular.py"],
+        "unrelated README.md and fixture JSON must not be scheduled alongside accepted .spec.json"
+    );
+
+    let run_cfg = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py,
+        workers: Some(1),
+        cache_dir: Some(cache.path().to_path_buf()),
+        ..RunConfig::default()
+    };
+    let rep = execute_cold_run(&run_cfg)
+        .await
+        .expect("custom collector run with README.md");
+    assert_eq!(
+        rep.exit_code, 0,
+        "unrelated README.md and fixture JSON must not trigger pytest UsageError: {rep:?}"
+    );
+    assert!(
+        rep.collection_errors.is_empty(),
+        "expected zero collection errors, got {:?}",
+        rep.collection_errors
+    );
+    assert_eq!(rep.passed, 3);
+    assert_eq!(rep.failed, 0);
+}
+
+#[test]
+fn pr89_custom_collector_predicate_extraction_handles_idioms_and_fails_closed() {
+    let cfg = PyrnConfig::default();
+
+    // 1. Compound `and` guard (`suffix == ".yaml" and name.startswith("test_")`)
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "def pytest_collect_file(parent, file_path):\n",
+                "    if file_path.suffix == '.yaml' and file_path.name.startswith('test_'):\n",
+                "        return YamlFile.from_parent(parent, path=file_path)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("tests/test_cases.yaml"), "a: 1\n").unwrap();
+        fs::write(root.join("tests/config.yaml"), "a: 1\n").unwrap();
+        fs::write(root.join("tests/README.md"), "# docs\n").unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["tests/test_cases.yaml"]);
+    }
+
+    // 2. Early `return None` guard + module constant + ternary/glob + reversed param order
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/early")).unwrap();
+        fs::create_dir_all(root.join("tests/ternary")).unwrap();
+        fs::write(
+            root.join("tests/early/conftest.py"),
+            concat!(
+                "YAML_EXTS = ('.yml', '.yaml')\n\n",
+                "def pytest_collect_file(file_path, parent):\n",
+                "    \"\"\"Collect YAML specs.\"\"\"\n",
+                "    if file_path.suffix.lower() not in YAML_EXTS:\n",
+                "        return None\n",
+                "    return YamlFile.from_parent(parent, path=file_path)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("tests/early/suite.yml"), "k: v\n").unwrap();
+        fs::write(root.join("tests/early/README.md"), "# docs\n").unwrap();
+
+        fs::write(
+            root.join("tests/ternary/conftest.py"),
+            concat!(
+                "def _is_spec(p):\n",
+                "    return p.suffixes[-2:] == ['.spec', '.json']\n\n",
+                "def pytest_collect_file(parent, file_path):\n",
+                "    return SpecFile.from_parent(parent, path=file_path) if _is_spec(file_path) else None\n",
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("tests/ternary/a.spec.json"), "{}\n").unwrap();
+        fs::write(root.join("tests/ternary/fixture.json"), "{}\n").unwrap();
+        fs::write(root.join("tests/ternary/README.md"), "# docs\n").unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec!["tests/early/suite.yml", "tests/ternary/a.spec.json"]
+        );
+    }
+
+    // 3. Unprovable content-reading collector fails closed on directory scan (never schedules
+    //    unrelated files into explicit `perform_collect(args=...)`), while explicit CLI targeting
+    //    still works.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "import json\n\n",
+                "def pytest_collect_file(parent, file_path):\n",
+                "    if file_path.suffix == '.json':\n",
+                "        data = json.loads(file_path.read_text(encoding='utf-8'))\n",
+                "        if data.get('is_spec'):\n",
+                "            return SpecFile.from_parent(parent, path=file_path)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("tests/README.md"), "# docs\n").unwrap();
+        fs::write(root.join("tests/fixture.json"), "{\"x\": 1}\n").unwrap();
+        fs::write(
+            root.join("tests/test_py.py"),
+            "def test_ok(): assert True\n",
+        )
+        .unwrap();
+
+        let dir_files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let dir_rels: Vec<&str> = dir_files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(dir_rels, vec!["tests/test_py.py"]);
+
+        // Explicit CLI target still resolves cleanly.
+        let explicit_files =
+            discover_test_files(root, &["tests/fixture.json".to_owned()], None, &cfg).unwrap();
+        let explicit_rels: Vec<&str> = explicit_files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(explicit_rels, vec!["tests/fixture.json"]);
+    }
+}
