@@ -4053,4 +4053,33 @@ def test_sort_reverse():
         ConfidenceTier::FullVerified,
         "single-tree Django plan must fail closed when a Chart.yaml marker changes"
     );
+
+    // Security: under trusted `unknown_path_policy = "mapped_only"` in a Django repo without
+    // `manage.py` or `DJANGO_SETTINGS_MODULE` in config files, removing/replacing the last
+    // `django`-importing module in the candidate tree must NOT drop Django classification or
+    // omit unchanged `db` tests.
+    let mut asym_base = InMemoryTree::default();
+    asym_base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    asym_base.insert("webapp/__init__.py", b"".to_vec());
+    asym_base.insert(
+        "webapp/models.py",
+        b"from django.db import models\nclass Widget(models.Model):\n    pass\n".to_vec(),
+    );
+    asym_base.insert(
+        "tests/test_db_only.py",
+        b"def test_uses_db(db):\n    assert db is not None\n".to_vec(),
+    );
+    let mut asym_cand = asym_base.clone();
+    asym_cand.insert("webapp/models.py", b"WIDGET = 1\n".to_vec());
+    let asym_plan = plan_python_tests(Some(&asym_base), &asym_cand, None, &PlanOptions::default());
+    assert!(
+        asym_plan
+            .selected_files
+            .contains(&"tests/test_db_only.py".to_owned()),
+        "removing the last django import in candidate must preserve base-derived Django edges: {:?}",
+        asym_plan.selected_files
+    );
 }

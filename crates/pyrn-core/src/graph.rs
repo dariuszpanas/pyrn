@@ -4041,29 +4041,12 @@ pub(crate) fn tree_has_django_marker_files(tree: &dyn TreeSource) -> bool {
     false
 }
 
-fn detect_django_project(
-    tree: &dyn TreeSource,
-    _all_paths: &[String],
-    py_files: &BTreeMap<String, ParsedPyFile>,
-    config: &GraphConfig,
-) -> bool {
-    if config.trusted_is_django_project {
-        return true;
-    }
-    let dsm = config.django_settings_module.trim();
-    if !dsm.is_empty() && dsm != "default" {
-        return true;
-    }
-
-    for parsed in py_files.values() {
-        if parsed.imports_django
-            || parsed.uses_migration_executor
-            || parsed.uses_django_admin
-            || parsed.uses_django_tasks
-        {
-            return true;
-        }
-        if parsed.tests.iter().any(|t| {
+fn parsed_file_indicates_django(parsed: &ParsedPyFile) -> bool {
+    parsed.imports_django
+        || parsed.uses_migration_executor
+        || parsed.uses_django_admin
+        || parsed.uses_django_tasks
+        || parsed.tests.iter().any(|t| {
             t.markers.iter().any(|m| m == "django_db")
                 || t.fixture_params.iter().any(|fx| {
                     matches!(
@@ -4081,9 +4064,51 @@ fn detect_django_project(
                             | "django_db_setup"
                     )
                 })
-        }) {
-            return true;
+        })
+}
+
+pub(crate) fn tree_is_django_project(
+    tree: &dyn TreeSource,
+    project: &PyrnConfig,
+    django_settings_module: &str,
+) -> bool {
+    let dsm = django_settings_module.trim();
+    if !dsm.is_empty() && dsm != "default" {
+        return true;
+    }
+    if tree_has_django_marker_files(tree) {
+        return true;
+    }
+    for rel in tree.paths() {
+        if !rel.ends_with(".py") || project.is_ignored(rel) {
+            continue;
         }
+        if let Some(bytes) = tree.get(rel) {
+            let parsed = parse_python_file(rel, bytes, "", project);
+            if parsed_file_indicates_django(&parsed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_django_project(
+    tree: &dyn TreeSource,
+    _all_paths: &[String],
+    py_files: &BTreeMap<String, ParsedPyFile>,
+    config: &GraphConfig,
+) -> bool {
+    if config.trusted_is_django_project {
+        return true;
+    }
+    let dsm = config.django_settings_module.trim();
+    if !dsm.is_empty() && dsm != "default" {
+        return true;
+    }
+
+    if py_files.values().any(parsed_file_indicates_django) {
+        return true;
     }
 
     tree_has_django_marker_files(tree)
