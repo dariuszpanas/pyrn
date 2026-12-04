@@ -3964,6 +3964,14 @@ def test_sort_reverse():
         "tests/test_aliased_reverse.py",
         b"from tests.url_helpers import reverse as rev\ndef test_home_url():\n    assert rev('home')\n".to_vec(),
     );
+    rev_base.insert(
+        "tests/conftest.py",
+        b"import django.urls\nimport pytest\n@pytest.fixture\ndef routing():\n    return django.urls\n".to_vec(),
+    );
+    rev_base.insert(
+        "tests/test_fixture_reverse.py",
+        b"def test_home_url(routing):\n    assert routing.reverse('home')\n".to_vec(),
+    );
     let mut rev_edit = rev_base.clone();
     rev_edit.insert("webapp/urls.py", b"urlpatterns = ['home']\n".to_vec());
     let rev_plan = plan_python_tests(Some(&rev_base), &rev_edit, None, &PlanOptions::default());
@@ -3971,6 +3979,7 @@ def test_sort_reverse():
         "tests/test_reexported_reverse.py",
         "tests/test_namespaced_reverse.py",
         "tests/test_aliased_reverse.py",
+        "tests/test_fixture_reverse.py",
     ] {
         assert!(
             rev_plan.selected_files.contains(&expected.to_owned()),
