@@ -102,6 +102,58 @@ impl Drop for DaemonStateFileGuard {
     }
 }
 
+fn absolutize_runtime_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        clean_canonical_path(path.to_path_buf())
+    } else if let Ok(cwd) = std::env::current_dir() {
+        clean_canonical_path(cwd.join(path))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Collect `pyrn`-owned runtime/state directories (configured `cache_dir`, resolved
+/// `CacheLayout` project/runtime directories, worker sandbox root, and effective
+/// `PYRN_CACHE_DIR` / `PYTHONPYCACHEPREFIX`) so `scan_repo_fingerprint_excluding` ignores them
+/// whenever they lie strictly inside the repository (while `normalize_excluded_repo_rel_paths`
+/// guarantees the repository root itself is never excluded).
+fn collect_pyrn_runtime_excluded_paths(
+    cache_dir: Option<&Path>,
+    cache: &CacheLayout,
+    sandbox_parent: &Path,
+    env_map: &BTreeMap<String, String>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(dir) = cache_dir {
+        push_unique(absolutize_runtime_path(dir));
+    }
+    push_unique(absolutize_runtime_path(&cache.project_dir));
+    push_unique(absolutize_runtime_path(&cache.runtime_dir));
+    push_unique(absolutize_runtime_path(sandbox_parent));
+    for env_key in ["PYRN_CACHE_DIR", "PYTHONPYCACHEPREFIX"] {
+        if let Some(raw) = env_fp::env_get(env_map, env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                if p.is_absolute() {
+                    push_unique(clean_canonical_path(p.to_path_buf()));
+                } else {
+                    // Relative env paths may be resolved against `project_root` (worker CWD)
+                    // or daemon CWD; record both so either layout is safely excluded.
+                    push_unique(p.to_path_buf());
+                    push_unique(absolutize_runtime_path(p));
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 struct DaemonStatusSnapshot {
     workers_total: usize,
@@ -479,6 +531,12 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
     let pool = spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?;
     let initial_env_addopts = env_fp::env_get(&active_env_normalized, "PYTEST_ADDOPTS");
     let initial_env_cov_file = env_fp::env_get(&active_env_normalized, "COVERAGE_FILE");
+    let initial_runtime_exclusions = collect_pyrn_runtime_excluded_paths(
+        cfg.cache_dir.as_deref(),
+        &cache,
+        &spawn_spec.sandbox_parent,
+        &active_env_normalized,
+    );
     let initial_excluded_outputs = collect_configured_report_output_paths_with_env(
         &cfg.project_root,
         &pyrn_cfg,
@@ -486,7 +544,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         &cfg.extra_pytest_args,
         initial_env_addopts,
         initial_env_cov_file,
-        &[],
+        &initial_runtime_exclusions,
         &[],
     );
     let repo_fp: RepoFingerprint =
@@ -1032,6 +1090,12 @@ async fn execute_daemon_run_locked(
     if let Some(ref cov_out) = params.cov_out {
         req_report_outputs.push(PathBuf::from(cov_out));
     }
+    req_report_outputs.extend(collect_pyrn_runtime_excluded_paths(
+        rt.cfg.cache_dir.as_deref(),
+        &rt.cache,
+        &rt.spawn_spec.sandbox_parent,
+        &effective_env_normalized,
+    ));
     let effective_env_cov_file = env_fp::env_get(&effective_env_normalized, "COVERAGE_FILE");
     let configured_outputs = collect_configured_report_output_paths_with_env(
         &rt.cfg.project_root,
@@ -1263,6 +1327,13 @@ async fn execute_daemon_run_locked(
                 &rt.cfg.python_exe,
                 &rt.current_migrations_hash,
             )?;
+            rt.excluded_report_outputs
+                .extend(collect_pyrn_runtime_excluded_paths(
+                    rt.cfg.cache_dir.as_deref(),
+                    &new_cache,
+                    &rt.spawn_spec.sandbox_parent,
+                    &effective_env_normalized,
+                ));
             rt.spawn_spec.sqlite_template_path = rt
                 .cfg
                 .sqlite_template
@@ -1877,4 +1948,95 @@ async fn write_daemon_resp(
     writer.write_all(s.as_bytes()).await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr94_in_repo_cache_dir_and_runtime_env_paths_are_excluded_without_excluding_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(
+            root.join("tests/test_ok.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(root.join("data/app.json"), "{\"v\": 1}\n").unwrap();
+
+        let cfg = PyrnConfig::load_from_dir(root);
+        let in_repo_cache = root.join("run-cache");
+        let layout = CacheLayout::prepare(
+            Some(&in_repo_cache),
+            SlotRole::Agent,
+            root,
+            "python",
+            "0000000000000000",
+        )
+        .expect("prepare in-repo cache layout");
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "PYTHONPYCACHEPREFIX".to_owned(),
+            root.join(".pyrn-pycache").to_string_lossy().into_owned(),
+        );
+        env_map.insert("PYRN_CACHE_DIR".to_owned(), "env-cache".to_owned());
+
+        let excluded = collect_pyrn_runtime_excluded_paths(
+            Some(&in_repo_cache),
+            &layout,
+            &short_sandbox_root(),
+            &env_map,
+        );
+        let fp0 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+
+        // Simulate daemon state + timings + last_failed + CAS + pycache writes inside the repo.
+        fs::write(&layout.daemon_state_path, "{\"pid\": 1}\n").unwrap();
+        fs::write(&layout.timings_path, "{\"tests/test_ok.py\": 12.5}\n").unwrap();
+        fs::write(&layout.last_failed_path, "[]\n").unwrap();
+        fs::write(&layout.cas_db_path, b"sqlite-bytes").unwrap();
+        fs::create_dir_all(root.join(".pyrn-pycache")).unwrap();
+        fs::write(root.join(".pyrn-pycache/mod.dat"), b"cache").unwrap();
+        fs::create_dir_all(root.join("env-cache")).unwrap();
+        fs::write(root.join("env-cache/state.json"), "{}\n").unwrap();
+
+        let fp1 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+        assert_eq!(
+            fp1.core_epoch, fp0.core_epoch,
+            "writes inside in-repo cache_dir / PYRN_CACHE_DIR / PYTHONPYCACHEPREFIX must not change core_epoch"
+        );
+
+        // Even if someone passes `cache_dir = Some(repo_root)` itself, repo root MUST NOT be
+        // excluded: only `layout.project_dir` is excluded while unrelated repo files remain tracked.
+        let root_layout = CacheLayout::prepare(
+            Some(root),
+            SlotRole::Agent,
+            root,
+            "python",
+            "0000000000000000",
+        )
+        .expect("prepare repo-root cache layout");
+        let root_excluded = collect_pyrn_runtime_excluded_paths(
+            Some(root),
+            &root_layout,
+            &short_sandbox_root(),
+            &BTreeMap::new(),
+        );
+        let fp_root0 = scan_repo_fingerprint_excluding(root, &cfg, &root_excluded);
+        fs::write(&root_layout.timings_path, "{\"v\": 2}\n").unwrap();
+        let fp_root1 = scan_repo_fingerprint_excluding(root, &cfg, &root_excluded);
+        assert_eq!(
+            fp_root1.core_epoch, fp_root0.core_epoch,
+            "writes inside project_dir under repo-root cache_dir must not change core_epoch"
+        );
+        fs::write(root.join("data/app.json"), "{\"v\": 2}\n").unwrap();
+        let fp_root2 = scan_repo_fingerprint_excluding(root, &cfg, &root_excluded);
+        assert_ne!(
+            fp_root2.core_epoch, fp_root0.core_epoch,
+            "passing cache_dir = repo_root must NEVER exclude unrelated repo files"
+        );
+    }
 }
