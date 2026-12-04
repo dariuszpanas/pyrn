@@ -34,7 +34,10 @@ migrations change, and broadcasts `Invalidate` when only test files are modified
 ## Django and SQLite test suites
 
 `pyrn` automatically clones BLAKE3-keyed SQLite migration templates for both `:memory:` Django test
-databases (`sqlite3.backup()`) and fresh file-backed SQLite databases, and hashes `DJANGO_*`
+databases (`sqlite3.backup()`) and fresh file-backed SQLite databases when there is one standard
+`default` alias and no database routers. Multiple aliases and router-controlled schemas always
+use Django's normal migrations. Templates include effective Django settings and environment in
+their identity; unsupported setting objects disable template reuse. `pyrn` also hashes `DJANGO_*`
 environment variables (including `DJANGO_SETTINGS_MODULE`) into cache keys.
 
 Add a `.pyrn.toml` at your repository root when you want to tune Django discovery, extra env

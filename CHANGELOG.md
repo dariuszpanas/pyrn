@@ -22,6 +22,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Corrected the `pyrn-tia` pre-push comparison to use outgoing refs, with full uncached fallback
   for unavailable or non-ancestor bases and a native `pyrn pre-push --git-hook` adapter for all
   push updates (#115). Rollback and divergent force pushes execute the full suite.
+- Preserve Django SQLite schema and seed data for multiple database aliases and database
+  routers by bypassing template cloning and reset. Qualify supported single-alias snapshots
+  with effective settings, environment, and migration options, invalidate old templates,
+  and reject reset after the connection or its schema identity changes (#116).
 
 ## [0.4.0] - 2026-12-04
 

@@ -1830,7 +1830,7 @@ impl CacheLayout {
         // SQLite template remains strictly keyed by `migrations_hash` so schema edits
         // automatically miss and rebuild a fresh template snapshot!
         let sqlite_template_path = runtime_dir.join(format!(
-            "sqlite_template_{}.sqlite3",
+            "sqlite_template_v3_{}.sqlite3",
             &migrations_hash[..16.min(migrations_hash.len())]
         ));
         let timings_path = project_dir.join("timings.json");

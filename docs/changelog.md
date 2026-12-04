@@ -54,6 +54,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   for complete native push input, including conservative validation of multiple ref updates
   before any tests execute. Rollback and divergent force pushes execute the full suite.
   The pre-commit integration's single-pair scope is documented (#115).
+- Preserve Django SQLite schema and seed data for multiple database aliases and database
+  routers by bypassing template cloning and reset. Qualify supported single-alias snapshots
+  with effective settings, environment, and migration options, invalidate old templates,
+  and reject reset after the connection or its schema identity changes (#116).
 
 ## [0.4.0] - 2026-12-04
 
