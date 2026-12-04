@@ -422,6 +422,28 @@ fn env_override_lookup<'a>(overrides: &'a BTreeMap<String, String>, key: &str) -
     })
 }
 
+fn build_merged_normalized_env(overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut merged = crate::collect_normalized_env();
+    for (k, v) in overrides {
+        #[cfg(windows)]
+        {
+            merged.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+        }
+        #[cfg(not(windows))]
+        {
+            merged.remove(k);
+        }
+        if v != ENV_REMOVE_SENTINEL {
+            #[cfg(windows)]
+            {
+                merged.insert(k.to_ascii_uppercase(), v.clone());
+            }
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
 fn should_default_pythonhashseed(overrides: &BTreeMap<String, String>) -> bool {
     match env_override_lookup(overrides, "PYTHONHASHSEED") {
         Some(v) => v == ENV_REMOVE_SENTINEL || v.trim().is_empty(),
@@ -1075,29 +1097,20 @@ async fn execute_cold_run_inner(
     let mut pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
     let norm_ignores = normalize_ignore_entries(&cfg.project_root, &cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &cfg.ignore_globs);
-    let env_addopts = match crate::env_fp::env_get(&cfg.env_overrides, "PYTEST_ADDOPTS") {
-        Some(v) if v == ENV_REMOVE_SENTINEL => None,
-        Some(v) => Some(v.to_owned()),
-        None => std::env::var("PYTEST_ADDOPTS").ok(),
-    };
-    let env_plugins = match crate::env_fp::env_get(&cfg.env_overrides, "PYTEST_PLUGINS") {
-        Some(v) if v == ENV_REMOVE_SENTINEL => None,
-        Some(v) => Some(v.to_owned()),
-        None => std::env::var("PYTEST_PLUGINS").ok(),
-    };
+    let merged_env = build_merged_normalized_env(&cfg.env_overrides);
+    let effective_python_exe = crate::env_fp::resolve_python_exe_for_project(
+        &cfg.python_exe,
+        &cfg.project_root,
+        &merged_env,
+    )
+    .map(|p| p.to_string_lossy().into_owned())
+    .unwrap_or_else(|| cfg.python_exe.clone());
+    let env_addopts = crate::env_fp::env_get(&merged_env, "PYTEST_ADDOPTS").map(str::to_owned);
+    let env_plugins = crate::env_fp::env_get(&merged_env, "PYTEST_PLUGINS").map(str::to_owned);
     let disable_plugin_autoload =
-        match crate::env_fp::env_get(&cfg.env_overrides, "PYTEST_DISABLE_PLUGIN_AUTOLOAD") {
-            Some(v) if v == ENV_REMOVE_SENTINEL => false,
-            Some(v) => !v.is_empty(),
-            None => std::env::var("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
-                .ok()
-                .is_some_and(|v| !v.is_empty()),
-        };
-    let env_pythonpath = match crate::env_fp::env_get(&cfg.env_overrides, "PYTHONPATH") {
-        Some(v) if v == ENV_REMOVE_SENTINEL => None,
-        Some(v) => Some(v.to_owned()),
-        None => std::env::var("PYTHONPATH").ok(),
-    };
+        crate::env_fp::env_get(&merged_env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+            .is_some_and(|v| !v.is_empty());
+    let env_pythonpath = crate::env_fp::env_get(&merged_env, "PYTHONPATH").map(str::to_owned);
     let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
         &cfg.project_root,
         &cfg.targets,
@@ -1113,8 +1126,8 @@ async fn execute_cold_run_inner(
             plugins: env_plugins.as_deref(),
             disable_plugin_autoload,
             pythonpath: env_pythonpath.as_deref(),
-            python_exe: Some(cfg.python_exe.as_str()),
-            env_map: None,
+            python_exe: Some(effective_python_exe.as_str()),
+            env_map: Some(&merged_env),
         },
     )?;
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
@@ -1313,7 +1326,7 @@ async fn execute_cold_run_inner(
 
     let spawn_spec = WorkerSpawnSpec {
         project_root: cfg.project_root.clone(),
-        python_exe: cfg.python_exe.clone(),
+        python_exe: effective_python_exe.clone(),
         worker_script: cache.worker_script.clone(),
         config_file,
         conftest_seed_dir,
@@ -1440,7 +1453,7 @@ async fn execute_cold_run_inner(
             .clone()
             .unwrap_or_else(|| cache.default_cov_out_path.clone());
         let (merged, cov_outcome) = merge_and_report_coverage_shards_with_env(
-            &cfg.python_exe,
+            &effective_python_exe,
             &cfg.project_root,
             shard_dir,
             &target_cov,
@@ -3988,6 +4001,33 @@ mod tests {
             "worker ({worker_pid}, alive={}) and grandchild ({grandchild_pid}, alive={}) must both be terminated and reaped on interrupt",
             test_pid_is_alive(worker_pid),
             test_pid_is_alive(grandchild_pid)
+        );
+    }
+
+    #[test]
+    fn pr93_build_merged_normalized_env_applies_overrides_and_removals() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "PYRN_TEST_OVERRIDE_KEY".to_owned(),
+            "override_value".to_owned(),
+        );
+        overrides.insert("PATH".to_owned(), "/custom/venv/bin".to_owned());
+        overrides.insert(
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(),
+            ENV_REMOVE_SENTINEL.to_owned(),
+        );
+        let merged = build_merged_normalized_env(&overrides);
+        assert_eq!(
+            crate::env_fp::env_get(&merged, "PYRN_TEST_OVERRIDE_KEY"),
+            Some("override_value")
+        );
+        assert_eq!(
+            crate::env_fp::env_get(&merged, "PATH"),
+            Some("/custom/venv/bin")
+        );
+        assert_eq!(
+            crate::env_fp::env_get(&merged, "PYTEST_DISABLE_PLUGIN_AUTOLOAD"),
+            None
         );
     }
 }
