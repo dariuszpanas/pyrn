@@ -739,7 +739,7 @@ pub fn recommend_worker_count(
     let floor = if max_shardable_tests >= 32 {
         // Cold single- or few-file large parametrized / class-heavy stateless suites shard on
         // Run 1 instead of running all 60-256 tests serially on 1 worker.
-        (max_shardable_tests / 8).clamp(4, cap)
+        (max_shardable_tests / 8).clamp(4.min(cap), cap)
     } else if max_shardable_tests >= 24 && max_shardable_tests >= median_tests.saturating_mul(4) {
         8.min(cap)
     } else if parallel_count >= 16 {
