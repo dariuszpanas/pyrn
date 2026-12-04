@@ -7,43 +7,52 @@
 //!   `.pyrn.toml`, or migrations change, workers are transparently recycled.
 //! - If only test files change (including same-second, same-size edits OR deletions), broadcasts
 //!   `WorkerCommand::Invalidate` to EVERY worker (busy or idle) before dispatch.
-//! - Supports `--trace`, `--cov-sysmon`, and unified `--tia --cache` explicit nodeid subsets.
+//! - Supports `SerialExternal` (`serial_markers`) lanes lazily, client env/flag forwarding,
+//!   non-blocking `daemon status`, per-request error isolation, `--trace`, `--cov-sysmon`, and
+//!   unified `--tia --cache` explicit nodeid subsets.
 
+use crate::compute_runtime_env_fingerprint;
 use crate::discovery::{
-    DiscoveryOptions, RepoFingerprint, compute_migrations_hash, diff_changed_test_files,
-    discover_test_files_with_options, merge_explicit_allowlists, normalize_ignore_entries,
-    resolve_targets, scan_repo_fingerprint,
+    DiscoveredFile, DiscoveryOptions, RepoFingerprint, compute_migrations_hash,
+    diff_changed_test_files, discover_test_files_with_options_and_env, merge_explicit_allowlists,
+    normalize_ignore_entries, resolve_targets, scan_repo_fingerprint,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
-    CacheLayout, generate_auth_token, has_non_empty_cov_filters, invalidate_pycache_for_dirs,
-    invalidate_pycache_for_rel_paths, merge_coverage_shards_with_options, prepare_pycache_prefix,
-    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
-    validate_cov_report_specs,
+    CacheLayout, clean_canonical_path, extract_config_file_from_addopts,
+    extract_config_file_from_args, generate_auth_token, has_non_empty_cov_filters,
+    invalidate_pycache_for_dirs, invalidate_pycache_for_rel_paths,
+    merge_and_report_coverage_shards, path_is_within, prepare_pycache_prefix, resolve_cov_config,
+    short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
 use crate::progress::DaemonProgressGuard;
 use crate::protocol::{
-    ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, IgnoreFilterOptions,
-    LastFailedNoFailures, ResourceLane, RunReport, SlotRole, WorkerCommand, WorkerEvent,
+    ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, DaemonRunOverrides,
+    ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures, ResourceLane, RunReport, SlotRole,
+    WorkerCommand, WorkerEvent,
 };
-use crate::resources::detect_worker_budget;
+use crate::resources::{ResourceBudget, detect_worker_budget};
 use crate::scheduler::{AffinityWorkQueue, LastFailedStore, TimingHistory};
 use crate::supervisor::{
-    LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports, empty_report, execute_on_pool,
-    find_conftest_seed_dir, spawn_worker, spawn_worker_pool,
+    ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports,
+    empty_report, execute_on_pool, find_daemon_root_seed_anchor, spawn_worker, spawn_worker_pool,
 };
-use crate::{collect_normalized_env, compute_runtime_env_fingerprint};
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+
+/// Hard cap on a single RPC request line (16 MiB) to guard against malformed/runaway clients.
+const MAX_DAEMON_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonStateFile {
@@ -70,9 +79,266 @@ pub struct DaemonServeConfig {
     pub extra_pytest_args: Vec<String>,
 }
 
+/// RAII guard ensuring `daemon.json` is cleaned up whenever `serve_daemon` exits.
+struct DaemonStateFileGuard(Option<PathBuf>);
+
+impl DaemonStateFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn cleanup_now(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+impl Drop for DaemonStateFileGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DaemonStatusSnapshot {
+    workers_total: usize,
+    workers_hermetic: usize,
+    workers_sqlite: usize,
+    code_epoch: String,
+    migrations_hash: String,
+    runs_served: u64,
+}
+
+impl DaemonStatusSnapshot {
+    fn from_runtime(rt: &DaemonRuntime) -> Self {
+        let workers_hermetic = rt
+            .pool
+            .iter()
+            .filter(|w| w.lane == ResourceLane::Hermetic)
+            .count();
+        let workers_sqlite = rt
+            .pool
+            .iter()
+            .filter(|w| w.lane == ResourceLane::SqliteDjango)
+            .count();
+        Self {
+            workers_total: rt.pool.len(),
+            workers_hermetic,
+            workers_sqlite,
+            code_epoch: rt.repo_fp.core_epoch.clone(),
+            migrations_hash: rt.current_migrations_hash.clone(),
+            runs_served: rt.runs_served,
+        }
+    }
+}
+
+struct DaemonRuntime {
+    cfg: DaemonServeConfig,
+    canon_root: PathBuf,
+    cache: CacheLayout,
+    budget: ResourceBudget,
+    base_lanes: Vec<ResourceLane>,
+    worker_listener: Arc<Mutex<TcpListener>>,
+    spawn_spec: WorkerSpawnSpec,
+    pool: Vec<LiveWorker>,
+    pyrn_cfg: PyrnConfig,
+    repo_fp: RepoFingerprint,
+    current_migrations_hash: String,
+    history: TimingHistory,
+    runs_served: u64,
+    /// Raw process environment at daemon start (excluding volatile sandbox/shell keys).
+    daemon_base_env: BTreeMap<String, String>,
+    /// Canonicalized active worker pool environment (for change detection).
+    active_env_canon: BTreeMap<String, String>,
+    /// Normalized active environment map (matches `collect_normalized_env` for `env_fp::env_get`).
+    active_env_normalized: BTreeMap<String, String>,
+    daemon_runtime_env_fp: Option<String>,
+    /// Effective `(config_file, extra_pytest_args, passthrough_stdout)` currently booted on `pool`.
+    active_config_file: Option<PathBuf>,
+    active_extra_pytest_args: Vec<String>,
+    active_passthrough_stdout: bool,
+    /// Subdirectory `conftest.py` parent directories loaded by warm workers since the last recycle.
+    loaded_subdir_conftests: BTreeSet<PathBuf>,
+    /// True once at least one run executed on the current warm pool (so subsequent `--cov` runs
+    /// recycle fresh workers to measure module import-time definitions accurately).
+    pool_has_executed_runs: bool,
+}
+
+fn is_volatile_daemon_env_key(key: &str) -> bool {
+    const VOLATILE: &[&str] = &[
+        "_",
+        "SHLVL",
+        "OLDPWD",
+        "PWD",
+        "PYTEST_CURRENT_TEST",
+        "PYTEST_XDIST_WORKER",
+        "PYTEST_XDIST_WORKER_COUNT",
+        "PYTEST_XDIST_TESTRUNUID",
+        "PYRN_WORKER_ID",
+        "PYRN_PORT_START",
+        "PYRN_PORT_END",
+        "DJANGO_LIVE_TEST_SERVER_ADDRESS",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "PYTHONPYCACHEPREFIX",
+        "PYTHONDONTWRITEBYTECODE",
+        "COVERAGE_FILE",
+        "COVERAGE_CORE",
+        "COV_CORE_SOURCE",
+        "COV_CORE_CONFIG",
+        "COV_CORE_DATAFILE",
+        "FORCE_COLOR",
+        "CLICOLOR_FORCE",
+    ];
+    VOLATILE.iter().any(|v| key.eq_ignore_ascii_case(v))
+}
+
+fn collect_raw_env_filtered() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        if !is_volatile_daemon_env_key(&k) {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
+fn collect_client_env_for_daemon(overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut map = collect_raw_env_filtered();
+    for (k, v) in overrides {
+        if is_volatile_daemon_env_key(k) {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            let existing: Vec<String> = map
+                .keys()
+                .filter(|ek| ek.eq_ignore_ascii_case(k))
+                .cloned()
+                .collect();
+            for ek in existing {
+                map.remove(&ek);
+            }
+        }
+        map.insert(k.clone(), v.clone());
+    }
+    map
+}
+
+fn canonicalize_env_for_compare(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        if is_volatile_daemon_env_key(k) {
+            continue;
+        }
+        #[cfg(windows)]
+        let key = k.to_ascii_uppercase();
+        #[cfg(not(windows))]
+        let key = k.clone();
+        out.insert(key, v.clone());
+    }
+    out
+}
+
+fn build_normalized_env_map(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in raw {
+        #[cfg(windows)]
+        {
+            map.insert(k.to_ascii_uppercase(), v.clone());
+        }
+        map.insert(k.clone(), v.clone());
+    }
+    map
+}
+
+fn build_env_overrides_for_pool(
+    daemon_base: &BTreeMap<String, String>,
+    client_raw: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let base_canon = canonicalize_env_for_compare(daemon_base);
+    let client_canon = canonicalize_env_for_compare(client_raw);
+    let mut overrides = BTreeMap::new();
+
+    for (k, v) in client_raw {
+        if is_volatile_daemon_env_key(k) {
+            continue;
+        }
+        #[cfg(windows)]
+        let lookup = k.to_ascii_uppercase();
+        #[cfg(not(windows))]
+        let lookup = k.clone();
+        if base_canon.get(&lookup) != Some(v) {
+            overrides.insert(k.clone(), v.clone());
+        }
+    }
+    for k in daemon_base.keys() {
+        if is_volatile_daemon_env_key(k) {
+            continue;
+        }
+        #[cfg(windows)]
+        let lookup = k.to_ascii_uppercase();
+        #[cfg(not(windows))]
+        let lookup = k.clone();
+        if !client_canon.contains_key(&lookup) {
+            overrides.insert(k.clone(), ENV_REMOVE_SENTINEL.to_owned());
+        }
+    }
+    overrides
+}
+
+fn collect_subdir_conftest_dirs(canon_root: &Path, files: &[DiscoveredFile]) -> BTreeSet<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    for f in files {
+        let abs = clean_canonical_path(
+            fs::canonicalize(&f.abs_path).unwrap_or_else(|_| f.abs_path.clone()),
+        );
+        let mut cur = abs.parent();
+        while let Some(dir) = cur {
+            if dir == canon_root || !path_is_within(dir, canon_root) {
+                break;
+            }
+            if dir.join("conftest.py").is_file() {
+                dirs.insert(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    dirs
+}
+
+fn loaded_conftests_compatible_with_files(
+    loaded_subdir_conftests: &BTreeSet<PathBuf>,
+    files: &[DiscoveredFile],
+) -> bool {
+    if loaded_subdir_conftests.is_empty() || files.is_empty() {
+        return true;
+    }
+    let parents: Vec<PathBuf> = files
+        .iter()
+        .map(|f| {
+            let abs = clean_canonical_path(
+                fs::canonicalize(&f.abs_path).unwrap_or_else(|_| f.abs_path.clone()),
+            );
+            abs.parent().map(Path::to_path_buf).unwrap_or(abs)
+        })
+        .collect();
+    for loaded_dir in loaded_subdir_conftests {
+        if !parents.iter().all(|p| path_is_within(p, loaded_dir)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Start the warm persistent daemon server (runs until `daemon stop` or Ctrl-C).
 pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
-    let mut pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
+    let canon_root = clean_canonical_path(
+        fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
+    );
+    let pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
@@ -82,16 +348,39 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         &migrations_hash,
     )?;
 
+    // Refuse duplicate `daemon start` if an active daemon already serves this `(role, repo, python)`;
+    // automatically clean up stale `daemon.json` files left behind by killed processes.
+    if cache.daemon_state_path.is_file() {
+        match send_daemon_request_with_timeout(
+            &cache.daemon_state_path,
+            Duration::from_secs(2),
+            |auth_token| DaemonRequest::Status { auth_token },
+        )
+        .await
+        {
+            Ok(DaemonResponse::Status { pid, .. }) => {
+                bail!(
+                    "warm daemon is already running for {} (pid={pid}, state={}); stop it first with `pyrn daemon stop`",
+                    cfg.project_root.display(),
+                    cache.daemon_state_path.display()
+                );
+            }
+            _ => {
+                let _ = fs::remove_file(&cache.daemon_state_path);
+            }
+        }
+    }
+
     let budget = detect_worker_budget(Some(&cfg.project_root), cfg.workers, None);
     let w = budget.selected_workers.max(1);
     let sqlite_w = if w == 1 { 1 } else { ((w * 2) / 5).max(1) };
     let herm_w = w - sqlite_w;
-    let mut lanes = Vec::with_capacity(w);
+    let mut base_lanes = Vec::with_capacity(w);
     for _ in 0..sqlite_w {
-        lanes.push(ResourceLane::SqliteDjango);
+        base_lanes.push(ResourceLane::SqliteDjango);
     }
     for _ in 0..herm_w {
-        lanes.push(ResourceLane::Hermetic);
+        base_lanes.push(ResourceLane::Hermetic);
     }
 
     let worker_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -99,41 +388,64 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
     let worker_listener = Arc::new(Mutex::new(worker_listener));
     let worker_token = generate_auth_token();
 
-    let conftest_seed_dir = {
-        let conftest = cfg.project_root.join("tests").join("conftest.py");
-        conftest.is_file().then_some(conftest)
-    };
+    // Seed ONLY a repo-root `conftest.py` or non-conftest root anchor (never unconditionally
+    // `tests/conftest.py`!) so targeting sibling directories or booting with broken `tests/conftest.py`
+    // stays isolated.
+    let conftest_seed_dir = find_daemon_root_seed_anchor(&cfg.project_root);
+
+    let daemon_base_env = collect_raw_env_filtered();
+    let active_env_canon = canonicalize_env_for_compare(&daemon_base_env);
+    let active_env_normalized = build_normalized_env_map(&daemon_base_env);
+    let initial_env_addopts = env_fp::env_get(&active_env_normalized, "PYTEST_ADDOPTS");
     let config_file = cfg
         .config_file
         .clone()
+        .or_else(|| extract_config_file_from_args(&cfg.extra_pytest_args, &cfg.project_root))
+        .or_else(|| {
+            initial_env_addopts
+                .and_then(|raw| extract_config_file_from_addopts(raw, &cfg.project_root))
+        })
         .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
 
-    let daemon_env = collect_normalized_env();
     let initial_runtime_env = compute_runtime_env_fingerprint(
         &cfg.project_root,
         &cfg.python_exe,
         cfg.config_file.as_deref(),
         &cfg.extra_pytest_args,
-        &daemon_env,
+        &active_env_normalized,
         None,
     );
     let resolved_python = initial_runtime_env
         .as_ref()
         .map(|(fp, _)| fp.resolved_python_exe.to_string_lossy().into_owned())
         .or_else(|| {
-            resolve_python_exe_for_project(&cfg.python_exe, &cfg.project_root, &daemon_env)
-                .map(|p| p.to_string_lossy().into_owned())
+            resolve_python_exe_for_project(
+                &cfg.python_exe,
+                &cfg.project_root,
+                &active_env_normalized,
+            )
+            .map(|p| p.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| cfg.python_exe.clone());
-    let mut daemon_runtime_env_fp = initial_runtime_env.map(|(_, fp)| fp);
+    let daemon_runtime_env_fp = initial_runtime_env.map(|(_, fp)| fp);
 
-    let mut spawn_spec = WorkerSpawnSpec {
+    let initial_worker_args = crate::discovery::effective_worker_pytest_args_with_env(
+        &cfg.project_root,
+        &pyrn_cfg,
+        config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        initial_env_addopts,
+    );
+
+    // Keep `spawn_spec.markers = None` so `pyrn_worker.py` preserves `pyproject.toml` `addopts -m`
+    // as `default_markexpr`; `cfg.markers` is applied per run as the fallback when requests omit `-m`.
+    let spawn_spec = WorkerSpawnSpec {
         project_root: cfg.project_root.clone(),
         python_exe: resolved_python,
         worker_script: cache.worker_script.clone(),
-        config_file,
+        config_file: config_file.clone(),
         conftest_seed_dir,
-        markers: cfg.markers.clone(),
+        markers: None,
         sqlite_template_path: cfg
             .sqlite_template
             .then_some(cache.sqlite_template_path.clone()),
@@ -150,12 +462,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         pure_static_collection_files: Vec::new(),
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
-        extra_pytest_args: crate::discovery::effective_worker_pytest_args(
-            &cfg.project_root,
-            &pyrn_cfg,
-            cfg.config_file.as_deref(),
-            &cfg.extra_pytest_args,
-        ),
+        extra_pytest_args: initial_worker_args,
         env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),
@@ -164,26 +471,27 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
     };
 
     let t_boot = Instant::now();
-    let mut pool = spawn_worker_pool(&spawn_spec, &worker_listener, &lanes).await?;
-    let mut repo_fp: RepoFingerprint = scan_repo_fingerprint(&cfg.project_root, &pyrn_cfg);
-    let mut current_migrations_hash = migrations_hash;
-    let mut history = TimingHistory::load(&cache.timings_path);
-    let mut runs_served = 0u64;
+    let pool = spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?;
+    let repo_fp: RepoFingerprint = scan_repo_fingerprint(&cfg.project_root, &pyrn_cfg);
+    let history = TimingHistory::load(&cache.timings_path);
 
     let rpc_listener = TcpListener::bind("127.0.0.1:0").await?;
     let rpc_port = rpc_listener.local_addr()?.port();
-    let rpc_token = generate_auth_token();
+    let rpc_token = Arc::new(generate_auth_token());
 
     let state = DaemonStateFile {
         pid: std::process::id(),
         host: "127.0.0.1".to_owned(),
         port: rpc_port,
-        auth_token: rpc_token.clone(),
+        auth_token: (*rpc_token).clone(),
         project_root: cfg.project_root.to_string_lossy().into_owned(),
         role: cfg.role,
         workers: pool.len(),
     };
     write_daemon_state(&cache.daemon_state_path, &state)?;
+    let state_guard = Arc::new(Mutex::new(DaemonStateFileGuard::new(
+        cache.daemon_state_path.clone(),
+    )));
 
     eprintln!(
         "[pyrn daemon] READY pid={} role={} {} (hermetic={}, sqlite={}) port={} boot={}ms state={}",
@@ -197,89 +505,291 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         cache.daemon_state_path.display()
     );
 
+    let project_root_str = Arc::new(cfg.project_root.to_string_lossy().into_owned());
+    let daemon_role = cfg.role;
+    let active_extra_pytest_args = cfg.extra_pytest_args.clone();
+    let runtime = DaemonRuntime {
+        cfg,
+        canon_root,
+        cache,
+        budget,
+        base_lanes,
+        worker_listener,
+        spawn_spec,
+        pool,
+        pyrn_cfg,
+        repo_fp,
+        current_migrations_hash: migrations_hash,
+        history,
+        runs_served: 0,
+        daemon_base_env,
+        active_env_canon,
+        active_env_normalized,
+        daemon_runtime_env_fp,
+        active_config_file: config_file,
+        active_extra_pytest_args,
+        active_passthrough_stdout: false,
+        loaded_subdir_conftests: BTreeSet::new(),
+        pool_has_executed_runs: false,
+    };
+    let status_snapshot = Arc::new(StdRwLock::new(DaemonStatusSnapshot::from_runtime(&runtime)));
+    let runtime = Arc::new(Mutex::new(runtime));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(Notify::new());
+
     loop {
-        let (mut stream, _) = tokio::select! {
-            res = rpc_listener.accept() => res?,
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let notified = shutdown_notify.notified();
+        let stream = tokio::select! {
+            res = rpc_listener.accept() => match res {
+                Ok((s, _)) => s,
+                Err(err) => {
+                    eprintln!("[pyrn daemon] accept error: {err}");
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+            },
             _ = tokio::signal::ctrl_c() => {
                 break;
             }
+            () = notified => {
+                break;
+            }
         };
-        let _ = stream.set_nodelay(true);
-        let (r_half, mut w_half) = stream.split();
-        let mut reader = BufReader::new(r_half);
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
-            continue;
-        }
 
-        let req: DaemonRequest = match serde_json::from_str(line.trim_end()) {
-            Ok(r) => r,
-            Err(e) => {
+        let rt = Arc::clone(&runtime);
+        let snap = Arc::clone(&status_snapshot);
+        let tok = Arc::clone(&rpc_token);
+        let proj_str = Arc::clone(&project_root_str);
+        let guard = Arc::clone(&state_guard);
+        let shut_flag = Arc::clone(&shutdown_flag);
+        let shut_notify = Arc::clone(&shutdown_notify);
+
+        tokio::spawn(async move {
+            handle_daemon_connection(
+                stream,
+                rt,
+                snap,
+                tok,
+                proj_str,
+                daemon_role,
+                guard,
+                shut_flag,
+                shut_notify,
+            )
+            .await;
+        });
+    }
+
+    {
+        let mut rt = runtime.lock().await;
+        shutdown_pool_parallel(&mut rt.pool).await;
+    }
+    state_guard.lock().await.cleanup_now();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_daemon_connection(
+    mut stream: TcpStream,
+    runtime: Arc<Mutex<DaemonRuntime>>,
+    status_snapshot: Arc<StdRwLock<DaemonStatusSnapshot>>,
+    rpc_token: Arc<String>,
+    project_root_str: Arc<String>,
+    daemon_role: SlotRole,
+    state_guard: Arc<Mutex<DaemonStateFileGuard>>,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+) {
+    let _ = stream.set_nodelay(true);
+    let (r_half, mut w_half) = stream.split();
+    let mut reader = BufReader::new(r_half);
+
+    // Read raw bytes so invalid UTF-8 or abrupt client resets NEVER crash the daemon server.
+    let mut raw_buf = Vec::new();
+    let read_res = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if raw_buf.len() + take > MAX_DAEMON_REQUEST_BYTES {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "request exceeds maximum size",
+                    ));
+                }
+                raw_buf.extend_from_slice(&chunk[..take]);
+                reader.consume(take);
+                break;
+            }
+            let len = chunk.len();
+            if raw_buf.len() + len > MAX_DAEMON_REQUEST_BYTES {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "request exceeds maximum size",
+                ));
+            }
+            raw_buf.extend_from_slice(chunk);
+            reader.consume(len);
+        }
+        Ok::<usize, std::io::Error>(raw_buf.len())
+    })
+    .await;
+
+    let n = match read_res {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => {
+            if err.kind() == ErrorKind::InvalidData {
                 let _ = write_daemon_resp(
                     &mut w_half,
                     &DaemonResponse::Error {
-                        message: format!("invalid request: {e}"),
+                        message: format!("invalid request: {err}"),
                     },
                 )
                 .await;
-                continue;
             }
-        };
+            return;
+        }
+        Err(_) => return,
+    };
+    if n == 0 {
+        return;
+    }
 
-        match req {
-            DaemonRequest::Status { auth_token } => {
-                if auth_token != rpc_token {
-                    let _ = write_daemon_resp(
-                        &mut w_half,
-                        &DaemonResponse::Error {
-                            message: "unauthorized".to_owned(),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                let h_cnt = pool
-                    .iter()
-                    .filter(|w| w.lane == ResourceLane::Hermetic)
-                    .count();
-                let s_cnt = pool
-                    .iter()
-                    .filter(|w| w.lane == ResourceLane::SqliteDjango)
-                    .count();
+    let line = match String::from_utf8(raw_buf) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = write_daemon_resp(
+                &mut w_half,
+                &DaemonResponse::Error {
+                    message: "invalid UTF-8 request".to_owned(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+
+    let req: DaemonRequest = match serde_json::from_str(line.trim_end()) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = write_daemon_resp(
+                &mut w_half,
+                &DaemonResponse::Error {
+                    message: format!("invalid request: {e}"),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+
+    match req {
+        DaemonRequest::Status { auth_token } => {
+            if auth_token != *rpc_token {
                 let _ = write_daemon_resp(
                     &mut w_half,
-                    &DaemonResponse::Status {
-                        pid: std::process::id(),
-                        project_root: cfg.project_root.to_string_lossy().into_owned(),
-                        role: cfg.role,
-                        workers_total: pool.len(),
-                        workers_hermetic: h_cnt,
-                        workers_sqlite: s_cnt,
-                        code_epoch: repo_fp.core_epoch.clone(),
-                        migrations_hash: current_migrations_hash.clone(),
-                        runs_served,
+                    &DaemonResponse::Error {
+                        message: "unauthorized".to_owned(),
                     },
                 )
                 .await;
+                return;
             }
-            DaemonRequest::Stop { auth_token } => {
-                if auth_token != rpc_token {
-                    let _ = write_daemon_resp(
-                        &mut w_half,
-                        &DaemonResponse::Error {
-                            message: "unauthorized".to_owned(),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                shutdown_pool_parallel(&mut pool).await;
-                let _ = fs::remove_file(&cache.daemon_state_path);
-                let _ = write_daemon_resp(&mut w_half, &DaemonResponse::Stopped).await;
-                break;
+            // Serve `status` non-blockingly from the atomic snapshot even while a test run is active.
+            let s = status_snapshot
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|e| e.into_inner().clone());
+            let _ = write_daemon_resp(
+                &mut w_half,
+                &DaemonResponse::Status {
+                    pid: std::process::id(),
+                    project_root: (*project_root_str).clone(),
+                    role: daemon_role,
+                    workers_total: s.workers_total,
+                    workers_hermetic: s.workers_hermetic,
+                    workers_sqlite: s.workers_sqlite,
+                    code_epoch: s.code_epoch,
+                    migrations_hash: s.migrations_hash,
+                    runs_served: s.runs_served,
+                },
+            )
+            .await;
+        }
+        DaemonRequest::Stop { auth_token } => {
+            if auth_token != *rpc_token {
+                let _ = write_daemon_resp(
+                    &mut w_half,
+                    &DaemonResponse::Error {
+                        message: "unauthorized".to_owned(),
+                    },
+                )
+                .await;
+                return;
             }
-            DaemonRequest::Run {
-                auth_token,
+            {
+                let mut rt = runtime.lock().await;
+                shutdown_pool_parallel(&mut rt.pool).await;
+                update_snapshot(&status_snapshot, &rt);
+            }
+            state_guard.lock().await.cleanup_now();
+            let _ = write_daemon_resp(&mut w_half, &DaemonResponse::Stopped).await;
+            shutdown_flag.store(true, Ordering::Release);
+            shutdown_notify.notify_waiters();
+        }
+        DaemonRequest::Run {
+            auth_token,
+            paths,
+            markers,
+            keyword,
+            test_timeout_secs,
+            reruns,
+            fast_path,
+            shard_heavy,
+            trace,
+            trace_granularity,
+            trace_symbols,
+            cov_sysmon,
+            cov_out,
+            cov_filters,
+            explicit_nodeids_by_file,
+            exclude_nodeids_by_file,
+            maxfail,
+            last_failed,
+            last_failed_no_failures,
+            failed_first,
+            ignore_filters,
+            collect_only,
+            run_overrides,
+        } => {
+            if auth_token != *rpc_token {
+                let _ = write_daemon_resp(
+                    &mut w_half,
+                    &DaemonResponse::Error {
+                        message: "unauthorized".to_owned(),
+                    },
+                )
+                .await;
+                return;
+            }
+
+            let DaemonRunOverrides {
+                config_file,
+                extra_pytest_args,
+                client_env,
+                passthrough_stdout,
+                cov_report,
+                cov_fail_under,
+            } = *run_overrides;
+
+            let mut rt = runtime.lock().await;
+            let run_params = DaemonRunParams {
                 paths,
                 markers,
                 keyword,
@@ -292,41 +802,56 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                 trace_symbols,
                 cov_sysmon,
                 cov_out,
-                cov_filters,
-                explicit_nodeids_by_file,
-                exclude_nodeids_by_file,
+                cov_filters: *cov_filters,
+                explicit_nodeids_by_file: explicit_nodeids_by_file.map(|b| *b),
+                exclude_nodeids_by_file: exclude_nodeids_by_file.map(|b| *b),
                 maxfail,
                 last_failed,
                 last_failed_no_failures,
                 failed_first,
-                ignore_filters,
+                ignore_filters: *ignore_filters,
                 collect_only,
-            } => {
-                if auth_token != rpc_token {
-                    let _ = write_daemon_resp(
-                        &mut w_half,
-                        &DaemonResponse::Error {
-                            message: "unauthorized".to_owned(),
-                        },
-                    )
-                    .await;
-                    continue;
+                config_file,
+                extra_pytest_args,
+                client_env,
+                passthrough_stdout,
+                cov_report,
+                cov_fail_under,
+            };
+
+            match execute_daemon_run_locked(&mut rt, run_params).await {
+                Ok((resp, post_reset_pool)) => {
+                    update_snapshot(&status_snapshot, &rt);
+                    // Flush the response to the client BEFORE running the post-run empty-reset
+                    // invalidation broadcast so client latency excludes post-run housekeeping
+                    // while still holding the runtime lock before the next request runs.
+                    let _ = write_daemon_resp(&mut w_half, &resp).await;
+                    if let Some(surviving) = post_reset_pool {
+                        match broadcast_invalidate_all(
+                            surviving,
+                            &[],
+                            &rt.spawn_spec,
+                            &rt.worker_listener,
+                        )
+                        .await
+                        {
+                            Ok(refreshed) => {
+                                rt.pool = refreshed;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[pyrn daemon] post-run worker reset failed (will respawn on next run): {err}"
+                                );
+                                rt.pool.clear();
+                                rt.loaded_subdir_conftests.clear();
+                                rt.pool_has_executed_runs = false;
+                            }
+                        }
+                        update_snapshot(&status_snapshot, &rt);
+                    }
                 }
-
-                let CoverageFilterOptions {
-                    cov_source,
-                    cov_include,
-                    cov_omit,
-                    cov_config,
-                    cov_branch,
-                    cov_append,
-                } = *cov_filters;
-                let IgnoreFilterOptions {
-                    ignore,
-                    ignore_globs,
-                } = *ignore_filters;
-
-                if let Err(err) = validate_cov_filters(&cov_source, &cov_include) {
+                Err(err) => {
+                    update_snapshot(&status_snapshot, &rt);
                     let _ = write_daemon_resp(
                         &mut w_half,
                         &DaemonResponse::Error {
@@ -334,425 +859,589 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
                         },
                     )
                     .await;
-                    continue;
                 }
-                let resolved_cov_config = match resolve_cov_config(
-                    &cfg.project_root,
-                    cov_config.as_deref().map(Path::new),
-                ) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let _ = write_daemon_resp(
-                            &mut w_half,
-                            &DaemonResponse::Error {
-                                message: err.to_string(),
-                            },
-                        )
-                        .await;
-                        continue;
-                    }
-                };
-                let effective_cov_sysmon = cov_sysmon
-                    || cov_branch
-                    || cov_append
-                    || cov_out.is_some()
-                    || has_non_empty_cov_filters(&cov_source, &cov_include, &cov_omit)
-                    || resolved_cov_config.is_some();
+            }
+        }
+    }
+}
 
-                let t_run = Instant::now();
-                let t_disc = Instant::now();
-                pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
-                let new_fp = scan_repo_fingerprint(&cfg.project_root, &pyrn_cfg);
-                let mut changed_tests = Vec::new();
-                let mut pool_ready_ms = 0u64;
+fn update_snapshot(snap: &StdRwLock<DaemonStatusSnapshot>, rt: &DaemonRuntime) {
+    let next = DaemonStatusSnapshot::from_runtime(rt);
+    if let Ok(mut guard) = snap.write() {
+        *guard = next;
+    }
+}
 
-                let new_runtime_env = compute_runtime_env_fingerprint(
-                    &cfg.project_root,
-                    &cfg.python_exe,
-                    cfg.config_file.as_deref(),
-                    &cfg.extra_pytest_args,
-                    &daemon_env,
-                    None,
-                );
-                let new_runtime_env_fp = new_runtime_env.as_ref().map(|(_, fp)| fp.clone());
-                let runtime_env_changed = new_runtime_env_fp != daemon_runtime_env_fp;
+struct DaemonRunParams {
+    paths: Vec<String>,
+    markers: Option<String>,
+    keyword: Option<String>,
+    test_timeout_secs: u64,
+    reruns: u32,
+    fast_path: bool,
+    shard_heavy: bool,
+    trace: bool,
+    trace_granularity: String,
+    trace_symbols: bool,
+    cov_sysmon: bool,
+    cov_out: Option<String>,
+    cov_filters: CoverageFilterOptions,
+    explicit_nodeids_by_file: Option<BTreeMap<String, Vec<String>>>,
+    exclude_nodeids_by_file: Option<BTreeMap<String, Vec<String>>>,
+    maxfail: Option<u32>,
+    last_failed: bool,
+    last_failed_no_failures: LastFailedNoFailures,
+    failed_first: bool,
+    ignore_filters: IgnoreFilterOptions,
+    collect_only: bool,
+    config_file: Option<String>,
+    extra_pytest_args: Vec<String>,
+    client_env: BTreeMap<String, String>,
+    passthrough_stdout: bool,
+    cov_report: Vec<String>,
+    cov_fail_under: Option<f64>,
+}
 
-                // Soundness check: recycle entire warm pool if core code, conftest, settings, or
-                // interpreter / site-packages / explicit pytest config changed!
-                if new_fp.core_epoch != repo_fp.core_epoch
-                    || runtime_env_changed
-                    || pool.len() < lanes.len()
-                {
-                    let t_rec = Instant::now();
-                    shutdown_pool_parallel(&mut pool).await;
-                    if let Some((ref interp_fp, _)) = new_runtime_env {
-                        spawn_spec.python_exe =
-                            interp_fp.resolved_python_exe.to_string_lossy().into_owned();
-                        if runtime_env_changed
-                            && let Ok(pycache_prefix) = prepare_pycache_prefix(
-                                &spawn_spec.python_exe,
-                                &spawn_spec.project_root,
-                            )
-                        {
-                            let _ =
-                                invalidate_pycache_for_dirs(&pycache_prefix, &interp_fp.site_dirs);
-                        }
-                    }
-                    spawn_spec.pure_autouse_guards = pyrn_cfg.pure_autouse_guards.clone();
-                    spawn_spec.pure_collection_hooks = pyrn_cfg.pure_collection_hooks.clone();
-                    spawn_spec.tainted_markers = pyrn_cfg.tainted_markers.clone();
-                    spawn_spec.tainted_fixtures = pyrn_cfg.tainted_fixtures.clone();
-                    spawn_spec.config_file = cfg
-                        .config_file
-                        .clone()
-                        .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
-                    spawn_spec.extra_pytest_args = crate::discovery::effective_worker_pytest_args(
-                        &cfg.project_root,
-                        &pyrn_cfg,
-                        cfg.config_file.as_deref(),
-                        &cfg.extra_pytest_args,
-                    );
-                    let new_mig = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
-                    if new_mig != current_migrations_hash {
-                        current_migrations_hash = new_mig;
-                        let new_cache = CacheLayout::prepare(
-                            cfg.cache_dir.as_deref(),
-                            cfg.role,
-                            &cfg.project_root,
-                            &cfg.python_exe,
-                            &current_migrations_hash,
-                        )?;
-                        spawn_spec.sqlite_template_path = cfg
-                            .sqlite_template
-                            .then_some(new_cache.sqlite_template_path);
-                    }
-                    pool = spawn_worker_pool(&spawn_spec, &worker_listener, &lanes).await?;
-                    repo_fp = new_fp;
-                    daemon_runtime_env_fp = new_runtime_env_fp;
-                    pool_ready_ms = t_rec.elapsed().as_millis() as u64;
-                } else {
-                    changed_tests = diff_changed_test_files(&repo_fp, &new_fp);
-                    repo_fp = new_fp;
-                    if !changed_tests.is_empty() {
-                        pool = broadcast_invalidate_all(
-                            pool,
-                            &changed_tests,
-                            &spawn_spec,
-                            &worker_listener,
-                        )
-                        .await?;
-                        changed_tests.clear();
-                    }
-                }
+async fn execute_daemon_run_locked(
+    rt: &mut DaemonRuntime,
+    params: DaemonRunParams,
+) -> Result<(DaemonResponse, Option<Vec<LiveWorker>>)> {
+    let CoverageFilterOptions {
+        cov_source,
+        cov_include,
+        cov_omit,
+        cov_config,
+        cov_branch,
+        cov_append,
+    } = params.cov_filters;
+    let IgnoreFilterOptions {
+        ignore,
+        ignore_globs,
+    } = params.ignore_filters;
 
-                let mut effective_pyrn_cfg = pyrn_cfg.clone();
-                let norm_ignores = normalize_ignore_entries(&cfg.project_root, &ignore);
-                effective_pyrn_cfg.extend_ignores(&norm_ignores, &ignore_globs);
-                let (discovered_files, resolved_targets) = match discover_test_files_with_options(
-                    &cfg.project_root,
-                    &paths,
-                    markers.as_deref(),
-                    &effective_pyrn_cfg,
-                    &DiscoveryOptions {
-                        config_file: cfg.config_file.as_deref(),
-                        extra_pytest_args: &cfg.extra_pytest_args,
-                        doctest_modules: false,
-                    },
-                ) {
-                    Ok(res) => res,
-                    Err(err) => {
-                        let _ = write_daemon_resp(
-                            &mut w_half,
-                            &DaemonResponse::Error {
-                                message: err.to_string(),
-                            },
-                        )
-                        .await;
-                        continue;
-                    }
-                };
-                let mut last_failed_store =
-                    LastFailedStore::load_existing(&cache.last_failed_path, &cfg.project_root);
-                let effective_caller_explicit = if last_failed {
-                    if last_failed_store.is_empty() {
-                        if last_failed_no_failures == LastFailedNoFailures::None {
-                            let rep = empty_report(
-                                "warm-daemon",
-                                cfg.role,
-                                ConfidenceTier::StrictImpacted,
-                                pool.len(),
-                                &budget.limiting_factor,
-                                t_run.elapsed().as_millis() as u64,
-                                t_disc.elapsed().as_millis() as u64,
-                            );
-                            let _ = write_daemon_resp(
-                                &mut w_half,
-                                &DaemonResponse::RunResult {
-                                    report: Box::new(rep),
-                                },
-                            )
-                            .await;
-                            continue;
-                        }
-                        explicit_nodeids_by_file.as_deref().cloned()
-                    } else {
-                        Some(merge_explicit_allowlists(
-                            explicit_nodeids_by_file.as_deref(),
-                            &last_failed_store.failed_by_file,
-                        ))
-                    }
-                } else {
-                    explicit_nodeids_by_file.as_deref().cloned()
-                };
-                let priority_files = (failed_first && !last_failed_store.is_empty())
-                    .then(|| last_failed_store.failed_files());
+    validate_cov_filters(&cov_source, &cov_include)?;
+    let parsed_cov_reports = validate_cov_report_specs(&params.cov_report)?;
+    let validated_fail_under = validate_cov_fail_under(params.cov_fail_under)?;
+    let resolved_cov_config =
+        resolve_cov_config(&rt.cfg.project_root, cov_config.as_deref().map(Path::new))?;
+    let effective_cov_sysmon = params.cov_sysmon
+        || cov_branch
+        || cov_append
+        || params.cov_out.is_some()
+        || has_non_empty_cov_filters(&cov_source, &cov_include, &cov_omit)
+        || resolved_cov_config.is_some()
+        || !parsed_cov_reports.is_empty()
+        || validated_fail_under.is_some();
 
-                let (files, nodeid_filters_by_file) = resolved_targets
-                    .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
-                let discovery_ms = t_disc.elapsed().as_millis() as u64;
+    let t_run = Instant::now();
+    let t_disc = Instant::now();
+    rt.pyrn_cfg = PyrnConfig::load_from_dir(&rt.cfg.project_root);
+    let new_fp = scan_repo_fingerprint(&rt.cfg.project_root, &rt.pyrn_cfg);
+    let mut changed_tests = Vec::new();
+    let mut pool_ready_ms = 0u64;
 
-                if files.is_empty() {
-                    let mut rep = empty_report(
-                        "warm-daemon",
-                        cfg.role,
-                        ConfidenceTier::StrictImpacted,
-                        pool.len(),
-                        &budget.limiting_factor,
-                        t_run.elapsed().as_millis() as u64,
-                        discovery_ms,
-                    );
-                    if cov_append {
-                        let target_cov = cov_out
-                            .as_deref()
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| cache.default_cov_out_path.clone());
-                        let resolved_target = if target_cov.is_absolute() {
-                            target_cov
-                        } else {
-                            cfg.project_root.join(target_cov)
-                        };
-                        if resolved_target.is_file() {
-                            rep.coverage_file =
-                                Some(resolved_target.to_string_lossy().into_owned());
-                        }
-                    }
-                    let _ = write_daemon_resp(
-                        &mut w_half,
-                        &DaemonResponse::RunResult {
-                            report: Box::new(rep),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
+    // Resolve effective client environment, config file, and extra pytest args.
+    let effective_raw_env = if params.client_env.is_empty() {
+        rt.daemon_base_env.clone()
+    } else {
+        params.client_env.clone()
+    };
+    let effective_env_canon = canonicalize_env_for_compare(&effective_raw_env);
+    let effective_env_normalized = build_normalized_env_map(&effective_raw_env);
+    let env_changed = effective_env_canon != rt.active_env_canon;
 
-                let (queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters_and_priority(
-                    &files,
-                    &history,
-                    pool.len(),
-                    shard_heavy,
-                    &nodeid_filters_by_file,
-                    exclude_nodeids_by_file.as_deref(),
-                    priority_files.as_ref(),
-                );
+    let effective_raw_extra_args = if !params.extra_pytest_args.is_empty() {
+        params.extra_pytest_args.clone()
+    } else {
+        rt.cfg.extra_pytest_args.clone()
+    };
+    let effective_env_addopts = env_fp::env_get(&effective_env_normalized, "PYTEST_ADDOPTS");
+    let explicit_req_config = params.config_file.as_deref().map(|raw| {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            rt.cfg.project_root.join(p)
+        }
+    });
+    let explicit_config_for_fp = explicit_req_config
+        .clone()
+        .or_else(|| rt.cfg.config_file.clone());
+    let effective_config_file = explicit_config_for_fp
+        .clone()
+        .or_else(|| extract_config_file_from_args(&effective_raw_extra_args, &rt.cfg.project_root))
+        .or_else(|| {
+            effective_env_addopts
+                .and_then(|raw| extract_config_file_from_addopts(raw, &rt.cfg.project_root))
+        })
+        .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&rt.cfg.project_root));
 
-                if queue.remaining() == 0 {
-                    let mut rep = empty_report(
-                        "warm-daemon",
-                        cfg.role,
-                        ConfidenceTier::StrictImpacted,
-                        pool.len(),
-                        &budget.limiting_factor,
-                        t_run.elapsed().as_millis() as u64,
-                        discovery_ms,
-                    );
-                    if cov_append {
-                        let target_cov = cov_out
-                            .as_deref()
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| cache.default_cov_out_path.clone());
-                        let resolved_target = if target_cov.is_absolute() {
-                            target_cov
-                        } else {
-                            cfg.project_root.join(target_cov)
-                        };
-                        if resolved_target.is_file() {
-                            rep.coverage_file =
-                                Some(resolved_target.to_string_lossy().into_owned());
-                        }
-                    }
-                    let _ = write_daemon_resp(
-                        &mut w_half,
-                        &DaemonResponse::RunResult {
-                            report: Box::new(rep),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
+    let effective_markers = params.markers.or_else(|| rt.cfg.markers.clone());
 
-                let cov_shard_dir = if effective_cov_sysmon {
-                    let d = short_sandbox_root().join(format!(
-                        "dcov-{}-{}",
-                        std::process::id(),
-                        &generate_auth_token()[..8]
-                    ));
-                    fs::create_dir_all(&d)?;
-                    Some(d)
-                } else {
-                    None
-                };
+    let new_runtime_env = compute_runtime_env_fingerprint(
+        &rt.cfg.project_root,
+        &rt.cfg.python_exe,
+        explicit_config_for_fp.as_deref(),
+        &effective_raw_extra_args,
+        &effective_env_normalized,
+        None,
+    );
+    let new_runtime_env_fp = new_runtime_env.as_ref().map(|(_, fp)| fp.clone());
+    let runtime_env_changed = new_runtime_env_fp != rt.daemon_runtime_env_fp;
 
-                let run_cfg = RunConfig {
-                    project_root: cfg.project_root.clone(),
-                    python_exe: cfg.python_exe.clone(),
-                    targets: paths,
-                    markers,
-                    keyword,
-                    config_file: cfg.config_file.clone(),
-                    workers: Some(pool.len()),
-                    role: cfg.role,
-                    tier: ConfidenceTier::StrictImpacted,
-                    cache_dir: cfg.cache_dir.clone(),
-                    test_timeout_secs,
-                    reruns,
-                    maxfail: maxfail.map(|n| n as usize).filter(|&n| n > 0),
-                    last_failed,
-                    last_failed_no_failures,
-                    failed_first,
-                    ignore,
-                    ignore_globs,
-                    collect_only,
-                    fast_path,
-                    shard_heavy,
-                    sqlite_template: cfg.sqlite_template,
-                    ndjson: false,
-                    live_progress: false,
-                    passthrough_stdout: false,
-                    trace,
-                    trace_granularity,
-                    trace_symbols,
-                    cov_sysmon: effective_cov_sysmon,
-                    cov_branch,
-                    cov_append,
-                    cov_out: cov_out.map(PathBuf::from),
-                    cov_source,
-                    cov_include,
-                    cov_omit,
-                    cov_config: resolved_cov_config.clone(),
-                    cov_report: Vec::new(),
-                    cov_fail_under: None,
-                    extra_pytest_args: spawn_spec.extra_pytest_args.clone(),
-                    env_overrides: BTreeMap::new(),
-                    explicit_nodeids_by_file: explicit_nodeids_by_file.map(|b| *b),
-                    pure_static_collection_files: None,
-                    priority_empty_candidates: None,
-                };
+    // Discover targets first so we can check subdirectory `conftest.py` compatibility before
+    // deciding whether the warm pool must be recycled.
+    let mut effective_pyrn_cfg = rt.pyrn_cfg.clone();
+    let norm_ignores = normalize_ignore_entries(&rt.cfg.project_root, &ignore);
+    effective_pyrn_cfg.extend_ignores(&norm_ignores, &ignore_globs);
+    let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
+        &rt.cfg.project_root,
+        &params.paths,
+        effective_markers.as_deref(),
+        &effective_pyrn_cfg,
+        &DiscoveryOptions {
+            config_file: effective_config_file.as_deref(),
+            extra_pytest_args: &effective_raw_extra_args,
+            doctest_modules: false,
+        },
+        effective_env_addopts,
+    )?;
 
-                if spawn_spec.conftest_seed_dir.is_none() {
-                    spawn_spec.conftest_seed_dir =
-                        find_conftest_seed_dir(&cfg.project_root, &files);
-                }
-
-                let taken_pool: Vec<LiveWorker> = std::mem::take(&mut pool);
-                let (mut report, surviving) = execute_on_pool(
-                    taken_pool,
-                    queue,
-                    &spawn_spec,
-                    &worker_listener,
-                    &run_cfg,
-                    &changed_tests,
+    let mut last_failed_store =
+        LastFailedStore::load_existing(&rt.cache.last_failed_path, &rt.cfg.project_root);
+    let effective_caller_explicit = if params.last_failed {
+        if last_failed_store.is_empty() {
+            if params.last_failed_no_failures == LastFailedNoFailures::None {
+                let rep = empty_report(
                     "warm-daemon",
-                    &budget.limiting_factor,
-                    discovery_ms,
-                    pool_ready_ms,
-                    t_run,
-                    cov_shard_dir.as_deref(),
-                )
-                .await?;
-                // Reset per-run pytest abort/maxfail state on surviving warm workers before the
-                // next daemon run (empty changed_paths keeps warm modules and caches intact).
-                pool =
-                    broadcast_invalidate_all(surviving, &[], &spawn_spec, &worker_listener).await?;
-
-                if let Some(ref shard_dir) = cov_shard_dir {
-                    let target_cov = run_cfg
-                        .cov_out
-                        .clone()
-                        .unwrap_or_else(|| cache.default_cov_out_path.clone());
-                    match merge_coverage_shards_with_options(
-                        &cfg.python_exe,
-                        &cfg.project_root,
-                        shard_dir,
-                        &target_cov,
-                        resolved_cov_config.as_deref(),
-                        run_cfg.cov_append,
-                    )
-                    .await
-                    {
-                        Ok(Some(merged)) => {
-                            report.coverage_file = Some(merged.to_string_lossy().into_owned());
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            let _ = write_daemon_resp(
-                                &mut w_half,
-                                &DaemonResponse::Error {
-                                    message: err.to_string(),
-                                },
-                            )
-                            .await;
-                            continue;
-                        }
-                    }
-                }
-
-                report.wall_ms = t_run.elapsed().as_millis() as u64;
-                report.daemon_runtime_env_fp = daemon_runtime_env_fp.clone();
-                let mut startup_env: BTreeMap<String, Option<String>> = BTreeMap::new();
-                for tr in &report.traces {
-                    for k in tr.env_vars_read.keys() {
-                        startup_env
-                            .entry(k.clone())
-                            .or_insert_with(|| env_fp::env_get(&daemon_env, k).map(str::to_owned));
-                    }
-                }
-                startup_env
-                    .entry("DJANGO_SETTINGS_MODULE".to_owned())
-                    .or_insert_with(|| {
-                        env_fp::env_get(&daemon_env, "DJANGO_SETTINGS_MODULE").map(str::to_owned)
-                    });
-                report.daemon_startup_env = Some(startup_env);
-                if !collect_only {
-                    history.update_and_save(&cache.timings_path, &report.results);
-                    let ran_partial_subset = !run_cfg.targets.is_empty()
-                        || run_cfg.markers.is_some()
-                        || run_cfg.keyword.is_some()
-                        || run_cfg.last_failed
-                        || run_cfg.maxfail.is_some_and(|n| n > 0)
-                        || run_cfg.explicit_nodeids_by_file.is_some()
-                        || exclude_nodeids_by_file
-                            .as_deref()
-                            .is_some_and(|m| !m.is_empty());
-                    last_failed_store.update_from_results(&report.results, ran_partial_subset);
-                    last_failed_store.save(&cache.last_failed_path);
-                }
-                runs_served += 1;
-
-                let _ = write_daemon_resp(
-                    &mut w_half,
-                    &DaemonResponse::RunResult {
-                        report: Box::new(report),
+                    rt.cfg.role,
+                    ConfidenceTier::StrictImpacted,
+                    rt.pool.len(),
+                    &rt.budget.limiting_factor,
+                    t_run.elapsed().as_millis() as u64,
+                    t_disc.elapsed().as_millis() as u64,
+                );
+                return Ok((
+                    DaemonResponse::RunResult {
+                        report: Box::new(rep),
                     },
-                )
-                .await;
+                    None,
+                ));
+            }
+            params.explicit_nodeids_by_file.clone()
+        } else {
+            Some(merge_explicit_allowlists(
+                params.explicit_nodeids_by_file.as_ref(),
+                &last_failed_store.failed_by_file,
+            ))
+        }
+    } else {
+        params.explicit_nodeids_by_file.clone()
+    };
+    let priority_files = (params.failed_first && !last_failed_store.is_empty())
+        .then(|| last_failed_store.failed_files());
+
+    let (files, nodeid_filters_by_file) = resolved_targets
+        .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
+    let discovery_ms = t_disc.elapsed().as_millis() as u64;
+
+    let build_empty_cov_append_report = |rt: &DaemonRuntime, discovery_ms: u64| -> RunReport {
+        let mut rep = empty_report(
+            "warm-daemon",
+            rt.cfg.role,
+            ConfidenceTier::StrictImpacted,
+            rt.pool.len(),
+            &rt.budget.limiting_factor,
+            t_run.elapsed().as_millis() as u64,
+            discovery_ms,
+        );
+        if cov_append {
+            let target_cov = params
+                .cov_out
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| rt.cache.default_cov_out_path.clone());
+            let resolved_target = if target_cov.is_absolute() {
+                target_cov
+            } else {
+                rt.cfg.project_root.join(target_cov)
+            };
+            if resolved_target.is_file() {
+                rep.coverage_file = Some(resolved_target.to_string_lossy().into_owned());
+            }
+        }
+        rep
+    };
+
+    if files.is_empty() {
+        let mut rep = build_empty_cov_append_report(rt, discovery_ms);
+        if rep.coverage_file.is_some() {
+            let cov_cfg_run = RunConfig {
+                project_root: rt.cfg.project_root.clone(),
+                python_exe: rt.spawn_spec.python_exe.clone(),
+                collect_only: params.collect_only,
+                cov_source: cov_source.clone(),
+                cov_include: cov_include.clone(),
+                cov_omit: cov_omit.clone(),
+                ..RunConfig::default()
+            };
+            apply_coverage_reports(
+                &cov_cfg_run,
+                &mut rep,
+                resolved_cov_config.as_deref(),
+                &parsed_cov_reports,
+                validated_fail_under,
+            )
+            .await?;
+        }
+        return Ok((
+            DaemonResponse::RunResult {
+                report: Box::new(rep),
+            },
+            None,
+        ));
+    }
+
+    let base_parallel_count = rt
+        .pool
+        .iter()
+        .filter(|w| w.lane != ResourceLane::SerialExternal)
+        .count();
+    let flags_changed = effective_config_file != rt.active_config_file
+        || effective_raw_extra_args != rt.active_extra_pytest_args
+        || params.passthrough_stdout != rt.active_passthrough_stdout;
+    let conftest_incompatible =
+        !loaded_conftests_compatible_with_files(&rt.loaded_subdir_conftests, &files);
+    // When `--cov` is requested on a pool that already imported repo modules in an earlier run,
+    // recycle fresh workers so module-level `def`/`class`/import lines are accurately measured.
+    let cov_needs_fresh_imports = effective_cov_sysmon && rt.pool_has_executed_runs;
+
+    let must_recycle = new_fp.core_epoch != rt.repo_fp.core_epoch
+        || runtime_env_changed
+        || env_changed
+        || flags_changed
+        || conftest_incompatible
+        || cov_needs_fresh_imports
+        || base_parallel_count < rt.base_lanes.len();
+
+    if must_recycle {
+        let t_rec = Instant::now();
+        shutdown_pool_parallel(&mut rt.pool).await;
+        rt.loaded_subdir_conftests.clear();
+        rt.pool_has_executed_runs = false;
+
+        if let Some((ref interp_fp, _)) = new_runtime_env {
+            rt.spawn_spec.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
+            if runtime_env_changed
+                && let Ok(pycache_prefix) =
+                    prepare_pycache_prefix(&rt.spawn_spec.python_exe, &rt.spawn_spec.project_root)
+            {
+                let _ = invalidate_pycache_for_dirs(&pycache_prefix, &interp_fp.site_dirs);
+            }
+        }
+        rt.spawn_spec.pure_autouse_guards = rt.pyrn_cfg.pure_autouse_guards.clone();
+        rt.spawn_spec.pure_collection_hooks = rt.pyrn_cfg.pure_collection_hooks.clone();
+        rt.spawn_spec.tainted_markers = rt.pyrn_cfg.tainted_markers.clone();
+        rt.spawn_spec.tainted_fixtures = rt.pyrn_cfg.tainted_fixtures.clone();
+        rt.spawn_spec.conftest_seed_dir = find_daemon_root_seed_anchor(&rt.cfg.project_root);
+        rt.spawn_spec.config_file = effective_config_file.clone();
+        rt.spawn_spec.extra_pytest_args = crate::discovery::effective_worker_pytest_args_with_env(
+            &rt.cfg.project_root,
+            &rt.pyrn_cfg,
+            effective_config_file.as_deref(),
+            &effective_raw_extra_args,
+            effective_env_addopts,
+        );
+        rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
+        rt.spawn_spec.env_overrides = if params.client_env.is_empty() {
+            BTreeMap::new()
+        } else {
+            build_env_overrides_for_pool(&rt.daemon_base_env, &effective_raw_env)
+        };
+
+        let new_mig = compute_migrations_hash(&rt.cfg.project_root, &rt.spawn_spec.python_exe);
+        if new_mig != rt.current_migrations_hash {
+            rt.current_migrations_hash = new_mig;
+            let new_cache = CacheLayout::prepare(
+                rt.cfg.cache_dir.as_deref(),
+                rt.cfg.role,
+                &rt.cfg.project_root,
+                &rt.cfg.python_exe,
+                &rt.current_migrations_hash,
+            )?;
+            rt.spawn_spec.sqlite_template_path = rt
+                .cfg
+                .sqlite_template
+                .then_some(new_cache.sqlite_template_path);
+        }
+
+        rt.pool = spawn_worker_pool(&rt.spawn_spec, &rt.worker_listener, &rt.base_lanes).await?;
+        rt.repo_fp = new_fp;
+        rt.active_env_canon = effective_env_canon;
+        rt.active_env_normalized = effective_env_normalized;
+        rt.daemon_runtime_env_fp = new_runtime_env_fp;
+        rt.active_config_file = effective_config_file.clone();
+        rt.active_extra_pytest_args = effective_raw_extra_args.clone();
+        rt.active_passthrough_stdout = params.passthrough_stdout;
+        pool_ready_ms = t_rec.elapsed().as_millis() as u64;
+    } else {
+        changed_tests = diff_changed_test_files(&rt.repo_fp, &new_fp);
+        rt.repo_fp = new_fp;
+        if !changed_tests.is_empty() {
+            let taken = std::mem::take(&mut rt.pool);
+            rt.pool = broadcast_invalidate_all(
+                taken,
+                &changed_tests,
+                &rt.spawn_spec,
+                &rt.worker_listener,
+            )
+            .await?;
+            changed_tests.clear();
+        }
+    }
+
+    let (queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters_and_priority(
+        &files,
+        &rt.history,
+        rt.base_lanes.len(),
+        params.shard_heavy,
+        &nodeid_filters_by_file,
+        params.exclude_nodeids_by_file.as_ref(),
+        priority_files.as_ref(),
+    );
+
+    if queue.remaining() == 0 {
+        let mut rep = build_empty_cov_append_report(rt, discovery_ms);
+        if rep.coverage_file.is_some() {
+            let cov_cfg_run = RunConfig {
+                project_root: rt.cfg.project_root.clone(),
+                python_exe: rt.spawn_spec.python_exe.clone(),
+                collect_only: params.collect_only,
+                cov_source: cov_source.clone(),
+                cov_include: cov_include.clone(),
+                cov_omit: cov_omit.clone(),
+                ..RunConfig::default()
+            };
+            apply_coverage_reports(
+                &cov_cfg_run,
+                &mut rep,
+                resolved_cov_config.as_deref(),
+                &parsed_cov_reports,
+                validated_fail_under,
+            )
+            .await?;
+        }
+        return Ok((
+            DaemonResponse::RunResult {
+                report: Box::new(rep),
+            },
+            None,
+        ));
+    }
+
+    // Lazily spawn a dedicated `ResourceLane::SerialExternal` worker whenever `serial_markers`
+    // units are scheduled so `--daemon` never drops `serial_external` tests.
+    if queue.has_serial_external()
+        && !rt
+            .pool
+            .iter()
+            .any(|w| w.lane == ResourceLane::SerialExternal)
+    {
+        let serial_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let serial_port = serial_listener.local_addr()?.port();
+        let serial_listener = Arc::new(Mutex::new(serial_listener));
+        let mut serial_spec = rt.spawn_spec.clone();
+        serial_spec.port = serial_port;
+        let serial_slot = rt.base_lanes.len();
+        let serial_worker = spawn_worker(
+            &serial_spec,
+            &serial_listener,
+            serial_slot,
+            ResourceLane::SerialExternal,
+            0,
+        )
+        .await?;
+        rt.pool.push(serial_worker);
+    }
+
+    let cov_shard_dir = if effective_cov_sysmon {
+        let d = short_sandbox_root().join(format!(
+            "dcov-{}-{}",
+            std::process::id(),
+            &generate_auth_token()[..8]
+        ));
+        fs::create_dir_all(&d)?;
+        Some(d)
+    } else {
+        None
+    };
+
+    let run_cfg = RunConfig {
+        project_root: rt.cfg.project_root.clone(),
+        python_exe: rt.spawn_spec.python_exe.clone(),
+        targets: params.paths,
+        markers: effective_markers,
+        keyword: params.keyword,
+        config_file: effective_config_file,
+        workers: Some(rt.pool.len()),
+        role: rt.cfg.role,
+        tier: ConfidenceTier::StrictImpacted,
+        cache_dir: rt.cfg.cache_dir.clone(),
+        test_timeout_secs: params.test_timeout_secs,
+        reruns: params.reruns,
+        maxfail: params.maxfail.map(|n| n as usize).filter(|&n| n > 0),
+        last_failed: params.last_failed,
+        last_failed_no_failures: params.last_failed_no_failures,
+        failed_first: params.failed_first,
+        ignore,
+        ignore_globs,
+        collect_only: params.collect_only,
+        fast_path: params.fast_path,
+        shard_heavy: params.shard_heavy,
+        sqlite_template: rt.cfg.sqlite_template,
+        ndjson: false,
+        live_progress: false,
+        passthrough_stdout: params.passthrough_stdout,
+        trace: params.trace,
+        trace_granularity: params.trace_granularity,
+        trace_symbols: params.trace_symbols,
+        cov_sysmon: effective_cov_sysmon,
+        cov_branch,
+        cov_append,
+        cov_out: params.cov_out.map(PathBuf::from),
+        cov_source: cov_source.clone(),
+        cov_include: cov_include.clone(),
+        cov_omit: cov_omit.clone(),
+        cov_config: resolved_cov_config.clone(),
+        cov_report: params.cov_report,
+        cov_fail_under: validated_fail_under,
+        extra_pytest_args: rt.spawn_spec.extra_pytest_args.clone(),
+        env_overrides: rt.spawn_spec.env_overrides.clone(),
+        explicit_nodeids_by_file: params.explicit_nodeids_by_file,
+        pure_static_collection_files: None,
+        priority_empty_candidates: None,
+    };
+
+    let run_subdir_conftests = collect_subdir_conftest_dirs(&rt.canon_root, &files);
+    let taken_pool: Vec<LiveWorker> = std::mem::take(&mut rt.pool);
+    let (mut report, surviving) = execute_on_pool(
+        taken_pool,
+        queue,
+        &rt.spawn_spec,
+        &rt.worker_listener,
+        &run_cfg,
+        &changed_tests,
+        "warm-daemon",
+        &rt.budget.limiting_factor,
+        discovery_ms,
+        pool_ready_ms,
+        t_run,
+        cov_shard_dir.as_deref(),
+    )
+    .await?;
+
+    rt.loaded_subdir_conftests.extend(run_subdir_conftests);
+    rt.pool_has_executed_runs = true;
+
+    if let Some(ref shard_dir) = cov_shard_dir {
+        let target_cov = run_cfg
+            .cov_out
+            .clone()
+            .unwrap_or_else(|| rt.cache.default_cov_out_path.clone());
+        match merge_and_report_coverage_shards(
+            &rt.spawn_spec.python_exe,
+            &rt.cfg.project_root,
+            shard_dir,
+            &target_cov,
+            resolved_cov_config.as_deref(),
+            run_cfg.cov_append,
+            &cov_source,
+            &cov_include,
+            &cov_omit,
+            &parsed_cov_reports,
+            validated_fail_under,
+            params.collect_only,
+        )
+        .await
+        {
+            Ok((Some(merged), cov_outcome)) => {
+                report.coverage_file = Some(merged.to_string_lossy().into_owned());
+                report.coverage_term_report = cov_outcome.term_report;
+                report.coverage_reports = cov_outcome.generated_reports;
+                if let Some(err) = cov_outcome.threshold_error {
+                    report.coverage_threshold_error = Some(err);
+                    if report.exit_code == 0 {
+                        report.exit_code = 1;
+                    }
+                    if matches!(report.verdict, ExecVerdict::Pass | ExecVerdict::Flaky) {
+                        report.verdict = ExecVerdict::Failed;
+                    }
+                }
+            }
+            Ok((None, _)) => {
+                if !params.collect_only
+                    && let Some(pct) = validated_fail_under
+                    && report.total_collected > 0
+                {
+                    report.coverage_threshold_error = Some(format!(
+                        "Coverage failure: no coverage data produced to satisfy --cov-fail-under={pct}"
+                    ));
+                    if report.exit_code == 0 {
+                        report.exit_code = 1;
+                    }
+                    if matches!(report.verdict, ExecVerdict::Pass | ExecVerdict::Flaky) {
+                        report.verdict = ExecVerdict::Failed;
+                    }
+                }
+            }
+            Err(err) => {
+                // Keep surviving pool alive for subsequent runs even if coverage reporting failed.
+                rt.pool = surviving;
+                return Err(err);
             }
         }
     }
 
-    shutdown_pool_parallel(&mut pool).await;
-    let _ = fs::remove_file(&cache.daemon_state_path);
-    Ok(())
+    report.wall_ms = t_run.elapsed().as_millis() as u64;
+    report.daemon_runtime_env_fp = rt.daemon_runtime_env_fp.clone();
+    let mut startup_env: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for tr in &report.traces {
+        for k in tr.env_vars_read.keys() {
+            startup_env.entry(k.clone()).or_insert_with(|| {
+                env_fp::env_get(&rt.active_env_normalized, k).map(str::to_owned)
+            });
+        }
+    }
+    startup_env
+        .entry("DJANGO_SETTINGS_MODULE".to_owned())
+        .or_insert_with(|| {
+            env_fp::env_get(&rt.active_env_normalized, "DJANGO_SETTINGS_MODULE").map(str::to_owned)
+        });
+    report.daemon_startup_env = Some(startup_env);
+    if !params.collect_only {
+        rt.history
+            .update_and_save(&rt.cache.timings_path, &report.results);
+        let ran_partial_subset = !run_cfg.targets.is_empty()
+            || run_cfg.markers.is_some()
+            || run_cfg.keyword.is_some()
+            || run_cfg.last_failed
+            || run_cfg.maxfail.is_some_and(|n| n > 0)
+            || run_cfg.explicit_nodeids_by_file.is_some()
+            || params
+                .exclude_nodeids_by_file
+                .as_ref()
+                .is_some_and(|m| !m.is_empty());
+        last_failed_store.update_from_results(&report.results, ran_partial_subset);
+        last_failed_store.save(&rt.cache.last_failed_path);
+    }
+    rt.runs_served += 1;
+
+    Ok((
+        DaemonResponse::RunResult {
+            report: Box::new(report),
+        },
+        Some(surviving),
+    ))
 }
 
 async fn shutdown_pool_parallel(pool: &mut Vec<LiveWorker>) {
@@ -776,7 +1465,7 @@ async fn broadcast_invalidate_all(
     // Unlink persistent `.pyc` / `*-pytest-*.pyc` entries for edited test files BEFORE warm
     // workers evict `sys.modules` and re-collect, preventing same-second same-size bytecode hits.
     if !changed_paths.is_empty() {
-        let mut prefixes = std::collections::BTreeSet::new();
+        let mut prefixes = BTreeSet::new();
         for w in &pool {
             if let Some(ref p) = w.sandbox.pycache_prefix {
                 prefixes.insert(p.clone());
@@ -805,7 +1494,7 @@ async fn broadcast_invalidate_all(
             };
             let ok = if w.send_cmd(&cmd).await.is_ok() {
                 matches!(
-                    tokio::time::timeout(std::time::Duration::from_secs(10), w.read_event()).await,
+                    tokio::time::timeout(Duration::from_secs(10), w.read_event()).await,
                     Ok(Ok(Some(WorkerEvent::Invalidated { .. })))
                 )
             } else {
@@ -818,7 +1507,18 @@ async fn broadcast_invalidate_all(
                 let lane = w.lane;
                 let restarts = w.restarts + 1;
                 w.hard_kill().await;
-                spawn_worker(&spec, &lst, slot, lane, restarts).await
+                let (respawn_spec, respawn_lst) = match TcpListener::bind("127.0.0.1:0").await {
+                    Ok(l) => match l.local_addr() {
+                        Ok(addr) => {
+                            let mut s = spec.clone();
+                            s.port = addr.port();
+                            (s, Arc::new(Mutex::new(l)))
+                        }
+                        Err(_) => (spec, lst),
+                    },
+                    Err(_) => (spec, lst),
+                };
+                spawn_worker(&respawn_spec, &respawn_lst, slot, lane, restarts).await
             }
         }));
     }
@@ -830,9 +1530,9 @@ async fn broadcast_invalidate_all(
     Ok(refreshed)
 }
 
-/// Client helper: connect to a running daemon for `(role, project_root, runtime_fp)` and execute a request.
-pub async fn send_daemon_request(
+async fn send_daemon_request_with_timeout(
     state_path: &Path,
+    connect_timeout: Duration,
     make_req: impl FnOnce(String) -> DaemonRequest,
 ) -> Result<DaemonResponse> {
     let raw = fs::read_to_string(state_path).with_context(|| {
@@ -841,10 +1541,52 @@ pub async fn send_daemon_request(
             state_path.display()
         )
     })?;
-    let state: DaemonStateFile = serde_json::from_str(&raw)?;
-    let mut stream = TcpStream::connect((state.host.as_str(), state.port))
-        .await
-        .with_context(|| format!("connect to warm daemon on {}:{}", state.host, state.port))?;
+    let state: DaemonStateFile = match serde_json::from_str(&raw) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = fs::remove_file(state_path);
+            bail!(
+                "removed corrupt daemon state file at {}: {err} (start a new daemon with `pyrn daemon start`)",
+                state_path.display()
+            );
+        }
+    };
+    let mut stream = match tokio::time::timeout(
+        connect_timeout,
+        TcpStream::connect((state.host.as_str(), state.port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            let _ = fs::remove_file(state_path);
+            bail!(
+                "cleaned up stale daemon state file at {} (daemon pid={} on {}:{} is not running): {err}",
+                state_path.display(),
+                state.pid,
+                state.host,
+                state.port
+            );
+        }
+        Ok(Err(err)) => {
+            return Err(err).with_context(|| {
+                format!("connect to warm daemon on {}:{}", state.host, state.port)
+            });
+        }
+        Err(_) => {
+            bail!(
+                "timed out connecting to warm daemon on {}:{} (pid={})",
+                state.host,
+                state.port,
+                state.pid
+            );
+        }
+    };
     let _ = stream.set_nodelay(true);
 
     let req = make_req(state.auth_token);
@@ -862,6 +1604,14 @@ pub async fn send_daemon_request(
     let resp: DaemonResponse = serde_json::from_str(resp_line.trim_end())
         .map_err(|e| anyhow!("decode daemon response: {e}"))?;
     Ok(resp)
+}
+
+/// Client helper: connect to a running daemon for `(role, project_root, runtime_fp)` and execute a request.
+pub async fn send_daemon_request(
+    state_path: &Path,
+    make_req: impl FnOnce(String) -> DaemonRequest,
+) -> Result<DaemonResponse> {
+    send_daemon_request_with_timeout(state_path, Duration::from_secs(5), make_req).await
 }
 
 /// Query status of a running warm daemon.
@@ -902,10 +1652,10 @@ pub async fn execute_via_daemon(cfg: &RunConfig) -> Result<RunReport> {
 /// Run a test request against a warm daemon with an optional per-file negative CAS skip-list.
 pub async fn execute_via_daemon_with_exclusions(
     cfg: &RunConfig,
-    exclude_nodeids_by_file: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
-    let parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
+    let _parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
     let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
     let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
     let _ = resolve_targets(&cfg.project_root, &cfg.targets)?;
@@ -920,6 +1670,7 @@ pub async fn execute_via_daemon_with_exclusions(
         &migrations_hash,
     )?;
 
+    let client_env = collect_client_env_for_daemon(&cfg.env_overrides);
     let mut progress_guard =
         DaemonProgressGuard::start(cfg.live_progress && !cfg.ndjson, cfg.collect_only);
     let resp = send_daemon_request(&cache.daemon_state_path, |auth_token| DaemonRequest::Run {
@@ -963,6 +1714,17 @@ pub async fn execute_via_daemon_with_exclusions(
             ignore_globs: cfg.ignore_globs.clone(),
         }),
         collect_only: cfg.collect_only,
+        run_overrides: Box::new(DaemonRunOverrides {
+            config_file: cfg
+                .config_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            extra_pytest_args: cfg.extra_pytest_args.clone(),
+            client_env,
+            passthrough_stdout: cfg.passthrough_stdout,
+            cov_report: cfg.cov_report.clone(),
+            cov_fail_under: validated_fail_under,
+        }),
     })
     .await?;
     progress_guard.finish();
@@ -970,14 +1732,6 @@ pub async fn execute_via_daemon_with_exclusions(
     match resp {
         DaemonResponse::RunResult { mut report } => {
             report.tier = cfg.tier;
-            apply_coverage_reports(
-                cfg,
-                &mut report,
-                resolved_cov_config.as_deref(),
-                &parsed_cov_reports,
-                validated_fail_under,
-            )
-            .await?;
             Ok(*report)
         }
         DaemonResponse::Error { message } => bail!("daemon error: {message}"),

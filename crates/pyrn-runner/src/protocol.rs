@@ -34,6 +34,24 @@ pub struct IgnoreFilterOptions {
     pub ignore_globs: Vec<String>,
 }
 
+/// Optional per-run pytest flag, client environment, and coverage report overrides serialized
+/// flat onto [`DaemonRequest::Run`] without bloating the enum variant size.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DaemonRunOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_pytest_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub client_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passthrough_stdout: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cov_report: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cov_fail_under: Option<f64>,
+}
+
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageFilterOptions {
@@ -327,6 +345,8 @@ pub enum DaemonRequest {
         ignore_filters: Box<IgnoreFilterOptions>,
         #[serde(default)]
         collect_only: bool,
+        #[serde(default, flatten)]
+        run_overrides: Box<DaemonRunOverrides>,
     },
 }
 
