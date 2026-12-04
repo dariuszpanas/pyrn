@@ -487,10 +487,40 @@ pub async fn collect_doctor_report(
         cache_dir: cache.runtime_dir.to_string_lossy().into_owned(),
         cas_db_path: cache.cas_db_path.to_string_lossy().into_owned(),
         sqlite_template_path: cache.sqlite_template_path.to_string_lossy().into_owned(),
-        sqlite_template_exists: cache.sqlite_template_path.is_file(),
+        sqlite_template_exists: qualified_sqlite_template_exists(&cache.sqlite_template_path),
         daemon_running,
         daemon_pid,
         daemon_workers,
+    })
+}
+
+// The worker appends a runtime schema digest to this namespace path. Presence
+// means a snapshot exists, not that the current Django configuration can use it.
+fn qualified_sqlite_template_exists(base: &Path) -> bool {
+    let Some(parent) = base.parent() else {
+        return false;
+    };
+    let Some(stem) = base.file_stem().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let prefixes = [format!("{stem}_v3_create_"), format!("{stem}_v3_migrate_")];
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        prefixes.iter().any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|suffix| suffix.strip_suffix(".sqlite3"))
+                .is_some_and(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        }) && entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
     })
 }
 
@@ -962,6 +992,25 @@ mod tests {
         MAX_RECEIPT_BYTES, ResourceLane,
     };
     use crate::supervisor::empty_report;
+
+    #[test]
+    fn doctor_reports_only_nonempty_qualified_sqlite_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("sqlite_template_v3_schema.sqlite3");
+        std::fs::write(&base, b"unqualified legacy snapshot").unwrap();
+        assert!(!qualified_sqlite_template_exists(&base));
+        let qualified = root.path().join(format!(
+            "sqlite_template_v3_schema_v3_create_{}.sqlite3",
+            "a".repeat(64)
+        ));
+        std::fs::write(&qualified, b"").unwrap();
+        assert!(!qualified_sqlite_template_exists(&base));
+        std::fs::write(&qualified, b"snapshot exists").unwrap();
+        assert!(qualified_sqlite_template_exists(&base));
+        assert!(!qualified_sqlite_template_exists(
+            &root.path().join("sqlite_template_v3_other.sqlite3")
+        ));
+    }
 
     #[test]
     fn compact_receipt_and_run_metrics_respect_bounds_and_prefix() {

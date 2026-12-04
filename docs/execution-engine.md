@@ -76,16 +76,23 @@ Worker allocation differs by mode:
 
 ## SQLite migration template cloning
 
-Enabled by default (disable with `--no-sqlite-template`), `pyrn_worker.py` accelerates Django SQLite schema creation through two hooks keyed by Rust's BLAKE3 `migrations_hash` (`pyrn.sqlite-template.v2` over `python_exe` and all `*/migrations/*.py`, `*/models.py`, `*conftest.py`, `*pyproject.toml`, `*.pyrn.toml`, `*settings.py` up to depth 6):
+Enabled by default (disable with `--no-sqlite-template`), `pyrn_worker.py` accelerates eligible Django SQLite schema creation through two hooks. Both require exactly one `default` alias using Django's standard SQLite backend, no configured or active database routers, and settings that have a stable scalar/list/dictionary/path representation. Multiple aliases, routers, custom backends, unsupported settings, and `create_test_db(keepdb=True)` use Django's normal creation or migration path.
 
-1. **`BaseDatabaseCreation.create_test_db` hook** (template path `<runtime_dir>/sqlite_template_<16hex>.sqlite3`):
-   - **`:memory:` SQLite**: on hit (when `keepdb=False`), opens the read-only template via SQLite URI and clones into the live in-memory connection using `sqlite3.Connection.backup()`. Between units, `_reset_sqlite_from_template_if_active` rolls back and restores the active `:memory:` DB from the template in ~2–3 ms.
+Templates combine Rust's BLAKE3 `migrations_hash` over relevant repository migration, model, settings, pytest, and runner configuration files with a runtime BLAKE2b digest of the alias, effective database settings, all Django settings, Python/Django versions, environment, and migration options. The database name is the actual test target. Settings and environment values are hashed in memory; their raw values are not written to template metadata. The `sqlite_template_v3_` namespace and qualified filenames exclude older unqualified snapshots. Volatile environment values can reduce reuse.
+
+`pyrn doctor` reports the template namespace path and whether a nonempty qualified snapshot
+exists under it. Presence alone does not establish eligibility for the current Django configuration.
+Worker IDs, sandbox paths, and pytest phase environment variables also participate in the identity,
+so identical source files do not guarantee reuse across workers, phases, or future runs.
+
+1. **`BaseDatabaseCreation.create_test_db` hook** (qualified `_v3_create_<digest>.sqlite3` filename):
+   - **`:memory:` SQLite**: opens the read-only template via SQLite URI and clones into the live in-memory connection using `sqlite3.Connection.backup()`. Between units, `_reset_sqlite_from_template_if_active` restores only the same connection with the same eligible settings/environment identity that created or loaded the snapshot. It skips reset when aliases, routers, settings, or environment change.
    - **File-backed SQLite**: removes `-wal`, `-shm`, and `-journal` sidecars and copies the template via `shutil.copyfile`.
    - **Cache miss**: runs Django's original `create_test_db`, then atomically snapshots the freshly migrated SQLite connection (`src_conn.backup(dst_conn)` -> `os.replace`) for sibling workers and future runs.
-2. **`django.core.management.commands.migrate.Command.handle` hook** (template path `<stem>_file_<settings_sig>.sqlite3`):
+2. **`django.core.management.commands.migrate.Command.handle` hook** (qualified `_v3_migrate_<digest>.sqlite3` filename):
    - Accelerates repeated fresh empty file-backed `call_command("migrate", verbosity=0)` calls (such as per-test owned SQLite fixtures).
    - Strictly gated: runs only when `app_label`, `migration_name`, `fake`, `fake_initial`, `plan`, `check_unapplied`, `prune` are unset/false, `verbosity == 0`, the target connection is a plain non-`:memory:` non-URI SQLite file with `0` rows in `sqlite_master`, and not already inside a template build.
-   - Double-keyed by `migrations_hash` plus a runtime BLAKE2b digest of `(INSTALLED_APPS, MIGRATION_MODULES, run_syncdb)`.
+   - Uses the same eligibility checks and runtime identity as test database creation, including migration options such as `run_syncdb`.
 
 Both hooks clear `django.contrib.contenttypes.models.ContentType.objects` cache after cloning and fall back cleanly to original Django execution on any exception.
 

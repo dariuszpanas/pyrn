@@ -1344,21 +1344,82 @@ def _clear_contenttype_cache() -> None:
         ContentType.objects.clear_cache()
 
 
-def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> None:
-    """Patch Django's SQLite creation & full-migrate paths for BLAKE3-keyed template cloning.
+def _qualified_sqlite_template(
+    template_path: str,
+    conn: Any,
+    *,
+    test_database_name: Any = None,
+    migrate_options: Any = None,
+) -> Path | None:
+    """Qualify a snapshot for one standard SQLite alias with no database routers.
 
-    Supports:
-    1. `:memory:` SQLite via `BaseDatabaseCreation.create_test_db` (`sqlite3.backup()`).
-    2. File-backed SQLite test DBs via `BaseDatabaseCreation.create_test_db` (`shutil.copyfile`).
-    3. Repeated fresh file-backed `call_command("migrate", database=..., verbosity=0)` calls
-       (e.g. per-test owned SQLite fixtures like `test_doctor.py`'s `owned_database`), strictly
-       gated to full, non-partial, non-fake, verbosity=0 migrations on empty file-backed DBs
-       and keyed by both Rust's BLAKE3 `migrations_hash` AND runtime `(INSTALLED_APPS,
-       MIGRATION_MODULES, run_syncdb)` fingerprint.
+    Routers can depend on arbitrary state, so a router's class name is not a schema
+    identity. Unknown setting values also disable cloning instead of using repr().
+    Only the digest is persisted; settings and environment values stay in memory.
     """
+    try:
+        import hashlib
+        import django
+        from django.conf import settings
+        from django.db import connections, router
+
+        if (
+            not template_path
+            or conn.alias != "default"
+            or set(settings.DATABASES) != {"default"}
+            or set(connections.settings) != {"default"}
+            or settings.DATABASE_ROUTERS
+            or router.routers
+            or conn.settings_dict.get("ENGINE") != "django.db.backends.sqlite3"
+            or conn.settings_dict.get("TEST", {}).get("MIRROR")
+        ):
+            return None
+
+        def stable_value(value: Any) -> Any:
+            if value is None or type(value) in (str, int, float, bool):
+                return [type(value).__name__, value]
+            if isinstance(value, os.PathLike):
+                return ["path", os.fsdecode(value)]
+            if type(value) in (list, tuple):
+                return [type(value).__name__, [stable_value(item) for item in value]]
+            if type(value) is dict and all(type(key) is str for key in value):
+                return ["dict", {key: stable_value(item) for key, item in value.items()}]
+            raise TypeError("setting has no stable template identity")
+
+        db_settings = dict(conn.settings_dict)
+        if test_database_name is not None:
+            # Django changes NAME to this value before executing test migrations.
+            db_settings["NAME"] = test_database_name
+        settings_values = {
+            name: getattr(settings, name) for name in dir(settings) if name.isupper()
+        }
+        settings_values["DATABASES"] = {"default": db_settings}
+        # Internal cache fingerprinting is not a test environment read. Use the
+        # tracer's saved getter so hashing cannot copy every value into its trace.
+        env_getitem = _ORIG_ENVIRON_GETITEM or type(os.environ).__getitem__
+        environment = {key: env_getitem(os.environ, key) for key in os.environ}
+        identity = {
+            "version": 3,
+            "django": django.get_version(),
+            "python": sys.version,
+            "alias": conn.alias,
+            "settings": stable_value(settings_values),
+            "environment": environment,
+            "migrate_options": stable_value(migrate_options),
+        }
+        payload = json.dumps(identity, sort_keys=True, allow_nan=False).encode("utf-8")
+        digest = hashlib.blake2b(payload, digest_size=32).hexdigest()
+        base = Path(template_path)
+        kind = "create" if migrate_options is None else "migrate"
+        return base.with_name(f"{base.stem}_v3_{kind}_{digest}.sqlite3")
+    except Exception:
+        return None
+
+
+def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> None:
+    """Clone qualified single-alias SQLite snapshots; otherwise use normal Django creation."""
     if not template_path:
         return
-    import hashlib
     import shutil
     import sqlite3
 
@@ -1383,14 +1444,24 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
         keepdb: bool = False,
     ) -> str:
         t0 = time.perf_counter()
-        if self.connection.vendor != "sqlite":
-            return original_create_test_db(
-                self,
-                verbosity=verbosity,
-                autoclobber=autoclobber,
-                serialize=serialize,
-                keepdb=keepdb,
-            )
+
+        def create_without_template() -> str:
+            previous_build = in_template_build[0]
+            in_template_build[0] = True
+            try:
+                return original_create_test_db(
+                    self,
+                    verbosity=verbosity,
+                    autoclobber=autoclobber,
+                    serialize=serialize,
+                    keepdb=keepdb,
+                )
+            finally:
+                in_template_build[0] = previous_build
+
+        self.connection.__dict__.pop("_pyrn_sqlite_snapshot", None)
+        if self.connection.vendor != "sqlite" or keepdb:
+            return create_without_template()
 
         test_database_name = self._get_test_db_name()
         is_mem = self.is_in_memory_db(test_database_name)
@@ -1400,16 +1471,14 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             and not str(test_database_name).startswith("file:")
         )
         if not is_mem and not is_plain_file:
-            return original_create_test_db(
-                self,
-                verbosity=verbosity,
-                autoclobber=autoclobber,
-                serialize=serialize,
-                keepdb=keepdb,
-            )
+            return create_without_template()
 
-        tpl = Path(template_path)
-        if tpl.is_file() and tpl.stat().st_size > 0 and not keepdb:
+        tpl = _qualified_sqlite_template(
+            template_path, self.connection, test_database_name=test_database_name
+        )
+        if tpl is None:
+            return create_without_template()
+        if tpl.is_file() and tpl.stat().st_size > 0:
             try:
                 if is_mem:
                     self._create_test_db(verbosity, autoclobber, keepdb)
@@ -1440,22 +1509,13 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
                 stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
                 stats["db_template_hit"] = True
                 stats["db_template_hits"] += 1
+                self.connection._pyrn_sqlite_snapshot = (tpl, self.connection.connection)
                 return test_database_name
             except Exception:
                 # Fail safe: fall back to full original migration creation.
                 pass
 
-        in_template_build[0] = True
-        try:
-            result = original_create_test_db(
-                self,
-                verbosity=verbosity,
-                autoclobber=autoclobber,
-                serialize=serialize,
-                keepdb=keepdb,
-            )
-        finally:
-            in_template_build[0] = False
+        result = create_without_template()
 
         stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
         stats["db_template_hit"] = False
@@ -1463,7 +1523,9 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
         # Save snapshot atomically for subsequent workers and future runs.
         try:
             self.connection.ensure_connection()
-            _snapshot_sqlite_connection(self.connection.connection, tpl)
+            if tpl == _qualified_sqlite_template(template_path, self.connection):
+                _snapshot_sqlite_connection(self.connection.connection, tpl)
+                self.connection._pyrn_sqlite_snapshot = (tpl, self.connection.connection)
         except Exception:
             pass
 
@@ -1482,7 +1544,6 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
         return
 
     original_migrate_handle = MigrateCommand.handle
-    base_tpl = Path(template_path)
 
     def _patched_migrate_handle(self: Any, *args: Any, **options: Any) -> Any:
         if in_template_build[0]:
@@ -1518,18 +1579,11 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
         if not _is_empty_sqlite_file(db_path, conn):
             return original_migrate_handle(self, *args, **options)
 
-        # Key strictly by Rust's migrations_hash (in base_tpl.stem) + runtime Django settings.
-        try:
-            installed = tuple(str(a) for a in getattr(dj_settings, "INSTALLED_APPS", ()))
-            mig_mods = getattr(dj_settings, "MIGRATION_MODULES", None) or {}
-            mig_mods_sig = tuple(sorted((str(k), str(v)) for k, v in mig_mods.items()))
-            run_syncdb = bool(options.get("run_syncdb", False))
-            sig_bytes = repr((installed, mig_mods_sig, run_syncdb)).encode("utf-8")
-            settings_sig = hashlib.blake2b(sig_bytes, digest_size=8).hexdigest()
-        except Exception:
+        tpl_migrate = _qualified_sqlite_template(
+            template_path, conn, migrate_options=options
+        )
+        if tpl_migrate is None:
             return original_migrate_handle(self, *args, **options)
-
-        tpl_migrate = base_tpl.with_name(f"{base_tpl.stem}_file_{settings_sig}.sqlite3")
 
         t0 = time.perf_counter()
         if tpl_migrate.is_file() and tpl_migrate.stat().st_size > 0:
@@ -1557,6 +1611,10 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
 
         # Atomically snapshot the freshly migrated file-backed SQLite DB.
         try:
+            if tpl_migrate != _qualified_sqlite_template(
+                template_path, conn, migrate_options=options
+            ):
+                return res
             if getattr(conn, "connection", None) is not None:
                 _snapshot_sqlite_connection(conn.connection, tpl_migrate)
             elif db_path.is_file():
@@ -1575,15 +1633,23 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
 
 
 def _reset_sqlite_from_template_if_active(template_path: str) -> None:
-    """Restore an already-open Django :memory: SQLite test DB from the pristine template (~2-3ms)."""
-    tpl = Path(template_path)
-    if not tpl.is_file() or tpl.stat().st_size == 0:
-        return
+    """Restore only the connection and schema identity that produced a qualified snapshot."""
     try:
         import sqlite3
         from django.db import connections
 
         conn = connections["default"]
+        snapshot = getattr(conn, "_pyrn_sqlite_snapshot", None)
+        if snapshot is None:
+            return
+        tpl, live_connection = snapshot
+        if (
+            conn.connection is not live_connection
+            or tpl != _qualified_sqlite_template(template_path, conn)
+            or not tpl.is_file()
+            or tpl.stat().st_size == 0
+        ):
+            return
         if conn.vendor != "sqlite":
             return
         db_name = conn.settings_dict.get("NAME", "")

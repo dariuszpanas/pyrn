@@ -150,6 +150,19 @@ jobs:
       - name: Run workspace release test suite
         run: cargo test --workspace --release --locked
 
+      - name: Run Django SQLite template regressions
+        shell: bash
+        run: |
+          uv venv .django-venv --python 3.12
+          uv pip install --python .django-venv pytest coverage 'Django>=5.2,<6.2' pytest-django
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            PYRN_TEST_PYTHON="$(pwd -W)/.django-venv/Scripts/python.exe"
+          else
+            PYRN_TEST_PYTHON="$(pwd)/.django-venv/bin/python"
+          fi
+          export PYRN_TEST_PYTHON
+          PYRN_REQUIRE_DJANGO_TESTS=1 cargo test -p pyrn-runner --test sqlite_template_tests --release --locked
+
       - name: Build release binary
         run: cargo build --release --locked -p pyrn-cli
 
