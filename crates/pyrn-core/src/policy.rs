@@ -148,7 +148,11 @@ pub fn plan_python_tests(
     {
         base_graph_cfg.trusted_helm_chart_roots =
             Some(crate::graph::collect_helm_chart_roots(bt.paths()));
-        base_graph_cfg.trusted_is_django_project = crate::graph::tree_has_django_marker_files(bt);
+        base_graph_cfg.trusted_is_django_project = crate::graph::tree_is_django_project(
+            bt,
+            &auth_project,
+            &base_graph_cfg.django_settings_module,
+        );
     }
     let (eff_cfg, _force_raw) = base_graph_cfg.effective_for_tier(opts.tier);
 
