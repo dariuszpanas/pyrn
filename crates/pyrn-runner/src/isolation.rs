@@ -419,12 +419,9 @@ def _pyrn_boot():
                 return classic
         return _orig(path, debug_override, optimization=optimization)
     _ibe.cache_from_source = _cfs
-    _code = _ibe.SourceFileLoader("__main__", _script).get_code("__main__")
-    if _code is None:
-        with open(_script, "rb") as _f:
-            _src = _f.read()
-        _code = compile(_src, _script, "exec")
-    return _script, _code
+    with open(_script, "rb") as _f:
+        _src = _f.read()
+    return _script, compile(_src, _script, "exec")
 __file__, _pyrn_code = _pyrn_boot()
 del _pyrn_boot
 exec(globals().pop("_pyrn_code"), globals())
@@ -642,20 +639,133 @@ pub fn short_pycache_prefix(python_exe: &str, project_root: &Path) -> PathBuf {
     let short = &hex.as_str()[..12];
 
     let temp_base = clean_canonical_path(std::env::temp_dir());
-    let candidate = temp_base.join("pc").join(short);
+    #[cfg(unix)]
+    let bucket = match current_unix_uid() {
+        Some(uid) => format!("pc-{uid}"),
+        None => "pc".to_owned(),
+    };
+    #[cfg(not(unix))]
+    let bucket = "pc";
+    let candidate = temp_base.join(bucket).join(short);
     if candidate.starts_with(&proj_canon)
         && let Some(parent) = proj_canon.parent()
     {
-        return parent.join(".pyrn-pc").join(short);
+        #[cfg(unix)]
+        let fallback_bucket = match current_unix_uid() {
+            Some(uid) => format!(".pyrn-pc-{uid}"),
+            None => ".pyrn-pc".to_owned(),
+        };
+        #[cfg(not(unix))]
+        let fallback_bucket = ".pyrn-pc";
+        return parent.join(fallback_bucket).join(short);
     }
     candidate
 }
 
-/// Ensure the persistent `PYTHONPYCACHEPREFIX` directory exists on disk and return its path.
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return Some(meta.uid());
+        }
+        let mut rand_bytes = [0u8; 8];
+        if getrandom::fill(&mut rand_bytes).is_err() {
+            return None;
+        }
+        let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let probe = std::env::temp_dir().join(format!(".pyrn-uid-{}-{hex}", std::process::id()));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe)
+            .ok()?;
+        let uid = file.metadata().ok().map(|m| m.uid());
+        drop(file);
+        let _ = fs::remove_file(&probe);
+        uid
+    })
+}
+
+#[cfg(unix)]
+fn ensure_private_user_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let expected_uid = current_unix_uid()
+        .ok_or_else(|| anyhow::anyhow!("unable to determine current Unix UID"))?;
+    if fs::symlink_metadata(dir).is_err() {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("create private pycache directory {}", dir.display())
+                });
+            }
+        }
+    }
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("stat pycache directory {}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        anyhow::bail!(
+            "refusing to use non-directory or symlink pycache path {}",
+            dir.display()
+        );
+    }
+    if meta.uid() != expected_uid {
+        anyhow::bail!(
+            "refusing to use foreign-owned pycache directory {} (owned by uid {}, expected {})",
+            dir.display(),
+            meta.uid(),
+            expected_uid
+        );
+    }
+    if (meta.mode() & 0o077) != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 pycache directory {}", dir.display()))?;
+        let recheck = fs::symlink_metadata(dir)
+            .with_context(|| format!("re-stat pycache directory {}", dir.display()))?;
+        if recheck.file_type().is_symlink()
+            || !recheck.is_dir()
+            || recheck.uid() != expected_uid
+            || (recheck.mode() & 0o077) != 0
+        {
+            anyhow::bail!(
+                "pycache directory {} failed private ownership/mode verification",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Ensure the persistent `PYTHONPYCACHEPREFIX` directory exists on disk with private user-only
+/// permissions (0700 on Unix, rejecting symlinks and foreign ownership) and return its path.
 pub fn prepare_pycache_prefix(python_exe: &str, project_root: &Path) -> Result<PathBuf> {
     let prefix = short_pycache_prefix(python_exe, project_root);
-    fs::create_dir_all(&prefix)
-        .with_context(|| format!("create PYTHONPYCACHEPREFIX dir {}", prefix.display()))?;
+    #[cfg(unix)]
+    {
+        if let Some(parent) = prefix.parent() {
+            if let Some(grandparent) = parent.parent() {
+                fs::create_dir_all(grandparent).with_context(|| {
+                    format!(
+                        "create PYTHONPYCACHEPREFIX base dir {}",
+                        grandparent.display()
+                    )
+                })?;
+            }
+            ensure_private_user_dir(parent)?;
+        }
+        ensure_private_user_dir(&prefix)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&prefix)
+            .with_context(|| format!("create PYTHONPYCACHEPREFIX dir {}", prefix.display()))?;
+    }
     Ok(prefix)
 }
 
@@ -963,24 +1073,6 @@ fn push_in_repo_mirror_paths(
     }
 }
 
-/// Return `true` when `rel_slash` points to a `.pyc` compiled from `pyrn`'s own content-addressed
-/// worker script (`pyrn_worker_<16-hex-blake3>.cpython-*.pyc`), which is written atomically and
-/// never mutated in place for a given filename hash.
-fn is_content_addressed_worker_pyc(rel_slash: &str) -> bool {
-    let fname = rel_slash.rsplit('/').next().unwrap_or(rel_slash);
-    let Some(rest) = fname.strip_prefix("pyrn_worker_") else {
-        return false;
-    };
-    let Some((hash_part, tail)) = rest.split_once('.') else {
-        return false;
-    };
-    hash_part.len() == 16
-        && hash_part
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && tail.to_ascii_lowercase().ends_with(".pyc")
-}
-
 /// Inspect one `.pyc` entry inside `pycache_prefix`, unlinking it if racily written or recording
 /// its `(mtime_secs, mtime_nanos)` stamp in `next_safe` when verified non-racy.
 fn inspect_and_prune_pyc_entry(
@@ -1009,7 +1101,7 @@ fn inspect_and_prune_pyc_entry(
         return 0;
     };
     let stamp = file_mtime_parts(&meta);
-    if prev_safe.get(&rel) == Some(&stamp) || is_content_addressed_worker_pyc(&rel) {
+    if prev_safe.get(&rel) == Some(&stamp) {
         next_safe.insert(rel, stamp);
         return 0;
     }
@@ -3237,6 +3329,42 @@ mod tests {
         assert!(
             !should_use_selective_pycache_bootstrap(&root_py.to_string_lossy(), &proj),
             "degenerate interpreter directly at project_root must stay disabled"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_user_dir_enforces_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let priv_dir = tmp.path().join("priv_cache");
+        ensure_private_user_dir(&priv_dir).expect("create private dir");
+        let mode = fs::symlink_metadata(&priv_dir)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "private pycache dir must be 0700");
+
+        // Widened permissions (0755) are tightened back to 0700.
+        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_user_dir(&priv_dir).expect("tighten perms");
+        let tightened = fs::symlink_metadata(&priv_dir)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened, 0o700);
+
+        // Symlinked cache directory must be rejected.
+        let target_dir = tmp.path().join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let sym_dir = tmp.path().join("sym_cache");
+        symlink(&target_dir, &sym_dir).unwrap();
+        assert!(
+            ensure_private_user_dir(&sym_dir).is_err(),
+            "symlinked pycache dir must be rejected"
         );
     }
 }
