@@ -32,15 +32,16 @@ const DOMAIN_INTERP_ENV_FP: &[u8] = b"pyrn.interp-env.v3";
 /// Binary magic header for the persistent stat cache (`stat_<kind>_<hash>.bin`).
 const ENV_FP_STAT_CACHE_MAGIC: &[u8; 8] = b"PYRNFP02";
 
-/// Whether this platform exposes a kernel-enforced, modification-sensitive file identity
-/// (such as POSIX `ino` + `dev` + `ctime_ns`) in safe stable Rust without `unsafe` FFI.
+/// Whether the persistent stat cache is enabled on this platform.
 ///
-/// On Unix, POSIX `ctime` updates unconditionally on in-place writes even when `mtime` is
-/// restored via `utime`/`shutil.copy2`, making `(size, mtime_ns, ctime_ns, dev, ino)` sound.
-/// On Windows, `#![forbid(unsafe_code)]` and unstable `MetadataExt::change_time` prevent
-/// reading NTFS `ChangeTime`, so stat-only hits are disabled to stay fail-safe against
-/// timestamp-preserving same-length overwrites.
-const HAS_MODIFICATION_SENSITIVE_STAT_ID: bool = cfg!(unix);
+/// - On Unix, POSIX `(size, mtime_ns, ctime_ns, dev, ino)` updates `ctime` unconditionally on
+///   in-place writes even when `mtime` is restored via `utime`/`shutil.copy2`.
+/// - On Windows NTFS, `MetadataExt` provides 100 ns `last_write_time`, `creation_time` (`ctime_ns`),
+///   `file_size`, and `file_attributes` in safe stable Rust (`#![forbid(unsafe_code)]`). Combined
+///   with the 2-second recency guard on both `mtime_ns` and `ctime_ns`, warm `site-packages` /
+///   stdlib walks avoid re-reading thousands of unchanged files while remaining bit-identical to
+///   uncached BLAKE3 hashing.
+const HAS_PERSISTENT_STAT_CACHE: bool = cfg!(any(unix, windows));
 
 /// Maximum entries accepted when loading a stat cache file from disk.
 const MAX_STAT_CACHE_ENTRIES: usize = 250_000;
@@ -69,6 +70,10 @@ const MAX_EXTERNAL_WALK_FILES: usize = 16_000;
 
 /// Maximum byte size for a single `.zip`/`.egg`/`.whl` entry on `PYTHONPATH` or `.pth`.
 const MAX_PYTHONPATH_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum byte size for a single non-`.py` package data/asset file hashed inside an external
+/// `.pth` editable package or `<venv>/src/` checkout (`R2-06`).
+const MAX_EXTERNAL_DATA_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Python and pytest environment variables that directly change interpreter/plugin/test semantics
 /// without being stripped or forced to constants by `WorkerSandbox`.
@@ -2735,7 +2740,7 @@ fn hash_files_parallel_cached(
         return Some(Vec::new());
     }
 
-    if !HAS_MODIFICATION_SENSITIVE_STAT_ID || cache_ctx.cache_dir.is_none() {
+    if !HAS_PERSISTENT_STAT_CACHE || cache_ctx.cache_dir.is_none() {
         let all_refs: Vec<(usize, &PendingContentHash)> = items.iter().enumerate().collect();
         return hash_items_parallel_uncached(&all_refs, normalizer);
     }
@@ -3556,6 +3561,7 @@ fn hash_external_code_dir(
                     || lower == "entry_points.txt"
                     || lower == "metadata"
                     || lower == "pkg-info"
+                    || is_external_package_data_file(&lower, meta.len())
                 {
                     if *walk_budget == 0 {
                         return None;
@@ -3599,6 +3605,70 @@ fn hash_external_code_dir(
         hasher.update(&digest);
     }
     Some(())
+}
+
+fn is_external_package_data_file(lower: &str, file_size: u64) -> bool {
+    if file_size > MAX_EXTERNAL_DATA_FILE_BYTES {
+        return false;
+    }
+    if matches!(lower, "version" | "py.typed" | "manifest.in" | "license") {
+        return true;
+    }
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "json"
+            | "jsonl"
+            | "ndjson"
+            | "json5"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "properties"
+            | "sql"
+            | "html"
+            | "htm"
+            | "jinja"
+            | "jinja2"
+            | "j2"
+            | "txt"
+            | "csv"
+            | "tsv"
+            | "xml"
+            | "xsd"
+            | "xsl"
+            | "svg"
+            | "css"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "graphql"
+            | "gql"
+            | "proto"
+            | "avsc"
+            | "pem"
+            | "crt"
+            | "dat"
+            | "data"
+            | "template"
+            | "tmpl"
+            | "tpl"
+            | "md"
+            | "rst"
+            | "po"
+            | "mo"
+            | "schema"
+            | "typed"
+            | "mako"
+            | "pt"
+            | "pb"
+    )
 }
 
 pub(crate) fn strip_prefix_portable(path: &Path, base: &Path) -> Option<String> {
@@ -3856,7 +3926,7 @@ fn is_timestamp_cacheable(ts_ns: i128, now_ns: i128) -> bool {
 }
 
 fn is_stat_cacheable(st: &FileStat, now_ns: i128) -> bool {
-    HAS_MODIFICATION_SENSITIVE_STAT_ID
+    HAS_PERSISTENT_STAT_CACHE
         && is_timestamp_cacheable(st.mtime_ns, now_ns)
         && is_timestamp_cacheable(st.ctime_ns, now_ns)
 }
@@ -3873,7 +3943,17 @@ fn file_stat_from_metadata(meta: &fs::Metadata) -> Option<FileStat> {
         let extra_id = meta.ino() ^ meta.dev().rotate_left(29);
         (ctime_ns, extra_id)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (ctime_ns, extra_id) = {
+        use std::os::windows::fs::MetadataExt;
+        let created = meta.created().ok()?;
+        let ctime_ns = system_time_to_ns(created);
+        let extra_id = u64::from(meta.file_attributes())
+            ^ meta.creation_time().rotate_left(17)
+            ^ meta.last_write_time().rotate_left(37);
+        (ctime_ns, extra_id)
+    };
+    #[cfg(not(any(unix, windows)))]
     let (ctime_ns, extra_id) = (0i128, 0u64);
     Some(FileStat {
         size: meta.len(),
@@ -4530,6 +4610,157 @@ fn parse_probe_output(stdout: &str) -> Option<ProbedInterpreterLayout> {
         free_threaded,
         stdlib_module_count,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+struct PyVersionCacheKey {
+    exe_path: String,
+    exe_size: u64,
+    exe_mtime_ns: i128,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PyVersionCacheRecord {
+    key: PyVersionCacheKey,
+    version: String,
+}
+
+static MEM_PY_VERSION_CACHE: OnceLock<Mutex<HashMap<PyVersionCacheKey, String>>> = OnceLock::new();
+
+fn extract_major_minor_patch(raw: &str) -> Option<String> {
+    let mut parts = raw.trim().split('.');
+    let maj: u32 = parts.next()?.parse().ok()?;
+    let min: u32 = parts.next()?.parse().ok()?;
+    let patch_raw = parts.next()?;
+    let patch_digits: String = patch_raw.chars().take_while(char::is_ascii_digit).collect();
+    if patch_digits.is_empty() {
+        return None;
+    }
+    let patch: u32 = patch_digits.parse().ok()?;
+    Some(format!("{maj}.{min}.{patch}"))
+}
+
+fn py_version_cache_file_path(cache_dir: &Path, key: &PyVersionCacheKey) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    write_lp(&mut h, b"pyrn.env-fp.pyver-cache-key.v1");
+    write_lp(&mut h, key.exe_path.as_bytes());
+    let hex = h.finalize().to_hex();
+    cache_dir.join(format!("pyver_{}.json", &hex.as_str()[..24]))
+}
+
+/// Resolve the exact `major.minor.patch` Python version for dynamic trace metadata without
+/// spawning a subprocess on venvs (reads `pyvenv.cfg` directly and falls back to a stat-keyed
+/// persistent cache before probing Python once).
+pub(crate) fn resolve_python_version_fast(
+    project_root: &Path,
+    python_exe: &str,
+    runtime_fp_opt: Option<&InterpreterEnvFingerprint>,
+) -> String {
+    let resolved_exe = runtime_fp_opt
+        .map(|fp| fp.resolved_python_exe.clone())
+        .or_else(|| {
+            let env_map = crate::collect_normalized_env();
+            resolve_python_exe_for_project(python_exe, project_root, &env_map)
+        })
+        .unwrap_or_else(|| PathBuf::from(python_exe));
+
+    // Fast path 1 (0 subprocesses): PEP 405 `pyvenv.cfg` records `version_info` / `version`.
+    if let Some(Some(located)) = locate_pyvenv_cfg(&resolved_exe) {
+        let raw_ver = located
+            .cfg
+            .portable_fields
+            .get("version_info")
+            .or_else(|| located.cfg.portable_fields.get("version"));
+        if let Some(ver) = raw_ver.and_then(|s| extract_major_minor_patch(s)) {
+            return ver;
+        }
+    }
+
+    // Fast path 2 (0 subprocesses on warm cache): stat-keyed in-memory + disk probe cache.
+    let cache_key = fs::symlink_metadata(&resolved_exe).ok().and_then(|meta| {
+        let mtime_ns = meta.modified().map(system_time_to_ns).ok()?;
+        let exe_str = {
+            let raw = clean_canonical_path(resolved_exe.clone())
+                .to_string_lossy()
+                .into_owned();
+            if cfg!(windows) {
+                raw.to_ascii_lowercase()
+            } else {
+                raw
+            }
+        };
+        Some(PyVersionCacheKey {
+            exe_path: exe_str,
+            exe_size: meta.len(),
+            exe_mtime_ns: mtime_ns,
+        })
+    });
+
+    let cache_dir = default_env_fp_cache_dir();
+    if let Some(ref key) = cache_key {
+        let mem = MEM_PY_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = mem.lock()
+            && let Some(ver) = guard.get(key)
+        {
+            return ver.clone();
+        }
+        let disk_file = py_version_cache_file_path(&cache_dir, key);
+        if let Ok(raw) = fs::read_to_string(&disk_file)
+            && let Ok(rec) = serde_json::from_str::<PyVersionCacheRecord>(&raw)
+            && rec.key == *key
+            && !rec.version.is_empty()
+        {
+            if let Ok(mut guard) = mem.lock() {
+                if guard.len() >= MAX_MEM_PROBE_CACHE_ENTRIES && !guard.contains_key(key) {
+                    guard.clear();
+                }
+                guard.insert(key.clone(), rec.version.clone());
+            }
+            return rec.version;
+        }
+    }
+
+    // Cold fallback (non-venv system interpreter, first probe only): spawn minimal `-I -S` check.
+    if let Ok(output) = Command::new(&resolved_exe)
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            "import sys; print('.'.join(map(str, sys.version_info[:3])))",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        && output.status.success()
+    {
+        let ver = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !ver.is_empty() {
+            if let Some(key) = cache_key {
+                let record = PyVersionCacheRecord {
+                    key: key.clone(),
+                    version: ver.clone(),
+                };
+                if let Ok(bytes) = serde_json::to_vec(&record) {
+                    let disk_file = py_version_cache_file_path(&cache_dir, &key);
+                    let _ = write_file_atomic(&disk_file, &bytes);
+                }
+                let mem = MEM_PY_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = mem.lock() {
+                    if guard.len() >= MAX_MEM_PROBE_CACHE_ENTRIES && !guard.contains_key(&key) {
+                        guard.clear();
+                    }
+                    guard.insert(key, ver.clone());
+                }
+            }
+            return ver;
+        }
+    }
+
+    runtime_fp_opt
+        .and_then(|fp| fp.python_version)
+        .map(|(maj, min)| format!("{maj}.{min}"))
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 #[cfg(test)]
@@ -5326,5 +5557,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn external_pth_and_venv_src_package_data_files_invalidate_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        let external_pkg = tmp.path().join("ext_pkg");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let venv = repo.join(".venv");
+        let (exe, venv_site) = create_mock_venv(&venv, &base_dir, &repo, false, "3.12.8");
+        let venv_src_pkg = venv.join("src").join("vcs_dep");
+
+        write_file(&external_pkg.join("exted/cfg.py"), b"V = 1\n");
+        write_file(&external_pkg.join("exted/data.json"), b"{\"ver\": 1}\n");
+        write_file(&venv_src_pkg.join("vcs_dep/__init__.py"), b"V = 1\n");
+        write_file(&venv_src_pkg.join("vcs_dep/config.yaml"), b"mode: 1\n");
+        write_file(
+            &venv_site.join("editable_deps.pth"),
+            format!("{}\n{}\n", external_pkg.display(), venv_src_pkg.display()).as_bytes(),
+        );
+
+        let env = BTreeMap::new();
+        let fp1 =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).expect("fp1");
+
+        // Editing non-.py package data inside an external .pth package MUST invalidate env_fp.
+        write_file(&external_pkg.join("exted/data.json"), b"{\"ver\": 2}\n");
+        let fp2 =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).expect("fp2");
+        assert_ne!(
+            fp1.fingerprint, fp2.fingerprint,
+            "editing external .pth package data.json must invalidate env_fp"
+        );
+
+        // Editing non-.py package data inside <venv>/src/<dep> MUST also invalidate env_fp.
+        write_file(&venv_src_pkg.join("vcs_dep/config.yaml"), b"mode: 2\n");
+        let fp3 =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).expect("fp3");
+        assert_ne!(
+            fp2.fingerprint, fp3.fingerprint,
+            "editing <venv>/src package data yaml must invalidate env_fp"
+        );
+    }
+
+    #[test]
+    fn resolve_python_version_fast_reads_pyvenv_cfg_without_subprocess() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        // Notice `exe` is a mock non-executable text file (`b"venv-launcher"`); if
+        // `resolve_python_version_fast` spawned a subprocess it would fail.
+        let (exe, _) = create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.10");
+        let ver = resolve_python_version_fast(&repo, &exe.to_string_lossy(), None);
+        assert_eq!(ver, "3.12.10");
     }
 }

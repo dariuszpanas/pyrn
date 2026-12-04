@@ -64,7 +64,7 @@ pub fn emit_metrics_kv(report: &RunReport, prefix: &str) {
     println!("{}", format_metrics_kv(report, prefix));
 }
 
-/// Emit NDJSON `StreamEvent` replay for warm-daemon or cached runs.
+/// Emit NDJSON `StreamEvent` replay for warm-daemon, cached, or unified runs.
 pub fn emit_ndjson_from_report(report: &RunReport, project_root: &Path) {
     let unique_files: HashSet<&str> = report
         .results
@@ -83,6 +83,14 @@ pub fn emit_ndjson_from_report(report: &RunReport, project_root: &Path) {
         tests_cached: report.tests_cached,
     });
     for rec in &report.results {
+        if matches!(rec.outcome, TestOutcome::Crashed | TestOutcome::TimedOut) {
+            emit_stream(&StreamEvent::WorkerFault {
+                worker_id: rec.worker_id.clone(),
+                kind: rec.outcome.as_str().to_owned(),
+                nodeid: Some(rec.nodeid.clone()),
+                requeued: 0,
+            });
+        }
         emit_stream(&StreamEvent::TestFinished {
             nodeid: rec.nodeid.clone(),
             outcome: rec.outcome,
@@ -91,18 +99,27 @@ pub fn emit_ndjson_from_report(report: &RunReport, project_root: &Path) {
             fast_path: rec.fast_path,
         });
     }
-    emit_stream(&StreamEvent::RunFinished {
-        verdict: report.verdict,
-        exit_code: report.exit_code,
-        wall_ms: report.wall_ms,
-        passed: report.passed,
-        cached: report.tests_cached,
-        failed: report.failed,
-        skipped: report.skipped,
-        flaky: report.flaky,
-        timed_out: report.timed_out,
-        crashed: report.crashed,
-    });
+    let finished = pyrn_core::receipt::RunFinishedDetailed::new(
+        report.verdict,
+        report.exit_code,
+        report.wall_ms,
+        report.passed,
+        report.tests_cached,
+        report.failed,
+        report.skipped,
+        report.errors,
+        report.xfailed,
+        report.xpassed,
+        report.flaky,
+        report.timed_out,
+        report.crashed,
+    );
+    if let Ok(line) = serde_json::to_string(&finished) {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
 }
 
 /// Build a guaranteed `<= 2,048 B` compact receipt JSON + `<= 128 B` `CrashCapsule`.
@@ -150,8 +167,18 @@ pub fn build_compact_receipt(
     } else {
         ""
     };
+    let mut extra_outcomes = String::new();
+    if report.xfailed > 0 {
+        extra_outcomes.push_str(&format!(" xfailed={}", report.xfailed));
+    }
+    if report.xpassed > 0 {
+        extra_outcomes.push_str(&format!(" xpassed={}", report.xpassed));
+    }
+    if report.errors > 0 {
+        extra_outcomes.push_str(&format!(" errors={}", report.errors));
+    }
     let summary = format!(
-        "{} mode={} tier={} workers={}({}) passed={} cached={} failed={} skipped={} flaky={} wall={}ms{}{}",
+        "{} mode={} tier={} workers={}({}) passed={} cached={} failed={} skipped={}{} flaky={} wall={}ms{}{}",
         report.verdict.as_str(),
         report.mode,
         report.tier.as_str(),
@@ -161,6 +188,7 @@ pub fn build_compact_receipt(
         report.tests_cached,
         total_failures,
         report.skipped,
+        extra_outcomes,
         report.flaky,
         report.wall_ms,
         empty_suffix,
@@ -181,6 +209,9 @@ pub fn build_compact_receipt(
         tests_passed: report.passed,
         tests_failed: total_failures,
         tests_skipped: report.skipped,
+        tests_xfailed: report.xfailed,
+        tests_xpassed: report.xpassed,
+        tests_errors: report.errors,
         tests_flaky: report.flaky,
         worker_restarts: report.worker_restarts,
         fast_path_tests: report.fast_path_tests,
@@ -423,7 +454,7 @@ pub async fn collect_doctor_report(
     let cache = CacheLayout::prepare(cache_dir, role, &root, python_exe, &mig_hash)?;
 
     let (python_version, pytest_version, coverage_version, sys_monitoring_available) =
-        probe_python_env(python_exe).await;
+        probe_python_env(&root, python_exe).await;
 
     let (daemon_running, daemon_pid, daemon_workers) =
         match daemon_status(&root, python_exe, role, cache_dir).await {
@@ -459,17 +490,25 @@ pub async fn collect_doctor_report(
 }
 
 async fn probe_python_env(
+    project_root: &Path,
     python_exe: &str,
 ) -> (Option<String>, Option<String>, Option<String>, bool) {
-    let script = "import json, sys\n\
-        out = {'py': '.'.join(map(str, sys.version_info[:3])), 'sysmon': hasattr(sys, 'monitoring'), 'pytest': None, 'cov': None}\n\
-        try:\n import pytest; out['pytest'] = pytest.__version__\n\
-        except Exception: pass\n\
-        try:\n import coverage; out['cov'] = coverage.__version__\n\
-        except Exception: pass\n\
+    // Keep the probe script single-line with no raw newlines or double quotes so Windows `.cmd` /
+    // `.bat` interpreter shims pass it through cleanly without tripping `cmd.exe` quoting rules.
+    let script = "import json, sys; \
+        out = {'py': '.'.join(map(str, sys.version_info[:3])), 'sysmon': hasattr(sys, 'monitoring'), 'pytest': None, 'cov': None}; \
+        exec('try:\\n import pytest; out[\\'pytest\\'] = pytest.__version__\\nexcept Exception: pass\\ntry:\\n import coverage; out[\\'cov\\'] = coverage.__version__\\nexcept Exception: pass'); \
         print(json.dumps(out))";
 
-    let Ok(output) = tokio::process::Command::new(python_exe)
+    let resolved_exe = crate::env_fp::resolve_python_exe_for_project(
+        python_exe,
+        project_root,
+        &crate::collect_normalized_env(),
+    )
+    .unwrap_or_else(|| std::path::PathBuf::from(python_exe));
+
+    let Ok(output) = tokio::process::Command::new(&resolved_exe)
+        .current_dir(project_root)
         .arg("-c")
         .arg(script)
         .output()
@@ -586,6 +625,141 @@ fn junit_short_message(longrepr: Option<&str>, fallback: &str) -> String {
     }
 }
 
+/// Extract a clean skip reason from a raw Python 3-tuple `longrepr` repr such as
+/// `('path/to/test.py', 7, 'Skipped: reason')` without leaking local absolute file paths.
+fn parse_python_skip_tuple_reason(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    // Find the first comma outside quotes (after path) and second comma (after line number).
+    let bytes = inner.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut commas = [0usize; 2];
+    let mut found = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+        } else if b == b',' {
+            commas[found] = idx;
+            found += 1;
+            if found == 2 {
+                break;
+            }
+        }
+    }
+    if found < 2 {
+        return None;
+    }
+    let line_part = inner[commas[0] + 1..commas[1]].trim();
+    if line_part.is_empty() || !line_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let msg_part = inner[commas[1] + 1..].trim();
+    let quote = msg_part.as_bytes().first().copied()?;
+    if (quote != b'\'' && quote != b'"')
+        || msg_part.len() < 2
+        || msg_part.as_bytes().last().copied() != Some(quote)
+    {
+        return None;
+    }
+    let quoted_body = &msg_part[1..msg_part.len() - 1];
+    let mut unescaped = String::with_capacity(quoted_body.len());
+    let mut chars = quoted_body.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => unescaped.push('\n'),
+                Some('t') => unescaped.push('\t'),
+                Some('r') => unescaped.push('\r'),
+                Some(other) => unescaped.push(other),
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(ch);
+        }
+    }
+    let cleaned = unescaped
+        .trim()
+        .strip_prefix("Skipped:")
+        .or_else(|| unescaped.trim().strip_prefix("XFAIL"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| unescaped.trim());
+    Some(cleaned.to_owned())
+}
+
+fn junit_skip_or_xfail_message_and_body(
+    outcome: TestOutcome,
+    longrepr: Option<&str>,
+    fallback: &str,
+) -> (String, Option<String>) {
+    let Some(raw) = longrepr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (fallback.to_owned(), None);
+    };
+    if let Some(reason) = parse_python_skip_tuple_reason(raw) {
+        let msg = if reason.len() > 240 {
+            reason.chars().take(240).collect()
+        } else {
+            reason.clone()
+        };
+        return (msg, Some(reason));
+    }
+    if outcome == TestOutcome::Xfailed {
+        // Prefer an explicit xfail reason line (`XFAIL: <reason>` / `xfail: <reason>` /
+        // `reason: <reason>`) when provided by the worker; fall back to `junit_short_message`.
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            for prefix in [
+                "XFAIL reason:",
+                "xfail reason:",
+                "XFAIL:",
+                "XFAIL ",
+                "xfail:",
+                "wasxfail:",
+                "reason:",
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let clean = rest.trim();
+                    if !clean.is_empty() {
+                        let msg = if clean.len() > 240 {
+                            clean.chars().take(240).collect()
+                        } else {
+                            clean.to_owned()
+                        };
+                        return (msg, Some(raw.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    if outcome == TestOutcome::Skipped
+        && let Some(clean) = raw.strip_prefix("Skipped:").map(str::trim)
+        && !clean.is_empty()
+    {
+        let msg = if clean.len() > 240 {
+            clean.chars().take(240).collect()
+        } else {
+            clean.to_owned()
+        };
+        return (msg, Some(clean.to_owned()));
+    }
+    (
+        junit_short_message(Some(raw), fallback),
+        Some(raw.to_owned()),
+    )
+}
+
 /// Format a [`RunReport`] as a standard XML 1.0 JUnit report (`<testsuites>` / `<testsuite>`).
 ///
 /// Includes passed, failed, errored, timed-out, crashed, skipped, xfailed, xpassed, flaky,
@@ -688,12 +862,17 @@ pub fn format_junit_xml(report: &RunReport, suite_name: &str) -> String {
                 } else {
                     "pytest.skip"
                 };
-                let msg = xml_escape_attr(&junit_short_message(rec.longrepr.as_deref(), kind));
+                let (raw_msg, body_opt) = junit_skip_or_xfail_message_and_body(
+                    rec.outcome,
+                    rec.longrepr.as_deref(),
+                    kind,
+                );
+                let msg = xml_escape_attr(&raw_msg);
                 let _ = writeln!(
                     xml,
                     "    <testcase classname=\"{cls_attr}\" name=\"{name_attr}\" time=\"{dur}\">"
                 );
-                if let Some(ref detail) = rec.longrepr
+                if let Some(ref detail) = body_opt
                     && !detail.is_empty()
                 {
                     let body = xml_escape_text(detail);
@@ -933,5 +1112,71 @@ mod tests {
         assert!(xml.contains("name=\"pyrn.outcome\" value=\"cached\""));
         assert!(!xml.contains('\x00'));
         assert!(!xml.contains('\x1b'));
+    }
+
+    #[test]
+    fn junit_strips_python_skip_tuple_and_receipt_tracks_xfail_xpass_errors() {
+        let mut rep = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "test",
+            10,
+            1,
+        );
+        rep.total_collected = 4;
+        rep.passed = 1;
+        rep.skipped = 1;
+        rep.xfailed = 1;
+        rep.xpassed = 1;
+        rep.errors = 1;
+        rep.results = vec![
+            TestRecord {
+                nodeid: "tests/test_a.py::test_skip".to_owned(),
+                outcome: TestOutcome::Skipped,
+                setup_ms: 0.1,
+                call_ms: 0.0,
+                teardown_ms: 0.0,
+                total_ms: 0.1,
+                worker_id: "w0".to_owned(),
+                lane: ResourceLane::Hermetic,
+                fast_path: false,
+                attempts: 1,
+                longrepr: Some("('/workspace/repo/tests/test_a.py', 12, 'Skipped: skip reason')".to_owned()),
+            },
+            TestRecord {
+                nodeid: "tests/test_a.py::test_xf".to_owned(),
+                outcome: TestOutcome::Xfailed,
+                setup_ms: 0.1,
+                call_ms: 0.1,
+                teardown_ms: 0.0,
+                total_ms: 0.2,
+                worker_id: "w0".to_owned(),
+                lane: ResourceLane::Hermetic,
+                fast_path: false,
+                attempts: 1,
+                longrepr: Some(
+                    "def test_xf():\n>       assert False\nE       assert False\nxfail reason: known issue".to_owned(),
+                ),
+            },
+        ];
+
+        let xml = format_junit_xml(&rep, "suite");
+        assert!(xml.contains("message=\"skip reason\""), "xml:\n{xml}");
+        assert!(
+            !xml.contains("/workspace/repo"),
+            "raw tuple path leaked:\n{xml}"
+        );
+        assert!(xml.contains("message=\"known issue\""), "xml:\n{xml}");
+
+        let (receipt, bytes) = build_compact_receipt(&rep, "envfp123");
+        assert_eq!(receipt.tests_xfailed, 1);
+        assert_eq!(receipt.tests_xpassed, 1);
+        assert_eq!(receipt.tests_errors, 1);
+        assert!(receipt.summary.contains("1 xfailed"));
+        assert!(receipt.summary.contains("1 xpassed"));
+        assert!(receipt.summary.contains("1 errors"));
+        assert!(bytes.len() <= crate::MAX_RECEIPT_BYTES);
     }
 }

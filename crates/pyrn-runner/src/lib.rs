@@ -123,6 +123,57 @@ pub struct UnifiedRunOutcome {
     pub env_fingerprint: String,
     pub cache_seeded: usize,
     pub resource_budget: ResourceBudget,
+    /// True when `--cache` was enabled but CAS reads were bypassed fail-closed (e.g. TIA
+    /// `FullVerified` fallback or un-fingerprintable runtime environment).
+    pub cas_reads_bypassed: bool,
+}
+
+/// Remove a corrupt SQLite CAS database and its `-wal`/`-shm` sidecars so a clean DB can be created.
+pub fn remove_cas_db_files(path: &Path) -> Result<bool> {
+    let mut removed_any = false;
+    let base = path.as_os_str().to_os_string();
+    let mut wal = base.clone();
+    wal.push("-wal");
+    let mut shm = base;
+    shm.push("-shm");
+    for cand in [path.to_path_buf(), PathBuf::from(wal), PathBuf::from(shm)] {
+        match fs::remove_file(&cand) {
+            Ok(()) => removed_any = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("remove CAS cache file '{}'", cand.display()));
+            }
+        }
+    }
+    Ok(removed_any)
+}
+
+fn is_sqlite_corruption_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("not a database")
+        || msg.contains("database disk image is malformed")
+        || msg.contains("file is encrypted")
+        || msg.contains("sqlite_corrupt")
+        || msg.contains("sqlite_notadb")
+        || msg.contains("malformed")
+}
+
+/// Open `CasTestCache`, automatically recovering by removing and recreating the SQLite database
+/// if it is corrupt or truncated (`R2-32`).
+pub fn open_cas_cache_recovering(path: &Path) -> Result<CasTestCache> {
+    match CasTestCache::open(path) {
+        Ok(cas) => Ok(cas),
+        Err(err) if is_sqlite_corruption_error(&err) => {
+            eprintln!(
+                "pyrn warning: CAS cache '{}' is corrupt ({err:#}); recreating a clean cache database.",
+                path.display()
+            );
+            let _ = remove_cas_db_files(path);
+            CasTestCache::open(path)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Execute the unified `pyrn` pipeline:
@@ -164,9 +215,15 @@ pub async fn execute_unified_run_with_env(
     let _ = validate_cov_report_specs(&run_cfg.cov_report)?;
     let _ = validate_cov_fail_under(run_cfg.cov_fail_under)?;
     let _ = resolve_cov_config(&project_root, run_cfg.cov_config.as_deref())?;
-    if opts.cache && run_cfg.coverage_enabled() && !opts.allow_partial_cov {
+    if (opts.cache || opts.tia) && run_cfg.coverage_enabled() && !opts.allow_partial_cov {
+        let mode_flag = match (opts.cache, opts.tia) {
+            (true, true) => "--cache / --tia",
+            (true, false) => "--cache",
+            (false, true) => "--tia",
+            (false, false) => unreachable!(),
+        };
         bail!(
-            "--cache cannot be combined with coverage capture (--cov-sysmon / --cov-branch / --cov-out / --cov-source / --cov-include / --cov-omit / --cov-config / --cov-report / --cov-fail-under) because cached tests skip Python execution and emit silently incomplete coverage; omit --cache for accurate coverage, or pass --allow-partial-cov to intentionally measure only uncached tests"
+            "{mode_flag} cannot be combined with coverage capture (--cov-sysmon / --cov-branch / --cov-out / --cov-source / --cov-include / --cov-omit / --cov-config / --cov-report / --cov-fail-under) because skipped/cached tests do not execute Python and emit silently incomplete coverage; omit {mode_flag} for accurate coverage, or pass --allow-partial-cov to intentionally measure only executed tests"
         );
     }
     let loaded_trace_in = match opts.trace_in {
@@ -180,29 +237,45 @@ pub async fn execute_unified_run_with_env(
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
     // Fast direct path when neither TIA nor CAS caching is enabled.
+    // Pass empty migrations_hash here (cold/daemon execution computes migrations_hash once) to avoid
+    // a duplicate repository WalkDir on every run (`OPT-14`).
     if !opts.tia && !opts.cache {
-        let migrations_hash = compute_migrations_hash(&project_root, &run_cfg.python_exe);
         let layout = CacheLayout::prepare(
             run_cfg.cache_dir.as_deref(),
             run_cfg.role,
             &project_root,
             &run_cfg.python_exe,
-            &migrations_hash,
+            "",
         )?;
-        let report = if opts.daemon {
-            let rep = execute_via_daemon(&run_cfg).await?;
-            if run_cfg.ndjson {
-                emit_ndjson_from_report(&rep, &project_root);
+        let emit_ndjson = run_cfg.ndjson;
+        let mut exec_cfg = run_cfg.clone();
+        exec_cfg.ndjson = false;
+        let mut report = if opts.daemon {
+            let rep = execute_via_daemon(&exec_cfg).await?;
+            if !exec_cfg.trace {
+                mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
             }
             rep
         } else {
-            execute_cold_run(&run_cfg).await?
+            execute_cold_run(&exec_cfg).await?
         };
 
+        normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, false);
+        if emit_ndjson {
+            emit_ndjson_from_report(&report, &project_root);
+        }
+
         if let Some(ref trace_out) = opts.trace_out {
-            let merged = merge_traces_for_export(loaded_trace_in.as_ref(), &report.traces);
-            let py_ver = resolve_python_version_for_trace(&run_cfg.python_exe, None);
-            write_trace_file(trace_out, &merged, report.wall_ms as f64, &py_ver)?;
+            let executed_full =
+                collect_executed_full_files(&report, &resolved_targets, &run_cfg, None, None);
+            let merged = merge_traces_for_export(
+                loaded_trace_in.as_ref(),
+                &report.traces,
+                &project_root,
+                &executed_full,
+            );
+            let py_ver = resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
+            write_trace_file(trace_out, &merged, report.wall_ms as f64, &py_ver, false)?;
         }
 
         return Ok(UnifiedRunOutcome {
@@ -211,6 +284,7 @@ pub async fn execute_unified_run_with_env(
             env_fingerprint: layout.env_fingerprint,
             cache_seeded: 0,
             resource_budget,
+            cas_reads_bypassed: false,
         });
     }
 
@@ -244,24 +318,24 @@ pub async fn execute_unified_run_with_env(
                     0,
                 );
                 if let Some(ref trace_out) = opts.trace_out {
-                    let merged = merge_traces_for_export(loaded_trace_in.as_ref(), &[]);
-                    let py_ver = resolve_python_version_for_trace(&run_cfg.python_exe, None);
-                    write_trace_file(trace_out, &merged, wall_ms as f64, &py_ver)?;
+                    let empty_full = BTreeSet::new();
+                    let merged = merge_traces_for_export(
+                        loaded_trace_in.as_ref(),
+                        &[],
+                        &project_root,
+                        &empty_full,
+                    );
+                    let py_ver =
+                        resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
+                    write_trace_file(trace_out, &merged, wall_ms as f64, &py_ver, false)?;
                 }
-                let migrations_hash = compute_migrations_hash(&project_root, &run_cfg.python_exe);
-                let lf_layout = CacheLayout::prepare(
-                    run_cfg.cache_dir.as_deref(),
-                    run_cfg.role,
-                    &project_root,
-                    &run_cfg.python_exe,
-                    &migrations_hash,
-                )?;
                 return Ok(UnifiedRunOutcome {
                     report: rep,
                     impact: None,
-                    env_fingerprint: lf_layout.env_fingerprint,
+                    env_fingerprint: layout.env_fingerprint,
                     cache_seeded: 0,
                     resource_budget,
+                    cas_reads_bypassed: false,
                 });
             }
         } else {
@@ -538,14 +612,7 @@ pub async fn execute_unified_run_with_env(
 
     let file_collection_keys: BTreeMap<String, FileCollectionKeyRecord> =
         if collection_env_fp_opt.is_some() {
-            selected_files
-                .iter()
-                .map(|file| {
-                    let rec =
-                        graph.compute_file_collection_key_for_path(file, &env_map, effective_tier);
-                    (file.clone(), rec)
-                })
-                .collect()
+            compute_file_collection_keys_parallel(&graph, &selected_files, &env_map, effective_tier)
         } else {
             BTreeMap::new()
         };
@@ -562,7 +629,16 @@ pub async fn execute_unified_run_with_env(
     let mut key_by_base_nodeid: BTreeMap<String, TestCacheKeyRecord> = BTreeMap::new();
 
     let mut cas_opt = if cas_env_fp_opt.is_some() {
-        Some(CasTestCache::open(&layout.cas_db_path)?)
+        match open_cas_cache_recovering(&layout.cas_db_path) {
+            Ok(cas) => Some(cas),
+            Err(err) => {
+                eprintln!(
+                    "pyrn warning: unable to open CAS cache '{}' ({err:#}); continuing without cache.",
+                    layout.cas_db_path.display()
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -573,6 +649,8 @@ pub async fn execute_unified_run_with_env(
     let bypass_cas_reads = impact_opt.as_ref().is_some_and(|i| {
         i.effective_tier == ConfidenceTier::FullVerified && !i.full_fallback_reasons.is_empty()
     });
+    let cas_reads_bypassed =
+        opts.cache && !run_cfg.collect_only && (bypass_cas_reads || cas_opt.is_none());
 
     if let (Some(cas), Some(cas_env_fp)) = (cas_opt.as_mut(), cas_env_fp_opt.as_deref())
         && !bypass_cas_reads
@@ -760,6 +838,7 @@ pub async fn execute_unified_run_with_env(
 
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
+    let emit_ndjson_after = run_cfg.ndjson;
     let mut report = if files_to_run.is_empty() {
         let mode_label = if opts.daemon {
             "warm-daemon+cas"
@@ -784,9 +863,6 @@ pub async fn execute_unified_run_with_env(
         rep.tia_graph_ms = tia_graph_ms;
         rep.results = cached_records;
         rep.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
-        if run_cfg.ndjson {
-            emit_ndjson_from_report(&rep, &project_root);
-        }
         rep
     } else {
         let mut exec_cfg = run_cfg.clone();
@@ -830,15 +906,26 @@ pub async fn execute_unified_run_with_env(
                 }
             }
         }
-        exec_cfg.targets = files_to_run
-            .iter()
-            .flat_map(
-                |file| match resolved_targets.explicit_nodeids_by_file.get(file) {
-                    Some(sels) if !sels.is_empty() => sels.clone(),
-                    _ => vec![file.clone()],
-                },
-            )
-            .collect();
+        // `OPT-8`: On a cold `--cache` seed run with zero skipped files (`!opts.tia` and all
+        // selected files must run), preserve `run_cfg.targets` directly so `execute_cold_run`
+        // walks testpaths once instead of paying `2 * N` individual `fs::canonicalize` calls.
+        let keep_original_targets = !opts.tia
+            && cached_count == 0
+            && empty_cached_count == 0
+            && files_to_run.len() == selected_files.len();
+        if keep_original_targets {
+            exec_cfg.targets = run_cfg.targets.clone();
+        } else {
+            exec_cfg.targets = files_to_run
+                .iter()
+                .flat_map(
+                    |file| match resolved_targets.explicit_nodeids_by_file.get(file) {
+                        Some(sels) if !sels.is_empty() => sels.clone(),
+                        _ => vec![file.clone()],
+                    },
+                )
+                .collect();
+        }
         exec_cfg.tier = effective_tier;
         exec_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.as_ref().map(|map| {
             let run_set: BTreeSet<&str> = files_to_run.iter().map(String::as_str).collect();
@@ -852,14 +939,15 @@ pub async fn execute_unified_run_with_env(
         if cas_opt.is_some() {
             exec_cfg.trace = true;
         }
-        let emit_ndjson_after = exec_cfg.ndjson;
-        if cached_count > 0 || empty_cached_count > 0 {
-            exec_cfg.ndjson = false;
-        }
+        exec_cfg.ndjson = false;
 
         let exclude_arg = (!exclude_by_file.is_empty()).then_some(&exclude_by_file);
         let mut rep = if opts.daemon {
-            execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?
+            let r = execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?;
+            if !exec_cfg.trace {
+                mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
+            }
+            r
         } else {
             execute_cold_run_with_exclusions(&exec_cfg, exclude_arg).await?
         };
@@ -910,9 +998,6 @@ pub async fn execute_unified_run_with_env(
                 lf_store.update_from_results(&rep.results, ran_partial_subset);
                 lf_store.save(&layout.last_failed_path);
             }
-            if emit_ndjson_after {
-                emit_ndjson_from_report(&rep, &project_root);
-            }
             rep
         } else {
             rep.tia_parse_ms = tia_parse_ms;
@@ -929,83 +1014,119 @@ pub async fn execute_unified_run_with_env(
                 rep.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
             }
 
-            if emit_ndjson_after && (opts.daemon || cached_count > 0 || empty_cached_count > 0) {
-                emit_ndjson_from_report(&rep, &project_root);
-            }
-
             rep
         }
     };
 
+    normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, opts.tia);
+    if emit_ndjson_after {
+        emit_ndjson_from_report(&report, &project_root);
+    }
+
     // 5. Seed ONLY verified all-passing, non-tainted base nodeid families back into CasTestCache!
-    // In `--daemon` mode, verify the daemon pool's runtime env fingerprint and startup values for
-    // every observed env var (captured before test-local `monkeypatch.setenv` mutations) match
-    // the client's environment so stale/mismatched warm workers never poison CAS.
+    // In `--daemon` mode, verify the daemon pool's runtime env fingerprint, startup values for
+    // every observed env var (captured before test-local `monkeypatch.setenv` mutations), and
+    // import-tracing cleanliness from process boot (`R2-02`) so stale/mismatched/untraced warm
+    // workers never poison CAS.
     let mut cache_seeded = 0usize;
     let mut probed_py_ver: Option<String> = None;
     let mut cached_lower_tier_graphs_no_dyn: BTreeMap<&'static str, DependencyGraph> =
         BTreeMap::new();
-    let daemon_env_matches = if opts.daemon {
-        runtime_fp_opt.as_ref().is_some_and(|(_, client_rt_fp)| {
-            report.daemon_runtime_env_fp.as_deref() == Some(client_rt_fp.as_str())
-                && report.daemon_startup_env.as_ref().is_some_and(|startup| {
-                    startup.iter().all(|(k, daemon_val)| {
-                        env_fp::env_get(&env_map, k) == daemon_val.as_deref()
-                    }) && report
-                        .traces
-                        .iter()
-                        .all(|tr| tr.env_vars_read.keys().all(|k| startup.contains_key(k)))
-                })
-        })
+    let total_run_failures = report.failed + report.errors + report.timed_out + report.crashed;
+    let maxfail_aborted = run_cfg
+        .maxfail
+        .is_some_and(|m| m > 0 && total_run_failures >= m)
+        || (total_run_failures > 0 && extra_args_have_maxfail(&run_cfg.extra_pytest_args));
+    let has_session_teardown_error = report
+        .results
+        .iter()
+        .any(|r| r.nodeid.starts_with("<session teardown:") && r.outcome.is_failure());
+    let daemon_has_untraced_taint = report.traces.iter().any(|tr| {
+        tr.taint_reasons
+            .iter()
+            .any(|reason| reason.contains("daemon_untraced_imports"))
+    });
+    let daemon_traced_from_boot = if opts.daemon {
+        !daemon_has_untraced_taint
+            && !daemon_untraced_marker_matches(&layout, &project_root, &run_cfg).await
     } else {
         true
     };
+    let daemon_env_matches = if opts.daemon {
+        daemon_traced_from_boot
+            && runtime_fp_opt.as_ref().is_some_and(|(_, client_rt_fp)| {
+                report.daemon_runtime_env_fp.as_deref() == Some(client_rt_fp.as_str())
+                    && report.daemon_startup_env.as_ref().is_some_and(|startup| {
+                        startup.iter().all(|(k, daemon_val)| {
+                            env_fp::env_get(&env_map, k) == daemon_val.as_deref()
+                        }) && report
+                            .traces
+                            .iter()
+                            .all(|tr| tr.env_vars_read.keys().all(|k| startup.contains_key(k)))
+                    })
+            })
+    } else {
+        true
+    };
+    let executed_full_files = collect_executed_full_files(
+        &report,
+        &resolved_targets,
+        &run_cfg,
+        Some(&exclude_by_file),
+        Some(&cached_base_nodeids),
+    );
     if let (Some(cas), Some(cas_env_fp), Some((_, client_rt_fp))) = (
         cas_opt.as_mut(),
         cas_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
     ) && daemon_env_matches
+        && !has_session_teardown_error
         && !report.dynamic_plugin_registered
         && !report.results.is_empty()
     {
         let mut dynamic_taint_by_base: BTreeSet<String> = BTreeSet::new();
+        let mut traced_bases: BTreeSet<String> = BTreeSet::new();
         for tr in &report.traces {
+            let base = base_nodeid(&tr.nodeid);
+            traced_bases.insert(base.clone());
             if !tr.taint_reasons.is_empty() {
-                dynamic_taint_by_base.insert(base_nodeid(&tr.nodeid));
+                dynamic_taint_by_base.insert(base);
             }
         }
 
         // If new traces discovered new `env_vars_read`, `read_assets`, or executed files (or the
-        // effective tier escalated away from `run_cfg.tier`), recompute keys using the EXACT same
-        // `base_graph_cfg` (preserving `django_settings_module`!) so lookup and seed
-        // `env_fingerprint`s always match 100%. Skip the full `DependencyGraph::build` pass when
-        // trace-derived graph inputs are unchanged and `effective_tier == run_cfg.tier`.
+        // effective tier changed graph config away from `run_cfg.tier`), recompute keys using the
+        // EXACT same `base_graph_cfg` (preserving `django_settings_module`!) so lookup and seed
+        // `env_fingerprint`s always match 100%. Skip `DependencyGraph::build` when trace-derived
+        // graph inputs are unchanged and `tiers_share_graph_config(run_cfg.tier, effective_tier)`.
         let mut updated_graph_opt: Option<DependencyGraph> = None;
+        let mut traces_changed_graph_inputs = false;
         if !report.traces.is_empty() {
-            let graph_inputs_changed = effective_tier != run_cfg.tier
-                || trace_graph_inputs_changed(&dynamic_idx, &report.traces);
+            traces_changed_graph_inputs = trace_graph_inputs_changed(&dynamic_idx, &report.traces);
+            let graph_inputs_changed = !tiers_share_graph_config(run_cfg.tier, effective_tier)
+                || traces_changed_graph_inputs;
             let persisted_py_ver = probed_py_ver
                 .get_or_insert_with(|| {
-                    resolve_python_version_for_trace(&run_cfg.python_exe, runtime_fp_opt.as_ref())
+                    resolve_python_version_for_trace(
+                        &project_root,
+                        &run_cfg.python_exe,
+                        runtime_fp_opt.as_ref(),
+                    )
                 })
                 .clone();
 
-            let new_trace_bundle = DynamicTraceFile {
-                schema_version: 1,
-                python_version: persisted_py_ver.clone(),
-                monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
-                total_wall_ms: report.wall_ms as f64,
-                tests: report.traces.clone(),
-            };
-            dynamic_idx.merge(new_trace_bundle);
-
-            let merged_list: Vec<DynamicTestTrace> =
-                dynamic_idx.by_nodeid.values().cloned().collect();
+            let merged_list = merge_traces_for_export(
+                Some(&dynamic_idx),
+                &report.traces,
+                &project_root,
+                &executed_full_files,
+            );
             let _ = write_trace_file(
                 &persisted_trace_path,
                 &merged_list,
                 report.wall_ms as f64,
                 &persisted_py_ver,
+                true,
             );
 
             // Rebuild `dynamic_idx` from the exact persisted `by_nodeid` snapshot so the
@@ -1032,27 +1153,48 @@ pub async fn execute_unified_run_with_env(
             }
         }
 
-        // Aggregate executed outcomes per base nodeid (handling parametrized families soundly).
-        let mut family_outcomes: BTreeMap<String, (usize, usize, f64)> = BTreeMap::new();
+        // Aggregate executed outcomes per base nodeid (handling parametrized families soundly and
+        // blocking partial parametrized families cut short by `-x` / `--maxfail` or crashes, `R2-03`).
+        let mut failed_files: BTreeSet<String> = BTreeSet::new();
+        let mut family_outcomes: BTreeMap<String, (usize, usize, f64, bool)> = BTreeMap::new();
         for r in &report.results {
-            if r.outcome == TestOutcome::Cached {
+            if r.outcome == TestOutcome::Cached || r.nodeid.starts_with("<session teardown:") {
                 continue;
             }
             let base = base_nodeid(&r.nodeid);
-            let entry = family_outcomes.entry(base).or_insert((0, 0, 0.0));
+            let is_param_member = r.nodeid != base || r.nodeid.contains('[');
+            if r.outcome != TestOutcome::Passed
+                && let Some(file_part) = r.nodeid.split("::").next()
+            {
+                failed_files.insert(normalize_rel_path(file_part));
+            }
+            let entry = family_outcomes.entry(base).or_insert((0, 0, 0.0, false));
             if r.outcome == TestOutcome::Passed {
                 entry.0 += 1;
             } else {
                 entry.1 += 1;
             }
             entry.2 += r.total_ms;
+            entry.3 |= is_param_member;
         }
 
+        let incomplete_run_aborted = maxfail_aborted || report.crashed > 0 || report.timed_out > 0;
         let eligible_families: Vec<(String, f64)> = family_outcomes
             .into_iter()
-            .filter_map(|(base_nid, (passed_n, non_passed_n, dur_ms))| {
+            .filter_map(|(base_nid, (passed_n, non_passed_n, dur_ms, is_param))| {
+                let file_part = base_nid
+                    .split("::")
+                    .next()
+                    .map(normalize_rel_path)
+                    .unwrap_or_default();
+                let param_cut_short = is_param
+                    && (incomplete_run_aborted
+                        || (total_run_failures > 0 && failed_files.contains(&file_part)));
+                let missing_daemon_trace = opts.daemon && !traced_bases.contains(&base_nid);
                 if passed_n == 0
                     || non_passed_n > 0
+                    || param_cut_short
+                    || missing_daemon_trace
                     || dynamic_taint_by_base.contains(&base_nid)
                     || !key_by_base_nodeid.contains_key(&base_nid)
                 {
@@ -1111,26 +1253,31 @@ pub async fn execute_unified_run_with_env(
 
                 for &lower_tier in lower_tiers {
                     let owned_graph;
-                    let tier_graph: &DependencyGraph = if effective_tier
-                        == ConfidenceTier::FullVerified
-                        && lower_tier == ConfidenceTier::TransitiveImpacted
-                    {
-                        // Both `FullVerified` and `TransitiveImpacted` share the exact same
-                        // `effective_for_tier` graph configuration (`StrictAllImports`, raw hash).
-                        current_graph
-                    } else if dynamic_ref.is_none() {
-                        cached_lower_tier_graphs_no_dyn
-                            .entry(lower_tier.as_str())
-                            .or_insert_with(|| {
-                                let (lower_cfg, _) =
-                                    base_graph_cfg.clone().effective_for_tier(lower_tier);
-                                DependencyGraph::build(&tree, None, lower_cfg)
-                            })
-                    } else {
-                        let (lower_cfg, _) = base_graph_cfg.clone().effective_for_tier(lower_tier);
-                        owned_graph = DependencyGraph::build(&tree, dynamic_ref, lower_cfg);
-                        &owned_graph
-                    };
+                    let tier_graph: &DependencyGraph =
+                        if tiers_share_graph_config(effective_tier, lower_tier) {
+                            // Both `FullVerified` and `TransitiveImpacted` share the exact same
+                            // `effective_for_tier` graph configuration (`StrictAllImports`, raw hash).
+                            current_graph
+                        } else if !traces_changed_graph_inputs
+                            && tiers_share_graph_config(run_cfg.tier, lower_tier)
+                        {
+                            // Reuse the initial `graph` already built for `run_cfg.tier` when
+                            // trace-derived graph inputs did not change (`OPT-8`).
+                            &graph
+                        } else if dynamic_ref.is_none() {
+                            cached_lower_tier_graphs_no_dyn
+                                .entry(lower_tier.as_str())
+                                .or_insert_with(|| {
+                                    let (lower_cfg, _) =
+                                        base_graph_cfg.clone().effective_for_tier(lower_tier);
+                                    DependencyGraph::build(&tree, None, lower_cfg)
+                                })
+                        } else {
+                            let (lower_cfg, _) =
+                                base_graph_cfg.clone().effective_for_tier(lower_tier);
+                            owned_graph = DependencyGraph::build(&tree, dynamic_ref, lower_cfg);
+                            &owned_graph
+                        };
 
                     let tier_cas_env_fp = compute_cas_env_fingerprint(
                         &tier_graph.env_fingerprint,
@@ -1180,9 +1327,6 @@ pub async fn execute_unified_run_with_env(
 
     // 5b. Seed ONLY verified pure-static empty-collection files from clean unexecuted cold workers
     //     into `collection_empty_cache` (with monotonic cross-tier dual-seeding).
-    let maxfail_aborted = run_cfg.maxfail.is_some_and(|m| {
-        m > 0 && (report.failed + report.errors + report.timed_out + report.crashed) >= m
-    });
     if let (Some(cas), Some(coll_env_fp), Some((_, client_rt_fp))) = (
         cas_opt.as_mut(),
         collection_env_fp_opt.as_deref(),
@@ -1191,6 +1335,7 @@ pub async fn execute_unified_run_with_env(
         && !run_cfg.collect_only
         && !run_cfg.last_failed
         && !maxfail_aborted
+        && !has_session_teardown_error
         && report.collection_errors.is_empty()
         && !report.dynamic_plugin_registered
         && !report.empty_collected_files.is_empty()
@@ -1317,11 +1462,20 @@ pub async fn execute_unified_run_with_env(
         } else {
             None
         };
-        let merged = merge_traces_for_export(export_base, &report.traces);
+        let merged = merge_traces_for_export(
+            export_base,
+            &report.traces,
+            &project_root,
+            &executed_full_files,
+        );
         let py_ver = probed_py_ver.unwrap_or_else(|| {
-            resolve_python_version_for_trace(&run_cfg.python_exe, runtime_fp_opt.as_ref())
+            resolve_python_version_for_trace(
+                &project_root,
+                &run_cfg.python_exe,
+                runtime_fp_opt.as_ref(),
+            )
         });
-        write_trace_file(trace_out, &merged, report.wall_ms as f64, &py_ver)?;
+        write_trace_file(trace_out, &merged, report.wall_ms as f64, &py_ver, false)?;
     }
 
     Ok(UnifiedRunOutcome {
@@ -1330,6 +1484,7 @@ pub async fn execute_unified_run_with_env(
         env_fingerprint: cas_env_fp_opt.unwrap_or(graph.env_fingerprint),
         cache_seeded,
         resource_budget,
+        cas_reads_bypassed,
     })
 }
 
@@ -2031,12 +2186,325 @@ fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, incoming: &[DynamicT
     false
 }
 
+fn tiers_share_graph_config(a: ConfidenceTier, b: ConfidenceTier) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (
+                ConfidenceTier::FullVerified,
+                ConfidenceTier::TransitiveImpacted
+            ) | (
+                ConfidenceTier::TransitiveImpacted,
+                ConfidenceTier::FullVerified
+            )
+        )
+}
+
+fn compute_file_collection_keys_parallel(
+    graph: &DependencyGraph,
+    selected_files: &BTreeSet<String>,
+    env_map: &BTreeMap<String, String>,
+    effective_tier: ConfidenceTier,
+) -> BTreeMap<String, FileCollectionKeyRecord> {
+    let files: Vec<&String> = selected_files.iter().collect();
+    if files.len() < 32 {
+        return files
+            .into_iter()
+            .map(|file| {
+                let rec = graph.compute_file_collection_key_for_path(file, env_map, effective_tier);
+                (file.clone(), rec)
+            })
+            .collect();
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(files.len());
+    let chunk_size = files.len().div_ceil(threads);
+    let mut out = BTreeMap::new();
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for chunk in files.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|file| {
+                        let rec = graph.compute_file_collection_key_for_path(
+                            file,
+                            env_map,
+                            effective_tier,
+                        );
+                        ((*file).clone(), rec)
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                for (k, v) in part {
+                    out.insert(k, v);
+                }
+            }
+        }
+    });
+    out
+}
+
+fn daemon_untraced_marker_path(layout: &CacheLayout) -> PathBuf {
+    layout.runtime_dir.join("daemon_untraced.marker")
+}
+
+async fn mark_daemon_untraced_if_running(
+    layout: &CacheLayout,
+    project_root: &Path,
+    run_cfg: &RunConfig,
+) {
+    if let Ok(DaemonResponse::Status {
+        pid, code_epoch, ..
+    }) = daemon_status(
+        project_root,
+        &run_cfg.python_exe,
+        run_cfg.role,
+        run_cfg.cache_dir.as_deref(),
+    )
+    .await
+    {
+        let marker = daemon_untraced_marker_path(layout);
+        let _ = fs::write(marker, format!("{pid}:{code_epoch}"));
+    }
+}
+
+async fn daemon_untraced_marker_matches(
+    layout: &CacheLayout,
+    project_root: &Path,
+    run_cfg: &RunConfig,
+) -> bool {
+    let marker = daemon_untraced_marker_path(layout);
+    let Ok(raw) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    let expected = raw.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    match daemon_status(
+        project_root,
+        &run_cfg.python_exe,
+        run_cfg.role,
+        run_cfg.cache_dir.as_deref(),
+    )
+    .await
+    {
+        Ok(DaemonResponse::Status {
+            pid, code_epoch, ..
+        }) => {
+            let current = format!("{pid}:{code_epoch}");
+            if current == expected {
+                true
+            } else {
+                let _ = fs::remove_file(&marker);
+                false
+            }
+        }
+        _ => true,
+    }
+}
+
+fn extra_args_have_maxfail(extra_pytest_args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < extra_pytest_args.len() {
+        let arg = &extra_pytest_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-x" || arg == "--exitfirst" || arg.starts_with("--maxfail=") {
+            return true;
+        }
+        if arg == "--maxfail" && extra_pytest_args.get(i + 1).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extra_args_have_deselect(extra_pytest_args: &[String]) -> bool {
+    extra_pytest_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--deselect" || a.starts_with("--deselect="))
+}
+
+fn is_pytest_usage_error_message(msg: &str) -> bool {
+    msg.contains("Wrong expression passed to '-m'")
+        || msg.contains("Wrong expression passed to '-k'")
+        || msg.contains("UsageError")
+        || msg.starts_with("ERROR: not found:")
+}
+
+/// Deduplicate collection errors and enforce pytest-compatible exit-code parity (`R2-40`):
+/// - Nonexistent explicit `file.py::nodeid` targets -> exit `4` (`ERROR: not found: ...`)
+/// - Invalid `-m`/`-k` expressions (`UsageError`) -> exit `4`
+/// - Collection errors (`SyntaxError`/`ImportError`/etc.) -> exit `2`
+fn normalize_report_exit_code_and_errors(
+    report: &mut RunReport,
+    resolved_targets: &ResolvedTargets,
+    run_cfg: &RunConfig,
+    tia_enabled: bool,
+) {
+    if report.collection_errors.len() > 1 {
+        let mut seen = BTreeSet::new();
+        report.collection_errors.retain(|err| {
+            let dedup_key = if is_pytest_usage_error_message(err) {
+                err.find("UsageError:")
+                    .or_else(|| err.find("wrong expression passed to"))
+                    .or_else(|| err.find("ERROR: not found:"))
+                    .map_or(err.as_str(), |idx| err[idx..].trim())
+            } else {
+                err.as_str()
+            };
+            seen.insert(dedup_key.to_owned())
+        });
+    }
+
+    let can_check_missing_explicit_nodeids = !tia_enabled
+        && !run_cfg.last_failed
+        && run_cfg.markers.is_none()
+        && run_cfg.keyword.is_none()
+        && !extra_args_have_deselect(&run_cfg.extra_pytest_args)
+        && report.collection_errors.is_empty()
+        && !resolved_targets.explicit_nodeids_by_file.is_empty();
+
+    if can_check_missing_explicit_nodeids {
+        let mut missing_selectors: Vec<String> = Vec::new();
+        for sels in resolved_targets.explicit_nodeids_by_file.values() {
+            for sel in sels {
+                let matched = if run_cfg.collect_only {
+                    report
+                        .collected_nodeids
+                        .iter()
+                        .any(|nid| nodeid_matches_selector(nid, sel))
+                } else {
+                    report
+                        .results
+                        .iter()
+                        .any(|r| nodeid_matches_selector(&r.nodeid, sel))
+                };
+                if !matched {
+                    missing_selectors.push(sel.clone());
+                }
+            }
+        }
+        for sel in missing_selectors {
+            report
+                .collection_errors
+                .push(format!("ERROR: not found: {sel}"));
+        }
+    }
+
+    if !report.collection_errors.is_empty() {
+        let is_usage_err = report
+            .collection_errors
+            .iter()
+            .any(|e| is_pytest_usage_error_message(e));
+        report.verdict = ExecVerdict::ConfigError;
+        report.exit_code = if is_usage_err { 4 } else { 2 };
+    }
+}
+
+fn collect_executed_full_files(
+    report: &RunReport,
+    resolved_targets: &ResolvedTargets,
+    run_cfg: &RunConfig,
+    exclude_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    cached_base_nodeids: Option<&BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let total_failures = report.failed + report.errors + report.timed_out + report.crashed;
+    let aborted = run_cfg
+        .maxfail
+        .is_some_and(|m| m > 0 && total_failures >= m)
+        || (total_failures > 0 && extra_args_have_maxfail(&run_cfg.extra_pytest_args))
+        || report.crashed > 0
+        || report.timed_out > 0;
+    if aborted
+        || run_cfg.collect_only
+        || run_cfg.last_failed
+        || run_cfg.markers.is_some()
+        || run_cfg.keyword.is_some()
+        || extra_args_have_deselect(&run_cfg.extra_pytest_args)
+        || !report.collection_errors.is_empty()
+    {
+        return BTreeSet::new();
+    }
+
+    let mut cached_files: BTreeSet<String> = BTreeSet::new();
+    if let Some(cached) = cached_base_nodeids {
+        for nid in cached {
+            if let Some(f) = nid.split("::").next() {
+                cached_files.insert(normalize_rel_path(f));
+            }
+        }
+    }
+
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for tr in &report.traces {
+        let f = normalize_rel_path(&tr.file_path);
+        if !f.is_empty() {
+            candidates.insert(f);
+        }
+    }
+    for r in &report.results {
+        if r.outcome == TestOutcome::Cached || r.nodeid.starts_with("<session teardown:") {
+            continue;
+        }
+        if let Some(f) = r.nodeid.split("::").next() {
+            candidates.insert(normalize_rel_path(f));
+        }
+    }
+    for ecf in &report.empty_collected_files {
+        candidates.insert(normalize_rel_path(&ecf.file_path));
+    }
+
+    candidates.retain(|file| {
+        let has_target_sel = resolved_targets
+            .explicit_nodeids_by_file
+            .get(file)
+            .is_some_and(|v| !v.is_empty());
+        let has_caller_sel = run_cfg
+            .explicit_nodeids_by_file
+            .as_ref()
+            .and_then(|m| m.get(file))
+            .is_some_and(|v| !v.is_empty());
+        let has_exclusions = exclude_by_file
+            .and_then(|m| m.get(file))
+            .is_some_and(|v| !v.is_empty());
+        !has_target_sel && !has_caller_sel && !has_exclusions && !cached_files.contains(file)
+    });
+    candidates
+}
+
 fn merge_traces_for_export(
     base: Option<&DynamicTraceIndex>,
     new_traces: &[DynamicTestTrace],
+    project_root: &Path,
+    executed_full_files: &BTreeSet<String>,
 ) -> Vec<DynamicTestTrace> {
-    let mut by_nodeid: BTreeMap<String, DynamicTestTrace> =
-        base.map(|idx| idx.by_nodeid.clone()).unwrap_or_default();
+    let mut by_nodeid: BTreeMap<String, DynamicTestTrace> = base
+        .map(|idx| {
+            idx.by_nodeid
+                .iter()
+                .filter(|(_, tr)| {
+                    let norm_file = normalize_rel_path(&tr.file_path);
+                    !norm_file.is_empty()
+                        && project_root.join(&norm_file).is_file()
+                        && !executed_full_files.contains(&norm_file)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     for tr in new_traces {
         let mut normalized = tr.clone();
         normalized.file_path = normalize_rel_path(&normalized.file_path);
@@ -2046,29 +2514,11 @@ fn merge_traces_for_export(
 }
 
 fn resolve_python_version_for_trace(
+    project_root: &Path,
     python_exe: &str,
     runtime_fp_opt: Option<&(InterpreterEnvFingerprint, String)>,
 ) -> String {
-    let probe_exe = runtime_fp_opt
-        .map(|(fp, _)| fp.resolved_python_exe.as_os_str())
-        .unwrap_or_else(|| std::ffi::OsStr::new(python_exe));
-    if let Ok(output) = std::process::Command::new(probe_exe)
-        .args([
-            "-c",
-            "import sys; print('.'.join(map(str, sys.version_info[:3])))",
-        ])
-        .output()
-        && output.status.success()
-    {
-        let ver = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !ver.is_empty() {
-            return ver;
-        }
-    }
-    runtime_fp_opt
-        .and_then(|(fp, _)| fp.python_version)
-        .map(|(maj, min)| format!("{maj}.{min}"))
-        .unwrap_or_else(|| "unknown".to_owned())
+    env_fp::resolve_python_version_fast(project_root, python_exe, runtime_fp_opt.map(|(fp, _)| fp))
 }
 
 fn write_trace_file(
@@ -2076,6 +2526,7 @@ fn write_trace_file(
     traces: &[DynamicTestTrace],
     total_wall_ms: f64,
     python_version: &str,
+    compact: bool,
 ) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -2089,8 +2540,13 @@ fn write_trace_file(
         total_wall_ms,
         tests: traces.to_vec(),
     };
+    let bytes = if compact {
+        serde_json::to_vec(&payload)?
+    } else {
+        serde_json::to_vec_pretty(&payload)?
+    };
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
+    fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
