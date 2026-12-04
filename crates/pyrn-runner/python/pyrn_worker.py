@@ -810,9 +810,10 @@ class _WorkerTracer:
         self._needs_restart: bool = False
         self.tool_id: int | None = None
         self.repo_tool_id: int | None = None
-        self._repo_code_rels: dict[Any, str] = {}
-        self._fired_repo_codes: set[Any] = set()
-        self._all_repo_codes: set[Any] = set()
+        # Track code objects strictly by `id(code)` (while holding strong refs) because
+        # structurally identical functions in different files have `code_a == code_b`!
+        self._repo_code_rels: dict[int, tuple[Any, str]] = {}
+        self._fired_repo_codes: dict[int, Any] = {}
         self.backend = "none"
         self._filename_cache: dict[str, str | None] = {}
         self._installed = False
@@ -973,7 +974,7 @@ class _WorkerTracer:
             mon = sys.monitoring
             if self.repo_tool_id is not None:
                 with contextlib.suppress(Exception):
-                    for code in self._all_repo_codes:
+                    for code, _ in self._repo_code_rels.values():
                         with contextlib.suppress(Exception):
                             mon.set_local_events(self.repo_tool_id, code, 0)
                     mon.set_events(self.repo_tool_id, 0)
@@ -988,7 +989,6 @@ class _WorkerTracer:
                 self.tool_id = None
         self._repo_code_rels.clear()
         self._fired_repo_codes.clear()
-        self._all_repo_codes.clear()
 
     def on_invalidate(self, changed_paths: list[str]) -> None:
         """Drop stale per-file import captures and reloaded repo code objects on daemon invalidation."""
@@ -1012,14 +1012,17 @@ class _WorkerTracer:
             self._import_assets_by_file.pop(rel, None)
             self._import_dirs_by_file.pop(rel, None)
             self._import_taints_by_file.pop(rel, None)
-        stale_codes = [c for c, rel in self._repo_code_rels.items() if rel in changed_rels]
-        if stale_codes:
+        stale_items = [
+            (cid, code)
+            for cid, (code, rel) in self._repo_code_rels.items()
+            if rel in changed_rels
+        ]
+        if stale_items:
             repo_tid = self.repo_tool_id
             mon = sys.monitoring if hasattr(sys, "monitoring") else None
-            for code in stale_codes:
-                self._repo_code_rels.pop(code, None)
-                self._fired_repo_codes.discard(code)
-                self._all_repo_codes.discard(code)
+            for cid, code in stale_items:
+                self._repo_code_rels.pop(cid, None)
+                self._fired_repo_codes.pop(cid, None)
                 if repo_tid is not None and mon is not None:
                     with contextlib.suppress(Exception):
                         mon.set_local_events(repo_tid, code, 0)
@@ -1038,11 +1041,11 @@ class _WorkerTracer:
         del instruction_offset
         rel = self._rel_cached(code.co_filename)
         if rel is not None:
-            self._repo_code_rels[code] = rel
-            self._all_repo_codes.add(code)
+            cid = id(code)
+            self._repo_code_rels[cid] = (code, rel)
             cap = self.active
             if cap is not None:
-                self._fired_repo_codes.add(code)
+                self._fired_repo_codes[cid] = code
                 self._record_repo_hit(cap, rel, code)
             else:
                 repo_tid = self.repo_tool_id
@@ -1060,12 +1063,15 @@ class _WorkerTracer:
         repo_tid = self.repo_tool_id
         if repo_tid is not None:
             sys.monitoring.set_local_events(repo_tid, code, 0)
-        self._fired_repo_codes.add(code)
-        rel = self._repo_code_rels.get(code)
-        if rel is None:
+        cid = id(code)
+        self._fired_repo_codes[cid] = code
+        entry = self._repo_code_rels.get(cid)
+        if entry is not None:
+            rel = entry[1]
+        else:
             rel = self._rel_cached(code.co_filename)
             if rel is not None:
-                self._repo_code_rels[code] = rel
+                self._repo_code_rels[cid] = (code, rel)
         if rel is not None:
             self._record_repo_hit(cap, rel, code)
         return None
@@ -1151,7 +1157,7 @@ class _WorkerTracer:
                 if self._fired_repo_codes:
                     py_start = mon.events.PY_START
                     repo_tid = self.repo_tool_id
-                    for code in self._fired_repo_codes:
+                    for code in self._fired_repo_codes.values():
                         mon.set_local_events(repo_tid, code, py_start)
                     self._fired_repo_codes.clear()
             else:

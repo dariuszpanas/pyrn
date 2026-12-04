@@ -477,9 +477,10 @@ class _PyrnTracer:
         self.session_start_ns = time.perf_counter_ns()
         self.tool_id: int | None = None
         self.repo_tool_id: int | None = None
-        self._repo_code_rels: dict[Any, str] = {}
-        self._fired_repo_codes: set[Any] = set()
-        self._all_repo_codes: set[Any] = set()
+        # Track code objects strictly by `id(code)` (while holding strong refs) because
+        # structurally identical functions in different files have `code_a == code_b`!
+        self._repo_code_rels: dict[int, tuple[Any, str]] = {}
+        self._fired_repo_codes: dict[int, Any] = {}
         self.backend = "none"
         self.restart_count = 0
         self._filename_cache: dict[str, str | None] = {}
@@ -552,7 +553,7 @@ class _PyrnTracer:
             mon = sys.monitoring
             if self.repo_tool_id is not None:
                 with contextlib.suppress(Exception):
-                    for code in self._all_repo_codes:
+                    for code, _ in self._repo_code_rels.values():
                         with contextlib.suppress(Exception):
                             mon.set_local_events(self.repo_tool_id, code, 0)
                     mon.set_events(self.repo_tool_id, 0)
@@ -567,7 +568,6 @@ class _PyrnTracer:
                 self.tool_id = None
         self._repo_code_rels.clear()
         self._fired_repo_codes.clear()
-        self._all_repo_codes.clear()
 
     def _record_repo_hit(self, cap: _ActiveTestCapture, rel: str, code: Any) -> None:
         cap.executed_py_files.add(rel)
@@ -583,11 +583,11 @@ class _PyrnTracer:
         del instruction_offset
         rel = self._rel_cached(code.co_filename)
         if rel is not None:
-            self._repo_code_rels[code] = rel
-            self._all_repo_codes.add(code)
+            cid = id(code)
+            self._repo_code_rels[cid] = (code, rel)
             cap = self.active
             if cap is not None:
-                self._fired_repo_codes.add(code)
+                self._fired_repo_codes[cid] = code
                 self._record_repo_hit(cap, rel, code)
             else:
                 repo_tid = self.repo_tool_id
@@ -605,12 +605,15 @@ class _PyrnTracer:
         repo_tid = self.repo_tool_id
         if repo_tid is not None:
             sys.monitoring.set_local_events(repo_tid, code, 0)
-        self._fired_repo_codes.add(code)
-        rel = self._repo_code_rels.get(code)
-        if rel is None:
+        cid = id(code)
+        self._fired_repo_codes[cid] = code
+        entry = self._repo_code_rels.get(cid)
+        if entry is not None:
+            rel = entry[1]
+        else:
             rel = self._rel_cached(code.co_filename)
             if rel is not None:
-                self._repo_code_rels[code] = rel
+                self._repo_code_rels[cid] = (code, rel)
         if rel is not None:
             self._record_repo_hit(cap, rel, code)
         return None
@@ -658,7 +661,7 @@ class _PyrnTracer:
                 if self._fired_repo_codes:
                     py_start = mon.events.PY_START
                     repo_tid = self.repo_tool_id
-                    for code in self._fired_repo_codes:
+                    for code in self._fired_repo_codes.values():
                         mon.set_local_events(repo_tid, code, py_start)
                     self._fired_repo_codes.clear()
                     self.restart_count += 1
