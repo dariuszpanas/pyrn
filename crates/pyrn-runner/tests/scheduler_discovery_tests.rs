@@ -2321,6 +2321,7 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     fs::create_dir_all(root.join("tests/inline_dyn")).unwrap();
     fs::create_dir_all(root.join("tests/inline_exec")).unwrap();
     fs::create_dir_all(root.join("tests/helper_delegation")).unwrap();
+    fs::create_dir_all(root.join("tests/usefixtures_ini")).unwrap();
 
     let sync_32: String = (0..32)
         .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
@@ -2362,6 +2363,14 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     )
     .unwrap();
 
+    // pytest_configure adding `usefixtures` via addinivalue_line MUST fail closed and pin!
+    fs::write(
+        root.join("tests/usefixtures_ini/conftest.py"),
+        "def pytest_configure(config):\n    config.addinivalue_line('usefixtures', 'shared')\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/usefixtures_ini/test_pinned.py"), &sync_32).unwrap();
+
     let cfg = PyrnConfig::default();
     let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
     let find = |rel: &str| {
@@ -2386,5 +2395,9 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     assert!(
         find("tests/helper_delegation/test_pinned.py").has_module_fixture,
         "pytest_configure calling an uninspected helper must fail closed and pin sharding"
+    );
+    assert!(
+        find("tests/usefixtures_ini/test_pinned.py").has_module_fixture,
+        "pytest_configure calling addinivalue_line('usefixtures', ...) must fail closed and pin sharding"
     );
 }

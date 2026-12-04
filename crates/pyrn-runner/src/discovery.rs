@@ -6413,13 +6413,50 @@ fn extract_def_first_param_name(code: &str) -> Option<String> {
     Some(ident)
 }
 
-fn is_provably_benign_pytest_configure_callee(callee: &str, cfg_param: &str) -> bool {
+fn is_provably_benign_addinivalue_line_args(after_open_paren: &str) -> bool {
+    let mut rest = after_open_paren.trim_start();
+    if let Some(after_kw) = rest.strip_prefix("name") {
+        let after_ws = after_kw.trim_start();
+        if let Some(after_eq) = after_ws.strip_prefix('=') {
+            rest = after_eq.trim_start();
+        }
+    }
+    let bytes = rest.as_bytes();
+    let Some(&q) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') else {
+        return false;
+    };
+    let mut i = 1usize;
+    let mut val = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            return false;
+        }
+        if b == q {
+            let tail = rest[i + 1..].trim_start();
+            return (tail.starts_with(',') || tail.starts_with(')'))
+                && matches!(val.as_str(), "markers" | "filterwarnings");
+        }
+        val.push(b as char);
+        i += 1;
+    }
+    false
+}
+
+fn is_provably_benign_pytest_configure_callee(
+    callee: &str,
+    cfg_param: &str,
+    after_open_paren: &str,
+) -> bool {
     if !cfg_param.is_empty()
         && let Some(method) = callee.strip_prefix(&format!("{cfg_param}."))
-        && matches!(
+    {
+        if method == "addinivalue_line" {
+            return is_provably_benign_addinivalue_line_args(after_open_paren);
+        }
+        if matches!(
             method,
-            "addinivalue_line"
-                | "getini"
+            "getini"
                 | "getoption"
                 | "pluginmanager.has_plugin"
                 | "pluginmanager.hasplugin"
@@ -6428,9 +6465,9 @@ fn is_provably_benign_pytest_configure_callee(callee: &str, cfg_param: &str) -> 
                 | "pluginmanager.is_blocked"
                 | "pluginmanager.get_plugins"
                 | "pluginmanager.list_name_plugin"
-        )
-    {
-        return true;
+        ) {
+            return true;
+        }
     }
     if matches!(
         callee,
@@ -6576,7 +6613,12 @@ fn contains_unverified_call_in_pytest_configure(code: &str, cfg_param: &str) -> 
                             | "await"
                             | "lambda"
                     );
-                    if !is_keyword && !is_provably_benign_pytest_configure_callee(callee, cfg_param)
+                    if !is_keyword
+                        && !is_provably_benign_pytest_configure_callee(
+                            callee,
+                            cfg_param,
+                            &code[i + 1..],
+                        )
                     {
                         return true;
                     }
