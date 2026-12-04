@@ -1632,3 +1632,226 @@ fn pr89_repeated_imports_preserve_fixture_summaries_and_reassigned_collector_con
         );
     }
 }
+
+#[tokio::test]
+async fn pr89_imported_autouse_and_renamed_fixture_bindings_guard_sharding() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    // 1. Direct import of module-scoped `autouse=True` fixture into a 64-test file with ZERO test
+    //    arguments (`def test_i(): ...`) must block sharding (both unit and real E2E), while an
+    //    unrelated 64-test file importing a plain non-fixture helper still shards cold.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/shared_fixtures.py"),
+            concat!(
+                "import pytest\n\n",
+                "STATE = {'calls': 0}\n\n",
+                "def helper_fn(x):\n",
+                "    return x + 1\n\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def auto_lease():\n",
+                "    STATE['calls'] = 0\n",
+                "    yield STATE\n",
+                "    assert STATE['calls'] == 64, f\"expected 64 calls, got {STATE['calls']}\"\n\n",
+                "@pytest.fixture(scope='class', autouse=True)\n",
+                "def auto_cls():\n",
+                "    return 1\n",
+            ),
+        )
+        .unwrap();
+
+        let mut auto_mod_file = String::from("from shared_fixtures import STATE, auto_lease\n\n");
+        let mut auto_cls_file =
+            String::from("from shared_fixtures import auto_cls\n\nclass TestA:\n");
+        let mut plain_helper_file = String::from("from shared_fixtures import helper_fn\n\n");
+        for i in 0..64 {
+            auto_mod_file.push_str(&format!(
+                "def test_auto_{i:02}():\n    STATE['calls'] += 1\n"
+            ));
+            auto_cls_file.push_str(&format!(
+                "    def test_cls_{i:02}(self):\n        assert True\n"
+            ));
+            plain_helper_file.push_str(&format!(
+                "def test_plain_{i:02}():\n    assert helper_fn({i}) == {}\n",
+                i + 1
+            ));
+        }
+        fs::write(root.join("tests/test_auto_mod.py"), auto_mod_file).unwrap();
+        fs::write(root.join("tests/test_auto_cls.py"), auto_cls_file).unwrap();
+        fs::write(root.join("tests/test_plain_helper.py"), plain_helper_file).unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        let f_mod = find("tests/test_auto_mod.py");
+        assert!(
+            f_mod.has_module_fixture,
+            "directly imported module-scoped autouse fixture must set has_module_fixture even with 0 test args"
+        );
+        assert_eq!(
+            recommend_worker_count(std::slice::from_ref(&f_mod), &TimingHistory::default(), 16),
+            1
+        );
+        let (_q, u_mod, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_mod),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(u_mod, 1);
+
+        let f_cls = find("tests/test_auto_cls.py");
+        assert!(
+            has_stateful_class(&f_cls.abs_path),
+            "directly imported class-scoped autouse fixture must set has_stateful_class"
+        );
+        let (_q, u_cls, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_cls),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(u_cls, 1);
+
+        let f_plain = find("tests/test_plain_helper.py");
+        assert!(!f_plain.has_module_fixture && !has_stateful_class(&f_plain.abs_path));
+        let (_q, u_plain, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_plain),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            u_plain >= 8,
+            "file importing plain non-fixture helper must still shard cold, got {u_plain}"
+        );
+
+        // End-to-end single-file cold run with 4 workers must keep `test_auto_mod.py` unsharded.
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec!["tests/test_auto_mod.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg).await.expect("autouse cold");
+        assert_eq!(r_cold.exit_code, 0, "autouse cold failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 64);
+    }
+
+    // 2. `@pytest.fixture(scope='module', name='lease') def _lease(): ...` imported via Python
+    //    binding name `_lease` in `conftest.py` (and directly in a test file, and with `as` alias),
+    //    plus an ordinary fixture without explicit `name=` aliased via `as`.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/via_conftest")).unwrap();
+        fs::create_dir_all(root.join("tests/direct")).unwrap();
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\npythonpath = [\"tests\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/shared_renamed.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module', name='lease')\n",
+                "def _lease():\n",
+                "    state = {'calls': 0}\n",
+                "    yield state\n",
+                "    assert state['calls'] == 64, f\"expected 64 calls, got {state['calls']}\"\n\n",
+                "@pytest.fixture(scope='module')\n",
+                "def raw_lease():\n",
+                "    return {'ok': True}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/via_conftest/conftest.py"),
+            concat!(
+                "from shared_renamed import _lease\n",
+                "from shared_renamed import raw_lease as custom_lease\n",
+            ),
+        )
+        .unwrap();
+
+        let lease_body: String = (0..64)
+            .map(|i| format!("def test_step_{i:02}(lease):\n    lease['calls'] += 1\n"))
+            .collect();
+        let custom_body: String = (0..64)
+            .map(|i| format!("def test_c_{i:02}(custom_lease):\n    assert custom_lease['ok']\n"))
+            .collect();
+        let direct_body =
+            format!("from shared_renamed import _lease as _imported_sym\n\n{lease_body}");
+
+        fs::write(root.join("tests/via_conftest/test_renamed.py"), &lease_body).unwrap();
+        fs::write(
+            root.join("tests/via_conftest/test_aliased.py"),
+            &custom_body,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/direct/test_direct_renamed.py"),
+            &direct_body,
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        for rel in [
+            "tests/via_conftest/test_renamed.py",
+            "tests/via_conftest/test_aliased.py",
+            "tests/direct/test_direct_renamed.py",
+        ] {
+            let f = find(rel);
+            assert!(
+                f.has_module_fixture,
+                "{rel} must detect module-scoped fixture through binding name / alias"
+            );
+            let (_q, units, _) = AffinityWorkQueue::build(
+                std::slice::from_ref(&f),
+                &TimingHistory::default(),
+                16,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(units, 1, "{rel} must stay unsharded");
+        }
+
+        // End-to-end 64-test cold run via `conftest.py` importing `_lease` (name='lease').
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py,
+            targets: vec!["tests/via_conftest/test_renamed.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("renamed fixture cold");
+        assert_eq!(
+            r_cold.exit_code, 0,
+            "renamed fixture cold failed: {r_cold:?}"
+        );
+        assert_eq!(r_cold.passed, 64);
+    }
+}
