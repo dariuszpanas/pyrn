@@ -5992,3 +5992,263 @@ async fn pr93_cold_run_env_overrides_path_resolves_venv_pytest11_e2e() {
         "file must stay unsharded on 1 worker when env_overrides PATH venv exposes autouse module fixture, got {distinct_workers:?}"
     );
 }
+
+#[tokio::test]
+async fn pr94_module_attr_rebindings_factories_and_dynamic_plugins_e2e() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let helper_site = tempfile::tempdir().expect("helper_site");
+    let root = dir.path();
+
+    let cf_attr_log = root.join("cf_attr.log");
+    let file_attr_log = root.join("file_attr.log");
+    let factory_log = root.join("factory.log");
+    let globals_log = root.join("globals.log");
+    let importlib_log = root.join("importlib.log");
+    let pm_log = root.join("pm.log");
+
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\\', "\\\\");
+
+    // In-PYTHONPATH helper modules for module-attribute rebinding, dynamic import, and benign constants.
+    fs::write(
+        helper_site.path().join("cf_fixture_helpers.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{}'\n\n\
+             @pytest.fixture(scope='module', autouse=True)\n\
+             def guard():\n\
+             \x20   fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20   os.write(fd, b'once\\n')\n\
+             \x20   os.close(fd)\n\
+             \x20   yield\n",
+            esc(&cf_attr_log)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        helper_site.path().join("file_fixture_helpers.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{}'\n\n\
+             @pytest.fixture(scope='module', autouse=True)\n\
+             def guard():\n\
+             \x20   fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20   os.write(fd, b'once\\n')\n\
+             \x20   os.close(fd)\n\
+             \x20   yield\n",
+            esc(&file_attr_log)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        helper_site.path().join("dyn_import_guard.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{}'\n\n\
+             @pytest.fixture(scope='module', autouse=True)\n\
+             def guard():\n\
+             \x20   fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20   os.write(fd, b'once\\n')\n\
+             \x20   os.close(fd)\n\
+             \x20   yield\n",
+            esc(&importlib_log)
+        ),
+    )
+    .unwrap();
+    fs::write(helper_site.path().join("benign_helpers.py"), "CONST = 99\n").unwrap();
+
+    let paramless_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+
+    // 1. `conftest.py`: `import cf_fixture_helpers; guard = cf_fixture_helpers.guard`.
+    fs::create_dir_all(root.join("tests/cf_attr")).unwrap();
+    fs::write(
+        root.join("tests/cf_attr/conftest.py"),
+        "import cf_fixture_helpers\nguard = cf_fixture_helpers.guard\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/cf_attr/test_suite.py"), &paramless_32).unwrap();
+
+    // 2. Test file: `import file_fixture_helpers; guard = file_fixture_helpers.guard`.
+    fs::create_dir_all(root.join("tests/file_attr")).unwrap();
+    fs::write(
+        root.join("tests/file_attr/test_suite.py"),
+        format!(
+            "import file_fixture_helpers\nguard = file_fixture_helpers.guard\n\n{paramless_32}"
+        ),
+    )
+    .unwrap();
+
+    // 3. `conftest.py`: local factory `guard = make_fixture()`.
+    fs::create_dir_all(root.join("tests/cf_factory")).unwrap();
+    fs::write(
+        root.join("tests/cf_factory/conftest.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{}'\n\n\
+             def make_fixture():\n\
+             \x20   def _impl():\n\
+             \x20       fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20       os.write(fd, b'once\\n')\n\
+             \x20       os.close(fd)\n\
+             \x20       yield\n\
+             \x20   return pytest.fixture(scope='module', autouse=True)(_impl)\n\n\
+             guard = make_fixture()\n",
+            esc(&factory_log)
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("tests/cf_factory/test_suite.py"), &paramless_32).unwrap();
+
+    // 4. `conftest.py`: `globals()["guard"] = ...`.
+    fs::create_dir_all(root.join("tests/cf_globals")).unwrap();
+    fs::write(
+        root.join("tests/cf_globals/conftest.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{}'\n\n\
+             def _impl():\n\
+             \x20   fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20   os.write(fd, b'once\\n')\n\
+             \x20   os.close(fd)\n\
+             \x20   yield\n\n\
+             globals()['guard'] = pytest.fixture(scope='module', autouse=True)(_impl)\n",
+            esc(&globals_log)
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("tests/cf_globals/test_suite.py"), &paramless_32).unwrap();
+
+    // 5. `conftest.py`: `importlib.import_module("dyn_import_guard")`.
+    fs::create_dir_all(root.join("tests/cf_importlib")).unwrap();
+    fs::write(
+        root.join("tests/cf_importlib/conftest.py"),
+        "import importlib\n_m = importlib.import_module('dyn_import_guard')\nguard = _m.guard\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/cf_importlib/test_suite.py"), &paramless_32).unwrap();
+
+    // 6. `conftest.py`: `config.pluginmanager.register(...)` inside `pytest_configure`.
+    fs::create_dir_all(root.join("tests/cf_pm")).unwrap();
+    fs::write(
+        root.join("tests/cf_pm/conftest.py"),
+        format!(
+            "import os, pytest\n\
+             _LOG = '{}'\n\n\
+             class _DynPlugin:\n\
+             \x20   @pytest.fixture(scope='module', autouse=True)\n\
+             \x20   def _pm_guard(self):\n\
+             \x20       fd = os.open(_LOG, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+             \x20       os.write(fd, b'once\\n')\n\
+             \x20       os.close(fd)\n\
+             \x20       yield\n\n\
+             def pytest_configure(config):\n\
+             \x20   config.pluginmanager.register(_DynPlugin(), name='dyn_pm_guard')\n",
+            esc(&pm_log)
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("tests/cf_pm/test_suite.py"), &paramless_32).unwrap();
+
+    // 7. Benign stdlib + benign_helpers constant -> stays cold-shardable (>= 4 units)!
+    fs::create_dir_all(root.join("tests/cf_benign")).unwrap();
+    fs::write(
+        root.join("tests/cf_benign/conftest.py"),
+        "import pathlib\nimport benign_helpers\nROOT = pathlib.Path('.')\nVALUE = benign_helpers.CONST\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/cf_benign/test_suite.py"),
+        format!(
+            "import pathlib\nimport benign_helpers\nROOT = pathlib.Path('.')\nVALUE = benign_helpers.CONST\n\n{paramless_32}"
+        ),
+    )
+    .unwrap();
+
+    // Verify benign suite stays cold-shardable (>= 4 units) with helper_site on pythonpath.
+    fs::write(
+        root.join("pyproject.toml"),
+        format!(
+            "[tool.pytest.ini_options]\npythonpath = ['{}']\n",
+            esc(helper_site.path())
+        ),
+    )
+    .unwrap();
+    let benign_files = discover_test_files(
+        root,
+        &["tests/cf_benign/test_suite.py".to_owned()],
+        None,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(benign_files.len(), 1);
+    assert!(
+        !benign_files[0].has_module_fixture,
+        "benign pathlib + benign_helpers.CONST must not pin sharding"
+    );
+    let (_q, benign_units, _) = AffinityWorkQueue::build(
+        &benign_files,
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        benign_units >= 4,
+        "benign suite must cold-shard (>= 4 units), got {benign_units}"
+    );
+
+    let pp_val = match std::env::var("PYTHONPATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            format!("{}{sep}{existing}", helper_site.path().to_string_lossy())
+        }
+        _ => helper_site.path().to_string_lossy().into_owned(),
+    };
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("PYTHONPATH".to_owned(), pp_val);
+
+    for (target, expected_log) in [
+        ("tests/cf_attr/test_suite.py", Some(&cf_attr_log)),
+        ("tests/file_attr/test_suite.py", Some(&file_attr_log)),
+        ("tests/cf_factory/test_suite.py", Some(&factory_log)),
+        ("tests/cf_globals/test_suite.py", Some(&globals_log)),
+        ("tests/cf_importlib/test_suite.py", Some(&importlib_log)),
+        ("tests/cf_pm/test_suite.py", Some(&pm_log)),
+        ("tests/cf_benign/test_suite.py", None),
+    ] {
+        let r = execute_cold_run(&RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            env_overrides: env.clone(),
+            test_timeout_secs: 30,
+            ..RunConfig::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("cold run failed for {target}: {e}"));
+        assert_eq!(r.exit_code, 0, "{target} failed: {r:?}");
+        assert_eq!(r.passed, 32, "{target} expected 32 passed");
+        if let Some(log) = expected_log {
+            assert!(
+                log.is_file(),
+                "{target} expected single-setup lockfile to exist"
+            );
+            let distinct_workers: std::collections::BTreeSet<&str> =
+                r.results.iter().map(|rec| rec.worker_id.as_str()).collect();
+            assert_eq!(
+                distinct_workers.len(),
+                1,
+                "{target} must execute all 32 tests on 1 unsharded worker, got {distinct_workers:?}"
+            );
+        }
+    }
+}
