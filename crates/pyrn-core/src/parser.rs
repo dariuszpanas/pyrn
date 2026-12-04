@@ -3238,15 +3238,18 @@ impl ExtractCtx<'_> {
                 {
                     self.uses_django_settings = true;
                 }
-                // Never treat `list.reverse()` (or arbitrary `obj.reverse()`) as Django URL resolution!
-                if callee == "django.urls.reverse"
-                    || callee == "django.urls.reverse_lazy"
-                    || (self.imports_django
-                        && matches!(
-                            callee,
-                            "reverse" | "reverse_lazy" | "urls.reverse" | "urls.reverse_lazy"
-                        ))
-                {
+                // Never treat `list.reverse()` (or arbitrary `obj.reverse()`) as Django URL resolution,
+                // while preserving bare `reverse(...)` / `reverse_lazy(...)` (including re-exported
+                // helpers; gated on project-level `is_django_project` in `graph.rs`).
+                if matches!(
+                    callee,
+                    "reverse"
+                        | "reverse_lazy"
+                        | "django.urls.reverse"
+                        | "django.urls.reverse_lazy"
+                        | "urls.reverse"
+                        | "urls.reverse_lazy"
+                ) {
                     self.uses_django_client_or_url = true;
                 }
 
