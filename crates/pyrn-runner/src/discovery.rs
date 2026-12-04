@@ -1650,7 +1650,7 @@ fn resolve_effective_discovery_config_with_env(
     env_plugins: Option<&str>,
 ) -> EffectiveDiscoveryConfig {
     let mut cfg = base.clone();
-    let mut explicit_testpaths = base.testpaths != vec!["tests".to_owned()];
+    let mut explicit_testpaths = base.testpaths != PyrnConfig::default().testpaths;
     let mut config_addopts_tokens = Vec::new();
     let mut extra_pythonpath = Vec::new();
     let mut extra_opts = ExtraPytestDiscoveryOpts::default();
@@ -1876,24 +1876,15 @@ pub(crate) fn resolve_effective_discovery_for_root(
 }
 
 pub(crate) fn resolve_effective_discovery_targets(
-    root_canon: &Path,
+    _root_canon: &Path,
     resolved: &ResolvedTargets,
     effective: &EffectiveDiscoveryConfig,
 ) -> Vec<String> {
     let cfg = &effective.config;
     if resolved.is_empty() {
-        if cfg.testpaths.is_empty() {
-            vec![".".to_owned()]
-        } else if effective.doctest_modules && !effective.explicit_testpaths {
-            // `--doctest-modules` without explicit `testpaths` searches the whole repo root so
-            // source packages (e.g. `src/`) are discovered alongside `tests/`.
-            vec![".".to_owned()]
-        } else if !effective.explicit_testpaths
-            && cfg.testpaths.len() == 1
-            && cfg.testpaths[0] == "tests"
-            && !root_canon.join("tests").exists()
-        {
-            // Default `["tests"]` falls back to repo root `.` when no `tests/` directory exists.
+        if cfg.testpaths.is_empty() || !effective.explicit_testpaths {
+            // pytest's implicit collection root includes root, sibling and nested
+            // tests regardless of whether a conventional tests/ directory exists.
             vec![".".to_owned()]
         } else {
             cfg.testpaths.clone()

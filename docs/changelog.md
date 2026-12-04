@@ -35,6 +35,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   inherited startup defaults, explicit overrides, and `-m ""` clearing. Reject changed
   response contracts and disable CAS for older daemons without selection evidence.
   Bump the CAS environment identity to v3 to invalidate partial-family entries (#111).
+- Match pytest default discovery from the repository root even when `tests/` exists,
+  retaining root-level and nested test suites in execution, TIA, and cache selection.
+  Explicit `testpaths` and command targets continue to limit collection (#112).
 
 ## [0.4.0] - 2026-12-04
 

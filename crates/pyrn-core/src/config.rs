@@ -39,7 +39,7 @@ pub enum UnknownPathPolicy {
 /// `pyproject.toml` (`[tool.pyrn]`, `[tool.hatch.build.targets.wheel]`), and `.pyrn.toml` / `pyrn.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PyrnConfig {
-    /// Test root directories (default: `["tests"]` if present, else repo root).
+    /// Test root directories (default: repository root `["."]`, matching pytest).
     pub testpaths: Vec<String>,
     /// Glob patterns matching test filenames (default: `["test_*.py", "*_test.py"]`).
     pub python_files: Vec<String>,
@@ -104,7 +104,7 @@ pub struct PyrnConfig {
 impl Default for PyrnConfig {
     fn default() -> Self {
         Self {
-            testpaths: vec!["tests".to_string()],
+            testpaths: vec![".".to_string()],
             python_files: vec!["test_*.py".to_string(), "*_test.py".to_string()],
             python_classes: vec!["Test*".to_string()],
             python_functions: vec!["test_*".to_string()],
@@ -234,9 +234,7 @@ impl PyrnConfig {
     /// `[tool.poetry]` / `[tool.pyrn]` and `.pyrn.toml` / `pyrn.toml` overrides.
     #[must_use]
     pub fn from_tree(tree: &dyn TreeSource) -> Self {
-        let has_tests_dir =
-            tree.paths().is_empty() || tree.paths().iter().any(|p| p.starts_with("tests/"));
-        Self::load_with_reader(has_tests_dir, |rel| {
+        Self::load_with_reader(|rel| {
             tree.get(rel)
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .map(ToOwned::to_owned)
@@ -247,10 +245,7 @@ impl PyrnConfig {
     #[cfg(feature = "fs")]
     #[must_use]
     pub fn load_from_dir(root: &std::path::Path) -> Self {
-        let has_tests_dir = root.join("tests").is_dir();
-        Self::load_with_reader(has_tests_dir, |rel| {
-            std::fs::read_to_string(root.join(rel)).ok()
-        })
+        Self::load_with_reader(|rel| std::fs::read_to_string(root.join(rel)).ok())
     }
 
     /// Strict variant of [`Self::from_tree`] that fails loudly when `.pyrn.toml`, `pyrn.toml`,
@@ -337,7 +332,7 @@ impl PyrnConfig {
         None
     }
 
-    fn load_with_reader<F>(has_tests_dir: bool, mut read: F) -> Self
+    fn load_with_reader<F>(mut read: F) -> Self
     where
         F: FnMut(&str) -> Option<String>,
     {
@@ -411,10 +406,10 @@ impl PyrnConfig {
             }
         }
 
-        // 4. Match pytest's default discovery: when `testpaths` was not explicitly configured and
-        //    no top-level `tests/` directory exists, search from repo root `"."` (discovering
-        //    nested `pkg/tests/`, `test/`, and root-level test files).
-        if !explicit_testpaths && !has_tests_dir {
+        // 4. With no explicit testpaths, pytest searches the invocation root even
+        //    when a tests/ directory also exists. Never infer a collection boundary
+        //    from the presence of that conventional directory name.
+        if !explicit_testpaths {
             cfg.testpaths = vec![".".to_string()];
         }
 

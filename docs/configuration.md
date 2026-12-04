@@ -6,7 +6,7 @@
 
 Settings merge from lowest to highest precedence:
 
-1. **Built-in defaults** (`PyrnConfig::default()`, with `testpaths` falling back from `["tests"]` to `["."]` when no top-level `tests/` directory exists and `testpaths` is not explicitly configured).
+1. **Built-in defaults** (`PyrnConfig::default()`, with `testpaths = ["."]` unless explicitly configured, including when a top-level `tests/` directory exists).
 2. **Active pytest configuration file** — `pyrn` selects the first matching file in pytest's official precedence order and loads `testpaths`, `python_files`, `python_classes`, `python_functions`, `norecursedirs`, and `pythonpath` (and passes it as `-c` to workers when `-c` is omitted on the CLI, reading discovery `addopts` such as `--doctest-modules` strictly from the active source):
    1. `pytest.toml` (`[pytest]`, pytest 9 native TOML)
    2. `.pytest.toml` (`[pytest]`, pytest 9 native TOML)
@@ -33,7 +33,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 
 | Field | TOML section(s) | Type | Default | Semantics |
 | --- | --- | --- | --- | --- |
-| `testpaths` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["tests"]` if `tests/` exists, else `["."]` | Root directories walked for test discovery and zero-static test registration. Passing `-o testpaths=` clears configured paths and searches from `"."` (matching `pytest`). |
+| `testpaths` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["."]` | Root directories walked for test discovery and zero-static test registration. Passing `-o testpaths=` clears configured paths and searches from `"."` (matching `pytest`). |
 | `python_files` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*.py", "*_test.py"]` | Wildcard (`*`, `?`) patterns matched against test basenames. |
 | `python_classes` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["Test*"]` | Wildcard (`*`, `?`) patterns matched against Python test class names. |
 | `python_functions` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
