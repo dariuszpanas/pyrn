@@ -1359,3 +1359,104 @@ def test_02_slow():
         "expected test_01_fast NDJSON event to stream incrementally before test_02_slow finished (delta={delta:?})"
     );
 }
+
+#[test]
+fn r2_40_config_addopts_filter_on_explicit_nodeid_exits_5_without_not_found() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\naddopts = -k other\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_ok.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    // 1. Existing explicit nodeid deselected by `pytest.ini` `addopts = -k other` with
+    //    `--fail-on-empty` must return exit code 5 (no tests ran) with ZERO `ERROR: not found`.
+    let rep_path = repo.path().join("out/rep_addopts.json");
+    let r1 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--fail-on-empty",
+            "-w",
+            "1",
+            "--json-out",
+            rep_path.to_str().unwrap(),
+            "--json",
+            "tests/test_ok.py::test_ok",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r1.status.code(),
+        Some(5),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let rep1: serde_json::Value = serde_json::from_slice(&fs::read(&rep_path).unwrap()).unwrap();
+    assert!(
+        rep1["collection_errors"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "deselected explicit nodeid must not emit ERROR: not found: {rep1}"
+    );
+
+    // 2. Also verify `pyproject.toml` `addopts = ["-m", "slow"]` with `--fail-on-empty`
+    //    exits 5 without misclassifying as exit 4 (`ERROR: not found`).
+    fs::remove_file(repo.path().join("pytest.ini")).unwrap();
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = [\"-m\", \"slow\"]\n",
+    )
+    .unwrap();
+    let rep2_path = repo.path().join("out/rep_marker.json");
+    let r2 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--fail-on-empty",
+            "-w",
+            "1",
+            "--json-out",
+            rep2_path.to_str().unwrap(),
+            "--json",
+            "tests/test_ok.py::test_ok",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r2.status.code(),
+        Some(5),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let rep2: serde_json::Value = serde_json::from_slice(&fs::read(&rep2_path).unwrap()).unwrap();
+    assert!(
+        rep2["collection_errors"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "marker-filtered explicit nodeid must not emit ERROR: not found: {rep2}"
+    );
+}
