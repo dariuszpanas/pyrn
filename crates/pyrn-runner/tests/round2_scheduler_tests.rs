@@ -4,12 +4,16 @@
 //! large-suite batching.
 
 use pyrn_core::config::PyrnConfig;
-use pyrn_runner::discovery::{
-    DiscoveredFile, DiscoveryOptions, diff_changed_test_files, discover_test_files,
-    discover_test_files_with_options, effective_worker_pytest_args, has_stateful_class,
-    has_strict_module_hook, resolve_targets, scan_repo_fingerprint,
+use pyrn_runner::daemon::{
+    DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon, serve_daemon,
 };
-use pyrn_runner::protocol::{ResourceLane, TestOutcome, TestRecord};
+use pyrn_runner::discovery::{
+    DiscoveredFile, DiscoveryOptions, collect_configured_report_output_paths,
+    diff_changed_test_files, discover_test_files, discover_test_files_with_options,
+    effective_worker_pytest_args, has_stateful_class, has_strict_module_hook, resolve_targets,
+    scan_repo_fingerprint, scan_repo_fingerprint_excluding,
+};
+use pyrn_runner::protocol::{DaemonResponse, ResourceLane, SlotRole, TestOutcome, TestRecord};
 use pyrn_runner::resources::{
     DEFAULT_WORKER_MEM_MB, HostConstraints, WorkloadEstimate, WorkloadProfile,
     resolve_worker_budget_for_workload,
@@ -1483,13 +1487,20 @@ async fn pr89_imported_and_pytest_plugins_fixture_scopes_guard_cold_sharding() {
             .collect();
         fs::write(root.join("tests/plug/test_uses_plug.py"), plug_tests).unwrap();
 
-        // Unresolvable external plugin + unresolvable import in `tests/ext/conftest.py`.
+        // Unresolvable named external import in `tests/ext/conftest.py` pins tests requesting the
+        // unresolved name while keeping builtin/local-only tests cold-shardable.
         fs::write(
             root.join("tests/ext/conftest.py"),
-            concat!(
-                "from external_opaque_pkg import ext_lease\n",
-                "pytest_plugins = ['external_opaque_plugin']\n",
-            ),
+            "from external_opaque_pkg import ext_lease\n",
+        )
+        .unwrap();
+        // Unresolvable external `pytest_plugins` in `tests/ext_plug/conftest.py` fails closed on
+        // ALL tests under it (including parameterless tests) because external plugins can register
+        // `autouse=True` module-scoped fixtures.
+        fs::create_dir_all(root.join("tests/ext_plug")).unwrap();
+        fs::write(
+            root.join("tests/ext_plug/conftest.py"),
+            "pytest_plugins = ['external_opaque_plugin']\n",
         )
         .unwrap();
         let ext_mystery: String = (0..40)
@@ -1497,6 +1508,9 @@ async fn pr89_imported_and_pytest_plugins_fixture_scopes_guard_cold_sharding() {
             .collect();
         let ext_plugin_mystery: String = (0..40)
             .map(|i| format!("def test_m_{i:02}(unknown_plug_fx):\n    assert unknown_plug_fx\n"))
+            .collect();
+        let ext_plugin_parameterless: String = (0..40)
+            .map(|i| format!("def test_p0_{i:02}():\n    assert True\n"))
             .collect();
         let ext_builtins = concat!(
             "import pytest\n\n",
@@ -1508,19 +1522,28 @@ async fn pr89_imported_and_pytest_plugins_fixture_scopes_guard_cold_sharding() {
             "    assert idx >= 0 and tmp_path and monkeypatch and capsys and local_fn_fx\n",
         );
         fs::write(root.join("tests/ext/test_ext_lease.py"), ext_mystery).unwrap();
+        fs::write(root.join("tests/ext/test_builtin_only.py"), ext_builtins).unwrap();
         fs::write(
-            root.join("tests/ext/test_plug_mystery.py"),
+            root.join("tests/ext_plug/test_plug_mystery.py"),
             ext_plugin_mystery,
         )
         .unwrap();
-        fs::write(root.join("tests/ext/test_builtin_only.py"), ext_builtins).unwrap();
+        fs::write(
+            root.join("tests/ext_plug/test_plug_parameterless.py"),
+            ext_plugin_parameterless,
+        )
+        .unwrap();
 
         let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
         let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
 
         assert!(find("tests/plug/test_uses_plug.py").has_module_fixture);
         assert!(find("tests/ext/test_ext_lease.py").has_module_fixture);
-        assert!(find("tests/ext/test_plug_mystery.py").has_module_fixture);
+        assert!(find("tests/ext_plug/test_plug_mystery.py").has_module_fixture);
+        assert!(
+            find("tests/ext_plug/test_plug_parameterless.py").has_module_fixture,
+            "unresolved pytest_plugins must fail closed on parameterless tests too"
+        );
         assert!(
             !find("tests/ext/test_builtin_only.py").has_module_fixture,
             "builtin pytest fixtures + parametrize args + local function fixture must stay shardable"
@@ -4015,5 +4038,474 @@ async fn pr92_cli_addopts_plugins_and_unresolved_pytest11_fixtures_guard_cold_sh
         let (_q, u_p11, _) =
             AffinityWorkQueue::build(&p11_files, &TimingHistory::default(), 16, true, None, None);
         assert_eq!(u_p11, 1);
+    }
+}
+
+#[tokio::test]
+async fn pr92_unresolved_pytest_plugins_and_wildcard_imports_pin_parameterless_tests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let ext_site = tempfile::tempdir().expect("ext_site tempdir");
+    let sentinel = tempfile::tempdir().expect("sentinel tempdir");
+    let cache = tempfile::tempdir().expect("cache tempdir");
+
+    // External plugin outside the repo (invisible to static in-repo discovery, loaded at runtime
+    // via `PYTHONPATH`) registering an `autouse=True, scope='module'` fixture that asserts only ONE
+    // worker sets up the module across all 32 parameterless tests.
+    let setup_log = sentinel.path().join("setup_pids.log");
+    let setup_log_py = setup_log.to_string_lossy().replace('\\', "/");
+    fs::write(
+        ext_site.path().join("ext_autouse_plug.py"),
+        format!(
+            concat!(
+                "import os, pathlib, pytest\n",
+                "LOG = pathlib.Path({log:?})\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def _ext_module_lease():\n",
+                "    with LOG.open('a', encoding='utf-8') as f:\n",
+                "        f.write(f'{{os.getpid()}}\\n')\n",
+                "    lines = [l for l in LOG.read_text(encoding='utf-8').splitlines() if l.strip()]\n",
+                "    assert len(lines) == 1, f'module fixture split across shards: {{lines}}'\n",
+                "    yield\n",
+            ),
+            log = setup_log_py,
+        ),
+    )
+    .unwrap();
+
+    for sub in [
+        "tests/plug_ext",
+        "tests/plug_dyn",
+        "tests/wild_conftest",
+        "tests/wild_direct",
+        "tests/safe_stdlib_wild",
+    ] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+
+    let paramless_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+
+    // 1. Unresolved `pytest_plugins` in `conftest.py` + 32 parameterless tests.
+    fs::write(
+        root.join("tests/plug_ext/conftest.py"),
+        "pytest_plugins = ['ext_autouse_plug']\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/plug_ext/test_paramless.py"), &paramless_32).unwrap();
+
+    // 2. Dynamic non-literal `pytest_plugins = ...` in `conftest.py` + 32 parameterless tests.
+    fs::write(
+        root.join("tests/plug_dyn/conftest.py"),
+        "def _load():\n    return ['ext_autouse_plug']\npytest_plugins = _load()\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/plug_dyn/test_paramless.py"), &paramless_32).unwrap();
+
+    // 3. Unresolved external wildcard import in `conftest.py` + 32 parameterless tests.
+    fs::write(
+        root.join("tests/wild_conftest/conftest.py"),
+        "from ext_autouse_plug import *\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/wild_conftest/test_paramless.py"),
+        &paramless_32,
+    )
+    .unwrap();
+
+    // 4. Unresolved external wildcard import directly in a test file + 32 parameterless tests.
+    fs::write(
+        root.join("tests/wild_direct/test_direct_wild.py"),
+        format!("from ext_autouse_plug import *\n\n{paramless_32}"),
+    )
+    .unwrap();
+
+    // 5. Benign stdlib wildcard import in `conftest.py` must remain cold-shardable.
+    fs::write(
+        root.join("tests/safe_stdlib_wild/conftest.py"),
+        "from math import *\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/safe_stdlib_wild/test_paramless.py"),
+        &paramless_32,
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::default();
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    for pinned in [
+        "tests/plug_ext/test_paramless.py",
+        "tests/plug_dyn/test_paramless.py",
+        "tests/wild_conftest/test_paramless.py",
+        "tests/wild_direct/test_direct_wild.py",
+    ] {
+        let f = find(pinned);
+        assert!(
+            f.has_module_fixture,
+            "{pinned} must fail closed (has_module_fixture = true)"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            units, 1,
+            "{pinned} must stay unsharded (1 unit), got {units}"
+        );
+    }
+
+    let safe_file = find("tests/safe_stdlib_wild/test_paramless.py");
+    assert!(
+        !safe_file.has_module_fixture,
+        "stdlib `from math import *` must stay shardable"
+    );
+    let (_q, u_safe, _) = AffinityWorkQueue::build(
+        std::slice::from_ref(&safe_file),
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        u_safe >= 4,
+        "stdlib wildcard control must cold-shard into >= 4 units, got {u_safe}"
+    );
+
+    // Live 4-worker cold run proving the external `pytest_plugins` autouse module fixture runs
+    // exactly once across all 32 parameterless tests without splitting across workers.
+    let mut env = std::collections::BTreeMap::new();
+    let ext_site_str = ext_site.path().to_string_lossy().into_owned();
+    let combined_pythonpath = match std::env::var("PYTHONPATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            format!("{ext_site_str}{sep}{existing}")
+        }
+        _ => ext_site_str,
+    };
+    env.insert("PYTHONPATH".to_owned(), combined_pythonpath);
+
+    let rep = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: test_python(),
+        targets: vec!["tests/plug_ext/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with external pytest_plugins");
+    assert_eq!(
+        rep.exit_code, 0,
+        "external pytest_plugins autouse module fixture failed: {rep:?}"
+    );
+    assert_eq!(rep.passed, 32);
+}
+
+#[tokio::test]
+async fn pr92_configured_in_repo_report_outputs_do_not_change_core_epoch_or_respawn_daemon() {
+    // Part A: Unit verification of `collect_configured_report_output_paths` +
+    // `scan_repo_fingerprint_excluding` across CLI outputs, `--cov-report`, `pytest.ini addopts`,
+    // `PYTEST_ADDOPTS`, and passthrough `extra_pytest_args`.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("src/app.py"), "VALUE = 1\n").unwrap();
+        fs::write(root.join("data/settings.json"), "{\"v\": 1}\n").unwrap();
+        fs::write(
+            root.join("tests/test_ok.py"),
+            "def test_one():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\naddopts = --junitxml=reports/ini_junit.xml\n",
+        )
+        .unwrap();
+
+        let cfg = PyrnConfig::load_from_dir(root);
+        let explicit = vec![
+            root.join("reports/result.json"),
+            PathBuf::from("reports/receipt.json"),
+            PathBuf::from("reports/junit.xml"),
+            PathBuf::from("reports/trace.json"),
+            PathBuf::from("reports/custom.cov"),
+            PathBuf::from("."), // Repo root MUST never be excluded.
+        ];
+        let cov_reports = vec![
+            "xml:reports/cov.xml".to_owned(),
+            "html:reports/htmlcov".to_owned(),
+            "json".to_owned(),
+        ];
+        let extra_args = vec!["--cov-report=lcov:reports/cov.lcov".to_owned()];
+        let env_addopts = Some("--junit-xml reports/env_junit.xml");
+
+        let excluded = collect_configured_report_output_paths(
+            root,
+            &cfg,
+            None,
+            &extra_args,
+            env_addopts,
+            &explicit,
+            &cov_reports,
+        );
+
+        let fp0 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+
+        fs::create_dir_all(root.join("reports/htmlcov/assets")).unwrap();
+        fs::write(root.join("reports/result.json"), "{\"run\": 1}\n").unwrap();
+        fs::write(root.join("reports/receipt.json"), "{\"ok\": true}\n").unwrap();
+        fs::write(root.join("reports/junit.xml"), "<testsuite tests=\"1\"/>\n").unwrap();
+        fs::write(root.join("reports/ini_junit.xml"), "<testsuite/>\n").unwrap();
+        fs::write(root.join("reports/env_junit.xml"), "<testsuite/>\n").unwrap();
+        fs::write(root.join("reports/trace.json"), "{}\n").unwrap();
+        fs::write(root.join("reports/custom.cov"), "cov-bytes-1").unwrap();
+        fs::write(root.join("reports/cov.xml"), "<coverage/>\n").unwrap();
+        fs::write(root.join("reports/cov.lcov"), "TN:\nend_of_record\n").unwrap();
+        fs::write(root.join("coverage.json"), "{\"totals\": {}}\n").unwrap();
+        fs::write(root.join("reports/htmlcov/index.html"), "<html>1</html>\n").unwrap();
+        fs::write(
+            root.join("reports/htmlcov/assets/style.css"),
+            "body { color: #000; }\n",
+        )
+        .unwrap();
+
+        let fp1 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+        assert_eq!(
+            fp1.core_epoch, fp0.core_epoch,
+            "creating configured in-repo report outputs must not change core_epoch"
+        );
+
+        // Overwriting configured outputs with different contents/sizes must keep core_epoch stable.
+        fs::write(
+            root.join("reports/result.json"),
+            "{\"run\": 2, \"extra\": \"payload\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("reports/junit.xml"),
+            "<testsuite tests=\"1\" time=\"0.123\"/>\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("reports/htmlcov/index.html"),
+            "<html>updated-coverage-report</html>\n",
+        )
+        .unwrap();
+
+        let fp2 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+        assert_eq!(
+            fp2.core_epoch, fp0.core_epoch,
+            "updating configured in-repo report outputs must not change core_epoch"
+        );
+
+        // Editing an unrelated in-repo data asset MUST still change core_epoch (and `.` in
+        // `explicit` must never exclude the repo).
+        fs::write(root.join("data/settings.json"), "{\"v\": 2}\n").unwrap();
+        let fp3 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
+        assert_ne!(
+            fp3.core_epoch, fp0.core_epoch,
+            "editing an unrelated in-repo JSON asset must still change core_epoch"
+        );
+    }
+
+    // Part B: End-to-end warm daemon run proving writing & updating configured `--json-out`,
+    // `--junitxml`, and `--receipt-out` files inside the repo keeps `code_epoch` identical and
+    // reuses the exact same live worker PID(s) without respawning.
+    {
+        let dir = tempfile::tempdir().expect("daemon repo tempdir");
+        let root = dir.path();
+        let cache = tempfile::tempdir().expect("daemon cache tempdir");
+        let external = tempfile::tempdir().expect("external pid log tempdir");
+        let pid_log = external.path().join("worker_pids.log");
+        let pid_log_py = pid_log.to_string_lossy().replace('\\', "/");
+
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("data/config.json"), "{\"mode\": \"v1\"}\n").unwrap();
+        fs::write(
+            root.join("tests/test_warm_reports.py"),
+            format!(
+                concat!(
+                    "import json, os, pathlib\n",
+                    "PID_LOG = pathlib.Path({pid_log:?})\n",
+                    "def test_record_pid():\n",
+                    "    with PID_LOG.open('a', encoding='utf-8') as f:\n",
+                    "        f.write(f'{{os.getpid()}}\\n')\n",
+                    "    cfg = json.loads(pathlib.Path('data/config.json').read_text(encoding='utf-8'))\n",
+                    "    assert cfg['mode'] in ('v1', 'v2')\n",
+                ),
+                pid_log = pid_log_py,
+            ),
+        )
+        .unwrap();
+
+        let py = test_python();
+        let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            config_file: None,
+            markers: None,
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.path().to_path_buf()),
+            sqlite_template: false,
+            extra_pytest_args: Vec::new(),
+        }));
+
+        let mut ready = false;
+        for _ in 0..100 {
+            if matches!(
+                daemon_status(root, &py, SlotRole::Agent, Some(cache.path())).await,
+                Ok(DaemonResponse::Status { .. })
+            ) {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(ready, "warm daemon failed to start");
+
+        let report_outputs = vec![
+            root.join("reports/result.json"),
+            root.join("reports/junit.xml"),
+            PathBuf::from("reports/receipt.json"),
+        ];
+        let make_run_cfg = || RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.path().to_path_buf()),
+            report_outputs: report_outputs.clone(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        };
+
+        let get_code_epoch = || async {
+            match daemon_status(root, &py, SlotRole::Agent, Some(cache.path()))
+                .await
+                .expect("daemon_status")
+            {
+                DaemonResponse::Status { code_epoch, .. } => code_epoch,
+                other => panic!("unexpected daemon status: {other:?}"),
+            }
+        };
+
+        // Run 1: warm execution before report files exist on disk.
+        let r1 = execute_via_daemon(&make_run_cfg())
+            .await
+            .expect("daemon run 1");
+        assert_eq!(r1.exit_code, 0, "{r1:?}");
+        assert_eq!(r1.passed, 1);
+        assert_eq!(r1.pool_ready_ms, 0, "run 1 should reuse booted daemon pool");
+        let epoch1 = get_code_epoch().await;
+
+        // Simulate CLI writing `--json-out`, `--junitxml`, and `--receipt-out` inside the repo.
+        fs::create_dir_all(root.join("reports")).unwrap();
+        fs::write(root.join("reports/result.json"), "{\"run\": 1}\n").unwrap();
+        fs::write(root.join("reports/junit.xml"), "<testsuite tests=\"1\"/>\n").unwrap();
+        fs::write(
+            root.join("reports/receipt.json"),
+            "{\"verdict\": \"pass\"}\n",
+        )
+        .unwrap();
+
+        // Run 2: MUST keep `code_epoch` unchanged and reuse the exact same worker PID (`pool_ready_ms == 0`).
+        let r2 = execute_via_daemon(&make_run_cfg())
+            .await
+            .expect("daemon run 2");
+        assert_eq!(r2.exit_code, 0, "{r2:?}");
+        assert_eq!(r2.passed, 1);
+        assert_eq!(
+            r2.pool_ready_ms, 0,
+            "creating configured in-repo reports must not respawn warm workers"
+        );
+        let epoch2 = get_code_epoch().await;
+        assert_eq!(
+            epoch2, epoch1,
+            "code_epoch must stay invariant across Run 2"
+        );
+
+        // Update report outputs again and verify Run 3 also stays warm.
+        fs::write(
+            root.join("reports/result.json"),
+            "{\"run\": 2, \"updated\": true}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("reports/junit.xml"),
+            "<testsuite tests=\"1\" time=\"0.02\"/>\n",
+        )
+        .unwrap();
+        let r3 = execute_via_daemon(&make_run_cfg())
+            .await
+            .expect("daemon run 3");
+        assert_eq!(r3.exit_code, 0, "{r3:?}");
+        assert_eq!(r3.passed, 1);
+        assert_eq!(
+            r3.pool_ready_ms, 0,
+            "updating configured in-repo reports must not respawn warm workers"
+        );
+        let epoch3 = get_code_epoch().await;
+        assert_eq!(
+            epoch3, epoch1,
+            "code_epoch must stay invariant across Run 3"
+        );
+
+        let pids_1_to_3: Vec<String> = fs::read_to_string(&pid_log)
+            .expect("read pid_log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pids_1_to_3.len(), 3, "expected 3 runs: {pids_1_to_3:?}");
+        assert_eq!(
+            pids_1_to_3[0], pids_1_to_3[1],
+            "Run 2 must reuse Run 1 worker PID"
+        );
+        assert_eq!(
+            pids_1_to_3[0], pids_1_to_3[2],
+            "Run 3 must reuse Run 1 worker PID"
+        );
+
+        // Editing an unrelated in-repo data asset MUST still recycle the pool & advance code_epoch.
+        fs::write(root.join("data/config.json"), "{\"mode\": \"v2\"}\n").unwrap();
+        let r4 = execute_via_daemon(&make_run_cfg())
+            .await
+            .expect("daemon run 4");
+        assert_eq!(r4.exit_code, 0, "{r4:?}");
+        assert_eq!(r4.passed, 1);
+        let epoch4 = get_code_epoch().await;
+        assert_ne!(
+            epoch4, epoch1,
+            "editing unrelated data/config.json must change code_epoch"
+        );
+        let pids_all: Vec<String> = fs::read_to_string(&pid_log)
+            .expect("read pid_log after run 4")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(pids_all.len(), 4);
+        assert_ne!(
+            pids_all[3], pids_all[0],
+            "editing unrelated data/config.json must recycle worker PID"
+        );
+
+        let _ = daemon_stop(root, &py, SlotRole::Agent, Some(cache.path())).await;
+        let _ = server.await;
     }
 }

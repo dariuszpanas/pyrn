@@ -964,6 +964,29 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         args.maxfail.filter(|&n| n > 0)
     };
 
+    let cli_cwd = std::env::current_dir().ok();
+    let mut report_outputs = Vec::new();
+    for out in [
+        args.receipt_out.as_ref(),
+        args.json_out.as_ref(),
+        args.junitxml.as_ref(),
+        args.trace_out.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let resolved = if out.is_absolute() {
+            out.clone()
+        } else if let Some(ref cwd) = cli_cwd {
+            cwd.join(out)
+        } else {
+            out.clone()
+        };
+        if !report_outputs.contains(&resolved) {
+            report_outputs.push(resolved);
+        }
+    }
+
     let opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: project_root.clone(),
@@ -1005,6 +1028,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             cov_config,
             cov_report,
             cov_fail_under,
+            report_outputs,
             extra_pytest_args,
             env_overrides: Default::default(),
             explicit_nodeids_by_file: None,

@@ -50,6 +50,8 @@ pub struct DaemonRunOverrides {
     pub cov_report: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cov_fail_under: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_outputs: Vec<String>,
 }
 
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.

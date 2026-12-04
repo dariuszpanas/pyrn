@@ -1608,6 +1608,7 @@ async fn daemon_forwards_request_env_and_removals_to_coverage_reporting() {
                     passthrough_stdout: false,
                     cov_report: vec!["xml".to_owned()],
                     cov_fail_under: None,
+                    report_outputs: Vec::new(),
                 }),
             })
             .await
