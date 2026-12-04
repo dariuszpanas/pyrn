@@ -99,6 +99,11 @@ pub fn emit_ndjson_from_report(report: &RunReport, project_root: &Path) {
             fast_path: rec.fast_path,
         });
     }
+    emit_ndjson_run_finished(report);
+}
+
+/// Emit the final NDJSON `run_finished` event with full outcome counts (`errors`, `xfailed`, `xpassed`).
+pub fn emit_ndjson_run_finished(report: &RunReport) {
     let finished = pyrn_core::receipt::RunFinishedDetailed::new(
         report.verdict,
         report.exit_code,

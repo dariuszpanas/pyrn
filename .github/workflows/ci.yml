@@ -167,7 +167,7 @@ jobs:
           WHEEL="${wheels[0]}"
           uv run --no-project --with "$WHEEL" pyrn --version
           uv run --no-project --with "$WHEEL" python -m pyrn --version
-          uv run --no-project --with "$WHEEL" pyrn doctor --repo .
+          uv run --no-project --with "$WHEEL" pyrn doctor --repo . --python "$PYRN_TEST_PYTHON"
 
   gate:
     name: CI Prerequisites

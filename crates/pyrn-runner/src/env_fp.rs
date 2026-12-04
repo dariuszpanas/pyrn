@@ -36,12 +36,12 @@ const ENV_FP_STAT_CACHE_MAGIC: &[u8; 8] = b"PYRNFP02";
 ///
 /// - On Unix, POSIX `(size, mtime_ns, ctime_ns, dev, ino)` updates `ctime` unconditionally on
 ///   in-place writes even when `mtime` is restored via `utime`/`shutil.copy2`.
-/// - On Windows NTFS, `MetadataExt` provides 100 ns `last_write_time`, `creation_time` (`ctime_ns`),
-///   `file_size`, and `file_attributes` in safe stable Rust (`#![forbid(unsafe_code)]`). Combined
-///   with the 2-second recency guard on both `mtime_ns` and `ctime_ns`, warm `site-packages` /
-///   stdlib walks avoid re-reading thousands of unchanged files while remaining bit-identical to
-///   uncached BLAKE3 hashing.
-const HAS_PERSISTENT_STAT_CACHE: bool = cfg!(any(unix, windows));
+/// - On Windows, safe `std::os::windows::fs::MetadataExt` exposes only `creation_time` (file
+///   creation time), not NTFS modification-sensitive `ChangeTime`; an in-place same-length
+///   overwrite followed by restoring an old `mtime` (>2 s) would leave every safe stat field
+///   unchanged. Under `#![forbid(unsafe_code)]`, Windows therefore keeps stat-cache hits disabled
+///   and always content-hashes files via parallel BLAKE3 for 100% CAS soundness.
+const HAS_PERSISTENT_STAT_CACHE: bool = cfg!(unix);
 
 /// Maximum entries accepted when loading a stat cache file from disk.
 const MAX_STAT_CACHE_ENTRIES: usize = 250_000;
@@ -3943,17 +3943,7 @@ fn file_stat_from_metadata(meta: &fs::Metadata) -> Option<FileStat> {
         let extra_id = meta.ino() ^ meta.dev().rotate_left(29);
         (ctime_ns, extra_id)
     };
-    #[cfg(windows)]
-    let (ctime_ns, extra_id) = {
-        use std::os::windows::fs::MetadataExt;
-        let created = meta.created().ok()?;
-        let ctime_ns = system_time_to_ns(created);
-        let extra_id = u64::from(meta.file_attributes())
-            ^ meta.creation_time().rotate_left(17)
-            ^ meta.last_write_time().rotate_left(37);
-        (ctime_ns, extra_id)
-    };
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let (ctime_ns, extra_id) = (0i128, 0u64);
     Some(FileStat {
         size: meta.len(),
@@ -5615,5 +5605,63 @@ mod tests {
         let (exe, _) = create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.10");
         let ver = resolve_python_version_fast(&repo, &exe.to_string_lossy(), None);
         assert_eq!(ver, "3.12.10");
+    }
+
+    #[test]
+    fn aged_inplace_same_size_overwrite_with_restored_mtime_invalidates_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        let stat_cache_dir = tmp.path().join("stat-cache");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let (exe, venv_site) =
+            create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
+        let target = venv_site.join("mutable_pkg").join("mod.py");
+        write_file(&target, b"VALUE = 1111\n");
+
+        // Backdate mtime (>10s old) and wait >2.1s so even CreationTime on Windows exceeds the
+        // 2-second recency window before priming the stat cache.
+        let old_mtime = SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let env = BTreeMap::new();
+        let fp1 = compute_interpreter_env_fingerprint_with_cache_dir(
+            &repo,
+            &exe.to_string_lossy(),
+            &env,
+            None,
+            Some(&stat_cache_dir),
+        )
+        .expect("fp1");
+
+        // Overwrite in place with the exact same byte length and restore the old mtime.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = fs::OpenOptions::new().write(true).open(&target).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(b"VALUE = 2222\n").unwrap();
+            f.flush().unwrap();
+            f.set_modified(old_mtime).unwrap();
+        }
+
+        let fp2 = compute_interpreter_env_fingerprint_with_cache_dir(
+            &repo,
+            &exe.to_string_lossy(),
+            &env,
+            None,
+            Some(&stat_cache_dir),
+        )
+        .expect("fp2");
+        assert_ne!(
+            fp1.fingerprint, fp2.fingerprint,
+            "aged in-place same-size overwrite with restored mtime must invalidate env_fp"
+        );
     }
 }
