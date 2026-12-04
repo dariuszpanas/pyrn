@@ -4879,3 +4879,196 @@ async fn pr93_pytest_addopts_applied_once_for_repeatable_and_counted_options() {
     let _ = daemon_stop(root, &py, SlotRole::Agent, Some(daemon_cache.path())).await;
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn pr93_pytest_plugins_env_guards_cold_sharding_and_daemon_runs() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("pytest_plugins env repo tempdir");
+    let root = dir.path();
+    let ext_site = tempfile::tempdir().expect("pytest_plugins ext_site tempdir");
+    let log_dir = tempfile::tempdir().expect("pytest_plugins log tempdir");
+    let cache = tempfile::tempdir().expect("pytest_plugins cache tempdir");
+
+    let shared_log = log_dir.path().join("shared_setup.log");
+    let shared_log_py = shared_log.to_string_lossy().replace('\\', "/");
+    let ext_log = log_dir.path().join("ext_setup.log");
+    let ext_log_py = ext_log.to_string_lossy().replace('\\', "/");
+
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\".\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shared_plugin.py"),
+        format!(
+            concat!(
+                "import os, pathlib, pytest\n",
+                "LOG = pathlib.Path({log:?})\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def _shared_mod_lease():\n",
+                "    with LOG.open('a', encoding='utf-8') as f:\n",
+                "        f.write(f'{{os.getpid()}}\\n')\n",
+                "    lines = [l for l in LOG.read_text(encoding='utf-8').splitlines() if l.strip()]\n",
+                "    assert len(lines) == 1, f'shared_plugin module fixture split across shards: {{lines}}'\n",
+                "    yield\n",
+            ),
+            log = shared_log_py,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("benign_plugin.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture\n",
+            "def benign_fx():\n",
+            "    return 42\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ext_site.path().join("external_opaque_plugin.py"),
+        format!(
+            concat!(
+                "import os, pathlib, pytest\n",
+                "LOG = pathlib.Path({log:?})\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def _ext_mod_lease():\n",
+                "    with LOG.open('a', encoding='utf-8') as f:\n",
+                "        f.write(f'{{os.getpid()}}\\n')\n",
+                "    lines = [l for l in LOG.read_text(encoding='utf-8').splitlines() if l.strip()]\n",
+                "    assert len(lines) == 1, f'external PYTEST_PLUGINS fixture split across shards: {{lines}}'\n",
+                "    yield\n",
+            ),
+            log = ext_log_py,
+        ),
+    )
+    .unwrap();
+
+    let paramless_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+    fs::write(root.join("tests/test_paramless.py"), paramless_32).unwrap();
+
+    // 1. 4w cold run with `PYTEST_PLUGINS=shared_plugin`: stays unsharded (1 setup) and passes 32/32.
+    let mut env_shared = std::collections::BTreeMap::new();
+    env_shared.insert("PYTEST_PLUGINS".to_owned(), "shared_plugin".to_owned());
+    let r_shared = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env_shared,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run PYTEST_PLUGINS=shared_plugin");
+    assert_eq!(r_shared.exit_code, 0, "{r_shared:?}");
+    assert_eq!(r_shared.passed, 32);
+
+    // 2. 4w cold run with out-of-repo `PYTEST_PLUGINS=external_opaque_plugin` (on `PYTHONPATH`):
+    //    fails closed (unsharded, 1 setup) and passes 32/32.
+    let mut env_ext = std::collections::BTreeMap::new();
+    env_ext.insert(
+        "PYTEST_PLUGINS".to_owned(),
+        "external_opaque_plugin".to_owned(),
+    );
+    let ext_site_str = ext_site.path().to_string_lossy().into_owned();
+    let combined_pp = match std::env::var("PYTHONPATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            format!("{ext_site_str}{sep}{existing}")
+        }
+        _ => ext_site_str,
+    };
+    env_ext.insert("PYTHONPATH".to_owned(), combined_pp);
+    let r_ext = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env_ext,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run PYTEST_PLUGINS=external_opaque_plugin");
+    assert_eq!(r_ext.exit_code, 0, "{r_ext:?}");
+    assert_eq!(r_ext.passed, 32);
+
+    // 3. 4w cold run with benign `PYTEST_PLUGINS=benign_plugin` -> shardable & passes 32/32.
+    let mut env_benign = std::collections::BTreeMap::new();
+    env_benign.insert("PYTEST_PLUGINS".to_owned(), "benign_plugin".to_owned());
+    let r_benign = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env_benign,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run PYTEST_PLUGINS=benign_plugin");
+    assert_eq!(r_benign.exit_code, 0, "{r_benign:?}");
+    assert_eq!(r_benign.passed, 32);
+
+    // 4. Warm daemon run with client `PYTEST_PLUGINS=shared_plugin`: recycles pool with the
+    //    plugin active and keeps all 32 parameterless tests unsharded (single module setup).
+    let _ = fs::remove_file(&shared_log);
+    let daemon_cache = tempfile::tempdir().expect("pytest_plugins daemon cache tempdir");
+    let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(4),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    }));
+    let mut ready = false;
+    for _ in 0..100 {
+        if matches!(
+            daemon_status(root, &py, SlotRole::Agent, Some(daemon_cache.path())).await,
+            Ok(DaemonResponse::Status { .. })
+        ) {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "daemon failed to start");
+
+    let mut d_env = std::collections::BTreeMap::new();
+    d_env.insert("PYTEST_PLUGINS".to_owned(), "shared_plugin".to_owned());
+    let r_daemon = execute_via_daemon(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        role: SlotRole::Agent,
+        shard_heavy: true,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        env_overrides: d_env,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run PYTEST_PLUGINS=shared_plugin");
+    assert_eq!(r_daemon.exit_code, 0, "{r_daemon:?}");
+    assert_eq!(r_daemon.passed, 32);
+
+    let _ = daemon_stop(root, &py, SlotRole::Agent, Some(daemon_cache.path())).await;
+    let _ = server.await;
+}

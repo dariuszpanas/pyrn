@@ -1075,9 +1075,16 @@ async fn execute_cold_run_inner(
     let mut pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
     let norm_ignores = normalize_ignore_entries(&cfg.project_root, &cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &cfg.ignore_globs);
-    let env_addopts = crate::env_fp::env_get(&cfg.env_overrides, "PYTEST_ADDOPTS")
-        .map(str::to_owned)
-        .or_else(|| std::env::var("PYTEST_ADDOPTS").ok());
+    let env_addopts = match crate::env_fp::env_get(&cfg.env_overrides, "PYTEST_ADDOPTS") {
+        Some(v) if v == ENV_REMOVE_SENTINEL => None,
+        Some(v) => Some(v.to_owned()),
+        None => std::env::var("PYTEST_ADDOPTS").ok(),
+    };
+    let env_plugins = match crate::env_fp::env_get(&cfg.env_overrides, "PYTEST_PLUGINS") {
+        Some(v) if v == ENV_REMOVE_SENTINEL => None,
+        Some(v) => Some(v.to_owned()),
+        None => std::env::var("PYTEST_PLUGINS").ok(),
+    };
     let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
         &cfg.project_root,
         &cfg.targets,
@@ -1089,6 +1096,7 @@ async fn execute_cold_run_inner(
             doctest_modules: false,
         },
         env_addopts.as_deref(),
+        env_plugins.as_deref(),
     )?;
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(

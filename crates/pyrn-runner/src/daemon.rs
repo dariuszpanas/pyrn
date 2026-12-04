@@ -1002,6 +1002,7 @@ async fn execute_daemon_run_locked(
         rt.cfg.extra_pytest_args.clone()
     };
     let effective_env_addopts = env_fp::env_get(&effective_env_normalized, "PYTEST_ADDOPTS");
+    let effective_env_plugins = env_fp::env_get(&effective_env_normalized, "PYTEST_PLUGINS");
     let explicit_req_config = params.config_file.as_deref().map(|raw| {
         let p = PathBuf::from(raw);
         if p.is_absolute() {
@@ -1075,6 +1076,7 @@ async fn execute_daemon_run_locked(
             doctest_modules: false,
         },
         effective_env_addopts,
+        effective_env_plugins,
     )?;
 
     let mut last_failed_store =

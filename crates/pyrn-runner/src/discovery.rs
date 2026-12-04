@@ -1445,10 +1445,17 @@ fn is_ignored_builtin_or_disabled_plugin(name: &str) -> bool {
     )
 }
 
-fn collect_active_plugins_from_tokens(tokens: &[String], active: &mut Vec<String>) {
+fn collect_active_plugins_from_tokens(
+    tokens: &[String],
+    active: &mut Vec<String>,
+    disabled: &mut BTreeSet<String>,
+) {
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i].as_str();
+        if tok == "--" {
+            break;
+        }
         let val = if tok == "-p" {
             i += 1;
             let Some(next) = tokens.get(i) else {
@@ -1465,10 +1472,15 @@ fn collect_active_plugins_from_tokens(tokens: &[String], active: &mut Vec<String
             continue;
         };
         let clean = val.trim();
-        if let Some(disabled) = clean.strip_prefix("no:") {
-            active.retain(|p| p != disabled);
+        if let Some(blocked) = clean.strip_prefix("no:") {
+            let blocked_name = blocked.trim();
+            if !blocked_name.is_empty() {
+                disabled.insert(blocked_name.to_owned());
+                active.retain(|p| p != blocked_name);
+            }
         } else if !clean.is_empty()
             && !is_ignored_builtin_or_disabled_plugin(clean)
+            && !disabled.contains(clean)
             && !active.iter().any(|p| p == clean)
         {
             active.push(clean.to_owned());
@@ -1477,11 +1489,40 @@ fn collect_active_plugins_from_tokens(tokens: &[String], active: &mut Vec<String
     }
 }
 
+fn collect_active_plugins_from_env(
+    env_plugins: Option<&str>,
+    active: &mut Vec<String>,
+    disabled: &mut BTreeSet<String>,
+) {
+    let Some(raw) = env_plugins else {
+        return;
+    };
+    for item in raw.split(',') {
+        let clean = item.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(blocked) = clean.strip_prefix("no:") {
+            let blocked_name = blocked.trim();
+            if !blocked_name.is_empty() {
+                disabled.insert(blocked_name.to_owned());
+                active.retain(|p| p != blocked_name);
+            }
+        } else if !is_ignored_builtin_or_disabled_plugin(clean)
+            && !disabled.contains(clean)
+            && !active.iter().any(|p| p == clean)
+        {
+            active.push(clean.to_owned());
+        }
+    }
+}
+
 fn resolve_effective_discovery_config_with_env(
     root_canon: &Path,
     base: &PyrnConfig,
     options: &DiscoveryOptions<'_>,
     env_addopts: Option<&str>,
+    env_plugins: Option<&str>,
 ) -> EffectiveDiscoveryConfig {
     let mut cfg = base.clone();
     let mut explicit_testpaths = base.testpaths != vec!["tests".to_owned()];
@@ -1588,9 +1629,20 @@ fn resolve_effective_discovery_config_with_env(
     }
 
     let mut active_plugins = Vec::new();
-    collect_active_plugins_from_tokens(&config_addopts_tokens, &mut active_plugins);
-    collect_active_plugins_from_tokens(&env_tokens, &mut active_plugins);
-    collect_active_plugins_from_tokens(options.extra_pytest_args, &mut active_plugins);
+    let mut disabled_plugins = BTreeSet::new();
+    collect_active_plugins_from_env(env_plugins, &mut active_plugins, &mut disabled_plugins);
+    collect_active_plugins_from_tokens(
+        &config_addopts_tokens,
+        &mut active_plugins,
+        &mut disabled_plugins,
+    );
+    collect_active_plugins_from_tokens(&env_tokens, &mut active_plugins, &mut disabled_plugins);
+    collect_active_plugins_from_tokens(
+        options.extra_pytest_args,
+        &mut active_plugins,
+        &mut disabled_plugins,
+    );
+    active_plugins.retain(|p| !disabled_plugins.contains(p));
 
     let mut configured_report_outputs = Vec::new();
     collect_report_outputs_from_tokens(&config_addopts_tokens, &mut configured_report_outputs);
@@ -1626,6 +1678,7 @@ pub(crate) fn resolve_effective_discovery_for_root(
             doctest_modules: false,
         },
         env_addopts,
+        None,
     )
 }
 
@@ -1698,6 +1751,7 @@ pub fn apply_pytest_cli_overrides_with_env_addopts(
             doctest_modules: false,
         },
         env_addopts,
+        None,
     );
     (eff.config, eff.doctest_modules)
 }
@@ -2625,6 +2679,7 @@ pub fn discover_test_files_with_options(
     options: &DiscoveryOptions<'_>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    let env_plugins = std::env::var("PYTEST_PLUGINS").ok();
     discover_test_files_with_options_and_env(
         project_root,
         targets,
@@ -2632,6 +2687,7 @@ pub fn discover_test_files_with_options(
         config,
         options,
         env_addopts.as_deref(),
+        env_plugins.as_deref(),
     )
 }
 
@@ -7135,13 +7191,19 @@ pub(crate) fn discover_test_files_with_options_and_env(
     config: &PyrnConfig,
     options: &DiscoveryOptions<'_>,
     env_addopts: Option<&str>,
+    env_plugins: Option<&str>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
     let resolved = resolve_targets(&root_canon, targets)?;
-    let effective =
-        resolve_effective_discovery_config_with_env(&root_canon, config, options, env_addopts);
+    let effective = resolve_effective_discovery_config_with_env(
+        &root_canon,
+        config,
+        options,
+        env_addopts,
+        env_plugins,
+    );
     let cfg = &effective.config;
     let seen = collect_matching_test_paths(&root_canon, &resolved, &effective);
 
@@ -8432,6 +8494,7 @@ pub fn collect_configured_report_output_paths(
             doctest_modules: false,
         },
         env_addopts,
+        None,
     );
     let mut out = eff.configured_report_outputs;
     for path in explicit_report_outputs {
@@ -9479,5 +9542,127 @@ mod tests {
         let kept_val =
             effective_worker_pytest_args_with_env(root, &base, None, &[], Some("-f -k -f -- -f"));
         assert_eq!(kept_val, vec!["-k", "-f", "--", "-f"]);
+    }
+
+    #[test]
+    fn pytest_plugins_env_populates_active_plugins_and_respects_no_plugin_blocks() {
+        use crate::scheduler::{AffinityWorkQueue, TimingHistory};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("shared_plugin.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def _shared_mod_guard():\n",
+                "    yield\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("benign_plugin.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture\n",
+                "def benign_fx():\n",
+                "    return 1\n",
+            ),
+        )
+        .unwrap();
+        let paramless_32: String = (0..32)
+            .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+            .collect();
+        fs::write(root.join("tests/test_paramless.py"), paramless_32).unwrap();
+
+        let cfg = PyrnConfig::load_from_dir(root);
+
+        // 1. In-repo autouse module plugin via `PYTEST_PLUGINS=shared_plugin` -> pinned (1 unit).
+        let (f_shared, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            None,
+            Some("shared_plugin"),
+        )
+        .unwrap();
+        assert_eq!(f_shared.len(), 1);
+        assert!(f_shared[0].has_module_fixture);
+        let (_q, u_shared, _) =
+            AffinityWorkQueue::build(&f_shared, &TimingHistory::default(), 16, true, None, None);
+        assert_eq!(u_shared, 1);
+
+        // 2. Comma-separated `PYTEST_PLUGINS=benign_plugin, , shared_plugin ` -> pinned (1 unit).
+        let (f_comma, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            None,
+            Some("benign_plugin, , shared_plugin "),
+        )
+        .unwrap();
+        assert!(f_comma[0].has_module_fixture);
+
+        // 3. Unresolvable external plugin `PYTEST_PLUGINS=external_opaque_plugin` -> fails closed (1 unit).
+        let (f_ext, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            None,
+            Some("external_opaque_plugin"),
+        )
+        .unwrap();
+        assert!(f_ext[0].has_module_fixture);
+        let (_q, u_ext, _) =
+            AffinityWorkQueue::build(&f_ext, &TimingHistory::default(), 16, true, None, None);
+        assert_eq!(u_ext, 1);
+
+        // 4. Benign function-scoped `PYTEST_PLUGINS=benign_plugin` -> stays cold-shardable (>= 4 units).
+        let (f_benign, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            None,
+            Some("benign_plugin"),
+        )
+        .unwrap();
+        assert!(!f_benign[0].has_module_fixture);
+        let (_q, u_benign, _) =
+            AffinityWorkQueue::build(&f_benign, &TimingHistory::default(), 16, true, None, None);
+        assert!(
+            u_benign >= 4,
+            "benign PYTEST_PLUGINS must stay shardable, got {u_benign}"
+        );
+
+        // 5. Blocked via `-p no:shared_plugin` -> removes `shared_plugin` cleanly (>= 4 units).
+        let (f_blocked, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions {
+                extra_pytest_args: &["-p".to_owned(), "no:shared_plugin".to_owned()],
+                ..DiscoveryOptions::default()
+            },
+            None,
+            Some("benign_plugin,shared_plugin"),
+        )
+        .unwrap();
+        assert!(!f_blocked[0].has_module_fixture);
+        let (_q, u_blocked, _) =
+            AffinityWorkQueue::build(&f_blocked, &TimingHistory::default(), 16, true, None, None);
+        assert!(
+            u_blocked >= 4,
+            "blocked -p no:shared_plugin must stay shardable, got {u_blocked}"
+        );
     }
 }
