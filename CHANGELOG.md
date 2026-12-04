@@ -12,6 +12,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 - Propagate raw-source dependency observation through helpers and fixtures so source-data and
   introspection tests rerun after comment edits and receive new cache keys (`#108`).
+- Verify decorator binding provenance and supported argument forms before pruning import-time
+  effects. Shadowed/rebound decorators, class decorators, and uncertain class bases stay in
+  the module preamble. Include the preamble's transitive local helper symbols in its cache
+  digest, so selected tests cannot reuse passes after import-time helper changes (#110).
 
 ## [0.4.0] - 2026-12-04
 
