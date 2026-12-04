@@ -479,6 +479,53 @@ impl DependencyGraph {
             }
         }
 
+        // Parser provenance proves the binding spelling, not which import location
+        // supplies it. A repository module can replace a trusted decorator library,
+        // including through pytest's prepended test directories. Keep those importers
+        // fully in the preamble; their decorators may execute any sibling definition.
+        let decorator_roots = [
+            "abc",
+            "contextlib",
+            "functools",
+            "typing",
+            "typing_extensions",
+        ];
+        let shadowed_decorator_roots: BTreeSet<&str> = decorator_roots
+            .into_iter()
+            .filter(|root| {
+                dotted_targets_indexed_repo_prefix(root, &module_to_path)
+                    || py_files.keys().any(|path| {
+                        path.split('/').any(|part| part == *root)
+                            || path
+                                .rsplit('/')
+                                .next()
+                                .is_some_and(|name| name.strip_suffix(".py") == Some(*root))
+                    })
+            })
+            .collect();
+        for parsed in py_files.values_mut() {
+            let shadowed = parsed.top_level_runtime_imports.iter().any(|imp| {
+                if imp.level != 0 {
+                    return false;
+                }
+                if let Some(module) = &imp.module {
+                    shadowed_decorator_roots.contains(module.split('.').next().unwrap_or(module))
+                } else {
+                    imp.names.iter().any(|name| {
+                        shadowed_decorator_roots.contains(name.split('.').next().unwrap_or(name))
+                    })
+                }
+            });
+            if shadowed {
+                parsed.module_preamble_hash = parsed.ast_hash.clone();
+                parsed
+                    .preamble_referenced_names
+                    .extend(parsed.symbols.keys().cloned());
+                parsed.has_pure_static_collection_surface = false;
+                parsed.has_pure_static_import_surface = false;
+            }
+        }
+
         // 4. Identify Django semantic groups
         let mut django_models_files = BTreeSet::new();
         let mut django_migration_files = BTreeSet::new();

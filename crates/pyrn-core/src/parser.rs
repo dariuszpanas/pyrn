@@ -739,7 +739,8 @@ fn extract_symbol_table(
                     &f.args,
                     f.returns.as_deref(),
                     has_future_annotations,
-                    false,
+                    provenance,
+                    nested_rebindings,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_stmts.push(stmt);
@@ -761,7 +762,8 @@ fn extract_symbol_table(
                     &f.args,
                     f.returns.as_deref(),
                     has_future_annotations,
-                    false,
+                    provenance,
+                    nested_rebindings,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_stmts.push(stmt);
@@ -957,6 +959,24 @@ fn extract_symbol_table(
     for s in preamble_stmts {
         hash_stmt(&mut pre_hasher, s);
     }
+    // Import-time statements may invoke a helper whose body is otherwise a separate
+    // symbol. Hash that closure as well: merely recording its name selects tests on
+    // edits, but would still let the selected test reuse the old passing cache entry.
+    let mut preamble_closure = BTreeSet::new();
+    let mut pending: Vec<_> = preamble_refs.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        if let Some(symbol) = symbols.get(&name)
+            && preamble_closure.insert(name)
+        {
+            pending.extend(symbol.referenced_names.iter().cloned());
+        }
+    }
+    pre_hasher.update(&(preamble_closure.len() as u64).to_le_bytes());
+    for name in preamble_closure {
+        pre_hasher.update(&(name.len() as u64).to_le_bytes());
+        pre_hasher.update(name.as_bytes());
+        pre_hasher.update(symbols[&name].ast_hash.as_bytes());
+    }
     let preamble_hash = pre_hasher.finalize().to_hex().to_string();
 
     (preamble_hash, symbols, preamble_refs)
@@ -1024,132 +1044,120 @@ fn is_pure_constant_expr(expr: &Expr) -> bool {
     }
 }
 
-fn decorator_callee_name(dec: &Expr) -> Option<String> {
-    match dec {
-        Expr::Call(c) => dotted_expr_name(&c.func),
-        other => dotted_expr_name(other),
-    }
-}
-
-fn is_pure_top_func_decorator(dec: &Expr) -> bool {
-    let Some(name) = decorator_callee_name(dec) else {
+/// Only decorators with verified bindings and known non-executing application can be
+/// omitted from the preamble. A spelling alone says nothing about its runtime value.
+fn is_pure_func_decorator(
+    dec: &Expr,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    if rebindings.contains("*") {
         return false;
+    }
+    let (target, call) = match dec {
+        Expr::Call(c) => (c.func.as_ref(), Some(c)),
+        other => (other, None),
     };
-    matches!(
-        name.as_str(),
-        "lru_cache"
-            | "functools.lru_cache"
-            | "cache"
-            | "functools.cache"
-            | "contextmanager"
-            | "contextlib.contextmanager"
-            | "asynccontextmanager"
-            | "contextlib.asynccontextmanager"
-            | "overload"
-            | "typing.overload"
-            | "typing_extensions.overload"
-            | "final"
-            | "typing.final"
-            | "typing_extensions.final"
-            | "abstractmethod"
-            | "abc.abstractmethod"
-            | "staticmethod"
-            | "classmethod"
-            | "property"
-            | "cached_property"
-            | "functools.cached_property"
-            | "override"
-            | "typing.override"
-            | "typing_extensions.override"
-    )
-}
-
-fn is_pure_method_decorator(dec: &Expr) -> bool {
-    if is_pure_top_func_decorator(dec) {
+    if let Expr::Name(n) = target
+        && call.is_none()
+        && matches!(n.id.as_str(), "staticmethod" | "classmethod" | "property")
+        && provenance.is_unshadowed_builtin(n.id.as_str(), Some(rebindings))
+    {
         return true;
     }
-    if let Some(name) = decorator_callee_name(dec) {
-        return name.ends_with(".setter")
-            || name.ends_with(".getter")
-            || name.ends_with(".deleter");
+    let Some((module, name)) = provenance.resolve_verified_qualname(target, Some(rebindings))
+    else {
+        return false;
+    };
+    match (module.as_str(), name.as_str()) {
+        ("functools", "lru_cache") => call.is_none_or(is_pure_lru_cache_factory),
+        ("functools", "cache" | "cached_property")
+        | ("contextlib", "contextmanager" | "asynccontextmanager")
+        | ("typing" | "typing_extensions", "final" | "override")
+        | ("abc", "abstractmethod") => call.is_none(),
+        // overload mutates typing's public registry. Arbitrary .setter/.getter/.deleter
+        // receivers can execute user code, so they are deliberately not exempted.
+        _ => false,
     }
-    false
 }
 
-fn has_side_effecting_func_decorators(decorators: &[Expr]) -> bool {
-    decorators.iter().any(|d| !is_pure_top_func_decorator(d))
+fn is_pure_lru_cache_factory(call: &ast::ExprCall) -> bool {
+    if call.args.len() > 2 {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    for (index, arg) in call.args.iter().enumerate() {
+        let name = if index == 0 { "maxsize" } else { "typed" };
+        seen.insert(name);
+        if !is_valid_lru_cache_option(name, arg) {
+            return false;
+        }
+    }
+    for kw in &call.keywords {
+        let Some(name) = kw.arg.as_deref() else {
+            return false;
+        };
+        if !seen.insert(name) || !is_valid_lru_cache_option(name, &kw.value) {
+            return false;
+        }
+    }
+    true
 }
 
-fn is_pure_class_decorator(dec: &Expr) -> bool {
-    let Some(name) = decorator_callee_name(dec) else {
+fn is_valid_lru_cache_option(name: &str, value: &Expr) -> bool {
+    match (name, value) {
+        ("maxsize", Expr::Constant(c)) => match &c.value {
+            Constant::None => true,
+            // CPython converts positive maxsize values to Py_ssize_t when applying
+            // the decorator. Use a portable bound to exclude import-time overflow.
+            Constant::Int(value) => value.to_string().parse::<i32>().is_ok(),
+            _ => false,
+        },
+        ("maxsize", Expr::UnaryOp(u))
+            if matches!(u.op, ast::UnaryOp::USub | ast::UnaryOp::UAdd) =>
+        {
+            matches!(u.operand.as_ref(), Expr::Constant(c)
+                if matches!(&c.value, Constant::Int(value)
+                    if value.to_string().parse::<i32>().is_ok()))
+        }
+        ("typed", Expr::Constant(c)) => matches!(c.value, Constant::Bool(_)),
+        _ => false,
+    }
+}
+
+fn is_pure_class_base(
+    base: &Expr,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    // Subscription, custom metaclasses and __init_subclass__ can all execute code.
+    // Only an unshadowed builtin base is established safe here.
+    let Expr::Name(n) = base else {
         return false;
     };
-    matches!(
-        name.as_str(),
-        "dataclass"
-            | "dataclasses.dataclass"
-            | "final"
-            | "typing.final"
-            | "typing_extensions.final"
-            | "runtime_checkable"
-            | "typing.runtime_checkable"
-            | "typing_extensions.runtime_checkable"
-            | "total_ordering"
-            | "functools.total_ordering"
-    )
-}
-
-fn is_pure_class_base(base: &Expr) -> bool {
-    let target = match base {
-        Expr::Subscript(s) => s.value.as_ref(),
-        other => other,
-    };
-    let Some(name) = dotted_expr_name(target) else {
-        return false;
-    };
-    matches!(
-        name.as_str(),
-        "object"
-            | "Exception"
-            | "BaseException"
-            | "RuntimeError"
-            | "ValueError"
-            | "TypeError"
-            | "KeyError"
-            | "LookupError"
-            | "OSError"
-            | "AttributeError"
-            | "AssertionError"
-            | "NotImplementedError"
-            | "ImportError"
-            | "IndexError"
-            | "StopIteration"
-            | "Warning"
-            | "UserWarning"
-            | "DeprecationWarning"
-            | "ABC"
-            | "abc.ABC"
-            | "Protocol"
-            | "typing.Protocol"
-            | "typing_extensions.Protocol"
-            | "TypedDict"
-            | "typing.TypedDict"
-            | "typing_extensions.TypedDict"
-            | "NamedTuple"
-            | "typing.NamedTuple"
-            | "Generic"
-            | "typing.Generic"
-            | "Enum"
-            | "enum.Enum"
-            | "IntEnum"
-            | "enum.IntEnum"
-            | "StrEnum"
-            | "enum.StrEnum"
-            | "Flag"
-            | "enum.Flag"
-            | "IntFlag"
-            | "enum.IntFlag"
-    )
+    !rebindings.contains("*")
+        && provenance.is_unshadowed_builtin(n.id.as_str(), Some(rebindings))
+        && matches!(
+            n.id.as_str(),
+            "object"
+                | "Exception"
+                | "BaseException"
+                | "RuntimeError"
+                | "ValueError"
+                | "TypeError"
+                | "KeyError"
+                | "LookupError"
+                | "OSError"
+                | "AttributeError"
+                | "AssertionError"
+                | "NotImplementedError"
+                | "ImportError"
+                | "IndexError"
+                | "StopIteration"
+                | "Warning"
+                | "UserWarning"
+                | "DeprecationWarning"
+        )
 }
 
 /// True only for annotation expressions that cannot execute user code even when evaluated eagerly
@@ -1163,13 +1171,15 @@ fn has_func_import_side_effects(
     args: &Arguments,
     returns: Option<&Expr>,
     has_future_annotations: bool,
-    is_method: bool,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
 ) -> bool {
-    if is_method {
-        if !decorators.iter().all(is_pure_method_decorator) {
-            return true;
-        }
-    } else if has_side_effecting_func_decorators(decorators) {
+    // Stacked descriptors/wrappers can change what a later decorator receives.
+    if decorators.len() > 1
+        || decorators
+            .iter()
+            .any(|d| !is_pure_func_decorator(d, provenance, rebindings))
+    {
         return true;
     }
     for arg in args
@@ -1218,13 +1228,18 @@ fn has_class_import_side_effects(
     nested_rebindings: &BTreeSet<String>,
     has_future_annotations: bool,
 ) -> bool {
-    if c.decorator_list.iter().any(|d| !is_pure_class_decorator(d)) {
+    // Class decorators can inspect descriptors, call metaclass hooks, or mutate registries.
+    // Keep them in the preamble until the complete class application is proven pure.
+    if !c.decorator_list.is_empty() {
         return true;
     }
     if !c.keywords.is_empty() {
         return true;
     }
-    if c.bases.iter().any(|b| !is_pure_class_base(b)) {
+    if c.bases
+        .iter()
+        .any(|b| !is_pure_class_base(b, provenance, nested_rebindings))
+    {
         return true;
     }
     // Collect names bound directly inside the class body so a class-local `TYPE_CHECKING = True`
@@ -1247,14 +1262,16 @@ fn has_class_import_side_effects(
                 &f.args,
                 f.returns.as_deref(),
                 has_future_annotations,
-                true,
+                provenance,
+                &class_rebindings,
             ),
             Stmt::AsyncFunctionDef(f) => !has_func_import_side_effects(
                 &f.decorator_list,
                 &f.args,
                 f.returns.as_deref(),
                 has_future_annotations,
-                true,
+                provenance,
+                &class_rebindings,
             ),
             Stmt::Assign(a) => {
                 a.targets.iter().all(|t| matches!(t, Expr::Name(_)))
@@ -1394,8 +1411,40 @@ fn collect_stmt_bound_names_shallow(stmt: &Stmt, out: &mut BTreeSet<String>) {
 /// (`if`/`try`/`with`/`for`/`while`/`match`) or `global` statements inside functions/classes so
 /// conditional rebindings like `if cond: TYPE_CHECKING = True` cannot bypass provenance checks.
 fn collect_nested_module_rebindings(suite: &[Stmt]) -> BTreeSet<String> {
+    fn collect_mutated_roots(stmt: &Stmt, out: &mut BTreeSet<String>) {
+        fn target(expr: &Expr, out: &mut BTreeSet<String>) {
+            match expr {
+                Expr::Attribute(a) => {
+                    let mut root = a.value.as_ref();
+                    while let Expr::Attribute(parent) = root {
+                        root = parent.value.as_ref();
+                    }
+                    if let Expr::Name(n) = root {
+                        out.insert(n.id.to_string());
+                    }
+                }
+                Expr::Tuple(t) => t.elts.iter().for_each(|e| target(e, out)),
+                Expr::List(l) => l.elts.iter().for_each(|e| target(e, out)),
+                Expr::Starred(s) => target(&s.value, out),
+                _ => {}
+            }
+        }
+        match stmt {
+            Stmt::ImportFrom(i) if i.names.iter().any(|a| a.name.as_str() == "*") => {
+                // A wildcard can shadow any previously imported decorator or builtin.
+                out.insert("*".to_owned());
+            }
+            Stmt::Assign(a) => a.targets.iter().for_each(|t| target(t, out)),
+            Stmt::AnnAssign(a) => target(&a.target, out),
+            Stmt::AugAssign(a) => target(&a.target, out),
+            Stmt::Delete(d) => d.targets.iter().for_each(|t| target(t, out)),
+            _ => {}
+        }
+    }
+
     fn walk_module_block(stmts: &[Stmt], in_nested_block: bool, out: &mut BTreeSet<String>) {
         for stmt in stmts {
+            collect_mutated_roots(stmt, out);
             if in_nested_block {
                 collect_stmt_bound_names_shallow(stmt, out);
             }
@@ -1457,6 +1506,7 @@ fn collect_nested_module_rebindings(suite: &[Stmt]) -> BTreeSet<String> {
 
     fn collect_globals_in_scope(stmts: &[Stmt], out: &mut BTreeSet<String>) {
         for stmt in stmts {
+            collect_mutated_roots(stmt, out);
             match stmt {
                 Stmt::Global(g) => {
                     for n in &g.names {
