@@ -95,15 +95,6 @@ def _normalize_repo_rel(
     return rel
 
 
-def _is_editable_staging_path(abs_path: str) -> bool:
-    """Return True only for setuptools `--editable-mode=strict` `__editable__.*` staging trees."""
-    norm = abs_path.replace("\\", "/")
-    return any(
-        part.startswith("__editable__.") or part == "__editable__"
-        for part in norm.split("/")
-    )
-
-
 def _normalize_trace_repo_rel(
     path_like: object,
     root_str: str,
@@ -117,10 +108,10 @@ def _normalize_trace_repo_rel(
 ) -> tuple[str | None, bool]:
     """Normalize a traced code/asset path to `(repo_rel, is_symlink)`.
 
-    Allows canonicalization without taint only for repo-root aliases (e.g. macOS `/var` ->
-    `/private/var`) and `setuptools --editable-mode=strict` (`__editable__.*`) staging symlinks.
-    All other in-repo symlinks preserve their lexical repo-relative path and return
-    `is_symlink=True` so retargeting a symlink cannot serve stale cached results.
+    Allows canonicalization without taint ONLY for pure repo-root aliases (e.g. macOS `/var` ->
+    `/private/var`) where lexical and canonical repo-relative paths match. Any other symlink
+    (including `__editable__.*` in-repo symlinks) returns `is_symlink=True` and preserves the
+    lexical in-repo path when present so retargeting a symlink cannot serve stale cached results.
     """
     if not isinstance(path_like, (str, os.PathLike)):
         return None, False
@@ -156,10 +147,10 @@ def _normalize_trace_repo_rel(
                 )
                 if same_rel:
                     return real_rel, False
-            if real_rel is not None and _is_editable_staging_path(abs_path):
-                return real_rel, False
             if raw_lex_rel is not None:
                 return raw_lex_rel, True
+            if real_rel is not None:
+                return real_rel, True
             return None, False
     return raw_lex_rel, False
 
