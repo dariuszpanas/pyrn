@@ -3898,26 +3898,28 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
     }
 }
 
-/// Environment variables unconditionally overridden or managed by `pyrn`'s `WorkerSandbox`
-/// (and excluded by `pyrn_worker.py:_IGNORED_TRACE_ENV_KEYS`). Excluding them from static AST
-/// env extraction and cache-key hashing prevents spurious CAS misses when the caller's shell
-/// environment differs from the worker sandbox.
+/// Environment variables strictly controlled (overridden or stripped) by `WorkerSandbox`
+/// (`isolation.rs:apply_env_with_cov_branch` + `STRIPPED_ENV_KEYS`) AND excluded by
+/// `pyrn_worker.py:_IGNORED_TRACE_ENV_KEYS`. Excluding only these keys from static AST env
+/// extraction and cache-key hashing prevents spurious CAS misses when the caller's shell
+/// environment differs from the worker sandbox while preserving inherited `PYRN_*` variables.
 pub(crate) fn is_sandbox_managed_env_key(key: &str) -> bool {
     matches!(
         key,
-        "PYTHONPYCACHEPREFIX"
+        "TMP"
+            | "TEMP"
+            | "TMPDIR"
             | "PYTEST_CURRENT_TEST"
+            | "PYTHONPYCACHEPREFIX"
             | "PYRN_WORKER_ID"
-            | "PYRN_LANE"
-            | "PYRN_ROLE"
-            | "PYRN_SQLITE_TEMPLATE"
-            | "PYRN_SQLITE_FILE_TEMPLATE"
-            | "PYRN_TRACE"
-            | "PYRN_TRACE_GRANULARITY"
-            | "PYRN_TRACE_SYMBOLS"
-            | "PYRN_COV_SHARD_DIR"
+            | "PYRN_PORT_START"
+            | "PYRN_PORT_END"
+            | "DJANGO_LIVE_TEST_SERVER_ADDRESS"
             | "COVERAGE_FILE"
             | "COVERAGE_CORE"
+            | "COV_CORE_SOURCE"
+            | "COV_CORE_CONFIG"
+            | "COV_CORE_DATAFILE"
     )
 }
 
