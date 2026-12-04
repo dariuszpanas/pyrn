@@ -851,6 +851,10 @@ async fn handle_daemon_connection(
                     }
                 }
                 Err(err) => {
+                    if rt.pool.is_empty() {
+                        rt.loaded_subdir_conftests.clear();
+                        rt.pool_has_executed_runs = false;
+                    }
                     update_snapshot(&status_snapshot, &rt);
                     let _ = write_daemon_resp(
                         &mut w_half,
@@ -1395,9 +1399,16 @@ async fn execute_daemon_run_locked(
                 }
             }
             Err(err) => {
-                // Keep surviving pool alive for subsequent runs even if coverage reporting failed.
-                rt.pool = surviving;
-                return Err(err);
+                // Return the error to the client while handing surviving workers to the post-run
+                // `broadcast_invalidate_all` reset path so per-run pytest abort state (such as
+                // `session.shouldfail` / `session_exited` from `-x` / `PYTEST_ADDOPTS=-x`) is
+                // always cleared before the next request reuses the pool.
+                return Ok((
+                    DaemonResponse::Error {
+                        message: err.to_string(),
+                    },
+                    Some(surviving),
+                ));
             }
         }
     }
