@@ -1459,4 +1459,251 @@ fn r2_40_config_addopts_filter_on_explicit_nodeid_exits_5_without_not_found() {
             .is_some_and(Vec::is_empty),
         "marker-filtered explicit nodeid must not emit ERROR: not found: {rep2}"
     );
+
+    // 3. Also verify `PYTEST_ADDOPTS=-k other` with `--fail-on-empty` exits 5 with zero not-found.
+    fs::remove_file(repo.path().join("pyproject.toml")).unwrap();
+    let rep3_path = repo.path().join("out/rep_env_addopts.json");
+    let r3 = Command::new(pyrn_bin())
+        .env("PYTEST_ADDOPTS", "-k other")
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--fail-on-empty",
+            "-w",
+            "1",
+            "--json-out",
+            rep3_path.to_str().unwrap(),
+            "--json",
+            "tests/test_ok.py::test_ok",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r3.status.code(),
+        Some(5),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&r3.stdout),
+        String::from_utf8_lossy(&r3.stderr)
+    );
+    let rep3: serde_json::Value = serde_json::from_slice(&fs::read(&rep3_path).unwrap()).unwrap();
+    assert!(
+        rep3["collection_errors"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "PYTEST_ADDOPTS-deselected explicit nodeid must not emit ERROR: not found: {rep3}"
+    );
+}
+
+#[test]
+fn r2_40_plugin_collection_modifyitems_deselect_explicit_nodeid_exits_5_cold_and_daemon() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("tests/conftest.py"),
+        r#"def pytest_collection_modifyitems(config, items):
+    keep = []
+    deselected = []
+    for item in items:
+        if item.name == "test_ok":
+            deselected.append(item)
+        else:
+            keep.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = keep
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_ok.py"),
+        "def test_ok():\n    assert True\n\ndef test_other():\n    assert True\n",
+    )
+    .unwrap();
+
+    // 1. Cold mode: plugin deselects explicit `tests/test_ok.py::test_ok` -> exits 5, no not-found.
+    let rep_cold_path = repo.path().join("out/rep_plugin_cold.json");
+    let cold = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--fail-on-empty",
+            "-w",
+            "1",
+            "--json-out",
+            rep_cold_path.to_str().unwrap(),
+            "--json",
+            "tests/test_ok.py::test_ok",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cold.status.code(),
+        Some(5),
+        "cold stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cold.stdout),
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let rep_cold: serde_json::Value =
+        serde_json::from_slice(&fs::read(&rep_cold_path).unwrap()).unwrap();
+    assert_eq!(rep_cold["deselected"].as_u64(), Some(1));
+    assert!(
+        rep_cold["collection_errors"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "plugin-deselected explicit nodeid (cold) must not emit ERROR: not found: {rep_cold}"
+    );
+
+    // 2. Genuinely nonexistent explicit selector in the same repo must still exit 4.
+    let missing = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--fail-on-empty",
+            "-w",
+            "1",
+            "--json",
+            "tests/test_ok.py::test_truly_missing",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        missing.status.code(),
+        Some(4),
+        "truly missing explicit selector must still exit 4: {}",
+        String::from_utf8_lossy(&missing.stdout)
+    );
+
+    // 3. Daemon mode: plugin deselects explicit `tests/test_ok.py::test_ok` -> exits 5, no not-found.
+    let mut daemon_child = Command::new(pyrn_bin())
+        .args([
+            "daemon",
+            "start",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "-w",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    struct DaemonStopGuard<'a> {
+        child: &'a mut std::process::Child,
+        repo: &'a Path,
+        python: &'a str,
+        cache: &'a Path,
+    }
+    impl Drop for DaemonStopGuard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(pyrn_bin())
+                .args([
+                    "daemon",
+                    "stop",
+                    "--repo",
+                    self.repo.to_str().unwrap(),
+                    "--python",
+                    self.python,
+                    "--cache-dir",
+                    self.cache.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+    let _guard = DaemonStopGuard {
+        child: &mut daemon_child,
+        repo: repo.path(),
+        python: &python,
+        cache: cache.path(),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let st = Command::new(pyrn_bin())
+            .args([
+                "daemon",
+                "status",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--python",
+                &python,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        if st.success() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(ready, "daemon failed to become ready in time");
+
+    let rep_daemon_path = repo.path().join("out/rep_plugin_daemon.json");
+    let daemon_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--daemon",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--fail-on-empty",
+            "--json-out",
+            rep_daemon_path.to_str().unwrap(),
+            "--json",
+            "tests/test_ok.py::test_ok",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        daemon_run.status.code(),
+        Some(5),
+        "daemon stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&daemon_run.stdout),
+        String::from_utf8_lossy(&daemon_run.stderr)
+    );
+    let rep_daemon: serde_json::Value =
+        serde_json::from_slice(&fs::read(&rep_daemon_path).unwrap()).unwrap();
+    assert_eq!(rep_daemon["deselected"].as_u64(), Some(1));
+    assert!(
+        rep_daemon["collection_errors"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "plugin-deselected explicit nodeid (daemon) must not emit ERROR: not found: {rep_daemon}"
+    );
 }
