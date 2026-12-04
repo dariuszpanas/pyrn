@@ -1007,13 +1007,47 @@ fn compute_file_shard_count(
     median_tests: usize,
     worker_test_share: f64,
 ) -> usize {
+    compute_file_shard_count_with_opt(
+        f,
+        est_ms,
+        history,
+        workers,
+        total_est_ms,
+        file_count,
+        median_tests,
+        worker_test_share,
+        env_shard_module_fixtures(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_file_shard_count_with_opt(
+    f: &DiscoveredFile,
+    est_ms: f64,
+    history: &TimingHistory,
+    workers: usize,
+    total_est_ms: f64,
+    file_count: usize,
+    median_tests: usize,
+    worker_test_share: f64,
+    allow_module_fixture_sharding: bool,
+) -> usize {
+    if crate::discovery::has_stateful_class(&f.abs_path) {
+        // Keep files with stateful class lifecycle hooks (`setup_class`/`setUpClass`/
+        // `teardown_class`/`tearDownClass`) or `scope="class"` fixtures (inline or ancestor
+        // `conftest.py`) unsharded so class setup/teardown executes once per class rather than
+        // once per shard when `_select_shard` slices methods across workers — even when
+        // `PYRN_SHARD_MODULE_FIXTURES=1` opts into sharding stateless module fixtures.
+        return 1;
+    }
+
     let has_history = history.file_ms.contains_key(&f.rel_path);
     if f.has_module_fixture {
         // Sound default (R2-15): keep files using `scope="module"` or `scope="package"` fixtures
         // (inline OR inherited from ancestor `conftest.py`) unsharded so stateful module/package
         // fixtures execute exactly once per file. Opt in via `PYRN_SHARD_MODULE_FIXTURES=1` only
         // when module fixtures are known stateless (imperative hooks & package scope stay pinned).
-        if !env_shard_module_fixtures() || crate::discovery::has_strict_module_hook(&f.abs_path) {
+        if !allow_module_fixture_sharding || crate::discovery::has_strict_module_hook(&f.abs_path) {
             return 1;
         }
         return compute_module_fixture_shard_count(
@@ -1027,14 +1061,6 @@ fn compute_file_shard_count(
             median_tests,
             worker_test_share,
         );
-    }
-
-    if crate::discovery::has_stateful_class(&f.abs_path) {
-        // Keep files with stateful class lifecycle hooks (`setup_class`/`setUpClass`/
-        // `teardown_class`/`tearDownClass`) or `scope="class"` fixtures (inline or ancestor
-        // `conftest.py`) unsharded so class setup/teardown executes once per class rather than
-        // once per shard when `_select_shard` slices methods across workers.
-        return 1;
     }
 
     compute_shard_count(
@@ -1478,6 +1504,196 @@ mod tests {
         assert_eq!(
             plan_worker_split(&serial_files, &TimingHistory::default(), 4, 0, 0),
             (0, 0)
+        );
+    }
+
+    #[test]
+    fn pr95_stateful_class_never_shards_even_when_module_fixture_sharding_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tests_dir = dir.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+
+        // 1. File with BOTH `@pytest.fixture(scope="module")` AND `class TestStateful` (`setup_class`).
+        let mut combined_src = String::from(concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def mod_ctx():\n",
+            "    return {}\n\n",
+            "class TestStateful:\n",
+            "    @classmethod\n",
+            "    def setup_class(cls):\n",
+            "        cls.ready = True\n\n",
+        ));
+        for i in 0..32 {
+            combined_src.push_str(&format!(
+                "    def test_m_{i:02}(self, mod_ctx):\n        assert self.ready and mod_ctx is not None\n"
+            ));
+        }
+        fs::write(tests_dir.join("test_mod_and_stateful_cls.py"), combined_src).unwrap();
+
+        // 2. File with BOTH `@pytest.fixture(scope="module")` AND `@pytest.fixture(scope="class")`.
+        let mut cls_fx_src = String::from(concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def mod_ctx():\n",
+            "    return {}\n\n",
+            "@pytest.fixture(scope='class')\n",
+            "def cls_ctx():\n",
+            "    return {}\n\n",
+            "class TestClsFx:\n",
+        ));
+        for i in 0..32 {
+            cls_fx_src.push_str(&format!(
+                "    def test_c_{i:02}(self, mod_ctx, cls_ctx):\n        assert mod_ctx is not None and cls_ctx is not None\n"
+            ));
+        }
+        fs::write(tests_dir.join("test_mod_and_cls_fx.py"), cls_fx_src).unwrap();
+
+        // 3. Control file with ONLY `@pytest.fixture(scope="module")` (stateless, no stateful class).
+        let mut mod_only_src = String::from(concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def mod_ctx():\n",
+            "    return {}\n\n",
+        ));
+        for i in 0..32 {
+            mod_only_src.push_str(&format!(
+                "def test_s_{i:02}(mod_ctx):\n    assert mod_ctx is not None\n"
+            ));
+        }
+        fs::write(tests_dir.join("test_mod_only.py"), mod_only_src).unwrap();
+
+        // Plus 12 small 1-test files so the cold-skew heuristic (`file_count >= 6`) activates.
+        for i in 0..12 {
+            fs::write(
+                tests_dir.join(format!("test_tiny_{i:02}.py")),
+                "def test_t():\n    assert True\n",
+            )
+            .unwrap();
+        }
+
+        let cfg = pyrn_core::PyrnConfig::default();
+        let files =
+            crate::discovery::discover_test_files(dir.path(), &["tests".to_owned()], None, &cfg)
+                .expect("discover");
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap();
+
+        let f_combined = find("tests/test_mod_and_stateful_cls.py");
+        let f_cls_fx = find("tests/test_mod_and_cls_fx.py");
+        let f_mod_only = find("tests/test_mod_only.py");
+        assert!(f_combined.has_module_fixture);
+        assert!(crate::discovery::has_stateful_class(&f_combined.abs_path));
+        assert!(f_cls_fx.has_module_fixture);
+        assert!(crate::discovery::has_stateful_class(&f_cls_fx.abs_path));
+        assert!(f_mod_only.has_module_fixture);
+        assert!(!crate::discovery::has_stateful_class(&f_mod_only.abs_path));
+
+        // Cold run with `allow_module_fixture_sharding = true`:
+        // `test_mod_only.py` shards (>= 2), while BOTH stateful-class files stay pinned at 1!
+        let cold_history = TimingHistory::default();
+        assert!(
+            compute_file_shard_count_with_opt(
+                f_mod_only,
+                5000.0,
+                &cold_history,
+                8,
+                8000.0,
+                files.len(),
+                1,
+                10.0,
+                true,
+            ) >= 2,
+            "stateless module-fixture outlier should shard when opt-in is enabled"
+        );
+        assert_eq!(
+            compute_file_shard_count_with_opt(
+                f_combined,
+                5000.0,
+                &cold_history,
+                8,
+                8000.0,
+                files.len(),
+                1,
+                10.0,
+                true,
+            ),
+            1,
+            "stateful class (setup_class) + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
+        );
+        assert_eq!(
+            compute_file_shard_count_with_opt(
+                f_cls_fx,
+                5000.0,
+                &cold_history,
+                8,
+                8000.0,
+                files.len(),
+                1,
+                10.0,
+                true,
+            ),
+            1,
+            "class-scoped fixture + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
+        );
+
+        // Warm run with measured heavy per-test durations and `allow_module_fixture_sharding = true`:
+        // `test_mod_only.py` shards (>= 2), while BOTH stateful-class files stay pinned at 1!
+        let mut warm_history = TimingHistory::default();
+        for rel in [
+            "tests/test_mod_and_stateful_cls.py",
+            "tests/test_mod_and_cls_fx.py",
+            "tests/test_mod_only.py",
+        ] {
+            warm_history.file_ms.insert(rel.to_owned(), 6400.0);
+            for i in 0..32 {
+                warm_history
+                    .test_ms
+                    .insert(format!("{rel}::test_{i:02}"), 200.0);
+            }
+        }
+        assert!(
+            compute_file_shard_count_with_opt(
+                f_mod_only,
+                6400.0,
+                &warm_history,
+                8,
+                8000.0,
+                files.len(),
+                1,
+                10.0,
+                true,
+            ) >= 2,
+            "warm stateless module-fixture outlier should shard when opt-in is enabled"
+        );
+        assert_eq!(
+            compute_file_shard_count_with_opt(
+                f_combined,
+                6400.0,
+                &warm_history,
+                8,
+                8000.0,
+                files.len(),
+                1,
+                10.0,
+                true,
+            ),
+            1,
+            "warm stateful class (setup_class) + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
+        );
+        assert_eq!(
+            compute_file_shard_count_with_opt(
+                f_cls_fx,
+                6400.0,
+                &warm_history,
+                8,
+                8000.0,
+                files.len(),
+                1,
+                10.0,
+                true,
+            ),
+            1,
+            "warm class-scoped fixture + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
         );
     }
 }
