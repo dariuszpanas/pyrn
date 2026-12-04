@@ -852,27 +852,13 @@ fn exact_case_path_exists(repo_root: &Path, norm_rel: &str) -> bool {
     true
 }
 
-/// Return `true` for untracked Python bytecode, test cache, or packaging metadata artifacts
-/// (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `*.egg-info/`, `.pyrn-cache/`) that are never
-/// indexed by `InMemoryTree` and must not force false `full_verified` TIA fallbacks in repos
-/// whose `.gitignore` omits them.
+/// Return `true` for untracked paths excluded from `InMemoryTree` indexing (such as
+/// `__pycache__/`, `*.pyc`, `.pytest_cache/`, `.pyrn-cache/`, `.venv/`, etc.) so untracked
+/// bytecode/cache artifacts in repos without `.gitignore` do not force false `full_verified`
+/// TIA fallbacks while keeping all indexed files (including `*.egg-info/` / `*.dist-info/`
+/// metadata that tests may read) visible to Git TIA.
 fn is_untracked_build_or_cache_noise(norm: &str) -> bool {
-    if !crate::tree::should_index_file(norm) {
-        return true;
-    }
-    let mut segments = norm.split('/').peekable();
-    while let Some(seg) = segments.next() {
-        if segments.peek().is_some() {
-            let lower = seg.to_ascii_lowercase();
-            if lower.ends_with(".egg-info")
-                || lower.ends_with(".dist-info")
-                || lower == ".pyrn-cache"
-            {
-                return true;
-            }
-        }
-    }
-    false
+    !crate::tree::should_index_file(norm)
 }
 
 /// Inspect a dirty Git submodule directory `sub_rel` under `repo_root` against the recorded

@@ -3970,9 +3970,8 @@ fn extract_path_div_chain(expr: &Expr) -> Option<(String, &Expr)> {
         for seg in pkg_dir.split('/').rev() {
             parts.push(seg.to_owned());
         }
-        if let Expr::Call(call) = cur {
-            base_expr = &call.func;
-        }
+        // Keep `base_expr = cur` (the `files(...)` call itself) so `visit_expr` still traverses
+        // its package argument and records the package/initializer module dependency.
     } else if let Expr::Call(call) = cur
         && let Some(callee) = dotted_expr_name(&call.func)
         && matches!(
@@ -4334,6 +4333,23 @@ fn extract_explicit_module_call(
             }
         }
         *uses_unresolvable_dynamic_import = true;
+        return false;
+    }
+
+    // 3b. `importlib.resources.files("pkg.sub")` and `pkgutil.get_data("pkg.sub", "res")`
+    //     import the target package and run its `__init__.py` (plus package ancestors), including
+    //     for single-segment package names without dots.
+    if callee == "files"
+        || callee.ends_with(".files")
+        || callee == "get_data"
+        || callee.ends_with(".get_data")
+    {
+        if let Some(raw_pkg) = find_call_str_arg(call, 0, &["anchor", "package"]) {
+            let trimmed = raw_pkg.trim();
+            if !trimmed.is_empty() && trimmed.split('.').all(is_valid_py_ident) {
+                explicit_out.insert((trimmed.to_string(), enclosing_symbol.clone()));
+            }
+        }
         return false;
     }
 
