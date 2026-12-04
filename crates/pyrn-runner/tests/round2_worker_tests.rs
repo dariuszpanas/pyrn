@@ -723,6 +723,13 @@ def test_2_skipped_by_maxfail(exploding_mod):
         role: SlotRole::Agent,
         cache_dir: Some(cache_dir.path().to_path_buf()),
         fast_path: true,
+        // Exercise the direct path only after explicitly disabling background-exception hooks.
+        extra_pytest_args: vec![
+            "-p".to_owned(),
+            "no:threadexception".to_owned(),
+            "-p".to_owned(),
+            "no:unraisableexception".to_owned(),
+        ],
         test_timeout_secs: 20,
         ..RunConfig::default()
     })
@@ -1351,6 +1358,13 @@ def pytest_exception_interact(node, call, report):
         role: SlotRole::Agent,
         cache_dir: Some(cache_dir.path().to_path_buf()),
         fast_path: true,
+        // Exercise the direct path only after explicitly disabling background-exception hooks.
+        extra_pytest_args: vec![
+            "-p".to_owned(),
+            "no:threadexception".to_owned(),
+            "-p".to_owned(),
+            "no:unraisableexception".to_owned(),
+        ],
         test_timeout_secs: 20,
         ..RunConfig::default()
     })

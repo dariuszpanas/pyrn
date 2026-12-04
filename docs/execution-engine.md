@@ -93,7 +93,7 @@ Enabled by default (disable with `--no-fast-path`, and automatically bypassed un
 
 An item qualifies **only** if every conservative check passes:
 
-1. `type(item).__name__ == "Function"`, not a `unittest.TestCase` subclass, and no custom `pytest_runtest_*`, `pytest_pyfunc_call`, or `pytest_exception_interact` hooks are active for the item.
+1. `type(item).__name__ == "Function"`, not a `unittest.TestCase` subclass, and no custom `pytest_runtest_*`, `pytest_pyfunc_call`, or `pytest_exception_interact` hooks are active for the item. Pytest's built-in `threadexception` and `unraisableexception` plugins also require the full protocol so background failures retain their warning policy and test attribution. These plugins are enabled by default, so normal pytest environments use full execution even when the fast-path option is enabled. Direct execution remains available when the project explicitly disables both plugins; doing so removes their background-exception checks just as it does in ordinary pytest.
 2. No xUnit hooks on the class (`setup_method`, `teardown_method`, `setup_class`, `teardown_class`, `setup`, `teardown`) or module (`setup_module`, `teardown_module`, `setup_function`, `teardown_function`); class methods must be plain functions, `@staticmethod`, or `@classmethod`.
 3. Module source contains none of `django.core.mail`, `override_settings`, `modify_settings`, `django.contrib.sites`, `set_urlconf`, or `django.template`.
 4. No markers other than `parametrize`; function is not a coroutine (`async def`).

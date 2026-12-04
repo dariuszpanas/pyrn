@@ -1717,6 +1717,12 @@ _NON_FASTPATH_PYTEST_MODS = frozenset(
         "_pytest.debugging",
         "_pytest.setuponly",
         "_pytest.stepwise",
+        # These plugins collect background failures at pytest's phase boundaries.
+        # Calling the test directly skips that collection and can turn -W error
+        # into a false pass or attribute the warning to the next test. Keep their
+        # complete hook protocol, including wrappers used by older pytest versions.
+        "_pytest.threadexception",
+        "_pytest.unraisableexception",
     }
 )
 

@@ -38,6 +38,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Match pytest default discovery from the repository root even when `tests/` exists,
   retaining root-level and nested test suites in execution, TIA, and cache selection.
   Explicit `testpaths` and command targets continue to limit collection (#112).
+- Preserve pytest's thread and unraisable exception handling by using the full test protocol
+  while those built-in plugins are active. Background failures now honor warning filters,
+  including `-W error`, and remain attributed to the test that produced them (`#113`).
 
 ## [0.4.0] - 2026-12-04
 
