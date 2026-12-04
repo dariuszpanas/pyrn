@@ -142,6 +142,51 @@ fn helper_source_introspection_invalidates_imported_source() {
 }
 
 #[test]
+fn aliased_source_readers_observe_comments_through_helper_closures() {
+    for reader in ["getsource", "getsourcelines", "findsource", "getcomments"] {
+        let (before, after) = if reader == "getcomments" {
+            (
+                "#good\ndef value():\n    return 1\n",
+                "#bad\ndef value():\n    return 1\n",
+            )
+        } else {
+            (BEFORE, AFTER)
+        };
+        let helpers = [
+            format!("import inspect as i\ndef source(obj):\n    return i.{reader}(obj)\n"),
+            format!("from inspect import {reader} as gs\ndef source(obj):\n    return gs(obj)\n"),
+            format!(
+                "def source(obj):\n    from inspect import {reader} as gs\n    return gs(obj)\n"
+            ),
+            format!("import inspect as i\nsource = i.{reader}\n"),
+            format!("from inspect import {reader} as source\n"),
+            format!("def source(obj):\n    return gs(obj)\nfrom inspect import {reader} as gs\n"),
+            format!("import inspect as i\nsource = getattr(i, '{reader}')\n"),
+            format!(
+                "import builtins\nimport inspect as i\nsource = builtins.getattr(i, '{reader}')\n"
+            ),
+        ];
+        for helper in helpers {
+            let base = tree(&[
+                (
+                    TEST,
+                    "from facade import source\nfrom payload import value\ndef test_read():\n    assert '#good' in repr(source(value))\n",
+                ),
+                ("facade.py", "from helper import source\n"),
+                ("helper.py", &helper),
+                ("payload.py", before),
+            ]);
+            assert_observed(&base, "payload.py", after, None);
+            assert_observed(&base, "helper.py", &format!("{helper}#changed\n"), None);
+            let graph = DependencyGraph::build(&base, None, GraphConfig::default());
+            let parsed = &graph.py_files["helper.py"];
+            assert!(parsed.uses_source_introspection, "{helper}");
+            assert!(!parsed.uses_unresolvable_dynamic_import, "{helper}");
+        }
+    }
+}
+
+#[test]
 fn introspecting_helper_observes_objects_supplied_by_its_caller() {
     let base = tree(&[
         (
@@ -348,6 +393,49 @@ fn python_read_as_data_does_not_execute_its_imports_or_introspection() {
             after.impact
         );
         assert_eq!(key(&before, TEST), key(&after, TEST), "{changed}");
+    }
+}
+
+#[test]
+fn source_reader_aliases_in_terminal_assets_do_not_promote_execution_dependencies() {
+    for reader in ["getsource", "getsourcelines", "findsource", "getcomments"] {
+        for payload in [
+            format!("import inspect as i\nfrom unused import value\nsource = i.{reader}(value)\n"),
+            format!(
+                "from inspect import {reader} as gs\nfrom unused import value\nsource = gs(value)\n"
+            ),
+        ] {
+            let base = tree(&[
+                (".pyrn.toml", "unknown_path_policy = \"mapped_only\"\n"),
+                (
+                    TEST,
+                    "from helper import source\ndef test_read():\n    assert source()\n",
+                ),
+                (
+                    "helper.py",
+                    "from normal import value\ndef source():\n    assert value() == 1\n    return open('payload.py').read()\n",
+                ),
+                ("payload.py", &payload),
+                ("normal.py", BEFORE),
+                ("unused.py", BEFORE),
+            ]);
+            for (changed, replacement) in [
+                ("normal.py", AFTER),
+                ("unused.py", "def value():\n    return 99\n"),
+            ] {
+                let mut candidate = base.clone();
+                candidate.insert(changed, replacement.as_bytes().to_vec());
+                let opts = PlanOptions::default();
+                let before = plan_python_tests(Some(&base), &base, None, &opts);
+                let after = plan_python_tests(Some(&base), &candidate, None, &opts);
+                assert!(
+                    after.selected_files.is_empty(),
+                    "{changed}: {:?}",
+                    after.impact
+                );
+                assert_eq!(key(&before, TEST), key(&after, TEST), "{changed}");
+            }
+        }
     }
 }
 
