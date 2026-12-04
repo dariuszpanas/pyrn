@@ -97,9 +97,10 @@ pyrn run --repo . --tia --base HEAD --role verify --metrics-kv --metrics-prefix 
 # Built-in Python 3.12+ sys.monitoring coverage
 pyrn run --repo . --cov-sysmon --cov-out .coverage
 
-# Inspect or prune SQLite WAL CAS test cache
-pyrn cache status --repo .
+# Inspect, prune, or clear SQLite WAL CAS test cache
+pyrn cache status --repo .   # alias: `pyrn cache stats`
 pyrn cache prune --repo . --max-age-days 30
+pyrn cache clear --repo .
 
 # Read-only Git commit history TIA replay
 pyrn replay-git --repo . --limit 30 --tier strict
@@ -158,8 +159,9 @@ Downstream Rust tools can depend on `pyrn-core` with `default-features = false` 
 | Code | Meaning |
 | :--- | :--- |
 | `0` | All selected tests passed (or passed on rerun as `flaky`), or informational command succeeded |
-| `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), or stopped daemon status |
-| `2` | Invalid CLI usage, configuration error, or operational/runtime error |
+| `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), stopped daemon status, or unhealthy `pyrn doctor` |
+| `2` | Collection error, invalid CLI usage, configuration error, or operational/runtime error |
+| `4` | Pytest usage error (invalid `-m` / `-k` filter expression or missing explicit `file::nodeid` target) |
 | `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits with `--fail-on-empty` (or `--no-tests-exit-code 5`) |
 
 ## Project Status

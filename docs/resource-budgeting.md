@@ -22,7 +22,7 @@ auto_workers = max(1, min(
 
 For cold runs under `-w auto`, two additional caps avoid over-spawning cold Python interpreters on small suites:
 
-1. **Workload-aware cold right-sizing (`small_suite_budget`)**: `recommend_worker_count` right-sizes CPU-balanced cold runs proportionally to estimated work (using historical timings when available or static test/file/lane heuristics on cold runs) so tiny fast suites do not pay 16–32 cold interpreter spawns while skewed, DB-heavy, or I/O-heavy suites saturate the pool.
+1. **Workload-aware cold right-sizing (`small_suite_budget`)**: `recommend_worker_count` right-sizes CPU-balanced cold runs proportionally to estimated work (using historical timings when available or static `@pytest.mark.parametrize` cardinality, class-method, file, and lane heuristics on cold runs) so tiny fast suites do not pay 16–32 cold interpreter spawns while heavy parametrized, class-heavy, skewed, DB-heavy, or I/O-heavy suites saturate the pool.
 2. **Scheduled work unit cap (`scheduled_units`)**: when `0 < scheduled_units < selected`, `pyrn` caps the final count at `scheduled_units` so idle workers are never spawned:
 
 ```text

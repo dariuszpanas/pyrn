@@ -8,8 +8,9 @@ resolution, cache/daemon scoping, or fail-closed TIA fallbacks.
 | Exit code | Meaning | Typical response |
 | --- | --- | --- |
 | `0` | All selected tests passed (or passed on rerun as `flaky`), or informational command succeeded | Continue the workflow; inspect `tests_flaky` if reruns are enabled |
-| `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), or stopped daemon status | Inspect failure summaries, `CrashCapsule`, or start the daemon |
-| `2` | Invalid CLI usage, configuration error, or operational/runtime error | Fix flags, Python interpreter path, Git ref, or cache permissions |
+| `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), stopped daemon status, or unhealthy `pyrn doctor` (missing Python/`pytest`) | Inspect failure summaries, `CrashCapsule`, `pyrn doctor`, or start the daemon |
+| `2` | Collection error, invalid CLI usage, configuration/coverage config error, or operational/runtime error | Fix collection/syntax errors, flags, `--cov-config`, Python path, Git ref, or cache permissions |
+| `4` | Pytest usage error (invalid `-m` / `-k` filter expression or missing explicit `file::nodeid` target) | Fix the marker/keyword expression or verify the nodeid path |
 | `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits with `--fail-on-empty` (or `--no-tests-exit-code 5`) | Check `testpaths`, `-m`/`-k` selectors, or target paths |
 
 When using `--json`, inspect stderr separately on exit `2`—CLI argument errors and operational
@@ -76,12 +77,18 @@ the captured Python `stderr` instead of waiting for the 60-second startup timeou
 
 The warm daemon (`pyrn daemon start`) tracks repository state automatically:
 
-- **Source, `conftest.py`, config, or migration edits:** `pyrn` computes a BLAKE3 `core_epoch` and
-  `migrations_hash` before every warm run and transparently recycles the entire worker pool
-  whenever either changes.
+- **Source, `conftest.py`, repo asset, config, or migration edits:** `pyrn` computes a BLAKE3
+  `core_epoch` (walking unlimited directory depth, including non-Python repo data assets and
+  cycle-safe symlinks) and `migrations_hash` before every warm run and transparently recycles the
+  entire worker pool whenever either changes.
 - **Test-only edits or deletions:** including same-second, same-size edits, `pyrn` broadcasts
-  `Invalidate` to every worker (busy or idle) before dispatch; any worker that fails to acknowledge
-  is killed and respawned automatically.
+  `Invalidate` to every worker (busy or idle) before dispatch, evicting modified modules,
+  transitive repository importers, and parent package attributes while invalidating import caches;
+  any worker that fails to acknowledge is killed and respawned automatically.
+- **Daemon stability and diagnostics:** `pyrn daemon start` refuses duplicate starts for the same
+  `(role, repo, python)`, automatically cleans stale `daemon.json` files, keeps `pyrn daemon
+  status` non-blocking during active runs, and isolates transient `conftest.py` or RPC errors via
+  `DaemonResponse::Error` without terminating the daemon.
 
 If `pyrn run --daemon` reports `no active warm daemon found` or connection refused:
 
@@ -107,11 +114,14 @@ and preserves `DJANGO_SETTINGS_MODULE` across dynamic trace re-keying.
 - If a test reads custom environment variables outside `DJANGO_*`/`RAY_*`, either enable `--trace`
   (automatic `os.environ` read proxy) or add their prefixes to `[tia].env_allowlist_prefixes` in
   `.pyrn.toml`.
-- To inspect or clear stale entries for one role:
+- To inspect, prune, or completely reset the cache for one role (for example, after manual edits
+  or filesystem issues—note `pyrn` also auto-quarantines and recreates corrupt SQLite cache DBs
+  with a `stderr` warning):
 
 ```sh
-pyrn cache status --repo . --role agent
+pyrn cache status --repo . --role agent   # or `pyrn cache stats`
 pyrn cache prune --repo . --role agent --only-role --max-age-days 0
+pyrn cache clear --repo . --role agent
 ```
 
 ## Python 3.12+ `sys.monitoring` and `--cov-sysmon`

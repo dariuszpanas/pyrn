@@ -56,11 +56,12 @@ This prevents an untrusted candidate branch or pull request from editing `.pyrn.
 Before spawning each Python worker, `WorkerSandbox` constructs a clean runtime boundary:
 
 - Strips ambient pytest, xdist, bytecode, color, and coverage environment variables
-  (`PYTEST_CURRENT_TEST`, `PYTEST_XDIST_*`, `PYTEST_ADDOPTS`, `PYTHONDONTWRITEBYTECODE`,
-  `FORCE_COLOR`, `CLICOLOR_FORCE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_*`).
+  (`PYTEST_CURRENT_TEST`, `PYTEST_XDIST_*`, `PYTHONDONTWRITEBYTECODE`, `FORCE_COLOR`,
+  `CLICOLOR_FORCE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_*`) and sanitizes `PYTEST_ADDOPTS`
+  to remove conflicting `xdist`/`pytest-cov` flags.
 - Assigns a dedicated RAII-cleaned ephemeral temp directory (`TMPDIR`, `TEMP`, `TMP`) that is
-  removed when the worker exits, plus an isolated persistent external `PYTHONPYCACHEPREFIX`
-  outside the repository tree.
+  removed when the worker exits, plus a per-repository isolated persistent external
+  `PYTHONPYCACHEPREFIX` outside the repository tree.
 - Assigns a process-seeded, loopback-probed disjoint block of 100 loopback ports
   (`PYRN_PORT_START`..`PYRN_PORT_END` and `DJANGO_LIVE_TEST_SERVER_ADDRESS`) to prevent
   cross-worker and cross-invocation socket collisions.

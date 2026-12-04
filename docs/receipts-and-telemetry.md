@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- |
 | `--receipt-out <PATH>` | File | `CompactReceipt` (`pyrn.receipt.v1`) | `<= 2,048 B` hard ceiling | Gate evaluators, status checks, audit logs |
 | `--json` | `stdout` | `pyrn.v1` JSON envelope | Unbounded (compact envelope) | Scripts and CI steps reading structured output |
-| `--json-out <PATH>` | File (`pyrn run` only) | Pretty `RunReport` JSON (includes every `TestRecord`, `WorkerStats`, and optional `traces`) | Unbounded | Post-run analytics, JUnit converters, slow-test reports |
+| `--json-out <PATH>` | File (`pyrn run` only) | Pretty `RunReport` JSON (includes every `TestRecord`, `WorkerStats`, optional `traces`, plus `impact`, `full_fallback_reasons`, and `cas_reads_bypassed` when applicable) | Unbounded | Post-run analytics, JUnit converters, slow-test reports |
 | `--ndjson` | `stdout` (`pyrn run` only) | One `StreamEvent` JSON object per line | Per-event line | Live progress UIs and streaming log parsers |
 | `--metrics-kv` | `stdout` (`run`, `plan`) | Single `<PREFIX> key=<i64> ...` line | Fixed 22 integer fields | Regex/awk CI metric scrapers |
 
@@ -33,6 +33,9 @@
 | `tests_passed` | `usize` | Executed tests with outcome `passed`. |
 | `tests_failed` | `usize` | Sum of `failed + errors + timed_out + crashed` in `run` (`0` in `plan`). |
 | `tests_skipped` | `usize` | Executed tests with outcome `skipped`. |
+| `tests_xfailed` | `usize` | Executed tests with outcome `xfailed` (`#[serde(default)]`). |
+| `tests_xpassed` | `usize` | Executed tests with outcome `xpassed` (`#[serde(default)]`). |
+| `tests_errors` | `usize` | Executed tests with outcome `error` (`#[serde(default)]`). |
 | `tests_flaky` | `usize` | Tests that initially failed and passed on `--reruns`. |
 | `worker_restarts` | `u32` | Total worker respawns caused by crashes or watchdog timeouts. |
 | `fast_path_tests` | `usize` | Executed tests served by the hybrid direct fast-path. |
@@ -60,6 +63,9 @@
   "tests_passed": 35,
   "tests_failed": 1,
   "tests_skipped": 0,
+  "tests_xfailed": 0,
+  "tests_xpassed": 0,
+  "tests_errors": 0,
   "tests_flaky": 0,
   "worker_restarts": 0,
   "fast_path_tests": 24,
@@ -97,10 +103,10 @@ When a run encounters at least one failing test (`TestOutcome::is_failure()`) or
 | Precedence | `ExecVerdict` | Condition | CLI exit code |
 | --- | --- | --- | --- |
 | 1 | `timed_out` | `timed_out > 0` | `1` |
-| 2 | `failed` | `failed > 0 \|\| errors > 0 \|\| crashed > 0 \|\| !collection_errors.is_empty()` | `1` |
+| 2 | `failed` | `failed > 0 \|\| errors > 0 \|\| crashed > 0` | `1` |
 | 3 | `flaky` | `flaky > 0` (all failures recovered on `--reruns`) | `0` |
 | 4 | `pass` | No failures, timeouts, collection errors, or flakes | `0` |
-| — | `config_error` | Configuration or runtime setup error | `2` |
+| — | `config_error` | Collection error (`2`), invalid CLI / config / operational error (`2`), or pytest usage error (`-m`/`-k` syntax error or missing explicit `file::nodeid`, `4`) | `2` or `4` |
 
 ### `TestOutcome`
 
@@ -168,6 +174,8 @@ Emitted when a worker crashes or exceeds the watchdog timeout and remaining test
 
 ### `run_finished`
 
+Emitted as `RunFinishedDetailed` (backwards-compatible with `StreamEvent::RunFinished` plus `errors`, `xfailed`, and `xpassed`):
+
 ```json
 {
   "type": "run_finished",
@@ -178,14 +186,17 @@ Emitted when a worker crashes or exceeds the watchdog timeout and remaining test
   "cached": 0,
   "failed": 0,
   "skipped": 2,
+  "errors": 0,
+  "xfailed": 0,
+  "xpassed": 0,
   "flaky": 0,
   "timed_out": 0,
   "crashed": 0
 }
 ```
 
-!!! note "Live streaming vs report replay"
-    Uncached cold runs stream `run_started`, `test_finished`, `worker_fault`, and `run_finished` live as events happen. Warm-daemon runs and runs with `tests_cached > 0` replay `run_started`, sorted `test_finished` records, and `run_finished` from the completed `RunReport` (so `worker_fault` events are only emitted during live uncached cold runs).
+!!! note "Consistent cold and warm-daemon NDJSON streams"
+    Both cold runs and warm `--daemon` runs emit matching `run_started`, `test_finished`, `worker_fault` (on timeouts/crashes), and detailed `run_finished` events. When `--ndjson` is set, `--metrics-kv` stdout output is suppressed so `stdout` stays strictly valid JSONL.
 
 ## `--metrics-kv` key catalog
 
@@ -228,17 +239,18 @@ All `--json` subcommands emit a versioned envelope with `"schema_version": "pyrn
 
 | Command | `"command"` value | Key top-level fields |
 | --- | --- | --- |
-| `pyrn run --json` | `"run"` | `ok`, `exit_code`, `empty_selection`, `receipt`, `receipt_bytes`, `cache_seeded`, `resource_budget`, `metrics_kv`, `impact` (plus optional `collect_only`/`collected_nodeids` and `coverage_reports`/`coverage_threshold_error`/`coverage_term_report`) |
+| `pyrn run --json` | `"run"` | `ok`, `exit_code`, `empty_selection`, `receipt`, `receipt_bytes`, `cache_seeded`, `resource_budget`, `metrics_kv`, `impact` (plus optional `cas_reads_bypassed`, `collect_only`/`collected_nodeids`, and `coverage_reports`/`coverage_threshold_error`/`coverage_term_report`) |
 | `pyrn plan --json` | `"plan"` | `ok`, `env_fingerprint`, `project_fingerprint`, `parse_and_hash_ms`, `graph_build_ms`, `impact`, `selected_files`, `selected_nodeids_count`, `cache_keys_count`, `metrics_kv`, `receipt`, `receipt_bytes` |
 | `pyrn daemon status --json` | `"daemon.status"` | `running`, `daemon` (when running) or `detail` (when stopped) |
 | `pyrn daemon stop --json` | `"daemon.stop"` | `ok`, `response` |
 | `pyrn cache status --json` | `"cache.status"` | `ok`, `cas_db_path`, `db_size_bytes`, `role`, `stats` |
 | `pyrn cache prune --json` | `"cache.prune"` | `ok`, `cas_db_path`, `max_age_days`, `role_filter`, `removed`, `remaining_stats` |
+| `pyrn cache clear --json` | `"cache.clear"` | `ok`, `cas_db_path`, `cleared` |
 | `pyrn config show --json` | `"config.show"` | `ok`, `project_root`, `sources`, `config` |
 | `pyrn config init --json` | `"config.init"` | `ok`, `path`, `overwritten` |
 | `pyrn self status --json` | `"self.status"` | `ok`, `status` |
 | `pyrn self update --json` | `"self.update"` | `ok`, `dry_run`, `requested_version`, `install_owner`, `message` |
-| `pyrn doctor --json` | `"doctor"` | `ok`, `doctor` (`DoctorReport`), `slowest_historical_files_ms` |
+| `pyrn doctor --json` | `"doctor"` | `ok` (`true` when Python and `pytest` are available, else `false` with exit `1`), `doctor` (`DoctorReport`), `slowest_historical_files_ms` |
 | `pyrn replay-git --json` | *(direct `ReplaySummary`)* | `commits_analyzed`, `tier`, `symbol_level_tia`, `cochange_recall_pct`, `median_speedup`, `mean_reduction_pct`, `rows` |
 
 ## Related guides

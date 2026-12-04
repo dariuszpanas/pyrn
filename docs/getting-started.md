@@ -163,8 +163,9 @@ tests and files).
 | Exit code | Meaning |
 | --- | --- |
 | `0` | All selected tests passed (or passed on rerun as `flaky`), or informational command succeeded |
-| `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), or stopped daemon status |
-| `2` | Invalid CLI usage, configuration error, or operational/runtime error |
+| `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), stopped daemon status, or unhealthy `pyrn doctor` |
+| `2` | Collection error, invalid CLI usage, configuration error, or operational/runtime error |
+| `4` | Pytest usage error (invalid `-m` / `-k` filter expression or missing explicit `file::nodeid` target) |
 | `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits when `--fail-on-empty` (or `--no-tests-exit-code 5`) is enabled |
 
 ## 4. Enable the persistent warm-daemon TDD loop
