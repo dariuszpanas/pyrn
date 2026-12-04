@@ -2699,27 +2699,24 @@ fn find_top_level_colon(stmt: &str) -> Option<usize> {
 fn find_top_level_assign(stmt: &str) -> Option<(&str, &str)> {
     let bytes = stmt.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
+    let mut quote: Option<char> = None;
     let mut escape = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    for (i, ch) in stmt.char_indices() {
         if let Some(q) = quote {
             if escape {
                 escape = false;
-            } else if b == b'\\' {
+            } else if ch == '\\' {
                 escape = true;
-            } else if b == q {
+            } else if ch == q {
                 quote = None;
             }
-            i += 1;
             continue;
         }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'=' if depth == 0 => {
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => {
                 let prev = i.checked_sub(1).map(|p| bytes[p]);
                 let next = bytes.get(i + 1).copied();
                 let is_non_assign = matches!(
@@ -2752,7 +2749,6 @@ fn find_top_level_assign(stmt: &str) -> Option<(&str, &str)> {
             }
             _ => {}
         }
-        i += 1;
     }
     None
 }
@@ -3094,39 +3090,36 @@ fn split_top_level_keyword_all<'a>(expr: &'a str, kw: &str) -> Vec<&'a str> {
 }
 
 fn split_top_level_comparison(expr: &str) -> Option<(&str, &'static str, &str)> {
-    let bytes = expr.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
+    let mut quote: Option<char> = None;
     let mut escape = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    for (i, ch) in expr.char_indices() {
         if let Some(q) = quote {
             if escape {
                 escape = false;
-            } else if b == b'\\' {
+            } else if ch == '\\' {
                 escape = true;
-            } else if b == q {
+            } else if ch == q {
                 quote = None;
             }
-            i += 1;
             continue;
         }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
-                if expr[i..].starts_with("==") {
-                    return Some((expr[..i].trim(), "==", expr[i + 2..].trim()));
+                let tail = &expr[i..];
+                if let Some(rhs) = tail.strip_prefix("==") {
+                    return Some((expr[..i].trim(), "==", rhs.trim()));
                 }
-                if expr[i..].starts_with("!=") {
-                    return Some((expr[..i].trim(), "!=", expr[i + 2..].trim()));
+                if let Some(rhs) = tail.strip_prefix("!=") {
+                    return Some((expr[..i].trim(), "!=", rhs.trim()));
                 }
                 let prev_ident =
                     i > 0 && expr[..i].chars().next_back().is_some_and(is_py_ident_char);
-                if !prev_ident && expr[i..].starts_with("not ") {
-                    let after_not = expr[i + 4..].trim_start();
+                if !prev_ident && let Some(after_not_raw) = tail.strip_prefix("not ") {
+                    let after_not = after_not_raw.trim_start();
                     if let Some(after_in) = after_not.strip_prefix("in")
                         && !after_in.chars().next().is_some_and(is_py_ident_char)
                     {
@@ -3134,7 +3127,7 @@ fn split_top_level_comparison(expr: &str) -> Option<(&str, &'static str, &str)> 
                     }
                 }
                 if !prev_ident
-                    && let Some(after_in) = expr[i..].strip_prefix("in")
+                    && let Some(after_in) = tail.strip_prefix("in")
                     && !after_in.chars().next().is_some_and(is_py_ident_char)
                 {
                     return Some((expr[..i].trim(), "in", after_in.trim()));
@@ -3142,7 +3135,6 @@ fn split_top_level_comparison(expr: &str) -> Option<(&str, &'static str, &str)> 
             }
             _ => {}
         }
-        i += 1;
     }
     None
 }
@@ -3961,29 +3953,25 @@ fn inspect_non_decorator_fixture_calls(code: &str, out: &mut ParsedFileFixtureSc
     if !code.contains("fixture(") {
         return;
     }
-    let bytes = code.as_bytes();
-    let mut quote: Option<u8> = None;
+    let mut quote: Option<char> = None;
     let mut escape = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    for (i, ch) in code.char_indices() {
         if let Some(q) = quote {
             if escape {
                 escape = false;
-            } else if b == b'\\' {
+            } else if ch == '\\' {
                 escape = true;
-            } else if b == q {
+            } else if ch == q {
                 quote = None;
             }
-            i += 1;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            i += 1;
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
             continue;
         }
-        if code[i..].starts_with("fixture(")
+        if ch == 'f'
+            && code[i..].starts_with("fixture(")
             && (i == 0 || !code[..i].chars().next_back().is_some_and(is_py_ident_char))
         {
             let before = &code[..i];
@@ -4018,7 +4006,6 @@ fn inspect_non_decorator_fixture_calls(code: &str, out: &mut ParsedFileFixtureSc
                 out.has_module_or_dynamic = true;
             }
         }
-        i += 1;
     }
 }
 
@@ -6316,7 +6303,7 @@ pub fn discover_test_files(
 }
 
 fn is_py_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
+    ch.is_alphanumeric() || ch == '_'
 }
 
 const MAX_MARKER_CNF_CLAUSES: usize = 32;
