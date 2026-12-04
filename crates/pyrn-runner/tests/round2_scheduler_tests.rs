@@ -4693,3 +4693,189 @@ async fn pr93_pytest_addopts_basetemp_and_looponfail_preserve_worker_sandboxes_a
         );
     }
 }
+
+#[tokio::test]
+async fn pr93_pytest_addopts_applied_once_for_repeatable_and_counted_options() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("repeatable addopts repo tempdir");
+    let root = dir.path();
+    let cache = tempfile::tempdir().expect("repeatable addopts cache tempdir");
+    let out_dir = tempfile::tempdir().expect("repeatable addopts out tempdir");
+    let observed_path = out_dir.path().join("observed.json");
+    let observed_py = observed_path.to_string_lossy().replace('\\', "/");
+
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        concat!(
+            "def pytest_addoption(parser):\n",
+            "    parser.addoption('--case', action='append', default=[])\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_repeatable.py"),
+        format!(
+            concat!(
+                "import json, os, pathlib\n",
+                "OUT = pathlib.Path({out:?})\n",
+                "def test_case_option(request):\n",
+                "    OUT.write_text(\n",
+                "        json.dumps({{\n",
+                "            'cases': list(request.config.getoption('--case')),\n",
+                "            'verbose': int(request.config.option.verbose),\n",
+                "            'env_addopts': os.environ.get('PYTEST_ADDOPTS'),\n",
+                "        }}),\n",
+                "        encoding='utf-8',\n",
+                "    )\n",
+            ),
+            out = observed_py,
+        ),
+    )
+    .unwrap();
+
+    let read_observed = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&observed_path).expect("read observed.json"))
+            .expect("parse observed.json")
+    };
+
+    // 1. Cold run: `PYTEST_ADDOPTS="--case sample -v"` must be applied once (not duplicated)
+    //    while preserving `os.environ["PYTEST_ADDOPTS"]` visibility inside the test.
+    let mut env_single = std::collections::BTreeMap::new();
+    env_single.insert("PYTEST_ADDOPTS".to_owned(), "--case sample -v".to_owned());
+    let r1 = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env_single,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run PYTEST_ADDOPTS single repeatable option");
+    assert_eq!(r1.exit_code, 0, "{r1:?}");
+    assert_eq!(r1.passed, 1);
+    let obs1 = read_observed();
+    assert_eq!(
+        obs1["cases"],
+        serde_json::json!(["sample"]),
+        "PYTEST_ADDOPTS repeatable option must not be duplicated: {obs1}"
+    );
+    assert_eq!(
+        obs1["verbose"],
+        serde_json::json!(1),
+        "PYTEST_ADDOPTS counted -v must not be double-counted: {obs1}"
+    );
+    assert_eq!(
+        obs1["env_addopts"],
+        serde_json::json!("--case sample -v"),
+        "os.environ[PYTEST_ADDOPTS] must remain visible to tests after config boot: {obs1}"
+    );
+
+    // 2. Cold run: `PYTEST_ADDOPTS="--case env_val -v"` + CLI `--case cli_val -v` must yield
+    //    `["env_val", "cli_val"]` and `verbose == 2` in exact pytest precedence order.
+    let mut env_plus_cli = std::collections::BTreeMap::new();
+    env_plus_cli.insert("PYTEST_ADDOPTS".to_owned(), "--case env_val -v".to_owned());
+    let r2 = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.path().to_path_buf()),
+        extra_pytest_args: vec!["--case".to_owned(), "cli_val".to_owned(), "-v".to_owned()],
+        env_overrides: env_plus_cli,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run PYTEST_ADDOPTS + CLI repeatable option");
+    assert_eq!(r2.exit_code, 0, "{r2:?}");
+    assert_eq!(r2.passed, 1);
+    let obs2 = read_observed();
+    assert_eq!(
+        obs2["cases"],
+        serde_json::json!(["env_val", "cli_val"]),
+        "PYTEST_ADDOPTS + CLI repeatable option order/count mismatch: {obs2}"
+    );
+    assert_eq!(obs2["verbose"], serde_json::json!(2), "{obs2}");
+
+    // 3. Warm daemon run: per-request `PYTEST_ADDOPTS` + CLI repeatable options must apply once
+    //    both across recycles and across warm worker reuse.
+    let daemon_cache = tempfile::tempdir().expect("repeatable daemon cache tempdir");
+    let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    }));
+    let mut ready = false;
+    for _ in 0..100 {
+        if matches!(
+            daemon_status(root, &py, SlotRole::Agent, Some(daemon_cache.path())).await,
+            Ok(DaemonResponse::Status { .. })
+        ) {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "daemon failed to start");
+
+    let mut daemon_env1 = std::collections::BTreeMap::new();
+    daemon_env1.insert("PYTEST_ADDOPTS".to_owned(), "--case env_val".to_owned());
+    let d_cfg1 = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        extra_pytest_args: vec!["--case".to_owned(), "cli_val".to_owned()],
+        env_overrides: daemon_env1,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+    let dr1 = execute_via_daemon(&d_cfg1).await.expect("daemon run 1");
+    assert_eq!(dr1.exit_code, 0, "{dr1:?}");
+    assert_eq!(
+        read_observed()["cases"],
+        serde_json::json!(["env_val", "cli_val"])
+    );
+
+    // Identical second daemon run reuses warm worker pool without duplicating options.
+    let dr2 = execute_via_daemon(&d_cfg1).await.expect("daemon run 2");
+    assert_eq!(dr2.exit_code, 0, "{dr2:?}");
+    assert_eq!(
+        dr2.pool_ready_ms, 0,
+        "identical daemon request must stay warm"
+    );
+    assert_eq!(
+        read_observed()["cases"],
+        serde_json::json!(["env_val", "cli_val"])
+    );
+
+    // Changing PYTEST_ADDOPTS on Run 3 recycles and applies `--case sample` exactly once.
+    let mut daemon_env3 = std::collections::BTreeMap::new();
+    daemon_env3.insert("PYTEST_ADDOPTS".to_owned(), "--case sample".to_owned());
+    let dr3 = execute_via_daemon(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(daemon_cache.path().to_path_buf()),
+        env_overrides: daemon_env3,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run 3");
+    assert_eq!(dr3.exit_code, 0, "{dr3:?}");
+    assert_eq!(read_observed()["cases"], serde_json::json!(["sample"]));
+
+    let _ = daemon_stop(root, &py, SlotRole::Agent, Some(daemon_cache.path())).await;
+    let _ = server.await;
+}

@@ -396,6 +396,10 @@ pub struct WorkerSpawnSpec {
     pub tainted_markers: Vec<String>,
     pub tainted_fixtures: Vec<String>,
     pub extra_pytest_args: Vec<String>,
+    /// True when `extra_pytest_args` already includes sanitized tokens from `PYTEST_ADDOPTS`,
+    /// instructing `pyrn_worker.py` to suppress `os.environ["PYTEST_ADDOPTS"]` during pytest config
+    /// parsing so repeatable options (`action="append"`, `-v`, `-W`, `-o`, etc.) are applied once.
+    pub env_addopts_forwarded: bool,
     pub env_overrides: BTreeMap<String, String>,
     pub passthrough_stdout: bool,
     pub host: String,
@@ -588,6 +592,7 @@ fn build_worker_boot_json(
         "cov_omit": spec.cov_omit,
         "cov_config": spec.cov_config.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "extra_pytest_args": spec.extra_pytest_args,
+        "env_addopts_forwarded": spec.env_addopts_forwarded,
     })
     .to_string()
 }
@@ -1313,6 +1318,7 @@ async fn execute_cold_run_inner(
             &cfg.extra_pytest_args,
             env_addopts.as_deref(),
         ),
+        env_addopts_forwarded: true,
         env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,
         host: "127.0.0.1".to_owned(),
@@ -3892,6 +3898,7 @@ mod tests {
             tainted_markers: Vec::new(),
             tainted_fixtures: Vec::new(),
             extra_pytest_args: Vec::new(),
+            env_addopts_forwarded: false,
             env_overrides: BTreeMap::new(),
             passthrough_stdout: false,
         };

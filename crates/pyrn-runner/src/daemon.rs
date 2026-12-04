@@ -467,6 +467,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: initial_worker_args,
+        env_addopts_forwarded: true,
         env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),
@@ -1233,6 +1234,7 @@ async fn execute_daemon_run_locked(
             &effective_raw_extra_args,
             effective_env_addopts,
         );
+        rt.spawn_spec.env_addopts_forwarded = true;
         rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
         rt.spawn_spec.env_overrides = req_env_overrides.clone();
 
