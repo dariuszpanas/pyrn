@@ -7,6 +7,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve raw Python source dependencies across imported helpers, fixtures, mixed import/data-read
+  edges, and dynamic asset traces. Comment-only edits now select affected tests and invalidate their
+  cache keys; execution-reachable source-introspecting helpers conservatively observe the full
+  closure. Ordinary semantic dependencies retain strict-tier comment pruning (`#108`).
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

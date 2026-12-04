@@ -6,7 +6,8 @@
 //!   ONLY via `SymbolFilter::Named(S)`, hashes `M.symbol_scoped_digest(S)` (preamble + intra-file closure
 //!   of `S`), preserving mathematical duality with `DependencyGraph::compute_impact_with_symbols`.
 //! - Automatically upgrades closures to `raw_hash` under `TransitiveImpacted`/`FullVerified` or whenever
-//!   a test uses source introspection (`inspect.getsource`, `__doc__`, `ast.parse`) or parse fallback.
+//!   a test or executable dependency uses source introspection (`inspect.getsource`, `__doc__`,
+//!   `ast.parse`), or the test has parse fallback. Asset reads hash bytes at any closure depth.
 //! - Hashes both test-observed `os.environ` keys (static + dynamic proxy) AND allowlisted environment
 //!   prefixes (e.g. `DJANGO_*`, `RAY_*`) from `PyrnConfig::env_allowlist_prefixes`.
 
@@ -15,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::graph::{CacheSafety, DependencyGraph, SymbolFilter, edge_is_only_repo_asset};
+use crate::graph::{CacheSafety, DependencyGraph, SymbolFilter};
 use crate::parser::is_sandbox_managed_env_key;
 use crate::receipt::ConfidenceTier;
 use crate::tree::{DOMAIN_COLLECTION_KEY, DOMAIN_TEST_KEY};
@@ -78,9 +79,9 @@ impl DependencyGraph {
                         .get(tf)
                         .map(|p| p.uses_source_introspection || p.parse_fallback)
                         .unwrap_or(true);
+                let closure = self.dependency_closure(tf, symbol_aware && !uses_raw);
+                let uses_raw = uses_raw || closure.source_introspection;
                 let use_sym = symbol_aware && !uses_raw;
-                let closure = self.transitive_deps_detailed(tf, use_sym);
-                let direct_edges = self.forward_deps.get(tf);
 
                 let mut missing_dep: Option<String> = None;
                 let mut hasher = blake3::Hasher::new();
@@ -93,13 +94,10 @@ impl DependencyGraph {
                     b"ast\0"
                 });
 
-                for (dep, sym_filter) in &closure {
+                for (dep, sym_filter) in &closure.paths {
                     hasher.update(dep.as_bytes());
                     hasher.update(b"=");
-                    let is_direct_raw_asset = direct_edges
-                        .and_then(|m| m.get(dep))
-                        .is_some_and(edge_is_only_repo_asset);
-                    if uses_raw || is_direct_raw_asset {
+                    if uses_raw || closure.raw_sources.contains(dep) {
                         match self.raw_hashes.get(dep) {
                             Some(d) => {
                                 hasher.update(d.as_bytes());
@@ -155,7 +153,7 @@ impl DependencyGraph {
                 (
                     tf.clone(),
                     (
-                        closure.len(),
+                        closure.paths.len(),
                         uses_raw,
                         use_sym,
                         closure_digest,

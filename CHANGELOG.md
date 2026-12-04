@@ -8,6 +8,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Fixed
+
+- Propagate raw-source dependency observation through helpers and fixtures so source-data and
+  introspection tests rerun after comment edits and receive new cache keys (`#108`).
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
