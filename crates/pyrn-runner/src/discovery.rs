@@ -769,6 +769,8 @@ pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) config: PyrnConfig,
     pub(crate) doctest_modules: bool,
     pub(crate) explicit_testpaths: bool,
+    pub(crate) active_plugins: Vec<String>,
+    pub(crate) extra_pythonpath: Vec<String>,
 }
 
 fn read_text_lossy(path: &Path) -> Option<String> {
@@ -966,11 +968,21 @@ impl PyrnDiscoveryOverrides {
     }
 }
 
+fn extend_unique_strings(dst: &mut Vec<String>, items: Vec<String>) {
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !dst.iter().any(|existing| existing == trimmed) {
+            dst.push(trimmed.to_owned());
+        }
+    }
+}
+
 fn apply_toml_pytest_table(
     cfg: &mut PyrnConfig,
     table: &toml::Value,
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
+    extra_pythonpath: &mut Vec<String>,
     pyrn_overrides: PyrnDiscoveryOverrides,
 ) {
     if let Some(v) = extract_toml_str_list(table.get("testpaths")) {
@@ -999,6 +1011,9 @@ fn apply_toml_pytest_table(
     {
         cfg.norecursedirs = v;
     }
+    if let Some(v) = extract_toml_str_list(table.get("pythonpath")) {
+        extend_unique_strings(extra_pythonpath, v);
+    }
     let tokens = extract_toml_addopts_tokens(table.get("addopts"));
     if !tokens.is_empty() {
         *config_addopts_tokens = tokens;
@@ -1010,6 +1025,7 @@ fn apply_ini_pytest_entries(
     entries: &BTreeMap<String, String>,
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
+    extra_pythonpath: &mut Vec<String>,
     pyrn_overrides: PyrnDiscoveryOverrides,
 ) {
     if !pyrn_overrides.testpaths
@@ -1053,6 +1069,9 @@ fn apply_ini_pytest_entries(
             cfg.norecursedirs = v;
         }
     }
+    if let Some(raw) = entries.get("pythonpath") {
+        extend_unique_strings(extra_pythonpath, split_ini_values(raw));
+    }
     if let Some(raw) = entries.get("addopts") {
         *config_addopts_tokens = split_shell_tokens(raw);
     }
@@ -1063,6 +1082,7 @@ fn load_explicit_pytest_config_file(
     cfg_path: &Path,
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
+    extra_pythonpath: &mut Vec<String>,
 ) {
     let Some(text) = read_text_lossy(cfg_path) else {
         return;
@@ -1082,6 +1102,7 @@ fn load_explicit_pytest_config_file(
     cfg.norecursedirs = defaults.norecursedirs;
     *explicit_testpaths = false;
     config_addopts_tokens.clear();
+    extra_pythonpath.clear();
 
     let no_overrides = PyrnDiscoveryOverrides::default();
     if is_toml {
@@ -1092,6 +1113,7 @@ fn load_explicit_pytest_config_file(
                     tbl,
                     explicit_testpaths,
                     config_addopts_tokens,
+                    extra_pythonpath,
                     no_overrides,
                 );
             } else if let Some(tbl) = val
@@ -1105,6 +1127,7 @@ fn load_explicit_pytest_config_file(
                     tbl,
                     explicit_testpaths,
                     config_addopts_tokens,
+                    extra_pythonpath,
                     no_overrides,
                 );
             } else if let Some(tbl) = val
@@ -1117,6 +1140,7 @@ fn load_explicit_pytest_config_file(
                     tbl,
                     explicit_testpaths,
                     config_addopts_tokens,
+                    extra_pythonpath,
                     no_overrides,
                 );
             }
@@ -1129,6 +1153,7 @@ fn load_explicit_pytest_config_file(
             &entries,
             explicit_testpaths,
             config_addopts_tokens,
+            extra_pythonpath,
             PyrnDiscoveryOverrides::default(),
         );
     }
@@ -1139,6 +1164,7 @@ fn inspect_project_pytest_configs(
     cfg: &mut PyrnConfig,
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
+    extra_pythonpath: &mut Vec<String>,
 ) {
     // Record discovery fields explicitly overridden by `.pyrn.toml`, `pyrn.toml`, or `[tool.pyrn]`
     // so lower-precedence native `pytest.toml` / `[tool.pytest]` defaults never clobber them.
@@ -1186,12 +1212,16 @@ fn inspect_project_pytest_configs(
                     tbl,
                     explicit_testpaths,
                     config_addopts_tokens,
+                    extra_pythonpath,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some(native_toml.to_owned());
             } else {
                 if extract_toml_str_list(tbl.get("testpaths")).is_some() {
                     *explicit_testpaths = true;
+                }
+                if let Some(v) = extract_toml_str_list(tbl.get("pythonpath")) {
+                    extend_unique_strings(extra_pythonpath, v);
                 }
                 let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
                 if !toks.is_empty() {
@@ -1213,6 +1243,7 @@ fn inspect_project_pytest_configs(
                     &entries,
                     explicit_testpaths,
                     config_addopts_tokens,
+                    extra_pythonpath,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some(ini_name.to_owned());
@@ -1222,6 +1253,9 @@ fn inspect_project_pytest_configs(
                     .is_some_and(|raw| !split_ini_values(raw).is_empty())
                 {
                     *explicit_testpaths = true;
+                }
+                if let Some(raw) = entries.get("pythonpath") {
+                    extend_unique_strings(extra_pythonpath, split_ini_values(raw));
                 }
                 if let Some(raw) = entries.get("addopts") {
                     *config_addopts_tokens = split_shell_tokens(raw);
@@ -1247,12 +1281,16 @@ fn inspect_project_pytest_configs(
                     tbl,
                     explicit_testpaths,
                     config_addopts_tokens,
+                    extra_pythonpath,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some("pyproject.toml".to_owned());
             } else {
                 if extract_toml_str_list(tbl.get("testpaths")).is_some() {
                     *explicit_testpaths = true;
+                }
+                if let Some(v) = extract_toml_str_list(tbl.get("pythonpath")) {
+                    extend_unique_strings(extra_pythonpath, v);
                 }
                 let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
                 if !toks.is_empty() {
@@ -1272,12 +1310,16 @@ fn inspect_project_pytest_configs(
                     tbl,
                     explicit_testpaths,
                     config_addopts_tokens,
+                    extra_pythonpath,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some("pyproject.toml".to_owned());
             } else {
                 if extract_toml_str_list(tbl.get("testpaths")).is_some() {
                     *explicit_testpaths = true;
+                }
+                if let Some(v) = extract_toml_str_list(tbl.get("pythonpath")) {
+                    extend_unique_strings(extra_pythonpath, v);
                 }
                 let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
                 if !toks.is_empty() {
@@ -1299,6 +1341,7 @@ fn inspect_project_pytest_configs(
                     &entries,
                     explicit_testpaths,
                     config_addopts_tokens,
+                    extra_pythonpath,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some(fname.to_owned());
@@ -1308,6 +1351,9 @@ fn inspect_project_pytest_configs(
                     .is_some_and(|raw| !split_ini_values(raw).is_empty())
                 {
                     *explicit_testpaths = true;
+                }
+                if let Some(raw) = entries.get("pythonpath") {
+                    extend_unique_strings(extra_pythonpath, split_ini_values(raw));
                 }
                 if let Some(raw) = entries.get("addopts") {
                     *config_addopts_tokens = split_shell_tokens(raw);
@@ -1367,6 +1413,69 @@ fn parse_pytest_override_args(
     }
 }
 
+fn is_ignored_builtin_or_disabled_plugin(name: &str) -> bool {
+    matches!(
+        name,
+        "pytester"
+            | "_pytest.pytester"
+            | "xdist"
+            | "xdist.looponfail"
+            | "cov"
+            | "pytest_cov"
+            | "cacheprovider"
+            | "faulthandler"
+            | "warnings"
+            | "capture"
+            | "terminal"
+            | "logging"
+            | "doctest"
+            | "junitxml"
+            | "pastebin"
+            | "unraisableexception"
+            | "threadexception"
+            | "stepwise"
+            | "monkeypatch"
+            | "tmpdir"
+            | "setuponly"
+            | "setupplan"
+            | "debugging"
+            | "python"
+            | "unittest"
+    )
+}
+
+fn collect_active_plugins_from_tokens(tokens: &[String], active: &mut Vec<String>) {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        let val = if tok == "-p" {
+            i += 1;
+            let Some(next) = tokens.get(i) else {
+                break;
+            };
+            next.as_str()
+        } else if let Some(rest) = tok.strip_prefix("-p")
+            && !rest.is_empty()
+            && !tok.starts_with("--")
+        {
+            rest
+        } else {
+            i += 1;
+            continue;
+        };
+        let clean = val.trim();
+        if let Some(disabled) = clean.strip_prefix("no:") {
+            active.retain(|p| p != disabled);
+        } else if !clean.is_empty()
+            && !is_ignored_builtin_or_disabled_plugin(clean)
+            && !active.iter().any(|p| p == clean)
+        {
+            active.push(clean.to_owned());
+        }
+        i += 1;
+    }
+}
+
 fn resolve_effective_discovery_config_with_env(
     root_canon: &Path,
     base: &PyrnConfig,
@@ -1376,14 +1485,15 @@ fn resolve_effective_discovery_config_with_env(
     let mut cfg = base.clone();
     let mut explicit_testpaths = base.testpaths != vec!["tests".to_owned()];
     let mut config_addopts_tokens = Vec::new();
+    let mut extra_pythonpath = Vec::new();
 
     let mut cli_config_file: Option<PathBuf> = None;
     let mut cli_overrides = Vec::new();
     let mut cli_doctest_modules = options.doctest_modules;
+    let env_tokens: Vec<String> = env_addopts.map(split_shell_tokens).unwrap_or_default();
 
     // Apply `PYTEST_ADDOPTS` before explicit CLI `-c` / passthrough args (matching pytest).
-    if let Some(env_addopts) = env_addopts {
-        let env_tokens = split_shell_tokens(env_addopts);
+    if !env_tokens.is_empty() {
         parse_pytest_override_args(
             &env_tokens,
             &mut cli_config_file,
@@ -1419,6 +1529,7 @@ fn resolve_effective_discovery_config_with_env(
             &full,
             &mut explicit_testpaths,
             &mut config_addopts_tokens,
+            &mut extra_pythonpath,
         );
     } else {
         inspect_project_pytest_configs(
@@ -1426,6 +1537,7 @@ fn resolve_effective_discovery_config_with_env(
             &mut cfg,
             &mut explicit_testpaths,
             &mut config_addopts_tokens,
+            &mut extra_pythonpath,
         );
     }
 
@@ -1461,18 +1573,30 @@ fn resolve_effective_discovery_config_with_env(
             "norecursedirs" => {
                 cfg.norecursedirs = split_ini_values(&val);
             }
+            "pythonpath" => {
+                extend_unique_strings(&mut extra_pythonpath, split_ini_values(&val));
+            }
             "addopts" => {
-                let toks = split_shell_tokens(&val);
-                addopts_doctest = toks.iter().any(|t| t == "--doctest-modules");
+                config_addopts_tokens = split_shell_tokens(&val);
+                addopts_doctest = config_addopts_tokens
+                    .iter()
+                    .any(|t| t == "--doctest-modules");
             }
             _ => {}
         }
     }
 
+    let mut active_plugins = Vec::new();
+    collect_active_plugins_from_tokens(&config_addopts_tokens, &mut active_plugins);
+    collect_active_plugins_from_tokens(&env_tokens, &mut active_plugins);
+    collect_active_plugins_from_tokens(options.extra_pytest_args, &mut active_plugins);
+
     EffectiveDiscoveryConfig {
         config: cfg,
         doctest_modules: cli_doctest_modules || addopts_doctest,
         explicit_testpaths,
+        active_plugins,
+        extra_pythonpath,
     }
 }
 
@@ -4749,6 +4873,7 @@ fn is_builtin_pytest_fixture(name: &str) -> bool {
             | "capsysbinary"
             | "capfdbinary"
             | "capsysdisabled"
+            | "capteesys"
             | "caplog"
             | "pytestconfig"
             | "recwarn"
@@ -4760,6 +4885,8 @@ fn is_builtin_pytest_fixture(name: &str) -> bool {
             | "pytester"
             | "testdir"
             | "subtests"
+            | "event_loop"
+            | "anyio_backend"
     )
 }
 
@@ -5470,11 +5597,36 @@ struct ExtractedTestFixtures {
     has_dynamic_request: bool,
 }
 
+fn might_request_non_empty_fixtures(content: &str) -> bool {
+    if content.contains("usefixtures(") || content.contains("getfixturevalue(") {
+        return true;
+    }
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if (trimmed.starts_with("def ") || trimmed.starts_with("async def "))
+            && let Some(open) = trimmed.find('(')
+        {
+            let after = trimmed[open + 1..].trim_start();
+            if !(after.starts_with(')')
+                || after.starts_with("self)")
+                || after.starts_with("cls)")
+                || after.starts_with("request)"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_test_requested_fixtures(
     content: &str,
     python_functions: &[String],
     python_classes: &[String],
 ) -> ExtractedTestFixtures {
+    if !might_request_non_empty_fixtures(content) {
+        return ExtractedTestFixtures::default();
+    }
     let mut out = ExtractedTestFixtures::default();
     let logical_lines = split_python_logical_lines(content);
     let mut module_param_names = BTreeSet::<String>::new();
@@ -5499,6 +5651,9 @@ fn extract_test_requested_fixtures(
             let (names, dyn_gv) = extract_getfixturevalue_targets(code);
             out.names.extend(names);
             out.has_dynamic_request |= dyn_gv;
+        }
+        if code.contains("metafunc.parametrize(") {
+            module_param_names.extend(extract_parametrize_calls_direct_argnames(code));
         }
 
         while class_stack
@@ -5620,7 +5775,8 @@ fn resolve_test_file_direct_fixture_imports(
     let has_conftest_unresolved = conftest_scope.is_some_and(|s| {
         !s.unresolved_imported_names.is_empty() || s.has_unresolved_wildcard_or_plugin
     });
-    if !content.contains("pytest_plugins")
+    if requested.is_empty()
+        && !content.contains("pytest_plugins")
         && !content.contains("from ")
         && !has_module_hook_ident
         && !(has_local_fixture && has_conftest_unresolved)
@@ -5747,6 +5903,22 @@ fn resolve_test_file_direct_fixture_imports(
             class_names.insert(d.name.clone());
         }
     }
+    let mut all_known_def_names: BTreeSet<String> =
+        summary.defs.iter().map(|d| d.name.clone()).collect();
+    if let Some(scope) = conftest_scope {
+        all_known_def_names.extend(scope.known_safe_names.iter().cloned());
+        all_known_def_names.extend(scope.module_names.iter().cloned());
+        all_known_def_names.extend(scope.package_names.iter().cloned());
+        all_known_def_names.extend(scope.class_names.iter().cloned());
+    }
+    for d in &summary.defs {
+        if d.params
+            .iter()
+            .any(|p| !is_builtin_pytest_fixture(p) && !all_known_def_names.contains(p))
+        {
+            summary.unresolved_imported_names.insert(d.name.clone());
+        }
+    }
     loop {
         let mut changed = false;
         for d in &summary.defs {
@@ -5804,13 +5976,19 @@ fn resolve_test_file_direct_fixture_imports(
             })
     };
 
+    // Fail closed if any requested fixture cannot be resolved to a built-in pytest fixture,
+    // a `@pytest.mark.parametrize` argname (already excluded), or a provably safe local/conftest/
+    // imported/`-p`-plugin fixture (defending against `pytest11` entry-point plugins and dynamic
+    // fixture registration).
+    let has_unresolved_requested_fixture =
+        requested.iter().any(|r| !known_safe_local_or_conftest(r));
+
     let uses_mod = summary.dynamic_module_scope
         || autouse_mod
+        || has_unresolved_requested_fixture
         || requested
             .iter()
-            .any(|r| module_names.contains(r) || summary.unresolved_imported_names.contains(r))
-        || (summary.has_unresolved_wildcard_or_plugin
-            && requested.iter().any(|r| !known_safe_local_or_conftest(r)));
+            .any(|r| module_names.contains(r) || summary.unresolved_imported_names.contains(r));
     let uses_pkg = summary.dynamic_package_scope
         || autouse_pkg
         || requested.iter().any(|r| package_names.contains(r));
@@ -6457,10 +6635,52 @@ fn file_has_inherited_stateful_class(
     false
 }
 
+fn resolve_cli_plugins_fixture_summary(
+    root_canon: &Path,
+    active_plugins: &[String],
+    pythonpath: &[String],
+) -> ConftestFixtureSummary {
+    if active_plugins.is_empty() {
+        return ConftestFixtureSummary::default();
+    }
+    let mut combined = ConftestFixtureSummary::default();
+    let mut active_stack = HashSet::new();
+    let mut memo = HashMap::new();
+    let anchor = root_canon.join("conftest.py");
+    for plug in active_plugins {
+        if let Some(target) = resolve_module_file_in_repo(root_canon, &anchor, 0, plug, pythonpath)
+        {
+            let sub = parse_module_fixtures_recursive(
+                root_canon,
+                &target,
+                pythonpath,
+                &mut active_stack,
+                &mut memo,
+                0,
+            );
+            combined.dynamic_module_scope |= sub.dynamic_module_scope;
+            combined.dynamic_package_scope |= sub.dynamic_package_scope;
+            combined.dynamic_class_scope |= sub.dynamic_class_scope;
+            combined.has_unresolved_wildcard_or_plugin |= sub.has_unresolved_wildcard_or_plugin;
+            combined
+                .unresolved_imported_names
+                .extend(sub.unresolved_imported_names);
+            combined.defs.extend(sub.defs);
+        } else {
+            // An unresolvable active `-p <plugin>` (external/installed plugin or entry point)
+            // may define `autouse=True` or module-scoped fixtures; fail closed conservatively.
+            combined.dynamic_module_scope = true;
+            combined.has_unresolved_wildcard_or_plugin = true;
+        }
+    }
+    combined
+}
+
 fn resolve_effective_conftest_module_scope<'a>(
     root_canon: &Path,
     file_dir: &Path,
     pythonpath: &[String],
+    root_plugin_summary: &ConftestFixtureSummary,
     file_summary_cache: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     dir_effective_cache: &'a mut HashMap<PathBuf, EffectiveConftestModuleScope>,
 ) -> &'a EffectiveConftestModuleScope {
@@ -6476,12 +6696,13 @@ fn resolve_effective_conftest_module_scope<'a>(
         }
         chain_dirs.reverse();
 
-        let mut all_defs = Vec::new();
-        let mut dynamic_mod = false;
-        let mut dynamic_pkg = false;
-        let mut dynamic_cls = false;
-        let mut unresolved_imported_names = BTreeSet::new();
-        let mut has_unresolved_wildcard_or_plugin = false;
+        let mut all_defs = root_plugin_summary.defs.clone();
+        let mut dynamic_mod = root_plugin_summary.dynamic_module_scope;
+        let mut dynamic_pkg = root_plugin_summary.dynamic_package_scope;
+        let mut dynamic_cls = root_plugin_summary.dynamic_class_scope;
+        let mut unresolved_imported_names = root_plugin_summary.unresolved_imported_names.clone();
+        let mut has_unresolved_wildcard_or_plugin =
+            root_plugin_summary.has_unresolved_wildcard_or_plugin;
 
         let mut module_memo = HashMap::new();
         for dir in chain_dirs {
@@ -6507,6 +6728,16 @@ fn resolve_effective_conftest_module_scope<'a>(
             has_unresolved_wildcard_or_plugin |= summary.has_unresolved_wildcard_or_plugin;
             unresolved_imported_names.extend(summary.unresolved_imported_names.iter().cloned());
             all_defs.extend(summary.defs.iter().cloned());
+        }
+
+        let all_def_names: BTreeSet<String> = all_defs.iter().map(|d| d.name.clone()).collect();
+        for d in &all_defs {
+            if d.params
+                .iter()
+                .any(|p| !is_builtin_pytest_fixture(p) && !all_def_names.contains(p))
+            {
+                unresolved_imported_names.insert(d.name.clone());
+            }
         }
 
         let mut module_names: BTreeSet<String> = BTreeSet::new();
@@ -6753,6 +6984,14 @@ pub(crate) fn discover_test_files_with_options_and_env(
     let expr_forces_serial =
         exclude_markers.is_some_and(|expr| expr_requires_serial_marker(expr, &cfg.serial_markers));
 
+    let mut search_pythonpath = cfg.source_roots.clone();
+    extend_unique_strings(&mut search_pythonpath, effective.extra_pythonpath.clone());
+    let cli_plugin_summary = resolve_cli_plugins_fixture_summary(
+        &root_canon,
+        &effective.active_plugins,
+        &search_pythonpath,
+    );
+
     let seen_entries: Vec<(String, PathBuf)> = seen.into_iter().collect();
     let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
     let mut conftest_effective_cache = HashMap::<PathBuf, EffectiveConftestModuleScope>::new();
@@ -6761,7 +7000,8 @@ pub(crate) fn discover_test_files_with_options_and_env(
         let _ = resolve_effective_conftest_module_scope(
             &root_canon,
             parent_dir,
-            &cfg.source_roots,
+            &search_pythonpath,
+            &cli_plugin_summary,
             &mut conftest_summary_cache,
             &mut conftest_effective_cache,
         );
@@ -6783,20 +7023,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
 
         let parent_dir = abs_path.parent().unwrap_or(&root_canon);
         let conftest_scope = conftest_effective_cache.get(parent_dir);
-        let needs_requested_fixtures = is_py
-            && (content.contains("pytest_plugins")
-                || content.contains("from ")
-                || content.contains("getfixturevalue(")
-                || content.contains("usefixtures(")
-                || content.contains("fixture")
-                || content.contains("setup_module")
-                || content.contains("teardown_module")
-                || content.contains("setUpModule")
-                || content.contains("tearDownModule")
-                || conftest_scope.is_some_and(|s| {
-                    !s.unresolved_imported_names.is_empty() || s.has_unresolved_wildcard_or_plugin
-                }));
-        let extracted_fixtures = if needs_requested_fixtures {
+        let extracted_fixtures = if is_py {
             extract_test_requested_fixtures(&content, &cfg.python_functions, &cfg.python_classes)
         } else {
             ExtractedTestFixtures::default()
@@ -6834,7 +7061,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                 &root_canon,
                 abs_path,
                 &content,
-                &cfg.source_roots,
+                &search_pythonpath,
                 requested_fixtures,
                 conftest_scope,
             )
@@ -6895,7 +7122,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                     &root_canon,
                     abs_path,
                     &content,
-                    &cfg.source_roots,
+                    &search_pythonpath,
                     &cfg.python_functions,
                     &cfg.python_classes,
                 ))

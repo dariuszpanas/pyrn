@@ -3704,3 +3704,316 @@ async fn pr92_custom_python_functions_and_python_classes_honor_sharding_safety()
         );
     }
 }
+
+#[tokio::test]
+async fn pr92_cli_addopts_plugins_and_unresolved_pytest11_fixtures_guard_cold_sharding() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    // 1. `pytest.ini` `addopts = -p shared_plugin` with a module-scoped fixture:
+    //    dependent 32-test file stays unsharded (1 unit, 32/32 passed on 4w cold run),
+    //    while unrelated file stays shardable (>= 4 units).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\npythonpath = plugins\naddopts = -p shared_plugin -p no:cacheprovider\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugins/shared_plugin.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module')\n",
+                "def plug_shared():\n",
+                "    state = {'calls': 0}\n",
+                "    yield state\n",
+                "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n",
+            ),
+        )
+        .unwrap();
+        let mut uses_plug = String::new();
+        let mut plain = String::new();
+        for i in 0..32 {
+            uses_plug.push_str(&format!(
+                "def test_ps_{i:02}(plug_shared):\n    plug_shared['calls'] += 1\n"
+            ));
+            plain.push_str(&format!("def test_plain_{i:02}():\n    assert True\n"));
+        }
+        fs::write(root.join("tests/test_uses_plug_shared.py"), uses_plug).unwrap();
+        fs::write(root.join("tests/test_unrelated_plain.py"), plain).unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        let f_uses = find("tests/test_uses_plug_shared.py");
+        assert!(
+            f_uses.has_module_fixture,
+            "addopts `-p shared_plugin` module fixture must mark has_module_fixture=true"
+        );
+        let (_q, u_uses, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_uses),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(u_uses, 1);
+        assert_eq!(
+            recommend_worker_count(std::slice::from_ref(&f_uses), &TimingHistory::default(), 16),
+            1
+        );
+
+        let f_plain = find("tests/test_unrelated_plain.py");
+        assert!(
+            !f_plain.has_module_fixture,
+            "unrelated file with `-p no:cacheprovider` must stay stateless"
+        );
+        let (_q, u_plain, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_plain),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            u_plain >= 4,
+            "unrelated file must still cold-shard, got {u_plain}"
+        );
+
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec!["tests/test_uses_plug_shared.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("addopts -p shared_plugin cold run");
+        assert_eq!(
+            r_cold.exit_code, 0,
+            "addopts -p shared_plugin cold failed: {r_cold:?}"
+        );
+        assert_eq!(r_cold.passed, 32);
+    }
+
+    // 2. `PYTEST_ADDOPTS="-p autouse_plugin"` and CLI `-p autouse_plugin` with `autouse=True`
+    //    module fixture, plus benign `-p benign_plugin` (function-scoped), unresolvable external
+    //    `-p external_opaque_plugin`, and unresolved third-party `pytest11` requested fixture.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\npythonpath = [\"plugins\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugins/autouse_plugin.py"),
+            concat!(
+                "import pytest\n\n",
+                "STATE = {'calls': 0}\n\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def auto_plug():\n",
+                "    STATE['calls'] = 0\n",
+                "    yield STATE\n",
+                "    assert STATE['calls'] == 32, f\"expected 32 calls, got {STATE['calls']}\"\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugins/benign_plugin.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture\n",
+                "def benign_fx():\n",
+                "    return 11\n",
+            ),
+        )
+        .unwrap();
+
+        let mut auto_tests = String::from("from autouse_plugin import STATE\n\n");
+        let mut benign_tests = String::new();
+        let mut ext_pytest11_tests = String::new();
+        for i in 0..32 {
+            auto_tests.push_str(&format!("def test_ap_{i:02}():\n    STATE['calls'] += 1\n"));
+            benign_tests.push_str(&format!(
+                "def test_bf_{i:02}(benign_fx):\n    assert benign_fx == 11\n"
+            ));
+            ext_pytest11_tests.push_str(&format!(
+                "def test_p11_{i:02}(third_party_pytest11_fx):\n    assert third_party_pytest11_fx\n"
+            ));
+        }
+        fs::write(root.join("tests/test_autouse_plug.py"), auto_tests).unwrap();
+        fs::write(root.join("tests/test_benign_plug.py"), benign_tests).unwrap();
+        fs::write(
+            root.join("tests/test_pytest11_unknown.py"),
+            ext_pytest11_tests,
+        )
+        .unwrap();
+
+        // CLI `-p autouse_plugin` marks `test_autouse_plug.py` unsharded (even with no test params).
+        let (cli_auto_files, _) = discover_test_files_with_options(
+            root,
+            &["tests/test_autouse_plug.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions {
+                extra_pytest_args: &["-p".to_owned(), "autouse_plugin".to_owned()],
+                ..DiscoveryOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cli_auto_files.len(), 1);
+        assert!(
+            cli_auto_files[0].has_module_fixture,
+            "CLI `-p autouse_plugin` must mark has_module_fixture=true"
+        );
+
+        // E2E cold 4w run via `PYTEST_ADDOPTS="-p autouse_plugin"`.
+        let mut env_auto = std::collections::BTreeMap::new();
+        env_auto.insert("PYTEST_ADDOPTS".to_owned(), "-p autouse_plugin".to_owned());
+        let r_auto_env = execute_cold_run(&RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec!["tests/test_autouse_plug.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            env_overrides: env_auto,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("PYTEST_ADDOPTS -p autouse_plugin cold run");
+        assert_eq!(
+            r_auto_env.exit_code, 0,
+            "PYTEST_ADDOPTS -p autouse_plugin failed: {r_auto_env:?}"
+        );
+        assert_eq!(r_auto_env.passed, 32);
+
+        // E2E cold 4w run via CLI `extra_pytest_args = ["-p", "autouse_plugin"]`.
+        let r_auto_cli = execute_cold_run(&RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec!["tests/test_autouse_plug.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            extra_pytest_args: vec!["-p".to_owned(), "autouse_plugin".to_owned()],
+            ..RunConfig::default()
+        })
+        .await
+        .expect("CLI -p autouse_plugin cold run");
+        assert_eq!(
+            r_auto_cli.exit_code, 0,
+            "CLI -p autouse_plugin failed: {r_auto_cli:?}"
+        );
+        assert_eq!(r_auto_cli.passed, 32);
+
+        // Benign in-repo `-p benign_plugin` (function-scoped fixture) + `-p no:cacheprovider`
+        // must stay cold-shardable (>= 4 units) and pass 32/32.
+        let (benign_files, _) = discover_test_files_with_options(
+            root,
+            &["tests/test_benign_plug.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions {
+                extra_pytest_args: &[
+                    "-p".to_owned(),
+                    "benign_plugin".to_owned(),
+                    "-p".to_owned(),
+                    "no:cacheprovider".to_owned(),
+                ],
+                ..DiscoveryOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(benign_files.len(), 1);
+        assert!(
+            !benign_files[0].has_module_fixture,
+            "benign function-scoped `-p benign_plugin` must stay stateless"
+        );
+        let (_q, u_benign, _) = AffinityWorkQueue::build(
+            &benign_files,
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            u_benign >= 4,
+            "benign `-p benign_plugin` must cold-shard, got {u_benign}"
+        );
+        let r_benign = execute_cold_run(&RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec!["tests/test_benign_plug.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            extra_pytest_args: vec![
+                "-p".to_owned(),
+                "benign_plugin".to_owned(),
+                "-p".to_owned(),
+                "no:cacheprovider".to_owned(),
+            ],
+            ..RunConfig::default()
+        })
+        .await
+        .expect("benign -p plugin cold run");
+        assert_eq!(
+            r_benign.exit_code, 0,
+            "benign -p plugin failed: {r_benign:?}"
+        );
+        assert_eq!(r_benign.passed, 32);
+
+        // Unresolvable external `-p external_opaque_plugin` must fail closed.
+        let (ext_plug_files, _) = discover_test_files_with_options(
+            root,
+            &["tests/test_benign_plug.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions {
+                extra_pytest_args: &["-p".to_owned(), "external_opaque_plugin".to_owned()],
+                ..DiscoveryOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ext_plug_files.len(), 1);
+        assert!(
+            ext_plug_files[0].has_module_fixture,
+            "unresolvable external `-p` plugin must fail closed"
+        );
+
+        // Unresolved third-party `pytest11` requested fixture (no `-p`, no `conftest.py`)
+        // must fail closed (`has_module_fixture = true`, 1 unit).
+        let p11_files = discover_test_files(
+            root,
+            &["tests/test_pytest11_unknown.py".to_owned()],
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(p11_files.len(), 1);
+        assert!(
+            p11_files[0].has_module_fixture,
+            "unresolved third-party pytest11 fixture request must fail closed"
+        );
+        let (_q, u_p11, _) =
+            AffinityWorkQueue::build(&p11_files, &TimingHistory::default(), 16, true, None, None);
+        assert_eq!(u_p11, 1);
+    }
+}
