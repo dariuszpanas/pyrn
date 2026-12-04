@@ -45,26 +45,29 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **CLI parity, cache management, receipts, and partial-coverage safeguards (`crates/pyrn-cli`, `crates/pyrn-core`, `crates/pyrn-runner`):**
   - Added `pyrn cache clear` (removes SQLite CAS DB and WAL/SHM sidecars, recovering corrupt
     databases), `pyrn cache stats` alias on `pyrn cache status`, and an `Empty-collect` row in
-    human `cache status` output.
+    human `cache status` output (`#85`, `#91`).
   - Added first-class repeatable `--deselect <NODEID>` and bare `--cov` / `--cov=PKG[,PKG2]`
-    (`require_equals = true` so bare `--cov` never swallows positional test targets) on `pyrn run`.
+    (`require_equals = true` so bare `--cov` never swallows positional test targets) on `pyrn run`
+    (`#85`, `#91`).
   - Surfaced `impact`, `full_fallback_reasons`, and `cas_reads_bypassed` in `--json-out` (plus
     `cas_reads_bypassed` in `pyrn run --json`), and added `xfailed`, `xpassed`, and `errors` counts
     to human `Outcomes` tables, `CompactReceipt` (`tests_xfailed`, `tests_xpassed`,
-    `tests_errors`), live TTY progress, and NDJSON `run_finished` (`RunFinishedDetailed`).
+    `tests_errors`), live TTY progress, and NDJSON `run_finished` (`RunFinishedDetailed`) (`#85`,
+    `#91`).
   - Extended the `--allow-partial-cov` fail-fast safeguard to cover `--tia` combined with any
-    `--cov-*` flag (matching `--cache` + `--cov-*`), and added strict `PyrnConfig::try_from_tree`
-    / `try_load_from_dir` with `config_errors` diagnostics and unknown-key rejection.
+    `--cov-*` flag (matching `--cache` + `--cov-*`, `#85`, `#91`), and added strict
+    `PyrnConfig::try_from_tree` / `try_load_from_dir` with `config_errors` diagnostics and
+    unknown-key rejection (`#81`, `#87`).
 
 ### Changed
 
 - **Batched Git symbol diffing, graph indexing, and lock-free CAS lookups (`crates/pyrn-core`):**
   - Replaced per-file `git show` subprocesses with a single deadlock-free `git cat-file --batch`
     pipe and Rayon parallel AST symbol diffing (`6×–14×` faster `pyrn plan --base` / `--tia` on
-    multi-file diffs).
+    multi-file diffs, `#81`, `#87`).
   - Indexed repository asset paths with a `BTreeSet` range index and basename buckets in `graph.rs`
     (eliminating quadratic asset suffix scans), and switched `CasTestCache::lookup_passing_hits` to
-    lock-free read-only chunked `IN (...)` queries.
+    lock-free read-only chunked `IN (...)` queries (`#81`, `#87`).
 - **Worker collection, session fixture persistence, and hook caching (`crates/pyrn-runner`):**
   - Eliminated `O(N^2)` sibling directory re-scans during incremental per-unit `perform_collect`
     via `_WorkerPlugin.pytest_ignore_collect` target filtering (`#75`).
@@ -78,30 +81,34 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
     floor (`350 ms` -> `180 ms`), enabled oversized stateless class splitting in `_select_shard`
     (keeping stateful `scope="class"` classes intact; `5×–7.8×` faster on heavy parametrized and
     class-heavy suites), classified plain `unittest.TestCase` as `Hermetic` (keeping Django
-    `TestCase` in `SqliteDjango`), and raised the shard cap to `clamp(workers, 2, 32)` (`#76`).
+    `TestCase` in `SqliteDjango`), and raised the shard cap to `clamp(workers, 2, 32)` (`#76`,
+    `#83`, `#92`).
   - Replaced the abrupt `workers * 6` batching cliff with smooth wave-aligned adaptive batching
     scaling up to `16` (cold) / `24` (warm) files per unit on large fast suites (`avg_ms <= 60 ms`)
-    while isolating cold static outliers and keeping `<= 8`-file suites unbatched (`#76`).
+    while isolating cold static outlier files and keeping `<= 8`-file suites unbatched (`#76`).
   - Right-sized `-w auto` cold worker pools on small fast suites (`small_suite_budget`) and
     enabled SMT logical-core headroom (`logical_cpus_io`, up to `min(logical_cpus, 2 * physical)`)
     for I/O-heavy suites or opt-in `PYRN_ALLOW_SMT=1` within all cgroup/memory/env/config limits
     (`#76`).
 - **Per-repo `PYTHONPYCACHEPREFIX`, coverage/worker boot, repo-scoped tracing, and stat caching (`crates/pyrn-runner`):**
-  - Scoped `PYTHONPYCACHEPREFIX` (`pyrn.pycache.v2`) per canonical repository root with selective
-    `sys.meta_path` bootstrap preserving prebuilt stdlib/`site-packages` `.pyc` files and two-tier
-    PEP 552 racy pruning (`2 s` for external stdlib/`site-packages`, `30 s` for in-repo virtualenvs
-    and local `PYTHONPATH` trees; `1.8×` faster fresh Linux CI boot).
+  - Scoped `PYTHONPYCACHEPREFIX` (`pyrn.pycache.v2`) per canonical repository root, staying active
+    during Python startup (`sitecustomize.py`/`.pth` hooks) before delegating post-startup
+    stdlib/`site-packages` imports to prebuilt `.pyc` files via a selective `sys.meta_path`
+    bootstrap with two-tier PEP 552 racy pruning (`2 s` external stdlib/`site-packages`, `30 s`
+    in-repo virtualenvs and local `PYTHONPATH` trees; `1.8×` faster fresh Linux CI boot, `#84`,
+    `#90`).
   - Started worker coverage post-`import pytest` / pre-`_prepareconfig` and merged `.coverage.*`
     shard combine, all report formats, and `fail_under` enforcement into a single Python
     subprocess; added streaming cold worker dispatch on `Hello` with asynchronous ephemeral sandbox
     cleanup; deferred heavy stdlib imports and skipped redundant `determine_setup()` calls in
     `pyrn_worker.py` (`2.4×` faster worker import); and switched PEP 669 `sys.monitoring` tracing
-    to repo-scoped `PY_START+LOCAL` callbacks (eliminating global `restart_events()` stalls).
-  - Enabled a persistent Windows NTFS `env_fp` stat cache (`size`, `mtime_ns`, `ctime_ns`,
-    `file_attributes`, 2-second recency guard) alongside Unix `dev`/`ino`/`ctime`, added
-    zero-subprocess `pyvenv.cfg` Python version resolution, and accelerated unlimited-depth
-    `scan_repo_fingerprint` via Unix `ctime_ns` stat caching, Windows 8-thread parallel BLAKE3, and
-    parallel test classification.
+    to repo-scoped `PY_START+LOCAL` callbacks (eliminating global `restart_events()` stalls)
+    (`#82`, `#84`, `#88`, `#90`).
+  - Added zero-subprocess `pyvenv.cfg` Python version resolution, kept persistent `env_fp` stat
+    caching Unix-only (`ctime_ns`/`dev`/`ino`-guarded, while Windows uses parallel BLAKE3 content
+    hashing under `#![forbid(unsafe_code)]` for 100% CAS soundness), and accelerated
+    unlimited-depth `scan_repo_fingerprint` via Unix `ctime_ns` stat caching, Windows 8-thread
+    parallel BLAKE3, and parallel test classification (`#83`, `#84`, `#85`, `#90`, `#91`, `#92`).
 - **WindowsApps / `uv venv` support, config precedence, and single-pass unified execution (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
   - Supported Windows Store `WindowsApps` `AppExecAlias` stubs and missing-stdlib `pyvenv.cfg`
     virtualenvs (including `uv venv`) via a cached isolated UTF-8 interpreter probe
@@ -185,7 +192,7 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
     executed tests only, `coverage-path` existence guard, and POSIX `tr` for macOS Bash 3.2), and
     documented skipped CAS cache reads (`#67`), action tracing workflows, and root/repository data
     closures.
-- **Worker teardown, stateful sharding safety, Windows `asyncio`, and hardened `--daemon` (`crates/pyrn-runner`):**
+- **Worker teardown, stateful sharding safety, Windows `asyncio`, and hardened `--daemon` (`crates/pyrn-runner`, `#82`, `#83`, `#84`, `#88`, `#90`, `#92`):**
   - Prevented `TerminalReporter` teardown `AssertionError` crashes on collection errors by never
     passing `ExitCode.INTERRUPTED` to `pytest_sessionfinish` without a real interrupt memo.
   - Kept files with inline or ancestor `conftest.py` `scope="module"` / `scope="package"` fixtures
@@ -204,22 +211,25 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
     plus `importlib.invalidate_caches()` on `Invalidate`, walked unlimited depth and non-Python
     assets in `scan_repo_fingerprint` with cycle-safe symlinks, and blocked CAS seeding when prior
     daemon units ran untraced (`dynamic:daemon_untraced_imports`).
-- **CAS, coverage, fast-path, supervisor, TIA, and CLI parity fixes (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
+- **CAS, coverage, fast-path, supervisor, TIA, and CLI parity fixes (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`, `#81`, `#82`, `#84`, `#85`, `#87`, `#88`, `#90`, `#91`):**
   - Guarded CAS seeding against `-x`/`--maxfail`/crash-truncated parametrized families and session
     teardown errors; merged `git ls-files --cached -z` into `InMemoryTree` (`git add -f`); linked
     indexed compiled templates (Jinja2 `.html` in `executed_py_files`) as `DynamicTraceAsset` while
-    tainting unindexed executed files (`unindexed_executed_py_file:<path>`); canonicalized in-repo
-    `setuptools --editable-mode=strict` symlinks while keeping out-of-repo junctions lexical and
-    tainted; and hashed non-`.py` package data files (`<= 4 MiB`) inside external `.pth` and
-    `<venv>/src/` directories.
+    tainting unindexed executed files (`unindexed_executed_py_file:<path>`); kept pure repo-root
+    aliases (`raw_lex_rel == real_rel`) untainted while preserving lexical paths and emitting
+    fail-closed `dynamic:symlink_code` / `dynamic:symlink_read` taints for all repo-interior and
+    out-of-repo symlinks (including `__editable__.*` symlinks); and hashed non-`.py` package data
+    files (`<= 4 MiB`) inside external `.pth` and `<venv>/src/` directories.
   - Forwarded sanitized `PYTEST_ADDOPTS` (`-c`/`-o`/`-m`/`-k`/`-W`/`--doctest-modules`, stripping
     xdist 2.x/3.x and `pytest-cov` conflicts with CLI precedence), supported explicit and
     directory-discovered custom `pytest_collect_file` non-`.py` targets, propagated teardown errors
     on `skipped`/`xfailed`/`xpassed` items, fixed direct fast-path `scope="module"`/`class`
     teardown, `pytest_pyfunc_call`/`pytest_exception_interact` hook checks, and
-    `PytestReturnNotNoneWarning`, fixed parametrized `scope="session"` fixtures and junctioned
-    `conftest.py` re-seeding, preserved genuine non-rerun failures in multi-attempt protocol runs,
-    and stripped xdist 3.x `--maxschedchunk`/`--testrunuid` in worker `addopts`.
+    `PytestReturnNotNoneWarning`, preserved and reused active same-parameter `scope="session"`
+    fixture instances across units while letting pytest finalize previous parameters before setting
+    up a new parameter, fixed junctioned `conftest.py` re-seeding, preserved genuine non-rerun
+    failures in multi-attempt protocol runs, and stripped xdist 3.x `--maxschedchunk`/`--testrunuid`
+    in worker `addopts`.
   - Enforced `.coveragerc` `fail_under` without requiring `--cov-report`/`--cov-fail-under`, added
     fast incremental coverage checkpointing and generation-suffixed respawn shards for crash
     durability, surfaced missing `coverage` / malformed `--cov-config` as exit `2`, bisected
