@@ -518,7 +518,6 @@ pub fn parse_python_file(
         unittest_testcase_aliases: BTreeSet::new(),
         django_call_command_aliases: BTreeSet::new(),
         django_reverse_aliases: BTreeSet::new(),
-        imported_names: BTreeSet::new(),
         uses_django_db_module: false,
         uses_migration_executor: false,
         uses_django_admin: false,
@@ -2108,7 +2107,6 @@ struct ExtractCtx<'a> {
     unittest_testcase_aliases: BTreeSet<String>,
     django_call_command_aliases: BTreeSet<String>,
     django_reverse_aliases: BTreeSet<String>,
-    imported_names: BTreeSet<String>,
     uses_django_db_module: bool,
     uses_migration_executor: bool,
     uses_django_admin: bool,
@@ -2294,27 +2292,15 @@ impl ExtractCtx<'_> {
                     if is_django_ecosystem_module(full) {
                         self.imports_django = true;
                     }
-                    let bound = alias
-                        .asname
-                        .as_ref()
-                        .map(|a| a.as_str())
-                        .unwrap_or_else(|| full.split('.').next().unwrap_or(full));
-                    if !bound.is_empty() {
-                        self.imported_names.insert(bound.to_owned());
-                    }
                 }
             }
             Stmt::ImportFrom(imp) => {
                 self.record_loader_import_from(imp);
                 for alias in &imp.names {
                     let orig = alias.name.as_str();
-                    if orig == "*" {
-                        continue;
-                    }
-                    let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
-                    if !bound.is_empty() {
-                        self.imported_names.insert(bound.to_owned());
-                        if orig == "reverse" || orig == "reverse_lazy" {
+                    if orig == "reverse" || orig == "reverse_lazy" {
+                        let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
+                        if !bound.is_empty() {
                             self.django_reverse_aliases.insert(bound.to_owned());
                         }
                     }
@@ -2792,17 +2778,6 @@ impl ExtractCtx<'_> {
         match stmt {
             Stmt::Import(imp) => {
                 self.record_loader_import(imp);
-                for alias in &imp.names {
-                    let full = alias.name.as_str();
-                    let bound = alias
-                        .asname
-                        .as_ref()
-                        .map(|a| a.as_str())
-                        .unwrap_or_else(|| full.split('.').next().unwrap_or(full));
-                    if !bound.is_empty() {
-                        self.imported_names.insert(bound.to_owned());
-                    }
-                }
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 self.check_import_signals(None, &names);
                 self.imports.push(ImportRef {
@@ -2822,13 +2797,9 @@ impl ExtractCtx<'_> {
                 self.record_loader_import_from(imp);
                 for alias in &imp.names {
                     let orig = alias.name.as_str();
-                    if orig == "*" {
-                        continue;
-                    }
-                    let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
-                    if !bound.is_empty() {
-                        self.imported_names.insert(bound.to_owned());
-                        if orig == "reverse" || orig == "reverse_lazy" {
+                    if orig == "reverse" || orig == "reverse_lazy" {
+                        let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
+                        if !bound.is_empty() {
                             self.django_reverse_aliases.insert(bound.to_owned());
                         }
                     }
@@ -3292,18 +3263,12 @@ impl ExtractCtx<'_> {
                 {
                     self.uses_django_settings = true;
                 }
-                // Never treat zero-arg `list.reverse()` (or local variable `xs.reverse()`) as
-                // Django URL resolution, while preserving bare `reverse(...)` / `reverse_lazy(...)`,
-                // aliased `from ... import reverse as rev`, and namespaced helper calls
-                // (`from project import url_helpers as routing; routing.reverse('home')`), all
-                // gated on project-level `is_django_project` in `graph.rs`.
+                // Never treat zero-arg `list.reverse()` / `xs.reverse()` as Django URL
+                // resolution, while preserving bare `reverse(...)` / `reverse_lazy(...)`,
+                // aliased `from ... import reverse as rev`, and any argument-bearing
+                // `<obj>.reverse(...)` helper call (imported module, fixture-provided namespace,
+                // or helper object), all gated on project-level `is_django_project` in `graph.rs`.
                 let has_args = !call.args.is_empty() || !call.keywords.is_empty();
-                let is_imported_reverse_call = has_args
-                    && callee.ends_with(".reverse")
-                    && callee
-                        .split('.')
-                        .next()
-                        .is_some_and(|head| self.imported_names.contains(head));
                 if matches!(
                     callee,
                     "reverse"
@@ -3313,8 +3278,9 @@ impl ExtractCtx<'_> {
                         | "urls.reverse"
                         | "urls.reverse_lazy"
                 ) || callee.ends_with(".reverse_lazy")
-                    || (has_args && self.django_reverse_aliases.contains(callee))
-                    || is_imported_reverse_call
+                    || (has_args
+                        && (callee.ends_with(".reverse")
+                            || self.django_reverse_aliases.contains(callee)))
                 {
                     self.uses_django_client_or_url = true;
                 }
