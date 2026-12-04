@@ -336,7 +336,12 @@ pub fn resolve_worker_budget_for_workload(
             };
             let mut work_cap = (work_ms / WORK_PER_COLD_WORKER_MS).ceil().max(1.0) as usize;
             if !est.has_measured_history {
-                if est.file_count >= 16 {
+                if est.file_count > 0
+                    && est.file_count < 6
+                    && est.total_tests >= est.file_count.saturating_mul(32)
+                {
+                    work_cap = work_cap.max((est.total_tests / 8).max(4));
+                } else if est.file_count >= 16 {
                     work_cap = work_cap.max(4);
                 } else if est.file_count >= 4 {
                     work_cap = work_cap.max(2);

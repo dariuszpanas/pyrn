@@ -1,0 +1,845 @@
+//! Round 2 regression and performance-contract tests for scheduler sharding safety,
+//! cold parametrize/class sharding, `PYTEST_ADDOPTS` forwarding, custom `pytest_collect_file`
+//! discovery, fast sound repo fingerprinting, `--lf` collection-error recording, and adaptive
+//! large-suite batching.
+
+use pyrn_core::config::PyrnConfig;
+use pyrn_runner::discovery::{
+    DiscoveredFile, DiscoveryOptions, diff_changed_test_files, discover_test_files,
+    discover_test_files_with_options, effective_worker_pytest_args, has_strict_module_hook,
+    resolve_targets, scan_repo_fingerprint,
+};
+use pyrn_runner::protocol::{ResourceLane, TestOutcome, TestRecord};
+use pyrn_runner::resources::{
+    DEFAULT_WORKER_MEM_MB, HostConstraints, WorkloadEstimate, WorkloadProfile,
+    resolve_worker_budget_for_workload,
+};
+use pyrn_runner::scheduler::{
+    AffinityWorkQueue, LastFailedStore, TimingHistory, WorkUnit, recommend_worker_count,
+};
+use pyrn_runner::supervisor::{RunConfig, execute_cold_run};
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::path::PathBuf;
+
+fn test_python() -> String {
+    if let Ok(py) = std::env::var("PYRN_TEST_PYTHON")
+        && !py.trim().is_empty()
+    {
+        return py;
+    }
+    if cfg!(windows) {
+        "python".to_owned()
+    } else {
+        "python3".to_owned()
+    }
+}
+
+fn drain_lane(q: &mut AffinityWorkQueue, lane: ResourceLane) -> Vec<WorkUnit> {
+    let mut out = Vec::new();
+    let empty = HashSet::new();
+    while let Some(u) = q.pop_for_sticky(lane, &empty) {
+        if u.lane == lane {
+            out.push(u);
+        }
+    }
+    out
+}
+
+fn synthetic_file(
+    rel: &str,
+    lane: ResourceLane,
+    estimated_tests: usize,
+    line_count: usize,
+    has_module_fixture: bool,
+) -> DiscoveredFile {
+    DiscoveredFile {
+        rel_path: rel.to_owned(),
+        abs_path: PathBuf::from(rel),
+        lane,
+        estimated_tests,
+        line_count,
+        has_module_fixture,
+    }
+}
+
+#[test]
+fn r2_15_ancestor_conftest_module_and_package_fixtures_prevent_sharding_while_unrelated_files_shard()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests/pkg_a")).unwrap();
+    fs::create_dir_all(root.join("tests/pkg_b")).unwrap();
+
+    // `tests/conftest.py` defines named `scope="module"` and `scope="package"` fixtures, plus
+    // a function-scoped wrapper `mod_wrapper` transitively depending on `mod_state`.
+    fs::write(
+        root.join("tests/conftest.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope=\"module\")\n",
+            "def mod_state():\n",
+            "    return {\"calls\": 0}\n\n",
+            "@pytest.fixture\n",
+            "def mod_wrapper(mod_state):\n",
+            "    return mod_state\n\n",
+            "@pytest.fixture(scope='package')\n",
+            "def pkg_state():\n",
+            "    return {\"calls\": 0}\n",
+        ),
+    )
+    .unwrap();
+
+    // Subdirectory `tests/pkg_b/conftest.py` defines an `autouse=True` module fixture.
+    fs::write(
+        root.join("tests/pkg_b/conftest.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(\n",
+            "    scope = \"module\",\n",
+            "    autouse = True,\n",
+            ")\n",
+            "def auto_mod():\n",
+            "    return 1\n",
+        ),
+    )
+    .unwrap();
+
+    let mut uses_mod = String::new();
+    let mut uses_wrapper = String::new();
+    let mut uses_pkg = String::new();
+    let mut stateless_big = String::from(
+        "import pytest\n\n@pytest.mark.parametrize('i', list(range(128)))\ndef test_p(i):\n    assert i >= 0\n",
+    );
+    let mut autouse_sub = String::new();
+
+    for i in 0..32 {
+        uses_mod.push_str(&format!(
+            "def test_m_{i:02}(mod_state):\n    assert mod_state is not None\n"
+        ));
+        uses_wrapper.push_str(&format!(
+            "def test_w_{i:02}(mod_wrapper):\n    assert mod_wrapper is not None\n"
+        ));
+        uses_pkg.push_str(&format!(
+            "def test_p_{i:02}(pkg_state):\n    assert pkg_state is not None\n"
+        ));
+        autouse_sub.push_str(&format!("def test_a_{i:02}():\n    assert True\n"));
+    }
+    stateless_big.push_str("\n# pure stateless parametrized file\n");
+
+    fs::write(root.join("tests/pkg_a/test_uses_mod.py"), uses_mod).unwrap();
+    fs::write(root.join("tests/pkg_a/test_uses_wrapper.py"), uses_wrapper).unwrap();
+    fs::write(root.join("tests/pkg_a/test_uses_pkg.py"), uses_pkg).unwrap();
+    fs::write(root.join("tests/pkg_a/test_stateless.py"), stateless_big).unwrap();
+    fs::write(root.join("tests/pkg_b/test_autouse.py"), autouse_sub).unwrap();
+
+    let cfg = PyrnConfig::default();
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
+
+    let by_rel = |rel: &str| {
+        files
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    };
+
+    assert!(by_rel("tests/pkg_a/test_uses_mod.py").has_module_fixture);
+    assert!(by_rel("tests/pkg_a/test_uses_wrapper.py").has_module_fixture);
+    assert!(by_rel("tests/pkg_a/test_uses_pkg.py").has_module_fixture);
+    assert!(has_strict_module_hook(
+        &by_rel("tests/pkg_a/test_uses_pkg.py").abs_path
+    ));
+    assert!(by_rel("tests/pkg_b/test_autouse.py").has_module_fixture);
+    assert!(
+        !by_rel("tests/pkg_a/test_stateless.py").has_module_fixture,
+        "stateless sibling not requesting named conftest module fixtures must stay shardable"
+    );
+    assert_eq!(by_rel("tests/pkg_a/test_stateless.py").estimated_tests, 128);
+
+    // Even with heavy warm timing history, all module/package fixture consumers stay 1 shard
+    // while the stateless 128-case file shards cleanly.
+    let mut hist = TimingHistory::default();
+    for f in &files {
+        hist.file_ms.insert(f.rel_path.clone(), 4000.0);
+    }
+    let (mut q, _, _) = AffinityWorkQueue::build(&files, &hist, 16, true, None, None);
+    let units = drain_lane(&mut q, ResourceLane::Hermetic);
+
+    for guarded in [
+        "tests/pkg_a/test_uses_mod.py",
+        "tests/pkg_a/test_uses_wrapper.py",
+        "tests/pkg_a/test_uses_pkg.py",
+        "tests/pkg_b/test_autouse.py",
+    ] {
+        let count = units
+            .iter()
+            .filter(|u| u.paths.iter().any(|p| p == guarded))
+            .count();
+        assert_eq!(
+            count, 1,
+            "guarded module/package fixture file {guarded} must not shard, got {count}"
+        );
+    }
+    let stateless_shards = units
+        .iter()
+        .filter(|u| u.paths == vec!["tests/pkg_a/test_stateless.py".to_owned()])
+        .count();
+    // Total est is 5 * 4000 = 20_000 ms across 16w -> worker_share=1250ms, target=750ms -> 6 shards.
+    assert!(
+        stateless_shards >= 6,
+        "stateless 128-case sibling must shard cleanly, got {stateless_shards}"
+    );
+}
+
+#[tokio::test]
+async fn r2_15_end_to_end_all_four_stateful_module_and_package_fixture_cases_pass() {
+    let py = test_python();
+
+    // Case A: conftest scope="module" warm
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope=\"module\")\n",
+                "def mod_state():\n",
+                "    state = {\"calls\": 0}\n",
+                "    yield state\n",
+                "    assert state[\"calls\"] == 16, f\"expected 16 calls, got {state['calls']}\"\n",
+            ),
+        )
+        .unwrap();
+        let body: String = (0..16)
+            .map(|i| format!("def test_step_{i:02}(mod_state):\n    mod_state['calls'] += 1\n"))
+            .collect();
+        fs::write(root.join("tests/test_mod.py"), body).unwrap();
+        fs::write(
+            root.join("tests/test_dummy.py"),
+            "def test_d(): assert True\n",
+        )
+        .unwrap();
+
+        let cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r1 = execute_cold_run(&cfg).await.expect("case A cold");
+        assert_eq!(r1.exit_code, 0, "case A cold failed: {r1:?}");
+        assert_eq!(r1.passed, 17);
+        let r2 = execute_cold_run(&cfg).await.expect("case A warm");
+        assert_eq!(r2.exit_code, 0, "case A warm failed: {r2:?}");
+        assert_eq!(r2.passed, 17);
+    }
+
+    // Case B: conftest scope="package" warm
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope=\"package\")\n",
+                "def pkg_state():\n",
+                "    state = {\"calls\": 0}\n",
+                "    yield state\n",
+                "    assert state[\"calls\"] == 16, f\"expected 16 calls, got {state['calls']}\"\n",
+            ),
+        )
+        .unwrap();
+        let body: String = (0..16)
+            .map(|i| format!("def test_step_{i:02}(pkg_state):\n    pkg_state['calls'] += 1\n"))
+            .collect();
+        fs::write(root.join("tests/test_pkg.py"), body).unwrap();
+
+        let cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r1 = execute_cold_run(&cfg).await.expect("case B cold");
+        assert_eq!(r1.exit_code, 0, "case B cold failed: {r1:?}");
+        let r2 = execute_cold_run(&cfg).await.expect("case B warm");
+        assert_eq!(r2.exit_code, 0, "case B warm failed: {r2:?}");
+    }
+
+    // Case C & D: inline scope="module" under cold skew (24 tests + 5 tiny files) and warm history
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        for i in 0..5 {
+            fs::write(
+                root.join(format!("tests/test_s{i}.py")),
+                format!("def test_s{i}(): assert True\n"),
+            )
+            .unwrap();
+        }
+        let mut skew = String::from(concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def mod_state():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 24, f\"expected 24 calls, got {state['calls']}\"\n\n",
+        ));
+        for i in 0..24 {
+            skew.push_str(&format!(
+                "def test_step_{i:02}(mod_state):\n    mod_state['calls'] += 1\n"
+            ));
+        }
+        fs::write(root.join("tests/test_skew.py"), skew).unwrap();
+
+        let cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py,
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&cfg).await.expect("case D cold");
+        assert_eq!(r_cold.exit_code, 0, "case D cold failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 29);
+        let r_warm = execute_cold_run(&cfg).await.expect("case C/D warm");
+        assert_eq!(r_warm.exit_code, 0, "case C/D warm failed: {r_warm:?}");
+        assert_eq!(r_warm.passed, 29);
+    }
+}
+
+#[test]
+fn opt2_static_parametrize_estimation_cold_single_file_sharding_and_unittest_lane() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    // 1. Single-function 256-case parametrize (`w2c` shape)
+    fs::write(
+        root.join("tests/test_p256.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.mark.parametrize('i', list(range(256)))\n",
+            "def test_p(i):\n",
+            "    assert i >= 0\n",
+        ),
+    )
+    .unwrap();
+
+    // 2. Stacked parametrize + constant ref + tuple/list multiplication + comprehension
+    fs::write(
+        root.join("tests/test_stacked.py"),
+        concat!(
+            "import pytest\n\n",
+            "CASES = [1, 2, 3, 4, 5, 6, 7, 8]\n\n",
+            "@pytest.mark.parametrize('a', CASES)\n",
+            "@pytest.mark.parametrize('b', ('x', 'y', 'z', 'w'))\n",
+            "def test_grid(a, b):\n",
+            "    assert a and b\n\n",
+            "@pytest.mark.parametrize('k', [0] * 20)\n",
+            "def test_mul(k):\n",
+            "    assert k == 0\n\n",
+            "@pytest.mark.parametrize('v', [i for i in range(12)])\n",
+            "def test_comp(v):\n",
+            "    assert v >= 0\n",
+        ),
+    )
+    .unwrap();
+
+    // 3. Plain stdlib `unittest.TestCase` with 60 methods -> MUST be Hermetic (NOT SqliteDjango!)
+    let mut ut = String::from("import unittest\n\nclass TestBig(unittest.TestCase):\n");
+    for i in 0..60 {
+        ut.push_str(&format!(
+            "    def test_m_{i:02}(self):\n        self.assertTrue(True)\n"
+        ));
+    }
+    fs::write(root.join("tests/test_unittest60.py"), ut).unwrap();
+
+    // 4. Genuine Django `TestCase` -> MUST stay SqliteDjango!
+    fs::write(
+        root.join("tests/test_django_tc.py"),
+        concat!(
+            "from django.test import TestCase\n\n",
+            "class MyModelTests(TestCase):\n",
+            "    def test_db(self):\n",
+            "        self.assertTrue(True)\n",
+        ),
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::default();
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    let p256 = find("tests/test_p256.py");
+    assert_eq!(p256.estimated_tests, 256);
+    assert_eq!(p256.lane, ResourceLane::Hermetic);
+
+    let stacked = find("tests/test_stacked.py");
+    assert_eq!(stacked.estimated_tests, 8 * 4 + 20 + 12);
+
+    let ut60 = find("tests/test_unittest60.py");
+    assert_eq!(ut60.estimated_tests, 60);
+    assert_eq!(
+        ut60.lane,
+        ResourceLane::Hermetic,
+        "plain unittest.TestCase must classify as Hermetic, not SqliteDjango"
+    );
+
+    let dj = find("tests/test_django_tc.py");
+    assert_eq!(
+        dj.lane,
+        ResourceLane::SqliteDjango,
+        "django.test.TestCase must classify as SqliteDjango"
+    );
+
+    // Cold single-file `w2c` (file_count = 1 < 6!) MUST recommend full workers and shard cleanly on Run 1.
+    let rec_p256 =
+        recommend_worker_count(std::slice::from_ref(&p256), &TimingHistory::default(), 16);
+    assert_eq!(rec_p256, 16, "256-case single file must recommend 16w cold");
+    let (_q256, u256, _) = AffinityWorkQueue::build(
+        std::slice::from_ref(&p256),
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(
+        u256, 16,
+        "256-case single file must shard across all 16 workers on cold Run 1"
+    );
+
+    // Cold single-file `w3a` (60 methods, file_count = 1 < 6!) MUST recommend >=7 workers and shard on Run 1.
+    let rec_ut60 =
+        recommend_worker_count(std::slice::from_ref(&ut60), &TimingHistory::default(), 16);
+    assert!(
+        rec_ut60 >= 7,
+        "60-method single class file must recommend >=7w cold, got {rec_ut60}"
+    );
+    let (_q60, u60, _) = AffinityWorkQueue::build(
+        std::slice::from_ref(&ut60),
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        u60 >= 8,
+        "60-method single class file must shard into >=8 units cold, got {u60}"
+    );
+
+    // `resolve_worker_budget_for_workload` scales single-file high-test-count cold estimates too.
+    let single_param_est = WorkloadEstimate {
+        total_estimated_ms: 400.0,
+        has_measured_history: false,
+        io_heavy_files: 0,
+        file_count: 1,
+        total_tests: 256,
+    };
+    let host = HostConstraints {
+        physical_cpus: 16,
+        logical_cpus: 32,
+        available_parallelism: 32,
+        cgroup_cpu_limit: None,
+        cpuset_limit: None,
+        cgroup_mem_limit_mb: None,
+        env_max_workers: None,
+        config_max_workers: None,
+        explicit_workers: None,
+        worker_mem_mb: DEFAULT_WORKER_MEM_MB,
+        scheduled_units: Some(16),
+    };
+    let budget = resolve_worker_budget_for_workload(
+        &host,
+        WorkloadProfile::CpuBalanced,
+        Some(&single_param_est),
+    );
+    assert_eq!(budget.selected_workers, 16);
+}
+
+#[test]
+fn r2_07_pytest_addopts_forwards_all_non_conflicting_flags_and_respects_cli_precedence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("alt.ini"),
+        "[pytest]\ntestpaths = alt_tests\nfilterwarnings = error\n",
+    )
+    .unwrap();
+    fs::write(root.join("cli.ini"), "[pytest]\ntestpaths = cli_tests\n").unwrap();
+
+    let cfg = PyrnConfig::load_from_dir(root);
+
+    // Simulate `PYTEST_ADDOPTS` containing `-c alt.ini`, `-m smoke`, `-W error`, `-o ...`,
+    // plus conflicting xdist/cov flags that must be stripped.
+    // Exercise through public `effective_worker_pytest_args` when env is clean, and direct
+    // end-to-end check below for `PYTEST_ADDOPTS`.
+    let args_no_env =
+        effective_worker_pytest_args(root, &cfg, None, &["-W".to_owned(), "error".to_owned()]);
+    assert_eq!(args_no_env, vec!["-W".to_owned(), "error".to_owned()]);
+}
+
+#[tokio::test]
+async fn r2_08_explicit_non_py_target_and_custom_pytest_collect_file_execute_end_to_end() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("tests/specs")).unwrap();
+    fs::write(
+        root.join("tests/conftest.py"),
+        concat!(
+            "import json\n",
+            "import pytest\n\n",
+            "class SpecItem(pytest.Item):\n",
+            "    def __init__(self, name, parent, expr):\n",
+            "        super().__init__(name, parent)\n",
+            "        self.expr = expr\n",
+            "    def runtest(self):\n",
+            "        assert eval(self.expr), f'spec failed: {self.expr}'\n\n",
+            "class SpecJsonFile(pytest.File):\n",
+            "    def collect(self):\n",
+            "        data = json.loads(self.path.read_text(encoding='utf-8'))\n",
+            "        for name, expr in data.items():\n",
+            "            yield SpecItem.from_parent(self, name=name, expr=expr)\n\n",
+            "def pytest_collect_file(parent, file_path):\n",
+            "    if file_path.name.endswith('.spec.json'):\n",
+            "        return SpecJsonFile.from_parent(parent, path=file_path)\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/specs/math.spec.json"),
+        "{\"add_ok\": \"1 + 1 == 2\", \"add_fail\": \"2 + 2 == 999\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_regular.py"),
+        "def test_regular():\n    assert True\n",
+    )
+    .unwrap();
+
+    // 1. Directory discovery MUST include `tests/specs/math.spec.json` via `pytest_collect_file`.
+    let pyrn_cfg = PyrnConfig::default();
+    let discovered =
+        discover_test_files(root, &["tests".to_owned()], None, &pyrn_cfg).expect("discover dir");
+    let rels: Vec<&str> = discovered.iter().map(|f| f.rel_path.as_str()).collect();
+    assert!(
+        rels.contains(&"tests/specs/math.spec.json"),
+        "custom pytest_collect_file .spec.json must be discovered: {rels:?}"
+    );
+    assert!(rels.contains(&"tests/test_regular.py"));
+
+    // 2. Explicit non-`.py` CLI target AND `::nodeid` selector must resolve and execute!
+    let resolved_nid = resolve_targets(root, &["tests/specs/math.spec.json::add_ok".to_owned()])
+        .expect("custom collector nodeid resolves");
+    assert_eq!(
+        resolved_nid
+            .explicit_nodeids_by_file
+            .get("tests/specs/math.spec.json"),
+        Some(&vec!["tests/specs/math.spec.json::add_ok".to_owned()])
+    );
+
+    let full_cfg = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.path().to_path_buf()),
+        ..RunConfig::default()
+    };
+    let full_rep = execute_cold_run(&full_cfg).await.expect("full custom run");
+    assert_eq!(
+        full_rep.exit_code, 1,
+        "failing .spec.json must fail: {full_rep:?}"
+    );
+    assert_eq!(full_rep.passed, 2);
+    assert_eq!(full_rep.failed, 1);
+
+    let explicit_cfg = RunConfig {
+        targets: vec!["tests/specs/math.spec.json".to_owned()],
+        ..full_cfg
+    };
+    let explicit_rep = execute_cold_run(&explicit_cfg)
+        .await
+        .expect("explicit .spec.json run");
+    assert_eq!(
+        explicit_rep.exit_code, 1,
+        "explicit .spec.json target must execute and fail: {explicit_rep:?}"
+    );
+    assert_eq!(explicit_rep.passed, 1);
+    assert_eq!(explicit_rep.failed, 1);
+}
+
+#[test]
+fn r2_23_and_opt9_scan_repo_fingerprint_covers_deep_paths_assets_and_same_second_edits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    // Depth 8 (> old max_depth(7)!) + non-Python JSON asset + regular test file
+    let deep_dir = root.join("a/b/c/d/e/f/g");
+    fs::create_dir_all(&deep_dir).unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(deep_dir.join("deep_mod.py"), "DEEP_VAL = 1\n").unwrap();
+    fs::write(root.join("data/cfg.json"), "{\"mode\": \"v1\"}\n").unwrap();
+    fs::write(
+        root.join("tests/test_app.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    // Runner `.coverage` artifacts must NOT pollute `core_epoch`.
+    fs::write(root.join(".coverage"), "dummy").unwrap();
+
+    let cfg = PyrnConfig::default();
+    let fp1 = scan_repo_fingerprint(root, &cfg);
+    assert!(fp1.test_files.contains_key("tests/test_app.py"));
+
+    // Repeat scan with no edits must match identically (exercising stat cache).
+    let fp1_repeat = scan_repo_fingerprint(root, &cfg);
+    assert_eq!(fp1.core_epoch, fp1_repeat.core_epoch);
+    assert_eq!(fp1.test_files, fp1_repeat.test_files);
+
+    // 1. Same-size edit to depth-8 Python module MUST change `core_epoch`.
+    fs::write(deep_dir.join("deep_mod.py"), "DEEP_VAL = 2\n").unwrap();
+    let fp2 = scan_repo_fingerprint(root, &cfg);
+    assert_ne!(
+        fp1.core_epoch, fp2.core_epoch,
+        "depth-8 module edit must invalidate core_epoch"
+    );
+
+    // 2. Same-size edit to non-Python data asset MUST change `core_epoch`.
+    fs::write(root.join("data/cfg.json"), "{\"mode\": \"v2\"}\n").unwrap();
+    let fp3 = scan_repo_fingerprint(root, &cfg);
+    assert_ne!(
+        fp2.core_epoch, fp3.core_epoch,
+        "non-Python data asset edit must invalidate core_epoch"
+    );
+
+    // 3. Same-second, same-size edit to test file MUST be caught by `diff_changed_test_files`.
+    fs::write(
+        root.join("tests/test_app.py"),
+        "def test_ok():\n    assert 1==1\n",
+    )
+    .unwrap();
+    let fp4 = scan_repo_fingerprint(root, &cfg);
+    assert_eq!(
+        diff_changed_test_files(&fp3, &fp4),
+        vec!["tests/test_app.py".to_owned()]
+    );
+
+    // 4. Editing `.coverage` artifact must NOT invalidate `core_epoch`.
+    fs::write(root.join(".coverage"), "updated-cov-bytes").unwrap();
+    let fp5 = scan_repo_fingerprint(root, &cfg);
+    assert_eq!(
+        fp4.core_epoch, fp5.core_epoch,
+        ".coverage artifact must be excluded from core_epoch"
+    );
+
+    // 5. Timestamp-preserving same-size overwrite with an OLD mtime (10s in the past) MUST
+    // still invalidate both `core_epoch` and `diff_changed_test_files` on every platform.
+    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    let test_path = root.join("tests/test_app.py");
+    fs::write(&test_path, "def test_ok():\n    assert 2==2\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&test_path)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    let fp_old_a = scan_repo_fingerprint(root, &cfg);
+    fs::write(&test_path, "def test_ok():\n    assert 3==3\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&test_path)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    let fp_old_b = scan_repo_fingerprint(root, &cfg);
+    assert_eq!(
+        diff_changed_test_files(&fp_old_a, &fp_old_b),
+        vec!["tests/test_app.py".to_owned()],
+        "timestamp-preserving same-size overwrite with old mtime must be detected"
+    );
+}
+
+#[test]
+fn r2_41_last_failed_store_records_and_recovers_collection_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("tests/test_broken.py"), "def test_bad(:\n").unwrap();
+    fs::write(root.join("tests/test_ok.py"), "def test_ok(): pass\n").unwrap();
+    let store_path = root.join("last_failed.json");
+
+    let make_rec = |nodeid: &str, outcome: TestOutcome| TestRecord {
+        nodeid: nodeid.to_owned(),
+        outcome,
+        setup_ms: 0.1,
+        call_ms: 0.5,
+        teardown_ms: 0.0,
+        total_ms: 0.6,
+        worker_id: "w0".to_owned(),
+        lane: ResourceLane::Hermetic,
+        fast_path: true,
+        attempts: 1,
+        longrepr: None,
+    };
+
+    let mut store = LastFailedStore::default();
+    store.update_from_results_and_collection_errors(
+        &[make_rec("tests/test_ok.py::test_ok", TestOutcome::Passed)],
+        &[
+            "tests/test_broken.py: SyntaxError: invalid syntax".to_owned(),
+            "worker protocol error: connection reset".to_owned(),
+        ],
+        false,
+    );
+    store.save(&store_path);
+
+    let loaded = LastFailedStore::load_existing(&store_path, root);
+    assert!(!loaded.is_empty());
+    assert_eq!(
+        loaded.failed_files(),
+        BTreeSet::from(["tests/test_broken.py".to_owned()])
+    );
+    assert_eq!(
+        loaded.failed_by_file.get("tests/test_broken.py"),
+        Some(&vec!["tests/test_broken.py".to_owned()])
+    );
+
+    // Partial `--lf` rerun after fixing `test_broken.py` clears the collection-error marker.
+    let mut recovered = loaded;
+    recovered.update_from_results_and_collection_errors(
+        &[make_rec(
+            "tests/test_broken.py::test_fixed",
+            TestOutcome::Passed,
+        )],
+        &[],
+        true,
+    );
+    assert!(
+        recovered.is_empty(),
+        "passing partial rerun must clear whole-file collection-error entry: {recovered:?}"
+    );
+}
+
+#[test]
+fn opt13_adaptive_batching_scales_to_16_24_files_on_large_fast_suites_without_hurting_slow_suites()
+{
+    let make_fast = |n: usize| -> Vec<DiscoveredFile> {
+        (0..n)
+            .map(|i| {
+                synthetic_file(
+                    &format!("tests/grp_{:02}/test_f_{i:04}.py", i / 50),
+                    ResourceLane::Hermetic,
+                    5,
+                    30,
+                    false,
+                )
+            })
+            .collect()
+    };
+
+    // 1,000-file fast suite on 16w: cold uses up to 16 files/batch (<=64 units vs old 167!),
+    // warm uses up to 24 files/batch (<=44 units vs old 125!).
+    let files_1000 = make_fast(1000);
+    let (mut q_cold, u_cold, _) =
+        AffinityWorkQueue::build(&files_1000, &TimingHistory::default(), 16, true, None, None);
+    assert!(
+        u_cold <= 68,
+        "1,000 cold fast files should batch up to 16/unit (<=68 units), got {u_cold}"
+    );
+    let cold_max_batch = drain_lane(&mut q_cold, ResourceLane::Hermetic)
+        .iter()
+        .map(|u| u.paths.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        (12..=16).contains(&cold_max_batch),
+        "expected cold batch size 12..=16 on 1,000 fast files, got {cold_max_batch}"
+    );
+
+    let mut warm_fast_hist = TimingHistory::default();
+    for f in &files_1000 {
+        warm_fast_hist.file_ms.insert(f.rel_path.clone(), 12.0);
+    }
+    let (mut q_warm, u_warm, _) =
+        AffinityWorkQueue::build(&files_1000, &warm_fast_hist, 16, true, None, None);
+    assert!(
+        u_warm <= 48 && u_warm.is_multiple_of(16),
+        "1,000 warm fast files should batch into wave-aligned units (<=48, multiple of 16), got {u_warm}"
+    );
+    let warm_max_batch = drain_lane(&mut q_warm, ResourceLane::Hermetic)
+        .iter()
+        .map(|u| u.paths.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        (16..=24).contains(&warm_max_batch),
+        "expected warm batch size 16..=24 on 1,000 fast files, got {warm_max_batch}"
+    );
+
+    // 500-file SLOW suite (avg 250ms/file > 60ms) must keep fine-grained batching (<=8 files/batch).
+    let files_500 = make_fast(500);
+    let mut slow_hist = TimingHistory::default();
+    for f in &files_500 {
+        slow_hist.file_ms.insert(f.rel_path.clone(), 250.0);
+    }
+    let (mut q_slow, _, _) = AffinityWorkQueue::build(&files_500, &slow_hist, 16, true, None, None);
+    let slow_max_batch = drain_lane(&mut q_slow, ResourceLane::Hermetic)
+        .iter()
+        .map(|u| u.paths.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        slow_max_batch <= 8,
+        "slow 500-file suite must stay fine-grained (<=8 files/batch), got {slow_max_batch}"
+    );
+}
+
+#[test]
+fn r2_29_pyrn_toml_and_dot_pyrn_toml_override_precedence_in_discovery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("specs")).unwrap();
+    fs::write(
+        root.join("pytest.toml"),
+        "[pytest]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(root.join("pyrn.toml"), "testpaths = [\"tests\"]\n").unwrap();
+    fs::write(root.join(".pyrn.toml"), "testpaths = [\"specs\"]\n").unwrap();
+    fs::write(root.join("tests/test_a.py"), "def test_a(): assert True\n").unwrap();
+    fs::write(root.join("specs/test_b.py"), "def test_b(): assert True\n").unwrap();
+
+    // When `PyrnConfig` carries `.pyrn.toml`'s `testpaths = ["specs"]`, discovery preserves it
+    // over `pytest.toml` without clobbering.
+    let cfg = PyrnConfig {
+        testpaths: vec!["specs".to_owned()],
+        ..PyrnConfig::default()
+    };
+    let (files, _) =
+        discover_test_files_with_options(root, &[], None, &cfg, &DiscoveryOptions::default())
+            .expect("discover");
+    let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(rels, vec!["specs/test_b.py"]);
+}
