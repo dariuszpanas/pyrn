@@ -41,10 +41,23 @@ Under `StrictImpacted` with `symbol_level_tia = true`, the transitive closure di
 The closure automatically upgrades to **raw file hashing** (`raw_hash`, mode `raw`) whenever:
 
 - `--tier transitive` or `--tier full` is active,
-- the test file has `uses_source_introspection = true` (`inspect.getsource`, `__doc__`, `ast.parse`, etc.), or
-- any file has `parse_fallback = true`.
+- the test file or an execution-reachable dependency has `uses_source_introspection = true`
+  (`inspect.getsource`, `__doc__`, `ast.parse`, etc.), or
+- the test file has `parse_fallback = true` (a dependency with parse fallback always uses its own raw hash).
+
+Source-introspecting helpers can inspect objects supplied by their callers. Their presence therefore
+disables symbol pruning and uses raw bytes throughout the executable closure, including sibling
+dependencies. The same closure proof selects affected tests for comment, whitespace, and semantic
+edits, even when an AST or imported-symbol comparison alone would prune the change.
 
 ### Repository data and root-level files in cache closures
+
+Python files read as data also use raw bytes: `open("module.py").read()`, `Path.read_text()`, and
+recorded asset reads invalidate results after comment-only edits. This applies through imported
+helpers, fixtures, directory asset references, and edges that both import and read a file. Reading
+a Python file as data does not execute its imports or source-introspection calls; its dependencies
+enter the closure only when another executable path reaches it. Tests that only execute ordinary
+Python code retain semantic comment/format pruning under the strict tier.
 
 Non-Python repository files read by tests or imported modules—including root-level files such as `VERSION`, `config.ini`, `schema.sql`, `README.md`, templates (including compiled Jinja2/Mako `.html` templates recorded in `executed_py_files`), non-ignored `.tmp` fixtures, `git add -f` force-tracked files, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., fingerprinted via 64 KiB streaming BLAKE3 without holding raw bytes in RAM)—enter component 6 (`pyrn.closure.v1`) via their raw BLAKE3 blob digests (`pyrn.blob.raw.v1`) whenever they are linked either statically (`RepoAssetLiteral` / `RepoAssetDirPrefix`) or dynamically through PEP 578 `sys.addaudithook` (`DynamicTraceAsset` in `read_assets` / `listed_dirs`). Editing any such file immediately invalidates the cache key of every test that reads it. When a test executes an unindexed Python file (`unindexed_executed_py_file:<path>`, such as gitignored generated code), executes or reads through a repo-interior or out-of-repo symlink (preserving lexical paths and emitting `dynamic:symlink_code` / `dynamic:symlink_read`, including `__editable__.*` symlinks, while pure repo-root aliases where `raw_lex_rel == real_rel` stay untainted), references an unindexed repository asset (`unindexed_closure_dep:<path>`), or reads a non-benign external file outside the repository (including `<venv>/src/` editable VCS checkouts, `dynamic:external_file_read`), `pyrn` taints the test and fails closed rather than serving a stale passing cache entry.
 

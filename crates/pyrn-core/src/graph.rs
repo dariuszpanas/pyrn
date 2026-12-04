@@ -87,6 +87,14 @@ impl SymbolFilter {
     }
 }
 
+/// Shared forward proof for selection and cache keys. A Python dependency can be both
+/// executed through a symbol filter and observed as bytes through an asset edge.
+pub(crate) struct DependencyClosure {
+    pub paths: BTreeMap<String, SymbolFilter>,
+    pub raw_sources: BTreeSet<String>,
+    pub source_introspection: bool,
+}
+
 /// Metadata attached to a directed dependency edge `from -> to`.
 #[derive(Debug, Clone)]
 pub struct EdgeDetail {
@@ -1639,17 +1647,45 @@ impl DependencyGraph {
         start_file: &str,
         symbol_aware: bool,
     ) -> BTreeMap<String, SymbolFilter> {
+        self.dependency_closure(start_file, symbol_aware).paths
+    }
+
+    pub(crate) fn dependency_closure(
+        &self,
+        start_file: &str,
+        symbol_aware: bool,
+    ) -> DependencyClosure {
+        let mut closure = self.walk_dependency_closure(start_file, symbol_aware);
+        if closure.source_introspection {
+            // A helper may inspect an object supplied by its caller, including a dependency
+            // reached through a sibling edge. Without argument-level dataflow, the entire
+            // executable closure is observable. Repeat without symbol pruning so selection
+            // and hashing use the same conservative dependency set.
+            if symbol_aware {
+                closure = self.walk_dependency_closure(start_file, false);
+            }
+            closure.raw_sources.extend(closure.paths.keys().cloned());
+        }
+        closure
+    }
+
+    fn walk_dependency_closure(&self, start_file: &str, symbol_aware: bool) -> DependencyClosure {
         // Maps node -> (only_via_synthetic_settings, expanded_transitive, merged_symbol_filter)
         let mut visited: BTreeMap<String, (bool, bool, SymbolFilter)> = BTreeMap::new();
+        let mut raw_sources = BTreeSet::new();
+        let mut source_introspection = false;
         let mut queue = VecDeque::new();
         visited.insert(start_file.to_string(), (false, true, SymbolFilter::All));
         queue.push_back((start_file.to_string(), false, SymbolFilter::All));
 
         while let Some((curr, restricted, curr_filter)) = queue.pop_front() {
+            let curr_parsed = self.py_files.get(&curr);
+            // Only expanded (executed) nodes can activate introspection. Reading a Python
+            // file as data must not execute the introspection calls or imports it contains.
+            source_introspection |= curr_parsed.is_some_and(|p| p.uses_source_introspection);
             let Some(neighbors) = self.forward_deps.get(&curr) else {
                 continue;
             };
-            let curr_parsed = self.py_files.get(&curr);
             let curr_can_exec_assets = curr_parsed
                 .map(|p| p.parse_fallback || p.uses_dynamic_file_exec)
                 .unwrap_or(true);
@@ -1703,6 +1739,19 @@ impl DependencyGraph {
                 let want_expand = !(edge_is_only_repo_asset(detail)
                     && !curr_can_exec_assets
                     && self.py_files.contains_key(next));
+
+                // A mixed import + asset edge still observes bytes. This applies at every
+                // depth, independently of whether the target's Python imports are expanded.
+                if detail.kinds.iter().any(|kind| {
+                    matches!(
+                        kind,
+                        EdgeKind::RepoAssetLiteral
+                            | EdgeKind::RepoAssetDirPrefix
+                            | EdgeKind::DynamicTraceAsset
+                    )
+                }) {
+                    raw_sources.insert(next.clone());
+                }
 
                 let edge_is_only_settings =
                     detail.kinds.len() == 1 && detail.kinds.contains(&EdgeKind::DjangoSettings);
@@ -1794,10 +1843,14 @@ impl DependencyGraph {
             }
         }
 
-        visited
-            .into_iter()
-            .map(|(path, (_r, _exp, filter))| (path, filter))
-            .collect()
+        DependencyClosure {
+            paths: visited
+                .into_iter()
+                .map(|(path, (_r, _exp, filter))| (path, filter))
+                .collect(),
+            raw_sources,
+            source_introspection,
+        }
     }
 
     /// Convenience set of all reachable transitive dependency paths (file-level).
@@ -2466,39 +2519,38 @@ impl DependencyGraph {
             }
         }
 
-        // Check comment/format-only edits against source-introspecting tests (BOTH self and downstream!)
-        for f in &comment_or_format_only {
-            if self.tests_by_file.contains_key(f)
-                && self
-                    .py_files
-                    .get(f)
-                    .map(|p| p.uses_source_introspection)
-                    .unwrap_or(false)
-            {
-                impacted_map
-                    .entry(f.clone())
-                    .or_default()
-                    .insert(format!("raw_source_introspection_self:{f}"));
-            }
-            let mut visited = BTreeSet::new();
-            let mut queue = VecDeque::new();
-            visited.insert(f.clone());
-            queue.push_back(f.clone());
+        // Source bytes can change even when AST/symbol filtering reports no impact. Use
+        // the same forward proof as cache keys for comments AND semantic edits outside
+        // an imported symbol slice. Reverse reachability only narrows the candidate tests;
+        // the forward closure enforces caller filters and non-transitive asset boundaries.
+        if requested_tier == ConfidenceTier::StrictImpacted
+            && effective_tier != ConfidenceTier::FullVerified
+        {
+            let mut raw_candidates = BTreeSet::new();
+            let mut visited: BTreeSet<String> = normalized_changed.iter().cloned().collect();
+            let mut queue: VecDeque<String> = visited.iter().cloned().collect();
             while let Some(curr) = queue.pop_front() {
+                if self.tests_by_file.contains_key(&curr) && !impacted_map.contains_key(&curr) {
+                    raw_candidates.insert(curr.clone());
+                }
                 if let Some(dependents) = self.reverse_deps.get(&curr) {
                     for dep in dependents {
                         if visited.insert(dep.clone()) {
-                            if let Some(parsed) = self.py_files.get(dep)
-                                && self.tests_by_file.contains_key(dep)
-                                && parsed.uses_source_introspection
-                            {
-                                impacted_map
-                                    .entry(dep.clone())
-                                    .or_default()
-                                    .insert(format!("raw_source_introspection:{f}"));
-                            }
                             queue.push_back(dep.clone());
                         }
+                    }
+                }
+            }
+            for tf in raw_candidates {
+                let use_symbols =
+                    use_symbol_tia && self.py_files.get(&tf).is_some_and(|p| !p.parse_fallback);
+                let closure = self.dependency_closure(&tf, use_symbols);
+                for changed in &normalized_changed {
+                    if closure.raw_sources.contains(changed) {
+                        impacted_map
+                            .entry(tf.clone())
+                            .or_default()
+                            .insert(format!("raw_source_dependency:{changed}"));
                     }
                 }
             }

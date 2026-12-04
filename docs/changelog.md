@@ -18,6 +18,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   targets normalized by the parser. Exhaustive field/variant handling requires an audit
   when the parser schema changes. Version AST, symbol-slice, result and empty-collection
   key domains to v2; existing v1 entries are invalidated at all confidence tiers.
+- Preserve raw Python source dependencies across imported helpers, fixtures, mixed import/data-read
+  edges, and dynamic asset traces. Comment-only edits now select affected tests and invalidate their
+  cache keys; execution-reachable source-introspecting helpers conservatively observe the full
+  closure. Ordinary semantic dependencies retain strict-tier comment pruning (`#108`).
 
 ## [0.4.0] - 2026-12-04
 
