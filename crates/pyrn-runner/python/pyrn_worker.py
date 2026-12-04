@@ -223,48 +223,79 @@ def _normalize_repo_rel(
     return rel
 
 
+def _is_editable_staging_path(abs_path: str) -> bool:
+    """Return True only for setuptools `--editable-mode=strict` `__editable__.*` staging trees."""
+    norm = abs_path.replace("\\", "/")
+    return any(
+        part.startswith("__editable__.") or part == "__editable__"
+        for part in norm.split("/")
+    )
+
+
 def _normalize_trace_repo_rel(
     path_like: object,
     root_str: str,
     root_lower: str,
     real_root_str: str,
     real_root_lower: str,
+    raw_root_str: str = "",
+    raw_root_lower: str = "",
     *,
     allow_root: bool = False,
-) -> str | None:
-    """Normalize a traced code/asset path to a repo-relative POSIX path.
+) -> tuple[str | None, bool]:
+    """Normalize a traced code/asset path to `(repo_rel, is_symlink)`.
 
-    When `os.path.realpath(path_like)` resolves inside `real_root` (outside `.venv`/`.git`),
-    prefer that canonical in-repo relative path so in-repo symlinks such as
-    `setuptools --editable-mode=strict` (`build/__editable__.../pkg/mod.py` -> `src/pkg/mod.py`)
-    map to their indexed source files. When `realpath` resolves outside `real_root` (e.g. a
-    symlink or Windows junction pointing outside the repo), preserve the lexical in-repo
-    relative path so downstream TIA/CAS still taints it as unindexed.
+    - Normal in-repo paths (no symlink traversed) return `(rel, False)`.
+    - Paths aliased solely through a symlinked project root (e.g. macOS `/var` -> `/private/var`)
+      where the lexical and real relative paths match return `(real_rel, False)`.
+    - `setuptools --editable-mode=strict` staging symlinks (`__editable__.*`) resolving inside
+      `real_root` (outside `.venv`/`.git`) canonicalize to `(real_rel, False)` because editable
+      metadata is already covered by `env_fp`.
+    - Any other symlink inside the repo (whether pointing to another in-repo file such as
+      `active.json -> a.json` or outside the repo such as `linked_pkg -> ../ext_linked`)
+      preserves the lexical in-repo path AND returns `(lex_rel, True)` so TIA/CAS never loses
+      the symlink dependency or serves a stale cached result after retargeting.
     """
     if not isinstance(path_like, (str, os.PathLike)):
-        return None
+        return None, False
     try:
         raw = os.fspath(path_like)
     except TypeError:
-        return None
+        return None, False
     if isinstance(raw, bytes):
         try:
             raw = raw.decode("utf-8", errors="ignore")
         except Exception:
-            return None
+            return None, False
     if not raw or raw.startswith("<"):
-        return None
+        return None, False
     abs_path = os.path.abspath(raw)
     lex_rel = _normalize_repo_rel(abs_path, root_str, root_lower, allow_root=allow_root)
+    raw_lex_rel = (
+        _normalize_repo_rel(abs_path, raw_root_str, raw_root_lower, allow_root=allow_root)
+        if (lex_rel is None and raw_root_str and raw_root_str != root_str)
+        else lex_rel
+    )
     with contextlib.suppress(OSError):
         real_path = os.path.realpath(abs_path)
         if real_path != abs_path:
             real_rel = _normalize_repo_rel(
                 real_path, real_root_str, real_root_lower, allow_root=allow_root
             )
-            if real_rel is not None:
-                return real_rel
-    return lex_rel
+            if real_rel is not None and raw_lex_rel is not None:
+                same_rel = (
+                    raw_lex_rel.lower() == real_rel.lower()
+                    if sys.platform == "win32"
+                    else raw_lex_rel == real_rel
+                )
+                if same_rel:
+                    return real_rel, False
+            if real_rel is not None and _is_editable_staging_path(abs_path):
+                return real_rel, False
+            if raw_lex_rel is not None:
+                return raw_lex_rel, True
+            return None, False
+    return raw_lex_rel, False
 
 
 _STDLIB_DIR_NORM = (
@@ -476,6 +507,8 @@ def _repo_caller_rel(
     root_lower: str,
     real_root_str: str = "",
     real_root_lower: str = "",
+    raw_root_str: str = "",
+    raw_root_lower: str = "",
 ) -> str | None:
     """Return the repo-relative path of the innermost repo frame, or None for pytest/importlib internals."""
     try:
@@ -493,7 +526,9 @@ def _repo_caller_rel(
             if not fname.startswith("<"):
                 norm_f = os.path.normcase(os.path.normpath(fname))
                 if norm_f != _WORKER_SELF_FILE:
-                    rel = _normalize_trace_repo_rel(fname, root_str, root_lower, rr_str, rr_lower)
+                    rel, _ = _normalize_trace_repo_rel(
+                        fname, root_str, root_lower, rr_str, rr_lower, raw_root_str, raw_root_lower
+                    )
                     if rel is not None:
                         return rel
                     mod_name = frame.f_globals.get("__name__", "") if frame.f_globals else ""
@@ -578,16 +613,20 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
         if "w" not in mode and "x" not in mode and "a" not in mode:
             if cap is not None:
-                rel = _normalize_trace_repo_rel(
+                rel, is_symlink = _normalize_trace_repo_rel(
                     path_arg,
                     tracer.root_str,
                     tracer.root_lower,
                     tracer.real_root_str,
                     tracer.real_root_lower,
+                    tracer.raw_root_str,
+                    tracer.raw_root_lower,
                 )
                 if rel is not None:
                     if not rel.endswith(".pyc"):
                         cap.read_assets.add(rel)
+                        if is_symlink:
+                            cap.taint_reasons.add("dynamic:symlink_read")
                 elif not _is_benign_external_path(
                     path_arg,
                     tracer.root_str,
@@ -602,19 +641,26 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     tracer.root_lower,
                     tracer.real_root_str,
                     tracer.real_root_lower,
+                    tracer.raw_root_str,
+                    tracer.raw_root_lower,
                 )
                 if caller_rel is not None:
-                    rel = _normalize_trace_repo_rel(
+                    rel, is_symlink = _normalize_trace_repo_rel(
                         path_arg,
                         tracer.root_str,
                         tracer.root_lower,
                         tracer.real_root_str,
                         tracer.real_root_lower,
+                        tracer.raw_root_str,
+                        tracer.raw_root_lower,
                     )
                     if rel is not None:
                         if not rel.endswith(".pyc"):
                             col_cap.read_assets.add(rel)
                             tracer.record_import_asset(caller_rel, rel)
+                            if is_symlink:
+                                col_cap.taint_reasons.add("dynamic:symlink_read")
+                                tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
                     elif not _is_benign_external_path(
                         path_arg,
                         tracer.root_str,
@@ -627,35 +673,46 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     elif event in ("os.listdir", "os.scandir"):
         path_arg = args[0] if (args and args[0] is not None) else "."
         if cap is not None:
-            rel = _normalize_trace_repo_rel(
+            rel, is_symlink = _normalize_trace_repo_rel(
                 path_arg,
                 tracer.root_str,
                 tracer.root_lower,
                 tracer.real_root_str,
                 tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
                 allow_root=True,
             )
             if rel is not None:
                 cap.listed_dirs.add(rel)
+                if is_symlink:
+                    cap.taint_reasons.add("dynamic:symlink_read")
         elif col_cap is not None:
             caller_rel = _repo_caller_rel(
                 tracer.root_str,
                 tracer.root_lower,
                 tracer.real_root_str,
                 tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
             )
             if caller_rel is not None:
-                rel = _normalize_trace_repo_rel(
+                rel, is_symlink = _normalize_trace_repo_rel(
                     path_arg,
                     tracer.root_str,
                     tracer.root_lower,
                     tracer.real_root_str,
                     tracer.real_root_lower,
+                    tracer.raw_root_str,
+                    tracer.raw_root_lower,
                     allow_root=True,
                 )
                 if rel is not None:
                     col_cap.listed_dirs.add(rel)
                     tracer.record_import_dir(caller_rel, rel)
+                    if is_symlink:
+                        col_cap.taint_reasons.add("dynamic:symlink_read")
+                        tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
     elif event == "subprocess.Popen":
         target = cap if cap is not None else col_cap
         if target is not None and (
@@ -665,6 +722,8 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 tracer.root_lower,
                 tracer.real_root_str,
                 tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
             )
             is not None
         ):
@@ -672,12 +731,14 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             argv = args[1] if len(args) > 1 else ()
             if isinstance(argv, (list, tuple)):
                 for part in argv:
-                    rel = _normalize_trace_repo_rel(
+                    rel, _ = _normalize_trace_repo_rel(
                         part,
                         tracer.root_str,
                         tracer.root_lower,
                         tracer.real_root_str,
                         tracer.real_root_lower,
+                        tracer.raw_root_str,
+                        tracer.raw_root_lower,
                     )
                     if rel is not None:
                         target.read_assets.add(rel)
@@ -692,6 +753,8 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 tracer.root_lower,
                 tracer.real_root_str,
                 tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
             )
             is not None
         ):
@@ -738,6 +801,8 @@ def _install_environ_read_proxy() -> None:
                         tracer.root_lower,
                         tracer.real_root_str,
                         tracer.real_root_lower,
+                        tracer.raw_root_str,
+                        tracer.raw_root_lower,
                     )
                     if caller_rel is not None:
                         col_cap.env_vars_read.setdefault(norm_key, None)
@@ -753,6 +818,8 @@ def _install_environ_read_proxy() -> None:
                     tracer.root_lower,
                     tracer.real_root_str,
                     tracer.real_root_lower,
+                    tracer.raw_root_str,
+                    tracer.raw_root_lower,
                 )
                 if caller_rel is not None:
                     col_cap.env_vars_read[norm_key] = str_val
@@ -774,6 +841,7 @@ class _WorkerTracer:
         tainted_markers: frozenset[str] = _DEFAULT_TAINTED_MARKERS,
         tainted_fixtures: frozenset[str] = _DEFAULT_TAINTED_FIXTURES,
         extra_benign_dirs: tuple[str, ...] = (),
+        raw_root: Path | None = None,
     ) -> None:
         self.root = root.resolve()
         root_s = str(self.root)
@@ -786,6 +854,11 @@ class _WorkerTracer:
             real_root_s = real_root_s + os.sep
         self.real_root_str = real_root_s
         self.real_root_lower = real_root_s.lower()
+        raw_root_s = os.path.abspath(str(raw_root if raw_root is not None else root))
+        if not raw_root_s.endswith(os.sep):
+            raw_root_s = raw_root_s + os.sep
+        self.raw_root_str = raw_root_s
+        self.raw_root_lower = raw_root_s.lower()
         self._extra_benign_dirs = extra_benign_dirs
         self._benign_external_prefixes: tuple[str, ...] | None = None
         self._non_benign_venv_src_prefixes: tuple[str, ...] | None = None
@@ -807,15 +880,16 @@ class _WorkerTracer:
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
+        self.file_taint_accum: set[str] = set()
         self._needs_restart: bool = False
         self.tool_id: int | None = None
         self.repo_tool_id: int | None = None
         # Track code objects strictly by `id(code)` (while holding strong refs) because
         # structurally identical functions in different files have `code_a == code_b`!
-        self._repo_code_rels: dict[int, tuple[Any, str]] = {}
+        self._repo_code_rels: dict[int, tuple[Any, str, bool]] = {}
         self._fired_repo_codes: dict[int, Any] = {}
         self.backend = "none"
-        self._filename_cache: dict[str, str | None] = {}
+        self._filename_cache: dict[str, tuple[str | None, bool]] = {}
         self._installed = False
 
     @property
@@ -848,19 +922,21 @@ class _WorkerTracer:
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
-    def _rel_cached(self, filename: str) -> str | None:
-        cached = self._filename_cache.get(filename, False)
-        if cached is not False:
-            return cached  # type: ignore[return-value]
-        rel = _normalize_trace_repo_rel(
+    def _rel_cached(self, filename: str) -> tuple[str | None, bool]:
+        cached = self._filename_cache.get(filename)
+        if cached is not None:
+            return cached
+        res = _normalize_trace_repo_rel(
             filename,
             self.root_str,
             self.root_lower,
             self.real_root_str,
             self.real_root_lower,
+            self.raw_root_str,
+            self.raw_root_lower,
         )
-        self._filename_cache[filename] = rel
-        return rel
+        self._filename_cache[filename] = res
+        return res
 
     def begin_boot_capture(self) -> None:
         """Capture repo-frame os.environ reads during worker boot (e.g. conftest import)."""
@@ -974,7 +1050,7 @@ class _WorkerTracer:
             mon = sys.monitoring
             if self.repo_tool_id is not None:
                 with contextlib.suppress(Exception):
-                    for code, _ in self._repo_code_rels.values():
+                    for code, _, _ in self._repo_code_rels.values():
                         with contextlib.suppress(Exception):
                             mon.set_local_events(self.repo_tool_id, code, 0)
                     mon.set_events(self.repo_tool_id, 0)
@@ -996,12 +1072,14 @@ class _WorkerTracer:
         changed_rels: set[str] = set()
         for raw_p in changed_paths:
             cand = raw_p if os.path.isabs(raw_p) else str(self.root / raw_p)
-            rel = _normalize_trace_repo_rel(
+            rel, _ = _normalize_trace_repo_rel(
                 cand,
                 self.root_str,
                 self.root_lower,
                 self.real_root_str,
                 self.real_root_lower,
+                self.raw_root_str,
+                self.raw_root_lower,
             )
             if rel is not None:
                 changed_rels.add(rel)
@@ -1014,7 +1092,7 @@ class _WorkerTracer:
             self._import_taints_by_file.pop(rel, None)
         stale_items = [
             (cid, code)
-            for cid, (code, rel) in self._repo_code_rels.items()
+            for cid, (code, rel, _) in self._repo_code_rels.items()
             if rel in changed_rels
         ]
         if stale_items:
@@ -1027,10 +1105,16 @@ class _WorkerTracer:
                     with contextlib.suppress(Exception):
                         mon.set_local_events(repo_tid, code, 0)
 
-    def _record_repo_hit(self, cap: _ActiveTestCapture, rel: str, code: Any) -> None:
+    def _record_repo_hit(
+        self, cap: _ActiveTestCapture, rel: str, code: Any, is_symlink: bool = False
+    ) -> None:
         cap.executed_py_files.add(rel)
         if self.granularity == "file":
             self.file_py_accum.add(rel)
+        if is_symlink:
+            cap.taint_reasons.add("dynamic:symlink_code")
+            if self.granularity == "file":
+                self.file_taint_accum.add("dynamic:symlink_code")
         if self.capture_symbols:
             sym = f"{rel}::{code.co_qualname}"
             cap.executed_symbols.add(sym)
@@ -1039,14 +1123,14 @@ class _WorkerTracer:
 
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
-        rel = self._rel_cached(code.co_filename)
+        rel, is_symlink = self._rel_cached(code.co_filename)
         if rel is not None:
             cid = id(code)
-            self._repo_code_rels[cid] = (code, rel)
+            self._repo_code_rels[cid] = (code, rel, is_symlink)
             cap = self.active
             if cap is not None:
                 self._fired_repo_codes[cid] = code
-                self._record_repo_hit(cap, rel, code)
+                self._record_repo_hit(cap, rel, code, is_symlink)
             else:
                 repo_tid = self.repo_tool_id
                 if repo_tid is not None:
@@ -1067,13 +1151,13 @@ class _WorkerTracer:
         self._fired_repo_codes[cid] = code
         entry = self._repo_code_rels.get(cid)
         if entry is not None:
-            rel = entry[1]
+            rel, is_symlink = entry[1], entry[2]
         else:
-            rel = self._rel_cached(code.co_filename)
+            rel, is_symlink = self._rel_cached(code.co_filename)
             if rel is not None:
-                self._repo_code_rels[cid] = (code, rel)
+                self._repo_code_rels[cid] = (code, rel, is_symlink)
         if rel is not None:
-            self._record_repo_hit(cap, rel, code)
+            self._record_repo_hit(cap, rel, code, is_symlink)
         return None
 
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
@@ -1081,9 +1165,9 @@ class _WorkerTracer:
         cap = self.active
         if cap is None:
             return sys.monitoring.DISABLE
-        rel = self._rel_cached(code.co_filename)
+        rel, is_symlink = self._rel_cached(code.co_filename)
         if rel is not None:
-            self._record_repo_hit(cap, rel, code)
+            self._record_repo_hit(cap, rel, code, is_symlink)
         return sys.monitoring.DISABLE
 
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
@@ -1141,6 +1225,7 @@ class _WorkerTracer:
             self.last_file_path = rel_file
             self.file_py_accum.clear()
             self.file_sym_accum.clear()
+            self.file_taint_accum.clear()
 
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
@@ -1180,6 +1265,11 @@ class _WorkerTracer:
             if self.granularity == "file"
             else sorted(cap.executed_symbols)
         )
+        taint_reasons = (
+            sorted(self.file_taint_accum | cap.taint_reasons)
+            if self.granularity == "file"
+            else sorted(cap.taint_reasons)
+        )
         return {
             "nodeid": cap.nodeid,
             "file_path": cap.file_path,
@@ -1192,7 +1282,7 @@ class _WorkerTracer:
             "env_vars_read": cap.env_vars_read,
             "fixtures": cap.fixtures,
             "markers": cap.markers,
-            "taint_reasons": sorted(cap.taint_reasons),
+            "taint_reasons": taint_reasons,
         }
 
 
@@ -3353,6 +3443,7 @@ def main() -> int:
         tainted_markers=tainted_markers,
         tainted_fixtures=tainted_fixtures,
         extra_benign_dirs=tuple(extra_benign),
+        raw_root=Path(os.path.abspath(cfg["project_root"])),
     )
 
     pytest_args: list[str] = [

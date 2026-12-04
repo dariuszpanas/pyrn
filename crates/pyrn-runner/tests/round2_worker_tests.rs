@@ -2113,3 +2113,244 @@ def test_3_only_b():
     let standalone_tests = trace_doc["tests"].as_array().expect("tests array");
     assert_trace_separation("pytest_pyrn_trace", standalone_tests);
 }
+
+fn create_file_symlink(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+#[tokio::test]
+async fn r2_05_in_repo_non_editable_symlink_preserves_lexical_dep_and_taints() {
+    use pyrn_runner::{UnifiedRunOptions, execute_unified_run};
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("dir_a")).unwrap();
+    fs::create_dir_all(repo.join("dir_b")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    fs::write(repo.join("a.json"), "{\"v\": \"a\"}\n").unwrap();
+    fs::write(repo.join("b.json"), "{\"v\": \"b\"}\n").unwrap();
+    fs::write(repo.join("dir_a/__init__.py"), "").unwrap();
+    fs::write(repo.join("dir_a/mod.py"), "def val():\n    return 'a'\n").unwrap();
+    fs::write(repo.join("dir_a/cfg.json"), "{\"v\": \"a\"}\n").unwrap();
+    fs::write(repo.join("dir_b/__init__.py"), "").unwrap();
+    fs::write(repo.join("dir_b/mod.py"), "def val():\n    return 'b'\n").unwrap();
+    fs::write(repo.join("dir_b/cfg.json"), "{\"v\": \"b\"}\n").unwrap();
+
+    let active_json = repo.join("active.json");
+    let active_dir = repo.join("active_dir");
+    let file_link_ok = create_file_symlink(&active_json, &repo.join("a.json"));
+    let dir_link_ok = create_dir_link(&active_dir, &repo.join("dir_a"));
+    if !dir_link_ok {
+        return;
+    }
+
+    let mut test_src = String::from(
+        r#"import json
+import os
+from pathlib import Path
+import active_dir.mod
+
+def test_dir_symlink_read():
+    data = json.loads(Path("active_dir/cfg.json").read_text(encoding="utf-8"))
+    assert data["v"] == "a"
+
+def test_dir_symlink_list():
+    names = sorted(os.listdir("active_dir"))
+    assert "cfg.json" in names
+
+def test_dir_symlink_code():
+    assert active_dir.mod.val() == "a"
+"#,
+    );
+    if file_link_ok {
+        test_src.push_str(
+            r#"
+def test_file_symlink_read():
+    data = json.loads(Path("active.json").read_text(encoding="utf-8"))
+    assert data["v"] == "a"
+"#,
+        );
+    }
+    fs::write(repo.join("tests/test_symlinks.py"), test_src).unwrap();
+
+    let assert_symlink_traces = |label: &str, records: &[Value]| {
+        let find_rec = |suffix: &str| -> &Value {
+            records
+                .iter()
+                .find(|r| r["nodeid"].as_str().unwrap_or("").ends_with(suffix))
+                .unwrap_or_else(|| panic!("{label}: missing {suffix}"))
+        };
+        let get_list = |rec: &Value, key: &str| -> Vec<String> {
+            let obj = rec.get("trace").unwrap_or(rec);
+            obj[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let r_read = find_rec("test_dir_symlink_read");
+        let assets = get_list(r_read, "read_assets");
+        let taints = get_list(r_read, "taint_reasons");
+        assert!(
+            assets.iter().any(|a| a == "active_dir/cfg.json"),
+            "{label} must preserve lexical active_dir/cfg.json, got: {assets:?}"
+        );
+        assert!(
+            taints.iter().any(|t| t == "dynamic:symlink_read"),
+            "{label} dir symlink read must be tainted dynamic:symlink_read, got: {taints:?}"
+        );
+
+        let r_list = find_rec("test_dir_symlink_list");
+        let dirs = get_list(r_list, "listed_dirs");
+        let list_taints = get_list(r_list, "taint_reasons");
+        assert!(
+            dirs.iter().any(|d| d == "active_dir"),
+            "{label} must preserve lexical active_dir in listed_dirs, got: {dirs:?}"
+        );
+        assert!(
+            list_taints.iter().any(|t| t == "dynamic:symlink_read"),
+            "{label} dir symlink list must be tainted dynamic:symlink_read, got: {list_taints:?}"
+        );
+
+        let r_code = find_rec("test_dir_symlink_code");
+        let py_files = get_list(r_code, "executed_py_files");
+        let code_taints = get_list(r_code, "taint_reasons");
+        assert!(
+            py_files.iter().any(|f| f == "active_dir/mod.py")
+                && !py_files.iter().any(|f| f == "dir_a/mod.py"),
+            "{label} non-editable symlinked module must preserve lexical active_dir/mod.py, got: {py_files:?}"
+        );
+        assert!(
+            code_taints.iter().any(|t| t == "dynamic:symlink_code"),
+            "{label} non-editable symlinked module must be tainted dynamic:symlink_code, got: {code_taints:?}"
+        );
+
+        if file_link_ok {
+            let r_file = find_rec("test_file_symlink_read");
+            let f_assets = get_list(r_file, "read_assets");
+            let f_taints = get_list(r_file, "taint_reasons");
+            assert!(
+                f_assets.iter().any(|a| a == "active.json")
+                    && !f_assets.iter().any(|a| a == "a.json"),
+                "{label} file symlink must preserve lexical active.json instead of only a.json, got: {f_assets:?}"
+            );
+            assert!(
+                f_taints.iter().any(|t| t == "dynamic:symlink_read"),
+                "{label} file symlink read must be tainted dynamic:symlink_read, got: {f_taints:?}"
+            );
+        }
+    };
+
+    // 1. Worker tracer (`pyrn_worker.py`).
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let evs = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u_sym",
+        "paths": ["tests/test_symlinks.py"],
+        "trace": true,
+        "trace_granularity": "test",
+    }));
+    let worker_results: Vec<Value> = evs
+        .into_iter()
+        .filter(|e| e["event"] == "test_result")
+        .collect();
+    assert!(worker_results.iter().all(|r| r["outcome"] == "passed"));
+    assert_symlink_traces("pyrn_worker", &worker_results);
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+
+    // 2. Standalone plugin (`pytest_pyrn_trace.py`).
+    let trace_out = tmp.path().join("sym_trace.json");
+    let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    let out = Command::new(&python)
+        .current_dir(&repo)
+        .env("PYTHONPATH", &py_dir)
+        .args([
+            "-m",
+            "pytest",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            &trace_out.to_string_lossy(),
+            "--pyrn-granularity",
+            "test",
+            "tests/test_symlinks.py",
+        ])
+        .output()
+        .expect("run standalone pytest_pyrn_trace");
+    assert!(
+        out.status.success(),
+        "standalone pytest_pyrn_trace failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trace_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&trace_out).expect("read trace json"))
+            .expect("parse trace json");
+    let standalone_tests = trace_doc["tests"].as_array().expect("tests array");
+    assert_symlink_traces("pytest_pyrn_trace", standalone_tests);
+
+    // 3. E2E CAS cache soundness: retargeting active.json -> b.json and active_dir -> dir_b
+    // without modifying a.json or dir_a/* MUST NOT serve stale passing CAS hits!
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_symlinks.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run1 = execute_unified_run(&opts).await.expect("run1");
+    assert_eq!(
+        run1.report.exit_code, 0,
+        "run1 must pass: {:?}",
+        run1.report
+    );
+    assert_eq!(
+        run1.cache_seeded, 0,
+        "symlink-reading tests must not seed CAS entries"
+    );
+
+    // Retarget symlinks to dir_b / b.json while leaving dir_a / a.json untouched.
+    fs::remove_dir(&active_dir).unwrap();
+    assert!(create_dir_link(&active_dir, &repo.join("dir_b")));
+    if file_link_ok {
+        fs::remove_file(&active_json).unwrap();
+        assert!(create_file_symlink(&active_json, &repo.join("b.json")));
+    }
+
+    let run2 = execute_unified_run(&opts).await.expect("run2");
+    assert_ne!(
+        run2.report.exit_code, 0,
+        "retargeting symlinks to b.json/dir_b must fail instead of returning stale CAS hit: {:?}",
+        run2.report
+    );
+    assert_eq!(run2.report.tests_cached, 0, "must have zero stale CAS hits");
+
+    let _ = fs::remove_dir(&active_dir);
+    if file_link_ok {
+        let _ = fs::remove_file(&active_json);
+    }
+}
