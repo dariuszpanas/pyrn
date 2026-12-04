@@ -72,6 +72,13 @@ async fn discovers_custom_suffix_and_preserves_indirect_and_fast_path_parity() {
         cache_dir: Some(cache_dir.path().to_path_buf()),
         test_timeout_secs: 20,
         fast_path: true,
+        // Exercise the direct path only after explicitly disabling background-exception hooks.
+        extra_pytest_args: vec![
+            "-p".to_owned(),
+            "no:threadexception".to_owned(),
+            "-p".to_owned(),
+            "no:unraisableexception".to_owned(),
+        ],
         trace: true,
         trace_granularity: "test".to_owned(),
         ..RunConfig::default()
@@ -197,6 +204,13 @@ async fn unified_tia_and_cas_cache_seeds_serves_hits_and_isolates_roles() {
             cache_dir: Some(cache_dir.path().to_path_buf()),
             test_timeout_secs: 20,
             fast_path: true,
+            // Exercise the direct path only after explicitly disabling background-exception hooks.
+            extra_pytest_args: vec![
+                "-p".to_owned(),
+                "no:threadexception".to_owned(),
+                "-p".to_owned(),
+                "no:unraisableexception".to_owned(),
+            ],
             ..RunConfig::default()
         },
         daemon: false,
@@ -4986,6 +5000,13 @@ def test_dict_assertion_diff():
             cache_dir: Some(cache_dir.path().to_path_buf()),
             test_timeout_secs: 20,
             fast_path,
+            // Exercise the direct path only after explicitly disabling background-exception hooks.
+            extra_pytest_args: vec![
+                "-p".to_owned(),
+                "no:threadexception".to_owned(),
+                "-p".to_owned(),
+                "no:unraisableexception".to_owned(),
+            ],
             ..RunConfig::default()
         };
         let rep = execute_cold_run(&cfg).await.expect("issue 66 run");
