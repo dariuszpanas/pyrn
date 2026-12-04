@@ -831,7 +831,10 @@ fn r2_20_and_r2_47_filter_untracked_bytecode_noise_and_expand_dirty_submodule() 
     git_in(&root, &["add", "."]);
     git_in(&root, &["commit", "-q", "-m", "super init"]);
 
-    // R2-20: Create untracked `__pycache__/*.pyc`, `*.egg-info/`, `.pytest_cache/` noise + edit `src/a.py`.
+    // R2-20: Create untracked `__pycache__/*.pyc`, `.pytest_cache/`, `.pyrn-cache/`, and
+    // unreferenced `*.egg-info/` + edit `src/a.py`. Unindexed bytecode/cache files are filtered
+    // by `git_replay.rs`, while indexed `*.egg-info/` metadata stays visible to TIA without
+    // forcing a false `full_verified` fallback when unreferenced.
     std::fs::create_dir_all(root.join("tests/__pycache__")).unwrap();
     std::fs::write(
         root.join("tests/__pycache__/test_a.cpython-312.pyc"),
@@ -842,6 +845,8 @@ fn r2_20_and_r2_47_filter_untracked_bytecode_noise_and_expand_dirty_submodule() 
     std::fs::write(root.join("src/demo.egg-info/PKG-INFO"), "Name: demo\n").unwrap();
     std::fs::create_dir_all(root.join(".pytest_cache/v/cache")).unwrap();
     std::fs::write(root.join(".pytest_cache/v/cache/nodeids"), "[]\n").unwrap();
+    std::fs::create_dir_all(root.join(".pyrn-cache/agent")).unwrap();
+    std::fs::write(root.join(".pyrn-cache/agent/traces.json"), "{}\n").unwrap();
     std::fs::write(root.join("src/a.py"), "A = 2\n").unwrap();
 
     let cfg = PyrnConfig::default();
@@ -849,8 +854,8 @@ fn r2_20_and_r2_47_filter_untracked_bytecode_noise_and_expand_dirty_submodule() 
     let paths_noise: Vec<&str> = specs_noise.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(
         paths_noise,
-        vec!["src/a.py"],
-        "untracked bytecode/cache/egg-info noise must be filtered out"
+        vec!["src/a.py", "src/demo.egg-info/PKG-INFO"],
+        "unindexed bytecode/cache noise must be filtered while indexed egg-info metadata is retained"
     );
 
     let tree = InMemoryTree::load_from_fs(&root).expect("load_from_fs");
@@ -865,7 +870,8 @@ fn r2_20_and_r2_47_filter_untracked_bytecode_noise_and_expand_dirty_submodule() 
         .collect();
     assert_eq!(impacted_noise, vec!["tests/test_a.py"]);
 
-    // R2-47: Revert `src/a.py` and edit file inside the git submodule `vendor_sub/lib.py`.
+    // R2-47: Revert `src/a.py`, remove temp egg-info, and edit file inside git submodule `vendor_sub/lib.py`.
+    std::fs::remove_dir_all(root.join("src/demo.egg-info")).unwrap();
     std::fs::write(root.join("src/a.py"), "A = 1\n").unwrap();
     std::fs::write(
         root.join("vendor_sub/lib.py"),
@@ -1273,5 +1279,225 @@ fn r2_05_compiled_template_in_executed_py_files_stays_cacheable_and_invalidates_
     assert_eq!(
         keys_before["tests/test_other.py::test_other"],
         keys_after["tests/test_other.py::test_other"]
+    );
+}
+
+#[test]
+fn r2_48_importlib_resources_files_div_preserves_package_and_ancestor_init_deps() {
+    use std::collections::BTreeMap;
+
+    use pyrn_core::UnknownPathPolicy;
+
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        b"[tool.setuptools.package-dir]\n\"\" = \"src\"\n".to_vec(),
+    );
+    tree.insert("src/respkg/__init__.py", b"INIT_VER = 1\n".to_vec());
+    tree.insert("src/respkg/sub/__init__.py", b"SUB_VER = 1\n".to_vec());
+    tree.insert("src/respkg/ROOT_TAG", b"r1\n".to_vec());
+    tree.insert("src/respkg/sub/VERSION_TAG", b"v1\n".to_vec());
+    tree.insert(
+        "tests/test_sub_res.py",
+        br#"
+import importlib.resources as ir
+
+def test_sub_tag():
+    assert (ir.files("respkg.sub") / "VERSION_TAG").read_text().strip() == "v1"
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/test_root_res.py",
+        br#"
+import importlib.resources as ir
+
+def test_root_tag():
+    assert (ir.files("respkg") / "ROOT_TAG").read_text().strip() == "r1"
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/test_other.py",
+        b"def test_other():\n    assert True\n".to_vec(),
+    );
+
+    let cfg = GraphConfig {
+        unknown_path_policy: UnknownPathPolicy::MappedOnly,
+        ..GraphConfig::default()
+    };
+    let graph = DependencyGraph::build(&tree, None, cfg.clone());
+
+    // Editing subpackage initializer must impact `test_sub_res.py` under `mapped_only`.
+    let impact_sub_init = graph.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("src/respkg/sub/__init__.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let impacted_sub_init: Vec<&str> = impact_sub_init
+        .impacted
+        .iter()
+        .map(|f| f.test_file.as_str())
+        .collect();
+    assert_eq!(impacted_sub_init, vec!["tests/test_sub_res.py"]);
+
+    // Editing ancestor/root package initializer must impact BOTH `test_root_res.py` and `test_sub_res.py`.
+    let impact_root_init = graph.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("src/respkg/__init__.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let impacted_root_init: Vec<&str> = impact_root_init
+        .impacted
+        .iter()
+        .map(|f| f.test_file.as_str())
+        .collect();
+    assert_eq!(
+        impacted_root_init,
+        vec!["tests/test_root_res.py", "tests/test_sub_res.py"]
+    );
+
+    // CAS keys must invalidate when either package initializer changes.
+    let keys_before: BTreeMap<String, String> = graph
+        .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid, r.cache_key))
+        .collect();
+
+    let mut tree_sub_edit = tree.clone();
+    tree_sub_edit.insert("src/respkg/sub/__init__.py", b"SUB_VER = 2\n".to_vec());
+    let keys_after_sub: BTreeMap<String, String> =
+        DependencyGraph::build(&tree_sub_edit, None, cfg.clone())
+            .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .map(|r| (r.nodeid, r.cache_key))
+            .collect();
+    assert_ne!(
+        keys_before["tests/test_sub_res.py::test_sub_tag"],
+        keys_after_sub["tests/test_sub_res.py::test_sub_tag"],
+        "editing respkg.sub.__init__ must invalidate test_sub_tag CAS key"
+    );
+    assert_eq!(
+        keys_before["tests/test_other.py::test_other"],
+        keys_after_sub["tests/test_other.py::test_other"]
+    );
+
+    let mut tree_root_edit = tree;
+    tree_root_edit.insert("src/respkg/__init__.py", b"INIT_VER = 2\n".to_vec());
+    let keys_after_root: BTreeMap<String, String> =
+        DependencyGraph::build(&tree_root_edit, None, cfg)
+            .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .map(|r| (r.nodeid, r.cache_key))
+            .collect();
+    assert_ne!(
+        keys_before["tests/test_sub_res.py::test_sub_tag"],
+        keys_after_root["tests/test_sub_res.py::test_sub_tag"],
+        "editing ancestor respkg.__init__ must invalidate test_sub_tag CAS key"
+    );
+    assert_ne!(
+        keys_before["tests/test_root_res.py::test_root_tag"],
+        keys_after_root["tests/test_root_res.py::test_root_tag"],
+        "editing respkg.__init__ must invalidate test_root_tag CAS key"
+    );
+    assert_eq!(
+        keys_before["tests/test_other.py::test_other"],
+        keys_after_root["tests/test_other.py::test_other"]
+    );
+}
+
+#[cfg(feature = "process")]
+#[test]
+fn r2_20_indexed_egg_info_metadata_read_by_test_is_selected_by_git_tia() {
+    use std::collections::BTreeMap;
+    use std::process::Command;
+
+    use pyrn_core::{PyrnConfig, git_changed_specs_against_base};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("tests/test_meta.py"),
+        "def test_pkg_info():\n    assert 'demo' in open('my_pkg.egg-info/PKG-INFO').read()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_other.py"),
+        "def test_other():\n    assert True\n",
+    )
+    .unwrap();
+
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Untracked `my_pkg.egg-info/PKG-INFO` is indexed by `InMemoryTree` AND consumed by `test_meta.py`.
+    std::fs::create_dir_all(root.join("my_pkg.egg-info")).unwrap();
+    std::fs::write(
+        root.join("my_pkg.egg-info/PKG-INFO"),
+        "Name: demo\nVersion: 1.0\n",
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::default();
+    let specs = git_changed_specs_against_base(root, "HEAD", &cfg).expect("git specs");
+    let paths: Vec<&str> = specs.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths, vec!["my_pkg.egg-info/PKG-INFO"]);
+
+    let tree_v1 = InMemoryTree::load_from_fs(root).expect("load_from_fs v1");
+    let graph_v1 = DependencyGraph::build(&tree_v1, None, GraphConfig::default());
+    let impact = graph_v1.compute_impact_with_symbols(&specs, ConfidenceTier::StrictImpacted);
+    assert_eq!(impact.effective_tier, ConfidenceTier::StrictImpacted);
+    let impacted: Vec<&str> = impact
+        .impacted
+        .iter()
+        .map(|f| f.test_file.as_str())
+        .collect();
+    assert_eq!(
+        impacted,
+        vec!["tests/test_meta.py"],
+        "test reading indexed egg-info metadata must be selected by Git TIA"
+    );
+
+    // Editing `my_pkg.egg-info/PKG-INFO` must also invalidate `test_meta`'s CAS key.
+    let keys_v1: BTreeMap<String, String> = graph_v1
+        .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid, r.cache_key))
+        .collect();
+    std::fs::write(
+        root.join("my_pkg.egg-info/PKG-INFO"),
+        "Name: demo\nVersion: 2.0\n",
+    )
+    .unwrap();
+    let tree_v2 = InMemoryTree::load_from_fs(root).expect("load_from_fs v2");
+    let graph_v2 = DependencyGraph::build(&tree_v2, None, GraphConfig::default());
+    let keys_v2: BTreeMap<String, String> = graph_v2
+        .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid, r.cache_key))
+        .collect();
+    assert_ne!(
+        keys_v1["tests/test_meta.py::test_pkg_info"],
+        keys_v2["tests/test_meta.py::test_pkg_info"]
+    );
+    assert_eq!(
+        keys_v1["tests/test_other.py::test_other"],
+        keys_v2["tests/test_other.py::test_other"]
     );
 }
