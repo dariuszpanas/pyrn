@@ -237,19 +237,35 @@ fn contains_imported_or_assigned_module_hook(content: &str) -> bool {
         if indent != 0 {
             continue;
         }
-        let code = stmt.trim();
-        if let Some((lhs, _)) = find_top_level_assign(code)
-            && is_module_hook_name(lhs)
-        {
-            return true;
-        }
-        if let Some((_, _, ParsedFromImportItems::Named(pairs))) = parse_from_import_stmt(code)
-            && pairs.iter().any(|(_, alias)| is_module_hook_name(alias))
-        {
-            return true;
+        for part in split_top_level_semicolons(stmt.trim()) {
+            if let Some((lhs, _)) = find_top_level_assign(part)
+                && is_module_hook_name(lhs)
+            {
+                return true;
+            }
+            if let Some((_, _, ParsedFromImportItems::Named(pairs))) = parse_from_import_stmt(part)
+                && pairs.iter().any(|(_, alias)| is_module_hook_name(alias))
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+fn contains_assigned_class_hook(content: &str) -> bool {
+    if !content.contains("class ")
+        || (!content.contains("setup_class")
+            && !content.contains("teardown_class")
+            && !content.contains("setUpClass")
+            && !content.contains("tearDownClass"))
+    {
+        return false;
+    }
+    parse_module_classes(content)
+        .classes
+        .values()
+        .any(|cls| cls.has_own_stateful_hook)
 }
 
 fn detect_file_hints(content: &str) -> FileHints {
@@ -257,7 +273,9 @@ fn detect_file_hints(content: &str) -> FileHints {
     let has_strict_module_hook = contains_strict_module_hook(content)
         || parsed_scopes.has_package
         || contains_imported_or_assigned_module_hook(content);
-    let has_stateful_class = contains_stateful_class_hook(content) || parsed_scopes.has_class;
+    let has_stateful_class = contains_stateful_class_hook(content)
+        || parsed_scopes.has_class
+        || contains_assigned_class_hook(content);
     let has_blocking_io = BLOCKING_IO_INDICATORS
         .iter()
         .any(|pat| content.contains(pat))
@@ -2732,6 +2750,50 @@ fn find_top_level_colon(stmt: &str) -> Option<usize> {
     None
 }
 
+fn extract_header_inline_suite(code: &str) -> Option<&str> {
+    let colon_pos = find_top_level_colon(code)?;
+    let suite = code[colon_pos + 1..].trim();
+    (!suite.is_empty()).then_some(suite)
+}
+
+fn split_top_level_semicolons(suite: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut start = 0usize;
+    for (idx, ch) in suite.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                let piece = suite[start..idx].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = suite[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 fn find_top_level_assign(stmt: &str) -> Option<(&str, &str)> {
     let bytes = stmt.as_bytes();
     let mut depth = 0usize;
@@ -4354,10 +4416,22 @@ fn classify_parsed_fixture_scopes(content: &str) -> ParsedFileFixtureScopes {
             }
             continue;
         }
-        if update_fixture_bindings_from_stmt(code, &mut bindings) {
+        if code.starts_with("def ") || code.starts_with("async def ") || code.starts_with("class ")
+        {
+            if let Some(inline_suite) = extract_header_inline_suite(code) {
+                for part in split_top_level_semicolons(inline_suite) {
+                    if !update_fixture_bindings_from_stmt(part, &mut bindings) {
+                        inspect_non_decorator_fixture_calls(part, &bindings, &mut out);
+                    }
+                }
+            }
             continue;
         }
-        inspect_non_decorator_fixture_calls(code, &bindings, &mut out);
+        for part in split_top_level_semicolons(code) {
+            if !update_fixture_bindings_from_stmt(part, &mut bindings) {
+                inspect_non_decorator_fixture_calls(part, &bindings, &mut out);
+            }
+        }
     }
     out
 }
@@ -4485,34 +4559,67 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                     record_parsed_decorator_scope(&meta, &mut unmatched_scopes);
                 }
             }
+            // Single-line `def proxy(request): return request.getfixturevalue("shared")` has an
+            // inline suite after the closing `:` that must be scanned before continuing.
+            if let Some(inline_suite) = extract_header_inline_suite(code) {
+                for part in split_top_level_semicolons(inline_suite) {
+                    if part.contains("getfixturevalue(") {
+                        let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(part);
+                        if let Some((_, def_idx)) = active_fixture_def {
+                            if let Some(def) = defs.get_mut(def_idx) {
+                                for name in gv_names {
+                                    if !def.params.contains(&name) {
+                                        def.params.push(name);
+                                    }
+                                }
+                                if gv_dynamic {
+                                    def.is_module_scope = true;
+                                }
+                            }
+                        } else if gv_dynamic {
+                            unmatched_scopes.has_module_or_dynamic = true;
+                        }
+                    }
+                    if !update_fixture_bindings_from_stmt(part, &mut bindings) {
+                        inspect_non_decorator_fixture_calls(
+                            part,
+                            &bindings,
+                            &mut non_decorator_scopes,
+                        );
+                    }
+                }
+                // A single-line `def` has no indented child block following it.
+                active_fixture_def = None;
+            }
             continue;
         }
 
-        if code.contains("getfixturevalue(") {
-            let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(code);
-            if let Some((_, def_idx)) = active_fixture_def {
-                if let Some(def) = defs.get_mut(def_idx) {
-                    for name in gv_names {
-                        if !def.params.contains(&name) {
-                            def.params.push(name);
-                        }
-                    }
-                    if gv_dynamic {
-                        def.is_module_scope = true;
-                    }
-                }
-            } else if gv_dynamic {
-                unmatched_scopes.has_module_or_dynamic = true;
-            }
-        }
-
         // Non-decorator, non-def statement clears any stray pending decorator, updates fixture
-        // decorator aliases/partials, and inspects non-decorator fixture calls.
+        // decorator aliases/partials, and inspects `getfixturevalue` & non-decorator fixture calls.
         if let Some(prev) = pending_fixture.take() {
             record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
         }
-        if !update_fixture_bindings_from_stmt(code, &mut bindings) {
-            inspect_non_decorator_fixture_calls(code, &bindings, &mut non_decorator_scopes);
+        for part in split_top_level_semicolons(code) {
+            if part.contains("getfixturevalue(") {
+                let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(part);
+                if let Some((_, def_idx)) = active_fixture_def {
+                    if let Some(def) = defs.get_mut(def_idx) {
+                        for name in gv_names {
+                            if !def.params.contains(&name) {
+                                def.params.push(name);
+                            }
+                        }
+                        if gv_dynamic {
+                            def.is_module_scope = true;
+                        }
+                    }
+                } else if gv_dynamic {
+                    unmatched_scopes.has_module_or_dynamic = true;
+                }
+            }
+            if !update_fixture_bindings_from_stmt(part, &mut bindings) {
+                inspect_non_decorator_fixture_calls(part, &bindings, &mut non_decorator_scopes);
+            }
         }
     }
 
@@ -5755,6 +5862,19 @@ fn parse_class_header(stmt: &str) -> Option<(String, Vec<String>)> {
     }
 }
 
+fn inspect_class_body_simple_stmt(stmt: &str, active_cls: &mut ParsedClassDef) {
+    if let Some((lhs, rhs)) = find_top_level_assign(stmt) {
+        if matches!(
+            lhs,
+            "setup_class" | "teardown_class" | "setUpClass" | "tearDownClass"
+        ) {
+            active_cls.has_own_stateful_hook = true;
+        } else if lhs == "pytestmark" && rhs.contains("usefixtures") {
+            active_cls.has_usefixtures = true;
+        }
+    }
+}
+
 fn decorator_has_stateful_fixture_scope(code: &str, bindings: &FixtureDecoratorBindings) -> bool {
     let Some(meta) = parse_decorator_fixture_meta(code, bindings) else {
         return false;
@@ -5849,16 +5969,26 @@ fn parse_module_classes(content: &str) -> ParsedModuleClasses {
                 .iter()
                 .any(|(di, dec)| *di == indent && dec.contains("usefixtures"));
             pending_class_decorators.clear();
-            class_stack.push((
-                indent,
-                ParsedClassDef {
-                    name: cls_name,
-                    bases,
-                    has_own_stateful_hook: false,
-                    has_usefixtures,
-                    has_test_method: false,
-                },
-            ));
+            let mut new_cls = ParsedClassDef {
+                name: cls_name,
+                bases,
+                has_own_stateful_hook: false,
+                has_usefixtures,
+                has_test_method: false,
+            };
+            let has_inline_suite = if let Some(inline_suite) = extract_header_inline_suite(code) {
+                for part in split_top_level_semicolons(inline_suite) {
+                    inspect_class_body_simple_stmt(part, &mut new_cls);
+                }
+                true
+            } else {
+                false
+            };
+            class_stack.push((indent, new_cls));
+            if has_inline_suite {
+                // Single-line `class Foo: setup_class = ...` has no indented child block.
+                flush_finished(indent, &mut class_stack, &mut parsed.classes);
+            }
             continue;
         }
 
@@ -5883,14 +6013,9 @@ fn parse_module_classes(content: &str) -> ParsedModuleClasses {
                 if mname.starts_with("test_") {
                     active_cls.has_test_method = true;
                 }
-            } else if let Some((lhs, rhs)) = find_top_level_assign(code) {
-                if matches!(
-                    lhs,
-                    "setup_class" | "teardown_class" | "setUpClass" | "tearDownClass"
-                ) {
-                    active_cls.has_own_stateful_hook = true;
-                } else if lhs == "pytestmark" && rhs.contains("usefixtures") {
-                    active_cls.has_usefixtures = true;
+            } else {
+                for part in split_top_level_semicolons(code) {
+                    inspect_class_body_simple_stmt(part, active_cls);
                 }
             }
         }

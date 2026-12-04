@@ -3297,3 +3297,207 @@ async fn pr92_getfixturevalue_usefixtures_indirect_chains_and_module_hooks() {
         assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
     }
 }
+
+#[tokio::test]
+async fn pr92_inline_fixture_bodies_and_inline_class_hooks() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests/inline_cf")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\"tests\"]\n",
+    )
+    .unwrap();
+
+    // 1. Exact Codex repro: single-line `def proxy(request): return request.getfixturevalue("shared")`,
+    //    semicolon-separated inline body, dynamic inline `getfixturevalue`, and benign inline
+    //    `def proxy_fn(request): return request.getfixturevalue("func_fix")` in `conftest.py`.
+    fs::write(
+        root.join("tests/inline_cf/conftest.py"),
+        concat!(
+            "import pytest\n\n",
+            "DYN_NAME = 'shared'\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def shared():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+            "@pytest.fixture\n",
+            "def func_fix(): return 9\n\n",
+            "@pytest.fixture\n",
+            "def proxy(request): return request.getfixturevalue('shared')\n\n",
+            "@pytest.fixture\n",
+            "def proxy_semi(request): _ = 1; return request.getfixturevalue('shared')\n\n",
+            "@pytest.fixture\n",
+            "def proxy_dyn(request): return request.getfixturevalue(DYN_NAME)\n\n",
+            "@pytest.fixture\n",
+            "def proxy_fn(request): return request.getfixturevalue('func_fix')\n",
+        ),
+    )
+    .unwrap();
+
+    for (fname, fx_name, body_stmt) in [
+        ("test_inline_proxy.py", "proxy", "proxy['calls'] += 1"),
+        (
+            "test_inline_proxy_semi.py",
+            "proxy_semi",
+            "proxy_semi['calls'] += 1",
+        ),
+        (
+            "test_inline_proxy_dyn.py",
+            "proxy_dyn",
+            "proxy_dyn['calls'] += 1",
+        ),
+        (
+            "test_inline_proxy_fn.py",
+            "proxy_fn",
+            "assert proxy_fn == 9",
+        ),
+    ] {
+        let mut src = String::new();
+        for i in 0..32 {
+            src.push_str(&format!(
+                "def test_case_{i:02}({fx_name}):\n    {body_stmt}\n"
+            ));
+        }
+        fs::write(root.join("tests/inline_cf").join(fname), src).unwrap();
+    }
+
+    // 2. Single-line `class InlineBase: setup_class = classmethod(...); teardown_class = classmethod(...)`
+    //    in an imported base module AND single-line/direct `setup_class = ...` on a test class.
+    fs::write(
+        root.join("tests/inline_bases.py"),
+        concat!(
+            "def _setup(cls): cls.calls = 0\n",
+            "def _teardown(cls): assert cls.calls == 32, f'expected 32, got {cls.calls}'\n\n",
+            "class InlineBase: setup_class = classmethod(_setup); teardown_class = classmethod(_teardown)\n",
+        ),
+    )
+    .unwrap();
+
+    let mut inherited_inline = String::from(concat!(
+        "from inline_bases import InlineBase\n\n",
+        "class TestInheritedInline(InlineBase):\n",
+    ));
+    for i in 0..32 {
+        inherited_inline.push_str(&format!(
+            "    def test_in_{i:02}(self): type(self).calls += 1\n"
+        ));
+    }
+    fs::write(
+        root.join("tests/test_inherited_inline_class.py"),
+        inherited_inline,
+    )
+    .unwrap();
+
+    let mut direct_assign = String::from(concat!(
+        "def _setup(cls): cls.calls = 0\n",
+        "def _teardown(cls): assert cls.calls == 32, f'expected 32, got {cls.calls}'\n\n",
+        "class TestDirectAssign:\n",
+        "    setup_class = classmethod(_setup); teardown_class = classmethod(_teardown)\n",
+    ));
+    for i in 0..32 {
+        direct_assign.push_str(&format!(
+            "    def test_da_{i:02}(self): type(self).calls += 1\n"
+        ));
+    }
+    fs::write(
+        root.join("tests/test_direct_class_assign.py"),
+        direct_assign,
+    )
+    .unwrap();
+
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    for rel in [
+        "tests/inline_cf/test_inline_proxy.py",
+        "tests/inline_cf/test_inline_proxy_semi.py",
+        "tests/inline_cf/test_inline_proxy_dyn.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            f.has_module_fixture,
+            "{rel} must propagate inline getfixturevalue module dependency"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+        let rec = recommend_worker_count(std::slice::from_ref(&f), &TimingHistory::default(), 16);
+        assert_eq!(rec, 1, "{rel} must recommend 1 worker on cold run");
+    }
+
+    for rel in [
+        "tests/test_inherited_inline_class.py",
+        "tests/test_direct_class_assign.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            has_stateful_class(&f.abs_path),
+            "{rel} must mark has_stateful_class=true for inline class hook assignment"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+    }
+
+    // Benign inline `def proxy_fn(request): return request.getfixturevalue('func_fix')` stays shardable.
+    let f_benign = find("tests/inline_cf/test_inline_proxy_fn.py");
+    assert!(
+        !f_benign.has_module_fixture && !has_stateful_class(&f_benign.abs_path),
+        "benign inline getfixturevalue('func_fix') must stay stateless"
+    );
+    let (_q, benign_units, _) = AffinityWorkQueue::build(
+        std::slice::from_ref(&f_benign),
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        benign_units >= 4,
+        "benign inline proxy_fn must still cold-shard, got {benign_units}"
+    );
+
+    // End-to-end 32-test 4-worker cold runs.
+    for target in [
+        "tests/inline_cf/test_inline_proxy.py",
+        "tests/inline_cf/test_inline_proxy_semi.py",
+        "tests/inline_cf/test_inline_proxy_dyn.py",
+        "tests/inline_cf/test_inline_proxy_fn.py",
+        "tests/test_inherited_inline_class.py",
+        "tests/test_direct_class_assign.py",
+    ] {
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("inline fixture / class hook cold run");
+        assert_eq!(r_cold.exit_code, 0, "{target} cold run failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
+    }
+}
