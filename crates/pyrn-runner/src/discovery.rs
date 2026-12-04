@@ -262,7 +262,7 @@ fn contains_assigned_class_hook(content: &str) -> bool {
     {
         return false;
     }
-    parse_module_classes(content)
+    parse_module_classes(content, &[])
         .classes
         .values()
         .any(|cls| cls.has_own_stateful_hook)
@@ -379,7 +379,7 @@ fn lookup_file_hints(path: &Path) -> FileHints {
     if !hints.has_stateful_class
         && path.extension().and_then(|e| e.to_str()) == Some("py")
         && let Some(parent) = path.parent()
-        && file_has_inherited_stateful_class(parent, path, &content, &[])
+        && file_has_inherited_stateful_class(parent, path, &content, &[], &[], &[])
     {
         hints.has_stateful_class = true;
     }
@@ -1010,33 +1010,44 @@ fn apply_ini_pytest_entries(
     entries: &BTreeMap<String, String>,
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
+    pyrn_overrides: PyrnDiscoveryOverrides,
 ) {
-    if let Some(raw) = entries.get("testpaths") {
+    if !pyrn_overrides.testpaths
+        && let Some(raw) = entries.get("testpaths")
+    {
         let v = split_ini_values(raw);
         if !v.is_empty() {
             cfg.testpaths = v;
             *explicit_testpaths = true;
         }
     }
-    if let Some(raw) = entries.get("python_files") {
+    if !pyrn_overrides.python_files
+        && let Some(raw) = entries.get("python_files")
+    {
         let v = split_ini_values(raw);
         if !v.is_empty() {
             cfg.python_files = v;
         }
     }
-    if let Some(raw) = entries.get("python_classes") {
+    if !pyrn_overrides.python_classes
+        && let Some(raw) = entries.get("python_classes")
+    {
         let v = split_ini_values(raw);
         if !v.is_empty() {
             cfg.python_classes = v;
         }
     }
-    if let Some(raw) = entries.get("python_functions") {
+    if !pyrn_overrides.python_functions
+        && let Some(raw) = entries.get("python_functions")
+    {
         let v = split_ini_values(raw);
         if !v.is_empty() {
             cfg.python_functions = v;
         }
     }
-    if let Some(raw) = entries.get("norecursedirs") {
+    if !pyrn_overrides.norecursedirs
+        && let Some(raw) = entries.get("norecursedirs")
+    {
         let v = split_ini_values(raw);
         if !v.is_empty() {
             cfg.norecursedirs = v;
@@ -1113,7 +1124,13 @@ fn load_explicit_pytest_config_file(
     } else if let Some(entries) = parse_ini_section_entries(&text, "pytest")
         .or_else(|| parse_ini_section_entries(&text, "tool:pytest"))
     {
-        apply_ini_pytest_entries(cfg, &entries, explicit_testpaths, config_addopts_tokens);
+        apply_ini_pytest_entries(
+            cfg,
+            &entries,
+            explicit_testpaths,
+            config_addopts_tokens,
+            PyrnDiscoveryOverrides::default(),
+        );
     }
 }
 
@@ -1190,14 +1207,25 @@ fn inspect_project_pytest_configs(
             && let Some(text) = read_text_lossy(&root_canon.join(ini_name))
             && let Some(entries) = parse_ini_section_entries(&text, "pytest")
         {
-            if entries
-                .get("testpaths")
-                .is_some_and(|raw| !split_ini_values(raw).is_empty())
-            {
-                *explicit_testpaths = true;
-            }
-            if let Some(raw) = entries.get("addopts") {
-                *config_addopts_tokens = split_shell_tokens(raw);
+            if apply_missing {
+                apply_ini_pytest_entries(
+                    cfg,
+                    &entries,
+                    explicit_testpaths,
+                    config_addopts_tokens,
+                    pyrn_overrides,
+                );
+                cfg.pytest_config_source = Some(ini_name.to_owned());
+            } else {
+                if entries
+                    .get("testpaths")
+                    .is_some_and(|raw| !split_ini_values(raw).is_empty())
+                {
+                    *explicit_testpaths = true;
+                }
+                if let Some(raw) = entries.get("addopts") {
+                    *config_addopts_tokens = split_shell_tokens(raw);
+                }
             }
             return;
         }
@@ -1213,12 +1241,23 @@ fn inspect_project_pytest_configs(
             .and_then(|p| p.get("ini_options"))
             .filter(|v| v.is_table())
         {
-            if extract_toml_str_list(tbl.get("testpaths")).is_some() {
-                *explicit_testpaths = true;
-            }
-            let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
-            if !toks.is_empty() {
-                *config_addopts_tokens = toks;
+            if apply_missing {
+                apply_toml_pytest_table(
+                    cfg,
+                    tbl,
+                    explicit_testpaths,
+                    config_addopts_tokens,
+                    pyrn_overrides,
+                );
+                cfg.pytest_config_source = Some("pyproject.toml".to_owned());
+            } else {
+                if extract_toml_str_list(tbl.get("testpaths")).is_some() {
+                    *explicit_testpaths = true;
+                }
+                let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
+                if !toks.is_empty() {
+                    *config_addopts_tokens = toks;
+                }
             }
             return;
         }
@@ -1254,14 +1293,25 @@ fn inspect_project_pytest_configs(
             && let Some(text) = read_text_lossy(&root_canon.join(fname))
             && let Some(entries) = parse_ini_section_entries(&text, sec)
         {
-            if entries
-                .get("testpaths")
-                .is_some_and(|raw| !split_ini_values(raw).is_empty())
-            {
-                *explicit_testpaths = true;
-            }
-            if let Some(raw) = entries.get("addopts") {
-                *config_addopts_tokens = split_shell_tokens(raw);
+            if apply_missing {
+                apply_ini_pytest_entries(
+                    cfg,
+                    &entries,
+                    explicit_testpaths,
+                    config_addopts_tokens,
+                    pyrn_overrides,
+                );
+                cfg.pytest_config_source = Some(fname.to_owned());
+            } else {
+                if entries
+                    .get("testpaths")
+                    .is_some_and(|raw| !split_ini_values(raw).is_empty())
+                {
+                    *explicit_testpaths = true;
+                }
+                if let Some(raw) = entries.get("addopts") {
+                    *config_addopts_tokens = split_shell_tokens(raw);
+                }
             }
             return;
         }
@@ -2495,6 +2545,41 @@ fn py_fnmatch(text: &str, pattern: &str) -> bool {
     }
 
     rec(&pat, &txt, 0, 0, cols, &mut memo)
+}
+
+/// Match a Python function or class identifier against pytest's `python_functions` /
+/// `python_classes` patterns: glob patterns (`*`, `?`, `[`) use `fnmatch`, while plain
+/// patterns match as prefixes (matching pytest's `_matches_prefix_or_glob_option`).
+fn matches_pytest_name_pattern(name: &str, patterns: &[String], default_prefix: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if patterns.is_empty() {
+        return name.starts_with(default_prefix);
+    }
+    for raw in patterns {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('*') || pat.contains('?') || pat.contains('[') {
+            if py_fnmatch(name, pat) {
+                return true;
+            }
+        } else if name.starts_with(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_def_name(code: &str) -> Option<&str> {
+    let rest = code
+        .strip_prefix("def ")
+        .or_else(|| code.strip_prefix("async def "))?
+        .trim_start();
+    let name = rest.split(|c: char| !is_py_ident_char(c)).next()?;
+    (!name.is_empty()).then_some(name)
 }
 
 fn py_path_match(posix_path: &str, file_name: &str, pattern: &str) -> bool {
@@ -5385,11 +5470,15 @@ struct ExtractedTestFixtures {
     has_dynamic_request: bool,
 }
 
-fn extract_test_requested_fixtures(content: &str) -> ExtractedTestFixtures {
+fn extract_test_requested_fixtures(
+    content: &str,
+    python_functions: &[String],
+    python_classes: &[String],
+) -> ExtractedTestFixtures {
     let mut out = ExtractedTestFixtures::default();
     let logical_lines = split_python_logical_lines(content);
     let mut module_param_names = BTreeSet::<String>::new();
-    let mut class_stack: Vec<(usize, BTreeSet<String>)> = Vec::new();
+    let mut class_stack: Vec<(usize, BTreeSet<String>, bool)> = Vec::new();
     let mut pending_param_names = BTreeSet::<String>::new();
     let mut pending_is_fixture = false;
     let mut pending_indent: Option<usize> = None;
@@ -5414,7 +5503,7 @@ fn extract_test_requested_fixtures(content: &str) -> ExtractedTestFixtures {
 
         while class_stack
             .last()
-            .is_some_and(|&(cls_indent, _)| indent <= cls_indent)
+            .is_some_and(|&(cls_indent, _, _)| indent <= cls_indent)
         {
             class_stack.pop();
         }
@@ -5457,7 +5546,10 @@ fn extract_test_requested_fixtures(content: &str) -> ExtractedTestFixtures {
             } else {
                 BTreeSet::new()
             };
-            class_stack.push((indent, cls_params));
+            let is_test_cls = parse_class_header(code).is_none_or(|(cls_name, bases)| {
+                matches_pytest_name_pattern(&cls_name, python_classes, "Test") || !bases.is_empty()
+            });
+            class_stack.push((indent, cls_params, is_test_cls));
             pending_param_names.clear();
             pending_is_fixture = false;
             pending_indent = None;
@@ -5465,13 +5557,20 @@ fn extract_test_requested_fixtures(content: &str) -> ExtractedTestFixtures {
         }
 
         if code.starts_with("def ") || code.starts_with("async def ") {
-            let is_test_fn = code.starts_with("def test_") || code.starts_with("async def test_");
+            let in_non_test_cls = class_stack
+                .last()
+                .is_some_and(|&(_, _, is_test_cls)| !is_test_cls);
+            let is_test_fn = !in_non_test_cls
+                && extract_def_name(code).is_some_and(|fn_name| {
+                    matches_pytest_name_pattern(fn_name, python_functions, "test_")
+                        || (!class_stack.is_empty() && fn_name.starts_with("test"))
+                });
             let is_fixture_fn = pending_is_fixture && pending_indent == Some(indent);
             if is_test_fn || is_fixture_fn {
                 let mut direct_params = BTreeSet::new();
                 if is_test_fn {
                     direct_params.extend(module_param_names.iter().cloned());
-                    for (_, cls_params) in &class_stack {
+                    for (_, cls_params, _) in &class_stack {
                         direct_params.extend(cls_params.iter().cloned());
                     }
                     if pending_indent == Some(indent) {
@@ -5882,7 +5981,7 @@ fn decorator_has_stateful_fixture_scope(code: &str, bindings: &FixtureDecoratorB
     meta.scope_is_dynamic || matches!(meta.scope.as_deref(), Some("class" | "module" | "package"))
 }
 
-fn parse_module_classes(content: &str) -> ParsedModuleClasses {
+fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedModuleClasses {
     let mut parsed = ParsedModuleClasses::default();
     let logical_lines = split_python_logical_lines(content);
     let mut class_stack: Vec<(usize, ParsedClassDef)> = Vec::new();
@@ -6010,7 +6109,9 @@ fn parse_module_classes(content: &str) -> ParsedModuleClasses {
                 ) {
                     active_cls.has_own_stateful_hook = true;
                 }
-                if mname.starts_with("test_") {
+                if matches_pytest_name_pattern(mname, python_functions, "test_")
+                    || mname.starts_with("test")
+                {
                     active_cls.has_test_method = true;
                 }
             } else {
@@ -6052,7 +6153,7 @@ fn resolve_base_class_stateful_recursive(
         .entry(canon_file.clone())
         .or_insert_with(|| {
             read_text_lossy(current_file)
-                .map(|c| parse_module_classes(&c))
+                .map(|c| parse_module_classes(&c, &[]))
                 .unwrap_or_default()
         })
         .clone();
@@ -6189,7 +6290,7 @@ fn resolve_base_class_stateful_recursive(
                     .entry(canon_target.clone())
                     .or_insert_with(|| {
                         read_text_lossy(&target)
-                            .map(|c| parse_module_classes(&c))
+                            .map(|c| parse_module_classes(&c, &[]))
                             .unwrap_or_default()
                     })
                     .clone();
@@ -6233,7 +6334,7 @@ fn resolve_named_class_in_file(
         .entry(canon_target.clone())
         .or_insert_with(|| {
             read_text_lossy(target_file)
-                .map(|c| parse_module_classes(&c))
+                .map(|c| parse_module_classes(&c, &[]))
                 .unwrap_or_default()
         })
         .clone();
@@ -6309,11 +6410,13 @@ fn file_has_inherited_stateful_class(
     abs_path: &Path,
     content: &str,
     source_roots: &[String],
+    python_functions: &[String],
+    python_classes: &[String],
 ) -> bool {
     if !content.contains("class ") {
         return false;
     }
-    let parsed = parse_module_classes(content);
+    let parsed = parse_module_classes(content, python_functions);
     let has_any_bases = parsed.classes.values().any(|c| !c.bases.is_empty());
     if !has_any_bases {
         return false;
@@ -6329,11 +6432,13 @@ fn file_has_inherited_stateful_class(
             continue;
         }
         // Ignore pure non-test helper classes like `class CustomErr(ValueError): pass` that do not
-        // follow pytest `Test*` naming and define no `test_*` methods, while inspecting every
-        // `Test*` class, every class with `test_*` methods, and every class inheriting a non-builtin base.
-        let is_potential_test_class = cls.name.starts_with("Test")
-            || cls.has_test_method
-            || cls.bases.iter().any(|b| !is_non_test_builtin_base(b));
+        // match configured `python_classes` and define no matching test methods, while inspecting
+        // every matching test class, every class with test methods, and every class inheriting a
+        // non-builtin base.
+        let is_potential_test_class =
+            matches_pytest_name_pattern(&cls.name, python_classes, "Test")
+                || cls.has_test_method
+                || cls.bases.iter().any(|b| !is_non_test_builtin_base(b));
         if !is_potential_test_class {
             continue;
         }
@@ -6671,7 +6776,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
         let is_py = rel_path.ends_with(".py");
         let line_count = content.lines().count();
         let estimated_tests = if is_py {
-            estimate_test_count(&content)
+            estimate_test_count(&content, &cfg.python_functions)
         } else {
             1
         };
@@ -6692,7 +6797,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                     !s.unresolved_imported_names.is_empty() || s.has_unresolved_wildcard_or_plugin
                 }));
         let extracted_fixtures = if needs_requested_fixtures {
-            extract_test_requested_fixtures(&content)
+            extract_test_requested_fixtures(&content, &cfg.python_functions, &cfg.python_classes)
         } else {
             ExtractedTestFixtures::default()
         };
@@ -6791,6 +6896,8 @@ pub(crate) fn discover_test_files_with_options_and_env(
                     abs_path,
                     &content,
                     &cfg.source_roots,
+                    &cfg.python_functions,
+                    &cfg.python_classes,
                 ))
         {
             file_hints.has_stateful_class = true;
@@ -7529,13 +7636,15 @@ fn parse_parametrize_call_cardinality(call_str: &str, constants: &HashMap<String
         .max(1)
 }
 
-fn estimate_test_count(content: &str) -> usize {
+fn estimate_test_count(content: &str, python_functions: &[String]) -> usize {
     // Fast path for non-parametrized files (avoids scanning expressions on large repos).
     if !content.contains("parametrize") {
         let mut defs = 0usize;
         for line in content.lines() {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("def test_") || trimmed.starts_with("async def test_") {
+            if extract_def_name(trimmed)
+                .is_some_and(|n| matches_pytest_name_pattern(n, python_functions, "test_"))
+            {
                 defs += 1;
             }
         }
@@ -7638,7 +7747,9 @@ fn estimate_test_count(content: &str) -> usize {
             continue;
         }
 
-        if code.starts_with("def test_") || code.starts_with("async def test_") {
+        if extract_def_name(code)
+            .is_some_and(|n| matches_pytest_name_pattern(n, python_functions, "test_"))
+        {
             let fn_mult = if pending_indent == Some(indent) {
                 pending_param_mult
             } else {
