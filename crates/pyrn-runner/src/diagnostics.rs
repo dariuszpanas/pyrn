@@ -1130,12 +1130,12 @@ mod tests {
             10,
             1,
         );
-        rep.total_collected = 4;
+        rep.total_collected = 11;
         rep.passed = 1;
         rep.skipped = 1;
-        rep.xfailed = 1;
-        rep.xpassed = 1;
-        rep.errors = 1;
+        rep.xfailed = 2;
+        rep.xpassed = 3;
+        rep.errors = 4;
         rep.results = vec![
             TestRecord {
                 nodeid: "tests/test_a.py::test_skip".to_owned(),
@@ -1176,12 +1176,24 @@ mod tests {
         assert!(xml.contains("message=\"known issue\""), "xml:\n{xml}");
 
         let (receipt, bytes) = build_compact_receipt(&rep, "envfp123");
-        assert_eq!(receipt.tests_xfailed, 1);
-        assert_eq!(receipt.tests_xpassed, 1);
-        assert_eq!(receipt.tests_errors, 1);
-        assert!(receipt.summary.contains("1 xfailed"));
-        assert!(receipt.summary.contains("1 xpassed"));
-        assert!(receipt.summary.contains("1 errors"));
+        assert_eq!(receipt.tests_xfailed, 2);
+        assert_eq!(receipt.tests_xpassed, 3);
+        assert_eq!(receipt.tests_errors, 4);
+        assert!(
+            receipt.summary.contains("xfailed=2"),
+            "summary: {}",
+            receipt.summary
+        );
+        assert!(
+            receipt.summary.contains("xpassed=3"),
+            "summary: {}",
+            receipt.summary
+        );
+        assert!(
+            receipt.summary.contains("errors=4"),
+            "summary: {}",
+            receipt.summary
+        );
         assert!(bytes.len() <= crate::MAX_RECEIPT_BYTES);
     }
 }
