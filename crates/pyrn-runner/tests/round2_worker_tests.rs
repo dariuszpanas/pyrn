@@ -1951,3 +1951,143 @@ def test_out_of_repo_linked_pkg():
     let _ = fs::remove_dir(&in_repo_link);
     let _ = fs::remove_dir(&out_repo_link);
 }
+
+#[test]
+fn opt_12_identical_code_objects_in_distinct_files_trace_by_identity() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    let identical_src = "def f():\n    return 1\n";
+    fs::write(repo.join("pkg/a.py"), identical_src).unwrap();
+    fs::write(repo.join("pkg/b.py"), identical_src).unwrap();
+    fs::write(
+        repo.join("tests/test_ident.py"),
+        r#"from pkg import a, b
+
+def test_1_both():
+    assert a.f.__code__ == b.f.__code__
+    assert a.f() == 1 and b.f() == 1
+
+def test_2_only_a():
+    assert a.f() == 1
+
+def test_3_only_b():
+    assert b.f() == 1
+"#,
+    )
+    .unwrap();
+
+    let assert_trace_separation = |label: &str, records: &[Value]| {
+        let find_rec = |suffix: &str| -> &Value {
+            records
+                .iter()
+                .find(|r| r["nodeid"].as_str().unwrap_or("").ends_with(suffix))
+                .unwrap_or_else(|| panic!("{label}: missing {suffix}"))
+        };
+        let get_list = |rec: &Value, key: &str| -> Vec<String> {
+            let obj = rec.get("trace").unwrap_or(rec);
+            obj[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let r_both = find_rec("test_1_both");
+        let both_files = get_list(r_both, "executed_py_files");
+        let both_syms = get_list(r_both, "executed_symbols");
+        assert!(
+            both_files.iter().any(|f| f == "pkg/a.py")
+                && both_files.iter().any(|f| f == "pkg/b.py"),
+            "{label} test_1_both must capture both pkg/a.py and pkg/b.py: {both_files:?}"
+        );
+        assert!(
+            both_syms.iter().any(|s| s == "pkg/a.py::f")
+                && both_syms.iter().any(|s| s == "pkg/b.py::f"),
+            "{label} test_1_both must capture both symbols: {both_syms:?}"
+        );
+
+        let r_a = find_rec("test_2_only_a");
+        let a_files = get_list(r_a, "executed_py_files");
+        let a_syms = get_list(r_a, "executed_symbols");
+        assert!(
+            a_files.iter().any(|f| f == "pkg/a.py") && !a_files.iter().any(|f| f == "pkg/b.py"),
+            "{label} test_2_only_a must trace pkg/a.py and NOT pkg/b.py: {a_files:?}"
+        );
+        assert!(
+            a_syms.iter().any(|s| s == "pkg/a.py::f") && !a_syms.iter().any(|s| s == "pkg/b.py::f"),
+            "{label} test_2_only_a must trace pkg/a.py::f and NOT pkg/b.py::f: {a_syms:?}"
+        );
+
+        let r_b = find_rec("test_3_only_b");
+        let b_files = get_list(r_b, "executed_py_files");
+        let b_syms = get_list(r_b, "executed_symbols");
+        assert!(
+            b_files.iter().any(|f| f == "pkg/b.py") && !b_files.iter().any(|f| f == "pkg/a.py"),
+            "{label} test_3_only_b must trace pkg/b.py and NOT pkg/a.py: {b_files:?}"
+        );
+        assert!(
+            b_syms.iter().any(|s| s == "pkg/b.py::f") && !b_syms.iter().any(|s| s == "pkg/a.py::f"),
+            "{label} test_3_only_b must trace pkg/b.py::f and NOT pkg/a.py::f: {b_syms:?}"
+        );
+    };
+
+    // 1. Worker tracer (`pyrn_worker.py`).
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let evs = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u_ident",
+        "paths": ["tests/test_ident.py"],
+        "trace": true,
+        "trace_granularity": "symbol",
+        "trace_symbols": true,
+    }));
+    let worker_results: Vec<Value> = evs
+        .into_iter()
+        .filter(|e| e["event"] == "test_result")
+        .collect();
+    assert_eq!(worker_results.len(), 3);
+    assert!(worker_results.iter().all(|r| r["outcome"] == "passed"));
+    assert_trace_separation("pyrn_worker", &worker_results);
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+
+    // 2. Standalone plugin (`pytest_pyrn_trace.py`).
+    let trace_out = tmp.path().join("ident_trace.json");
+    let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    let out = Command::new(&python)
+        .current_dir(&repo)
+        .env("PYTHONPATH", &py_dir)
+        .args([
+            "-m",
+            "pytest",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            &trace_out.to_string_lossy(),
+            "--pyrn-granularity",
+            "symbol",
+            "tests/test_ident.py",
+        ])
+        .output()
+        .expect("run standalone pytest_pyrn_trace");
+    assert!(
+        out.status.success(),
+        "standalone pytest_pyrn_trace failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trace_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&trace_out).expect("read trace json"))
+            .expect("parse trace json");
+    let standalone_tests = trace_doc["tests"].as_array().expect("tests array");
+    assert_trace_separation("pytest_pyrn_trace", standalone_tests);
+}
