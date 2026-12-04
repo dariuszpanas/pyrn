@@ -158,7 +158,15 @@ pub fn run_arguments(args: PrePushArgs) -> Result<Option<Vec<OsString>>> {
             _ => None,
         };
         if let Some(base) = resolved {
-            bases.insert(base);
+            // TIA compares against merge-base. It is safe for this push only if
+            // the advertised remote tip is an ancestor of the outgoing commit.
+            // A rollback or divergent force push must execute the full suite.
+            let ancestor = git_output(&args.repo, &["merge-base", "--is-ancestor", &base, &head]);
+            if ancestor.is_ok_and(|output| output.status.success()) {
+                bases.insert(base);
+            } else {
+                missing_base = true;
+            }
         } else {
             missing_base = true;
         }
@@ -187,7 +195,7 @@ pub fn run_arguments(args: PrePushArgs) -> Result<Option<Vec<OsString>>> {
         ]);
     } else {
         eprintln!(
-            "pyrn pre-push: no single verified base; running the full suite without CAS reads"
+            "pyrn pre-push: no single verified ancestor base; running the full suite without CAS reads"
         );
         command.extend(["--tier", "full"].map(OsString::from));
     }
