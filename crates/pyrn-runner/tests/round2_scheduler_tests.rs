@@ -2036,3 +2036,177 @@ async fn pr89_local_wrapper_fixture_and_scoped_parametrize_exclusions() {
         assert_eq!(r_cold.passed, 66);
     }
 }
+
+#[tokio::test]
+async fn pr89_inherited_class_lifecycle_hooks_resolve_bases_and_fail_closed() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\"tests\"]\n",
+    )
+    .unwrap();
+
+    // Shared base-class module with:
+    // - `StatefulPyBase`: defines `setup_class` / `teardown_class` asserting all 64 methods ran
+    // - `StatefulUnitBase`: inherits `unittest.TestCase` and defines `setUpClass` / `tearDownClass`
+    // - `MidUnitBase`: multi-hop subclass of `StatefulUnitBase` with no inline hooks
+    // - `StatelessUnitBase`: provably stateless subclass of `unittest.TestCase`
+    fs::write(
+        root.join("tests/base_cases.py"),
+        concat!(
+            "import unittest\n\n",
+            "class StatefulPyBase:\n",
+            "    @classmethod\n",
+            "    def setup_class(cls):\n",
+            "        cls.calls = 0\n\n",
+            "    @classmethod\n",
+            "    def teardown_class(cls):\n",
+            "        assert cls.calls == 64, f'expected 64 calls, got {cls.calls}'\n\n",
+            "class StatefulUnitBase(unittest.TestCase):\n",
+            "    @classmethod\n",
+            "    def setUpClass(cls):\n",
+            "        super().setUpClass()\n",
+            "        cls.calls = 0\n\n",
+            "    @classmethod\n",
+            "    def tearDownClass(cls):\n",
+            "        assert cls.calls == 64, f'expected 64 calls, got {cls.calls}'\n",
+            "        super().tearDownClass()\n\n",
+            "class MidUnitBase(StatefulUnitBase):\n",
+            "    helper_flag = True\n\n",
+            "class StatelessUnitBase(unittest.TestCase):\n",
+            "    def helper_value(self):\n",
+            "        return 42\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. 64-test derived class inheriting `setup_class`/`teardown_class` via `from ... import`.
+    let mut py_derived = String::from(
+        "from base_cases import StatefulPyBase\n\nclass TestDerivedPy(StatefulPyBase):\n",
+    );
+    for i in 0..64 {
+        py_derived.push_str(&format!(
+            "    def test_step_{i:02}(self):\n        type(self).calls += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_inherited_py.py"), py_derived).unwrap();
+
+    // 2. 64-test derived class inheriting `setUpClass`/`tearDownClass` across two hops via module import.
+    let mut unit_derived =
+        String::from("import base_cases\n\nclass TestDerivedUnit(base_cases.MidUnitBase):\n");
+    for i in 0..64 {
+        unit_derived.push_str(&format!(
+            "    def test_unit_{i:02}(self):\n        type(self).calls += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_inherited_unit.py"), unit_derived).unwrap();
+
+    // 3. Plain stdlib `unittest.TestCase` (direct import) must remain shardable.
+    let mut plain_unit =
+        String::from("from unittest import TestCase\n\nclass TestPlainUnit(TestCase):\n");
+    for i in 0..64 {
+        plain_unit.push_str(&format!(
+            "    def test_plain_{i:02}(self):\n        self.assertEqual({i}, {i})\n"
+        ));
+    }
+    fs::write(root.join("tests/test_plain_unit.py"), plain_unit).unwrap();
+
+    // 4. Provably stateless imported base class (`StatelessUnitBase(unittest.TestCase)`) must remain shardable.
+    let mut stateless_derived = String::from(
+        "from base_cases import StatelessUnitBase\n\nclass TestStatelessDerived(StatelessUnitBase):\n",
+    );
+    for i in 0..64 {
+        stateless_derived.push_str(&format!(
+            "    def test_stateless_{i:02}(self):\n        self.assertEqual(self.helper_value(), 42)\n"
+        ));
+    }
+    fs::write(
+        root.join("tests/test_stateless_derived.py"),
+        stateless_derived,
+    )
+    .unwrap();
+
+    // 5. Unresolvable external base class must fail closed (`has_stateful_class == true`, 1 shard).
+    let mut external_derived = String::from(
+        "from external_opaque_pkg import OpaqueBase\n\nclass TestExternalBase(OpaqueBase):\n",
+    );
+    for i in 0..64 {
+        external_derived.push_str(&format!(
+            "    def test_ext_{i:02}(self):\n        assert True\n"
+        ));
+    }
+    fs::write(root.join("tests/test_external_base.py"), external_derived).unwrap();
+
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    for rel in [
+        "tests/test_inherited_py.py",
+        "tests/test_inherited_unit.py",
+        "tests/test_external_base.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            has_stateful_class(&f.abs_path),
+            "{rel} must mark has_stateful_class=true"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+        let rec = recommend_worker_count(std::slice::from_ref(&f), &TimingHistory::default(), 16);
+        assert_eq!(rec, 1, "{rel} must recommend 1 worker on cold run");
+    }
+
+    for rel in [
+        "tests/test_plain_unit.py",
+        "tests/test_stateless_derived.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            !has_stateful_class(&f.abs_path),
+            "{rel} must stay stateless (has_stateful_class=false)"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            units >= 8,
+            "{rel} must still cold-shard across workers, got {units}"
+        );
+    }
+
+    // End-to-end 4-worker cold runs for both inherited `setup_class` and inherited `setUpClass`.
+    for target in ["tests/test_inherited_py.py", "tests/test_inherited_unit.py"] {
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("inherited stateful class cold run");
+        assert_eq!(r_cold.exit_code, 0, "{target} cold run failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 64, "{target} expected 64 passed");
+    }
+}
