@@ -13,10 +13,10 @@
 
 use crate::compute_runtime_env_fingerprint;
 use crate::discovery::{
-    DiscoveredFile, DiscoveryOptions, RepoFingerprint, collect_configured_report_output_paths,
-    compute_migrations_hash, diff_changed_test_files, discover_test_files_with_options_and_env,
-    merge_explicit_allowlists, normalize_ignore_entries, resolve_targets,
-    scan_repo_fingerprint_excluding,
+    DiscoveredFile, DiscoveryEnv, DiscoveryOptions, RepoFingerprint,
+    collect_configured_report_output_paths, compute_migrations_hash, diff_changed_test_files,
+    discover_test_files_with_options_and_env, merge_explicit_allowlists, normalize_ignore_entries,
+    resolve_targets, scan_repo_fingerprint_excluding,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -1065,6 +1065,14 @@ async fn execute_daemon_run_locked(
     let mut effective_pyrn_cfg = rt.pyrn_cfg.clone();
     let norm_ignores = normalize_ignore_entries(&rt.cfg.project_root, &ignore);
     effective_pyrn_cfg.extend_ignores(&norm_ignores, &ignore_globs);
+    let effective_disable_autoload =
+        env_fp::env_get(&effective_env_normalized, "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+            .is_some_and(|v| !v.is_empty());
+    let effective_pythonpath = env_fp::env_get(&effective_env_normalized, "PYTHONPATH");
+    let effective_python_exe = new_runtime_env
+        .as_ref()
+        .map(|(fp, _)| fp.resolved_python_exe.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rt.spawn_spec.python_exe.clone());
     let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
         &rt.cfg.project_root,
         &params.paths,
@@ -1075,8 +1083,14 @@ async fn execute_daemon_run_locked(
             extra_pytest_args: &effective_raw_extra_args,
             doctest_modules: false,
         },
-        effective_env_addopts,
-        effective_env_plugins,
+        &DiscoveryEnv {
+            addopts: effective_env_addopts,
+            plugins: effective_env_plugins,
+            disable_plugin_autoload: effective_disable_autoload,
+            pythonpath: effective_pythonpath,
+            python_exe: Some(effective_python_exe.as_str()),
+            env_map: Some(&effective_env_normalized),
+        },
     )?;
 
     let mut last_failed_store =

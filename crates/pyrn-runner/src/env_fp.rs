@@ -4638,6 +4638,148 @@ fn py_version_cache_file_path(cache_dir: &Path, key: &PyVersionCacheKey) -> Path
     cache_dir.join(format!("pyver_{}.json", &hex.as_str()[..24]))
 }
 
+/// Resolve effective directories searched by Python's `importlib.metadata` and module loader
+/// (`PYTHONPATH`, configured `pythonpath`, repo root, `site-packages`/`dist-packages` derived from
+/// `python_exe` honoring PEP 405 `pyvenv.cfg` `include-system-site-packages`, optional user-site,
+/// and `.pth`/`.egg-link` path entries) using pure filesystem inspection (0 subprocess spawns).
+pub(crate) fn collect_python_plugin_search_dirs(
+    project_root: &Path,
+    python_exe: Option<&str>,
+    extra_pythonpath: &[String],
+    env_pythonpath: Option<&str>,
+    env_map: Option<&BTreeMap<String, String>>,
+) -> Vec<PathBuf> {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |cand: &Path| {
+        if cand.is_dir() {
+            let canon =
+                clean_canonical_path(fs::canonicalize(cand).unwrap_or_else(|_| cand.to_path_buf()));
+            if seen.insert(canon.clone()) {
+                out.push(canon);
+            }
+        }
+    };
+
+    // 1. Effective `PYTHONPATH` entries (preserving Python's path order).
+    if let Some(raw_pp) = env_pythonpath
+        && !raw_pp.trim().is_empty()
+    {
+        for entry in std::env::split_paths(raw_pp) {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
+            let abs = if entry.is_absolute() {
+                entry
+            } else {
+                root_canon.join(entry)
+            };
+            push_dir(&abs);
+        }
+    }
+
+    // 2. Configured `source_roots` / pytest `pythonpath` entries and repository root.
+    for raw in extra_pythonpath {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root_canon.join(p)
+        };
+        push_dir(&abs);
+    }
+    push_dir(&root_canon);
+
+    // 3. `site-packages` / `dist-packages` / user-site / `.pth` targets for `python_exe`.
+    if let Some(py) = python_exe
+        && !py.trim().is_empty()
+    {
+        let owned_env;
+        let effective_env = match env_map {
+            Some(m) => m,
+            None => {
+                owned_env = crate::collect_normalized_env();
+                &owned_env
+            }
+        };
+        if let Some(exe_path) = resolve_python_exe_for_project(py, &root_canon, effective_env) {
+            let canon_exe = clean_canonical_path(
+                fs::canonicalize(&exe_path).unwrap_or_else(|_| exe_path.clone()),
+            );
+            let located_venv = locate_pyvenv_cfg(&exe_path).flatten();
+            let venv_root = located_venv.as_ref().map(|v| v.canon_root.as_path());
+            let pyvenv_cfg = located_venv.as_ref().map(|v| &v.cfg);
+            let py_ver = detect_python_version(&exe_path, &canon_exe, venv_root, pyvenv_cfg);
+
+            let mut site_dirs: Vec<PathBuf> = Vec::new();
+            if let Some(vroot) = venv_root {
+                site_dirs.extend(discover_site_dirs_under_prefix(vroot, py_ver, false));
+                if pyvenv_cfg.is_some_and(|c| c.include_system_site_packages) {
+                    for prefix in collect_base_prefixes(&exe_path, &canon_exe, pyvenv_cfg) {
+                        site_dirs.extend(discover_site_dirs_under_prefix(&prefix, py_ver, true));
+                    }
+                }
+            } else {
+                for prefix in collect_base_prefixes(&exe_path, &canon_exe, None) {
+                    site_dirs.extend(discover_site_dirs_under_prefix(&prefix, py_ver, true));
+                }
+                if env_get(effective_env, "PYTHONNOUSERSITE").is_none_or(str::is_empty)
+                    && let Some(v) = py_ver
+                    && let Some(user_cands) =
+                        resolve_user_site_candidates(v, &root_canon, effective_env)
+                {
+                    site_dirs.extend(user_cands);
+                }
+            }
+
+            let mut pth_targets: Vec<PathBuf> = Vec::new();
+            for site_dir in &site_dirs {
+                push_dir(site_dir);
+                let Ok(entries) = fs::read_dir(site_dir) else {
+                    continue;
+                };
+                for ent in entries.flatten() {
+                    let fname = ent.file_name();
+                    let lower = fname.to_string_lossy().to_ascii_lowercase();
+                    if !(lower.ends_with(".pth") || lower.ends_with(".egg-link")) {
+                        continue;
+                    }
+                    let Ok(text) = fs::read_to_string(ent.path()) else {
+                        continue;
+                    };
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty()
+                            || trimmed.starts_with('#')
+                            || trimmed.starts_with("import ")
+                            || trimmed.starts_with("import\t")
+                        {
+                            continue;
+                        }
+                        let p = PathBuf::from(trimmed);
+                        let resolved = if p.is_absolute() { p } else { site_dir.join(p) };
+                        if resolved.is_dir() {
+                            pth_targets.push(resolved);
+                        }
+                    }
+                }
+            }
+            for dir in pth_targets {
+                push_dir(&dir);
+            }
+        }
+    }
+
+    out
+}
+
 /// Resolve the exact `major.minor.patch` Python version for dynamic trace metadata without
 /// spawning a subprocess on venvs (reads `pyvenv.cfg` directly and falls back to a stat-keyed
 /// persistent cache before probing Python once).
