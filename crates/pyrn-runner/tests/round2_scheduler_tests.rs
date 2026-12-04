@@ -6655,3 +6655,148 @@ async fn pr94_warm_daemon_reuses_worker_pids_with_in_repo_cache_dir() {
     let _ = daemon_stop(root, &py, SlotRole::Agent, Some(in_repo_cache.as_path())).await;
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn pr95_stateful_class_with_module_fixture_stays_unsharded_under_opt_in_e2e() {
+    // Re-exec this single test inside an isolated child process with `PYRN_SHARD_MODULE_FIXTURES=1`
+    // so process-global env mutation never races parallel tests in the parent test binary.
+    if std::env::var_os("PYRN_TEST_OPT_IN_MOD_FIXTURE_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("current test exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "pr95_stateful_class_with_module_fixture_stays_unsharded_under_opt_in_e2e",
+                "--nocapture",
+            ])
+            .env("PYRN_TEST_OPT_IN_MOD_FIXTURE_CHILD", "1")
+            .env("PYRN_SHARD_MODULE_FIXTURES", "1")
+            .output()
+            .expect("spawn isolated opt-in child test");
+        assert!(
+            output.status.success(),
+            "isolated PYRN_SHARD_MODULE_FIXTURES=1 child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+    let tests_dir = root.join("tests");
+    fs::create_dir_all(&tests_dir).unwrap();
+
+    let setup_lock = root.join("stateful_cls_setup.lock");
+    let setup_lock_esc = setup_lock.to_string_lossy().replace('\\', "\\\\");
+
+    // Heavy outlier file with BOTH `@pytest.fixture(scope="module")` AND `class TestStateful`
+    // (`setup_class` asserting single execution via atomic O_EXCL lockfile).
+    let mut combined = format!(
+        "import os, pytest\n\
+         _LOCK = '{setup_lock_esc}'\n\n\
+         @pytest.fixture(scope='module')\n\
+         def mod_ctx():\n\
+         \x20   return {{'ok': True}}\n\n\
+         class TestStateful:\n\
+         \x20   @classmethod\n\
+         \x20   def setup_class(cls):\n\
+         \x20       fd = os.open(_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n\
+         \x20       os.write(fd, b'once\\n')\n\
+         \x20       os.close(fd)\n\
+         \x20       cls.ready = True\n\n"
+    );
+    for i in 0..32 {
+        combined.push_str(&format!(
+            "    def test_m_{i:02}(self, mod_ctx):\n        assert self.ready and mod_ctx['ok']\n"
+        ));
+    }
+    fs::write(tests_dir.join("test_mod_and_stateful_cls.py"), combined).unwrap();
+
+    // Control outlier file with ONLY stateless `@pytest.fixture(scope="module")` (should shard).
+    let mut mod_only = String::from(
+        "import pytest\n\n@pytest.fixture(scope='module')\ndef mod_ctx():\n    return {'ok': True}\n\n",
+    );
+    for i in 0..32 {
+        mod_only.push_str(&format!(
+            "def test_s_{i:02}(mod_ctx):\n    assert mod_ctx['ok']\n"
+        ));
+    }
+    fs::write(tests_dir.join("test_mod_only.py"), mod_only).unwrap();
+
+    // Plus 12 small 1-test files so the cold-skew heuristic (`file_count >= 6`) activates.
+    for i in 0..12 {
+        fs::write(
+            tests_dir.join(format!("test_tiny_{i:02}.py")),
+            "def test_t():\n    assert True\n",
+        )
+        .unwrap();
+    }
+
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
+    let (mut q, _, _) =
+        AffinityWorkQueue::build(&files, &TimingHistory::default(), 8, true, None, None);
+    let mut units = Vec::new();
+    while let Some(u) = q.pop_for_sticky(ResourceLane::Hermetic, &std::collections::HashSet::new())
+    {
+        units.push(u);
+    }
+    let stateful_units = units
+        .iter()
+        .filter(|u| {
+            u.paths
+                .iter()
+                .any(|p| p == "tests/test_mod_and_stateful_cls.py")
+        })
+        .count();
+    let mod_only_units = units
+        .iter()
+        .filter(|u| u.paths.iter().any(|p| p == "tests/test_mod_only.py"))
+        .count();
+    assert_eq!(
+        stateful_units, 1,
+        "stateful class + module fixture must stay 1 unit even with PYRN_SHARD_MODULE_FIXTURES=1"
+    );
+    assert!(
+        mod_only_units >= 2,
+        "control stateless module-fixture outlier should shard under PYRN_SHARD_MODULE_FIXTURES=1, got {mod_only_units}"
+    );
+
+    // Live 4-worker cold run across all files under `PYRN_SHARD_MODULE_FIXTURES=1`:
+    // all 76 tests pass, `setup_class` runs strictly once, and all 32 `TestStateful` methods run
+    // on a single worker!
+    let r = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py,
+        targets: vec!["tests".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("4w cold run under PYRN_SHARD_MODULE_FIXTURES=1");
+    assert_eq!(r.exit_code, 0, "{r:?}");
+    assert_eq!(r.passed, 32 + 32 + 12);
+    assert!(
+        setup_lock.is_file(),
+        "TestStateful.setup_class must have executed once"
+    );
+    let stateful_workers: std::collections::BTreeSet<&str> = r
+        .results
+        .iter()
+        .filter(|rec| {
+            rec.nodeid
+                .starts_with("tests/test_mod_and_stateful_cls.py::")
+        })
+        .map(|rec| rec.worker_id.as_str())
+        .collect();
+    assert_eq!(
+        stateful_workers.len(),
+        1,
+        "all 32 TestStateful methods must run on 1 unsharded worker, got {stateful_workers:?}"
+    );
+}
