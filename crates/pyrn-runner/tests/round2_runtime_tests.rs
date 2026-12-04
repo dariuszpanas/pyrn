@@ -1134,3 +1134,119 @@ async fn maxfail_cancels_slow_siblings_and_collection_hang_honors_small_timeout(
         "collection hang with --test-timeout 2 should time out near 4s, not 45s (took {elapsed_b:?})"
     );
 }
+
+#[tokio::test]
+async fn daemon_resets_worker_abort_state_even_when_coverage_reporting_fails() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("daemon_cov_err_reset_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).expect("repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\".\"]\n",
+    );
+    write_file(&repo, "pkg/__init__.py", "");
+    write_file(&repo, "pkg/mod_x.py", "def compute(x):\n    return x + 1\n");
+    write_file(
+        &repo,
+        "tests/test_fail.py",
+        "from pkg.mod_x import compute\ndef test_fail():\n    assert compute(1) == 999\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_pass.py",
+        "from pkg.mod_x import compute\ndef test_pass():\n    assert compute(1) == 2\n",
+    );
+
+    // An existing directory passed as `xml:<dir>` forces `coverage.xml_report` to fail with an I/O
+    // error after tests finish executing.
+    let unwritable_xml_target = tmp.path().join("xml_is_a_dir");
+    fs::create_dir_all(&unwritable_xml_target).expect("create dir blocking xml file");
+
+    let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    }));
+    assert!(
+        wait_for_daemon_ready(&repo, &python, SlotRole::Agent, &cache).await,
+        "daemon failed to start"
+    );
+
+    // Run 1: Failing test under `PYTEST_ADDOPTS=-x` sets pytest's `session.shouldfail`, then
+    // coverage reporting fails when writing XML to an existing directory.
+    let mut env_x = BTreeMap::new();
+    env_x.insert("PYTEST_ADDOPTS".to_owned(), "-x".to_owned());
+    let r1 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_fail.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        cov_source: vec!["pkg".to_owned()],
+        cov_report: vec![format!("xml:{}", unwritable_xml_target.display())],
+        env_overrides: env_x.clone(),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await;
+    assert!(
+        r1.is_err(),
+        "expected coverage reporting error on unwritable XML directory, got: {r1:?}"
+    );
+
+    // Run 2: Subsequent non-coverage request with the exact same `PYTEST_ADDOPTS=-x` reuses the
+    // surviving worker pool without recycling; it must execute `test_pass.py` (`passed=1`) rather
+    // than short-circuiting with stale `session.shouldfail` (`passed=0`).
+    let r2 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_pass.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        env_overrides: env_x.clone(),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("post-error non-cov passing run");
+    assert_eq!(r2.exit_code, 0, "{r2:?}");
+    assert_eq!(
+        r2.passed, 1,
+        "surviving worker must have reset session.shouldfail after cov reporting error: {r2:?}"
+    );
+
+    // Run 3: Failing test under the same `PYTEST_ADDOPTS=-x` must also execute and fail (not
+    // return empty success).
+    let r3 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_fail.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        env_overrides: env_x,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("post-error non-cov failing run");
+    assert_eq!(r3.exit_code, 1, "{r3:?}");
+    assert_eq!(r3.failed, 1, "{r3:?}");
+
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
+    let _ = server.await;
+}

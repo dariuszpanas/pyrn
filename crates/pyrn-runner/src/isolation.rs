@@ -1634,6 +1634,10 @@ impl CacheLayout {
     }
 }
 
+/// Marker file written inside a worker sandbox directory only after its owning worker process has
+/// exited and the directory has been handed off for asynchronous deferred cleanup.
+const SANDBOX_DEFERRED_CLEANUP_MARKER: &str = ".pyrn_cleanup_pending";
+
 /// Ephemeral isolated workspace directory for one worker process (RAII-cleaned on drop unless
 /// handed off for asynchronous background removal via [`WorkerSandbox::take_deferred_cleanup_dir`]).
 #[derive(Debug)]
@@ -1695,8 +1699,20 @@ impl WorkerSandbox {
 
     /// Disarm synchronous `Drop` removal and return `tmp_dir` so the caller can delete the
     /// ephemeral sandbox asynchronously on a blocking pool thread after the worker exits.
+    ///
+    /// Writes [`SANDBOX_DEFERRED_CLEANUP_MARKER`] first so [`spawn_stale_sandbox_sweep`] can
+    /// later reclaim interrupted background removals without ever touching live daemon sandboxes.
     pub(crate) fn take_deferred_cleanup_dir(&mut self) -> Option<PathBuf> {
-        if self.cleanup_on_drop {
+        if !self.cleanup_on_drop {
+            return None;
+        }
+        if !self.tmp_dir.exists() {
+            self.cleanup_on_drop = false;
+            return None;
+        }
+        // Only hand off to asynchronous removal when we can mark the sandbox as pending cleanup;
+        // otherwise keep `cleanup_on_drop = true` so `Drop` removes it synchronously.
+        if fs::write(self.tmp_dir.join(SANDBOX_DEFERRED_CLEANUP_MARKER), b"").is_ok() {
             self.cleanup_on_drop = false;
             Some(self.tmp_dir.clone())
         } else {
@@ -1762,35 +1778,51 @@ impl Drop for WorkerSandbox {
     }
 }
 
-/// Opportunistically sweep orphaned worker sandbox directories (`w*-*`) older than one hour on a
-/// background blocking thread so deferred cleanup never leaks temp directories over time.
+/// Remove abandoned worker sandbox directories (`w*-*`) under `parent` that were explicitly
+/// marked with [`SANDBOX_DEFERRED_CLEANUP_MARKER`] (post-exit deferred cleanup) longer than
+/// `max_age` ago, never touching unmarked live cold or idle warm-daemon sandboxes.
+fn sweep_stale_sandbox_dirs(parent: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_s) = name.to_str() else {
+            continue;
+        };
+        if !(name_s.starts_with('w') && name_s.contains('-')) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let marker = entry.path().join(SANDBOX_DEFERRED_CLEANUP_MARKER);
+        let Ok(marker_meta) = fs::symlink_metadata(&marker) else {
+            continue;
+        };
+        if !marker_meta.file_type().is_file() {
+            continue;
+        }
+        if let Ok(modified) = marker_meta.modified()
+            && now.duration_since(modified).is_ok_and(|age| age > max_age)
+            && fs::remove_dir_all(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Opportunistically sweep abandoned post-exit deferred-cleanup worker sandbox directories on a
+/// background blocking thread without touching live cold or warm-daemon sandboxes.
 pub(crate) fn spawn_stale_sandbox_sweep(parent: PathBuf) {
     tokio::task::spawn_blocking(move || {
-        let Ok(entries) = fs::read_dir(&parent) else {
-            return;
-        };
-        let now = SystemTime::now();
-        let max_age = std::time::Duration::from_secs(3600);
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_s) = name.to_str() else {
-                continue;
-            };
-            if !(name_s.starts_with('w') && name_s.contains('-')) {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.is_dir() {
-                continue;
-            }
-            if let Ok(modified) = meta.modified()
-                && now.duration_since(modified).is_ok_and(|age| age > max_age)
-            {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+        let _ = sweep_stale_sandbox_dirs(&parent, std::time::Duration::from_secs(60));
     });
 }
 
@@ -2779,5 +2811,73 @@ mod tests {
         assert!(!is_installed_env_mirror_rel(
             "tmp/ext_site_packages/ext_live_dep.cpython-312.pyc"
         ));
+    }
+
+    #[test]
+    fn stale_sandbox_sweep_only_deletes_marked_deferred_sandboxes_never_live_ones() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parent = tmp.path();
+
+        // Live worker sandbox (such as an idle warm daemon worker) has no cleanup marker and must
+        // keep TMPDIR empty while active.
+        let live_sb =
+            WorkerSandbox::create(parent, 0, "w0-hermetic", None).expect("create live sandbox");
+        assert_eq!(
+            fs::read_dir(&live_sb.tmp_dir)
+                .expect("read live tmp_dir")
+                .count(),
+            0,
+            "active worker TMPDIR must not contain deferred-cleanup markers"
+        );
+
+        // Even when the sweep threshold is tiny and the live sandbox is older than max_age,
+        // unmarked sandboxes must never be removed.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            sweep_stale_sandbox_dirs(parent, std::time::Duration::from_millis(1)),
+            0
+        );
+        assert!(
+            live_sb.tmp_dir.is_dir(),
+            "sweep must never delete an unmarked live sandbox directory"
+        );
+
+        // A sandbox handed off via `take_deferred_cleanup_dir` writes the marker so abandoned
+        // background removals can be reclaimed once aged past max_age without racing fresh ones.
+        let mut deferred_sb =
+            WorkerSandbox::create(parent, 1, "w1-hermetic", None).expect("create deferred sandbox");
+        let deferred_dir = deferred_sb
+            .take_deferred_cleanup_dir()
+            .expect("take deferred dir");
+        let marker = deferred_dir.join(SANDBOX_DEFERRED_CLEANUP_MARKER);
+        assert!(marker.is_file(), "deferred cleanup must write marker file");
+
+        // Fresh deferred sandbox is not swept immediately.
+        assert_eq!(
+            sweep_stale_sandbox_dirs(parent, std::time::Duration::from_secs(60)),
+            0
+        );
+        assert!(deferred_dir.is_dir());
+
+        // Once the marker is older than max_age, sweep deletes ONLY the marked deferred sandbox.
+        let old_ts = SystemTime::now() - std::time::Duration::from_secs(120);
+        fs::File::options()
+            .write(true)
+            .open(&marker)
+            .expect("open marker")
+            .set_modified(old_ts)
+            .expect("backdate marker");
+        assert_eq!(
+            sweep_stale_sandbox_dirs(parent, std::time::Duration::from_secs(60)),
+            1
+        );
+        assert!(
+            !deferred_dir.exists(),
+            "aged marked deferred sandbox should be removed"
+        );
+        assert!(
+            live_sb.tmp_dir.is_dir(),
+            "live unmarked sandbox must still exist after sweeping abandoned deferred sandbox"
+        );
     }
 }
