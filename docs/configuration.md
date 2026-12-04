@@ -113,7 +113,7 @@ worker_mem_mb = 300
 | --- | --- | --- | --- |
 | `PYRN_PYTHON` | `run`, `daemon *`, `cache *`, `doctor` | Auto-detect `.venv` / `venv` / `VIRTUAL_ENV` / `python(3)` | Default value for `--python`. Overridden by explicit `--python`. |
 | `PYRN_CACHE_DIR` | `run`, `daemon *`, `cache *`, `doctor` | `<OS temp>/pyrn-cache` | Default value for `--cache-dir` storing CAS SQLite DB, `daemon.json`, `timings.json`, and SQLite templates. |
-| `PYRN_ENV_FP_CACHE_DIR` | `pyrn-runner` (`env_fp.rs`) | `<OS temp>/pyrn-cache/env-fp-v1` | Directory storing the persistent `env_fp` binary stat cache (`PYRNFP02`) and cached isolated interpreter layout probe results (used for WindowsApps / missing-stdlib virtualenvs). |
+| `PYRN_ENV_FP_CACHE_DIR` | `pyrn-runner` (`env_fp.rs`) | `<OS temp>/pyrn-cache/env-fp-v1` | Directory storing the Unix-only persistent `env_fp` binary stat cache (`PYRNFP02`) and cached isolated interpreter layout probe results (used for WindowsApps / missing-stdlib virtualenvs). |
 | `PYRN_MAX_WORKERS` | `pyrn-runner` (`resources.rs`) | unset | Positive integer cap applied during `-w auto` resolution (`limiting_factor = "env_PYRN_MAX_WORKERS"`). Ignored when explicit `-w N` is passed on the CLI. |
 | `PYRN_ALLOW_SMT` | `pyrn-runner` (`resources.rs`) | unset (`false`) | Set to `1`, `true`, `yes`, or `on` to opt into I/O-heavy SMT headroom under `-w auto` (`limiting_factor = "logical_cpus_io"`, up to `min(logical_cpus, 2 * physical_cpus)` within all cgroup/memory/env/config caps). |
 | `PYRN_WORKER_MEM_MB` | `pyrn-runner` (`resources.rs`) | config `worker_mem_mb`, else `300` | Positive integer MiB per worker for container memory OOM budgeting. Overrides `worker_mem_mb` in `.pyrn.toml` / `pyproject.toml`. |

@@ -47,28 +47,31 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **CLI parity, cache management, receipts, and partial-coverage safeguards (`crates/pyrn-cli`, `crates/pyrn-core`, `crates/pyrn-runner`):**
   - Added `pyrn cache clear` (removing the SQLite CAS DB and WAL/SHM sidecars, recovering even
     corrupt databases), `pyrn cache stats` alias on `pyrn cache status`, and an `Empty-collect`
-    status row in human `cache status` output.
+    status row in human `cache status` output (`#85`, `#91`).
   - Added first-class repeatable `--deselect <NODEID>` and bare `--cov` / `--cov=PKG[,PKG2]`
     support (`require_equals = true` so bare `--cov` never swallows positional test targets) on
-    `pyrn run`.
+    `pyrn run` (`#85`, `#91`).
   - Surfaced `impact`, `full_fallback_reasons`, and `cas_reads_bypassed` in `--json-out` (plus
     `cas_reads_bypassed` in `pyrn run --json`), and added `xfailed`, `xpassed`, and `errors` counts
     to human `Outcomes` tables, `CompactReceipt` (`tests_xfailed`, `tests_xpassed`,
-    `tests_errors`), live TTY progress, and NDJSON `run_finished` (`RunFinishedDetailed`).
+    `tests_errors`), live TTY progress, and NDJSON `run_finished` (`RunFinishedDetailed`) (`#85`,
+    `#91`).
   - Extended the `--allow-partial-cov` fail-fast safeguard to guard `--tia` combined with any
-    `--cov-*` flag (matching `--cache` + `--cov-*`), and added strict `PyrnConfig::try_from_tree`
-    / `try_load_from_dir` with `config_errors` diagnostics and unknown-key rejection.
+    `--cov-*` flag (matching `--cache` + `--cov-*`, `#85`, `#91`), and added strict
+    `PyrnConfig::try_from_tree` / `try_load_from_dir` with `config_errors` diagnostics and
+    unknown-key rejection (`#81`, `#87`).
 
 ### Changed
 
 - **Batched Git symbol diffing, graph indexing, and lock-free CAS lookups (`crates/pyrn-core`):**
   - Replaced per-file `git show` subprocesses in `git_changed_specs_against_base` and
     `replay_git_history` with a single deadlock-free `git cat-file --batch` pipe and Rayon parallel
-    AST symbol diffing (`6×–14×` faster `pyrn plan --base` / `--tia` on multi-file diffs).
+    AST symbol diffing (`6×–14×` faster `pyrn plan --base` / `--tia` on multi-file diffs, `#81`,
+    `#87`).
   - Indexed repository asset paths with a `BTreeSet` range index and `paths_by_basename` buckets in
     `graph.rs` (eliminating quadratic asset suffix scans), and switched
     `CasTestCache::lookup_passing_hits` to lock-free read-only chunked `IN (...)` queries without
-    synchronous write transactions.
+    synchronous write transactions (`#81`, `#87`).
 - **Worker collection, session fixture persistence, and hook caching (`crates/pyrn-runner`):**
   - Eliminated `O(N^2)` sibling directory re-scans during incremental per-unit
     `session.perform_collect` via `_WorkerPlugin.pytest_ignore_collect` target filtering while
@@ -84,7 +87,7 @@ All notable changes to `pyrn` are recorded here and summarized in the root
     (keeping stateful `scope="class"` classes intact; `5×–7.8×` faster on heavy parametrized and
     class-heavy suites), classified plain `unittest.TestCase` as `Hermetic` (keeping Django
     `TestCase` in `SqliteDjango`), and raised the shard cap from `clamp(workers / 2, 2, 8)` to
-    `clamp(workers, 2, 32)` (`#76`).
+    `clamp(workers, 2, 32)` (`#76`, `#83`, `#92`).
   - Replaced the abrupt `workers * 6` batching cliff with smooth wave-aligned adaptive batching
     scaling up to `16` (cold) / `24` (warm) files per unit on large fast suites (`avg_ms <= 60 ms`)
     while isolating cold static outlier files and preserving single-file granularity on tiny
@@ -96,22 +99,26 @@ All notable changes to `pyrn` are recorded here and summarized in the root
     limits (`#76`).
 - **Per-repo `PYTHONPYCACHEPREFIX`, coverage/worker boot, repo-scoped tracing, and stat caching (`crates/pyrn-runner`):**
   - Scoped `PYTHONPYCACHEPREFIX` (`pyrn.pycache.v2`) per canonical repository root (Windows
-    case-normalized) with a selective `sys.meta_path` bootstrap preserving prebuilt
-    stdlib/`site-packages` `.pyc` files and two-tier PEP 552 racy pruning (`2 s` for external
+    case-normalized), staying active during Python startup (`sitecustomize.py`/`.pth` hooks) before
+    delegating post-startup stdlib/`site-packages` imports to prebuilt `.pyc` files via a selective
+    `sys.meta_path` bootstrap with two-tier PEP 552 racy pruning (`2 s` for external
     stdlib/`site-packages`, `30 s` for in-repo virtualenvs and local `PYTHONPATH` trees; `1.8×`
-    faster fresh Linux CI boot).
+    faster fresh Linux CI boot, `#84`, `#90`).
   - Started worker coverage post-`import pytest` / pre-`_prepareconfig` and merged `.coverage.*`
     shard combine, all report formats (`term`/`xml`/`json`/`html`), and `fail_under` enforcement
     into a single Python subprocess; added streaming cold worker dispatch on `Hello` with
     asynchronous ephemeral sandbox cleanup; deferred heavy stdlib imports and skipped redundant
     `determine_setup()` calls in `pyrn_worker.py` (`2.4×` faster worker import); and switched PEP
     669 `sys.monitoring` tracing to repo-scoped `PY_START+LOCAL` callbacks (eliminating global
-    `restart_events()` stalls in both `pyrn_worker.py` and `pytest_pyrn_trace.py`).
-  - Enabled a persistent Windows NTFS `env_fp` stat cache (`size`, `mtime_ns`, `ctime_ns`,
-    `file_attributes`, 2-second recency guard) alongside Unix `dev`/`ino`/`ctime`, added
-    zero-subprocess `pyvenv.cfg` Python version resolution, and accelerated unlimited-depth
-    `scan_repo_fingerprint` via Unix `ctime_ns` stat caching, Windows 8-thread parallel BLAKE3, and
-    parallel test classification (`>= 64` files).
+    `restart_events()` stalls in both `pyrn_worker.py` and `pytest_pyrn_trace.py`) (`#82`, `#84`,
+    `#88`, `#90`).
+  - Added zero-subprocess `pyvenv.cfg` Python version resolution, kept persistent `env_fp` stat
+    caching Unix-only (`dev`/`ino`/`ctime_ns` + 2-second recency guard, while Windows uses parallel
+    reusable-buffer BLAKE3 content hashing under `#![forbid(unsafe_code)]` because Windows
+    `MetadataExt` exposes creation time rather than NTFS `ChangeTime`), and accelerated
+    unlimited-depth `scan_repo_fingerprint` via Unix `ctime_ns` stat caching, Windows 8-thread
+    parallel BLAKE3, and parallel test classification (`>= 64` files) (`#83`, `#84`, `#85`, `#90`,
+    `#91`, `#92`).
 - **WindowsApps / `uv venv` support, config precedence, and single-pass unified execution (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
   - Detected Windows Store `WindowsApps` `AppExecAlias` stubs and missing-stdlib `pyvenv.cfg`
     virtualenvs (including `uv venv`), falling back to a cached isolated UTF-8 interpreter probe
@@ -216,7 +223,7 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   - Documented skipped CAS cache reads (`bypass_cas_reads`, `full_fallback_reasons`, `#67`),
     GitHub Action tracing workflows with a cold-cache `trace-in` existence guard, and root-level
     and repository data closures.
-- **Worker teardown, stateful sharding safety, Windows `asyncio`, and hardened `--daemon` (`crates/pyrn-runner`):**
+- **Worker teardown, stateful sharding safety, Windows `asyncio`, and hardened `--daemon` (`crates/pyrn-runner`, `#82`, `#83`, `#84`, `#88`, `#90`, `#92`):**
   - Prevented `TerminalReporter` teardown `AssertionError` crashes on collection errors by never
     passing `ExitCode.INTERRUPTED` to `pytest_sessionfinish` on collection failures or when
     `TerminalReporter._keyboardinterrupt_memo is None`.
@@ -240,25 +247,28 @@ All notable changes to `pyrn` are recorded here and summarized in the root
     `importlib.invalidate_caches()` on `Invalidate`; walked unlimited depth and non-Python repo
     assets in `scan_repo_fingerprint` with cycle-safe symlinks; and blocked CAS seeding when prior
     daemon units ran with `trace=False` (`dynamic:daemon_untraced_imports`).
-- **CAS, coverage, fast-path, supervisor, TIA, and CLI parity fixes (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`):**
+- **CAS, coverage, fast-path, supervisor, TIA, and CLI parity fixes (`crates/pyrn-core`, `crates/pyrn-runner`, `crates/pyrn-cli`, `#81`, `#82`, `#84`, `#85`, `#87`, `#88`, `#90`, `#91`):**
   - Blocked CAS seeding for parametrized test families truncated by `-x`/`--maxfail` or worker
     crashes and for runs with session teardown errors; merged `git ls-files --cached -z` into
     `InMemoryTree::load_from_fs` (`git add -f` files indexed); linked indexed compiled templates
     (such as Jinja2 `.html` in `executed_py_files`) as `DynamicTraceAsset` edges while tainting
-    genuinely unindexed executed files (`unindexed_executed_py_file:<path>`); canonicalized in-repo
-    `setuptools --editable-mode=strict` symlinks inside `real_root` while preserving lexical
-    tainted paths for out-of-repo junctions; and hashed non-`.py` package data files (`<= 4 MiB`)
-    inside external `.pth` and `<venv>/src/` directories (marking `<venv>/src/` reads as non-benign
-    external reads).
+    genuinely unindexed executed files (`unindexed_executed_py_file:<path>`); kept pure repo-root
+    aliases (`raw_lex_rel == real_rel`) untainted while preserving lexical paths and emitting
+    fail-closed `dynamic:symlink_code` / `dynamic:symlink_read` taints for all repo-interior and
+    out-of-repo symlinks (including `__editable__.*` symlinks); and hashed non-`.py` package data
+    files (`<= 4 MiB`) inside external `.pth` and `<venv>/src/` directories (marking `<venv>/src/`
+    reads as non-benign external reads).
   - Forwarded sanitized `PYTEST_ADDOPTS` (`-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`,
     stripping only conflicting xdist 2.x/3.x and `pytest-cov` flags with CLI precedence), supported
     explicit and directory-discovered custom `pytest_collect_file` non-`.py` targets, propagated
     teardown errors on `skipped`/`xfailed`/`xpassed` items, fixed direct fast-path
     `scope="module"`/`class` teardown and unit-end teardown errors, added `pytest_pyfunc_call` /
-    `pytest_exception_interact` hook checks and `PytestReturnNotNoneWarning` parity, fixed
-    multi-param `scope="session"` fixture caching and junctioned `conftest.py` re-seeding,
-    preserved genuine non-rerun failures across multi-attempt `pytest_runtest_protocol` runs, and
-    stripped xdist 3.x `--maxschedchunk` and `--testrunuid` in worker `addopts`.
+    `pytest_exception_interact` hook checks and `PytestReturnNotNoneWarning` parity, preserved and
+    reused the active same-parameter `scope="session"` fixture instance across units while letting
+    pytest finalize the previous parameter before setting up a new parameter (no simultaneous
+    multi-parameter stashing), fixed junctioned `conftest.py` re-seeding, preserved genuine
+    non-rerun failures across multi-attempt `pytest_runtest_protocol` runs, and stripped xdist 3.x
+    `--maxschedchunk` and `--testrunuid` in worker `addopts`.
   - Enforced `.coveragerc` / `pyproject.toml` `fail_under` even when `--cov-report` and
     `--cov-fail-under` are omitted, added fast incremental coverage checkpointing
     (`collector.flush_data() + data.write()`) and generation-suffixed respawn shards
@@ -276,13 +286,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
     `listed_dirs: ["."]` root-file watchers, failed closed on bare dotted refs through star
     re-exports (`from .impl import *`) and `parse_fallback` modules, verified segment-by-segment
     exact casing on Windows/macOS so case-only `git mv` emits `ChangedSymbols::Deleted` for the old
-    case, filtered untracked `__pycache__`/`*.pyc`/`.pytest_cache`/`*.egg-info`/`.dist-info`/
-    `.pyrn-cache` noise, expanded dirty Git submodules against recorded `base_ref` gitlinks,
-    supported `[tool.setuptools.package-dir]` aliases, added Flask/Jinja2 `template_folder`,
-    top-level `templates/`/`static/`, and `{% extends %}`/`{% include %}`/`{% import %}`/`{% from %}`
-    edges with TIA/CAS duality, recognized extensionless `importlib.resources.files(...) / "TAG"`
-    and `pkgutil.get_data(...)` assets, and excluded sandbox-managed env keys
-    (`PYTHONPYCACHEPREFIX`, etc.) from static AST env reads.
+    case, filtered untracked `__pycache__`/`*.pyc`/`.pytest_cache`/`.pyrn-cache` noise, expanded
+    dirty Git submodules against recorded `base_ref` gitlinks, supported
+    `[tool.setuptools.package-dir]` aliases, added Flask/Jinja2 `template_folder`, top-level
+    `templates/`/`static/`, and `{% extends %}`/`{% include %}`/`{% import %}`/`{% from %}` edges
+    with TIA/CAS duality, recognized extensionless `importlib.resources.files(...) / "TAG"` and
+    `pkgutil.get_data(...)` assets, and excluded sandbox-managed env keys (`PYTHONPYCACHEPREFIX`,
+    etc.) from static AST env reads.
   - Auto-recovered corrupt SQLite CAS databases (`SQLITE_NOTADB`/`SQLITE_CORRUPT`) by quarantining
     DB + WAL/SHM files with a `stderr` warning and recreating cleanly; resolved explicit relative
     `--python` paths upfront against `project_root` and caller CWD; exited `1` (`"ok": false`) from
