@@ -56,11 +56,13 @@ impl DependencyGraph {
         let allowlisted_env: Vec<(&str, &str)> = env_values
             .iter()
             .filter(|(k, _)| {
-                self.config
-                    .project
-                    .env_allowlist_prefixes
-                    .iter()
-                    .any(|pref| k.starts_with(pref))
+                !is_sandbox_managed_env_key(k)
+                    && self
+                        .config
+                        .project
+                        .env_allowlist_prefixes
+                        .iter()
+                        .any(|pref| k.starts_with(pref))
             })
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
@@ -254,11 +256,13 @@ impl DependencyGraph {
         let allowlisted_env: Vec<(&str, &str)> = env_values
             .iter()
             .filter(|(k, _)| {
-                self.config
-                    .project
-                    .env_allowlist_prefixes
-                    .iter()
-                    .any(|pref| k.starts_with(pref))
+                !is_sandbox_managed_env_key(k)
+                    && self
+                        .config
+                        .project
+                        .env_allowlist_prefixes
+                        .iter()
+                        .any(|pref| k.starts_with(pref))
             })
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
@@ -284,11 +288,13 @@ impl DependencyGraph {
         let allowlisted_env: Vec<(&str, &str)> = env_values
             .iter()
             .filter(|(k, _)| {
-                self.config
-                    .project
-                    .env_allowlist_prefixes
-                    .iter()
-                    .any(|pref| k.starts_with(pref))
+                !is_sandbox_managed_env_key(k)
+                    && self
+                        .config
+                        .project
+                        .env_allowlist_prefixes
+                        .iter()
+                        .any(|pref| k.starts_with(pref))
             })
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();

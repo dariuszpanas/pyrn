@@ -955,7 +955,7 @@ fn r2_29_malformed_pyrn_toml_reports_errors_and_dot_pyrn_toml_wins_precedence() 
 fn r2_38_sandbox_managed_env_keys_do_not_invalidate_cas_keys() {
     use std::collections::BTreeMap;
 
-    use pyrn_core::CacheSafety;
+    use pyrn_core::{CacheSafety, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex};
 
     let mut tree = InMemoryTree::default();
     tree.insert(
@@ -965,17 +965,55 @@ import os
 
 def test_reads_pycache_and_flag():
     _ = os.environ.get("PYTHONPYCACHEPREFIX")
+    _ = os.environ.get("TMPDIR")
+    _ = os.environ.get("PYRN_WORKER_ID")
+    _ = os.environ.get("PYRN_PORT_START")
+    _ = os.environ.get("DJANGO_LIVE_TEST_SERVER_ADDRESS")
+    _ = os.environ.get("PYRN_LANE")
     assert os.environ.get("MY_APP_FLAG", "on") == "on"
 "#
         .to_vec(),
     );
 
-    let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+    // Also include dynamically traced inherited `PYRN_ROLE` to verify `key.rs` preserves it.
+    let mut dyn_env = BTreeMap::new();
+    dyn_env.insert("PYRN_ROLE".to_owned(), Some("agent".to_owned()));
+    dyn_env.insert(
+        "PYTHONPYCACHEPREFIX".to_owned(),
+        Some("/tmp/dyn".to_owned()),
+    );
+    let dyn_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        tests: vec![DynamicTestTrace {
+            nodeid: "tests/test_pycache_env.py::test_reads_pycache_and_flag".to_owned(),
+            file_path: "tests/test_pycache_env.py".to_owned(),
+            outcome: "passed".to_owned(),
+            env_vars_read: dyn_env,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+
+    let graph = DependencyGraph::build(&tree, Some(&dyn_idx), GraphConfig::default());
     match &graph.test_safety[0] {
         CacheSafety::EnvDependentCacheable { env_keys } => {
+            for sandbox_key in [
+                "TMPDIR",
+                "PYRN_WORKER_ID",
+                "PYRN_PORT_START",
+                "DJANGO_LIVE_TEST_SERVER_ADDRESS",
+            ] {
+                assert!(
+                    !env_keys.contains(&sandbox_key.to_owned()),
+                    "sandbox-managed {sandbox_key} must not be statically tracked"
+                );
+            }
             assert!(
-                !env_keys.contains(&"PYTHONPYCACHEPREFIX".to_owned()),
-                "sandbox-managed PYTHONPYCACHEPREFIX must not be tracked as a cache-key env var"
+                env_keys.contains(&"PYRN_LANE".to_owned()),
+                "inherited PYRN_LANE must stay tracked in static env_keys"
+            );
+            assert!(
+                env_keys.contains(&"PYRN_ROLE".to_owned()),
+                "inherited PYRN_ROLE must stay tracked in dynamic env_keys"
             );
             assert!(env_keys.contains(&"MY_APP_FLAG".to_owned()));
         }
@@ -984,26 +1022,60 @@ def test_reads_pycache_and_flag():
 
     let mut env_a = BTreeMap::new();
     env_a.insert("PYTHONPYCACHEPREFIX".to_owned(), "/tmp/cache_a".to_owned());
+    env_a.insert("TMPDIR".to_owned(), "/tmp/a".to_owned());
+    env_a.insert("PYRN_WORKER_ID".to_owned(), "w0".to_owned());
+    env_a.insert("PYRN_PORT_START".to_owned(), "20000".to_owned());
+    env_a.insert(
+        "DJANGO_LIVE_TEST_SERVER_ADDRESS".to_owned(),
+        "127.0.0.1:20000-20099".to_owned(),
+    );
+    env_a.insert("PYRN_LANE".to_owned(), "hermetic".to_owned());
+    env_a.insert("PYRN_ROLE".to_owned(), "agent".to_owned());
     env_a.insert("MY_APP_FLAG".to_owned(), "on".to_owned());
 
-    let mut env_b = BTreeMap::new();
+    let mut env_b = env_a.clone();
     env_b.insert("PYTHONPYCACHEPREFIX".to_owned(), "/tmp/cache_b".to_owned());
-    env_b.insert("MY_APP_FLAG".to_owned(), "on".to_owned());
+    env_b.insert("TMPDIR".to_owned(), "/tmp/b".to_owned());
+    env_b.insert("PYRN_WORKER_ID".to_owned(), "w1".to_owned());
+    env_b.insert("PYRN_PORT_START".to_owned(), "20100".to_owned());
+    env_b.insert(
+        "DJANGO_LIVE_TEST_SERVER_ADDRESS".to_owned(),
+        "127.0.0.1:20100-20199".to_owned(),
+    );
 
-    let mut env_c = env_b.clone();
-    env_c.insert("MY_APP_FLAG".to_owned(), "off".to_owned());
+    let mut env_lane = env_b.clone();
+    env_lane.insert("PYRN_LANE".to_owned(), "serial".to_owned());
+
+    let mut env_role = env_b.clone();
+    env_role.insert("PYRN_ROLE".to_owned(), "ci".to_owned());
+
+    let mut env_flag = env_b.clone();
+    env_flag.insert("MY_APP_FLAG".to_owned(), "off".to_owned());
 
     let key_a = &graph.compute_all_cache_keys(&env_a, ConfidenceTier::StrictImpacted)[0].cache_key;
     let key_b = &graph.compute_all_cache_keys(&env_b, ConfidenceTier::StrictImpacted)[0].cache_key;
-    let key_c = &graph.compute_all_cache_keys(&env_c, ConfidenceTier::StrictImpacted)[0].cache_key;
+    let key_lane =
+        &graph.compute_all_cache_keys(&env_lane, ConfidenceTier::StrictImpacted)[0].cache_key;
+    let key_role =
+        &graph.compute_all_cache_keys(&env_role, ConfidenceTier::StrictImpacted)[0].cache_key;
+    let key_flag =
+        &graph.compute_all_cache_keys(&env_flag, ConfidenceTier::StrictImpacted)[0].cache_key;
 
     assert_eq!(
         key_a, key_b,
-        "changing caller PYTHONPYCACHEPREFIX must not cause spurious CAS misses"
+        "changing sandbox-managed env vars must not cause spurious CAS misses"
     );
     assert_ne!(
-        key_b, key_c,
-        "changing non-sandbox env var MY_APP_FLAG must still invalidate CAS key"
+        key_b, key_lane,
+        "changing inherited static env var PYRN_LANE must invalidate CAS key"
+    );
+    assert_ne!(
+        key_b, key_role,
+        "changing inherited dynamic env var PYRN_ROLE must invalidate CAS key"
+    );
+    assert_ne!(
+        key_b, key_flag,
+        "changing non-sandbox env var MY_APP_FLAG must invalidate CAS key"
     );
 }
 
