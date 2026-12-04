@@ -1742,18 +1742,98 @@ fn has_explicit_config_file_arg(args: &[String]) -> bool {
     false
 }
 
+pub(crate) fn strip_conflicting_short_cluster(
+    tok: &str,
+    next: Option<&str>,
+    strip_config_file: bool,
+    disabled_plugins: &[&str],
+) -> Option<(Option<String>, bool, bool)> {
+    // Returns `Some((rebuilt_token_opt, consume_next_as_stripped, trailing_value_flag))` when the
+    // short-flag token begins with known pytest boolean short flags (`-v`, `-q`, `-x`, `-s`, `-l`,
+    // `-f`, `-d`) or a directly conflicting short flag (`-n`, `-p`, or `-c` when overridden).
+    // Unknown or value-taking leading short options (e.g. `-rfs`, `-kfoo`) return `None`.
+    if !tok.starts_with('-') || tok.starts_with("--") || tok.len() < 2 {
+        return None;
+    }
+    let body = &tok[1..];
+    let mut kept_prefix = String::new();
+    let mut modified = false;
+
+    for (byte_idx, ch) in body.char_indices() {
+        let rest = &body[byte_idx + ch.len_utf8()..];
+        match ch {
+            'v' | 'q' | 'x' | 's' | 'l' => kept_prefix.push(ch),
+            // Disabled xdist / looponfail boolean short options (`-f` = `--looponfail`, `-d` = `--dist=load`).
+            'f' | 'd' => {
+                modified = true;
+            }
+            // Disabled xdist `-n` (`-n4`, `-n auto`, `-vn4`, `-vn auto`).
+            'n' => {
+                let consume_next = rest.is_empty() && next.is_some();
+                let rebuilt = (!kept_prefix.is_empty()).then(|| format!("-{kept_prefix}"));
+                return Some((rebuilt, consume_next, false));
+            }
+            // Explicit CLI `-c` overrides `-c` from `PYTEST_ADDOPTS`.
+            'c' if strip_config_file => {
+                let consume_next = rest.is_empty() && next.is_some();
+                let rebuilt = (!kept_prefix.is_empty()).then(|| format!("-{kept_prefix}"));
+                return Some((rebuilt, consume_next, false));
+            }
+            // Disabled plugin `-p` (`-pxdist`, `-p xdist`, `-vpxdist`, `-vp xdist`).
+            'p' => {
+                if !rest.is_empty() {
+                    if disabled_plugins.contains(&rest) {
+                        let rebuilt = (!kept_prefix.is_empty()).then(|| format!("-{kept_prefix}"));
+                        return Some((rebuilt, false, false));
+                    }
+                    return modified
+                        .then(|| (Some(format!("-{kept_prefix}p{rest}")), false, false));
+                }
+                if let Some(plug) = next
+                    && disabled_plugins.contains(&plug)
+                {
+                    let rebuilt = (!kept_prefix.is_empty()).then(|| format!("-{kept_prefix}"));
+                    return Some((rebuilt, true, false));
+                }
+                return modified.then(|| (Some(format!("-{kept_prefix}p")), false, true));
+            }
+            // Value-taking or unknown short option: preserve it and the remainder verbatim.
+            other => {
+                let trailing_value =
+                    rest.is_empty() && matches!(other, 'c' | 'k' | 'm' | 'o' | 'r' | 'W');
+                return modified.then(|| {
+                    (
+                        Some(format!("-{kept_prefix}{}", &body[byte_idx..])),
+                        false,
+                        trailing_value,
+                    )
+                });
+            }
+        }
+    }
+
+    modified.then(|| {
+        let rebuilt = (!kept_prefix.is_empty()).then(|| format!("-{kept_prefix}"));
+        (rebuilt, false, false)
+    })
+}
+
 /// Sanitize `PYTEST_ADDOPTS` tokens before forwarding to Python workers: preserve user flags
 /// (`-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, `--strict-markers`, `--deselect`, etc.)
-/// while stripping only parallel/xdist/cov/cacheprovider/junit flags that conflict with `pyrn`.
+/// while stripping worker-owned (`--basetemp`), disabled-plugin (`xdist`, `xdist.looponfail`,
+/// `pytest-cov`, `cacheprovider`), and shared-file (`--junitxml`) flags that conflict with `pyrn`.
 pub(crate) fn sanitize_pytest_addopts_tokens(
     tokens: &[String],
     strip_config_file: bool,
 ) -> Vec<String> {
     const CONFLICTING_BOOL: &[&str] = &[
+        "-f",
         "--looponfail",
+        "-d",
         "--boxed",
         "--forked",
         "--loadscope-reorder",
+        "--no-loadscope-reorder",
         "--worksteal",
         "--cov-reset",
         "--no-cov-on-fail",
@@ -1769,6 +1849,7 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
         "--cache-clear",
     ];
     const CONFLICTING_WITH_ARG: &[&str] = &[
+        "--basetemp",
         "-n",
         "--numprocesses",
         "--maxprocesses",
@@ -1777,12 +1858,14 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
         "--testrunuid",
         "--dist",
         "--tx",
+        "--px",
         "--rsyncdir",
         "--rsyncignore",
         "--cov-report",
         "--cov-config",
         "--cov-fail-under",
         "--cov-context",
+        "--cov-precision",
         "--lfnf",
         "--last-failed-no-failures",
         "--junitxml",
@@ -1798,12 +1881,54 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
         "pytest_cov",
         "cacheprovider",
     ];
+    const KEPT_WITH_VALUE: &[&str] = &[
+        "-c",
+        "--config-file",
+        "-k",
+        "-m",
+        "-o",
+        "--override-ini",
+        "-p",
+        "-r",
+        "-W",
+        "--pythonwarnings",
+        "--tb",
+        "--capture",
+        "--maxfail",
+        "--deselect",
+        "--ignore",
+        "--ignore-glob",
+        "--rootdir",
+        "--confcutdir",
+        "--durations",
+        "--durations-min",
+        "--color",
+        "--code-highlight",
+        "--assert",
+        "--import-mode",
+        "--doctest-glob",
+        "--doctest-report",
+        "--log-level",
+        "--log-format",
+        "--log-date-format",
+        "--log-cli-level",
+        "--log-cli-format",
+        "--log-cli-date-format",
+        "--log-file",
+        "--log-file-level",
+        "--log-file-format",
+        "--log-file-date-format",
+    ];
 
     let mut kept = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
     let n = tokens.len();
     while i < n {
         let tok = tokens[i].as_str();
+        if tok == "--" {
+            kept.extend(tokens[i..].iter().cloned());
+            break;
+        }
         let (flag, has_eq) = match tok.split_once('=') {
             Some((f, _)) => (f, true),
             None => (tok, false),
@@ -1811,11 +1936,7 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
 
         if strip_config_file {
             if tok == "-c" || tok == "--config-file" {
-                if i + 1 < n {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+                i += if i + 1 < n { 2 } else { 1 };
                 continue;
             }
             if tok.starts_with("--config-file=")
@@ -1830,7 +1951,17 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
             i += 1;
             continue;
         }
-        if CONFLICTING_WITH_ARG.contains(&flag) || CONFLICTING_OPTIONAL_ARG.contains(&flag) {
+        if CONFLICTING_WITH_ARG.contains(&flag) {
+            if has_eq {
+                i += 1;
+            } else if i + 1 < n {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if CONFLICTING_OPTIONAL_ARG.contains(&flag) {
             if has_eq {
                 i += 1;
             } else if i + 1 < n && !tokens[i + 1].starts_with('-') {
@@ -1840,20 +1971,31 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
             }
             continue;
         }
-        if tok.starts_with("-n") && tok.len() > 2 && !tok.starts_with("--") {
-            i += 1;
+        if let Some((rebuilt, consume_next, trailing_value)) = strip_conflicting_short_cluster(
+            tok,
+            tokens.get(i + 1).map(String::as_str),
+            strip_config_file,
+            DISABLED_PLUGINS,
+        ) {
+            if let Some(out_tok) = rebuilt {
+                kept.push(out_tok);
+                if trailing_value && i + 1 < n {
+                    kept.push(tokens[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += if consume_next { 2 } else { 1 };
             continue;
         }
-        if tok == "-p" && i + 1 < n && DISABLED_PLUGINS.contains(&tokens[i + 1].as_str()) {
-            i += 2;
-            continue;
-        }
-        if let Some(plugin) = tok.strip_prefix("-p")
-            && !plugin.is_empty()
-            && !tok.starts_with("--")
-            && DISABLED_PLUGINS.contains(&plugin)
-        {
-            i += 1;
+        if !has_eq && KEPT_WITH_VALUE.contains(&tok) {
+            kept.push(tok.to_owned());
+            if i + 1 < n {
+                kept.push(tokens[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
 
@@ -9317,5 +9459,25 @@ mod tests {
         let empty_k =
             effective_worker_pytest_args_with_env(root, &base, None, &[], Some(r#"-k "" -m ''"#));
         assert_eq!(empty_k, vec!["-k", "", "-m", ""]);
+
+        // Worker-owned `--basetemp`, disabled xdist/looponfail short & combined flags (`-f`,
+        // `-vf`, `-d`, `-vn4`, `-vn 4`, `--no-loadscope-reorder`, `--px`, `--cov-precision`),
+        // disabled `-p` plugins, and junit/cacheprovider flags must all be stripped while
+        // preserving benign short flags (`-rfs`, `-kfoo`) and kept flag values (`-k -f`).
+        let stripped = effective_worker_pytest_args_with_env(
+            root,
+            &base,
+            None,
+            &[],
+            Some(
+                "--basetemp=/tmp/shared --basetemp /tmp/shared2 -f --looponfail -d -vf -vn4 -vn 4 --no-loadscope-reorder --px id=1 --cov-precision=2 --cov-precision 3 -p xdist -pxdist.looponfail -vpxdist --junitxml=out.xml --lf --cache-clear -rfs -k foo",
+            ),
+        );
+        assert_eq!(stripped, vec!["-v", "-v", "-v", "-v", "-rfs", "-k", "foo"]);
+
+        // Values following kept value-taking flags (e.g. `-k -f`) and post-`--` args stay intact.
+        let kept_val =
+            effective_worker_pytest_args_with_env(root, &base, None, &[], Some("-f -k -f -- -f"));
+        assert_eq!(kept_val, vec!["-k", "-f", "--", "-f"]);
     }
 }
