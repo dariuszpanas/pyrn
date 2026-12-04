@@ -3940,4 +3940,28 @@ def test_sort_reverse():
         "aliased call_command invocations must track management commands, got {:?}",
         cmd_plan.selected_files
     );
+
+    // Re-exported bare `reverse(...)` helper without a direct `django` import in the test file
+    // must still track Django `urls.py` edits in a detected Django project.
+    let mut rev_base = base.clone();
+    rev_base.insert("webapp/__init__.py", b"".to_vec());
+    rev_base.insert("webapp/urls.py", b"urlpatterns = []\n".to_vec());
+    rev_base.insert(
+        "tests/url_helpers.py",
+        b"from django.urls import reverse\n".to_vec(),
+    );
+    rev_base.insert(
+        "tests/test_reexported_reverse.py",
+        b"from tests.url_helpers import reverse\ndef test_home_url():\n    assert reverse('home')\n".to_vec(),
+    );
+    let mut rev_edit = rev_base.clone();
+    rev_edit.insert("webapp/urls.py", b"urlpatterns = ['home']\n".to_vec());
+    let rev_plan = plan_python_tests(Some(&rev_base), &rev_edit, None, &PlanOptions::default());
+    assert!(
+        rev_plan
+            .selected_files
+            .contains(&"tests/test_reexported_reverse.py".to_owned()),
+        "re-exported bare reverse() must still track urls.py in Django projects, got {:?}",
+        rev_plan.selected_files
+    );
 }
