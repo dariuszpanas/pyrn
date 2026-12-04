@@ -3807,18 +3807,26 @@ def main() -> int:
     if seed_args:
         pytest_args.extend(seed_args)
 
-    # Temporarily sanitize conflicting worker flags from PYTEST_ADDOPTS during config boot.
+    # Suppress `PYTEST_ADDOPTS` during pytest config boot when Rust already forwarded its sanitized
+    # tokens into `extra_pytest_args` (preventing repeatable options like `action="append"`, `-v`,
+    # `-W`, `-o`, or `-p` from being parsed twice), then restore the env var in `finally:` for any
+    # test that inspects `os.environ["PYTEST_ADDOPTS"]`. Standalone worker invocations without
+    # `env_addopts_forwarded` fall back to sanitizing `PYTEST_ADDOPTS` directly.
     orig_env_addopts = os.environ.get("PYTEST_ADDOPTS")
     restored_env_addopts = False
-    if orig_env_addopts:
-        import shlex
+    if orig_env_addopts is not None:
+        if cfg.get("env_addopts_forwarded"):
+            os.environ.pop("PYTEST_ADDOPTS", None)
+            restored_env_addopts = True
+        elif orig_env_addopts:
+            import shlex
 
-        with contextlib.suppress(ValueError):
-            env_tokens = shlex.split(orig_env_addopts)
-            kept_env_tokens = _strip_conflicting_addopts(env_tokens)
-            if kept_env_tokens != env_tokens:
-                os.environ["PYTEST_ADDOPTS"] = shlex.join(kept_env_tokens)
-                restored_env_addopts = True
+            with contextlib.suppress(ValueError):
+                env_tokens = shlex.split(orig_env_addopts)
+                kept_env_tokens = _strip_conflicting_addopts(env_tokens)
+                if kept_env_tokens != env_tokens:
+                    os.environ["PYTEST_ADDOPTS"] = shlex.join(kept_env_tokens)
+                    restored_env_addopts = True
 
     devnull_out = _DevNullStream()
     tracer.begin_boot_capture()
