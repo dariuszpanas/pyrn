@@ -27,7 +27,7 @@ readable; old entries can be pruned normally and are never reused as v2 evidence
 | 4. Test base nodeid | Repo-relative POSIX nodeid (without `[param]` suffix) | Renaming/moving test file, class, or function. |
 | 5. Test AST hash | `pyrn.symbol.ast.v2` of the test `def`/`async def` | Editing the test body, signature, or decorators. |
 | 6. Transitive closure digest | `pyrn.closure.v1\0` + mode (`raw` \| `sym` \| `ast`) + sorted `<dep_rel_path>=<digest>\n` | Editing any transitive Python module, `conftest.py`, fixture, Django schema/template, or static/dynamic asset in the test's closure. |
-| 7. Allowlisted env vars | `ALLOW:<KEY>=<VALUE>\n` for every env var matching `env_allowlist_prefixes` (default `DJANGO_*`, `RAY_*`) | Adding, removing, or changing any allowlisted environment variable. |
+| 7. Allowlisted env vars | `ALLOW:<KEY>=<VALUE>\n` for every env var matching `env_allowlist_prefixes` (default `DJANGO_*`) | Adding, removing, or changing any allowlisted environment variable. |
 | 8. Test-read env vars | `READ:<KEY>=SET:<VALUE>\n` or `READ:<KEY>=UNSET\n` for every key in `CacheSafety::EnvDependentCacheable` | Changing or unsetting an environment variable statically or dynamically read by the test. |
 
 ### Mathematical duality with symbol-level TIA

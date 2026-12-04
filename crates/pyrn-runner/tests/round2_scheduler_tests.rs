@@ -6800,3 +6800,63 @@ async fn pr95_stateful_class_with_module_fixture_stays_unsharded_under_opt_in_e2
         "all 32 TestStateful methods must run on 1 unsharded worker, got {stateful_workers:?}"
     );
 }
+
+#[test]
+fn non_django_db_fixture_classifies_as_hermetic_while_django_db_stays_sqlite_django() {
+    // 1. Non-Django repository using custom `db` and `live_server` fixtures -> MUST stay Hermetic!
+    let non_dj = tempfile::tempdir().unwrap();
+    let nd_root = non_dj.path();
+    fs::create_dir_all(nd_root.join("tests")).unwrap();
+    fs::write(
+        nd_root.join("pyproject.toml"),
+        "[project]\nname = \"fastapi-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        nd_root.join("tests/test_sqlalchemy.py"),
+        concat!(
+            "def test_query(db):\n    assert db is not None\n\n",
+            "def test_typed(db: object, other: int):\n    assert db and other\n\n",
+            "def test_server(live_server):\n    assert live_server\n",
+        ),
+    )
+    .unwrap();
+    let cfg = PyrnConfig::load_from_dir(nd_root);
+    let nd_files = discover_test_files(nd_root, &["tests".to_owned()], None, &cfg).unwrap();
+    let sqla = nd_files
+        .iter()
+        .find(|f| f.rel_path == "tests/test_sqlalchemy.py")
+        .unwrap();
+    assert_eq!(
+        sqla.lane,
+        ResourceLane::Hermetic,
+        "non-Django repo with custom `db` fixture must classify as Hermetic, not SqliteDjango"
+    );
+
+    // 2. Genuine Django repository (pytest.ini declares DJANGO_SETTINGS_MODULE) using `db` fixture
+    //    -> MUST classify as SqliteDjango!
+    let dj = tempfile::tempdir().unwrap();
+    let dj_root = dj.path();
+    fs::create_dir_all(dj_root.join("tests")).unwrap();
+    fs::write(
+        dj_root.join("pytest.ini"),
+        "[pytest]\nDJANGO_SETTINGS_MODULE = proj.settings\ntestpaths = tests\n",
+    )
+    .unwrap();
+    fs::write(
+        dj_root.join("tests/test_models.py"),
+        "def test_user_row(db):\n    assert db is not None\n",
+    )
+    .unwrap();
+    let dj_cfg = PyrnConfig::load_from_dir(dj_root);
+    let dj_files = discover_test_files(dj_root, &["tests".to_owned()], None, &dj_cfg).unwrap();
+    let dj_mod = dj_files
+        .iter()
+        .find(|f| f.rel_path == "tests/test_models.py")
+        .unwrap();
+    assert_eq!(
+        dj_mod.lane,
+        ResourceLane::SqliteDjango,
+        "Django repo with `db` fixture must still classify as SqliteDjango"
+    );
+}

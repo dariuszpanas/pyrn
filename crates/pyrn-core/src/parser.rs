@@ -140,6 +140,9 @@ pub struct ParsedPyFile {
     pub django_call_commands: Vec<String>,
     pub asset_path_refs: Vec<String>,
     pub env_vars_read: Vec<String>,
+    /// True when the file imports `django`, `pytest_django`, or `rest_framework`.
+    #[serde(default)]
+    pub imports_django: bool,
     pub uses_django_db_module: bool,
     pub uses_migration_executor: bool,
     pub uses_django_admin: bool,
@@ -335,6 +338,15 @@ const DB_FIXTURES: &[&str] = &[
     "live_server",
 ];
 
+fn is_django_ecosystem_module(module: &str) -> bool {
+    module == "django"
+        || module.starts_with("django.")
+        || module == "pytest_django"
+        || module.starts_with("pytest_django.")
+        || module == "rest_framework"
+        || module.starts_with("rest_framework.")
+}
+
 /// Standard-library top-level modules guaranteed free of first-party import-time side effects.
 /// Adding `import secrets` or `from pathlib import Path` binds a symbol without changing
 /// the module preamble for unrelated functions in the same file.
@@ -502,6 +514,8 @@ pub fn parse_python_file(
         module_markers: BTreeSet::new(),
         module_usefixtures: Vec::new(),
         module_taint_reasons: BTreeSet::new(),
+        imports_django: false,
+        imports_unittest_testcase: false,
         uses_django_db_module: false,
         uses_migration_executor: false,
         uses_django_admin: false,
@@ -584,6 +598,7 @@ pub fn parse_python_file(
         django_call_commands: ctx.django_call_commands.into_iter().collect(),
         asset_path_refs: ctx.asset_path_refs.into_iter().collect(),
         env_vars_read: ctx.env_vars_read.into_iter().collect(),
+        imports_django: ctx.imports_django,
         uses_django_db_module: ctx.uses_django_db_module || mod_uses_db,
         uses_migration_executor: ctx.uses_migration_executor,
         uses_django_admin: ctx.uses_django_admin,
@@ -2038,6 +2053,11 @@ fn fallback_parsed(
         django_call_commands: Vec::new(),
         asset_path_refs: Vec::new(),
         env_vars_read: Vec::new(),
+        imports_django: source.contains("from django")
+            || source.contains("import django")
+            || source.contains("from rest_framework")
+            || source.contains("import rest_framework")
+            || source.contains("pytest_django"),
         uses_django_db_module: source.contains("django_db") || source.contains("MigrationExecutor"),
         uses_migration_executor: source.contains("MigrationExecutor"),
         uses_django_admin: source.contains("django.contrib.admin"),
@@ -2081,6 +2101,8 @@ struct ExtractCtx<'a> {
     module_markers: BTreeSet<String>,
     module_usefixtures: Vec<String>,
     module_taint_reasons: BTreeSet<String>,
+    imports_django: bool,
+    imports_unittest_testcase: bool,
     uses_django_db_module: bool,
     uses_migration_executor: bool,
     uses_django_admin: bool,
@@ -2261,9 +2283,27 @@ impl ExtractCtx<'_> {
         match stmt {
             Stmt::Import(imp) => {
                 self.record_loader_import(imp);
+                for alias in &imp.names {
+                    let full = alias.name.as_str();
+                    if is_django_ecosystem_module(full) {
+                        self.imports_django = true;
+                    }
+                }
             }
             Stmt::ImportFrom(imp) => {
                 self.record_loader_import_from(imp);
+                if let Some(mod_name) = imp.module.as_ref().map(|m| m.as_str()) {
+                    if is_django_ecosystem_module(mod_name) {
+                        self.imports_django = true;
+                    }
+                    if mod_name == "unittest" || mod_name.starts_with("unittest.") {
+                        for alias in &imp.names {
+                            if alias.name.as_str() == "TestCase" {
+                                self.imports_unittest_testcase = true;
+                            }
+                        }
+                    }
+                }
             }
             Stmt::Assign(a) => {
                 self.record_loader_assign(&a.targets, &a.value, false);
@@ -2412,6 +2452,7 @@ impl ExtractCtx<'_> {
                     stmt,
                     None,
                     false,
+                    false,
                     &[],
                     &[],
                 );
@@ -2424,6 +2465,7 @@ impl ExtractCtx<'_> {
                     &f.body,
                     stmt,
                     None,
+                    false,
                     false,
                     &[],
                     &[],
@@ -2458,7 +2500,22 @@ impl ExtractCtx<'_> {
                 || base_name.ends_with("LiveServerTestCase")
             {
                 is_unittest_subclass = true;
-                if base_name != "SimpleTestCase" && !base_name.starts_with("unittest.") {
+                let is_explicit_unittest = base_name.starts_with("unittest.")
+                    || (base_name == "TestCase"
+                        && self.imports_unittest_testcase
+                        && !self.imports_django);
+                let is_explicit_django = base_name.ends_with("TransactionTestCase")
+                    || base_name.ends_with("LiveServerTestCase")
+                    || base_name.ends_with("StaticLiveServerTestCase")
+                    || base_name.ends_with("APITestCase")
+                    || base_name.ends_with("APITransactionTestCase")
+                    || base_name.starts_with("django.")
+                    || base_name.starts_with("rest_framework.");
+                if is_explicit_django
+                    || (base_name != "SimpleTestCase"
+                        && !is_explicit_unittest
+                        && (self.imports_django || base_name != "TestCase"))
+                {
                     is_django_testcase = true;
                 }
             }
@@ -2481,6 +2538,7 @@ impl ExtractCtx<'_> {
                         body_stmt,
                         Some(c.name.as_str()),
                         is_unittest_subclass,
+                        is_django_testcase,
                         &class_markers,
                         &class_usefixtures,
                     );
@@ -2494,6 +2552,7 @@ impl ExtractCtx<'_> {
                         body_stmt,
                         Some(c.name.as_str()),
                         is_unittest_subclass,
+                        is_django_testcase,
                         &class_markers,
                         &class_usefixtures,
                     );
@@ -2523,6 +2582,7 @@ impl ExtractCtx<'_> {
         full_stmt: &Stmt,
         class_name: Option<&str>,
         is_unittest_subclass: bool,
+        is_django_testcase: bool,
         inherited_markers: &[String],
         inherited_usefixtures: &[String],
     ) {
@@ -2641,7 +2701,7 @@ impl ExtractCtx<'_> {
                 None => format!("{}::{}", self.rel_path, name),
             };
 
-            let uses_django_db = is_unittest_subclass
+            let uses_django_db = is_django_testcase
                 || markers.iter().any(|m| m == "django_db")
                 || params.iter().any(|p| DB_FIXTURES.contains(&p.as_str()));
             let uses_django_client_or_url = params
@@ -3132,7 +3192,9 @@ impl ExtractCtx<'_> {
 
                 extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
 
-                if (callee == "call_command" || callee.ends_with(".call_command"))
+                if (callee == "call_command"
+                    || callee == "management.call_command"
+                    || callee == "django.core.management.call_command")
                     && let Some(Expr::Constant(c)) = call.args.first()
                     && let Constant::Str(ref s) = c.value
                 {
@@ -3143,14 +3205,23 @@ impl ExtractCtx<'_> {
                     self.uses_migration_executor = true;
                     self.uses_django_db_module = true;
                 }
-                if callee == "override_settings"
-                    || callee.ends_with(".override_settings")
-                    || callee == "modify_settings"
-                    || callee.ends_with(".modify_settings")
+                if self.imports_django
+                    && (callee == "override_settings"
+                        || callee.ends_with(".override_settings")
+                        || callee == "modify_settings"
+                        || callee.ends_with(".modify_settings"))
                 {
                     self.uses_django_settings = true;
                 }
-                if callee == "reverse" || callee.ends_with(".reverse") {
+                // Never treat `list.reverse()` (or arbitrary `obj.reverse()`) as Django URL resolution!
+                if callee == "django.urls.reverse"
+                    || callee == "django.urls.reverse_lazy"
+                    || (self.imports_django
+                        && matches!(
+                            callee,
+                            "reverse" | "reverse_lazy" | "urls.reverse" | "urls.reverse_lazy"
+                        ))
+                {
                     self.uses_django_client_or_url = true;
                 }
 
@@ -3215,12 +3286,6 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".create_subprocess_shell")
                 {
                     self.uses_dynamic_file_exec = true;
-                }
-                if callee == "ray.init" || callee == "init_local_ray" {
-                    let tag = format!("call:{callee}");
-                    if !taints.contains(&tag) {
-                        taints.push(tag);
-                    }
                 }
                 if callee == "socket.create_connection"
                     || callee == "urllib.request.urlopen"
@@ -3478,10 +3543,14 @@ impl ExtractCtx<'_> {
 
     fn check_import_signals(&mut self, module: Option<&str>, names: &[String]) {
         let mut check_one = |m: &str| {
+            if is_django_ecosystem_module(m) {
+                self.imports_django = true;
+            }
             if m.starts_with("django.contrib.admin") {
                 self.uses_django_admin = true;
             }
             if m.starts_with("django.urls")
+                || m.starts_with("django.core.urlresolvers")
                 || m.starts_with("django.template")
                 || m == "django.test"
             {
@@ -3680,7 +3749,6 @@ fn is_bare_asset_path_literal(s: &str) -> bool {
             || s.starts_with("scripts/")
             || s.starts_with("src/")
             || s.starts_with("tests/")
-            || s.starts_with("testproject/")
             || s.starts_with("qualification/")
             || s.starts_with("templates/")
             || s.starts_with("static/")

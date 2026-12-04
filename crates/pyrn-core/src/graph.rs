@@ -326,6 +326,10 @@ pub struct DependencyGraph {
     pub(crate) source_roots: Vec<String>,
     /// Python modules imported strictly inside `if TYPE_CHECKING:` blocks with zero runtime edges.
     pub(crate) type_checking_only_files: BTreeSet<String>,
+    /// True when Django usage is detected in this repository (gates Django semantic heuristics).
+    pub is_django_project: bool,
+    /// Repository-relative chart root directories containing `Chart.yaml`/`Chart.yml` (Helm charts).
+    pub(crate) helm_chart_roots: BTreeSet<String>,
 }
 
 /// One impacted test file with explainable dependency reasons.
@@ -526,7 +530,9 @@ impl DependencyGraph {
             }
         }
 
-        // 4. Identify Django semantic groups
+        // 4. Identify Helm chart roots and (only for Django projects) Django semantic groups
+        let helm_chart_roots = collect_helm_chart_roots(all_paths);
+        let is_django_project = detect_django_project(tree, all_paths, &py_files, &config);
         let mut django_models_files = BTreeSet::new();
         let mut django_migration_files = BTreeSet::new();
         let mut django_admin_files = BTreeSet::new();
@@ -536,47 +542,49 @@ impl DependencyGraph {
         let mut django_template_files = BTreeSet::new();
         let mut django_commands: BTreeMap<String, String> = BTreeMap::new();
 
-        for rel in all_paths {
-            if rel.ends_with("/models.py") || (rel.contains("/models/") && rel.ends_with(".py")) {
-                django_models_files.insert(rel.clone());
-            }
-            if rel.ends_with("/apps.py") {
-                django_models_files.insert(rel.clone());
-            }
-            if rel.contains("/migrations/") && rel.ends_with(".py") {
-                django_migration_files.insert(rel.clone());
-            }
-            if rel.ends_with("/admin.py") || (rel.contains("/admin/") && rel.ends_with(".py")) {
-                django_admin_files.insert(rel.clone());
-            }
-            if rel.contains("/conf/") && rel.ends_with(".py") {
-                django_conf_files.insert(rel.clone());
-            }
-            if rel.ends_with("/backends.py") {
-                django_backend_files.insert(rel.clone());
-            }
-            if rel.ends_with("/urls.py")
-                || rel.ends_with("/views.py")
-                || rel.ends_with("/api.py")
-                || rel.ends_with("/api_boundary.py")
-                || rel.ends_with("/route_policy.py")
-            {
-                django_url_view_files.insert(rel.clone());
-            }
-            if rel.starts_with("templates/")
-                || rel.contains("/templates/")
-                || rel.starts_with("static/")
-                || rel.contains("/static/")
-            {
-                django_template_files.insert(rel.clone());
-            }
-            if let Some(idx) = rel.find("/management/commands/") {
-                let tail = &rel[idx + "/management/commands/".len()..];
-                if let Some(stem) = tail.strip_suffix(".py")
-                    && !stem.starts_with('_')
-                    && !stem.contains('/')
+        if is_django_project {
+            for rel in all_paths {
+                if rel.ends_with("/models.py") || (rel.contains("/models/") && rel.ends_with(".py"))
                 {
-                    django_commands.insert(stem.to_string(), rel.clone());
+                    django_models_files.insert(rel.clone());
+                }
+                if rel.ends_with("/apps.py") {
+                    django_models_files.insert(rel.clone());
+                }
+                if rel.contains("/migrations/") && rel.ends_with(".py") {
+                    django_migration_files.insert(rel.clone());
+                }
+                if rel.ends_with("/admin.py") || (rel.contains("/admin/") && rel.ends_with(".py")) {
+                    django_admin_files.insert(rel.clone());
+                }
+                if rel.contains("/conf/") && rel.ends_with(".py") {
+                    django_conf_files.insert(rel.clone());
+                }
+                if rel.ends_with("/backends.py") {
+                    django_backend_files.insert(rel.clone());
+                }
+                if rel.ends_with("/urls.py")
+                    || rel.ends_with("/views.py")
+                    || rel.ends_with("/api.py")
+                {
+                    django_url_view_files.insert(rel.clone());
+                }
+                if (rel.starts_with("templates/")
+                    || rel.contains("/templates/")
+                    || rel.starts_with("static/")
+                    || rel.contains("/static/"))
+                    && !is_helm_template_path(rel, &helm_chart_roots)
+                {
+                    django_template_files.insert(rel.clone());
+                }
+                if let Some(idx) = rel.find("/management/commands/") {
+                    let tail = &rel[idx + "/management/commands/".len()..];
+                    if let Some(stem) = tail.strip_suffix(".py")
+                        && !stem.starts_with('_')
+                        && !stem.contains('/')
+                    {
+                        django_commands.insert(stem.to_string(), rel.clone());
+                    }
                 }
             }
         }
@@ -1238,90 +1246,101 @@ impl DependencyGraph {
                 }
             }
 
-            let file_uses_postgres = parsed
-                .tests
-                .iter()
-                .any(|t| t.markers.iter().any(|m| m == "postgresql"));
-            if file_uses_postgres && raw_hashes.contains_key("tests/postgres_settings.py") {
-                add_edge(
-                    &mut forward_deps,
-                    rel,
-                    "tests/postgres_settings.py",
-                    EdgeKind::DjangoSettings,
-                    SymbolFilter::All,
-                    None,
-                );
-            }
-            if file_uses_db {
-                for m in &django_models_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        m,
-                        EdgeKind::DjangoDbModels,
-                        SymbolFilter::All,
-                        None,
-                    );
+            if is_django_project {
+                if file_uses_db {
+                    for m in &django_models_files {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            m,
+                            EdgeKind::DjangoDbModels,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
+                    for mig in &django_migration_files {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            mig,
+                            EdgeKind::DjangoDbMigrations,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
+                    for s in &django_conf_files {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            s,
+                            EdgeKind::DjangoSettings,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
+                } else if file_uses_settings {
+                    for s in &django_conf_files {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            s,
+                            EdgeKind::DjangoSettings,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
                 }
-                for mig in &django_migration_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        mig,
-                        EdgeKind::DjangoDbMigrations,
-                        SymbolFilter::All,
-                        None,
-                    );
-                }
-                for s in &django_conf_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        s,
-                        EdgeKind::DjangoSettings,
-                        SymbolFilter::All,
-                        None,
-                    );
-                }
-            } else if file_uses_settings {
-                for s in &django_conf_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        s,
-                        EdgeKind::DjangoSettings,
-                        SymbolFilter::All,
-                        None,
-                    );
-                }
-            }
 
-            if parsed.uses_django_tasks {
-                for b in &django_backend_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        b,
-                        EdgeKind::StaticImport,
-                        SymbolFilter::All,
-                        None,
-                    );
+                if parsed.uses_django_tasks {
+                    for b in &django_backend_files {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            b,
+                            EdgeKind::StaticImport,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
                 }
-            }
 
-            if file_uses_admin {
-                for a in &django_admin_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        a,
-                        EdgeKind::DjangoAdmin,
-                        SymbolFilter::All,
-                        None,
-                    );
+                if file_uses_admin {
+                    for a in &django_admin_files {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            a,
+                            EdgeKind::DjangoAdmin,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
+                    for t in &django_template_files {
+                        if t.contains("admin") {
+                            add_edge(
+                                &mut forward_deps,
+                                rel,
+                                t,
+                                EdgeKind::DjangoUrlsTemplates,
+                                SymbolFilter::All,
+                                None,
+                            );
+                        }
+                    }
                 }
-                for t in &django_template_files {
-                    if t.contains("admin") {
+
+                if file_uses_urls_templates {
+                    for u in &django_url_view_files {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            u,
+                            EdgeKind::DjangoUrlsTemplates,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
+                    for t in &django_template_files {
                         add_edge(
                             &mut forward_deps,
                             rel,
@@ -1331,39 +1350,16 @@ impl DependencyGraph {
                             None,
                         );
                     }
-                }
-            }
-
-            if file_uses_urls_templates {
-                for u in &django_url_view_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        u,
-                        EdgeKind::DjangoUrlsTemplates,
-                        SymbolFilter::All,
-                        None,
-                    );
-                }
-                for t in &django_template_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        t,
-                        EdgeKind::DjangoUrlsTemplates,
-                        SymbolFilter::All,
-                        None,
-                    );
-                }
-                for s in &django_conf_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        s,
-                        EdgeKind::DjangoSettings,
-                        SymbolFilter::All,
-                        None,
-                    );
+                    for s in &django_conf_files {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            s,
+                            EdgeKind::DjangoSettings,
+                            SymbolFilter::All,
+                            None,
+                        );
+                    }
                 }
             }
 
@@ -1676,6 +1672,8 @@ impl DependencyGraph {
             dynamic_file_refs,
             source_roots,
             type_checking_only_files,
+            is_django_project,
+            helm_chart_roots,
         }
     }
 
@@ -2443,7 +2441,10 @@ impl DependencyGraph {
                 }
             }
 
-            if changed.contains("/migrations/") && changed.ends_with(".py") {
+            if self.is_django_project
+                && changed.contains("/migrations/")
+                && changed.ends_with(".py")
+            {
                 for (tf, deps) in &self.forward_deps {
                     if self.tests_by_file.contains_key(tf)
                         && deps
@@ -2907,10 +2908,13 @@ impl DependencyGraph {
     }
 
     /// Find tests that depend synthetically on a deleted Django file (models, apps, migrations,
-    /// admin, conf, backends, urls/views/api, templates/static, postgres_settings, or management
-    /// commands) even when no test explicitly imports the deleted file and it was the sole file of
-    /// its category in the repository.
+    /// admin, conf, backends, urls/views/api, templates/static, or management commands) even when
+    /// no test explicitly imports the deleted file and it was the sole file of its category in the
+    /// repository. Returns empty when Django is not detected in this repository.
     fn find_deleted_django_dependents(&self, deleted: &str) -> Vec<(String, String)> {
+        if !self.is_django_project {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let is_py = deleted.ends_with(".py");
         let is_model = deleted == "models.py"
@@ -2929,16 +2933,12 @@ impl DependencyGraph {
             || deleted == "views.py"
             || deleted.ends_with("/views.py")
             || deleted == "api.py"
-            || deleted.ends_with("/api.py")
-            || deleted == "api_boundary.py"
-            || deleted.ends_with("/api_boundary.py")
-            || deleted == "route_policy.py"
-            || deleted.ends_with("/route_policy.py");
-        let is_template_or_static = deleted.contains("/templates/")
+            || deleted.ends_with("/api.py");
+        let is_template_or_static = (deleted.contains("/templates/")
             || deleted.starts_with("templates/")
             || deleted.contains("/static/")
-            || deleted.starts_with("static/");
-        let is_postgres_settings = deleted == "tests/postgres_settings.py";
+            || deleted.starts_with("static/"))
+            && !is_helm_template_path(deleted, &self.helm_chart_roots);
         let deleted_cmd = deleted.find("/management/commands/").and_then(|idx| {
             let tail = &deleted[idx + "/management/commands/".len()..];
             tail.strip_suffix(".py")
@@ -2978,14 +2978,6 @@ impl DependencyGraph {
             }
             if is_template_or_static && (uses_urls || (deleted.contains("admin") && uses_admin)) {
                 out.push((tf.clone(), format!("django_template_deleted:{deleted}")));
-            }
-            if is_postgres_settings
-                && parsed
-                    .tests
-                    .iter()
-                    .any(|t| t.markers.iter().any(|m| m == "postgresql"))
-            {
-                out.push((tf.clone(), format!("django_postgres_settings:{deleted}")));
             }
         }
 
@@ -3930,7 +3922,7 @@ pub(crate) fn is_conftest_path(rel: &str) -> bool {
 fn is_broad_code_root(dir: &str) -> bool {
     if matches!(
         dir,
-        "src" | "tests" | "tests/unit" | "tests/integration" | "testproject" | "scripts"
+        "src" | "tests" | "tests/unit" | "tests/integration" | "scripts"
     ) {
         return true;
     }
@@ -3939,6 +3931,134 @@ fn is_broad_code_root(dir: &str) -> bool {
     {
         return true;
     }
+    false
+}
+
+fn collect_helm_chart_roots(all_paths: &[String]) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    for rel in all_paths {
+        let base = rel.rsplit('/').next().unwrap_or(rel.as_str());
+        if base.eq_ignore_ascii_case("chart.yaml") || base.eq_ignore_ascii_case("chart.yml") {
+            roots.insert(parent_dir(rel));
+        }
+    }
+    roots
+}
+
+fn is_helm_template_path(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    for chart_root in helm_chart_roots {
+        if chart_root.is_empty() {
+            if lower.starts_with("templates/") {
+                return true;
+            }
+        } else {
+            let prefix = format!("{}/templates/", chart_root.to_ascii_lowercase());
+            if lower.starts_with(&prefix) {
+                return true;
+            }
+        }
+    }
+    if (lower.starts_with("templates/") || lower.contains("/templates/")) && lower.ends_with(".tpl")
+    {
+        return true;
+    }
+    if let Some((before_templates, after_templates)) = lower.split_once("/templates/")
+        && before_templates.split('/').any(|seg| {
+            matches!(
+                seg,
+                "helm"
+                    | "charts"
+                    | "chart"
+                    | "helm-chart"
+                    | "helm-charts"
+                    | "helmchart"
+                    | "helmcharts"
+            )
+        })
+        && (after_templates.ends_with(".yaml")
+            || after_templates.ends_with(".yml")
+            || after_templates.ends_with(".tpl")
+            || after_templates == "notes.txt"
+            || after_templates.ends_with("/notes.txt"))
+    {
+        return true;
+    }
+    false
+}
+
+fn detect_django_project(
+    tree: &dyn TreeSource,
+    all_paths: &[String],
+    py_files: &BTreeMap<String, ParsedPyFile>,
+    config: &GraphConfig,
+) -> bool {
+    let dsm = config.django_settings_module.trim();
+    if !dsm.is_empty() && dsm != "default" {
+        return true;
+    }
+
+    for parsed in py_files.values() {
+        if parsed.imports_django
+            || parsed.uses_migration_executor
+            || parsed.uses_django_admin
+            || parsed.uses_django_tasks
+        {
+            return true;
+        }
+        if parsed.tests.iter().any(|t| {
+            t.markers.iter().any(|m| m == "django_db")
+                || t.fixture_params.iter().any(|fx| {
+                    matches!(
+                        fx.as_str(),
+                        "transactional_db"
+                            | "django_db_reset_sequences"
+                            | "django_db_serialized_rollback"
+                            | "admin_client"
+                            | "admin_user"
+                            | "django_user_model"
+                            | "django_assert_num_queries"
+                            | "django_assert_max_num_queries"
+                            | "django_capture_on_commit_callbacks"
+                            | "django_db_blocker"
+                            | "django_db_setup"
+                    )
+                })
+        }) {
+            return true;
+        }
+    }
+
+    for rel in all_paths {
+        if (rel == "manage.py" || rel.ends_with("/manage.py"))
+            && let Some(bytes) = tree.get(rel)
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && (text.contains("DJANGO_SETTINGS_MODULE") || text.contains("django"))
+        {
+            return true;
+        }
+    }
+
+    for cfg_path in [
+        "pyproject.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "setup.cfg",
+        "tox.ini",
+    ] {
+        if let Some(bytes) = tree.get(cfg_path)
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && text.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.starts_with('#')
+                    && !trimmed.starts_with(';')
+                    && trimmed.contains("DJANGO_SETTINGS_MODULE")
+            })
+        {
+            return true;
+        }
+    }
+
     false
 }
 

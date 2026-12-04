@@ -106,13 +106,13 @@ pyrn daemon start --repo . -w auto --role agent
 
 ## `DJANGO_SETTINGS_MODULE` cache misses or wrong settings
 
-By default, `pyrn` includes `DJANGO_*` and `RAY_*` environment variables (via
+By default, `pyrn` includes `DJANGO_*` environment variables (via
 `env_allowlist_prefixes`) and `DJANGO_SETTINGS_MODULE` in `env_fingerprint` and CAS cache keys,
 and preserves `DJANGO_SETTINGS_MODULE` across dynamic trace re-keying.
 
 - Ensure `DJANGO_SETTINGS_MODULE` is set consistently between `pyrn daemon start` and
   `pyrn run --daemon`.
-- If a test reads custom environment variables outside `DJANGO_*`/`RAY_*`, either enable `--trace`
+- If a test reads custom environment variables outside `DJANGO_*`, either enable `--trace`
   (automatic `os.environ` read proxy) or add their prefixes to `[tia].env_allowlist_prefixes` in
   `.pyrn.toml`.
 - To inspect, prune, or completely reset the cache for one role (for example, after manual edits
