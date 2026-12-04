@@ -115,6 +115,18 @@ impl LastFailedStore {
     ///   executed test that now passed/recovered and add any newly failed test without erasing
     ///   unrelated unexecuted failures.
     pub fn update_from_results(&mut self, results: &[TestRecord], ran_partial_subset: bool) {
+        self.update_from_results_and_collection_errors(results, &[], ran_partial_subset);
+    }
+
+    /// Update stored failures from completed test results AND collection error diagnostics so
+    /// `--lf` / `--lf --lfnf=none` / `--ff` retain files that failed during pytest collection
+    /// (e.g. `SyntaxError`, `ImportError`) until they collect and pass cleanly.
+    pub fn update_from_results_and_collection_errors(
+        &mut self,
+        results: &[TestRecord],
+        collection_errors: &[String],
+        ran_partial_subset: bool,
+    ) {
         if !ran_partial_subset {
             self.failed_by_file.clear();
         }
@@ -132,13 +144,35 @@ impl LastFailedStore {
                     entry.push(r.nodeid.clone());
                 }
             } else if ran_partial_subset && let Some(entry) = self.failed_by_file.get_mut(&file) {
-                entry.retain(|nid| nid != &r.nodeid);
+                // Passing a test in `file` clears both that specific nodeid and any prior
+                // whole-file collection-error marker recorded for `file`.
+                entry.retain(|nid| nid != &r.nodeid && nid != &file);
                 if entry.is_empty() {
                     self.failed_by_file.remove(&file);
                 }
             }
         }
 
+        self.record_collection_errors(collection_errors);
+
+        for nids in self.failed_by_file.values_mut() {
+            nids.sort();
+            nids.dedup();
+        }
+        self.failed_by_file.retain(|_, nids| !nids.is_empty());
+    }
+
+    /// Record file paths extracted from `RunReport.collection_errors` (format:
+    /// `"path1[,path2]: <error>"`) as whole-file failure entries so `--lf` / `--ff` re-run them.
+    pub fn record_collection_errors(&mut self, collection_errors: &[String]) {
+        for err in collection_errors {
+            for rel_path in extract_collection_error_paths(err) {
+                let entry = self.failed_by_file.entry(rel_path.clone()).or_default();
+                if !entry.contains(&rel_path) {
+                    entry.push(rel_path);
+                }
+            }
+        }
         for nids in self.failed_by_file.values_mut() {
             nids.sort();
             nids.dedup();
@@ -157,6 +191,33 @@ impl LastFailedStore {
             }
         }
     }
+}
+
+fn extract_collection_error_paths(err: &str) -> Vec<String> {
+    let first_line = err.lines().next().unwrap_or(err).trim();
+    let Some((prefix, _rest)) = first_line.split_once(": ") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw in prefix.split(',') {
+        let mut norm = raw.trim().replace('\\', "/");
+        while let Some(stripped) = norm.strip_prefix("./") {
+            norm = stripped.to_owned();
+        }
+        if norm.is_empty() || norm.starts_with('<') {
+            continue;
+        }
+        // Skip generic non-path diagnostic prefixes (e.g. "worker protocol error").
+        let looks_like_file = norm.contains('/')
+            || norm
+                .rsplit('.')
+                .next()
+                .is_some_and(|ext| !ext.is_empty() && !ext.contains(' ') && ext != norm);
+        if looks_like_file && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
 }
 
 /// Atomic unit of work scheduled to a worker.
@@ -599,6 +660,7 @@ pub fn recommend_worker_count(
     let mut io_count = 0usize;
     let mut db_count = 0usize;
     let mut max_file_tests = 0usize;
+    let mut max_shardable_tests = 0usize;
     let mut test_counts = Vec::with_capacity(files.len());
 
     for f in files {
@@ -608,6 +670,9 @@ pub fn recommend_worker_count(
         parallel_count += 1;
         test_counts.push(f.estimated_tests);
         max_file_tests = max_file_tests.max(f.estimated_tests);
+        if !f.has_module_fixture {
+            max_shardable_tests = max_shardable_tests.max(f.estimated_tests);
+        }
         if let Some(&hist_ms) = history.file_ms.get(&f.rel_path) {
             measured_count += 1;
             measured_total_ms += hist_ms.max(0.0);
@@ -666,12 +731,16 @@ pub fn recommend_worker_count(
 
     test_counts.sort_unstable();
     let median_tests = test_counts[test_counts.len() / 2].max(1);
-    if max_file_tests >= 24 && max_file_tests >= median_tests.saturating_mul(8) {
+    if max_shardable_tests >= 24 && max_shardable_tests >= median_tests.saturating_mul(8) {
         return cap;
     }
 
     let ideal = (cold_total_ms / 200.0).ceil().max(1.0) as usize;
-    let floor = if max_file_tests >= 24 && max_file_tests >= median_tests.saturating_mul(4) {
+    let floor = if max_shardable_tests >= 32 {
+        // Cold single- or few-file large parametrized / class-heavy stateless suites shard on
+        // Run 1 instead of running all 60-256 tests serially on 1 worker.
+        (max_shardable_tests / 8).clamp(4, cap)
+    } else if max_shardable_tests >= 24 && max_shardable_tests >= median_tests.saturating_mul(4) {
         8.min(cap)
     } else if parallel_count >= 16 {
         4.min(cap)
@@ -680,6 +749,7 @@ pub fn recommend_worker_count(
     } else {
         1
     };
+    let _ = max_file_tests;
     ideal.clamp(floor, cap)
 }
 
@@ -768,12 +838,30 @@ fn batch_small_units(
     // Group tiny files deterministically by parent directory/path order so conftest locality is high.
     small.sort_by(|a, b| a.paths.cmp(&b.paths));
 
-    let max_files_per_batch = if all_warm { 8 } else { 6 };
     let n = small.len();
-    let num_batches = target_batches
+    let avg_ms = small.iter().map(|u| u.estimated_ms).sum::<f64>() / (n as f64);
+    let max_files_per_batch = if avg_ms <= 60.0 && n >= 400 {
+        if all_warm { 24 } else { 16 }
+    } else if avg_ms <= 60.0 && n >= 200 {
+        if all_warm { 16 } else { 12 }
+    } else if all_warm {
+        8
+    } else {
+        6
+    };
+    let mut num_batches = target_batches
         .max(n.div_ceil(max_files_per_batch))
         .min(n)
         .max(1);
+    // Align large-suite batch counts to a whole multiple of `w` so workers execute balanced
+    // waves instead of leaving idle workers during a partial final wave (e.g. 42 -> 48 for
+    // 1,000 files on 16 workers = 3 full waves of 20-21 files rather than 2.6 waves).
+    if max_files_per_batch >= 12 && w > 1 && num_batches > w && !num_batches.is_multiple_of(w) {
+        let aligned = num_batches.div_ceil(w) * w;
+        if aligned <= n {
+            num_batches = aligned;
+        }
+    }
     let base_size = n / num_batches;
     let remainder = n % num_batches;
 
@@ -897,6 +985,17 @@ fn file_test_durations(history: &TimingHistory, rel_path: &str) -> Vec<f64> {
         .collect()
 }
 
+fn env_shard_module_fixtures() -> bool {
+    std::env::var("PYRN_SHARD_MODULE_FIXTURES")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_file_shard_count(
     f: &DiscoveredFile,
@@ -910,7 +1009,11 @@ fn compute_file_shard_count(
 ) -> usize {
     let has_history = history.file_ms.contains_key(&f.rel_path);
     if f.has_module_fixture {
-        if crate::discovery::has_strict_module_hook(&f.abs_path) {
+        // Sound default (R2-15): keep files using `scope="module"` or `scope="package"` fixtures
+        // (inline OR inherited from ancestor `conftest.py`) unsharded so stateful module/package
+        // fixtures execute exactly once per file. Opt in via `PYRN_SHARD_MODULE_FIXTURES=1` only
+        // when module fixtures are known stateless (imperative hooks & package scope stay pinned).
+        if !env_shard_module_fixtures() || crate::discovery::has_strict_module_hook(&f.abs_path) {
             return 1;
         }
         return compute_module_fixture_shard_count(
@@ -1028,8 +1131,8 @@ fn compute_shard_count(
 
     if has_history {
         // Warm runs have measured per-file durations: shard any genuine tail straggler that
-        // exceeds a worker's fair share (without the old punitive 3,000 ms floor!).
-        let tail_threshold = (worker_share_ms * 1.15).max(450.0);
+        // exceeds a worker's fair share without over-capping parallelism via a high ms floor.
+        let tail_threshold = (worker_share_ms * 1.15).max(400.0);
         if est_ms < tail_threshold {
             return 1;
         }
@@ -1040,14 +1143,27 @@ fn compute_shard_count(
         if item_cap < 2 {
             return 1;
         }
-        let target_shard_ms = (worker_share_ms * 0.6).max(350.0);
+        let target_shard_ms = (worker_share_ms * 0.6).max(180.0);
         let needed = (est_ms / target_shard_ms).ceil() as usize;
         return needed.clamp(2, max_shards.min(item_cap));
     }
 
+    // Cold-run single- or few-file large stateless suite sharding (OPT-2): proactively shard
+    // large `@pytest.mark.parametrize` (e.g. 1 fn x 128-256 cases) and class-heavy files
+    // (60-120 methods) on Run 1 even when `file_count < 6` or `file_count < workers`.
+    if (file_count < workers.max(1) || file_count < 6) && f.estimated_tests >= 24 {
+        let share_ratio = (f.estimated_tests as f64) / worker_test_share.max(1.0);
+        if share_ratio >= 0.75 {
+            let target_tests = (worker_test_share * 0.75).clamp(6.0, 16.0);
+            let needed = ((f.estimated_tests as f64) / target_tests).ceil() as usize;
+            let item_cap = (f.estimated_tests / 6).max(2);
+            return needed.clamp(2, max_shards.min(item_cap));
+        }
+    }
+
     // Cold-run static test-count skew heuristic: proactively shard extreme outlier files
-    // (e.g. a 30-test file alongside 30 1-test files, or two 20-test heavy files alongside
-    // 68 5-test files) even before timing history exists.
+    // (e.g. a 30-test file alongside 30 1-test files, or a 128-case parametrize file alongside
+    // 39 5-test files) even before timing history exists.
     if file_count >= 6 && f.estimated_tests >= 16 {
         let test_skew = (f.estimated_tests as f64) / (median_tests.max(1) as f64);
         let share_ratio = (f.estimated_tests as f64) / worker_test_share.max(1.0);
@@ -1140,7 +1256,11 @@ mod tests {
         let history = TimingHistory::default();
         let (mut q, h_units, db_units) =
             AffinityWorkQueue::build(&files, &history, 8, true, None, None);
-        assert_eq!(h_units, 2);
+        // Cold 100-test stateless `test_big.py` proactively shards across workers alongside `test_small.py`.
+        assert!(
+            h_units >= 5,
+            "expected test_big.py to shard cold, got {h_units}"
+        );
         assert!(db_units >= 2);
 
         let mut warm = HashSet::new();
