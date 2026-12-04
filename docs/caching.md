@@ -25,6 +25,12 @@ Under `StrictImpacted` with `symbol_level_tia = true`, the transitive closure di
 - `SymbolFilter::Named(names)` -> hashes `parsed.symbol_scoped_digest(names)` (`pyrn.sym-slice.v1`: `module_preamble_hash` + intra-file symbol closure of `names`). Fails closed to full `ast_hash` if any requested name is unknown or `parse_fallback` is set.
 - `SymbolFilter::PreambleOnly` -> hashes `init:<ast_hash>` for `__init__.py` or `pre:<module_preamble_hash>` for other modules.
 
+The module preamble includes import-time statements and their transitive local symbol dependencies
+in source statement order. Moving a required import or helper definition below its eager use changes
+the digest, even when each individual statement is unchanged. Decorator purity additionally requires
+its verified import binding to occur before the decorated definition. Comments, whitespace, and
+unrelated pure definitions do not enter this ordering proof or change its digest.
+
 The closure automatically upgrades to **raw file hashing** (`raw_hash`, mode `raw`) whenever:
 
 - `--tier transitive` or `--tier full` is active,

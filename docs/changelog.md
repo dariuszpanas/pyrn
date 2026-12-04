@@ -20,7 +20,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Verify decorator binding provenance and supported argument forms before pruning import-time
   effects. Shadowed/rebound decorators, class decorators, and uncertain class bases stay in
   the module preamble. Include the preamble's transitive local helper symbols in its cache
-  digest, so selected tests cannot reuse passes after import-time helper changes (#110).
+  digest, preserving statement order so moving required imports or helpers below eager use cannot
+  reuse a passing result. Require decorator imports to precede their definition (#110).
 
 ## [0.4.0] - 2026-12-04
 

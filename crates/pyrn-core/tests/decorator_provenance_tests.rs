@@ -217,7 +217,66 @@ fn proven_function_decorators_preserve_symbol_precision() {
                 .cache_key,
             "{decorator} should retain symbol-level precision",
         );
+        let inserted = tree(&format!("def unrelated():\n return 9\n{source}"));
+        let insertion = plan_python_tests(Some(&before), &inserted, None, &PlanOptions::default());
+        assert!(
+            insertion.selected_files.is_empty(),
+            "{decorator}: {insertion:?}"
+        );
+        assert_eq!(
+            g1.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)[0]
+                .cache_key,
+            insertion.cache_keys[0].cache_key,
+            "{decorator}: an unrelated definition must not affect import-order proof",
+        );
     }
+}
+
+#[test]
+fn decorator_imports_must_execute_before_the_decorated_definition() {
+    for (import, decorator) in [
+        ("from functools import cache as memo", "memo"),
+        ("import functools as ft", "ft.cache"),
+        ("from functools import lru_cache as memo", "memo(maxsize=8)"),
+        ("import functools as ft", "ft.lru_cache(maxsize=8)"),
+        ("from contextlib import contextmanager as cm", "cm"),
+    ] {
+        for definition in [
+            format!("@{decorator}\ndef hidden():\n return 0\n"),
+            format!("@{decorator}\nasync def hidden():\n return 0\n"),
+            format!("class Hidden:\n @classmethod\n @{decorator}\n def hidden(cls):\n  return 0\n"),
+        ] {
+            let before = format!("{import}\n{definition}def value():\n return 1\n");
+            let after = format!("{definition}{import}\ndef value():\n return 1\n");
+            assert_invalidated(&format!("late import: {definition}"), &before, &after);
+        }
+    }
+}
+
+#[test]
+fn preamble_helpers_preserve_execution_order_without_hashing_source_positions() {
+    let source = "def helper():\n return 1\nvalues = [helper()]\ndef value():\n return values[0]\n";
+    let moved = "values = [helper()]\ndef helper():\n return 1\ndef value():\n return values[0]\n";
+    assert_invalidated("late eager helper binding", source, moved);
+    let rebound = "def helper():\n return 2\ndef helper():\n return 1\nvalues = [helper()]\ndef value():\n return values[0]\n";
+    let reordered = "def helper():\n return 1\ndef helper():\n return 2\nvalues = [helper()]\ndef value():\n return values[0]\n";
+    assert_invalidated("all eager helper bindings retain order", rebound, reordered);
+
+    let before = plan_python_tests(None, &tree(source), None, &PlanOptions::default());
+    let formatted = tree(&format!(
+        "# unrelated formatting\n\ndef unrelated():\n return 9\n{source}"
+    ));
+    let after = plan_python_tests(
+        Some(&tree(source)),
+        &formatted,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(after.selected_files.is_empty());
+    assert_eq!(
+        before.cache_keys[0].cache_key,
+        after.cache_keys[0].cache_key
+    );
 }
 
 #[test]

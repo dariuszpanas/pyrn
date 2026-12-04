@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use rustpython_parser::Parse;
 use rustpython_parser::ast::{
     self, ArgWithDefault, Arguments, Comprehension, Constant, ExceptHandler, Expr, Keyword,
-    MatchCase, Operator, Pattern, Stmt,
+    MatchCase, Operator, Pattern, Ranged, Stmt,
 };
 use serde::{Deserialize, Serialize};
 
@@ -712,7 +712,7 @@ fn extract_symbol_table(
     nested_rebindings: &BTreeSet<String>,
 ) -> (String, BTreeMap<String, SymbolDef>, BTreeSet<String>) {
     let mut symbols: BTreeMap<String, SymbolDef> = BTreeMap::new();
-    let mut preamble_stmts: Vec<&Stmt> = Vec::new();
+    let mut preamble_indices = BTreeSet::new();
     let mut preamble_refs = BTreeSet::new();
     let has_future_annotations = suite.iter().any(|s| {
         matches!(
@@ -743,7 +743,7 @@ fn extract_symbol_table(
                     nested_rebindings,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
-                    preamble_stmts.push(stmt);
+                    preamble_indices.insert(idx);
                 }
                 insert_or_merge_symbol(
                     &mut symbols,
@@ -766,7 +766,7 @@ fn extract_symbol_table(
                     nested_rebindings,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
-                    preamble_stmts.push(stmt);
+                    preamble_indices.insert(idx);
                 }
                 insert_or_merge_symbol(
                     &mut symbols,
@@ -790,7 +790,7 @@ fn extract_symbol_table(
                     has_future_annotations,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
-                    preamble_stmts.push(stmt);
+                    preamble_indices.insert(idx);
                 }
                 insert_or_merge_symbol(
                     &mut symbols,
@@ -836,7 +836,7 @@ fn extract_symbol_table(
                     // annotations eagerly at import time (e.g. `flag: register("old") = 1`).
                     if !has_future_annotations && !is_pure_eager_annotation(&a.annotation) {
                         preamble_refs.extend(refs.iter().cloned());
-                        preamble_stmts.push(stmt);
+                        preamble_indices.insert(idx);
                     }
                     insert_or_merge_symbol(
                         &mut symbols,
@@ -921,7 +921,7 @@ fn extract_symbol_table(
                         BTreeSet::new(),
                     );
                 }
-                preamble_stmts.push(stmt);
+                preamble_indices.insert(idx);
             }
             _ => {
                 // Skip statements whose bodies never execute on module import from `preamble_refs`
@@ -943,18 +943,11 @@ fn extract_symbol_table(
                 {
                     collect_stmt_name_refs(stmt, &mut preamble_refs);
                 }
-                preamble_stmts.push(stmt);
+                preamble_indices.insert(idx);
             }
         }
     }
 
-    let mut pre_hasher = blake3::Hasher::new();
-    pre_hasher.update(DOMAIN_AST_PREAMBLE.as_bytes());
-    pre_hasher.update(b"\0");
-    pre_hasher.update(&(preamble_stmts.len() as u32).to_le_bytes());
-    for s in preamble_stmts {
-        hash_stmt(&mut pre_hasher, s);
-    }
     // Import-time statements may invoke a helper whose body is otherwise a separate
     // symbol. Hash that closure as well: merely recording its name selects tests on
     // edits, but would still let the selected test reuse the old passing cache entry.
@@ -967,11 +960,23 @@ fn extract_symbol_table(
             pending.extend(symbol.referenced_names.iter().cloned());
         }
     }
-    pre_hasher.update(&(preamble_closure.len() as u64).to_le_bytes());
-    for name in preamble_closure {
-        pre_hasher.update(&(name.len() as u64).to_le_bytes());
-        pre_hasher.update(name.as_bytes());
-        pre_hasher.update(symbols[&name].ast_hash.as_bytes());
+    for (index, stmt) in suite.iter().enumerate() {
+        let mut bindings = BTreeSet::new();
+        collect_stmt_bound_names_shallow(stmt, &mut bindings);
+        if !bindings.is_disjoint(&preamble_closure) {
+            preamble_indices.insert(index);
+        }
+    }
+    // Preserve the order of executed statements and the symbols they need. A sorted
+    // list of symbol digests cannot distinguish defining/importing a helper before
+    // an eager call from moving that binding below it (which can raise NameError).
+    // Hash statement order only, never byte offsets, so formatting stays irrelevant.
+    let mut pre_hasher = blake3::Hasher::new();
+    pre_hasher.update(DOMAIN_AST_PREAMBLE.as_bytes());
+    pre_hasher.update(b"\0");
+    pre_hasher.update(&(preamble_indices.len() as u64).to_le_bytes());
+    for index in preamble_indices {
+        hash_stmt(&mut pre_hasher, &suite[index]);
     }
     let preamble_hash = pre_hasher.finalize().to_hex().to_string();
 
@@ -1060,6 +1065,9 @@ fn is_pure_func_decorator(
         && provenance.is_unshadowed_builtin(n.id.as_str(), Some(rebindings))
     {
         return true;
+    }
+    if !provenance.is_import_available_at(target) {
+        return false;
     }
     let Some((module, name)) = provenance.resolve_verified_qualname(target, Some(rebindings))
     else {
@@ -5417,12 +5425,15 @@ struct TopLevelProvenance {
     binding_counts: BTreeMap<String, usize>,
     /// Verified top-level `level == 0` import provenance for bound names.
     imports: BTreeMap<String, ImportOrigin>,
+    /// End of the binding import statement, before which the name is not available.
+    import_ends: BTreeMap<String, u32>,
 }
 
 impl TopLevelProvenance {
     fn from_suite(suite: &[Stmt]) -> Self {
         let mut binding_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut imports: BTreeMap<String, ImportOrigin> = BTreeMap::new();
+        let mut import_ends = BTreeMap::new();
         let mut bump = |name: &str| {
             *binding_counts.entry(name.to_owned()).or_insert(0) += 1;
         };
@@ -5451,6 +5462,7 @@ impl TopLevelProvenance {
                         } else {
                             bound.clone()
                         };
+                        import_ends.insert(bound.clone(), imp.range.end().into());
                         imports.insert(bound, ImportOrigin::WholeModule(mod_name));
                     }
                 }
@@ -5469,6 +5481,7 @@ impl TopLevelProvenance {
                         if level == 0
                             && let Some(ref m) = imp.module
                         {
+                            import_ends.insert(bound.clone(), imp.range.end().into());
                             imports.insert(
                                 bound,
                                 ImportOrigin::From {
@@ -5523,7 +5536,24 @@ impl TopLevelProvenance {
         Self {
             binding_counts,
             imports,
+            import_ends,
         }
+    }
+
+    /// Import provenance alone does not establish that a decorator can be evaluated:
+    /// its unique binding must already have executed before the definition is reached.
+    fn is_import_available_at(&self, expr: &Expr) -> bool {
+        let mut root = expr;
+        while let Expr::Attribute(attribute) = root {
+            root = &attribute.value;
+        }
+        let Expr::Name(name) = root else {
+            return false;
+        };
+        let use_start: u32 = expr.start().into();
+        self.import_ends
+            .get(name.id.as_str())
+            .is_some_and(|end| *end <= use_start)
     }
 
     fn is_unshadowed_builtin(&self, name: &str, class_bounds: Option<&BTreeSet<String>>) -> bool {
@@ -6567,6 +6597,9 @@ fn is_safe_collection_func_decorator(
         Expr::Call(c) => (c.func.as_ref(), Some(c)),
         other => (other, None),
     };
+    if !prov.is_import_available_at(target) {
+        return false;
+    }
     let Some((module, orig)) = prov.resolve_verified_qualname(target, class_bounds) else {
         return false;
     };
@@ -6594,6 +6627,9 @@ fn is_safe_import_func_decorator(
         Expr::Call(c) => (c.func.as_ref(), Some(c)),
         other => (other, None),
     };
+    if !prov.is_import_available_at(target) {
+        return false;
+    }
     let Some((module, orig)) = prov.resolve_verified_qualname(target, class_bounds) else {
         return false;
     };
