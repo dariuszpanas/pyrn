@@ -2322,6 +2322,8 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     fs::create_dir_all(root.join("tests/inline_exec")).unwrap();
     fs::create_dir_all(root.join("tests/helper_delegation")).unwrap();
     fs::create_dir_all(root.join("tests/usefixtures_ini")).unwrap();
+    fs::create_dir_all(root.join("tests/getini_mutate")).unwrap();
+    fs::create_dir_all(root.join("tests/inicache_mutate")).unwrap();
 
     let sync_32: String = (0..32)
         .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
@@ -2371,6 +2373,22 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     .unwrap();
     fs::write(root.join("tests/usefixtures_ini/test_pinned.py"), &sync_32).unwrap();
 
+    // pytest_configure mutating mutable values returned by `config.getini(...)` MUST fail closed!
+    fs::write(
+        root.join("tests/getini_mutate/conftest.py"),
+        "def pytest_configure(config):\n    config.getini('usefixtures')[:] = ['shared']\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/getini_mutate/test_pinned.py"), &sync_32).unwrap();
+
+    // pytest_configure mutating `config._inicache[...]` directly MUST fail closed!
+    fs::write(
+        root.join("tests/inicache_mutate/conftest.py"),
+        "def pytest_configure(config):\n    config._inicache['usefixtures'] = ['shared']\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/inicache_mutate/test_pinned.py"), &sync_32).unwrap();
+
     let cfg = PyrnConfig::default();
     let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
     let find = |rel: &str| {
@@ -2399,5 +2417,13 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     assert!(
         find("tests/usefixtures_ini/test_pinned.py").has_module_fixture,
         "pytest_configure calling addinivalue_line('usefixtures', ...) must fail closed and pin sharding"
+    );
+    assert!(
+        find("tests/getini_mutate/test_pinned.py").has_module_fixture,
+        "pytest_configure mutating config.getini('usefixtures') must fail closed and pin sharding"
+    );
+    assert!(
+        find("tests/inicache_mutate/test_pinned.py").has_module_fixture,
+        "pytest_configure mutating config._inicache must fail closed and pin sharding"
     );
 }

@@ -6451,23 +6451,8 @@ fn is_provably_benign_pytest_configure_callee(
     if !cfg_param.is_empty()
         && let Some(method) = callee.strip_prefix(&format!("{cfg_param}."))
     {
-        if method == "addinivalue_line" {
-            return is_provably_benign_addinivalue_line_args(after_open_paren);
-        }
-        if matches!(
-            method,
-            "getini"
-                | "getoption"
-                | "pluginmanager.has_plugin"
-                | "pluginmanager.hasplugin"
-                | "pluginmanager.get_plugin"
-                | "pluginmanager.getplugin"
-                | "pluginmanager.is_blocked"
-                | "pluginmanager.get_plugins"
-                | "pluginmanager.list_name_plugin"
-        ) {
-            return true;
-        }
+        return method == "addinivalue_line"
+            && is_provably_benign_addinivalue_line_args(after_open_paren);
     }
     if matches!(
         callee,
@@ -6475,22 +6460,15 @@ fn is_provably_benign_pytest_configure_callee(
             | "warnings.simplefilter"
             | "logging.getLogger"
             | "logging.basicConfig"
-            | "os.environ.get"
-            | "os.environ.setdefault"
-            | "os.getenv"
             | "bool"
             | "int"
             | "str"
             | "len"
-            | "list"
             | "tuple"
-            | "set"
-            | "dict"
             | "sorted"
             | "any"
             | "all"
             | "isinstance"
-            | "hasattr"
             | "frozenset"
             | "enumerate"
             | "zip"
@@ -6515,13 +6493,102 @@ fn is_provably_benign_pytest_configure_callee(
                 | "endswith"
                 | "replace"
                 | "format"
-                | "get"
-                | "items"
-                | "keys"
-                | "values"
         )
     {
         return true;
+    }
+    false
+}
+
+/// Reject any `config` reference inside `pytest_configure` that is NOT literally a
+/// `{cfg_param}.addinivalue_line(...)` call (preventing `config.getini(...)[:] = ...`,
+/// `config._inicache[...] = ...`, `cfg = config`, `helper(config)`, or `config.pluginmanager`),
+/// as well as any subscript/attribute mutation (`x[...] = ...`, `x.y = ...`, `:=`, `del `).
+fn contains_unsafe_config_or_mutation_in_pytest_configure(code: &str, cfg_param: &str) -> bool {
+    let bytes = code.as_bytes();
+    let cfg_bytes = cfg_param.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut saw_attr_or_subscript_at_top = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                quote = Some((b, true));
+                i += 3;
+            } else {
+                quote = Some((b, false));
+                i += 1;
+            }
+            continue;
+        }
+        // Reject walrus operator `:=` anywhere inside pytest_configure.
+        if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+            return true;
+        }
+        if depth == 0 && (b == b'.' || b == b'[') {
+            saw_attr_or_subscript_at_top = true;
+        }
+        if depth == 0 && b == b'=' {
+            let prev = i.checked_sub(1).map(|idx| bytes[idx]);
+            let next = bytes.get(i + 1).copied();
+            let is_cmp = next == Some(b'=')
+                || matches!(prev, Some(b'=') | Some(b'!') | Some(b'<') | Some(b'>'));
+            if !is_cmp && saw_attr_or_subscript_at_top {
+                return true;
+            }
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if !cfg_bytes.is_empty() && bytes[i..].starts_with(cfg_bytes) {
+            let before_ok = i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'_'
+                    && bytes[i - 1] != b'.');
+            let after_idx = i + cfg_bytes.len();
+            let after_ok = after_idx >= bytes.len()
+                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
+            if before_ok && after_ok {
+                let tail = code[after_idx..].trim_start();
+                if !tail.starts_with(".addinivalue_line(") {
+                    return true;
+                }
+            }
+        }
+        i += 1;
     }
     false
 }
@@ -6646,9 +6713,11 @@ fn pytest_configure_stmt_is_dynamic(
             || trimmed.starts_with("from ")
             || trimmed.starts_with("global ")
             || trimmed.starts_with("nonlocal ")
+            || trimmed.starts_with("del ")
             || trimmed.starts_with("def ")
             || trimmed.starts_with("async def ")
             || trimmed.starts_with("class ")
+            || contains_unsafe_config_or_mutation_in_pytest_configure(trimmed, cfg_param)
             || contains_dynamic_module_mutation(
                 trimmed,
                 dynamic_import_aliases,
