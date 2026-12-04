@@ -13,8 +13,9 @@ Run `pyrn <command> --help` (or `pyrn <group> <subcommand> --help`) to inspect t
 | [`pyrn daemon start`](#pyrn-daemon-start) | Run a persistent warm Python worker pool in the foreground. | Serves `pyrn run --daemon` | No |
 | [`pyrn daemon status`](#pyrn-daemon-status) | Query liveness, worker split, and code/migration epoch of the active daemon. | No | No |
 | [`pyrn daemon stop`](#pyrn-daemon-stop) | Gracefully shut down the active warm daemon and its worker processes. | No | No |
-| [`pyrn cache status`](#pyrn-cache-status) | Show SQLite WAL CAS cache entry counts, cumulative hits, and disk footprint. | No | No |
+| [`pyrn cache status`](#pyrn-cache-status) | Show SQLite WAL CAS cache entry counts (including `Empty-collect`), cumulative hits, and disk footprint (alias: `pyrn cache stats`). | No | No |
 | [`pyrn cache prune`](#pyrn-cache-prune) | Remove stale CAS cache entries older than `--max-age-days`. | No | No |
+| [`pyrn cache clear`](#pyrn-cache-clear) | Remove the SQLite CAS database (and WAL/SHM sidecars), recovering even corrupt databases. | No | No |
 | [`pyrn config show`](#pyrn-config) | Display effective merged configuration from pytest configs, `pyproject.toml`, and `.pyrn.toml`. | No | No |
 | [`pyrn config init`](#pyrn-config) | Scaffold a starter `.pyrn.toml` in the repository root. | No | No |
 | [`pyrn doctor`](#pyrn-doctor) | Inspect worker resource budget, Python/pytest/coverage/`sys.monitoring`, config, cache, daemon, and slow history. | No | No |
@@ -37,25 +38,26 @@ Every subcommand follows one deterministic exit code contract:
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | All selected tests passed (`pass`), every failing test passed on rerun (`flaky`), or an informational/management command succeeded (`plan`, `daemon start`, running `daemon status`, `daemon stop`, `cache status`, `cache prune`, `doctor`, `replay-git`). |
-| `1` | Deterministic test failure, setup/teardown/collection error, worker crash, or timeout (`failed` / `timed_out`), or `pyrn daemon status` when no active daemon is running. |
-| `2` | Invalid CLI arguments, invalid `--role` / `--tier` / `--workers` value, missing repository or target path, malformed `file::nodeid` selector, missing daemon on `daemon stop`, missing native executable in the Python launcher, or any other configuration/operational error. |
+| `0` | All selected tests passed (`pass`), every failing test passed on rerun (`flaky`), or an informational/management command succeeded (`plan`, `daemon start`, running `daemon status`, `daemon stop`, `cache status`/`stats`, `cache prune`, `cache clear`, healthy `doctor`, `replay-git`). |
+| `1` | Deterministic test failure, setup/teardown error, worker crash, or timeout (`failed` / `timed_out`), `pyrn daemon status` when no active daemon is running, or `pyrn doctor` when Python or `pytest` is missing/unusable. |
+| `2` | Collection error (pytest exit code 2 parity), invalid CLI arguments, invalid `--role` / `--tier` / `--workers` value, missing repository or target file path, malformed `file::nodeid` selector, missing daemon on `daemon stop`, missing `coverage` or malformed `--cov-config`, missing native executable in the Python launcher, or any other configuration/operational error. |
+| `4` | Pytest usage error such as an invalid `-m` / `-k` filter expression or a missing explicit `file::nodeid` target during collection (pytest exit code 4 parity). |
 | `5` | No tests collected and zero cache hits on a non-TIA `pyrn run` when `--fail-on-empty` (or `--no-tests-exit-code 5`) is enabled (pytest exit code 5 parity). |
 
 Stream conventions:
 
 - **`stdout`**: human-readable summaries, `--json` envelopes, `--ndjson` `StreamEvent` streams, and `--metrics-kv` lines.
-- **`stderr`**: operational errors prefixed with `pyrn error: ...`, plus the readiness banner printed by `pyrn daemon start`.
+- **`stderr`**: operational errors prefixed with `pyrn error: ...`, diagnostic warnings (`pyrn warning: ...`), plus the readiness banner printed by `pyrn daemon start`.
 - **Output mode interactions in `pyrn run`**:
   - `--json` prints a single JSON envelope to `stdout` (which includes `metrics_kv`) and suppresses both the human summary and standalone `--metrics-kv` output.
-  - `--ndjson` suppresses the human summary; if `--metrics-kv` is also passed (without `--json`), the metrics line is printed after the NDJSON stream.
+  - `--ndjson` suppresses both the human summary and standalone `--metrics-kv` stdout lines so `stdout` remains strictly valid JSONL.
   - `--receipt-out <PATH>` and `--json-out <PATH>` create parent directories automatically and write files without altering `stdout`.
 
 ## Python interpreter resolution
 
 Every subcommand that accepts `--python` resolves the target interpreter in this exact order:
 
-1. Explicit `--python <PATH>` flag or non-empty `PYRN_PYTHON` environment variable.
+1. Explicit `--python <PATH>` flag or non-empty `PYRN_PYTHON` environment variable. Relative paths containing a path separator (such as `.venv/bin/python` or `..\venv\Scripts\python.exe`) are resolved upfront against `--repo` and caller CWD so `run`, `doctor`, `daemon`, and `cache` behave consistently across working directories and platforms.
 2. Project-local virtual environments, checked in order:
    - `<repo>/.venv/Scripts/python.exe`
    - `<repo>/.venv/bin/python`
@@ -101,30 +103,32 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--cov-append` | — | — | `false` | Preserve and append newly measured shards into an existing `.coverage` data file (`coverage combine --append`). Implies `--cov-sysmon`. |
 | `--no-cov` | — | — | `false` | Disable coverage collection even if `--cov` / `--cov-*` flags are also passed. |
 | `--cov-out <COV_OUT>` | — | `COVERAGE_FILE` (when coverage is active) | `<cache>/<role>/<proj>/<rt>/coverage/.coverage` | Destination path for merged `--cov-sysmon` coverage file (implies `--cov-sysmon`; falls back to `COVERAGE_FILE` only when coverage is enabled via CLI flags). |
-| `--cov-source <MODULE_OR_PATH>` | `--cov` | — | unset | Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated; overrides `source`/`source_pkgs` in config and implies `--cov-sysmon`). |
+| `--cov[=<MODULE_OR_PATH>]` | — | — | unset | Enable coverage capture (`--cov` bare or `--cov=PKG[,PKG2]`, repeatable; requires `=` when passing a target so bare `--cov` never swallows positional test paths). Implies `--cov-sysmon`. |
+| `--cov-source <MODULE_OR_PATH>` | — | — | unset | Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated; overrides `source`/`source_pkgs` in config and implies `--cov-sysmon`). |
 | `--cov-include <PATTERN>` | — | — | unset | Filename glob patterns to include under `--cov-sysmon` (repeatable or comma-separated; mutually exclusive with `--cov-source` and implies `--cov-sysmon`). |
 | `--cov-omit <PATTERN>` | — | — | unset | Filename glob patterns to omit under `--cov-sysmon` (repeatable or comma-separated; implies `--cov-sysmon`). |
-| `--cov-config <PATH>` | — | — | auto-discovered | Explicit `coverage.py` configuration file (`.coveragerc` / `pyproject.toml`) forwarded to worker capture and `coverage combine --rcfile` (resolved relative to `--repo`; implies `--cov-sysmon`). |
+| `--cov-config <PATH>` | — | — | auto-discovered | Explicit `coverage.py` configuration file (`.coveragerc` / `pyproject.toml`) forwarded to worker capture and `coverage combine --rcfile` (resolved relative to `--repo`; fails with exit `2` if missing/malformed; implies `--cov-sysmon`). |
 | `--cov-report <SPEC>` | — | — | empty | Generate post-merge coverage reports (`""`/`none` to suppress terminal table while preserving `--cov-fail-under`, `term`, `term-missing`, `term[:skip-covered]`, `term-missing:skip-covered`, `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`; repeatable; implies `--cov-sysmon`). |
-| `--cov-fail-under <PCT>` | — | — | unset | Fail with exit code `1` when total coverage percentage is below `PCT` (`0..=100`; implies `--cov-sysmon`). |
-| `--allow-partial-cov` | — | — | `false` | Explicitly allow combining `--cache` with coverage capture even though cached tests skip Python execution (by default `--cache` + any `--cov-*` flag fails fast with exit code `2`). |
-| `--metrics-kv` | — | — | `false` | Emit `<PREFIX> key=<i64> ...` telemetry line to `stdout`. |
+| `--cov-fail-under <PCT>` | — | — | unset | Fail with exit code `1` when total coverage percentage is below `PCT` (`0..=100`; implies `--cov-sysmon`; `.coveragerc` / `pyproject.toml` `fail_under` is also enforced automatically even when this flag and `--cov-report` are omitted). |
+| `--allow-partial-cov` | — | — | `false` | Explicitly allow combining `--cache` or `--tia` with coverage capture even though cached or unimpacted tests skip Python execution (by default `--cache` or `--tia` + any `--cov-*` flag fails fast with exit code `2`). |
+| `--metrics-kv` | — | — | `false` | Emit `<PREFIX> key=<i64> ...` telemetry line to `stdout` (suppressed under `--json` and `--ndjson`). |
 | `--metrics-prefix <PREFIX>` | — | `PYRN_METRICS_PREFIX` | `PYRN_METRIC` | Prefix for `--metrics-kv` output. |
 | `--receipt-out <PATH>` | — | — | unset | Write bounded `<= 2,048 B` `CompactReceipt` JSON (`pyrn.receipt.v1`) to `PATH`. |
-| `--json-out <PATH>` | — | — | unset | Write full pretty-printed `RunReport` JSON to `PATH`. |
+| `--json-out <PATH>` | — | — | unset | Write full pretty-printed `RunReport` JSON to `PATH`, enriched with `impact`, `full_fallback_reasons` (when TIA is active), and `cas_reads_bypassed` (when caching or CAS bypass is active). |
 | `--junitxml <PATH>` | — | — | unset | Write standard XML 1.0 JUnit report (`<testsuites>` / `<testsuite>` / `<testcase>`) to `PATH`, including cached and flaky test metadata. |
 | `--junit-suite-name <NAME>` | — | — | `pyrn` | Suite name recorded in `--junitxml` output. |
 | `--json` | — | — | `false` | Print structured `pyrn.v1` JSON envelope (receipt, budget, metrics, impact) to `stdout`. |
-| `--ndjson` | — | — | `false` | Stream `StreamEvent` NDJSON lines to `stdout`. |
+| `--ndjson` | — | — | `false` | Stream `StreamEvent` NDJSON lines to `stdout` (suppresses human summary and `--metrics-kv`). |
 | `--reruns <N>` | — | — | `0` | Auto-rerun non-`TimedOut` failing tests up to `N` times to classify flakes (`ExecVerdict::Flaky`). |
-| `--exitfirst` | `-x` | — | `false` | Stop scheduling and exit immediately on the first deterministic failure (equivalent to `--maxfail=1`). |
-| `--maxfail <N>` | — | — | unset | Stop execution once `N` deterministic failures occur (`0` disables the limit). Flaky tests that recover on `--reruns` do not prematurely trip `--maxfail`. |
+| `--exitfirst` | `-x` | — | `false` | Stop scheduling, cancel in-flight sibling workers, and exit immediately on the first deterministic failure (equivalent to `--maxfail=1`). |
+| `--maxfail <N>` | — | — | unset | Stop execution and cancel in-flight siblings once `N` deterministic failures occur (`0` disables the limit). Flaky tests that recover on `--reruns` do not prematurely trip `--maxfail`. |
 | `--lf` | `--last-failed` | — | `false` | Re-run only tests that failed on the previous run (persisted in `last_failed.json` inside the project cache directory). |
 | `--lfnf <MODE>` | — | — | `all` | Behavior of `--lf` when no prior failures are recorded: `all` (run all selected tests) or `none` (skip execution and exit `0`). |
 | `--ff` | `--failed-first` | — | `false` | Prioritize previously failed test files at the front of the work queue, followed by the rest of the suite. |
-| `--test-timeout <SECS>` | — | — | `60` | Hard per-test watchdog timeout in seconds (clamped to `>= 1`). Collection watchdog uses `max(45, 2 * test_timeout)` seconds. |
+| `--test-timeout <SECS>` | — | — | `60` | Hard per-test watchdog timeout in seconds (clamped to `>= 1`). Collection watchdog scales with `2 * test_timeout` (no hardcoded 45 s floor). |
 | `--markers <EXPR>` | `-m` | — | unset | Pytest marker expression (`-m`). Included in CAS environment fingerprint when caching. |
 | `--keyword <EXPR>` | `-k` | — | unset | Pytest keyword expression (`-k`). Included in CAS environment fingerprint when caching. |
+| `--deselect <NODEID>` | — | — | empty | Deselect a specific pytest nodeid during collection (repeatable; forwarded to pytest workers). |
 | `--ignore <PATH>` | — | — | empty | Exclude a test file or directory from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore`). |
 | `--ignore-glob <PATTERN>` | — | — | empty | Exclude test paths matching a wildcard glob from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore_globs`). |
 | `--collect-only` | `--co` | — | `false` | Collect exact pytest nodeids inside workers (honoring `conftest.py`, `-m`, `-k`, and parametrization) without executing any test bodies. |
@@ -134,7 +138,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base directory for CAS DB, daemon state, timing history, and SQLite templates. |
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |
 | `--trace-in <PATH>` | — | — | unset | Load pre-existing `DynamicTraceFile` JSON to enrich TIA edges and cache keys (fails fast if missing). |
-| `--trace-out <PATH>` | — | — | unset | Write merged `DynamicTraceFile` JSON to `PATH` (implies `--trace`; always writes merged traces including on 100% cache hits and incremental TIA runs). |
+| `--trace-out <PATH>` | — | — | unset | Write merged `DynamicTraceFile` JSON to `PATH` (implies `--trace`; prunes deleted/renamed tests and always writes merged traces including on 100% cache hits and incremental TIA runs). |
 | `--trace-granularity <MODE>` | — | — | `file` | Dynamic `sys.monitoring` restart granularity: `file` restarts once per test file (low overhead); `test` restarts per test item; `symbol` restarts per test item and automatically enables `--trace-symbols`. |
 | `--trace-symbols` | — | — | `false` | Also capture per-code-object `rel_path::qualname` symbols during `--trace` (implied by `--trace-granularity symbol`). |
 | `--commit-sha <SHA>` | — | — | `"working-tree"` | Commit SHA metadata recorded when seeding CAS cache rows. |
@@ -146,13 +150,13 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--tb <STYLE>` | — | — | `auto` | Failure traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
 | `--verbose` | `-v` / `-vv` | — | `0` | Increase output verbosity: `-v` prints per-test outcome lines (`PASSED`, `FAILED`, `SKIPPED`, `XFAIL`, `FLAKY`, `CACHED`); `-vv` also disables traceback and captured-output truncation under `--tb=auto`. |
 | `--quiet` | `-q` | — | `false` | Decrease output verbosity (suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
-| `--no-capture` | `-s` | — | `false` | Disable pytest stdout/stderr capture (`-s` / `--capture=no`) and stream live worker stdout in human mode (suppressed under `--json` / `--ndjson`). Applies to cold runs. |
-| `--capture <METHOD>` | — | — | pytest default (`fd`) | Pytest capture method (`fd`, `sys`, `no`, or `tee-sys`). `--capture=no` streams live worker stdout in human mode. Applies to cold runs. |
-| `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; honored by Rust test discovery—including empty `-o testpaths=` / `-o norecursedirs=`—and forwarded to cold workers as `-o KEY=VAL`). |
-| `--pythonwarnings <SPEC>` | `-W` | — | empty | Forward a Python warning filter to cold workers (repeatable; e.g., `-W error`). |
+| `--no-capture` | `-s` | — | `false` | Disable pytest stdout/stderr capture (`-s` / `--capture=no`) and stream live worker stdout in human mode (suppressed under `--json` / `--ndjson`). Supported in both cold and `--daemon` runs. |
+| `--capture <METHOD>` | — | — | pytest default (`fd`) | Pytest capture method (`fd`, `sys`, `no`, or `tee-sys`). `--capture=no` streams live worker stdout in human mode. Supported in both cold and `--daemon` runs. |
+| `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; honored by Rust test discovery—including empty `-o testpaths=` / `-o norecursedirs=`—and forwarded to cold and `--daemon` workers as `-o KEY=VAL`). |
+| `--pythonwarnings <SPEC>` | `-W` | — | empty | Forward a Python warning filter to cold and `--daemon` workers (repeatable; e.g., `-W error`). |
 
 !!! note "Live interactive TTY progress"
-    When `stderr` is an interactive TTY (and none of `--plain`, `--json`, `--ndjson`, `CI`, `GITHUB_ACTIONS`, or `TERM=dumb` are active), `pyrn run` renders a single-line live progress indicator on `stderr` showing completed/collected test counts, passed/failed/skipped tallies, active workers, elapsed time, and the latest test nodeid, then clears the line cleanly before printing the final summary panel.
+    When `stderr` is an interactive TTY (and none of `--plain`, `--json`, `--ndjson`, `CI`, `GITHUB_ACTIONS`, or `TERM=dumb` are active), `pyrn run` renders a single-line live progress indicator on `stderr` showing completed/collected test counts, passed/failed/errors/skipped/xfailed/xpassed tallies, active workers, elapsed time, and the latest test nodeid, then clears the line cleanly before printing the final summary panel.
 
 !!! note "Tracing granularity and symbol capture"
     In `pyrn_worker.py`, `--trace-granularity file` (the default) resets `sys.monitoring` one-shot events once per test file, `--trace-granularity test` resets per test item, and `--trace-granularity symbol` maps to per-test resets with `--trace-symbols` enabled so shared helpers are recorded for every test in the file. Pass `--trace-out <PATH>` to enable `--trace` automatically and write merged traces even on incremental or 100%-cached runs.
@@ -249,10 +253,11 @@ Inspect or prune the multi-process SQLite WAL content-addressed test cache (`cas
 
 ### `pyrn cache status`
 
-Print cache DB path, file size in KiB, entry counts by role and outcome, cumulative hit count, and distinct project count.
+Print cache DB path, file size in KiB, entry counts by role and outcome (including the `Empty-collect` row), cumulative hit count, and distinct project count. Alias: `pyrn cache stats`. Automatically quarantines and recreates a corrupt SQLite cache database with a `stderr` warning.
 
 ```sh
 pyrn cache status [OPTIONS]
+pyrn cache stats [OPTIONS]
 ```
 
 | Flag | Alias | Env var | Default | Description |
@@ -265,7 +270,7 @@ pyrn cache status [OPTIONS]
 
 ### `pyrn cache prune`
 
-Delete cache entries older than `--max-age-days` (`0` deletes all matching entries).
+Delete cache entries older than `--max-age-days` (`0` deletes all matching entries). Automatically recovers corrupt SQLite cache databases.
 
 ```sh
 pyrn cache prune [OPTIONS]
@@ -281,11 +286,21 @@ pyrn cache prune [OPTIONS]
 | `--only-role` | — | — | `false` | Restrict deletion inside the SQLite table strictly to `--role` instead of all roles. |
 | `--json` | — | — | `false` | Print `pyrn.v1` JSON prune summary envelope. |
 
+### `pyrn cache clear`
+
+Remove the SQLite CAS cache database file (along with its `-wal` and `-shm` sidecars) for `(role, repo)`. Works cleanly even if the SQLite database file is corrupt.
+
+```sh
+pyrn cache clear [OPTIONS]
+```
+
+Accepts the same flags as [`pyrn cache status`](#pyrn-cache-status) (`--repo`, `--python`, `--role`, `--cache-dir`, `--json`).
+
 ---
 
 ## `pyrn doctor`
 
-Probe host and container worker resource limits, Python/pytest/coverage/`sys.monitoring` availability, effective discovery configuration, cache and SQLite template status, warm daemon liveness, and the slowest historical test files from `timings.json`.
+Probe host and container worker resource limits, Python/pytest/coverage/`sys.monitoring` availability, effective discovery configuration, cache and SQLite template status, warm daemon liveness, and the slowest historical test files from `timings.json`. Exits `0` (`"ok": true`) when both Python and `pytest` are available, or `1` (`"ok": false`) when either is missing or unusable.
 
 ```sh
 pyrn doctor [OPTIONS]
@@ -335,7 +350,7 @@ pyrn config init --repo . [--force] [--json]
 ```
 
 - `config show` merges the active pytest config (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest]` / `[tool.pytest.ini_options]`, `tox.ini`, or `setup.cfg`), `pyproject.toml` (`[tool.hatch]`, `[tool.setuptools]`, `[tool.poetry]`, `[tool.pyrn]`), and `.pyrn.toml` / `pyrn.toml` and prints the active settings.
-- `config init` writes a commented `.pyrn.toml` using detected `testpaths`; fails with exit `2` if `.pyrn.toml` already exists unless `--force` is passed.
+- `config init` writes a commented `.pyrn.toml` preserving detected `testpaths` and `python_files`; fails with exit `2` if `.pyrn.toml` already exists unless `--force` is passed.
 
 ---
 

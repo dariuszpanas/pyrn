@@ -15,17 +15,17 @@ Settings merge from lowest to highest precedence:
    5. `pyproject.toml` (when `[tool.pytest]` or `[tool.pytest.ini_options]` is present)
    6. `tox.ini` (only when `[pytest]` is present; falls through to `setup.cfg` if `[pytest]` is absent)
    7. `setup.cfg` (only when `[tool:pytest]` is present)
-3. **`pyproject.toml` package source roots**: extracts `source_roots` from `[tool.hatch.build.targets.wheel].packages` (parent prefix before the final `/`), `[tool.setuptools.packages.find].where`, `[tool.setuptools.package-dir].""`, and `[tool.poetry].packages[].from`.
+3. **`pyproject.toml` package source roots**: extracts `source_roots` from `[tool.hatch.build.targets.wheel].packages` (parent prefix before the final `/`), `[tool.setuptools.packages.find].where`, `[tool.setuptools.package-dir].""` (plus named `[tool.setuptools.package-dir]` aliases into `package_dir_aliases`), and `[tool.poetry].packages[].from`.
 4. **`pyproject.toml` — `[tool.pyrn]`**: applies top-level keys, then nested `[tool.pyrn.runner]` and `[tool.pyrn.tia]` sections.
-5. **`.pyrn.toml`**: overrides values from pytest configs (including native `pytest.toml` / `[tool.pytest]`) and `pyproject.toml`; nested `[runner]` and `[tia]` override top-level keys within the same file.
-6. **`pyrn.toml`**: overrides `.pyrn.toml` if both files exist in the repository root.
-7. **Environment variables and CLI flags**: runtime flags (`--workers`, `--tier`, `--role`, `--python`, `--cache-dir`, `--metrics-prefix`, `-c`, `-o`) and environment variables (`PYRN_MAX_WORKERS`, `PYRN_ALLOW_SMT`, `PYRN_WORKER_MEM_MB`, `PYRN_PYTHON`, `PYRN_CACHE_DIR`, `PYRN_ENV_FP_CACHE_DIR`, `PYRN_METRICS_PREFIX`, `PYTEST_ADDOPTS` for discovery) apply at invocation time (with explicit CLI `-c` taking precedence over `PYTEST_ADDOPTS`).
+5. **`pyrn.toml`**: overrides values from pytest configs (including native `pytest.toml` / `[tool.pytest]`) and `pyproject.toml`; nested `[runner]` and `[tia]` override top-level keys within the same file.
+6. **`.pyrn.toml`**: overrides `pyrn.toml` if both files exist in the repository root (`.pyrn.toml > pyrn.toml` consistently across `pyrn-core` and `pyrn-runner`).
+7. **Environment variables and CLI flags**: runtime flags (`--workers`, `--tier`, `--role`, `--python`, `--cache-dir`, `--metrics-prefix`, `-c`, `-o`, `-m`, `-k`, `-W`) and environment variables (`PYRN_MAX_WORKERS`, `PYRN_ALLOW_SMT`, `PYRN_WORKER_MEM_MB`, `PYRN_PYTHON`, `PYRN_CACHE_DIR`, `PYRN_ENV_FP_CACHE_DIR`, `PYRN_METRICS_PREFIX`, and sanitized `PYTEST_ADDOPTS` for discovery and workers) apply at invocation time, with explicit CLI flags taking precedence over `PYTEST_ADDOPTS`.
 
 !!! note "Policy authority in embedded zero-checkout planning"
     When `pyrn-core`'s [`plan_python_tests`](embedding.md#authoritative-base-vs-candidate-trees) receives a non-empty `base_tree`, it loads `PyrnConfig` from `base_tree` rather than `candidate_tree`. A candidate pull request cannot weaken `unknown_path_policy`, `conftest_policy`, or `extra_full_triggers` to suppress its own test selection.
 
-!!! warning "Graceful parse fallback"
-    `PyrnConfig::from_tree` and `PyrnConfig::load_from_dir` ignore syntactically invalid TOML blocks and retain prior or default values instead of aborting. Run `pyrn doctor --repo .` to confirm the effective `testpaths`, `python_files`, `pure_autouse_guards`, and worker budget actually loaded.
+!!! warning "Strict TOML validation and parse diagnostics"
+    `PyrnConfig` rejects unknown keys (`#[serde(deny_unknown_fields)]`) in `.pyrn.toml`, `pyrn.toml`, and `pyproject.toml` `[tool.pyrn]`. When syntax errors, wrong value types, or unknown keys are encountered, `PyrnConfig::from_tree` and `PyrnConfig::load_from_dir` emit a `pyrn warning:` diagnostic on `stderr`, record the error in `PyrnConfig.config_errors`, and retain prior or default values (library embedders requiring hard errors can call `PyrnConfig::try_from_tree` or `PyrnConfig::try_load_from_dir`). Run `pyrn config show --repo .` or `pyrn doctor --repo .` to verify the effective configuration.
 
 ## Configuration file reference
 
@@ -120,6 +120,7 @@ worker_mem_mb = 300
 | `PYRN_METRICS_PREFIX` | `run`, `plan` | `PYRN_METRIC` | Default value for `--metrics-prefix`. Empty or whitespace-only values fall back to `PYRN_METRIC`. |
 | `DJANGO_SETTINGS_MODULE` | `run`, `plan` | `"default"` in `GraphConfig` | Included in `env_fingerprint` (`pyrn.env-fp.v1`) and allowlisted via `DJANGO_` prefix in `pyrn.test-key.v1` cache keys. |
 | `VIRTUAL_ENV` | `pyrn-cli` interpreter resolution | unset | Checked after project `.venv`/`venv` when `--python` / `PYRN_PYTHON` is omitted. |
+| `PYTEST_ADDOPTS` | `pyrn-runner` discovery & workers | unset | Sanitized and forwarded (`-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, etc.) while stripping only conflicting `xdist` 2.x/3.x and `pytest-cov` flags; explicit CLI flags take precedence. |
 | `COVERAGE_FILE` | `pyrn run` (only when coverage is enabled via CLI flags) | `<cache>/.../coverage/.coverage` | Default destination for `--cov-out` when coverage is enabled via CLI flags and `--cov-out` is omitted. Ignored when no coverage flag is active. |
 | `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` (line mode) or `coverage.py` default (branch mode) | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |
 
@@ -142,7 +143,7 @@ worker_mem_mb = 300
 
 ### Worker-injected and sanitized variables
 
-Each worker process spawned by `pyrn-runner` receives a sterile sandbox environment with `PYTEST_XDIST_*`, `PYTEST_ADDOPTS`, `PYTEST_CURRENT_TEST`, `PYTHONDONTWRITEBYTECODE`, `FORCE_COLOR`, `CLICOLOR_FORCE`, and ambient `COVERAGE_*` stripped, and receives a persistent external `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, isolated `TMPDIR`/`TEMP`/`TMP`, and (under `--cov-sysmon`) `COVERAGE_CORE` + per-worker `COVERAGE_FILE`. See [Execution engine](execution-engine.md#per-worker-sandboxing-and-environment-sanitization) for the complete list.
+Each worker process spawned by `pyrn-runner` receives a sterile sandbox environment with `PYTEST_XDIST_*`, `PYTEST_CURRENT_TEST`, `PYTHONDONTWRITEBYTECODE`, `FORCE_COLOR`, `CLICOLOR_FORCE`, and ambient `COVERAGE_*` stripped, `PYTEST_ADDOPTS` sanitized to remove conflicting `xdist`/`pytest-cov` flags, and receives a per-repository persistent external `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, isolated `TMPDIR`/`TEMP`/`TMP`, and (under `--cov-sysmon`) `COVERAGE_CORE` + per-worker `COVERAGE_FILE`. See [Execution engine](execution-engine.md#per-worker-sandboxing-and-environment-sanitization) for the complete list.
 
 ## Related guides
 

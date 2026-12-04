@@ -12,8 +12,8 @@ All AST parsing, symbol-level diffing, dependency graph construction, BLAKE3 cac
 
 | Feature | Cargo definition | Extra dependencies | Unlocked APIs |
 | --- | --- | --- | --- |
-| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `rustpython-parser`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph`, `plan_python_tests`, `DynamicTraceIndex::from_json_str`, `TestCacheKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `DOMAIN_*`, `blake3_domain_hex` |
-| `fs` | `["dep:ignore"]` | `ignore` | `InMemoryTree::load_from_fs`, `FsTreeSource` alias, `PyrnConfig::load_from_dir`, `DynamicTraceIndex::load_json` |
+| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `rustpython-parser`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph`, `plan_python_tests`, `DynamicTraceIndex::from_json_str`, `TestCacheKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
+| `fs` | `["dep:ignore"]` | `ignore` | `InMemoryTree::load_from_fs`, `FsTreeSource` alias, `PyrnConfig::load_from_dir`, `PyrnConfig::try_load_from_dir`, `DynamicTraceIndex::load_json` |
 | `cache` | `["dep:rusqlite"]` | `rusqlite` (bundled SQLite) | `cache` module: `CasTestCache`, `CachedTestEntry`, `CacheStats` |
 | `process` | `[]` | None (`std::process::Command`) | `git_replay` module: `git_changed_specs_against_base`, `replay_git_history`, `git_common_dir`, `CommitReplayRow`, `ReplaySummary` |
 | `full` | `["fs", "cache", "process"]` | All of the above | Full host feature set used by `pyrn-cli` |

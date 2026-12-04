@@ -134,7 +134,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `cov-config` | `""` | Explicit `coverage.py` configuration file path (`--cov-config`; implies `--cov-sysmon`). |
 | `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `none`, `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
 | `cov-fail-under` | `""` | Minimum coverage percentage required to pass (`--cov-fail-under`; exits `1` when below threshold; implies `--cov-sysmon`). |
-| `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` with coverage capture (`--allow-partial-cov`). |
+| `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` or `tia: "true"` with coverage capture (`--allow-partial-cov`). |
 | `no-cov` | `"false"` | Disable coverage capture even when configured in `pyproject.toml` / `pytest.toml` / `pytest.ini` or enabled via `--cov-*` flags (`--no-cov`). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |
 | `base` | `""` | Git base ref for TIA symbol diffing (e.g., `origin/main`). |
@@ -174,7 +174,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `no-shard-heavy` | `"false"` | Disable heavy-file sharding in the affinity LPT scheduler (`--no-shard-heavy`). |
 | `no-sqlite-template` | `"false"` | Disable SQLite migration template cloning (`--no-sqlite-template`). |
 | `all-files` | `"false"` | List every selected file in `plan` output (`--all-files`). |
-| `extra-args` | `""` | Extra pytest arguments forwarded after `--` (supports multiline inputs and quoted arguments). |
+| `extra-args` | `""` | Extra pytest arguments forwarded after `--` (supports multiline inputs, quoted arguments, and Windows backslash paths). |
 | `version` | `"0.3.1"` | Verified release version of `pyrn` to install. |
 | `step-summary` | `"true"` | Append a structured Markdown summary table to `$GITHUB_STEP_SUMMARY`. |
 
@@ -182,7 +182,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 
 | Output | Description |
 | --- | --- |
-| `exit-code` | Exit code (`0` pass/flaky, `1` test failure/timeout, `2` config/operational error, `5` no tests collected when `fail-on-empty` / `no-tests-exit-code` is enabled). |
+| `exit-code` | Exit code (`0` pass/flaky, `1` test failure/timeout, `2` collection/config/operational error, `4` pytest usage error, `5` no tests collected when `fail-on-empty` / `no-tests-exit-code` is enabled). |
 | `verdict` | Receipt verdict (`pass`, `flaky`, `failed`, `timed_out`, `config_error`). |
 | `passed` | Number of passed tests. |
 | `failed` | Number of failed, errored, crashed, or timed-out tests. |

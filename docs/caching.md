@@ -33,14 +33,14 @@ The closure automatically upgrades to **raw file hashing** (`raw_hash`, mode `ra
 
 ### Repository data and root-level files in cache closures
 
-Non-Python repository files read by tests or imported modules—including root-level files such as `VERSION`, `config.ini`, `schema.sql`, `README.md`, templates, non-ignored `.tmp` fixtures, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., fingerprinted via 64 KiB streaming BLAKE3 without holding raw bytes in RAM)—enter component 6 (`pyrn.closure.v1`) via their raw BLAKE3 blob digests (`pyrn.blob.raw.v1`) whenever they are linked either statically (`RepoAssetLiteral` / `RepoAssetDirPrefix`) or dynamically through PEP 578 `sys.addaudithook` (`DynamicTraceAsset` in `read_assets` / `listed_dirs`). Editing any such file immediately invalidates the cache key of every test that reads it. When a test reads an unindexed repository asset (`unindexed_closure_dep:<path>`) or a non-benign external file outside the repository (`dynamic:external_file_read`), `pyrn` taints the test and fails closed rather than serving a stale passing cache entry.
+Non-Python repository files read by tests or imported modules—including root-level files such as `VERSION`, `config.ini`, `schema.sql`, `README.md`, templates (including compiled Jinja2/Mako `.html` templates recorded in `executed_py_files`), non-ignored `.tmp` fixtures, `git add -f` force-tracked files, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., fingerprinted via 64 KiB streaming BLAKE3 without holding raw bytes in RAM)—enter component 6 (`pyrn.closure.v1`) via their raw BLAKE3 blob digests (`pyrn.blob.raw.v1`) whenever they are linked either statically (`RepoAssetLiteral` / `RepoAssetDirPrefix`) or dynamically through PEP 578 `sys.addaudithook` (`DynamicTraceAsset` in `read_assets` / `listed_dirs`). Editing any such file immediately invalidates the cache key of every test that reads it. When a test executes an unindexed Python file (`unindexed_executed_py_file:<path>`, such as gitignored generated code or an out-of-repo junctioned package, while in-repo `setuptools --editable-mode=strict` symlinks canonicalize to their indexed source paths), references an unindexed repository asset (`unindexed_closure_dep:<path>`), or reads a non-benign external file outside the repository (including `<venv>/src/` editable VCS checkouts, `dynamic:external_file_read`), `pyrn` taints the test and fails closed rather than serving a stale passing cache entry.
 
 ### Runtime environment, marker, and keyword isolation (`cas_env_fp`)
 
-When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active pytest config files, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v2`):
+When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active pytest config files, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v2`):
 
-- **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection. When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
-- **Stat-cached parallel directory walks**: `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror and 2-second `mtime`/`ctime` recency guards) gated on kernel `dev`/`ino`/`ctime` identity on Unix, and parallel reusable-buffer content hashing on Windows under `#![forbid(unsafe_code)]`.
+- **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection (and Python version metadata is resolved without spawning a subprocess via `pyvenv.cfg` + cached probes). When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
+- **Stat-cached parallel directory walks**: `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror and 2-second `mtime`/`ctime` recency guards) across both Unix (`size`, `mtime_ns`, `ctime_ns`, `dev`, `ino`) and Windows NTFS (`size`, `mtime_ns`, `ctime_ns`, `file_attributes`, under `#![forbid(unsafe_code)]`).
 - **Fail-closed diagnostics**: Unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.
 
 ### Monotonic cross-tier dual-seeding
@@ -56,7 +56,7 @@ Under selector-filtered runs (for example `-m "not slow and not postgresql"`), p
 `CasTestCache` stores rows in SQLite with multi-process ACID settings:
 
 - **Default path**: `<cache_dir>/<role>/<project_fp>/cas_cache.sqlite3` (where `<cache_dir>` defaults to `<OS temp>/pyrn-cache`, overridable via `--cache-dir` / `PYRN_CACHE_DIR`, and `<project_fp>` is the 16-hex BLAKE3 of the canonical repository root).
-- **SQLite pragmas**: `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` (5 seconds).
+- **SQLite pragmas, lock-free reads, and corrupt-DB auto-recovery**: `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` (5 seconds). `lookup_passing_hits` executes lock-free read-only chunked `IN (...)` queries without taking synchronous write locks, and `CasTestCache::open` automatically detects `SQLITE_NOTADB` / `SQLITE_CORRUPT`, quarantines the corrupt DB + `-wal`/`-shm` sidecars with a `stderr` warning, and recreates a clean cache database.
 - **Schema**:
 
 ```sql
@@ -105,8 +105,9 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 - **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.check_output`, `subprocess.check_call`, `ray.init`, `init_local_ray`.
 - **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`.
 - **Parse fallback (`parse_fallback`)**: AST parsing failed for the test file.
-- **Dynamic audit hooks**: `dynamic:subprocess.Popen`, `dynamic:socket.connect`, and `dynamic:external_file_read` (reading a non-benign file outside the repository) captured by PEP 578 `sys.addaudithook`.
-- **Unindexed closure dependencies (`unindexed_closure_dep:<path>`)**: a test's closure references a repository path absent from the indexed raw-hash table.
+- **Dynamic audit hooks**: `dynamic:subprocess.Popen`, `dynamic:socket.connect` (exempting CPython stdlib `socketpair` / `_fallback_socketpair` / `_make_self_pipe` loopback setup used by Windows `asyncio` while keeping user sockets tainted), and `dynamic:external_file_read` (reading a non-benign file outside the repository, including `<venv>/src/` editable VCS checkouts) captured by PEP 578 `sys.addaudithook`.
+- **Unindexed closure or executed files (`unindexed_closure_dep:<path>`, `unindexed_executed_py_file:<path>`)**: a test's closure or runtime execution touches a path absent from both `py_files` and `raw_hashes` (such as gitignored generated Python code or out-of-repo junctions).
+- **Untraced daemon history (`dynamic:daemon_untraced_imports`)**: a warm `--daemon` worker previously executed an untraced (`trace=False`) unit before a `--cache` run, blocking CAS seeding until workers are recycled.
 
 ## Sound seeding rules
 
@@ -115,7 +116,8 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 1. **Passing-only lookups**: `CasTestCache::lookup_passing_hits` filters strictly on `outcome = 'passed'`.
 2. **Passing-only family seeding**: `execute_unified_run` aggregates executed results by `base_nodeid` (stripping pytest `[param]` suffixes). A test family is seeded **only** when:
    - at least one variant executed and passed (`passed_n > 0`),
-   - **zero** variants had any non-`passed` outcome (`failed`, `skipped`, `xfailed`, `xpassed`, `error`, `timed_out`, `crashed`, `flaky`), and
+   - **zero** variants had any non-`passed` outcome (`failed`, `skipped`, `xfailed`, `xpassed`, `error`, `timed_out`, `crashed`, `flaky`),
+   - the run did **not** abort early via `-x`/`--maxfail` or worker crash on that family and recorded zero session-teardown errors, and
    - neither static `CacheSafety` nor dynamic runtime traces recorded any taint for that `base_nodeid`.
    `CasTestCache::put_passing_batch` enforces `outcome == "passed"` as a second guard at the database layer.
 3. **Automatic dynamic trace verification**: Whenever `--cache` executes uncached tests, `pyrn-runner` automatically enables PEP 669 + PEP 578 + `os.environ` tracing, merges the traces into `<project_dir>/dynamic_traces.json`, and **recomputes cache keys** with any newly discovered `env_vars_read` or `read_assets` using the exact same `GraphConfig` before writing to SQLite.
@@ -154,14 +156,18 @@ To see why a `--tia --cache` run escalated to `full_verified` and bypassed CAS r
 ## Managing the cache
 
 ```sh
-# Inspect entry counts, hit counters, and DB size
+# Inspect entry counts (including Empty-collect), hit counters, and DB size (`stats` alias works too)
 pyrn cache status --repo . --role agent
+pyrn cache stats --repo . --role agent
 
 # Remove entries older than 14 days across the cache DB
 pyrn cache prune --repo . --role agent --max-age-days 14
 
 # Clear every entry for the verify role
 pyrn cache prune --repo . --role verify --max-age-days 0 --only-role
+
+# Remove the SQLite CAS DB + WAL/SHM sidecars completely (recovers corrupt DBs too)
+pyrn cache clear --repo . --role agent
 ```
 
 See [`pyrn cache`](commands.md#pyrn-cache) for exact flags and JSON output schemas, and [CI adoption](ci-adoption.md) for cross-job cache sharing patterns.
