@@ -73,7 +73,15 @@ Non-Python repository files read by tests or imported modules—including root-l
 
 ### Runtime environment, marker, and keyword isolation (`cas_env_fp`)
 
-When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active pytest config files, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v2`):
+For `--daemon --cache`, the client resolves the daemon's startup marker default before
+lookup and hashes that effective selection. An omitted `-m` inherits the startup default;
+`-m ""` clears it; a nonempty `-m` overrides it. The daemon reports the actual selection
+on every response, and a changed or missing contract aborts a cached request before
+combining results or writing entries. Daemons from older versions still execute tests,
+but CAS is disabled until they are restarted. The `pyrn.cas-env.v3` version invalidates
+historical entries that could contain only a passing filtered subset of a test family.
+
+When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active pytest config files, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v3`):
 
 - **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection (and Python version metadata is resolved without spawning a subprocess via `pyvenv.cfg` + cached probes). When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
 - **Stat-cached parallel directory walks**: On Unix, `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror, 2-second `mtime`/`ctime` recency guards, and `size`, `mtime_ns`, `ctime_ns`, `dev`, `ino` verification). On Windows, `env_fp` uses parallel reusable-buffer BLAKE3 content hashing instead of persistent stat caching (under `#![forbid(unsafe_code)]`, Windows `MetadataExt` exposes file creation time rather than NTFS `ChangeTime`, so content hashing guarantees 100% CAS soundness).

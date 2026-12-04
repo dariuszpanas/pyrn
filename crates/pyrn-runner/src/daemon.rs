@@ -162,6 +162,7 @@ struct DaemonStatusSnapshot {
     code_epoch: String,
     migrations_hash: String,
     runs_served: u64,
+    markers: Option<String>,
 }
 
 impl DaemonStatusSnapshot {
@@ -183,6 +184,7 @@ impl DaemonStatusSnapshot {
             code_epoch: rt.repo_fp.core_epoch.clone(),
             migrations_hash: rt.current_migrations_hash.clone(),
             runs_served: rt.runs_served,
+            markers: rt.cfg.markers.clone(),
         }
     }
 }
@@ -796,6 +798,9 @@ async fn handle_daemon_connection(
                     code_epoch: s.code_epoch,
                     migrations_hash: s.migrations_hash,
                     runs_served: s.runs_served,
+                    marker_selection: Some(crate::protocol::DaemonMarkerSelection {
+                        markers: s.markers,
+                    }),
                 },
             )
             .await;
@@ -868,6 +873,9 @@ async fn handle_daemon_connection(
             } = *run_overrides;
 
             let mut rt = runtime.lock().await;
+            let marker_selection = crate::protocol::DaemonMarkerSelection {
+                markers: markers.clone().or_else(|| rt.cfg.markers.clone()),
+            };
             let run_params = DaemonRunParams {
                 paths,
                 markers,
@@ -900,7 +908,10 @@ async fn handle_daemon_connection(
             };
 
             match execute_daemon_run_locked(&mut rt, run_params).await {
-                Ok((resp, post_reset_pool)) => {
+                Ok((mut resp, post_reset_pool)) => {
+                    if let DaemonResponse::RunResult { report } = &mut resp {
+                        report.daemon_marker_selection = Some(marker_selection);
+                    }
                     update_snapshot(&status_snapshot, &rt);
                     // Flush the response to the client BEFORE running the post-run empty-reset
                     // invalidation broadcast so client latency excludes post-run housekeeping

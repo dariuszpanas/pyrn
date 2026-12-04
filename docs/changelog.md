@@ -31,6 +31,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   the module preamble. Include the preamble's transitive local helper symbols in its cache
   digest, preserving statement order so moving required imports or helpers below eager use cannot
   reuse a passing result. Require decorator imports to precede their definition (#110).
+- Bind warm-daemon CAS lookup and writes to the effective marker selection, including
+  inherited startup defaults, explicit overrides, and `-m ""` clearing. Reject changed
+  response contracts and disable CAS for older daemons without selection evidence.
+  Bump the CAS environment identity to v3 to invalidate partial-family entries (#111).
 
 ## [0.4.0] - 2026-12-04
 

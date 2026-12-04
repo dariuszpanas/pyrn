@@ -1322,6 +1322,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
                         code_epoch,
                         migrations_hash,
                         runs_served,
+                        ..
                     } = resp
                     {
                         println!(
