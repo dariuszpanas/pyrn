@@ -14,7 +14,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{PyrnConfig, is_non_test_config_edit};
-use crate::graph::{ChangedFileSpec, DependencyGraph};
+use crate::graph::{
+    ChangedFileSpec, DependencyGraph, is_django_marker_candidate_path,
+    parsed_file_indicates_django, path_blob_indicates_django_marker,
+};
 use crate::parser::{ChangedSymbols, diff_python_symbols, parse_python_file};
 use crate::receipt::ConfidenceTier;
 use crate::tree::{DOMAIN_RAW_BLOB, blake3_domain_hex, normalize_rel_path};
@@ -68,6 +71,84 @@ pub struct ReplaySummary {
     pub rows: Vec<CommitReplayRow>,
 }
 
+/// Changed-file specs plus base-commit classification signals derived from the resolved git base.
+#[derive(Debug, Clone)]
+pub struct GitChangedSpecsWithBase {
+    pub specs: Vec<ChangedFileSpec>,
+    /// True when any modified or deleted file at the resolved git base indicates a Django
+    /// project (`manage.py`, config `DJANGO_SETTINGS_MODULE`, or a `.py` file with Django
+    /// imports/usage), ensuring candidate-side removals of the last Django marker or import
+    /// cannot disable Django classification or deletion recovery.
+    pub base_indicated_django: bool,
+}
+
+fn resolve_git_base_ref(repo_root: &Path, base_ref: &str) -> Result<String> {
+    if base_ref == "HEAD" {
+        return Ok("HEAD".to_owned());
+    }
+    let mb_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["merge-base", base_ref, "HEAD"])
+        .output()
+        .with_context(|| format!("failed to run git merge-base {base_ref} HEAD"))?;
+    if !mb_out.status.success() {
+        anyhow::bail!(
+            "git merge-base {base_ref} HEAD failed: {}",
+            String::from_utf8_lossy(&mb_out.stderr).trim()
+        );
+    }
+    let sha = String::from_utf8_lossy(&mb_out.stdout).trim().to_owned();
+    if sha.is_empty() {
+        anyhow::bail!("git merge-base {base_ref} HEAD returned empty output");
+    }
+    Ok(sha)
+}
+
+/// Inspect whether any of `paths` indicated Django at `base_ref` (via `merge-base` when
+/// `base_ref != "HEAD"`), using a single batched `git cat-file --batch` call.
+pub fn git_paths_indicated_django_at_base(
+    repo_root: &Path,
+    base_ref: &str,
+    paths: &[String],
+    config: &PyrnConfig,
+) -> Result<bool> {
+    let resolved_base = resolve_git_base_ref(repo_root, base_ref)?;
+    let git_prefix = git_repo_prefix(repo_root);
+    let check_paths: Vec<String> = paths
+        .iter()
+        .map(|p| normalize_rel_path(p))
+        .filter(|p| {
+            !p.is_empty()
+                && (is_django_marker_candidate_path(p)
+                    || (p.ends_with(".py") && !config.is_ignored(p)))
+        })
+        .collect();
+    if check_paths.is_empty() {
+        return Ok(false);
+    }
+    let batch_specs: Vec<String> = check_paths
+        .iter()
+        .map(|p| format!("{resolved_base}:{git_prefix}{p}"))
+        .collect();
+    let blobs = git_cat_file_batch(repo_root, &batch_specs);
+    for (path, blob_opt) in check_paths.iter().zip(blobs) {
+        let Some(bytes) = blob_opt else {
+            continue;
+        };
+        if path_blob_indicates_django_marker(path, &bytes) {
+            return Ok(true);
+        }
+        if path.ends_with(".py") && !config.is_ignored(path) {
+            let parsed = parse_python_file(path, &bytes, "", config);
+            if parsed_file_indicates_django(&parsed) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Compute symbol-level `ChangedFileSpec`s for working-tree changes relative to `base_ref`
 /// (e.g. `HEAD`, `main`, `origin/main`) in a strictly read-only manner.
 ///
@@ -79,27 +160,16 @@ pub fn git_changed_specs_against_base(
     base_ref: &str,
     config: &PyrnConfig,
 ) -> Result<Vec<ChangedFileSpec>> {
-    let resolved_base = if base_ref == "HEAD" {
-        "HEAD".to_owned()
-    } else {
-        let mb_out = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["merge-base", base_ref, "HEAD"])
-            .output()
-            .with_context(|| format!("failed to run git merge-base {base_ref} HEAD"))?;
-        if !mb_out.status.success() {
-            anyhow::bail!(
-                "git merge-base {base_ref} HEAD failed: {}",
-                String::from_utf8_lossy(&mb_out.stderr).trim()
-            );
-        }
-        let sha = String::from_utf8_lossy(&mb_out.stdout).trim().to_owned();
-        if sha.is_empty() {
-            anyhow::bail!("git merge-base {base_ref} HEAD returned empty output");
-        }
-        sha
-    };
+    git_changed_specs_with_base_signals(repo_root, base_ref, config).map(|r| r.specs)
+}
+
+/// Compute symbol-level `ChangedFileSpec`s together with base-commit Django classification signals.
+pub fn git_changed_specs_with_base_signals(
+    repo_root: &Path,
+    base_ref: &str,
+    config: &PyrnConfig,
+) -> Result<GitChangedSpecsWithBase> {
+    let resolved_base = resolve_git_base_ref(repo_root, base_ref)?;
 
     let git_prefix = git_repo_prefix(repo_root);
 
@@ -245,50 +315,101 @@ pub fn git_changed_specs_against_base(
         }
     }
 
+    // Also inspect deleted or modified Django markers/modules at `resolved_base` in the same
+    // batched `git cat-file --batch` call so removing the last Django marker or import in the
+    // candidate tree cannot disable Django edges or deletion recovery.
+    let extra_django_check_paths: Vec<String> = deleted_only
+        .iter()
+        .chain(direct_all.iter().filter(|p| !added_paths.contains(*p)))
+        .filter(|p| {
+            is_django_marker_candidate_path(p) || (p.ends_with(".py") && !config.is_ignored(p))
+        })
+        .cloned()
+        .collect();
+
     // Batch-fetch all base blobs in a single `git cat-file --batch` subprocess, then
     // read working-tree files and compute symbol-level AST diffs in parallel via Rayon.
+    let diff_count = diff_candidates.len();
     let batch_specs: Vec<String> = diff_candidates
         .iter()
+        .chain(extra_django_check_paths.iter())
         .map(|p| format!("{resolved_base}:{git_prefix}{p}"))
         .collect();
-    let base_blobs = git_cat_file_batch(repo_root, &batch_specs);
+    let mut all_base_blobs = git_cat_file_batch(repo_root, &batch_specs);
+    let extra_base_blobs = all_base_blobs.split_off(diff_count);
+    let base_blobs = all_base_blobs;
 
-    let diffed_specs: Vec<ChangedFileSpec> = diff_candidates
+    let diff_results: Vec<(ChangedFileSpec, bool)> = diff_candidates
         .into_par_iter()
         .zip(base_blobs.into_par_iter())
         .map(|(path, before_opt)| {
+            let mut base_django = before_opt
+                .as_ref()
+                .is_some_and(|before| path_blob_indicates_django_marker(&path, before));
             if let (Some(before), Ok(after)) = (before_opt, std::fs::read(repo_root.join(&path))) {
                 if path.ends_with(".py") {
                     if before == after {
-                        return ChangedFileSpec::with_symbols(path, ChangedSymbols::None);
+                        return (
+                            ChangedFileSpec::with_symbols(path, ChangedSymbols::None),
+                            base_django,
+                        );
                     }
                     let raw_b = blake3_domain_hex(DOMAIN_RAW_BLOB, &before);
                     let raw_a = blake3_domain_hex(DOMAIN_RAW_BLOB, &after);
                     let pb = parse_python_file(&path, &before, &raw_b, config);
+                    if !config.is_ignored(&path) && parsed_file_indicates_django(&pb) {
+                        base_django = true;
+                    }
                     let pa = parse_python_file(&path, &after, &raw_a, config);
                     let syms = diff_python_symbols(&pb, &pa);
-                    return ChangedFileSpec::with_symbols(path, syms);
+                    return (ChangedFileSpec::with_symbols(path, syms), base_django);
                 }
                 if (path == "pyproject.toml" || path == "setup.cfg")
                     && is_non_test_config_edit(&path, &before, &after, config)
                 {
-                    return ChangedFileSpec::with_symbols(path, ChangedSymbols::NonGlobalAssetOnly);
+                    return (
+                        ChangedFileSpec::with_symbols(path, ChangedSymbols::NonGlobalAssetOnly),
+                        base_django,
+                    );
                 }
             }
-            ChangedFileSpec::all(path)
+            (ChangedFileSpec::all(path), base_django)
         })
         .collect();
 
-    let mut specs = Vec::with_capacity(deleted_only.len() + diffed_specs.len() + direct_all.len());
+    let mut base_indicated_django = diff_results.iter().any(|(_, is_dj)| *is_dj);
+    if !base_indicated_django {
+        for (path, blob_opt) in extra_django_check_paths.iter().zip(extra_base_blobs) {
+            let Some(bytes) = blob_opt else {
+                continue;
+            };
+            if path_blob_indicates_django_marker(path, &bytes) {
+                base_indicated_django = true;
+                break;
+            }
+            if path.ends_with(".py") && !config.is_ignored(path) {
+                let parsed = parse_python_file(path, &bytes, "", config);
+                if parsed_file_indicates_django(&parsed) {
+                    base_indicated_django = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut specs = Vec::with_capacity(deleted_only.len() + diff_results.len() + direct_all.len());
     for path in deleted_only {
         specs.push(ChangedFileSpec::deleted(path));
     }
-    specs.extend(diffed_specs);
+    specs.extend(diff_results.into_iter().map(|(spec, _)| spec));
     for path in direct_all {
         specs.push(ChangedFileSpec::all(path));
     }
     specs.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(specs)
+    Ok(GitChangedSpecsWithBase {
+        specs,
+        base_indicated_django,
+    })
 }
 
 /// Replay the latest `limit` non-merge commits in `repo_root` against `graph` (read-only!),
