@@ -1320,3 +1320,223 @@ fn pr89_scan_repo_fingerprint_stream_hashes_files_over_16_mib() {
         "same-size mtime-preserved edit past 16 MiB in test .py must be detected"
     );
 }
+
+#[tokio::test]
+async fn pr89_imported_and_pytest_plugins_fixture_scopes_guard_cold_sharding() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    // 1. Exact repro: `from shared_fixtures import lease` (module), `cls_lease` (class), and
+    //    `fast_helper` (function) in `conftest.py`, including 64-test E2E cold & warm runs!
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/shared_fixtures.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module')\n",
+                "def lease():\n",
+                "    state = {'calls': 0}\n",
+                "    yield state\n",
+                "    assert state['calls'] == 64, f\"expected 64 calls, got {state['calls']}\"\n\n",
+                "@pytest.fixture(scope='class')\n",
+                "def cls_lease():\n",
+                "    return {'ok': True}\n\n",
+                "@pytest.fixture\n",
+                "def fast_helper():\n",
+                "    return 42\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            "from shared_fixtures import lease, cls_lease, fast_helper\n",
+        )
+        .unwrap();
+
+        let lease_tests: String = (0..64)
+            .map(|i| format!("def test_lease_{i:02}(lease):\n    lease['calls'] += 1\n"))
+            .collect();
+        let cls_tests: String = (0..64)
+            .map(|i| format!("def test_cls_{i:02}(cls_lease):\n    assert cls_lease['ok']\n"))
+            .collect();
+        let fast_tests: String = (0..64)
+            .map(|i| {
+                format!(
+                    "def test_fast_{i:02}(fast_helper, tmp_path):\n    assert fast_helper == 42 and tmp_path.exists()\n"
+                )
+            })
+            .collect();
+
+        fs::write(root.join("tests/test_lease.py"), lease_tests).unwrap();
+        fs::write(root.join("tests/test_cls_lease.py"), cls_tests).unwrap();
+        fs::write(root.join("tests/test_fast_imported.py"), fast_tests).unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        let f_lease = find("tests/test_lease.py");
+        assert!(
+            f_lease.has_module_fixture,
+            "imported module-scoped `lease` must set has_module_fixture"
+        );
+        assert_eq!(
+            recommend_worker_count(
+                std::slice::from_ref(&f_lease),
+                &TimingHistory::default(),
+                16
+            ),
+            1
+        );
+        let (_q, u_lease, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_lease),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            u_lease, 1,
+            "64-test imported module fixture must stay 1 shard"
+        );
+
+        let f_cls = find("tests/test_cls_lease.py");
+        assert!(
+            has_stateful_class(&f_cls.abs_path),
+            "imported class-scoped `cls_lease` must set has_stateful_class"
+        );
+        let (_q, u_cls, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_cls),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(u_cls, 1, "64-test imported class fixture must stay 1 shard");
+
+        let f_fast = find("tests/test_fast_imported.py");
+        assert!(
+            !f_fast.has_module_fixture && !has_stateful_class(&f_fast.abs_path),
+            "imported function-scoped `fast_helper` + builtin `tmp_path` must stay shardable"
+        );
+        let (_q, u_fast, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_fast),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            u_fast >= 8,
+            "64-test file using imported function-scoped fixture must still shard cold, got {u_fast}"
+        );
+
+        // End-to-end single-file cold & warm run of `tests/test_lease.py` with 4 workers.
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py,
+            targets: vec!["tests/test_lease.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg).await.expect("lease cold");
+        assert_eq!(r_cold.exit_code, 0, "cold run failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 64);
+        let r_warm = execute_cold_run(&run_cfg).await.expect("lease warm");
+        assert_eq!(r_warm.exit_code, 0, "warm run failed: {r_warm:?}");
+        assert_eq!(r_warm.passed, 64);
+    }
+
+    // 2. `pytest_plugins` in-repo plugin + direct import in test file + unresolvable external
+    //    plugin/import fail-closed while preserving builtin/parametrize sharding.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/plug")).unwrap();
+        fs::create_dir_all(root.join("tests/ext")).unwrap();
+        fs::write(root.join("tests/plug/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("tests/plug/my_plugin.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module')\n",
+                "def plug_lease():\n",
+                "    return 1\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug/conftest.py"),
+            "pytest_plugins = ['tests.plug.my_plugin']\n",
+        )
+        .unwrap();
+        let plug_tests: String = (0..40)
+            .map(|i| format!("def test_p_{i:02}(plug_lease):\n    assert plug_lease == 1\n"))
+            .collect();
+        fs::write(root.join("tests/plug/test_uses_plug.py"), plug_tests).unwrap();
+
+        // Unresolvable external plugin + unresolvable import in `tests/ext/conftest.py`.
+        fs::write(
+            root.join("tests/ext/conftest.py"),
+            concat!(
+                "from external_opaque_pkg import ext_lease\n",
+                "pytest_plugins = ['external_opaque_plugin']\n",
+            ),
+        )
+        .unwrap();
+        let ext_mystery: String = (0..40)
+            .map(|i| format!("def test_e_{i:02}(ext_lease):\n    assert ext_lease\n"))
+            .collect();
+        let ext_plugin_mystery: String = (0..40)
+            .map(|i| format!("def test_m_{i:02}(unknown_plug_fx):\n    assert unknown_plug_fx\n"))
+            .collect();
+        let ext_builtins = concat!(
+            "import pytest\n\n",
+            "@pytest.fixture\n",
+            "def local_fn_fx():\n",
+            "    return 1\n\n",
+            "@pytest.mark.parametrize('idx', list(range(64)))\n",
+            "def test_builtin_only(idx, tmp_path, monkeypatch, capsys, local_fn_fx):\n",
+            "    assert idx >= 0 and tmp_path and monkeypatch and capsys and local_fn_fx\n",
+        );
+        fs::write(root.join("tests/ext/test_ext_lease.py"), ext_mystery).unwrap();
+        fs::write(
+            root.join("tests/ext/test_plug_mystery.py"),
+            ext_plugin_mystery,
+        )
+        .unwrap();
+        fs::write(root.join("tests/ext/test_builtin_only.py"), ext_builtins).unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        assert!(find("tests/plug/test_uses_plug.py").has_module_fixture);
+        assert!(find("tests/ext/test_ext_lease.py").has_module_fixture);
+        assert!(find("tests/ext/test_plug_mystery.py").has_module_fixture);
+        assert!(
+            !find("tests/ext/test_builtin_only.py").has_module_fixture,
+            "builtin pytest fixtures + parametrize args + local function fixture must stay shardable"
+        );
+        let f_builtin = find("tests/ext/test_builtin_only.py");
+        let (_q, u_builtin, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f_builtin),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            u_builtin >= 8,
+            "builtin-only 64-case parametrize file must still shard cold, got {u_builtin}"
+        );
+    }
+}
