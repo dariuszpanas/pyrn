@@ -131,7 +131,7 @@ See the [GitHub Actions guide](https://dariuszpanas.github.io/pyrn/github-action
 
 ## Configuration (`.pyrn.toml` / `pyproject.toml`)
 
-`pyrn` automatically reads `[tool.pytest.ini_options]` and `[tool.pyrn]` from `pyproject.toml`, with optional overrides in `.pyrn.toml` (see the [Configuration reference](https://dariuszpanas.github.io/pyrn/configuration.html)):
+`pyrn` automatically detects `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` (`[tool.pytest]` / `[tool.pytest.ini_options]`, `[tool.pyrn]`, and Hatch/Setuptools/Poetry source roots), `tox.ini`, and `setup.cfg`, with optional overrides in `.pyrn.toml` (see the [Configuration reference](https://dariuszpanas.github.io/pyrn/configuration.html)):
 
 ```toml
 testpaths = ["tests"]
@@ -160,6 +160,7 @@ Downstream Rust tools can depend on `pyrn-core` with `default-features = false` 
 | `0` | All selected tests passed (or passed on rerun as `flaky`), or informational command succeeded |
 | `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), or stopped daemon status |
 | `2` | Invalid CLI usage, configuration error, or operational/runtime error |
+| `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits with `--fail-on-empty` (or `--no-tests-exit-code 5`) |
 
 ## Project Status
 

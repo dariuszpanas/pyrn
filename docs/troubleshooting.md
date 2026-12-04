@@ -10,6 +10,7 @@ resolution, cache/daemon scoping, or fail-closed TIA fallbacks.
 | `0` | All selected tests passed (or passed on rerun as `flaky`), or informational command succeeded | Continue the workflow; inspect `tests_flaky` if reruns are enabled |
 | `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), or stopped daemon status | Inspect failure summaries, `CrashCapsule`, or start the daemon |
 | `2` | Invalid CLI usage, configuration error, or operational/runtime error | Fix flags, Python interpreter path, Git ref, or cache permissions |
+| `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits with `--fail-on-empty` (or `--no-tests-exit-code 5`) | Check `testpaths`, `-m`/`-k` selectors, or target paths |
 
 When using `--json`, inspect stderr separately on exit `2`—CLI argument errors and operational
 errors write diagnostics to stderr.
@@ -48,6 +49,28 @@ If you still see path-length failures on Windows:
   short directory such as `C:\pyrn-cache`.
 - Enable Windows Long Paths (`LongPathsEnabled=1`) if the repository checkout itself sits deep in
   the directory tree.
+
+## Windows Store Python (`WindowsApps`), `uv venv`, and `--cache` warnings
+
+`pyrn --cache` fingerprints the resolved Python interpreter, stdlib, and `site-packages` via a
+zero-subprocess filesystem walk for standard interpreters. On Windows Store `WindowsApps`
+`AppExecAlias` stubs or `uv venv` environments whose `pyvenv.cfg` `home` directory lacks a static
+stdlib tree, `pyrn` automatically falls back to a cached isolated UTF-8 interpreter probe
+(`-I -S -X utf8`, stored under `PYRN_ENV_FP_CACHE_DIR`) to resolve the real `base_prefix` and
+stdlib.
+
+If `pyrn run --cache` prints a `stderr` warning that `--cache` was disabled (fail-closed) because
+the runtime environment could not be fingerprinted:
+
+1. Check whether `PYTHONHOME` is set in your shell (unset it unless strictly required).
+2. Check for unallowlisted executable `.pth` files in `site-packages` (lines starting with
+   `import ...` outside standard editable-install hooks).
+3. Run `pyrn doctor --repo .` to inspect the resolved interpreter path and environment probe, or
+   point `--python` / `PYRN_PYTHON` at a standard `.venv` interpreter.
+
+If a worker fails during startup (for example, a syntax error in `conftest.py` or a missing
+`pytest` plugin), `pyrn` polls child process exit status during the handshake and fails fast with
+the captured Python `stderr` instead of waiting for the 60-second startup timeout.
 
 ## Warm daemon invalidation and stale state
 

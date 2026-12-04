@@ -43,8 +43,9 @@ verification gates (`--role verify`) across both storage layout and database key
 ## Authoritative `base_tree` policy in `pyrn-core`
 
 When embedding `pyrn-core` via `plan_python_tests(Some(base_tree), candidate_tree, ...)`, project
-configuration (`.pyrn.toml` and `pyproject.toml`) is loaded strictly from `base_tree` whenever
-`base_tree` is non-empty (falling back to `candidate_tree` only on an empty-repo seed).
+configuration (active pytest config files such as `pytest.toml`, `pytest.ini`, `pyproject.toml`,
+`tox.ini`, `setup.cfg`, plus `.pyrn.toml` and `pyrn.toml`) is loaded strictly from `base_tree`
+whenever `base_tree` is non-empty (falling back to `candidate_tree` only on an empty-repo seed).
 
 This prevents an untrusted candidate branch or pull request from editing `.pyrn.toml` to disable
 `symbol_level_tia`, switch `unknown_path_policy` from `full` to `mapped_only`, or remove
@@ -54,12 +55,15 @@ This prevents an untrusted candidate branch or pull request from editing `.pyrn.
 
 Before spawning each Python worker, `WorkerSandbox` constructs a clean runtime boundary:
 
-- Strips ambient pytest, xdist, and coverage environment variables (`PYTEST_CURRENT_TEST`,
-  `PYTEST_XDIST_*`, `PYTEST_ADDOPTS`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_*`).
+- Strips ambient pytest, xdist, bytecode, color, and coverage environment variables
+  (`PYTEST_CURRENT_TEST`, `PYTEST_XDIST_*`, `PYTEST_ADDOPTS`, `PYTHONDONTWRITEBYTECODE`,
+  `FORCE_COLOR`, `CLICOLOR_FORCE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_*`).
 - Assigns a dedicated RAII-cleaned ephemeral temp directory (`TMPDIR`, `TEMP`, `TMP`) that is
-  removed when the worker exits.
-- Assigns a deterministic disjoint block of 100 loopback ports (`PYRN_PORT_START`..`PYRN_PORT_END`
-  and `DJANGO_LIVE_TEST_SERVER_ADDRESS`) to prevent cross-worker socket collisions.
+  removed when the worker exits, plus an isolated persistent external `PYTHONPYCACHEPREFIX`
+  outside the repository tree.
+- Assigns a process-seeded, loopback-probed disjoint block of 100 loopback ports
+  (`PYRN_PORT_START`..`PYRN_PORT_END` and `DJANGO_LIVE_TEST_SERVER_ADDRESS`) to prevent
+  cross-worker and cross-invocation socket collisions.
 
 ## Bounded machine outputs and fail-closed defaults
 

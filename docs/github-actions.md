@@ -135,7 +135,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `none`, `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
 | `cov-fail-under` | `""` | Minimum coverage percentage required to pass (`--cov-fail-under`; exits `1` when below threshold; implies `--cov-sysmon`). |
 | `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` with coverage capture (`--allow-partial-cov`). |
-| `no-cov` | `"false"` | Disable coverage capture even when configured in `pyproject.toml` / `pytest.ini` (`--no-cov`). |
+| `no-cov` | `"false"` | Disable coverage capture even when configured in `pyproject.toml` / `pytest.toml` / `pytest.ini` or enabled via `--cov-*` flags (`--no-cov`). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |
 | `base` | `""` | Git base ref for TIA symbol diffing (e.g., `origin/main`). |
 | `changed` | `""` | Comma- or newline-separated explicit changed repository-relative paths. |

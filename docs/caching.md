@@ -9,7 +9,7 @@
 | Component | Domain / Format | What invalidates it |
 | --- | --- | --- |
 | 1. Key domain | `pyrn.test-key.v1\0` | Cache key schema version bump. |
-| 2. Environment fingerprint | `pyrn.env-fp.v1` (64-hex BLAKE3 of `platform_tag`, `python_version`, `django_settings_module`, and raw hashes of `uv.lock`, `pyproject.toml`, `.python-version`, `pytest.ini`, `.pyrn.toml`, `pyrn.toml`, `tests/conftest.py`) | OS/arch change, Python version change, `DJANGO_SETTINGS_MODULE` change, lockfile/config/root conftest change. |
+| 2. Environment fingerprint | `pyrn.env-fp.v1` (64-hex BLAKE3 of `platform_tag`, `python_version`, `django_settings_module`, and raw hashes of `uv.lock`, `pyproject.toml`, `.python-version`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, `.pyrn.toml`, `pyrn.toml`, `tests/conftest.py`) | OS/arch change, Python version change, `DJANGO_SETTINGS_MODULE` change, lockfile/config/root conftest change. |
 | 3. Confidence tier | `strict_impacted` \| `transitive_impacted` \| `full_verified` | Switching `--tier`. |
 | 4. Test base nodeid | Repo-relative POSIX nodeid (without `[param]` suffix) | Renaming/moving test file, class, or function. |
 | 5. Test AST hash | `pyrn.symbol.ast.v1` of the test `def`/`async def` | Editing the test body, signature, or decorators. |
@@ -33,11 +33,15 @@ The closure automatically upgrades to **raw file hashing** (`raw_hash`, mode `ra
 
 ### Repository data and root-level files in cache closures
 
-Non-Python repository files read by tests or imported modules—including root-level files such as `VERSION`, `config.ini`, `schema.sql`, `README.md`, templates, and fixture files—enter component 6 (`pyrn.closure.v1`) via their raw BLAKE3 blob digests (`pyrn.blob.raw.v1`) whenever they are linked either statically (`RepoAssetLiteral` / `RepoAssetDirPrefix`) or dynamically through PEP 578 `sys.addaudithook` (`DynamicTraceAsset` in `read_assets` / `listed_dirs`). Editing any such file immediately invalidates the cache key of every test that reads it. When a test dynamically reads a repository-relative or external file that is not present in the indexed raw-hash table, `pyrn` fails closed rather than serving a stale passing cache entry.
+Non-Python repository files read by tests or imported modules—including root-level files such as `VERSION`, `config.ini`, `schema.sql`, `README.md`, templates, non-ignored `.tmp` fixtures, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., fingerprinted via 64 KiB streaming BLAKE3 without holding raw bytes in RAM)—enter component 6 (`pyrn.closure.v1`) via their raw BLAKE3 blob digests (`pyrn.blob.raw.v1`) whenever they are linked either statically (`RepoAssetLiteral` / `RepoAssetDirPrefix`) or dynamically through PEP 578 `sys.addaudithook` (`DynamicTraceAsset` in `read_assets` / `listed_dirs`). Editing any such file immediately invalidates the cache key of every test that reads it. When a test reads an unindexed repository asset (`unindexed_closure_dep:<path>`) or a non-benign external file outside the repository (`dynamic:external_file_read`), `pyrn` taints the test and fails closed rather than serving a stale passing cache entry.
 
 ### Runtime environment, marker, and keyword isolation (`cas_env_fp`)
 
-When `pyrn run --cache` runs, `pyrn-runner` computes a zero-subprocess portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets, `PYTHONPATH`, active pytest config files and `pythonpath`, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v2`). Virtualenvs, plugin sets, explicit pytest configs, and filtered runs therefore never collide in the cache table, and unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.
+When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v1` covering the resolved interpreter binary, stdlib, `site-packages`, `[pytest11]` entry points, user-site, `.pth`/editable targets, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active pytest config files, and extra pytest arguments) and folds it with `env_fingerprint`, `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v2`):
+
+- **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection. When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
+- **Stat-cached parallel directory walks**: `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror and 2-second `mtime`/`ctime` recency guards) gated on kernel `dev`/`ino`/`ctime` identity on Unix, and parallel reusable-buffer content hashing on Windows under `#![forbid(unsafe_code)]`.
+- **Fail-closed diagnostics**: Unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.
 
 ### Monotonic cross-tier dual-seeding
 
@@ -73,7 +77,7 @@ CREATE TABLE IF NOT EXISTS test_cache (
 );
 ```
 
-Additional indexes (`idx_test_cache_nodeid` on `(role, project_fp, nodeid)` and `idx_test_cache_created` on `(created_at_epoch_s)`) keep lookups and age-based pruning fast. Inside each SQLite row, `project_fp` is the 64-hex `pyrn.project-fp.v1` digest of `(source_roots, pyproject.toml raw hash)`—also free of absolute paths.
+Additional indexes (`idx_test_cache_nodeid` on `(role, project_fp, nodeid)` and `idx_test_cache_created` on `(created_at_epoch_s)`) keep lookups and age-based pruning fast. Inside each SQLite row, `project_fp` is the 64-hex `pyrn.project-fp.v1` digest of `(source_roots, raw hashes of pyproject.toml / pytest.toml / .pytest.toml / pytest.ini / .pytest.ini / tox.ini / setup.cfg)`—also free of absolute paths.
 
 ## `SlotRole` isolation (`agent` vs `verify`)
 
@@ -101,7 +105,8 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 - **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.check_output`, `subprocess.check_call`, `ray.init`, `init_local_ray`.
 - **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`.
 - **Parse fallback (`parse_fallback`)**: AST parsing failed for the test file.
-- **Dynamic audit hooks**: `dynamic:subprocess.Popen`, `dynamic:socket.connect` captured by PEP 578 `sys.addaudithook`.
+- **Dynamic audit hooks**: `dynamic:subprocess.Popen`, `dynamic:socket.connect`, and `dynamic:external_file_read` (reading a non-benign file outside the repository) captured by PEP 578 `sys.addaudithook`.
+- **Unindexed closure dependencies (`unindexed_closure_dep:<path>`)**: a test's closure references a repository path absent from the indexed raw-hash table.
 
 ## Sound seeding rules
 
@@ -126,7 +131,7 @@ A test file can bypass worker execution completely—allowing a **0-worker, sub-
 1. `--cache` is enabled.
 2. The file has at least one static AST test node and **100%** of its static AST test nodes hit CAS.
 3. Static source inspection (`file_may_have_non_static_tests`) confirms the file contains no `pytest_generate_tests`, `pytest_pycollect_makeitem`, `def load_tests`, `TestSuite`, and no `class Test*(...)` inheriting from anything outside known pure base classes (`object`, `TestCase`, `SimpleTestCase`, `TransactionTestCase`, `LiveServerTestCase`, `unittest.TestCase`, `django.test.TestCase`, `django.test.SimpleTestCase`, `django.test.TransactionTestCase`).
-4. Every dynamically observed base nodeid previously recorded for that file in `dynamic_traces.json` is present in the CAS hit set.
+4. Every dynamically observed base nodeid previously recorded for that file in `dynamic_traces.json` is present in the CAS hit set, and `--doctest-modules` is not active for doctest-bearing files.
 
 If a file contains inherited mixins or dynamic test generators, `pyrn` still collects the file, skips only verified static hits via the negative skip-list, and executes all inherited or generated tests.
 

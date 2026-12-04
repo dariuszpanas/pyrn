@@ -4,11 +4,13 @@
 
 ## Resolution algorithm
 
-When `-w auto` is active (the default), `resolve_worker_budget` starts from **physical CPU cores** (`num_cpus::get_physical()`, ignoring logical SMT sibling threads) and takes the minimum across every active constraint, floored at `1`:
+When `-w auto` is active (the default), `resolve_worker_budget_for_workload` starts from **physical CPU cores** (`num_cpus::get_physical()`, avoiding SMT hyperthreading contention for CPU-balanced suites) — or **SMT logical headroom** (`min(logical_cpus, physical_cpus * 2)`, `limiting_factor = "logical_cpus_io"`) when `PYRN_ALLOW_SMT=1` (or `true`/`yes`/`on`) is set or discovery detects an I/O-heavy suite (`>= max(16, physical_cpus * 3)` files, `>= 75%` blocking-I/O files, and estimated cold work `>= physical_cpus * 1,000 ms`) — and takes the minimum across every active constraint, floored at `1`:
 
 ```text
+baseline = min(logical_cpus, physical_cpus * 2) if IoHeavy && logical_cpus > physical_cpus else physical_cpus
+
 auto_workers = max(1, min(
-    physical_cpus,
+    baseline,
     available_parallelism,
     cgroup_cpu_quota,          # Linux cgroups v2 cpu.max or v1 cfs_quota_us/cfs_period_us
     cpuset,                    # Linux cgroups v2/v1 cpuset CPU list
@@ -18,10 +20,13 @@ auto_workers = max(1, min(
 ))
 ```
 
-Finally, for cold runs with a known number of scheduled work units (`scheduled_units > 0`), `pyrn` caps the final count so idle Python interpreters are never spawned:
+For cold runs under `-w auto`, two additional caps avoid over-spawning cold Python interpreters on small suites:
+
+1. **Workload-aware cold right-sizing (`small_suite_budget`)**: `recommend_worker_count` right-sizes CPU-balanced cold runs proportionally to estimated work (using historical timings when available or static test/file/lane heuristics on cold runs) so tiny fast suites do not pay 16–32 cold interpreter spawns while skewed, DB-heavy, or I/O-heavy suites saturate the pool.
+2. **Scheduled work unit cap (`scheduled_units`)**: when `0 < scheduled_units < selected`, `pyrn` caps the final count at `scheduled_units` so idle workers are never spawned:
 
 ```text
-selected_workers = min(auto_workers, scheduled_units)   # if 0 < scheduled_units < auto_workers
+selected_workers = min(auto_workers, small_suite_budget, scheduled_units)
 ```
 
 When an explicit integer `-w N` (`N >= 1`) is supplied on the CLI, `explicit_cli` bypasses all auto-sizing caps above (still capping at `scheduled_units` in cold runs when `0 < scheduled_units < N`).
@@ -30,13 +35,15 @@ When an explicit integer `-w N` (`N >= 1`) is supplied on the CLI, `explicit_cli
 
 | Constraint (`limiting_factor`) | Platform | Probe source | Parsing and clamping rule |
 | --- | --- | --- | --- |
-| `physical_cpus` | All | `num_cpus::get_physical()` | Baseline anti-SMT cap (`>= 1`). Logical cores (`num_cpus::get()`) are reported for diagnostics only. |
+| `physical_cpus` | All | `num_cpus::get_physical()` | Baseline anti-SMT cap (`>= 1`) for CPU-balanced suites. Logical cores (`num_cpus::get()`) are reported for diagnostics. |
+| `logical_cpus_io` | All | `num_cpus::get()` + `PYRN_ALLOW_SMT` / I/O workload detection | Opt-in (`PYRN_ALLOW_SMT=1`) or auto-detected I/O-heavy suite baseline (`min(logical_cpus, 2 * physical_cpus)`), still strictly bounded by `available_parallelism`, cgroups, cpuset, memory, env, and config caps. |
 | `available_parallelism` | All | `std::thread::available_parallelism()` | OS scheduler/affinity limit (falls back to `logical_cpus`, `>= 1`). |
 | `cgroup_cpu_quota` | Linux | **v2**: walks upward from `/sys/fs/cgroup/<rel>` (via `/proc/self/cgroup` `0::<rel>`) to `/sys/fs/cgroup`, reading `cpu.max`.<br>**v1 fallback**: `/sys/fs/cgroup/cpu/cpu.cfs_quota_us` and `cpu.cfs_period_us`. | v2: `"<quota> <period>"` -> `max(1, quota / period)` (integer floor); `"max"` or `0` = unlimited. Tightest ancestor wins.<br>v1: `quota <= 0` or `period <= 0` = unlimited; else `max(1, quota / period)`. |
 | `cpuset` | Linux | **v2**: walks upward reading `cpuset.cpus.effective`, then `cpuset.cpus`.<br>**v1 fallback**: `/sys/fs/cgroup/cpuset/cpuset.cpus`. | Parses comma-separated CPU IDs and inclusive ranges (e.g., `"0-3,8,10-11"` -> `7`), deduplicated via `BTreeSet`. Rejects reversed ranges (`end < start`) or spans `> 16,384`. Tightest ancestor wins. |
 | `cgroup_memory_oom_guard` | Linux | **v2**: walks upward reading `memory.max`.<br>**v1 fallback**: `/sys/fs/cgroup/memory/memory.limit_in_bytes`. | Ignores `"max"`, `0`, and unlimited kernel sentinels `> 1 TiB` (`1,099,511,627,776` bytes, e.g., `9223372036854771712`). Converts bytes to MiB (`>= 1`), then computes `max(1, floor((mem_mb * 0.75) / worker_mem_mb))`. |
 | `env_PYRN_MAX_WORKERS` | All | `PYRN_MAX_WORKERS` | Positive integer `>= 1` (`0` or non-numeric ignored). |
 | `config_max_workers` | All | `.pyrn.toml` / `pyrn.toml` / `[tool.pyrn]` `max_workers` | Positive integer `>= 1` (`0` ignored). |
+| `small_suite_budget` | All | `recommend_worker_count` workload estimate | Right-sizes `-w auto` cold pools on small fast CPU-balanced suites to avoid paying unnecessary Python interpreter spawn overhead. |
 | `scheduled_units` | All | Number of work units in `AffinityWorkQueue` | Applied after either auto-sizing or explicit `-w N` when `0 < scheduled_units < selected`. |
 
 !!! note "Linux-only cgroup probing"
@@ -46,8 +53,8 @@ When an explicit integer `-w N` (`N >= 1`) is supplied on the CLI, `explicit_cli
 
 ### Worker count precedence
 
-1. **CLI `-w <N>` / `--workers <N>`**: sets `limiting_factor = "explicit_cli"` and overrides `physical_cpus`, cgroups, `PYRN_MAX_WORKERS`, and `config_max_workers`. Still capped by `scheduled_units` during cold runs.
-2. **Auto-sizing (`-w auto`, default)**: evaluates constraints in deterministic order (`physical_cpus` -> `available_parallelism` -> `cgroup_cpu_quota` -> `cpuset` -> `cgroup_memory_oom_guard` -> `env_PYRN_MAX_WORKERS` -> `config_max_workers`), tightening strictly on `<` (ties keep the earlier constraint as `limiting_factor`), then applies `scheduled_units`.
+1. **CLI `-w <N>` / `--workers <N>`**: sets `limiting_factor = "explicit_cli"` and overrides `physical_cpus`, `logical_cpus_io`, cgroups, `PYRN_MAX_WORKERS`, `config_max_workers`, and `small_suite_budget`. Still capped by `scheduled_units` during cold runs.
+2. **Auto-sizing (`-w auto`, default)**: evaluates constraints in deterministic order (`physical_cpus` or `logical_cpus_io` -> `available_parallelism` -> `cgroup_cpu_quota` -> `cpuset` -> `cgroup_memory_oom_guard` -> `env_PYRN_MAX_WORKERS` -> `config_max_workers`), tightening strictly on `<` (ties keep the earlier constraint as `limiting_factor`), then applies `small_suite_budget` (cold CPU-balanced runs) and `scheduled_units`.
 
 ### Per-worker memory estimate (`worker_mem_mb`) precedence
 

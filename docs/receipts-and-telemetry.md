@@ -228,12 +228,16 @@ All `--json` subcommands emit a versioned envelope with `"schema_version": "pyrn
 
 | Command | `"command"` value | Key top-level fields |
 | --- | --- | --- |
-| `pyrn run --json` | `"run"` | `ok`, `exit_code`, `receipt`, `receipt_bytes`, `cache_seeded`, `resource_budget`, `metrics_kv`, `impact` |
+| `pyrn run --json` | `"run"` | `ok`, `exit_code`, `empty_selection`, `receipt`, `receipt_bytes`, `cache_seeded`, `resource_budget`, `metrics_kv`, `impact` (plus optional `collect_only`/`collected_nodeids` and `coverage_reports`/`coverage_threshold_error`/`coverage_term_report`) |
 | `pyrn plan --json` | `"plan"` | `ok`, `env_fingerprint`, `project_fingerprint`, `parse_and_hash_ms`, `graph_build_ms`, `impact`, `selected_files`, `selected_nodeids_count`, `cache_keys_count`, `metrics_kv`, `receipt`, `receipt_bytes` |
 | `pyrn daemon status --json` | `"daemon.status"` | `running`, `daemon` (when running) or `detail` (when stopped) |
 | `pyrn daemon stop --json` | `"daemon.stop"` | `ok`, `response` |
 | `pyrn cache status --json` | `"cache.status"` | `ok`, `cas_db_path`, `db_size_bytes`, `role`, `stats` |
 | `pyrn cache prune --json` | `"cache.prune"` | `ok`, `cas_db_path`, `max_age_days`, `role_filter`, `removed`, `remaining_stats` |
+| `pyrn config show --json` | `"config.show"` | `ok`, `project_root`, `sources`, `config` |
+| `pyrn config init --json` | `"config.init"` | `ok`, `path`, `overwritten` |
+| `pyrn self status --json` | `"self.status"` | `ok`, `status` |
+| `pyrn self update --json` | `"self.update"` | `ok`, `dry_run`, `requested_version`, `install_owner`, `message` |
 | `pyrn doctor --json` | `"doctor"` | `ok`, `doctor` (`DoctorReport`), `slowest_historical_files_ms` |
 | `pyrn replay-git --json` | *(direct `ReplaySummary`)* | `commits_analyzed`, `tier`, `symbol_level_tia`, `cochange_recall_pct`, `median_speedup`, `mean_reduction_pct`, `rows` |
 

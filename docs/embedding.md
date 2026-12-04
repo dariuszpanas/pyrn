@@ -47,6 +47,13 @@ pub trait TreeSource: Sync {
     fn contains(&self, rel_path: &str) -> bool {
         self.get(rel_path).is_some()
     }
+
+    /// Return the domain-separated raw content BLAKE3 digest (`DOMAIN_RAW_BLOB`) for `rel_path`,
+    /// including oversized or binary non-Python assets hashed via streaming I/O.
+    fn raw_blob_hash(&self, rel_path: &str) -> Option<String> {
+        self.get(rel_path)
+            .map(|bytes| blake3_domain_hex(DOMAIN_RAW_BLOB, bytes))
+    }
 }
 ```
 
@@ -98,9 +105,10 @@ For quick integration, testing, or small-to-medium snapshots, `pyrn-core` ships 
 | `InMemoryTree::default()` | `() -> Self` | Empty tree. |
 | `InMemoryTree::from_map` | `(BTreeMap<String, Vec<u8>>) -> Self` | Normalizes keys to POSIX paths and builds sorted path index. |
 | `insert` | `(&mut self, impl Into<String>, Vec<u8>)` | Inserts or replaces a file blob and keeps `paths` sorted. |
-| `remove` | `(&mut self, &str) -> Option<Vec<u8>>` | Removes a file blob and updates `paths`. |
+| `insert_streamed_hash` | `(&mut self, impl Into<String>, String)` | Records a precomputed `DOMAIN_RAW_BLOB` digest for an oversized or binary non-Python asset without retaining its bytes in RAM. |
+| `remove` | `(&mut self, &str) -> Option<Vec<u8>>` | Removes a file blob or streamed hash and updates `paths`. |
 | `len` / `is_empty` | `(&self) -> usize` / `bool` | Number of indexed files. |
-| `InMemoryTree::load_from_fs` | `(&Path) -> anyhow::Result<Self>` (`fs` feature) | Parallel `.gitignore`-aware repository loader skipping `.git`, `.venv`, `node_modules`, `target`, caches, and binary assets. |
+| `InMemoryTree::load_from_fs` | `(&Path) -> anyhow::Result<Self>` (`fs` feature) | Parallel `.gitignore`-aware repository loader indexing Python, config, and non-ignored data files (keeping nested `target`/`build`/`dist` packages and stream-hashing `> 4 MiB` and native/binary/archive assets via 64 KiB BLAKE3 without loading raw binary bytes into RAM) while skipping `.git`, `.venv`, `node_modules`, caches, `.pyc`/`.pyo`, and OS metadata. |
 
 ## Authoritative `base` vs `candidate` trees
 
@@ -233,6 +241,7 @@ Embedders implementing custom cache stores or verification ledgers can reuse `py
 | `DOMAIN_AST_SYMBOL` | `"pyrn.symbol.ast.v1"` | Canonical top-level symbol / test function AST |
 | `DOMAIN_AST_PREAMBLE` | `"pyrn.preamble.ast.v1"` | Executable module-level preamble statements |
 | `DOMAIN_TEST_KEY` | `"pyrn.test-key.v1"` | Per-test content-addressed cache key |
+| `DOMAIN_COLLECTION_KEY` | `"pyrn.collection-key.v1"` | Per-file empty-collection cache key |
 | `DOMAIN_ENV_FP` | `"pyrn.env-fp.v1"` | Environment fingerprint |
 | `DOMAIN_PROJECT_FP` | `"pyrn.project-fp.v1"` | Project identity fingerprint |
 
