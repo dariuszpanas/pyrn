@@ -516,6 +516,7 @@ pub fn parse_python_file(
         module_taint_reasons: BTreeSet::new(),
         imports_django: false,
         unittest_testcase_aliases: BTreeSet::new(),
+        django_call_command_aliases: BTreeSet::new(),
         uses_django_db_module: false,
         uses_migration_executor: false,
         uses_django_admin: false,
@@ -2103,6 +2104,7 @@ struct ExtractCtx<'a> {
     module_taint_reasons: BTreeSet<String>,
     imports_django: bool,
     unittest_testcase_aliases: BTreeSet<String>,
+    django_call_command_aliases: BTreeSet<String>,
     uses_django_db_module: bool,
     uses_migration_executor: bool,
     uses_django_admin: bool,
@@ -2295,6 +2297,18 @@ impl ExtractCtx<'_> {
                 if let Some(mod_name) = imp.module.as_ref().map(|m| m.as_str()) {
                     if is_django_ecosystem_module(mod_name) {
                         self.imports_django = true;
+                    }
+                    if mod_name == "django.core.management" {
+                        for alias in &imp.names {
+                            if alias.name.as_str() == "call_command" {
+                                let bound = alias
+                                    .asname
+                                    .as_ref()
+                                    .map(|a| a.as_str())
+                                    .unwrap_or("call_command");
+                                self.django_call_command_aliases.insert(bound.to_owned());
+                            }
+                        }
                     }
                     if mod_name == "unittest" || mod_name.starts_with("unittest.") {
                         for alias in &imp.names {
@@ -2766,6 +2780,18 @@ impl ExtractCtx<'_> {
             Stmt::ImportFrom(imp) => {
                 self.record_loader_import_from(imp);
                 let module = imp.module.as_ref().map(|m| m.to_string());
+                if module.as_deref() == Some("django.core.management") {
+                    for alias in &imp.names {
+                        if alias.name.as_str() == "call_command" {
+                            let bound = alias
+                                .asname
+                                .as_ref()
+                                .map(|a| a.as_str())
+                                .unwrap_or("call_command");
+                            self.django_call_command_aliases.insert(bound.to_owned());
+                        }
+                    }
+                }
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 let aliases = extract_import_from_aliases(&imp.names);
                 let is_wildcard = names.iter().any(|n| n == "*");
@@ -3193,8 +3219,8 @@ impl ExtractCtx<'_> {
                 extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
 
                 if (callee == "call_command"
-                    || callee == "management.call_command"
-                    || callee == "django.core.management.call_command")
+                    || callee.ends_with(".call_command")
+                    || self.django_call_command_aliases.contains(callee))
                     && let Some(Expr::Constant(c)) = call.args.first()
                     && let Constant::Str(ref s) = c.value
                 {
@@ -3205,11 +3231,10 @@ impl ExtractCtx<'_> {
                     self.uses_migration_executor = true;
                     self.uses_django_db_module = true;
                 }
-                if self.imports_django
-                    && (callee == "override_settings"
-                        || callee.ends_with(".override_settings")
-                        || callee == "modify_settings"
-                        || callee.ends_with(".modify_settings"))
+                if callee == "override_settings"
+                    || callee.ends_with(".override_settings")
+                    || callee == "modify_settings"
+                    || callee.ends_with(".modify_settings")
                 {
                     self.uses_django_settings = true;
                 }
@@ -3576,6 +3601,12 @@ impl ExtractCtx<'_> {
         };
         if let Some(m) = module {
             check_one(m);
+            for n in names {
+                if n != "*" {
+                    let sub = format!("{m}.{n}");
+                    check_one(&sub);
+                }
+            }
             if m == "django.test" {
                 for n in names {
                     if matches!(

@@ -3906,4 +3906,38 @@ def test_sort_reverse():
         "re-exported Django TestCase must remain DB-tracked on models.py edit, got {:?}",
         reexp_plan.selected_files
     );
+
+    // Aliased Django management imports (`from django.core import management as mgmt` and
+    // `from django.core.management import call_command as run_cmd`) must preserve management
+    // command dependency tracking on edits and deletions!
+    let mut cmd_base = base.clone();
+    cmd_base.insert("webapp/__init__.py", b"".to_vec());
+    cmd_base.insert(
+        "webapp/management/commands/cleanup.py",
+        b"def handle():\n    return 1\n".to_vec(),
+    );
+    cmd_base.insert(
+        "tests/test_mgmt_alias.py",
+        b"from django.core import management as mgmt\ndef test_c():\n    mgmt.call_command('cleanup')\n".to_vec(),
+    );
+    cmd_base.insert(
+        "tests/test_cmd_alias.py",
+        b"from django.core.management import call_command as run_cmd\ndef test_c():\n    run_cmd('cleanup')\n".to_vec(),
+    );
+    let mut cmd_edit = cmd_base.clone();
+    cmd_edit.insert(
+        "webapp/management/commands/cleanup.py",
+        b"def handle():\n    return 2\n".to_vec(),
+    );
+    let cmd_plan = plan_python_tests(Some(&cmd_base), &cmd_edit, None, &PlanOptions::default());
+    assert!(
+        cmd_plan
+            .selected_files
+            .contains(&"tests/test_mgmt_alias.py".to_owned())
+            && cmd_plan
+                .selected_files
+                .contains(&"tests/test_cmd_alias.py".to_owned()),
+        "aliased call_command invocations must track management commands, got {:?}",
+        cmd_plan.selected_files
+    );
 }
