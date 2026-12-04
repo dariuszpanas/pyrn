@@ -95,6 +95,47 @@ def _normalize_repo_rel(
     return rel
 
 
+def _normalize_trace_repo_rel(
+    path_like: object,
+    root_str: str,
+    root_lower: str,
+    real_root_str: str,
+    real_root_lower: str,
+    *,
+    allow_root: bool = False,
+) -> str | None:
+    """Normalize a traced code/asset path to a repo-relative POSIX path.
+
+    Canonicalizes in-repo symlinks (such as `setuptools --editable-mode=strict` links
+    under `build/__editable__...` pointing to `src/...`) to their real in-repo path while
+    preserving the lexical in-repo path when a symlink or junction points outside the repo.
+    """
+    if not isinstance(path_like, (str, os.PathLike)):
+        return None
+    try:
+        raw = os.fspath(path_like)
+    except TypeError:
+        return None
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+    if not raw or raw.startswith("<"):
+        return None
+    abs_path = os.path.abspath(raw)
+    lex_rel = _normalize_repo_rel(abs_path, root_str, root_lower, allow_root=allow_root)
+    with contextlib.suppress(OSError):
+        real_path = os.path.realpath(abs_path)
+        if real_path != abs_path:
+            real_rel = _normalize_repo_rel(
+                real_path, real_root_str, real_root_lower, allow_root=allow_root
+            )
+            if real_rel is not None:
+                return real_rel
+    return lex_rel
+
+
 _STDLIB_DIR_NORM = (
     os.path.normcase(os.path.normpath(os.path.dirname(os.__file__))).rstrip(os.sep) + os.sep
 )
@@ -319,7 +360,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         path_arg = args[0] if args else None
         mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
         if "w" not in mode and "x" not in mode and "a" not in mode:
-            rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
+            rel = _normalize_trace_repo_rel(
+                path_arg,
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+            )
             if rel is not None:
                 if not rel.endswith(".pyc"):
                     cap.read_assets.add(rel)
@@ -333,8 +380,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 cap.taint_reasons.add("dynamic:external_file_read")
     elif event in ("os.listdir", "os.scandir"):
         path_arg = args[0] if (args and args[0] is not None) else "."
-        rel = _normalize_repo_rel(
-            path_arg, tracer.root_str, tracer.root_lower, allow_root=True
+        rel = _normalize_trace_repo_rel(
+            path_arg,
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.real_root_str,
+            tracer.real_root_lower,
+            allow_root=True,
         )
         if rel is not None:
             cap.listed_dirs.add(rel)
@@ -343,7 +395,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         argv = args[1] if len(args) > 1 else ()
         if isinstance(argv, (list, tuple)):
             for part in argv:
-                rel = _normalize_repo_rel(part, tracer.root_str, tracer.root_lower)
+                rel = _normalize_trace_repo_rel(
+                    part,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                )
                 if rel is not None:
                     cap.read_assets.add(rel)
     elif event == "socket.connect":
@@ -398,6 +456,11 @@ class _PyrnTracer:
             root_s = root_s + os.sep
         self.root_str = root_s
         self.root_lower = root_s.lower()
+        real_root_s = os.path.realpath(str(root))
+        if not real_root_s.endswith(os.sep):
+            real_root_s = real_root_s + os.sep
+        self.real_root_str = real_root_s
+        self.real_root_lower = real_root_s.lower()
         self.benign_external_prefixes = _build_benign_external_prefixes(self.root)
         self.non_benign_venv_src_prefixes = _build_non_benign_venv_src_prefixes(self.root)
         self.out_path = out_path
@@ -426,7 +489,13 @@ class _PyrnTracer:
         cached = self._filename_cache.get(filename, False)
         if cached is not False:
             return cached  # type: ignore[return-value]
-        rel = _normalize_repo_rel(filename, self.root_str, self.root_lower)
+        rel = _normalize_trace_repo_rel(
+            filename,
+            self.root_str,
+            self.root_lower,
+            self.real_root_str,
+            self.real_root_lower,
+        )
         self._filename_cache[filename] = rel
         return rel
 

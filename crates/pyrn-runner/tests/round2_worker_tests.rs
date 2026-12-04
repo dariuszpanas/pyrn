@@ -1607,3 +1607,267 @@ def test_three():
     let (st, _) = w.shutdown();
     assert!(st.success());
 }
+
+fn create_dir_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+#[test]
+fn r2_05_in_repo_editable_symlink_canonicalizes_while_out_of_repo_link_stays_lexical() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp workspace");
+    let repo = tmp.path().join("repo");
+    let ext_linked = tmp.path().join("ext_linked");
+    fs::create_dir_all(repo.join("src/strict_app")).unwrap();
+    fs::create_dir_all(repo.join("build/__editable__.strict_app-0.1.0")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(&ext_linked).unwrap();
+
+    fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+    fs::write(
+        repo.join("src/strict_app/__init__.py"),
+        r#"from pathlib import Path
+
+def get_value():
+    return Path(__file__).with_name("data.json").read_text(encoding="utf-8").strip()
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("src/strict_app/data.json"), "{\"v\": 42}\n").unwrap();
+
+    fs::write(ext_linked.join("__init__.py"), "").unwrap();
+    fs::write(
+        ext_linked.join("helper.py"),
+        r#"from pathlib import Path
+
+def get_ext():
+    return Path(__file__).with_name("ext.json").read_text(encoding="utf-8").strip()
+"#,
+    )
+    .unwrap();
+    fs::write(ext_linked.join("ext.json"), "{\"ext\": 1}\n").unwrap();
+
+    let in_repo_link = repo.join("build/__editable__.strict_app-0.1.0/strict_app");
+    let out_repo_link = repo.join("linked_pkg");
+    if !create_dir_link(&in_repo_link, &repo.join("src/strict_app"))
+        || !create_dir_link(&out_repo_link, &ext_linked)
+    {
+        return;
+    }
+
+    fs::write(
+        repo.join("tests/test_links.py"),
+        r#"import sys
+from pathlib import Path
+
+BUILD_EDITABLE = str(Path(__file__).resolve().parent.parent / "build" / "__editable__.strict_app-0.1.0")
+if BUILD_EDITABLE not in sys.path:
+    sys.path.insert(0, BUILD_EDITABLE)
+
+import strict_app
+import linked_pkg.helper
+
+def test_in_repo_editable_symlink():
+    assert "42" in strict_app.get_value()
+
+def test_out_of_repo_linked_pkg():
+    assert "1" in linked_pkg.helper.get_ext()
+"#,
+    )
+    .unwrap();
+
+    // 1. Verify pyrn_worker.py tracer canonicalizes in-repo symlinks and preserves out-of-repo lexical paths.
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let evs = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u_links",
+        "paths": ["tests/test_links.py"],
+        "trace": true,
+        "trace_granularity": "test",
+    }));
+    let results: Vec<&Value> = evs.iter().filter(|e| e["event"] == "test_result").collect();
+    assert_eq!(results.len(), 2, "expected 2 test results: {evs:?}");
+
+    let in_res = results
+        .iter()
+        .find(|r| {
+            r["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_in_repo_editable_symlink")
+        })
+        .expect("in_res");
+    assert_eq!(in_res["outcome"], "passed");
+    let in_files: Vec<&str> = in_res["trace"]["executed_py_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let in_assets: Vec<&str> = in_res["trace"]["read_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let in_taints: Vec<&str> = in_res["trace"]["taint_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        in_files.contains(&"src/strict_app/__init__.py"),
+        "in-repo symlink must canonicalize to src/strict_app/__init__.py, got: {in_files:?}"
+    );
+    assert!(
+        !in_files.iter().any(|f| f.starts_with("build/")),
+        "in-repo symlink must not emit unindexed build/ path, got: {in_files:?}"
+    );
+    assert!(
+        in_assets.contains(&"src/strict_app/data.json"),
+        "asset opened via in-repo symlink must canonicalize to src/strict_app/data.json, got: {in_assets:?}"
+    );
+    assert!(
+        in_taints.is_empty(),
+        "in-repo editable symlink test must not be tainted, got: {in_taints:?}"
+    );
+
+    let out_res = results
+        .iter()
+        .find(|r| {
+            r["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_out_of_repo_linked_pkg")
+        })
+        .expect("out_res");
+    assert_eq!(out_res["outcome"], "passed");
+    let out_files: Vec<&str> = out_res["trace"]["executed_py_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let out_assets: Vec<&str> = out_res["trace"]["read_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        out_files.contains(&"linked_pkg/helper.py"),
+        "out-of-repo link must preserve lexical linked_pkg/helper.py for R2-05 tainting, got: {out_files:?}"
+    );
+    assert!(
+        out_assets.contains(&"linked_pkg/ext.json"),
+        "asset under out-of-repo link must preserve lexical linked_pkg/ext.json, got: {out_assets:?}"
+    );
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+
+    // 2. Verify standalone pytest_pyrn_trace.py plugin matches the exact same invariant.
+    let trace_out = tmp.path().join("standalone_trace.json");
+    let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    let out = Command::new(&python)
+        .current_dir(&repo)
+        .env("PYTHONPATH", &py_dir)
+        .args([
+            "-m",
+            "pytest",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            &trace_out.to_string_lossy(),
+            "--pyrn-granularity",
+            "test",
+            "tests/test_links.py",
+        ])
+        .output()
+        .expect("run standalone pytest_pyrn_trace");
+    assert!(
+        out.status.success(),
+        "standalone pytest_pyrn_trace failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trace_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&trace_out).expect("read trace json"))
+            .expect("parse trace json");
+    let tests = trace_doc["tests"].as_array().expect("tests array");
+    let st_in = tests
+        .iter()
+        .find(|t| {
+            t["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_in_repo_editable_symlink")
+        })
+        .expect("standalone in_res");
+    let st_in_files: Vec<&str> = st_in["executed_py_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let st_in_assets: Vec<&str> = st_in["read_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        st_in_files.contains(&"src/strict_app/__init__.py")
+            && !st_in_files.iter().any(|f| f.starts_with("build/")),
+        "standalone tracer must canonicalize in-repo symlink: {st_in_files:?}"
+    );
+    assert!(
+        st_in_assets.contains(&"src/strict_app/data.json"),
+        "standalone tracer must canonicalize in-repo symlink asset: {st_in_assets:?}"
+    );
+
+    let st_out = tests
+        .iter()
+        .find(|t| {
+            t["nodeid"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("test_out_of_repo_linked_pkg")
+        })
+        .expect("standalone out_res");
+    let st_out_files: Vec<&str> = st_out["executed_py_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        st_out_files.contains(&"linked_pkg/helper.py"),
+        "standalone tracer must keep out-of-repo lexical path: {st_out_files:?}"
+    );
+
+    let _ = fs::remove_dir(&in_repo_link);
+    let _ = fs::remove_dir(&out_repo_link);
+}
