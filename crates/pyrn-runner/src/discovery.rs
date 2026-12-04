@@ -6394,8 +6394,203 @@ fn extract_def_inline_suite(code: &str) -> Option<&str> {
     None
 }
 
+fn extract_def_first_param_name(code: &str) -> Option<String> {
+    let open = code.find('(')?;
+    let rest = code[open + 1..].trim_start();
+    if rest.starts_with(')') {
+        return Some(String::new());
+    }
+    if rest.starts_with('*') {
+        return None;
+    }
+    let ident: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty() || ident.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(ident)
+}
+
+fn is_provably_benign_pytest_configure_callee(callee: &str, cfg_param: &str) -> bool {
+    if !cfg_param.is_empty()
+        && let Some(method) = callee.strip_prefix(&format!("{cfg_param}."))
+        && matches!(
+            method,
+            "addinivalue_line"
+                | "getini"
+                | "getoption"
+                | "pluginmanager.has_plugin"
+                | "pluginmanager.hasplugin"
+                | "pluginmanager.get_plugin"
+                | "pluginmanager.getplugin"
+                | "pluginmanager.is_blocked"
+                | "pluginmanager.get_plugins"
+                | "pluginmanager.list_name_plugin"
+        )
+    {
+        return true;
+    }
+    if matches!(
+        callee,
+        "warnings.filterwarnings"
+            | "warnings.simplefilter"
+            | "logging.getLogger"
+            | "logging.basicConfig"
+            | "os.environ.get"
+            | "os.environ.setdefault"
+            | "os.getenv"
+            | "bool"
+            | "int"
+            | "str"
+            | "len"
+            | "list"
+            | "tuple"
+            | "set"
+            | "dict"
+            | "sorted"
+            | "any"
+            | "all"
+            | "isinstance"
+            | "hasattr"
+            | "frozenset"
+            | "enumerate"
+            | "zip"
+            | "range"
+            | "min"
+            | "max"
+    ) {
+        return true;
+    }
+    if let Some((_, suffix)) = callee.rsplit_once('.')
+        && matches!(
+            suffix,
+            "strip"
+                | "lstrip"
+                | "rstrip"
+                | "lower"
+                | "upper"
+                | "split"
+                | "rsplit"
+                | "join"
+                | "startswith"
+                | "endswith"
+                | "replace"
+                | "format"
+                | "get"
+                | "items"
+                | "keys"
+                | "values"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn contains_unverified_call_in_pytest_configure(code: &str, cfg_param: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut quote: Option<(u8, bool)> = None; // (quote_byte, is_triple)
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                quote = Some((b, true));
+                i += 3;
+            } else {
+                quote = Some((b, false));
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            // Walk backward over whitespace before `(` to see whether this `(` is a call.
+            let mut end = i;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            if end > 0 {
+                let prev = bytes[end - 1];
+                if prev == b')' || prev == b']' {
+                    // Indirect call like `funcs[0](config)` or `get_fn()(config)` -> fail closed.
+                    return true;
+                }
+                if prev.is_ascii_alphanumeric() || prev == b'_' {
+                    let mut start = end;
+                    while start > 0
+                        && (bytes[start - 1].is_ascii_alphanumeric()
+                            || bytes[start - 1] == b'_'
+                            || bytes[start - 1] == b'.')
+                    {
+                        start -= 1;
+                    }
+                    let callee = &code[start..end];
+                    let is_keyword = matches!(
+                        callee,
+                        "if" | "elif"
+                            | "while"
+                            | "return"
+                            | "assert"
+                            | "not"
+                            | "and"
+                            | "or"
+                            | "in"
+                            | "for"
+                            | "with"
+                            | "yield"
+                            | "del"
+                            | "raise"
+                            | "match"
+                            | "case"
+                            | "await"
+                            | "lambda"
+                    );
+                    if !is_keyword && !is_provably_benign_pytest_configure_callee(callee, cfg_param)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn pytest_configure_stmt_is_dynamic(
     code: &str,
+    cfg_param: &str,
     dynamic_import_aliases: &HashSet<String>,
     importlib_aliases: &HashSet<String>,
     dynamic_exec_aliases: &HashSet<String>,
@@ -6404,12 +6599,21 @@ fn pytest_configure_stmt_is_dynamic(
         return true;
     }
     module_level_simple_stmts(code).into_iter().any(|part| {
-        contains_dynamic_module_mutation(
-            part,
-            dynamic_import_aliases,
-            importlib_aliases,
-            dynamic_exec_aliases,
-        )
+        let trimmed = part.trim();
+        trimmed.starts_with("import ")
+            || trimmed.starts_with("from ")
+            || trimmed.starts_with("global ")
+            || trimmed.starts_with("nonlocal ")
+            || trimmed.starts_with("def ")
+            || trimmed.starts_with("async def ")
+            || trimmed.starts_with("class ")
+            || contains_dynamic_module_mutation(
+                trimmed,
+                dynamic_import_aliases,
+                importlib_aliases,
+                dynamic_exec_aliases,
+            )
+            || contains_unverified_call_in_pytest_configure(trimmed, cfg_param)
     })
 }
 
@@ -6848,26 +7052,28 @@ fn scan_module_level_fixture_bindings(
     let mut dynamic_import_aliases: HashSet<String> = HashSet::new();
     let mut importlib_aliases: HashSet<String> = HashSet::new();
     let mut dynamic_exec_aliases: HashSet<String> = HashSet::new();
-    let mut in_pytest_configure_indent: Option<usize> = None;
+    let mut in_pytest_configure: Option<(usize, String)> = None;
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
         if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
         }
-        // `pluginmanager.register(...)` (and `import_plugin`/`consider_*`) can appear inside
-        // `def pytest_configure(config):` or any helper/hook body, so detect it everywhere
-        // outside `if TYPE_CHECKING:`.
-        if contains_pluginmanager_register(code) {
+        // `pluginmanager.register(...)` (and `import_plugin`/`consider_*` or aliasing
+        // `config.pluginmanager` into a helper variable) can appear inside `pytest_configure`
+        // or any helper/hook body, so detect it everywhere outside `if TYPE_CHECKING:`.
+        if contains_pluginmanager_register(code) || contains_non_readonly_pluginmanager_access(code)
+        {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
         }
 
-        if let Some(cfg_indent) = in_pytest_configure_indent {
+        if let Some((cfg_indent, ref cfg_param)) = in_pytest_configure {
             if indent <= cfg_indent {
-                in_pytest_configure_indent = None;
+                in_pytest_configure = None;
             } else if pytest_configure_stmt_is_dynamic(
                 code,
+                cfg_param,
                 &dynamic_import_aliases,
                 &importlib_aliases,
                 &dynamic_exec_aliases,
@@ -6887,21 +7093,27 @@ fn scan_module_level_fixture_bindings(
                 if strict_conftest_mode && fn_name == "pytest_configure" {
                     // Benign `def pytest_configure(config):` hooks (marker registration, ini
                     // reading, etc., used by nearly every pytest plugin) do not introduce
-                    // module-scoped fixtures unless their body dynamically registers plugins or
-                    // mutates module globals, which we inspect directly (both inline single-line
-                    // suites and subsequent indented body lines).
-                    if let Some(inline_suite) = extract_def_inline_suite(code) {
-                        if pytest_configure_stmt_is_dynamic(
-                            inline_suite,
-                            &dynamic_import_aliases,
-                            &importlib_aliases,
-                            &dynamic_exec_aliases,
-                        ) {
-                            summary.dynamic_module_scope = true;
-                            summary.has_unresolved_wildcard_or_plugin = true;
+                    // module-scoped fixtures when every call in their body is provably benign;
+                    // any uninspected helper call, dynamic mutation, or non-readonly
+                    // `pluginmanager` access fails closed and pins sharding.
+                    if let Some(cfg_param) = extract_def_first_param_name(code) {
+                        if let Some(inline_suite) = extract_def_inline_suite(code) {
+                            if pytest_configure_stmt_is_dynamic(
+                                inline_suite,
+                                &cfg_param,
+                                &dynamic_import_aliases,
+                                &importlib_aliases,
+                                &dynamic_exec_aliases,
+                            ) {
+                                summary.dynamic_module_scope = true;
+                                summary.has_unresolved_wildcard_or_plugin = true;
+                            }
+                        } else {
+                            in_pytest_configure = Some((indent, cfg_param));
                         }
                     } else {
-                        in_pytest_configure_indent = Some(indent);
+                        summary.dynamic_module_scope = true;
+                        summary.has_unresolved_wildcard_or_plugin = true;
                     }
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode
