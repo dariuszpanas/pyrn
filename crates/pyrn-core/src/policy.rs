@@ -143,6 +143,13 @@ pub fn plan_python_tests(
     base_graph_cfg.platform_tag = opts.platform_tag.clone();
     base_graph_cfg.python_version = opts.python_version.clone();
     base_graph_cfg.django_settings_module = opts.django_settings_module.clone();
+    if let Some(bt) = base_tree
+        && !bt.paths().is_empty()
+    {
+        base_graph_cfg.trusted_helm_chart_roots =
+            Some(crate::graph::collect_helm_chart_roots(bt.paths()));
+        base_graph_cfg.trusted_is_django_project = crate::graph::tree_has_django_marker_files(bt);
+    }
     let (eff_cfg, _force_raw) = base_graph_cfg.effective_for_tier(opts.tier);
 
     let graph = DependencyGraph::build(candidate_tree, dynamic, eff_cfg);

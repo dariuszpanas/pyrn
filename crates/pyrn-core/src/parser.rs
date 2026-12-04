@@ -2510,6 +2510,7 @@ impl ExtractCtx<'_> {
 
         let mut is_unittest_subclass = false;
         let mut is_django_testcase = false;
+        let enables_django_databases = class_enables_django_databases(&c.body);
         for base in &c.bases {
             self.visit_expr(base, &mut Vec::new());
             let base_name = dotted_expr_name(base).unwrap_or_default();
@@ -2529,7 +2530,11 @@ impl ExtractCtx<'_> {
                     || base_name.ends_with("APITransactionTestCase")
                     || base_name.starts_with("django.")
                     || base_name.starts_with("rest_framework.");
-                if is_explicit_django || (base_name != "SimpleTestCase" && !is_explicit_unittest) {
+                let is_bare_simple_testcase = base_name == "SimpleTestCase";
+                if is_explicit_django
+                    || (!is_bare_simple_testcase && !is_explicit_unittest)
+                    || (is_bare_simple_testcase && enables_django_databases)
+                {
                     is_django_testcase = true;
                 }
             }
@@ -4216,6 +4221,62 @@ fn dotted_expr_name(expr: &Expr) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn is_definitely_empty_databases_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::List(l) => l.elts.is_empty(),
+        Expr::Tuple(t) => t.elts.is_empty(),
+        Expr::Set(s) => s.elts.is_empty(),
+        Expr::Dict(d) => d.keys.is_empty(),
+        Expr::Constant(c) => match &c.value {
+            Constant::None => true,
+            Constant::Str(s) => s.is_empty(),
+            _ => false,
+        },
+        Expr::Call(call) => {
+            matches!(
+                dotted_expr_name(&call.func).as_deref(),
+                Some("set" | "frozenset" | "list" | "tuple")
+            ) && call.args.is_empty()
+                && call.keywords.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Return `true` when a class body defines a non-empty Django `databases = ...` attribute
+/// (e.g. `databases = {"default"}` or `databases = "__all__"` on a `SimpleTestCase` subclass).
+fn class_enables_django_databases(body: &[Stmt]) -> bool {
+    for stmt in body {
+        match stmt {
+            Stmt::Assign(a) => {
+                let assigns_databases = a
+                    .targets
+                    .iter()
+                    .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "databases"));
+                if assigns_databases && !is_definitely_empty_databases_expr(&a.value) {
+                    return true;
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if matches!(a.target.as_ref(), Expr::Name(n) if n.id.as_str() == "databases")
+                    && let Some(ref val) = a.value
+                    && !is_definitely_empty_databases_expr(val)
+                {
+                    return true;
+                }
+            }
+            Stmt::If(if_stmt)
+                if class_enables_django_databases(&if_stmt.body)
+                    || class_enables_django_databases(&if_stmt.orelse) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_valid_py_ident(seg: &str) -> bool {

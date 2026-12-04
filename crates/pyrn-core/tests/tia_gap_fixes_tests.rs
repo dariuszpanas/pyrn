@@ -3964,4 +3964,93 @@ def test_sort_reverse():
         "re-exported bare reverse() must still track urls.py in Django projects, got {:?}",
         rev_plan.selected_files
     );
+
+    // `SimpleTestCase` subclasses that explicitly opt into database access via `databases = ...`
+    // must keep synthetic Django DB/model dependencies, while plain `SimpleTestCase` without
+    // `databases` (or with `databases = set()`) stays non-DB.
+    let mut stc_base = base.clone();
+    stc_base.insert("webapp/__init__.py", b"".to_vec());
+    stc_base.insert(
+        "webapp/models.py",
+        b"from django.db import models\nclass Item(models.Model):\n    pass\n".to_vec(),
+    );
+    stc_base.insert(
+        "tests/test_simple_db_set.py",
+        b"from django.test import SimpleTestCase\nclass DbSimpleTests(SimpleTestCase):\n    databases = {'default'}\n    def test_db(self):\n        assert True\n".to_vec(),
+    );
+    stc_base.insert(
+        "tests/test_simple_db_all.py",
+        b"from django.test import SimpleTestCase\nclass AllDbSimpleTests(SimpleTestCase):\n    databases = '__all__'\n    def test_db(self):\n        assert True\n".to_vec(),
+    );
+    stc_base.insert(
+        "tests/test_simple_no_db.py",
+        b"from django.test import SimpleTestCase\nclass PlainSimpleTests(SimpleTestCase):\n    databases = set()\n    def test_plain(self):\n        assert True\n".to_vec(),
+    );
+    let mut stc_edit = stc_base.clone();
+    stc_edit.insert(
+        "webapp/models.py",
+        b"from django.db import models\nclass Item(models.Model):\n    title = models.CharField(max_length=20)\n".to_vec(),
+    );
+    let stc_plan = plan_python_tests(Some(&stc_base), &stc_edit, None, &PlanOptions::default());
+    assert!(
+        stc_plan
+            .selected_files
+            .contains(&"tests/test_simple_db_set.py".to_owned())
+            && stc_plan
+                .selected_files
+                .contains(&"tests/test_simple_db_all.py".to_owned()),
+        "database-enabled SimpleTestCase subclasses must remain DB-tracked, got {:?}",
+        stc_plan.selected_files
+    );
+    assert!(
+        !stc_plan
+            .selected_files
+            .contains(&"tests/test_simple_no_db.py".to_owned()),
+        "SimpleTestCase with empty databases=set() must not be DB-tracked, got {:?}",
+        stc_plan.selected_files
+    );
+
+    // Security: under trusted `unknown_path_policy = "mapped_only"`, an untrusted candidate PR
+    // that adds `webapp/Chart.yaml` beside an existing Django `webapp/templates/` directory while
+    // editing `webapp/templates/index.html` must NEVER drop Django template edges!
+    let mut sec_base = base.clone();
+    sec_base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    let mut sec_cand = sec_base.clone();
+    sec_cand.insert(
+        "webapp/Chart.yaml",
+        b"apiVersion: v2\nname: spoof\n".to_vec(),
+    );
+    sec_cand.insert(
+        "webapp/templates/index.html",
+        b"<h1>Tampered</h1>\n".to_vec(),
+    );
+    let sec_plan = plan_python_tests(Some(&sec_base), &sec_cand, None, &PlanOptions::default());
+    assert!(
+        sec_plan
+            .selected_files
+            .contains(&"tests/test_views.py".to_owned()),
+        "candidate-added Chart.yaml beside Django templates/ must not drop Django template edges: {:?}",
+        sec_plan.selected_files
+    );
+
+    // Single-tree mode (no trusted base Helm roots): modifying/adding `webapp/Chart.yaml` in a
+    // Django project must fail closed to `FullVerified` even under `mapped_only`.
+    let mut single_cfg = GraphConfig::from_project(PyrnConfig::from_tree(&sec_base));
+    single_cfg.unknown_path_policy = UnknownPathPolicy::MappedOnly;
+    let single_graph = DependencyGraph::build(&sec_cand, None, single_cfg);
+    let single_impact = single_graph.compute_impact_with_symbols(
+        &[
+            ChangedFileSpec::all("webapp/Chart.yaml"),
+            ChangedFileSpec::all("webapp/templates/index.html"),
+        ],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(
+        single_impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "single-tree Django plan must fail closed when a Chart.yaml marker changes"
+    );
 }
