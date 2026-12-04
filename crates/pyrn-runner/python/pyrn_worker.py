@@ -223,6 +223,50 @@ def _normalize_repo_rel(
     return rel
 
 
+def _normalize_trace_repo_rel(
+    path_like: object,
+    root_str: str,
+    root_lower: str,
+    real_root_str: str,
+    real_root_lower: str,
+    *,
+    allow_root: bool = False,
+) -> str | None:
+    """Normalize a traced code/asset path to a repo-relative POSIX path.
+
+    When `os.path.realpath(path_like)` resolves inside `real_root` (outside `.venv`/`.git`),
+    prefer that canonical in-repo relative path so in-repo symlinks such as
+    `setuptools --editable-mode=strict` (`build/__editable__.../pkg/mod.py` -> `src/pkg/mod.py`)
+    map to their indexed source files. When `realpath` resolves outside `real_root` (e.g. a
+    symlink or Windows junction pointing outside the repo), preserve the lexical in-repo
+    relative path so downstream TIA/CAS still taints it as unindexed.
+    """
+    if not isinstance(path_like, (str, os.PathLike)):
+        return None
+    try:
+        raw = os.fspath(path_like)
+    except TypeError:
+        return None
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+    if not raw or raw.startswith("<"):
+        return None
+    abs_path = os.path.abspath(raw)
+    lex_rel = _normalize_repo_rel(abs_path, root_str, root_lower, allow_root=allow_root)
+    with contextlib.suppress(OSError):
+        real_path = os.path.realpath(abs_path)
+        if real_path != abs_path:
+            real_rel = _normalize_repo_rel(
+                real_path, real_root_str, real_root_lower, allow_root=allow_root
+            )
+            if real_rel is not None:
+                return real_rel
+    return lex_rel
+
+
 _STDLIB_DIR_NORM = (
     os.path.normcase(os.path.normpath(os.path.dirname(os.__file__))).rstrip(os.sep) + os.sep
 )
@@ -427,12 +471,19 @@ def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
 _WORKER_SELF_FILE = os.path.normcase(os.path.normpath(os.path.abspath(__file__)))
 
 
-def _repo_caller_rel(root_str: str, root_lower: str) -> str | None:
+def _repo_caller_rel(
+    root_str: str,
+    root_lower: str,
+    real_root_str: str = "",
+    real_root_lower: str = "",
+) -> str | None:
     """Return the repo-relative path of the innermost repo frame, or None for pytest/importlib internals."""
     try:
         frame = sys._getframe(2)
     except ValueError:
         return None
+    rr_str = real_root_str or root_str
+    rr_lower = real_root_lower or root_lower
     depth = 0
     while frame is not None and depth < 32:
         fname = frame.f_code.co_filename
@@ -442,7 +493,7 @@ def _repo_caller_rel(root_str: str, root_lower: str) -> str | None:
             if not fname.startswith("<"):
                 norm_f = os.path.normcase(os.path.normpath(fname))
                 if norm_f != _WORKER_SELF_FILE:
-                    rel = _normalize_repo_rel(fname, root_str, root_lower)
+                    rel = _normalize_trace_repo_rel(fname, root_str, root_lower, rr_str, rr_lower)
                     if rel is not None:
                         return rel
                     mod_name = frame.f_globals.get("__name__", "") if frame.f_globals else ""
@@ -527,7 +578,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
         if "w" not in mode and "x" not in mode and "a" not in mode:
             if cap is not None:
-                rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
+                rel = _normalize_trace_repo_rel(
+                    path_arg,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                )
                 if rel is not None:
                     if not rel.endswith(".pyc"):
                         cap.read_assets.add(rel)
@@ -540,9 +597,20 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 ):
                     cap.taint_reasons.add("dynamic:external_file_read")
             elif col_cap is not None:
-                caller_rel = _repo_caller_rel(tracer.root_str, tracer.root_lower)
+                caller_rel = _repo_caller_rel(
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                )
                 if caller_rel is not None:
-                    rel = _normalize_repo_rel(path_arg, tracer.root_str, tracer.root_lower)
+                    rel = _normalize_trace_repo_rel(
+                        path_arg,
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.real_root_str,
+                        tracer.real_root_lower,
+                    )
                     if rel is not None:
                         if not rel.endswith(".pyc"):
                             col_cap.read_assets.add(rel)
@@ -559,16 +627,31 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     elif event in ("os.listdir", "os.scandir"):
         path_arg = args[0] if (args and args[0] is not None) else "."
         if cap is not None:
-            rel = _normalize_repo_rel(
-                path_arg, tracer.root_str, tracer.root_lower, allow_root=True
+            rel = _normalize_trace_repo_rel(
+                path_arg,
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                allow_root=True,
             )
             if rel is not None:
                 cap.listed_dirs.add(rel)
         elif col_cap is not None:
-            caller_rel = _repo_caller_rel(tracer.root_str, tracer.root_lower)
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+            )
             if caller_rel is not None:
-                rel = _normalize_repo_rel(
-                    path_arg, tracer.root_str, tracer.root_lower, allow_root=True
+                rel = _normalize_trace_repo_rel(
+                    path_arg,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                    allow_root=True,
                 )
                 if rel is not None:
                     col_cap.listed_dirs.add(rel)
@@ -576,13 +659,26 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     elif event == "subprocess.Popen":
         target = cap if cap is not None else col_cap
         if target is not None and (
-            cap is not None or _repo_caller_rel(tracer.root_str, tracer.root_lower) is not None
+            cap is not None
+            or _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+            )
+            is not None
         ):
             target.taint_reasons.add("dynamic:subprocess.Popen")
             argv = args[1] if len(args) > 1 else ()
             if isinstance(argv, (list, tuple)):
                 for part in argv:
-                    rel = _normalize_repo_rel(part, tracer.root_str, tracer.root_lower)
+                    rel = _normalize_trace_repo_rel(
+                        part,
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.real_root_str,
+                        tracer.real_root_lower,
+                    )
                     if rel is not None:
                         target.read_assets.add(rel)
     elif event == "socket.connect":
@@ -590,7 +686,14 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             return
         target = cap if cap is not None else col_cap
         if target is not None and (
-            cap is not None or _repo_caller_rel(tracer.root_str, tracer.root_lower) is not None
+            cap is not None
+            or _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+            )
+            is not None
         ):
             target.taint_reasons.add("dynamic:socket.connect")
 
@@ -630,7 +733,12 @@ def _install_environ_read_proxy() -> None:
                 if cap is not None:
                     cap.env_vars_read.setdefault(norm_key, None)
                 elif col_cap is not None:
-                    caller_rel = _repo_caller_rel(tracer.root_str, tracer.root_lower)
+                    caller_rel = _repo_caller_rel(
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.real_root_str,
+                        tracer.real_root_lower,
+                    )
                     if caller_rel is not None:
                         col_cap.env_vars_read.setdefault(norm_key, None)
                         tracer.record_import_env(caller_rel, norm_key, None)
@@ -640,7 +748,12 @@ def _install_environ_read_proxy() -> None:
             if cap is not None:
                 cap.env_vars_read[norm_key] = str_val
             elif col_cap is not None:
-                caller_rel = _repo_caller_rel(tracer.root_str, tracer.root_lower)
+                caller_rel = _repo_caller_rel(
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                )
                 if caller_rel is not None:
                     col_cap.env_vars_read[norm_key] = str_val
                     tracer.record_import_env(caller_rel, norm_key, str_val)
@@ -668,6 +781,11 @@ class _WorkerTracer:
             root_s = root_s + os.sep
         self.root_str = root_s
         self.root_lower = root_s.lower()
+        real_root_s = os.path.realpath(str(root))
+        if not real_root_s.endswith(os.sep):
+            real_root_s = real_root_s + os.sep
+        self.real_root_str = real_root_s
+        self.real_root_lower = real_root_s.lower()
         self._extra_benign_dirs = extra_benign_dirs
         self._benign_external_prefixes: tuple[str, ...] | None = None
         self._non_benign_venv_src_prefixes: tuple[str, ...] | None = None
@@ -733,7 +851,13 @@ class _WorkerTracer:
         cached = self._filename_cache.get(filename, False)
         if cached is not False:
             return cached  # type: ignore[return-value]
-        rel = _normalize_repo_rel(filename, self.root_str, self.root_lower)
+        rel = _normalize_trace_repo_rel(
+            filename,
+            self.root_str,
+            self.root_lower,
+            self.real_root_str,
+            self.real_root_lower,
+        )
         self._filename_cache[filename] = rel
         return rel
 
@@ -868,10 +992,17 @@ class _WorkerTracer:
 
     def on_invalidate(self, changed_paths: list[str]) -> None:
         """Drop stale per-file import captures and reloaded repo code objects on daemon invalidation."""
+        self._filename_cache.clear()
         changed_rels: set[str] = set()
         for raw_p in changed_paths:
             cand = raw_p if os.path.isabs(raw_p) else str(self.root / raw_p)
-            rel = _normalize_repo_rel(cand, self.root_str, self.root_lower)
+            rel = _normalize_trace_repo_rel(
+                cand,
+                self.root_str,
+                self.root_lower,
+                self.real_root_str,
+                self.real_root_lower,
+            )
             if rel is not None:
                 changed_rels.add(rel)
         if not changed_rels:
