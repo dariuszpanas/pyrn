@@ -218,9 +218,45 @@ fn project_hints_cache() -> &'static RwLock<HashMap<PathBuf, ProjectWorkloadHint
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn is_module_hook_name(name: &str) -> bool {
+    matches!(
+        name,
+        "setup_module" | "teardown_module" | "setUpModule" | "tearDownModule"
+    )
+}
+
+fn contains_imported_or_assigned_module_hook(content: &str) -> bool {
+    if !content.contains("setup_module")
+        && !content.contains("teardown_module")
+        && !content.contains("setUpModule")
+        && !content.contains("tearDownModule")
+    {
+        return false;
+    }
+    for (indent, stmt) in split_python_logical_lines(content) {
+        if indent != 0 {
+            continue;
+        }
+        let code = stmt.trim();
+        if let Some((lhs, _)) = find_top_level_assign(code)
+            && is_module_hook_name(lhs)
+        {
+            return true;
+        }
+        if let Some((_, _, ParsedFromImportItems::Named(pairs))) = parse_from_import_stmt(code)
+            && pairs.iter().any(|(_, alias)| is_module_hook_name(alias))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_file_hints(content: &str) -> FileHints {
     let parsed_scopes = classify_parsed_fixture_scopes(content);
-    let has_strict_module_hook = contains_strict_module_hook(content) || parsed_scopes.has_package;
+    let has_strict_module_hook = contains_strict_module_hook(content)
+        || parsed_scopes.has_package
+        || contains_imported_or_assigned_module_hook(content);
     let has_stateful_class = contains_stateful_class_hook(content) || parsed_scopes.has_class;
     let has_blocking_io = BLOCKING_IO_INDICATORS
         .iter()
@@ -4395,14 +4431,18 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
 
     let mut defs = Vec::new();
     let mut pending_fixture: Option<ParsedFixtureDecoratorArgs> = None;
+    let mut active_fixture_def: Option<(usize, usize)> = None;
     let mut unmatched_scopes = ParsedFileFixtureScopes::default();
     let mut non_decorator_scopes = ParsedFileFixtureScopes::default();
     let mut bindings = FixtureDecoratorBindings::default();
 
-    for (_, stmt) in split_python_logical_lines(content) {
+    for (indent, stmt) in split_python_logical_lines(content) {
         let code = stmt.trim();
         if code.is_empty() {
             continue;
+        }
+        if active_fixture_def.is_some_and(|(def_indent, _)| indent <= def_indent) {
+            active_fixture_def = None;
         }
 
         if code.starts_with('@') {
@@ -4429,6 +4469,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                     }
                     let has_explicit_name = meta.name_override.is_some();
                     let exposed_name = meta.name_override.unwrap_or_else(|| fn_name.clone());
+                    let idx = defs.len();
                     defs.push(ConftestFixtureDef {
                         name: exposed_name,
                         binding_name: fn_name,
@@ -4439,11 +4480,30 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                         autouse: meta.autouse,
                         params,
                     });
+                    active_fixture_def = Some((indent, idx));
                 } else {
                     record_parsed_decorator_scope(&meta, &mut unmatched_scopes);
                 }
             }
             continue;
+        }
+
+        if code.contains("getfixturevalue(") {
+            let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(code);
+            if let Some((_, def_idx)) = active_fixture_def {
+                if let Some(def) = defs.get_mut(def_idx) {
+                    for name in gv_names {
+                        if !def.params.contains(&name) {
+                            def.params.push(name);
+                        }
+                    }
+                    if gv_dynamic {
+                        def.is_module_scope = true;
+                    }
+                }
+            } else if gv_dynamic {
+                unmatched_scopes.has_module_or_dynamic = true;
+            }
         }
 
         // Non-decorator, non-def statement clears any stray pending decorator, updates fixture
@@ -4871,34 +4931,40 @@ fn parse_module_fixtures_recursive(
         if indent != 0 {
             continue;
         }
-        if let Some(plugins) = parse_pytest_plugins_stmt(&stmt) {
-            for plug in plugins {
-                if matches!(plug.as_str(), "pytester" | "_pytest.pytester") {
-                    continue;
+        if let Some((lhs, _)) = find_top_level_assign(&stmt)
+            && lhs == "pytest_plugins"
+        {
+            if let Some(plugins) = parse_pytest_plugins_stmt(&stmt) {
+                for plug in plugins {
+                    if matches!(plug.as_str(), "pytester" | "_pytest.pytester") {
+                        continue;
+                    }
+                    if let Some(target) =
+                        resolve_module_file_in_repo(root_canon, file_path, 0, &plug, pythonpath)
+                    {
+                        let sub = parse_module_fixtures_recursive(
+                            root_canon,
+                            &target,
+                            pythonpath,
+                            active_stack,
+                            memo,
+                            depth + 1,
+                        );
+                        summary.dynamic_module_scope |= sub.dynamic_module_scope;
+                        summary.dynamic_package_scope |= sub.dynamic_package_scope;
+                        summary.dynamic_class_scope |= sub.dynamic_class_scope;
+                        summary.has_unresolved_wildcard_or_plugin |=
+                            sub.has_unresolved_wildcard_or_plugin;
+                        summary
+                            .unresolved_imported_names
+                            .extend(sub.unresolved_imported_names);
+                        summary.defs.extend(sub.defs);
+                    } else {
+                        summary.has_unresolved_wildcard_or_plugin = true;
+                    }
                 }
-                if let Some(target) =
-                    resolve_module_file_in_repo(root_canon, file_path, 0, &plug, pythonpath)
-                {
-                    let sub = parse_module_fixtures_recursive(
-                        root_canon,
-                        &target,
-                        pythonpath,
-                        active_stack,
-                        memo,
-                        depth + 1,
-                    );
-                    summary.dynamic_module_scope |= sub.dynamic_module_scope;
-                    summary.dynamic_package_scope |= sub.dynamic_package_scope;
-                    summary.dynamic_class_scope |= sub.dynamic_class_scope;
-                    summary.has_unresolved_wildcard_or_plugin |=
-                        sub.has_unresolved_wildcard_or_plugin;
-                    summary
-                        .unresolved_imported_names
-                        .extend(sub.unresolved_imported_names);
-                    summary.defs.extend(sub.defs);
-                } else {
-                    summary.has_unresolved_wildcard_or_plugin = true;
-                }
+            } else {
+                summary.has_unresolved_wildcard_or_plugin = true;
             }
             continue;
         }
@@ -5077,33 +5143,150 @@ fn extract_parametrize_calls_direct_argnames(expr: &str) -> BTreeSet<String> {
     out
 }
 
-fn extract_usefixtures_names(expr: &str) -> BTreeSet<String> {
+fn extract_usefixtures_targets(expr: &str) -> (BTreeSet<String>, bool) {
     let mut out = BTreeSet::new();
-    let mut search_from = 0usize;
-    while let Some(rel) = expr[search_from..].find("usefixtures(") {
-        let start = search_from + rel + "usefixtures(".len();
-        let rest = &expr[start..];
-        if let Some(close) = rest.find(')') {
-            for raw_arg in split_top_level_args(&rest[..close]) {
-                if let Some(s) = strip_python_string_literal(&raw_arg) {
-                    out.insert(s);
-                }
+    let mut has_dynamic = false;
+    if !expr.contains("usefixtures(") {
+        return (out, false);
+    }
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (i, ch) in expr.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
             }
-            search_from = start + close + 1;
-        } else {
-            break;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch == 'u'
+            && expr[i..].starts_with("usefixtures(")
+            && (i == 0 || !expr[..i].chars().next_back().is_some_and(is_py_ident_char))
+        {
+            let open_idx = i + "usefixtures".len();
+            if let Some(inner) = extract_balanced_paren_inner(expr, open_idx) {
+                for raw_arg in split_top_level_args(inner) {
+                    let arg = raw_arg.trim();
+                    if arg.is_empty() {
+                        continue;
+                    }
+                    if arg.starts_with('*') {
+                        has_dynamic = true;
+                        continue;
+                    }
+                    let unparen = strip_balanced_outer_parens(arg);
+                    if let Some(s) = strip_python_string_literal(unparen) {
+                        out.insert(s);
+                    } else {
+                        has_dynamic = true;
+                    }
+                }
+            } else {
+                has_dynamic = true;
+            }
         }
     }
-    out
+    (out, has_dynamic)
 }
 
-fn extract_test_requested_fixtures(content: &str) -> BTreeSet<String> {
-    let mut requested = BTreeSet::new();
+fn extract_getfixturevalue_targets(expr: &str) -> (BTreeSet<String>, bool) {
+    let mut out = BTreeSet::new();
+    let mut has_dynamic = false;
+    if !expr.contains("getfixturevalue(") {
+        return (out, false);
+    }
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (i, ch) in expr.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch == '.' && expr[i..].starts_with(".getfixturevalue(") {
+            let open_idx = i + ".getfixturevalue".len();
+            if let Some(inner) = extract_balanced_paren_inner(expr, open_idx) {
+                let args = split_top_level_args(inner);
+                if args.is_empty() {
+                    has_dynamic = true;
+                    continue;
+                }
+                let mut matched_target = false;
+                for (pos_idx, raw_arg) in args.iter().enumerate() {
+                    let arg = raw_arg.trim();
+                    if arg.is_empty() {
+                        continue;
+                    }
+                    if arg.starts_with('*') {
+                        has_dynamic = true;
+                        matched_target = true;
+                        continue;
+                    }
+                    if let Some((k, v)) = arg.split_once('=')
+                        && !k.trim().is_empty()
+                        && k.trim().chars().all(is_py_ident_char)
+                    {
+                        if k.trim() == "argname" {
+                            matched_target = true;
+                            let val = strip_balanced_outer_parens(v.trim());
+                            if let Some(s) = strip_python_string_literal(val) {
+                                out.insert(s);
+                            } else {
+                                has_dynamic = true;
+                            }
+                        }
+                    } else if pos_idx == 0 {
+                        matched_target = true;
+                        let unparen = strip_balanced_outer_parens(arg);
+                        if let Some(s) = strip_python_string_literal(unparen) {
+                            out.insert(s);
+                        } else {
+                            has_dynamic = true;
+                        }
+                    }
+                }
+                if !matched_target {
+                    has_dynamic = true;
+                }
+            } else {
+                has_dynamic = true;
+            }
+        }
+    }
+    (out, has_dynamic)
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExtractedTestFixtures {
+    names: BTreeSet<String>,
+    has_dynamic_request: bool,
+}
+
+fn extract_test_requested_fixtures(content: &str) -> ExtractedTestFixtures {
+    let mut out = ExtractedTestFixtures::default();
     let logical_lines = split_python_logical_lines(content);
     let mut module_param_names = BTreeSet::<String>::new();
     let mut class_stack: Vec<(usize, BTreeSet<String>)> = Vec::new();
     let mut pending_param_names = BTreeSet::<String>::new();
+    let mut pending_is_fixture = false;
     let mut pending_indent: Option<usize> = None;
+    let mut fixture_bindings = FixtureDecoratorBindings::default();
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
@@ -5112,7 +5295,14 @@ fn extract_test_requested_fixtures(content: &str) -> BTreeSet<String> {
         }
 
         if code.contains("usefixtures(") {
-            requested.extend(extract_usefixtures_names(code));
+            let (names, dyn_use) = extract_usefixtures_targets(code);
+            out.names.extend(names);
+            out.has_dynamic_request |= dyn_use;
+        }
+        if code.contains("getfixturevalue(") {
+            let (names, dyn_gv) = extract_getfixturevalue_targets(code);
+            out.names.extend(names);
+            out.has_dynamic_request |= dyn_gv;
         }
 
         while class_stack
@@ -5125,12 +5315,20 @@ fn extract_test_requested_fixtures(content: &str) -> BTreeSet<String> {
         if code.starts_with('@') {
             if pending_indent != Some(indent) {
                 pending_param_names.clear();
+                pending_is_fixture = false;
                 pending_indent = Some(indent);
             }
             if code.contains("parametrize(") {
                 pending_param_names.extend(extract_parametrize_calls_direct_argnames(code));
             }
+            if parse_decorator_fixture_meta(code, &fixture_bindings).is_some() {
+                pending_is_fixture = true;
+            }
             continue;
+        }
+
+        if indent == 0 {
+            let _ = update_fixture_bindings_from_stmt(code, &mut fixture_bindings);
         }
 
         if indent == 0
@@ -5141,6 +5339,7 @@ fn extract_test_requested_fixtures(content: &str) -> BTreeSet<String> {
                 module_param_names.extend(extract_parametrize_calls_direct_argnames(rhs));
             }
             pending_param_names.clear();
+            pending_is_fixture = false;
             pending_indent = None;
             continue;
         }
@@ -5153,35 +5352,45 @@ fn extract_test_requested_fixtures(content: &str) -> BTreeSet<String> {
             };
             class_stack.push((indent, cls_params));
             pending_param_names.clear();
+            pending_is_fixture = false;
             pending_indent = None;
             continue;
         }
 
-        if code.starts_with("def test_") || code.starts_with("async def test_") {
-            let mut direct_params = module_param_names.clone();
-            for (_, cls_params) in &class_stack {
-                direct_params.extend(cls_params.iter().cloned());
-            }
-            if pending_indent == Some(indent) {
-                direct_params.extend(pending_param_names.iter().cloned());
-            }
-            if let Some((_, params)) = parse_def_name_and_params(code) {
-                for p in params {
-                    if !direct_params.contains(&p) {
-                        requested.insert(p);
+        if code.starts_with("def ") || code.starts_with("async def ") {
+            let is_test_fn = code.starts_with("def test_") || code.starts_with("async def test_");
+            let is_fixture_fn = pending_is_fixture && pending_indent == Some(indent);
+            if is_test_fn || is_fixture_fn {
+                let mut direct_params = BTreeSet::new();
+                if is_test_fn {
+                    direct_params.extend(module_param_names.iter().cloned());
+                    for (_, cls_params) in &class_stack {
+                        direct_params.extend(cls_params.iter().cloned());
+                    }
+                    if pending_indent == Some(indent) {
+                        direct_params.extend(pending_param_names.iter().cloned());
+                    }
+                }
+                if let Some((_, params)) = parse_def_name_and_params(code) {
+                    for p in params {
+                        if !direct_params.contains(&p) {
+                            out.names.insert(p);
+                        }
                     }
                 }
             }
             pending_param_names.clear();
+            pending_is_fixture = false;
             pending_indent = None;
             continue;
         }
 
         pending_param_names.clear();
+        pending_is_fixture = false;
         pending_indent = None;
     }
 
-    requested
+    out
 }
 
 fn resolve_test_file_direct_fixture_imports(
@@ -5194,14 +5403,20 @@ fn resolve_test_file_direct_fixture_imports(
 ) -> (bool, bool, bool) {
     // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture)`.
     // Always inspect `from ... import ...` even when `requested` is empty so imported
-    // `autouse=True` fixtures and renamed `@pytest.fixture(name=...)` bindings are detected,
-    // and seed locally defined fixtures so local wrappers like `wrapper(lease)` inherit scope.
+    // `autouse=True` fixtures, `setup_module`/`teardown_module` imports, `pytest_plugins`,
+    // and renamed `@pytest.fixture(name=...)` bindings are detected, and seed locally
+    // defined fixtures so local wrappers like `wrapper(lease)` inherit scope.
     let has_local_fixture = content.contains("fixture");
+    let has_module_hook_ident = content.contains("setup_module")
+        || content.contains("teardown_module")
+        || content.contains("setUpModule")
+        || content.contains("tearDownModule");
     let has_conftest_unresolved = conftest_scope.is_some_and(|s| {
         !s.unresolved_imported_names.is_empty() || s.has_unresolved_wildcard_or_plugin
     });
     if !content.contains("pytest_plugins")
         && !content.contains("from ")
+        && !has_module_hook_ident
         && !(has_local_fixture && has_conftest_unresolved)
     {
         return (false, false, false);
@@ -5215,38 +5430,26 @@ fn resolve_test_file_direct_fixture_imports(
         if indent != 0 {
             continue;
         }
-        if let Some(plugins) = parse_pytest_plugins_stmt(&stmt) {
-            for plug in plugins {
-                if matches!(plug.as_str(), "pytester" | "_pytest.pytester") {
-                    continue;
-                }
-                if let Some(target) =
-                    resolve_module_file_in_repo(root_canon, abs_path, 0, &plug, pythonpath)
-                {
-                    let sub = parse_module_fixtures_recursive(
-                        root_canon,
-                        &target,
-                        pythonpath,
-                        &mut active_stack,
-                        &mut memo,
-                        0,
-                    );
-                    summary.dynamic_module_scope |= sub.dynamic_module_scope;
-                    summary.dynamic_package_scope |= sub.dynamic_package_scope;
-                    summary.dynamic_class_scope |= sub.dynamic_class_scope;
-                    summary.has_unresolved_wildcard_or_plugin |=
-                        sub.has_unresolved_wildcard_or_plugin;
-                    summary
-                        .unresolved_imported_names
-                        .extend(sub.unresolved_imported_names);
-                    summary.defs.extend(sub.defs);
-                } else {
-                    summary.has_unresolved_wildcard_or_plugin = true;
-                }
+        if let Some((lhs, _)) = find_top_level_assign(&stmt) {
+            if lhs == "pytest_plugins" {
+                // Any `pytest_plugins = ...` assignment in a test file loads plugins dynamically
+                // at module import/collection time; fail closed conservatively.
+                summary.dynamic_module_scope = true;
+                continue;
             }
-            continue;
+            if is_module_hook_name(lhs) {
+                summary.dynamic_module_scope = true;
+                summary.dynamic_package_scope = true;
+                continue;
+            }
         }
         if let Some((dots, mod_name, items)) = parse_from_import_stmt(&stmt) {
+            if let ParsedFromImportItems::Named(ref pairs) = items
+                && pairs.iter().any(|(_, alias)| is_module_hook_name(alias))
+            {
+                summary.dynamic_module_scope = true;
+                summary.dynamic_package_scope = true;
+            }
             if dots == 0 {
                 let top_pkg = mod_name.split('.').next().unwrap_or("");
                 if is_known_non_fixture_module_root(top_pkg) {
@@ -5409,7 +5612,7 @@ fn resolve_test_file_direct_fixture_imports(
         || autouse_cls
         || requested.iter().any(|r| class_names.contains(r));
 
-    (uses_mod, uses_pkg, uses_cls)
+    (uses_mod || uses_pkg, uses_pkg, uses_cls)
 }
 
 #[derive(Clone, Debug)]
@@ -6353,14 +6556,22 @@ pub(crate) fn discover_test_files_with_options_and_env(
         let needs_requested_fixtures = is_py
             && (content.contains("pytest_plugins")
                 || content.contains("from ")
+                || content.contains("getfixturevalue(")
+                || content.contains("usefixtures(")
+                || content.contains("fixture")
+                || content.contains("setup_module")
+                || content.contains("teardown_module")
+                || content.contains("setUpModule")
+                || content.contains("tearDownModule")
                 || conftest_scope.is_some_and(|s| {
                     !s.unresolved_imported_names.is_empty() || s.has_unresolved_wildcard_or_plugin
                 }));
-        let requested_fixtures = if needs_requested_fixtures {
+        let extracted_fixtures = if needs_requested_fixtures {
             extract_test_requested_fixtures(&content)
         } else {
-            BTreeSet::new()
+            ExtractedTestFixtures::default()
         };
+        let requested_fixtures = &extracted_fixtures.names;
 
         let uses_unresolved_conftest_fixture = conftest_scope.is_some_and(|scope| {
             if !is_py {
@@ -6394,7 +6605,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                 abs_path,
                 &content,
                 &cfg.source_roots,
-                &requested_fixtures,
+                requested_fixtures,
                 conftest_scope,
             )
         } else {
@@ -6404,26 +6615,23 @@ pub(crate) fn discover_test_files_with_options_and_env(
         let uses_conftest_module = conftest_scope.is_some_and(|scope| {
             scope.applies_to_all_module
                 || (is_py
-                    && scope
-                        .module_names
-                        .iter()
-                        .any(|name| identifier_in_source(&content, name)))
+                    && scope.module_names.iter().any(|name| {
+                        requested_fixtures.contains(name) || identifier_in_source(&content, name)
+                    }))
         });
         let uses_conftest_package = conftest_scope.is_some_and(|scope| {
             scope.applies_to_all_package
                 || (is_py
-                    && scope
-                        .package_names
-                        .iter()
-                        .any(|name| identifier_in_source(&content, name)))
+                    && scope.package_names.iter().any(|name| {
+                        requested_fixtures.contains(name) || identifier_in_source(&content, name)
+                    }))
         });
         let uses_conftest_class = conftest_scope.is_some_and(|scope| {
             scope.applies_to_all_class
                 || (is_py
-                    && scope
-                        .class_names
-                        .iter()
-                        .any(|name| identifier_in_source(&content, name)))
+                    && scope.class_names.iter().any(|name| {
+                        requested_fixtures.contains(name) || identifier_in_source(&content, name)
+                    }))
         });
 
         let inline_fixture_scopes = if is_py {
@@ -6436,8 +6644,11 @@ pub(crate) fn discover_test_files_with_options_and_env(
                 || inline_fixture_scopes.has_module_or_dynamic);
         let has_module_fixture = inline_module_fixture
             || uses_conftest_module
+            || uses_conftest_package
             || uses_unresolved_conftest_fixture
-            || direct_mod;
+            || direct_mod
+            || direct_pkg
+            || extracted_fixtures.has_dynamic_request;
         let mut file_hints = if is_py {
             detect_file_hints(&content)
         } else {
