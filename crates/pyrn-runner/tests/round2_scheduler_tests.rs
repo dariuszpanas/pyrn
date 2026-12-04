@@ -5482,3 +5482,191 @@ async fn pr93_unresolved_external_from_imports_guard_parameterless_tests() {
         assert_eq!(rep.passed, 32, "{target}");
     }
 }
+
+#[tokio::test]
+async fn pr93_pytest11_autoload_entry_points_guard_cold_sharding() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("pytest11 repo tempdir");
+    let root = dir.path();
+    let site_stateful = tempfile::tempdir().expect("pytest11 stateful site tempdir");
+    let site_benign = tempfile::tempdir().expect("pytest11 benign site tempdir");
+    let log_dir = tempfile::tempdir().expect("pytest11 log tempdir");
+    let cache = tempfile::tempdir().expect("pytest11 cache tempdir");
+
+    let setup_log = log_dir.path().join("ep_setup.log");
+    let setup_log_py = setup_log.to_string_lossy().replace('\\', "/");
+
+    // Synthetic installed distribution on `PYTHONPATH` exposing a `[pytest11]` entry point with an
+    // `autouse=True, scope='module'` fixture asserting setup runs ONCE across all 32 parameterless tests.
+    fs::create_dir_all(site_stateful.path().join("ep_guard-0.1.0.dist-info")).unwrap();
+    fs::write(
+        site_stateful
+            .path()
+            .join("ep_guard-0.1.0.dist-info/METADATA"),
+        "Metadata-Version: 2.1\nName: ep-guard\nVersion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        site_stateful
+            .path()
+            .join("ep_guard-0.1.0.dist-info/entry_points.txt"),
+        "[pytest11]\nep_guard = ep_guard_mod\n",
+    )
+    .unwrap();
+    fs::write(
+        site_stateful.path().join("ep_guard_mod.py"),
+        format!(
+            concat!(
+                "import os, pathlib, pytest\n",
+                "LOG = pathlib.Path({log:?})\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def _ep_guard_mod_lease():\n",
+                "    with LOG.open('a', encoding='utf-8') as f:\n",
+                "        f.write(f'{{os.getpid()}}\\n')\n",
+                "    lines = [l for l in LOG.read_text(encoding='utf-8').splitlines() if l.strip()]\n",
+                "    assert len(lines) == 1, f'pytest11 autouse module fixture split across shards: {{lines}}'\n",
+                "    yield\n",
+            ),
+            log = setup_log_py,
+        ),
+    )
+    .unwrap();
+
+    // Benign function-scoped `[pytest11]` distribution on `PYTHONPATH`.
+    fs::create_dir_all(site_benign.path().join("ep_benign-0.1.0.dist-info")).unwrap();
+    fs::write(
+        site_benign
+            .path()
+            .join("ep_benign-0.1.0.dist-info/METADATA"),
+        "Metadata-Version: 2.1\nName: ep-benign\nVersion: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        site_benign
+            .path()
+            .join("ep_benign-0.1.0.dist-info/entry_points.txt"),
+        "[pytest11]\nep_benign = ep_benign_mod\n",
+    )
+    .unwrap();
+    fs::write(
+        site_benign.path().join("ep_benign_mod.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture\n",
+            "def ep_benign_fx():\n",
+            "    return 7\n",
+        ),
+    )
+    .unwrap();
+
+    fs::create_dir_all(root.join("tests")).unwrap();
+    let paramless_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+    fs::write(root.join("tests/test_paramless.py"), paramless_32).unwrap();
+
+    let join_pp = |dir_str: String| -> String {
+        match std::env::var("PYTHONPATH") {
+            Ok(existing) if !existing.trim().is_empty() => {
+                let sep = if cfg!(windows) { ";" } else { ":" };
+                format!("{dir_str}{sep}{existing}")
+            }
+            _ => dir_str,
+        }
+    };
+
+    // 1. Live 4w cold run with `[pytest11]` autouse module fixture (NO `-p`, NO `PYTEST_PLUGINS`):
+    //    stays unsharded (single setup) and passes 32/32!
+    let mut env_stateful = std::collections::BTreeMap::new();
+    env_stateful.insert(
+        "PYTHONPATH".to_owned(),
+        join_pp(site_stateful.path().to_string_lossy().into_owned()),
+    );
+    let r_auto = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env_stateful.clone(),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("4w cold run with auto-loaded pytest11 module fixture");
+    assert_eq!(r_auto.exit_code, 0, "{r_auto:?}");
+    assert_eq!(r_auto.passed, 32);
+    assert!(
+        setup_log.is_file(),
+        "pytest11 entry point must actually have been auto-loaded by pytest"
+    );
+
+    // 2. With `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, plugin does NOT load and 32/32 pass.
+    let _ = fs::remove_file(&setup_log);
+    let mut env_disabled = env_stateful.clone();
+    env_disabled.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    let r_dis = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env_disabled,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("4w cold run with PYTEST_DISABLE_PLUGIN_AUTOLOAD=1");
+    assert_eq!(r_dis.exit_code, 0, "{r_dis:?}");
+    assert_eq!(r_dis.passed, 32);
+    assert!(
+        !setup_log.exists(),
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 must prevent ep_guard from loading"
+    );
+
+    // 3. With `-p no:ep_guard`, plugin is blocked and 32/32 pass.
+    let r_blocked = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        extra_pytest_args: vec!["-p".to_owned(), "no:ep_guard".to_owned()],
+        env_overrides: env_stateful,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("4w cold run with -p no:ep_guard");
+    assert_eq!(r_blocked.exit_code, 0, "{r_blocked:?}");
+    assert_eq!(r_blocked.passed, 32);
+    assert!(
+        !setup_log.exists(),
+        "-p no:ep_guard must prevent ep_guard from loading"
+    );
+
+    // 4. Benign `[pytest11]` plugin runs cleanly across 4w cold run.
+    let mut env_benign = std::collections::BTreeMap::new();
+    env_benign.insert(
+        "PYTHONPATH".to_owned(),
+        join_pp(site_benign.path().to_string_lossy().into_owned()),
+    );
+    let r_benign = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: env_benign,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("4w cold run with benign pytest11 plugin");
+    assert_eq!(r_benign.exit_code, 0, "{r_benign:?}");
+    assert_eq!(r_benign.passed, 32);
+}

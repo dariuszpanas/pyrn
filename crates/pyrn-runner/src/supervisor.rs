@@ -9,7 +9,7 @@
 //! - Optional live NDJSON event streaming
 
 use crate::discovery::{
-    DiscoveredFile, DiscoveryOptions, compute_migrations_hash,
+    DiscoveredFile, DiscoveryEnv, DiscoveryOptions, compute_migrations_hash,
     discover_test_files_with_options_and_env, merge_explicit_allowlists, normalize_ignore_entries,
 };
 use crate::isolation::{
@@ -1085,6 +1085,19 @@ async fn execute_cold_run_inner(
         Some(v) => Some(v.to_owned()),
         None => std::env::var("PYTEST_PLUGINS").ok(),
     };
+    let disable_plugin_autoload =
+        match crate::env_fp::env_get(&cfg.env_overrides, "PYTEST_DISABLE_PLUGIN_AUTOLOAD") {
+            Some(v) if v == ENV_REMOVE_SENTINEL => false,
+            Some(v) => !v.is_empty(),
+            None => std::env::var("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+                .ok()
+                .is_some_and(|v| !v.is_empty()),
+        };
+    let env_pythonpath = match crate::env_fp::env_get(&cfg.env_overrides, "PYTHONPATH") {
+        Some(v) if v == ENV_REMOVE_SENTINEL => None,
+        Some(v) => Some(v.to_owned()),
+        None => std::env::var("PYTHONPATH").ok(),
+    };
     let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
         &cfg.project_root,
         &cfg.targets,
@@ -1095,8 +1108,14 @@ async fn execute_cold_run_inner(
             extra_pytest_args: &cfg.extra_pytest_args,
             doctest_modules: false,
         },
-        env_addopts.as_deref(),
-        env_plugins.as_deref(),
+        &DiscoveryEnv {
+            addopts: env_addopts.as_deref(),
+            plugins: env_plugins.as_deref(),
+            disable_plugin_autoload,
+            pythonpath: env_pythonpath.as_deref(),
+            python_exe: Some(cfg.python_exe.as_str()),
+            env_map: None,
+        },
     )?;
     let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(

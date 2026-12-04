@@ -764,12 +764,26 @@ pub struct DiscoveryOptions<'a> {
     pub doctest_modules: bool,
 }
 
+/// Effective environment inputs forwarded into test discovery for `PYTEST_ADDOPTS`,
+/// `PYTEST_PLUGINS`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, `PYTHONPATH`, and `pytest11`
+/// entry-point inspection.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DiscoveryEnv<'a> {
+    pub(crate) addopts: Option<&'a str>,
+    pub(crate) plugins: Option<&'a str>,
+    pub(crate) disable_plugin_autoload: bool,
+    pub(crate) pythonpath: Option<&'a str>,
+    pub(crate) python_exe: Option<&'a str>,
+    pub(crate) env_map: Option<&'a BTreeMap<String, String>>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) config: PyrnConfig,
     pub(crate) doctest_modules: bool,
     pub(crate) explicit_testpaths: bool,
     pub(crate) active_plugins: Vec<String>,
+    pub(crate) disabled_plugins: BTreeSet<String>,
     pub(crate) extra_pythonpath: Vec<String>,
     pub(crate) usefixtures: Vec<String>,
     pub(crate) asyncio_stateful_loop_scope: bool,
@@ -1789,6 +1803,7 @@ fn resolve_effective_discovery_config_with_env(
         doctest_modules: cli_doctest_modules || addopts_doctest,
         explicit_testpaths,
         active_plugins,
+        disabled_plugins,
         extra_pythonpath,
         usefixtures: extra_opts.usefixtures,
         asyncio_stateful_loop_scope,
@@ -2817,14 +2832,24 @@ pub fn discover_test_files_with_options(
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
     let env_plugins = std::env::var("PYTEST_PLUGINS").ok();
+    let disable_plugin_autoload = std::env::var("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+        .ok()
+        .is_some_and(|v| !v.is_empty());
+    let env_pythonpath = std::env::var("PYTHONPATH").ok();
     discover_test_files_with_options_and_env(
         project_root,
         targets,
         exclude_markers,
         config,
         options,
-        env_addopts.as_deref(),
-        env_plugins.as_deref(),
+        &DiscoveryEnv {
+            addopts: env_addopts.as_deref(),
+            plugins: env_plugins.as_deref(),
+            disable_plugin_autoload,
+            pythonpath: env_pythonpath.as_deref(),
+            python_exe: None,
+            env_map: None,
+        },
     )
 }
 
@@ -7410,14 +7435,99 @@ pub(crate) fn collect_matching_test_paths(
     seen
 }
 
+fn parse_pytest11_entry_points_txt(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut in_pytest11 = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            in_pytest11 = sec == "pytest11";
+            continue;
+        }
+        if !in_pytest11 {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let ep_name = lhs.trim();
+        let rhs_no_extra = rhs.split('[').next().unwrap_or(rhs).trim();
+        let mod_path = rhs_no_extra
+            .split(':')
+            .next()
+            .unwrap_or(rhs_no_extra)
+            .trim();
+        if !ep_name.is_empty() && !mod_path.is_empty() {
+            let pair = (ep_name.to_owned(), mod_path.to_owned());
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
+fn discover_pytest11_entry_points(search_dirs: &[PathBuf]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen_ep_files: HashSet<PathBuf> = HashSet::new();
+    for dir in search_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut child_paths: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        child_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in child_paths {
+            let lower = name.to_ascii_lowercase();
+            let ep_file = if lower.ends_with(".dist-info") || lower.ends_with(".egg-info") {
+                if path.is_dir() {
+                    Some(path.join("entry_points.txt"))
+                } else {
+                    None
+                }
+            } else if lower.ends_with(".egg") && path.is_dir() {
+                Some(path.join("EGG-INFO").join("entry_points.txt"))
+            } else {
+                None
+            };
+            let Some(ep_path) = ep_file else {
+                continue;
+            };
+            if !ep_path.is_file() {
+                continue;
+            }
+            let canon_ep = clean_canonical_path(
+                fs::canonicalize(&ep_path).unwrap_or_else(|_| ep_path.clone()),
+            );
+            if !seen_ep_files.insert(canon_ep) {
+                continue;
+            }
+            if let Some(text) = read_text_lossy(&ep_path) {
+                for pair in parse_pytest11_entry_points_txt(&text) {
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn discover_test_files_with_options_and_env(
     project_root: &Path,
     targets: &[String],
     exclude_markers: Option<&str>,
     config: &PyrnConfig,
     options: &DiscoveryOptions<'_>,
-    env_addopts: Option<&str>,
-    env_plugins: Option<&str>,
+    env: &DiscoveryEnv<'_>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
@@ -7427,8 +7537,8 @@ pub(crate) fn discover_test_files_with_options_and_env(
         &root_canon,
         config,
         options,
-        env_addopts,
-        env_plugins,
+        env.addopts,
+        env.plugins,
     );
     let cfg = &effective.config;
     let seen = collect_matching_test_paths(&root_canon, &resolved, &effective);
@@ -7438,11 +7548,58 @@ pub(crate) fn discover_test_files_with_options_and_env(
 
     let mut search_pythonpath = cfg.source_roots.clone();
     extend_unique_strings(&mut search_pythonpath, effective.extra_pythonpath.clone());
-    let cli_plugin_summary = resolve_cli_plugins_fixture_summary(
+
+    let plugin_search_dirs = crate::env_fp::collect_python_plugin_search_dirs(
         &root_canon,
-        &effective.active_plugins,
+        env.python_exe,
         &search_pythonpath,
+        env.pythonpath,
+        env.env_map,
     );
+    let mut plugin_pythonpath = search_pythonpath.clone();
+    for dir in &plugin_search_dirs {
+        let s = dir.to_string_lossy().into_owned();
+        if !plugin_pythonpath.iter().any(|existing| existing == &s) {
+            plugin_pythonpath.push(s);
+        }
+    }
+
+    let discovered_eps = if !env.disable_plugin_autoload || !effective.active_plugins.is_empty() {
+        discover_pytest11_entry_points(&plugin_search_dirs)
+    } else {
+        Vec::new()
+    };
+
+    let mut all_active_plugins: Vec<String> = Vec::new();
+    for plug in &effective.active_plugins {
+        // Resolve explicit `-p <ep_name>` / `PYTEST_PLUGINS=<ep_name>` through discovered
+        // `pytest11` entry points when `plug` names an entry point rather than a bare module path.
+        let resolved_mod = discovered_eps
+            .iter()
+            .find(|(ep_name, _)| ep_name == plug)
+            .map(|(_, mod_path)| mod_path.as_str())
+            .unwrap_or(plug.as_str());
+        if !all_active_plugins.iter().any(|p| p == resolved_mod) {
+            all_active_plugins.push(resolved_mod.to_owned());
+        }
+    }
+    if !env.disable_plugin_autoload {
+        for (ep_name, mod_path) in &discovered_eps {
+            if effective.disabled_plugins.contains(ep_name)
+                || effective.disabled_plugins.contains(mod_path)
+                || is_ignored_builtin_or_disabled_plugin(ep_name)
+                || is_ignored_builtin_or_disabled_plugin(mod_path)
+            {
+                continue;
+            }
+            if !all_active_plugins.iter().any(|p| p == mod_path) {
+                all_active_plugins.push(mod_path.clone());
+            }
+        }
+    }
+
+    let cli_plugin_summary =
+        resolve_cli_plugins_fixture_summary(&root_canon, &all_active_plugins, &plugin_pythonpath);
 
     let seen_entries: Vec<(String, PathBuf)> = seen.into_iter().collect();
     let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
@@ -9819,8 +9976,10 @@ mod tests {
             None,
             &cfg,
             &DiscoveryOptions::default(),
-            None,
-            Some("shared_plugin"),
+            &DiscoveryEnv {
+                plugins: Some("shared_plugin"),
+                ..DiscoveryEnv::default()
+            },
         )
         .unwrap();
         assert_eq!(f_shared.len(), 1);
@@ -9836,8 +9995,10 @@ mod tests {
             None,
             &cfg,
             &DiscoveryOptions::default(),
-            None,
-            Some("benign_plugin, , shared_plugin "),
+            &DiscoveryEnv {
+                plugins: Some("benign_plugin, , shared_plugin "),
+                ..DiscoveryEnv::default()
+            },
         )
         .unwrap();
         assert!(f_comma[0].has_module_fixture);
@@ -9849,8 +10010,10 @@ mod tests {
             None,
             &cfg,
             &DiscoveryOptions::default(),
-            None,
-            Some("external_opaque_plugin"),
+            &DiscoveryEnv {
+                plugins: Some("external_opaque_plugin"),
+                ..DiscoveryEnv::default()
+            },
         )
         .unwrap();
         assert!(f_ext[0].has_module_fixture);
@@ -9865,8 +10028,10 @@ mod tests {
             None,
             &cfg,
             &DiscoveryOptions::default(),
-            None,
-            Some("benign_plugin"),
+            &DiscoveryEnv {
+                plugins: Some("benign_plugin"),
+                ..DiscoveryEnv::default()
+            },
         )
         .unwrap();
         assert!(!f_benign[0].has_module_fixture);
@@ -9887,8 +10052,10 @@ mod tests {
                 extra_pytest_args: &["-p".to_owned(), "no:shared_plugin".to_owned()],
                 ..DiscoveryOptions::default()
             },
-            None,
-            Some("benign_plugin,shared_plugin"),
+            &DiscoveryEnv {
+                plugins: Some("benign_plugin,shared_plugin"),
+                ..DiscoveryEnv::default()
+            },
         )
         .unwrap();
         assert!(!f_blocked[0].has_module_fixture);
@@ -9898,5 +10065,192 @@ mod tests {
             u_blocked >= 4,
             "blocked -p no:shared_plugin must stay shardable, got {u_blocked}"
         );
+    }
+
+    #[test]
+    fn pytest11_autoload_entry_points_dist_egg_disable_block_benign_and_opaque() {
+        use crate::scheduler::{AffinityWorkQueue, TimingHistory};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let paramless_32: String = (0..32)
+            .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+            .collect();
+        fs::write(root.join("tests/test_paramless.py"), paramless_32).unwrap();
+        let cfg = PyrnConfig::load_from_dir(root);
+
+        // 1. Synthetic `*.dist-info/entry_points.txt` with `autouse=True, scope='module'` fixture.
+        let site_stateful = tempfile::tempdir().unwrap();
+        fs::create_dir_all(site_stateful.path().join("auto_guard-1.0.dist-info")).unwrap();
+        fs::write(
+            site_stateful
+                .path()
+                .join("auto_guard-1.0.dist-info/entry_points.txt"),
+            "[pytest11]\nauto_guard = auto_guard_pkg.plugin:Plugin [test]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(site_stateful.path().join("auto_guard_pkg")).unwrap();
+        fs::write(site_stateful.path().join("auto_guard_pkg/__init__.py"), "").unwrap();
+        fs::write(
+            site_stateful.path().join("auto_guard_pkg/plugin.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def _auto_ep_guard():\n",
+                "    yield\n",
+            ),
+        )
+        .unwrap();
+        let pp_stateful = site_stateful.path().to_string_lossy().into_owned();
+
+        // Autoload active -> pinned (1 unit).
+        let (f_auto, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                pythonpath: Some(&pp_stateful),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(f_auto[0].has_module_fixture);
+        let (_q, u_auto, _) =
+            AffinityWorkQueue::build(&f_auto, &TimingHistory::default(), 16, true, None, None);
+        assert_eq!(u_auto, 1);
+
+        // `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` -> shardable (>= 4 units).
+        let (f_no_auto, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                disable_plugin_autoload: true,
+                pythonpath: Some(&pp_stateful),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(!f_no_auto[0].has_module_fixture);
+        let (_q, u_no_auto, _) =
+            AffinityWorkQueue::build(&f_no_auto, &TimingHistory::default(), 16, true, None, None);
+        assert!(u_no_auto >= 4);
+
+        // `-p no:auto_guard` -> shardable (>= 4 units).
+        let (f_blocked, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions {
+                extra_pytest_args: &["-p".to_owned(), "no:auto_guard".to_owned()],
+                ..DiscoveryOptions::default()
+            },
+            &DiscoveryEnv {
+                pythonpath: Some(&pp_stateful),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(!f_blocked[0].has_module_fixture);
+        let (_q, u_blocked, _) =
+            AffinityWorkQueue::build(&f_blocked, &TimingHistory::default(), 16, true, None, None);
+        assert!(u_blocked >= 4);
+
+        // 2. Benign function-scoped `[pytest11]` plugin -> stays shardable (>= 4 units).
+        let site_benign = tempfile::tempdir().unwrap();
+        fs::create_dir_all(site_benign.path().join("benign_ep-1.0.dist-info")).unwrap();
+        fs::write(
+            site_benign
+                .path()
+                .join("benign_ep-1.0.dist-info/entry_points.txt"),
+            "[pytest11]\nbenign_ep = benign_ep_mod\n",
+        )
+        .unwrap();
+        fs::write(
+            site_benign.path().join("benign_ep_mod.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture\n",
+                "def benign_ep_fx():\n",
+                "    return 1\n",
+            ),
+        )
+        .unwrap();
+        let pp_benign = site_benign.path().to_string_lossy().into_owned();
+        let (f_benign, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                pythonpath: Some(&pp_benign),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(!f_benign[0].has_module_fixture);
+        let (_q, u_benign, _) =
+            AffinityWorkQueue::build(&f_benign, &TimingHistory::default(), 16, true, None, None);
+        assert!(u_benign >= 4);
+
+        // 3. Unresolvable/opaque `[pytest11]` entry point in `.egg-info` -> fails closed (1 unit).
+        let site_opaque = tempfile::tempdir().unwrap();
+        fs::create_dir_all(site_opaque.path().join("opaque_ep.egg-info")).unwrap();
+        fs::write(
+            site_opaque
+                .path()
+                .join("opaque_ep.egg-info/entry_points.txt"),
+            "[pytest11]\nopaque_ep = nonexistent_compiled_ext.hooks\n",
+        )
+        .unwrap();
+        let pp_opaque = site_opaque.path().to_string_lossy().into_owned();
+        let (f_opaque, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                pythonpath: Some(&pp_opaque),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(f_opaque[0].has_module_fixture);
+        let (_q, u_opaque, _) =
+            AffinityWorkQueue::build(&f_opaque, &TimingHistory::default(), 16, true, None, None);
+        assert_eq!(u_opaque, 1);
+
+        // 4. `.egg/EGG-INFO/entry_points.txt` also discovered cleanly.
+        let site_egg = tempfile::tempdir().unwrap();
+        fs::create_dir_all(site_egg.path().join("legacy_ep-1.0.egg/EGG-INFO")).unwrap();
+        fs::write(
+            site_egg
+                .path()
+                .join("legacy_ep-1.0.egg/EGG-INFO/entry_points.txt"),
+            "[pytest11]\nlegacy_ep = missing_legacy_mod\n",
+        )
+        .unwrap();
+        let pp_egg = site_egg.path().to_string_lossy().into_owned();
+        let (f_egg, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests/test_paramless.py".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                pythonpath: Some(&pp_egg),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(f_egg[0].has_module_fixture);
     }
 }
