@@ -7,6 +7,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Fixed
+
+- Update the repository's YAGA review actions to recognize authenticated clean Codex security
+  receipts without treating them as code approval or clearing outstanding findings. Preserve
+  the existing review policies, admission checks, and default-branch trust boundary.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
