@@ -87,7 +87,10 @@ pub struct ProgressSnapshot {
     pub units_total: usize,
     pub passed: usize,
     pub failed: usize,
+    pub errors: usize,
     pub skipped: usize,
+    pub xfailed: usize,
+    pub xpassed: usize,
     pub active_workers: usize,
     pub total_workers: usize,
     pub latest_nodeid: Option<String>,
@@ -120,18 +123,26 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
     }
 
     let denom = snap.total_collected.max(snap.completed);
-    let skipped_plain = if snap.skipped > 0 {
-        format!(" {} skipped", snap.skipped)
-    } else {
-        String::new()
-    };
+    let mut extras_plain = String::new();
+    if snap.errors > 0 {
+        extras_plain.push_str(&format!(" {} errors", snap.errors));
+    }
+    if snap.skipped > 0 {
+        extras_plain.push_str(&format!(" {} skipped", snap.skipped));
+    }
+    if snap.xfailed > 0 {
+        extras_plain.push_str(&format!(" {} xfailed", snap.xfailed));
+    }
+    if snap.xpassed > 0 {
+        extras_plain.push_str(&format!(" {} xpassed", snap.xpassed));
+    }
     let head_plain = format!(
         "{spin} {}/{}  {} passed {} failed{}  w:{}/{}  {:.1}s",
         snap.completed,
         denom,
         snap.passed,
         snap.failed,
-        skipped_plain,
+        extras_plain,
         snap.active_workers,
         snap.total_workers,
         snap.elapsed_secs.max(0.0),
@@ -166,13 +177,21 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
     } else {
         "\x1b[2m"
     };
-    let skipped_styled = if snap.skipped > 0 {
-        format!(" \x1b[33m{} skipped\x1b[0m", snap.skipped)
-    } else {
-        String::new()
-    };
+    let mut extras_styled = String::new();
+    if snap.errors > 0 {
+        extras_styled.push_str(&format!(" \x1b[1;31m{} errors\x1b[0m", snap.errors));
+    }
+    if snap.skipped > 0 {
+        extras_styled.push_str(&format!(" \x1b[33m{} skipped\x1b[0m", snap.skipped));
+    }
+    if snap.xfailed > 0 {
+        extras_styled.push_str(&format!(" \x1b[33m{} xfailed\x1b[0m", snap.xfailed));
+    }
+    if snap.xpassed > 0 {
+        extras_styled.push_str(&format!(" \x1b[1;33m{} xpassed\x1b[0m", snap.xpassed));
+    }
     let mut styled = format!(
-        "\x1b[36m{spin}\x1b[0m \x1b[1m{}/{}\x1b[0m  \x1b[32m{} passed\x1b[0m {fail_color}{} failed\x1b[0m{skipped_styled}  \x1b[2mw:{}/{}  {:.1}s\x1b[0m",
+        "\x1b[36m{spin}\x1b[0m \x1b[1m{}/{}\x1b[0m  \x1b[32m{} passed\x1b[0m {fail_color}{} failed\x1b[0m{extras_styled}  \x1b[2mw:{}/{}  {:.1}s\x1b[0m",
         snap.completed,
         denom,
         snap.passed,
@@ -230,7 +249,10 @@ pub struct LiveProgress {
     units_done: AtomicUsize,
     passed: AtomicUsize,
     failed: AtomicUsize,
+    errors: AtomicUsize,
     skipped: AtomicUsize,
+    xfailed: AtomicUsize,
+    xpassed: AtomicUsize,
     active_workers: AtomicUsize,
     spinner_tick: AtomicUsize,
     last_render_ms: AtomicU64,
@@ -276,7 +298,10 @@ impl LiveProgress {
             units_done: AtomicUsize::new(0),
             passed: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
+            xfailed: AtomicUsize::new(0),
+            xpassed: AtomicUsize::new(0),
             active_workers: AtomicUsize::new(0),
             spinner_tick: AtomicUsize::new(0),
             last_render_ms: AtomicU64::new(0),
@@ -329,13 +354,19 @@ impl LiveProgress {
             TestOutcome::Passed | TestOutcome::Cached | TestOutcome::Flaky => {
                 self.passed.fetch_add(1, Ordering::Relaxed);
             }
-            TestOutcome::Skipped | TestOutcome::Xfailed | TestOutcome::Xpassed => {
+            TestOutcome::Skipped => {
                 self.skipped.fetch_add(1, Ordering::Relaxed);
             }
-            TestOutcome::Failed
-            | TestOutcome::Error
-            | TestOutcome::TimedOut
-            | TestOutcome::Crashed => {
+            TestOutcome::Xfailed => {
+                self.xfailed.fetch_add(1, Ordering::Relaxed);
+            }
+            TestOutcome::Xpassed => {
+                self.xpassed.fetch_add(1, Ordering::Relaxed);
+            }
+            TestOutcome::Error => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+            }
+            TestOutcome::Failed | TestOutcome::TimedOut | TestOutcome::Crashed => {
                 self.failed.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -402,7 +433,10 @@ impl LiveProgress {
             units_total: self.units_total,
             passed: self.passed.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
             skipped: self.skipped.load(Ordering::Relaxed),
+            xfailed: self.xfailed.load(Ordering::Relaxed),
+            xpassed: self.xpassed.load(Ordering::Relaxed),
             active_workers: self.active_workers.load(Ordering::Relaxed),
             total_workers: self.total_workers,
             latest_nodeid: self.latest_nodeid.lock().ok().and_then(|g| g.clone()),
@@ -570,7 +604,10 @@ mod tests {
             units_total: 8,
             passed: 15,
             failed: 2,
+            errors: 0,
             skipped: 1,
+            xfailed: 0,
+            xpassed: 0,
             active_workers: 4,
             total_workers: 6,
             latest_nodeid: Some(
@@ -620,5 +657,23 @@ mod tests {
         let collect_line = format_progress_line(&collect_snap, 80, false);
         assert!(collect_line.contains("collecting 75 tests"));
         assert!(collect_line.contains("units 2/5"));
+
+        let xfail_snap = ProgressSnapshot {
+            completed: 5,
+            total_collected: 5,
+            passed: 1,
+            failed: 1,
+            errors: 1,
+            skipped: 0,
+            xfailed: 1,
+            xpassed: 1,
+            active_workers: 1,
+            total_workers: 1,
+            ..ProgressSnapshot::default()
+        };
+        let xfail_line = format_progress_line(&xfail_snap, 120, false);
+        assert!(xfail_line.contains("1 errors"), "{xfail_line}");
+        assert!(xfail_line.contains("1 xfailed"), "{xfail_line}");
+        assert!(xfail_line.contains("1 xpassed"), "{xfail_line}");
     }
 }
