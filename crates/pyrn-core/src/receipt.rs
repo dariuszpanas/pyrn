@@ -216,6 +216,12 @@ pub struct CompactReceipt {
     pub tests_passed: usize,
     pub tests_failed: usize,
     pub tests_skipped: usize,
+    #[serde(default)]
+    pub tests_xfailed: usize,
+    #[serde(default)]
+    pub tests_xpassed: usize,
+    #[serde(default)]
+    pub tests_errors: usize,
     pub tests_flaky: usize,
     pub worker_restarts: u32,
     pub fast_path_tests: usize,
@@ -285,6 +291,74 @@ pub enum StreamEvent {
         timed_out: usize,
         crashed: usize,
     },
+}
+
+fn default_run_finished_event_type() -> String {
+    "run_finished".to_owned()
+}
+
+/// Detailed NDJSON `run_finished` event including `errors`, `xfailed`, and `xpassed` counts.
+///
+/// Serializes with `"type": "run_finished"` and all [`StreamEvent::RunFinished`] fields plus
+/// `errors`, `xfailed`, and `xpassed` so consumers deserializing into [`StreamEvent`] remain
+/// backwards-compatible while full NDJSON consumers observe complete outcome counts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFinishedDetailed {
+    #[serde(rename = "type", default = "default_run_finished_event_type")]
+    pub event_type: String,
+    pub verdict: ExecVerdict,
+    pub exit_code: i32,
+    pub wall_ms: u64,
+    pub passed: usize,
+    pub cached: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    #[serde(default)]
+    pub errors: usize,
+    #[serde(default)]
+    pub xfailed: usize,
+    #[serde(default)]
+    pub xpassed: usize,
+    pub flaky: usize,
+    pub timed_out: usize,
+    pub crashed: usize,
+}
+
+impl RunFinishedDetailed {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        verdict: ExecVerdict,
+        exit_code: i32,
+        wall_ms: u64,
+        passed: usize,
+        cached: usize,
+        failed: usize,
+        skipped: usize,
+        errors: usize,
+        xfailed: usize,
+        xpassed: usize,
+        flaky: usize,
+        timed_out: usize,
+        crashed: usize,
+    ) -> Self {
+        Self {
+            event_type: default_run_finished_event_type(),
+            verdict,
+            exit_code,
+            wall_ms,
+            passed,
+            cached,
+            failed,
+            skipped,
+            errors,
+            xfailed,
+            xpassed,
+            flaky,
+            timed_out,
+            crashed,
+        }
+    }
 }
 
 /// Structured integer metrics block formatted as `<PREFIX> key=<i64>` lines for CI telemetry.
