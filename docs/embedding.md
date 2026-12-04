@@ -150,7 +150,7 @@ Key soundness invariants:
 | `impact` | `ImpactResult` | Effective tier, fallback reasons, `symbol_pruned_edges`, `reduction_pct`, and per-file `impacted` reasons. |
 | `selected_files` | `Vec<String>` | Sorted repo-relative test file paths to execute. |
 | `selected_nodeids` | `Vec<String>` | Static test nodeids belonging to `selected_files`. |
-| `cache_keys` | `Vec<TestCacheKeyRecord>` | 64-hex `pyrn.test-key.v1` cache keys and `CacheSafety` per discovered test node. |
+| `cache_keys` | `Vec<TestCacheKeyRecord>` | 64-hex `pyrn.test-key.v2` cache keys and `CacheSafety` per discovered test node. |
 | `metrics` | `RunMetrics` | Ready for `.to_kv_line(prefix)` / `.to_kv_lines(prefix)`. |
 | `receipt` | `CompactReceipt` | Bounded `pyrn.receipt.v1` receipt (`receipt.to_bounded_json().len() <= MAX_RECEIPT_BYTES`). |
 | `parse_and_hash_ms` | `f64` | Parallel Rust AST parse + BLAKE3 time (ms). |
@@ -237,11 +237,11 @@ Embedders implementing custom cache stores or verification ledgers can reuse `py
 | Constant | Value | Used for |
 | --- | --- | --- |
 | `DOMAIN_RAW_BLOB` | `"pyrn.blob.raw.v1"` | Raw file content bytes |
-| `DOMAIN_AST_BLOB` | `"pyrn.blob.ast.v1"` | Canonical comment/whitespace-invariant module AST |
-| `DOMAIN_AST_SYMBOL` | `"pyrn.symbol.ast.v1"` | Canonical top-level symbol / test function AST |
-| `DOMAIN_AST_PREAMBLE` | `"pyrn.preamble.ast.v1"` | Executable module-level preamble statements |
-| `DOMAIN_TEST_KEY` | `"pyrn.test-key.v1"` | Per-test content-addressed cache key |
-| `DOMAIN_COLLECTION_KEY` | `"pyrn.collection-key.v1"` | Per-file empty-collection cache key |
+| `DOMAIN_AST_BLOB` | `"pyrn.blob.ast.v2"` | Canonical comment/whitespace-invariant module AST |
+| `DOMAIN_AST_SYMBOL` | `"pyrn.symbol.ast.v2"` | Canonical top-level symbol / test function AST |
+| `DOMAIN_AST_PREAMBLE` | `"pyrn.preamble.ast.v2"` | Executable module-level preamble statements |
+| `DOMAIN_TEST_KEY` | `"pyrn.test-key.v2"` | Per-test content-addressed cache key |
+| `DOMAIN_COLLECTION_KEY` | `"pyrn.collection-key.v2"` | Per-file empty-collection cache key |
 | `DOMAIN_ENV_FP` | `"pyrn.env-fp.v1"` | Environment fingerprint |
 | `DOMAIN_PROJECT_FP` | `"pyrn.project-fp.v1"` | Project identity fingerprint |
 
