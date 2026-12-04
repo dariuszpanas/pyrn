@@ -2210,3 +2210,233 @@ async fn pr89_inherited_class_lifecycle_hooks_resolve_bases_and_fail_closed() {
         assert_eq!(r_cold.passed, 64, "{target} expected 64 passed");
     }
 }
+
+#[tokio::test]
+async fn pr92_dynamic_fixture_scopes_fail_closed_and_preserve_empty_addopts_quotes() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    // 1. Non-literal / dynamic `@pytest.fixture(scope=...)` (variable `SCOPE = "module"`,
+    //    callable `scope=choose_scope`, ternary expression, and dynamic conftest fixture)
+    //    must fail closed (`has_module_fixture = true`, 1 shard), while provably `"function"`
+    //    or default-scope fixtures remain cold-shardable.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/conftest_dyn")).unwrap();
+
+        let mut var_scope = String::from(concat!(
+            "import pytest\n\n",
+            "SCOPE = 'module'\n\n",
+            "@pytest.fixture(scope=SCOPE)\n",
+            "def shared_state():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+        ));
+        for i in 0..32 {
+            var_scope.push_str(&format!(
+                "def test_var_{i:02}(shared_state):\n    shared_state['calls'] += 1\n"
+            ));
+        }
+        fs::write(root.join("tests/test_dyn_var_scope.py"), var_scope).unwrap();
+
+        let mut callable_scope = String::from(concat!(
+            "import pytest\n\n",
+            "def choose_scope(fixture_name, config):\n",
+            "    return 'module'\n\n",
+            "@pytest.fixture(scope=choose_scope)\n",
+            "def shared_callable():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+        ));
+        for i in 0..32 {
+            callable_scope.push_str(&format!(
+                "def test_call_{i:02}(shared_callable):\n    shared_callable['calls'] += 1\n"
+            ));
+        }
+        fs::write(
+            root.join("tests/test_dyn_callable_scope.py"),
+            callable_scope,
+        )
+        .unwrap();
+
+        let mut ternary_scope = String::from(concat!(
+            "import pytest\n\n",
+            "FAST = False\n\n",
+            "@pytest.fixture(scope='function' if FAST else 'module')\n",
+            "def shared_ternary():\n",
+            "    return {'ok': True}\n\n",
+        ));
+        for i in 0..32 {
+            ternary_scope.push_str(&format!(
+                "def test_tern_{i:02}(shared_ternary):\n    assert shared_ternary['ok']\n"
+            ));
+        }
+        fs::write(root.join("tests/test_dyn_ternary_scope.py"), ternary_scope).unwrap();
+
+        let mut fn_scope = String::from(concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='function')\n",
+            "def fresh_val():\n",
+            "    return 7\n\n",
+            "@pytest.fixture\n",
+            "def default_val():\n",
+            "    return 3\n\n",
+        ));
+        for i in 0..32 {
+            fn_scope.push_str(&format!(
+                "def test_fn_{i:02}(fresh_val, default_val):\n    assert fresh_val + default_val == 10\n"
+            ));
+        }
+        fs::write(root.join("tests/test_static_fn_scope.py"), fn_scope).unwrap();
+
+        fs::write(
+            root.join("tests/conftest_dyn/conftest.py"),
+            concat!(
+                "import pytest\n\n",
+                "def pick_scope(fixture_name, config):\n",
+                "    return 'module'\n\n",
+                "@pytest.fixture(scope=pick_scope)\n",
+                "def shared_conftest():\n",
+                "    state = {'calls': 0}\n",
+                "    yield state\n",
+                "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n",
+            ),
+        )
+        .unwrap();
+        let mut uses_cf = String::new();
+        for i in 0..32 {
+            uses_cf.push_str(&format!(
+                "def test_cf_{i:02}(shared_conftest):\n    shared_conftest['calls'] += 1\n"
+            ));
+        }
+        fs::write(
+            root.join("tests/conftest_dyn/test_uses_dyn_conftest.py"),
+            uses_cf,
+        )
+        .unwrap();
+        let mut plain_cf = String::new();
+        for i in 0..32 {
+            plain_cf.push_str(&format!("def test_plain_{i:02}():\n    assert True\n"));
+        }
+        fs::write(
+            root.join("tests/conftest_dyn/test_unrelated_stateless.py"),
+            plain_cf,
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        for rel in [
+            "tests/test_dyn_var_scope.py",
+            "tests/test_dyn_callable_scope.py",
+            "tests/test_dyn_ternary_scope.py",
+            "tests/conftest_dyn/test_uses_dyn_conftest.py",
+        ] {
+            let f = find(rel);
+            assert!(
+                f.has_module_fixture,
+                "{rel} must conservatively set has_module_fixture=true for dynamic scope"
+            );
+            let (_q, units, _) = AffinityWorkQueue::build(
+                std::slice::from_ref(&f),
+                &TimingHistory::default(),
+                16,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+            let rec =
+                recommend_worker_count(std::slice::from_ref(&f), &TimingHistory::default(), 16);
+            assert_eq!(rec, 1, "{rel} must recommend 1 worker on cold run");
+        }
+
+        for rel in [
+            "tests/test_static_fn_scope.py",
+            "tests/conftest_dyn/test_unrelated_stateless.py",
+        ] {
+            let f = find(rel);
+            assert!(
+                !f.has_module_fixture,
+                "{rel} must stay stateless (has_module_fixture=false)"
+            );
+            let (_q, units, _) = AffinityWorkQueue::build(
+                std::slice::from_ref(&f),
+                &TimingHistory::default(),
+                16,
+                true,
+                None,
+                None,
+            );
+            assert!(
+                units >= 4,
+                "{rel} must still cold-shard across workers, got {units}"
+            );
+        }
+
+        for target in [
+            "tests/test_dyn_var_scope.py",
+            "tests/test_dyn_callable_scope.py",
+            "tests/conftest_dyn/test_uses_dyn_conftest.py",
+        ] {
+            let run_cfg = RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py.clone(),
+                targets: vec![target.to_owned()],
+                workers: Some(4),
+                shard_heavy: true,
+                cache_dir: Some(cache.path().to_path_buf()),
+                ..RunConfig::default()
+            };
+            let r_cold = execute_cold_run(&run_cfg)
+                .await
+                .expect("dynamic scope cold run");
+            assert_eq!(r_cold.exit_code, 0, "{target} cold run failed: {r_cold:?}");
+            assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
+        }
+    }
+
+    // 2. `PYTEST_ADDOPTS='-k ""'` and `PYTEST_ADDOPTS="-m ''"` must preserve the empty quoted
+    //    argument end-to-end instead of dropping it and crashing pytest.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/test_basic.py"),
+            "def test_one():\n    assert 1 + 1 == 2\n\ndef test_two():\n    assert 2 + 2 == 4\n",
+        )
+        .unwrap();
+
+        for addopts in [r#"-k """#, "-m ''", r#"-k "" -m ''"#] {
+            let mut env_overrides = std::collections::BTreeMap::new();
+            env_overrides.insert("PYTEST_ADDOPTS".to_owned(), addopts.to_owned());
+            let run_cfg = RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py.clone(),
+                targets: vec!["tests/test_basic.py".to_owned()],
+                workers: Some(2),
+                cache_dir: Some(cache.path().to_path_buf()),
+                env_overrides,
+                ..RunConfig::default()
+            };
+            let r_cold = execute_cold_run(&run_cfg)
+                .await
+                .expect("empty quoted PYTEST_ADDOPTS cold run");
+            assert_eq!(
+                r_cold.exit_code, 0,
+                "PYTEST_ADDOPTS={addopts:?} failed (likely dropped empty arg): {r_cold:?}"
+            );
+            assert_eq!(
+                r_cold.passed, 2,
+                "PYTEST_ADDOPTS={addopts:?} expected 2 passed"
+            );
+        }
+    }
+}
