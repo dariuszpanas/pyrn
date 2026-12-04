@@ -1109,12 +1109,17 @@ fn r2_34_parametrized_session_fixture_and_linked_conftest_across_units() {
 from pathlib import Path
 
 LOG = Path({:?})
+ACTIVE_RESOURCE = [None]
 
 @pytest.fixture(scope="session", params=["alpha", "beta"])
 def shared_param(request):
+    assert ACTIVE_RESOURCE[0] is None, f"previous param {{ACTIVE_RESOURCE[0]}} was not finalized before {{request.param}}"
+    ACTIVE_RESOURCE[0] = request.param
     with LOG.open("a", encoding="utf-8") as f:
         f.write(f"setup:{{request.param}}\n")
     yield request.param
+    assert ACTIVE_RESOURCE[0] == request.param, f"active resource mismatch: {{ACTIVE_RESOURCE[0]}} != {{request.param}}"
+    ACTIVE_RESOURCE[0] = None
     with LOG.open("a", encoding="utf-8") as f:
         f.write(f"teardown:{{request.param}}\n")
 "#,
@@ -1130,6 +1135,11 @@ def shared_param(request):
     fs::write(
         repo.join("tests/test_u2.py"),
         "def test_2(shared_param):\n    assert shared_param in ('alpha', 'beta')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_u3.py"),
+        "def test_3(shared_param):\n    assert shared_param in ('alpha', 'beta')\n",
     )
     .unwrap();
 
@@ -1153,27 +1163,7 @@ def shared_param(request):
     .unwrap();
 
     let link_dir = repo.join("tests/linked_sub");
-    let link_created = {
-        #[cfg(windows)]
-        {
-            Command::new("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &link_dir.to_string_lossy(),
-                    &ext_sub.to_string_lossy(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&ext_sub, &link_dir).is_ok()
-        }
-    };
+    let link_created = create_dir_link(&link_dir, &ext_sub);
 
     let mut w = WorkerHarness::spawn(
         &python,
@@ -1182,19 +1172,49 @@ def shared_param(request):
             "conftest_seed_dir": repo.join("tests").to_string_lossy(),
         }),
     );
-    for (uid, path) in [("u1", "tests/test_u1.py"), ("u2", "tests/test_u2.py")] {
-        let evs = w.run_unit(serde_json::json!({
-            "cmd": "run_unit",
-            "unit_id": uid,
-            "paths": [path],
-        }));
-        let res: Vec<&Value> = evs.iter().filter(|e| e["event"] == "test_result").collect();
-        assert_eq!(res.len(), 2, "{uid} expected 2 param tests: {evs:?}");
-        assert!(
-            res.iter().all(|r| r["outcome"] == "passed"),
-            "{uid}: {res:?}"
-        );
-    }
+    // Unit 1 runs alpha (setup + teardown) then beta (setup, stays active at unit end).
+    let evs1 = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_u1.py"],
+    }));
+    let res1: Vec<&Value> = evs1
+        .iter()
+        .filter(|e| e["event"] == "test_result")
+        .collect();
+    assert_eq!(res1.len(), 2, "u1 expected 2 param tests: {evs1:?}");
+    assert!(
+        res1.iter().all(|r| r["outcome"] == "passed"),
+        "u1: {res1:?}"
+    );
+
+    // Unit 2 runs the SAME active parameter (`beta`) -> reuses active instance without re-setup.
+    let evs2 = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u2",
+        "paths": ["tests/test_u2.py"],
+        "explicit_nodeids": ["tests/test_u2.py::test_2[beta]"],
+    }));
+    let res2: Vec<&Value> = evs2
+        .iter()
+        .filter(|e| e["event"] == "test_result")
+        .collect();
+    assert_eq!(res2.len(), 1, "u2 expected 1 param test: {evs2:?}");
+    assert_eq!(res2[0]["outcome"], "passed", "u2: {res2:?}");
+
+    // Unit 3 switches back to `alpha` -> finalizes `beta` first, then sets up `alpha`.
+    let evs3 = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u3",
+        "paths": ["tests/test_u3.py"],
+        "explicit_nodeids": ["tests/test_u3.py::test_3[alpha]"],
+    }));
+    let res3: Vec<&Value> = evs3
+        .iter()
+        .filter(|e| e["event"] == "test_result")
+        .collect();
+    assert_eq!(res3.len(), 1, "u3 expected 1 param test: {evs3:?}");
+    assert_eq!(res3[0]["outcome"], "passed", "u3: {res3:?}");
 
     if link_created {
         for (uid, path) in [
@@ -1225,19 +1245,21 @@ def shared_param(request):
         .lines()
         .map(str::to_owned)
         .collect();
-    let setups = log_lines.iter().filter(|l| l.starts_with("setup:")).count();
-    let teardowns = log_lines
-        .iter()
-        .filter(|l| l.starts_with("teardown:"))
-        .count();
     assert_eq!(
-        setups, 2,
-        "parametrized session fixture must setup once per param across units, got: {log_lines:?}"
+        log_lines,
+        vec![
+            "setup:alpha",
+            "teardown:alpha",
+            "setup:beta",
+            "teardown:beta",
+            "setup:alpha",
+            "teardown:alpha",
+        ],
+        "parametrized session fixture must finalize prior param before switching while reusing active same-param across units"
     );
-    assert_eq!(
-        teardowns, 2,
-        "parametrized session fixture must teardown once per param at worker exit, got: {log_lines:?}"
-    );
+    if link_created {
+        let _ = fs::remove_dir(&link_dir);
+    }
 }
 
 #[tokio::test]

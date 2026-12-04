@@ -2542,226 +2542,63 @@ def _fixture_params_equal(a: Any, b: Any) -> bool:
         return False
 
 
-_NO_PARAM = object()
-
-
-def _cache_keys_equal(a: Any, b: Any) -> bool:
-    if a is b:
-        return True
-    if isinstance(a, tuple) and isinstance(b, tuple):
-        if len(a) != len(b):
-            return False
-        return all(_cache_keys_equal(x, y) for x, y in zip(a, b))
-    try:
-        return bool(a == b)
-    except Exception:
-        return a is b
-
-
-def _wrap_session_fdef_param_cache(
-    fdef: Any,
-    in_final_session_teardown: list[bool],
-) -> None:
-    """Wrap a `scope='session'` FixtureDef so parametrized session fixtures preserve all param instances across units."""
-    if getattr(fdef, "scope", None) != "session":
-        return
-    if getattr(fdef, "_pyrn_param_wrapped", False):
-        return
-    orig_execute = getattr(fdef, "execute", None)
-    orig_finish = getattr(fdef, "finish", None)
-    if not callable(orig_execute) or not callable(orig_finish):
-        return
-
-    import functools
-
-    # List of (composite_key, cached_result, finalizers, subrequest) — list handles unhashable params.
-    param_cache: list[tuple[Any, Any, list[Any], Any]] = []
-    fdef._pyrn_param_cache = param_cache
-    fdef._pyrn_active_key = _NO_PARAM
-    fdef._pyrn_active_req = None
-    fdef._pyrn_param_wrapped = True
-
-    def _teardown_non_session_child_finalizers(fins: list[Any]) -> list[Any]:
-        kept: list[Any] = []
-        to_run: list[Any] = []
-        for fn in fins:
-            if isinstance(fn, functools.partial):
-                bound_self = getattr(fn.func, "__self__", None)
-                if (
-                    bound_self is not None
-                    and hasattr(bound_self, "scope")
-                    and getattr(bound_self, "scope", None) != "session"
-                ):
-                    to_run.append(fn)
-                    continue
-            kept.append(fn)
-        for fn in reversed(to_run):
-            fn()
-        return kept
-
-    def _wrapped_execute(request: Any) -> Any:
-        parent_keys: list[Any] = []
-        for argname in getattr(fdef, "argnames", ()) or ():
-            pdef = request._get_active_fixturedef(argname)
-            parent_keys.append(getattr(pdef, "_pyrn_active_key", _NO_PARAM))
-
-        own_key = fdef.cache_key(request)
-        comp_key = (own_key, tuple(parent_keys))
-
-        if fdef.cached_result is not None:
-            cur_key = getattr(fdef, "_pyrn_active_key", _NO_PARAM)
-            if cur_key is _NO_PARAM:
-                # Populated before wrapper was attached (non-parametrized or initial param).
-                if _cache_keys_equal(fdef.cached_result[1], own_key) and all(
-                    pk is _NO_PARAM for pk in parent_keys
-                ):
-                    fdef._pyrn_active_key = comp_key
-                    if fdef.cached_result[2] is not None:
-                        exc, exc_tb = fdef.cached_result[2]
-                        raise exc.with_traceback(exc_tb)
-                    return fdef.cached_result[0]
-            elif _cache_keys_equal(cur_key, comp_key):
-                if fdef.cached_result[2] is not None:
-                    exc, exc_tb = fdef.cached_result[2]
-                    raise exc.with_traceback(exc_tb)
-                return fdef.cached_result[0]
-
-            # Switching between parametrized session instances: tear down any non-session
-            # dependent fixtures (module/class/function) and stash this session instance!
-            remaining_fins = _teardown_non_session_child_finalizers(list(fdef._finalizers))
-            param_cache.append(
-                (
-                    cur_key if cur_key is not _NO_PARAM else (fdef.cached_result[1], ()),
-                    fdef.cached_result,
-                    remaining_fins,
-                    getattr(fdef, "_pyrn_active_req", None),
-                )
-            )
-            fdef.cached_result = None
-            fdef._finalizers.clear()
-            fdef._pyrn_active_key = _NO_PARAM
-
-        # Check stashed param instances for a cache hit.
-        for idx, (stashed_key, stashed_res, stashed_fins, stashed_req) in enumerate(param_cache):
-            if _cache_keys_equal(stashed_key, comp_key):
-                param_cache.pop(idx)
-                fdef.cached_result = stashed_res
-                fdef._finalizers[:] = stashed_fins
-                fdef._pyrn_active_key = stashed_key
-                fdef._pyrn_active_req = stashed_req
-                if stashed_res[2] is not None:
-                    exc, exc_tb = stashed_res[2]
-                    raise exc.with_traceback(exc_tb)
-                return stashed_res[0]
-
-        # Cold setup for this param combination.
-        try:
-            return orig_execute(request)
-        finally:
-            if fdef.cached_result is not None:
-                fdef._pyrn_active_key = comp_key
-                fdef._pyrn_active_req = request
-
-    def _wrapped_finish(request: Any) -> None:
-        if not in_final_session_teardown[0]:
-            return orig_finish(request)
-        exceptions: list[BaseException] = []
-        if fdef.cached_result is not None:
-            try:
-                orig_finish(request)
-            except BaseException as exc:
-                exceptions.append(exc)
-        fdef._pyrn_active_key = _NO_PARAM
-        fdef._pyrn_active_req = None
-        while param_cache:
-            _, stashed_res, stashed_fins, stashed_req = param_cache.pop()
-            fdef.cached_result = stashed_res
-            fdef._finalizers[:] = stashed_fins
-            try:
-                orig_finish(stashed_req if stashed_req is not None else request)
-            except BaseException as exc:
-                exceptions.append(exc)
-        if len(exceptions) == 1:
-            raise exceptions[0]
-        if len(exceptions) > 1:
-            raise BaseExceptionGroup(
-                f'errors while tearing down session fixture "{getattr(fdef, "argname", "")}"',
-                exceptions,
-            )
-
-    fdef.execute = _wrapped_execute
-    fdef.finish = _wrapped_finish
-
-
 def _install_session_fixture_preserver(
     session: Any,
     saved_session_fdefs: dict[tuple[str, str], list[Any]],
-    in_final_session_teardown: list[bool],
 ) -> None:
-    """Wrap FixtureManager.parsefactories so scope='session' FixtureDefs preserve cached instances across units."""
+    """Wrap FixtureManager.parsefactories so scope='session' FixtureDefs preserve active instances across units.
+
+    Preserves the active `FixtureDef` (and its currently cached parameter instance) across
+    units while leaving pytest's own `FixtureDef.execute` / `FixtureDef.finish` untouched so
+    switching parameters finalizes the previous parameter instance before setting up the next.
+    """
     fm = getattr(session, "_fixturemanager", None)
     if fm is None or not hasattr(fm, "_arg2node2fixturedefs"):
         return
-
-    # Wrap any scope='session' fixtures already loaded at boot (e.g. root/seed conftest.py).
-    arg2node2defs_init = getattr(fm, "_arg2node2fixturedefs", None)
-    if isinstance(arg2node2defs_init, dict):
-        for node_map in arg2node2defs_init.values():
-            if not isinstance(node_map, dict):
-                continue
-            for fdefs in node_map.values():
-                for fd in fdefs:
-                    if getattr(fd, "scope", None) == "session":
-                        _wrap_session_fdef_param_cache(fd, in_final_session_teardown)
 
     orig_parsefactories = fm.parsefactories
 
     def _reusing_parsefactories(*args: Any, **kwargs: Any) -> Any:
         res = orig_parsefactories(*args, **kwargs)
+        if not saved_session_fdefs:
+            return res
         node = kwargs.get("node")
         if node is None and len(args) == 1:
             node = args[0]
-        if node is None:
+        if node is None or node is session:
+            return res
+        dir_key = _normalize_collector_dir_key(node)
+        if dir_key is None:
             return res
         arg2node2defs = getattr(fm, "_arg2node2fixturedefs", None)
         if not isinstance(arg2node2defs, dict):
             return res
-        dir_key = _normalize_collector_dir_key(node) if node is not session else None
         for argname, node_map in arg2node2defs.items():
             if not isinstance(node_map, dict) or node not in node_map:
                 continue
+            saved_list = saved_session_fdefs.get((dir_key, argname))
+            if not saved_list:
+                continue
             current_list = node_map[node]
-            saved_list = (
-                saved_session_fdefs.get((dir_key, argname))
-                if (saved_session_fdefs and dir_key is not None)
-                else None
-            )
             updated = False
             for idx, new_fdef in enumerate(current_list):
                 if getattr(new_fdef, "scope", None) != "session":
                     continue
-                if saved_list:
-                    new_func = getattr(new_fdef, "func", None)
-                    new_params = getattr(new_fdef, "params", None)
-                    reused = False
-                    for old_fdef in saved_list:
-                        if (
-                            getattr(old_fdef, "scope", None) == "session"
-                            and getattr(old_fdef, "func", None) is new_func
-                            and _fixture_params_equal(
-                                getattr(old_fdef, "params", None), new_params
-                            )
-                        ):
-                            old_fdef.node = node
-                            old_fdef.baseid = getattr(node, "nodeid", old_fdef.baseid)
-                            _wrap_session_fdef_param_cache(old_fdef, in_final_session_teardown)
-                            current_list[idx] = old_fdef
-                            updated = True
-                            reused = True
-                            break
-                    if reused:
-                        continue
-                _wrap_session_fdef_param_cache(new_fdef, in_final_session_teardown)
+                new_func = getattr(new_fdef, "func", None)
+                new_params = getattr(new_fdef, "params", None)
+                for old_fdef in saved_list:
+                    if (
+                        getattr(old_fdef, "scope", None) == "session"
+                        and getattr(old_fdef, "func", None) is new_func
+                        and _fixture_params_equal(
+                            getattr(old_fdef, "params", None), new_params
+                        )
+                    ):
+                        old_fdef.node = node
+                        old_fdef.baseid = getattr(node, "nodeid", old_fdef.baseid)
+                        current_list[idx] = old_fdef
+                        updated = True
+                        break
             if updated:
                 node_map[node] = current_list
         return res
@@ -3635,8 +3472,7 @@ def main() -> int:
     module_safe_cache: dict[Path, bool] = {}
     runtest_hook_cache: dict[tuple[str, int], bool] = {}
     saved_session_fdefs: dict[tuple[str, str], list[Any]] = {}
-    in_final_session_teardown = [False]
-    _install_session_fixture_preserver(session, saved_session_fdefs, in_final_session_teardown)
+    _install_session_fixture_preserver(session, saved_session_fdefs)
     cached_collection_hooks_key: Any = None
     cached_has_unverified_hooks: bool = True
     cov_save_count = 0
@@ -4277,7 +4113,6 @@ def main() -> int:
                 cov_ctrl.stop()
                 cov_ctrl.save()
         teardown_errors: list[str] = []
-        in_final_session_teardown[0] = True
         try:
             session._setupstate.teardown_exact(None)
         except BaseException as exc:
