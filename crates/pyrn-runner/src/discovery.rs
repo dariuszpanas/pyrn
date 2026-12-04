@@ -6704,7 +6704,21 @@ fn pytest_configure_stmt_is_dynamic(
     importlib_aliases: &HashSet<String>,
     dynamic_exec_aliases: &HashSet<String>,
 ) -> bool {
-    if contains_non_readonly_pluginmanager_access(code) {
+    let trimmed_all = code.trim();
+    if trimmed_all.starts_with("def ")
+        || trimmed_all.starts_with("async def ")
+        || trimmed_all.starts_with("class ")
+        || trimmed_all.starts_with('@')
+        || contains_non_readonly_pluginmanager_access(trimmed_all)
+        || contains_unsafe_config_or_mutation_in_pytest_configure(trimmed_all, cfg_param)
+        || contains_dynamic_module_mutation(
+            trimmed_all,
+            dynamic_import_aliases,
+            importlib_aliases,
+            dynamic_exec_aliases,
+        )
+        || contains_unverified_call_in_pytest_configure(trimmed_all, cfg_param)
+    {
         return true;
     }
     module_level_simple_stmts(code).into_iter().any(|part| {
@@ -6717,14 +6731,6 @@ fn pytest_configure_stmt_is_dynamic(
             || trimmed.starts_with("def ")
             || trimmed.starts_with("async def ")
             || trimmed.starts_with("class ")
-            || contains_unsafe_config_or_mutation_in_pytest_configure(trimmed, cfg_param)
-            || contains_dynamic_module_mutation(
-                trimmed,
-                dynamic_import_aliases,
-                importlib_aliases,
-                dynamic_exec_aliases,
-            )
-            || contains_unverified_call_in_pytest_configure(trimmed, cfg_param)
     })
 }
 
