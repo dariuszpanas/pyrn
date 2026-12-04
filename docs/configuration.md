@@ -1,23 +1,25 @@
 # Configuration
 
-`pyrn` auto-detects existing pytest configuration files following pytest's documented precedence (`pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest.ini_options]`, `tox.ini` `[pytest]`, and `setup.cfg` `[tool:pytest]`), reads `pyproject.toml` (`[tool.hatch.build.targets.wheel]` and `[tool.pyrn]`), and supports optional repository overrides in `.pyrn.toml` or `pyrn.toml`. Configuration loading operates purely over repository bytes (`PyrnConfig::from_tree`), so local CLI runs and embedded zero-checkout planners evaluate identical rules.
+`pyrn` auto-detects existing pytest configuration files following pytest's documented precedence (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest]` / `[tool.pytest.ini_options]`, `tox.ini` `[pytest]`, and `setup.cfg` `[tool:pytest]`), reads `pyproject.toml` (`[tool.hatch.build.targets.wheel]`, `[tool.setuptools]`, `[tool.poetry]`, and `[tool.pyrn]`), and supports optional repository overrides in `.pyrn.toml` or `pyrn.toml`. Configuration loading operates purely over repository bytes (`PyrnConfig::from_tree`), so local CLI runs and embedded zero-checkout planners evaluate identical rules.
 
 ## Precedence order
 
 Settings merge from lowest to highest precedence:
 
-1. **Built-in defaults** (`PyrnConfig::default()`).
-2. **Active pytest configuration file** — `pyrn` selects the first matching file in pytest's official precedence order and loads `testpaths`, `python_files`, `python_classes`, `python_functions`, and `norecursedirs` (and passes it as `-c` to workers when `-c` is omitted on the CLI):
-   1. `pytest.ini` (`[pytest]`)
-   2. `.pytest.ini` (`[pytest]`)
-   3. `pyproject.toml` (only when `[tool.pytest.ini_options]` is present)
-   4. `tox.ini` (only when `[pytest]` is present)
-   5. `setup.cfg` (only when `[tool:pytest]` is present)
-3. **`pyproject.toml` — `[tool.hatch.build.targets.wheel].packages`**: extracts parent source roots before the final `/` (for example, `"src/myapp"` adds `"src"` to `source_roots`).
+1. **Built-in defaults** (`PyrnConfig::default()`, with `testpaths` falling back from `["tests"]` to `["."]` when no top-level `tests/` directory exists and `testpaths` is not explicitly configured).
+2. **Active pytest configuration file** — `pyrn` selects the first matching file in pytest's official precedence order and loads `testpaths`, `python_files`, `python_classes`, `python_functions`, `norecursedirs`, and `pythonpath` (and passes it as `-c` to workers when `-c` is omitted on the CLI, reading discovery `addopts` such as `--doctest-modules` strictly from the active source):
+   1. `pytest.toml` (`[pytest]`, pytest 9 native TOML)
+   2. `.pytest.toml` (`[pytest]`, pytest 9 native TOML)
+   3. `pytest.ini` (`[pytest]`)
+   4. `.pytest.ini` (`[pytest]`)
+   5. `pyproject.toml` (when `[tool.pytest]` or `[tool.pytest.ini_options]` is present)
+   6. `tox.ini` (only when `[pytest]` is present; falls through to `setup.cfg` if `[pytest]` is absent)
+   7. `setup.cfg` (only when `[tool:pytest]` is present)
+3. **`pyproject.toml` package source roots**: extracts `source_roots` from `[tool.hatch.build.targets.wheel].packages` (parent prefix before the final `/`), `[tool.setuptools.packages.find].where`, `[tool.setuptools.package-dir].""`, and `[tool.poetry].packages[].from`.
 4. **`pyproject.toml` — `[tool.pyrn]`**: applies top-level keys, then nested `[tool.pyrn.runner]` and `[tool.pyrn.tia]` sections.
-5. **`.pyrn.toml`**: overrides values from pytest configs and `pyproject.toml`; nested `[runner]` and `[tia]` override top-level keys within the same file.
+5. **`.pyrn.toml`**: overrides values from pytest configs (including native `pytest.toml` / `[tool.pytest]`) and `pyproject.toml`; nested `[runner]` and `[tia]` override top-level keys within the same file.
 6. **`pyrn.toml`**: overrides `.pyrn.toml` if both files exist in the repository root.
-7. **Environment variables and CLI flags**: runtime flags (`--workers`, `--tier`, `--role`, `--python`, `--cache-dir`, `--metrics-prefix`) and environment variables (`PYRN_MAX_WORKERS`, `PYRN_WORKER_MEM_MB`, `PYRN_PYTHON`, `PYRN_CACHE_DIR`, `PYRN_METRICS_PREFIX`) apply at invocation time.
+7. **Environment variables and CLI flags**: runtime flags (`--workers`, `--tier`, `--role`, `--python`, `--cache-dir`, `--metrics-prefix`, `-c`, `-o`) and environment variables (`PYRN_MAX_WORKERS`, `PYRN_ALLOW_SMT`, `PYRN_WORKER_MEM_MB`, `PYRN_PYTHON`, `PYRN_CACHE_DIR`, `PYRN_ENV_FP_CACHE_DIR`, `PYRN_METRICS_PREFIX`, `PYTEST_ADDOPTS` for discovery) apply at invocation time (with explicit CLI `-c` taking precedence over `PYTEST_ADDOPTS`).
 
 !!! note "Policy authority in embedded zero-checkout planning"
     When `pyrn-core`'s [`plan_python_tests`](embedding.md#authoritative-base-vs-candidate-trees) receives a non-empty `base_tree`, it loads `PyrnConfig` from `base_tree` rather than `candidate_tree`. A candidate pull request cannot weaken `unknown_path_policy`, `conftest_policy`, or `extra_full_triggers` to suppress its own test selection.
@@ -31,12 +33,12 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 
 | Field | TOML section(s) | Type | Default | Semantics |
 | --- | --- | --- | --- | --- |
-| `testpaths` | `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in `ini_options`) | `["tests"]` | Root directories walked for test discovery and zero-static test registration. |
-| `python_files` | `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in `ini_options`) | `["test_*.py", "*_test.py"]` | Wildcard (`*`, `?`) patterns matched against test basenames. |
-| `python_classes` | `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in `ini_options`) | `["Test*"]` | Wildcard (`*`, `?`) patterns matched against Python test class names. |
-| `python_functions` | pytest config / `[tool.pytest.ini_options]`, top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
-| `norecursedirs` | pytest config / `[tool.pytest.ini_options]`, top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `[]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (applied alongside built-in VCS/build directory exclusions). |
-| `source_roots` | `[tool.hatch.build.targets.wheel].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` if `src/*/__init__.py` exists, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override Hatch-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
+| `testpaths` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["tests"]` if `tests/` exists, else `["."]` | Root directories walked for test discovery and zero-static test registration. Passing `-o testpaths=` clears configured paths and searches from `"."` (matching `pytest`). |
+| `python_files` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*.py", "*_test.py"]` | Wildcard (`*`, `?`) patterns matched against test basenames. |
+| `python_classes` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["Test*"]` | Wildcard (`*`, `?`) patterns matched against Python test class names. |
+| `python_functions` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
+| `norecursedirs` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `[]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (applied alongside built-in VCS/build directory exclusions; `-o norecursedirs=` clears configured entries). |
+| `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
 | `pure_collection_hooks` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in repository-relative paths to deterministic `conftest.py` or pytest plugin modules whose collection/startup hooks are pure functions of the repository files and hashed environment. Required before `--cache` caches zero-item collection results (`collection_empty_cache`) when custom repository hooks or impure `conftest.py` modules are active. Paths outside the repository or using `..` traversal are rejected. |
 | `serial_markers` | top-level, `[runner]` | `list[str]` | `[]` | Pytest marker names whose test files route to the dedicated single-worker `serial_external` lane (unless excluded via `-m "not <marker>"`). |
@@ -111,7 +113,9 @@ worker_mem_mb = 300
 | --- | --- | --- | --- |
 | `PYRN_PYTHON` | `run`, `daemon *`, `cache *`, `doctor` | Auto-detect `.venv` / `venv` / `VIRTUAL_ENV` / `python(3)` | Default value for `--python`. Overridden by explicit `--python`. |
 | `PYRN_CACHE_DIR` | `run`, `daemon *`, `cache *`, `doctor` | `<OS temp>/pyrn-cache` | Default value for `--cache-dir` storing CAS SQLite DB, `daemon.json`, `timings.json`, and SQLite templates. |
+| `PYRN_ENV_FP_CACHE_DIR` | `pyrn-runner` (`env_fp.rs`) | `<OS temp>/pyrn-cache/env-fp-v1` | Directory storing the persistent `env_fp` binary stat cache (`PYRNFP02`) and cached isolated interpreter layout probe results (used for WindowsApps / missing-stdlib virtualenvs). |
 | `PYRN_MAX_WORKERS` | `pyrn-runner` (`resources.rs`) | unset | Positive integer cap applied during `-w auto` resolution (`limiting_factor = "env_PYRN_MAX_WORKERS"`). Ignored when explicit `-w N` is passed on the CLI. |
+| `PYRN_ALLOW_SMT` | `pyrn-runner` (`resources.rs`) | unset (`false`) | Set to `1`, `true`, `yes`, or `on` to opt into I/O-heavy SMT headroom under `-w auto` (`limiting_factor = "logical_cpus_io"`, up to `min(logical_cpus, 2 * physical_cpus)` within all cgroup/memory/env/config caps). |
 | `PYRN_WORKER_MEM_MB` | `pyrn-runner` (`resources.rs`) | config `worker_mem_mb`, else `300` | Positive integer MiB per worker for container memory OOM budgeting. Overrides `worker_mem_mb` in `.pyrn.toml` / `pyproject.toml`. |
 | `PYRN_METRICS_PREFIX` | `run`, `plan` | `PYRN_METRIC` | Default value for `--metrics-prefix`. Empty or whitespace-only values fall back to `PYRN_METRIC`. |
 | `DJANGO_SETTINGS_MODULE` | `run`, `plan` | `"default"` in `GraphConfig` | Included in `env_fingerprint` (`pyrn.env-fp.v1`) and allowlisted via `DJANGO_` prefix in `pyrn.test-key.v1` cache keys. |
@@ -138,7 +142,7 @@ worker_mem_mb = 300
 
 ### Worker-injected and sanitized variables
 
-Each worker process spawned by `pyrn-runner` receives a sterile sandbox environment with `PYTEST_XDIST_*`, `PYTEST_ADDOPTS`, `PYTEST_CURRENT_TEST`, and ambient `COVERAGE_*` stripped, and receives `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, isolated `TMPDIR`/`TEMP`/`TMP`, and (under `--cov-sysmon`) `COVERAGE_CORE=sysmon` + per-worker `COVERAGE_FILE`. See [Execution engine](execution-engine.md#per-worker-sandboxing-and-environment-sanitization) for the complete list.
+Each worker process spawned by `pyrn-runner` receives a sterile sandbox environment with `PYTEST_XDIST_*`, `PYTEST_ADDOPTS`, `PYTEST_CURRENT_TEST`, `PYTHONDONTWRITEBYTECODE`, `FORCE_COLOR`, `CLICOLOR_FORCE`, and ambient `COVERAGE_*` stripped, and receives a persistent external `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, isolated `TMPDIR`/`TEMP`/`TMP`, and (under `--cov-sysmon`) `COVERAGE_CORE` + per-worker `COVERAGE_FILE`. See [Execution engine](execution-engine.md#per-worker-sandboxing-and-environment-sanitization) for the complete list.
 
 ## Related guides
 

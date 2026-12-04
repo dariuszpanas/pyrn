@@ -15,7 +15,7 @@ Run `pyrn <command> --help` (or `pyrn <group> <subcommand> --help`) to inspect t
 | [`pyrn daemon stop`](#pyrn-daemon-stop) | Gracefully shut down the active warm daemon and its worker processes. | No | No |
 | [`pyrn cache status`](#pyrn-cache-status) | Show SQLite WAL CAS cache entry counts, cumulative hits, and disk footprint. | No | No |
 | [`pyrn cache prune`](#pyrn-cache-prune) | Remove stale CAS cache entries older than `--max-age-days`. | No | No |
-| [`pyrn config show`](#pyrn-config) | Display effective merged configuration from `pyproject.toml` and `.pyrn.toml`. | No | No |
+| [`pyrn config show`](#pyrn-config) | Display effective merged configuration from pytest configs, `pyproject.toml`, and `.pyrn.toml`. | No | No |
 | [`pyrn config init`](#pyrn-config) | Scaffold a starter `.pyrn.toml` in the repository root. | No | No |
 | [`pyrn doctor`](#pyrn-doctor) | Inspect worker resource budget, Python/pytest/coverage/`sys.monitoring`, config, cache, daemon, and slow history. | No | No |
 | [`pyrn replay-git`](#pyrn-replay-git) | Replay recent non-merge commits (read-only) to measure TIA recall and reduction. | No | Yes (read-only) |
@@ -130,15 +130,15 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--collect-only` | `--co` | — | `false` | Collect exact pytest nodeids inside workers (honoring `conftest.py`, `-m`, `-k`, and parametrization) without executing any test bodies. |
 | `--fail-on-empty` | — | — | `false` | Exit with pytest exit code `5` (or `--no-tests-exit-code`) when a non-TIA run collects 0 tests and serves 0 cache hits. Legitimate 0-impact `--tia` runs continue to exit `0`. |
 | `--no-tests-exit-code <CODE>` | — | — | unset (`5` with `--fail-on-empty`) | Custom exit code returned when a non-TIA run collects 0 tests and serves 0 cache hits (`0` disables). |
-| `--config-file <PATH>` | `-c` | — | auto (`pytest.ini` / `.pytest.ini` / `pyproject.toml` / `tox.ini` / `setup.cfg`) | Explicit pytest configuration file passed to workers. |
+| `--config-file <PATH>` | `-c` | — | auto (`pytest.toml` / `.pytest.toml` / `pytest.ini` / `.pytest.ini` / `pyproject.toml` / `tox.ini` / `setup.cfg`) | Explicit pytest configuration file passed to discovery and workers (takes precedence over `PYTEST_ADDOPTS`). |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base directory for CAS DB, daemon state, timing history, and SQLite templates. |
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |
-| `--trace-in <PATH>` | — | — | unset | Load pre-existing `DynamicTraceFile` JSON to enrich TIA edges and cache keys. |
-| `--trace-out <PATH>` | — | — | unset | Write collected `DynamicTraceFile` JSON to `PATH`. |
-| `--trace-granularity <MODE>` | — | — | `file` | Dynamic `sys.monitoring` restart granularity: `file` restarts once per test file (low overhead); `test` restarts per test item. |
-| `--trace-symbols` | — | — | `false` | Also capture per-code-object `rel_path::qualname` symbols during `--trace`. |
+| `--trace-in <PATH>` | — | — | unset | Load pre-existing `DynamicTraceFile` JSON to enrich TIA edges and cache keys (fails fast if missing). |
+| `--trace-out <PATH>` | — | — | unset | Write merged `DynamicTraceFile` JSON to `PATH` (implies `--trace`; always writes merged traces including on 100% cache hits and incremental TIA runs). |
+| `--trace-granularity <MODE>` | — | — | `file` | Dynamic `sys.monitoring` restart granularity: `file` restarts once per test file (low overhead); `test` restarts per test item; `symbol` restarts per test item and automatically enables `--trace-symbols`. |
+| `--trace-symbols` | — | — | `false` | Also capture per-code-object `rel_path::qualname` symbols during `--trace` (implied by `--trace-granularity symbol`). |
 | `--commit-sha <SHA>` | — | — | `"working-tree"` | Commit SHA metadata recorded when seeding CAS cache rows. |
-| `--no-fast-path` | — | — | `false` | Disable hybrid direct fast-path execution and run every test through full `runtestprotocol`. |
+| `--no-fast-path` | — | — | `false` | Disable hybrid direct fast-path execution and run every test through full `pytest_runtest_protocol`. |
 | `--no-shard-heavy` | — | — | `false` | Disable deterministic sub-file sharding for heavy-tail files. |
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite `:memory:` and file-backed migration template cloning. |
 | `--top-slow <N>` | `--durations` | — | `5` (`0` under `-q`) | Number of slowest tests and files shown in human diagnostics (`0` disables slow diagnostics). |
@@ -148,14 +148,14 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--quiet` | `-q` | — | `false` | Decrease output verbosity (suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
 | `--no-capture` | `-s` | — | `false` | Disable pytest stdout/stderr capture (`-s` / `--capture=no`) and stream live worker stdout in human mode (suppressed under `--json` / `--ndjson`). Applies to cold runs. |
 | `--capture <METHOD>` | — | — | pytest default (`fd`) | Pytest capture method (`fd`, `sys`, `no`, or `tee-sys`). `--capture=no` streams live worker stdout in human mode. Applies to cold runs. |
-| `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; forwarded to cold workers as `-o KEY=VAL`). |
+| `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; honored by Rust test discovery—including empty `-o testpaths=` / `-o norecursedirs=`—and forwarded to cold workers as `-o KEY=VAL`). |
 | `--pythonwarnings <SPEC>` | `-W` | — | empty | Forward a Python warning filter to cold workers (repeatable; e.g., `-W error`). |
 
 !!! note "Live interactive TTY progress"
     When `stderr` is an interactive TTY (and none of `--plain`, `--json`, `--ndjson`, `CI`, `GITHUB_ACTIONS`, or `TERM=dumb` are active), `pyrn run` renders a single-line live progress indicator on `stderr` showing completed/collected test counts, passed/failed/skipped tallies, active workers, elapsed time, and the latest test nodeid, then clears the line cleanly before printing the final summary panel.
 
 !!! note "Tracing granularity and symbol capture"
-    In `pyrn_worker.py`, `--trace-granularity file` (the default) resets `sys.monitoring` one-shot events once per test file, while `--trace-granularity test` resets per test item. Pass `--trace-symbols` alongside `--trace` to record `rel_path::qualname` symbol entries.
+    In `pyrn_worker.py`, `--trace-granularity file` (the default) resets `sys.monitoring` one-shot events once per test file, `--trace-granularity test` resets per test item, and `--trace-granularity symbol` maps to per-test resets with `--trace-symbols` enabled so shared helpers are recorded for every test in the file. Pass `--trace-out <PATH>` to enable `--trace` automatically and write merged traces even on incremental or 100%-cached runs.
 
 See [Execution engine](execution-engine.md), [Test Impact Analysis](tia.md), [Content-addressed caching](caching.md), and [Receipts and telemetry](receipts-and-telemetry.md) for detailed semantics.
 
@@ -207,11 +207,11 @@ pyrn daemon start [OPTIONS] [-- <EXTRA_PYTEST_ARGS>...]
 | --- | --- | --- | --- | --- |
 | `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
-| `--workers <WORKERS>` | `-w` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Total worker count (`auto` or integer `>= 1`). |
+| `--workers <WORKERS>` | `-w`, `-n` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Total worker count (`auto` or integer `>= 1`). |
 | `--role <ROLE>` | — | — | `agent` | Isolation role (`agent` or `verify`). |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base cache directory holding `daemon.json`. |
 | `--markers <EXPR>` | `-m` | — | unset | Default pytest marker expression configured at worker boot. |
-| `--config-file <PATH>` | `-c` | — | auto (`pytest.ini` / `.pytest.ini` / `pyproject.toml` / `tox.ini` / `setup.cfg`) | Explicit pytest config file. |
+| `--config-file <PATH>` | `-c` | — | auto (`pytest.toml` / `.pytest.toml` / `pytest.ini` / `.pytest.ini` / `pyproject.toml` / `tox.ini` / `setup.cfg`) | Explicit pytest config file. |
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite template cloning in daemon workers. |
 | `-- <EXTRA_PYTEST_ARGS>...` | — | — | empty | Extra pytest arguments forwarded at worker boot. |
 
@@ -334,7 +334,7 @@ pyrn config show --repo . [--json]
 pyrn config init --repo . [--force] [--json]
 ```
 
-- `config show` merges `pyproject.toml` (`[tool.pytest.ini_options]`, `[tool.hatch]`, `[tool.pyrn]`) with `.pyrn.toml` / `pyrn.toml` and prints the active settings.
+- `config show` merges the active pytest config (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest]` / `[tool.pytest.ini_options]`, `tox.ini`, or `setup.cfg`), `pyproject.toml` (`[tool.hatch]`, `[tool.setuptools]`, `[tool.poetry]`, `[tool.pyrn]`), and `.pyrn.toml` / `pyrn.toml` and prints the active settings.
 - `config init` writes a commented `.pyrn.toml` using detected `testpaths`; fails with exit `2` if `.pyrn.toml` already exists unless `--force` is passed.
 
 ---

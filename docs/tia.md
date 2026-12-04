@@ -9,11 +9,11 @@
 1. **Parallel parsing and dual BLAKE3 hashing (`rayon` + `rustpython-parser`)**:
    - Every indexed file receives a domain-separated raw BLAKE3 digest (`pyrn.blob.raw.v1`).
    - Every `.py` file is parsed with Python 3.12+ grammar into a canonical AST digest (`pyrn.blob.ast.v1`, invariant to comments, blank lines, and formatting), a `module_preamble_hash` (`pyrn.preamble.ast.v1`), and a top-level symbol table (`pyrn.symbol.ast.v1`).
-   - Files that fail UTF-8 decoding or AST parsing degrade cleanly via `fallback_parsed`: `parse_fallback = true`, `ast_hash = raw_hash`, `uses_source_introspection = true`, line-based import/test scraping, and `parse_fallback` taint (never served from cache).
+   - Files that fail UTF-8 decoding inspect PEP 263 coding cookies (supporting Latin-1 and a dedicated Windows-1252 decoder, failing closed on undefined bytes or unsupported encodings); files that still fail decoding or AST parsing degrade cleanly via `fallback_parsed`: `parse_fallback = true`, `ast_hash = raw_hash`, `uses_source_introspection = true`, line-based import/test scraping, and `parse_fallback` taint (never served from cache).
 2. **Source root and module indexing**:
-   - Combines `PyrnConfig.source_roots` (from `[tool.hatch.build.targets.wheel].packages`), auto-detected `src/` (when any `src/*/__init__.py` exists), and the repository root `""` to build bidirectional `module_to_path` / `path_to_module` tables.
+   - Combines `PyrnConfig.source_roots` (from `.pyrn.toml` / `[tool.pyrn]`, pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools.packages.find].where`, `[tool.setuptools.package-dir]`, and `[tool.poetry].packages`), auto-detected `src/` (including PEP 420 namespace packages without `__init__.py` whenever `src/` contains Python files and no `src/__init__.py`), and the repository root `""` to build bidirectional `module_to_path` / `path_to_module` tables.
 3. **Typed forward dependency graph**:
-   - Extracts static and local imports, package `__init__.py` ancestors, `pytest_plugins`, string-based dotted module refs (`patch`, `import_module`, `import_string`, `setattr`, `ROOT_URLCONF`, `BACKEND`, `callable_path`, `DJANGO_SETTINGS_MODULE`), `conftest.py` hierarchy and fixture bindings, Django semantic groups, `Path / "literal"` and string asset references, and optional dynamic trace edges.
+   - Extracts static and local imports, package `__init__.py` ancestors, `pytest_plugins` (including annotated assignments), strict full-path bare dotted string literals (`module` or `module.symbol` / runtime-bound `module_bound_names`) plus explicit module loader call sites (`importlib.import_module`, `pkgutil.resolve_name`, `runpy`, `import_string`, `from_object`, `:attr` colon syntax, `patch`, `monkeypatch`, `setattr`, config dicts/kwargs, and imported/assigned aliases of those loaders), `conftest.py` hierarchy and cross-directory fixture bindings, Django semantic groups, `Path / "literal"`, `ctypes`/`cffi` native library loaders, and string asset references, and optional dynamic trace edges.
 4. **Symbol-aware reverse BFS (`compute_impact_with_symbols`)**:
    - Walks `reverse_deps` from each semantically changed file while tracking both the narrowed set of affected exported symbols and synthetic-edge restrictions, pruning edges provably unaffected by the change.
 
@@ -26,7 +26,7 @@ Every edge in `forward_deps` carries one or more typed `EdgeKind` tags and a `Sy
 | `static_import` | Module-level `import` / `from ... import ...` | `Named(syms)` or `All` |
 | `lazy_import` | Function/method/class-local `import` / `from ... import ...` (tracks `enclosing_symbol`) | `Named(syms)` or `All` |
 | `package_init` | Ancestor `pkg/__init__.py` executed when importing a submodule | `PreambleOnly` |
-| `string_module_ref` | Dotted module strings in `patch(...)`, `import_module(...)`, `import_string(...)`, `setattr(...)`, config dicts/kwargs, or dotted string literals | `All` |
+| `string_module_ref` | Strict full-path bare dotted string literals (`module` / `module.symbol` / runtime-bound `module_bound_names`) plus explicit loaders (`import_module`, `pkgutil.resolve_name`, `runpy`, `import_string`, `from_object`, `:attr` syntax, `patch`, `monkeypatch`, `setattr`, config dicts/kwargs, and aliased loaders) | `All` |
 | `conftest_file` | Test file's ancestor `conftest.py` files | `All` |
 | `conftest_top_import` | Top-level imports inside `conftest.py` | `Named(syms)` or `All` |
 | `conftest_plugin` | Module strings declared in `pytest_plugins` | `All` |
@@ -53,8 +53,8 @@ Hub modules (shared helpers, settings utilities, re-export barrels) cause massiv
   - `StdlibImport` (top-level `import` / `from` strictly within a curated allowlist of side-effect-free stdlib roots such as `os`, `pathlib`, `re`, `json`, `typing`, `secrets`, `datetime`)
   - `ImportedName` (non-stdlib `from mod import sym`: hashed inside `module_preamble_hash` AND recorded as a symbol so symbol-only edits to `sym` propagate strictly to functions or re-exporters that reference `sym`)
 - **Executable module preamble (`module_preamble_hash` + `preamble_referenced_names`)**:
-  - Every other top-level statement (module-level side-effect calls, decorator registrations, dynamic assignments, wildcard imports, non-stdlib imports).
-  - Non-import-time `if` guards (`if __name__ == "__main__":`, `if TYPE_CHECKING:`, `if typing.TYPE_CHECKING:` with empty `else`), module docstrings at statement index `0`, and `__all__ = [...]` are still hashed into `module_preamble_hash` (direct edits fail closed to `All`), but their identifiers are excluded from `preamble_referenced_names` so editing a function referenced only inside `if __name__ == "__main__":` does not falsely trigger import-time fanout.
+  - Every other top-level statement (module-level side-effect calls, import-time decorators, metaclasses, `__init_subclass__`, class-body side effects, eager annotations and non-constant parameter defaults when `from __future__ import annotations` is not active, dynamic assignments, wildcard imports, non-stdlib imports).
+  - Non-import-time `if` guards (`if __name__ == "__main__":`, plus `if TYPE_CHECKING:` and `if <alias>.TYPE_CHECKING:` with empty `else` only when provenance confirms an unmodified module-scope import from `typing` or `typing_extensions`), module docstrings at statement index `0`, and `__all__ = [...]` are still hashed into `module_preamble_hash` (direct edits fail closed to `All`), but their identifiers are excluded from `preamble_referenced_names` so editing a function referenced only inside `if __name__ == "__main__":` does not falsely trigger import-time fanout. Rebound, shadowed, conditional, or custom-object `TYPE_CHECKING` guards traverse conservatively as runtime dependencies.
 
 ### `diff_python_symbols(before, after)` rules
 
@@ -89,7 +89,7 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 
 | Policy | Behavior |
 | --- | --- |
-| `smart_fixture_scoped` (default under `strict`) | Top-level imports (`conftest_top_import`) and `pytest_plugins` (`conftest_plugin`) apply to all subtree tests. Local imports inside non-autouse fixtures apply only to tests requesting that fixture (`fixture_dep`). Local imports inside DB-conditional autouse fixtures (detected by a `django_db`/`transactional_db` guard with early `return`, or listed in `pure_autouse_guards`) and pure attribute-reset cache clearers (`try: import mod; mod._x = None except ...: pass`) do not fan out globally. |
+| `smart_fixture_scoped` (default under `strict`) | Top-level imports (`conftest_top_import`) and `pytest_plugins` (`conftest_plugin`, including annotated assignments) apply to all subtree tests. Fixture providers are indexed across all parsed Python files and scoped per test file by walking ancestor `conftest.py` files plus transitive `pytest_plugins` and static/`conftest.py` re-export imports (honoring `@pytest.mark.usefixtures`, renamed fixtures, and submodule re-exports). Local imports inside non-autouse fixtures apply only to tests requesting that fixture (`fixture_dep`). Local imports inside DB-conditional autouse fixtures (detected by a `django_db`/`transactional_db` guard with early `return`, or listed in `pure_autouse_guards`) and pure attribute-reset cache clearers (`try: import mod; mod._x = None except ...: pass`) do not fan out globally. |
 | `strict_all_imports` (forced under `transitive` and `full`) | Every import anywhere in `conftest.py`—including local imports inside fixtures—fans out to every test in its subtree. |
 
 ## Django semantic rules
@@ -117,8 +117,8 @@ Test modules that inherit test methods from a base class (`class TestSub(SharedM
 
 Many Python repositories read non-Python files at the repository root or in package directories (`VERSION`, `config.ini`, `schema.sql`, `.env.example`, `README.md`, templates, fixtures). `pyrn` links these files into both TIA impact selection and [content-addressed cache closures](caching.md#repository-data-and-root-level-files-in-cache-closures) at two layers:
 
-1. **Static asset and path references (`repo_asset_literal` / `repo_asset_dir_prefix`)**: `InMemoryTree` hashes non-ignored repository files (`pyrn.blob.raw.v1`), and `pyrn-core` links files referenced in `open(...)`, `Path(...)`, `Path / "file"`, config/template loaders, and watched directory literals directly to the modules and tests that read them.
-2. **Dynamic PEP 578 runtime reads (`dynamic_trace_asset`)**: When `--trace` / `--trace-out` / `--cache` is active, `sys.addaudithook` records every repo-relative file opened for reading (`read_assets`) and every directory listed via `os.listdir` / `os.scandir` (`listed_dirs`). Passing that trace via `--trace-in` (or auto-persisted cache traces) attaches `dynamic_trace_asset` edges so editing or deleting a read data file selects the exact reading test(s) rather than escalating to `full_verified` or skipping referenced `.md`/`.txt` files.
+1. **Static asset and path references (`repo_asset_literal` / `repo_asset_dir_prefix`)**: `InMemoryTree` hashes all non-ignored repository files (`pyrn.blob.raw.v1`), including root-level data files, flat package assets, non-ignored `.tmp` fixtures, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., via 64 KiB streaming BLAKE3 without holding raw bytes in RAM). `pyrn-core` links files referenced in `open(...)`, `Path(...)`, `Path / "file"`, `ctypes`/`cffi` loaders (`CDLL`, `LoadLibrary`, `dlopen`), config/template loaders (normalizing `..` segments, preserving filename punctuation in explicit IO calls, and retaining all plausible root/ancestor/suffix matches), and watched directory literals directly to the modules and tests that read them.
+2. **Dynamic PEP 578 runtime reads (`dynamic_trace_asset`)**: When `--trace` / `--trace-out` / `--cache` is active, `sys.addaudithook` records every repo-relative file opened for reading (`read_assets`, including import/collection-time reads) and every directory listed via `os.listdir` / `os.scandir` (`listed_dirs`, normalizing repo root to `"."`). Passing that trace via `--trace-in` (or auto-persisted cache traces) attaches `dynamic_trace_asset` edges so editing or deleting a read data file selects the exact reading test(s) rather than escalating to `full_verified` or skipping referenced `.md`/`.txt` files.
 
 ## Dynamic tracing (PEP 669 + PEP 578 + `os.environ` proxy)
 
@@ -135,7 +135,7 @@ Static AST analysis can be enriched with runtime execution traces (`--trace`, `-
    - Observes `socket.connect` -> records `dynamic:socket.connect` taint.
 3. **In-place `os.environ` read proxy**:
    - Wraps `type(os.environ).__getitem__` in place without replacing the `os.environ` instance, preserving `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`.
-   - Captures `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`, and `k in os.environ` (recording missing `KeyError` lookups as `None`) while ignoring ephemeral worker sandbox variables (`TMP`, `TEMP`, `TMPDIR`, `PYTEST_CURRENT_TEST`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, `COVERAGE_*`, `COV_CORE_*`).
+   - Captures `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`, and `k in os.environ` (recording missing `KeyError` lookups as `None`, including during boot/import/collection) while ignoring ephemeral worker sandbox variables (`TMP`, `TEMP`, `TMPDIR`, `PYTEST_CURRENT_TEST`, `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, `COVERAGE_*`, `COV_CORE_*`).
 
 Standalone pytest plugin flags (`crates/pyrn-runner/python/pytest_pyrn_trace.py`):
 
@@ -158,17 +158,25 @@ Standalone pytest plugin flags (`crates/pyrn-runner/python/pytest_pyrn_trace.py`
 
 Modifying, adding, or deleting any of these paths unconditionally escalates `effective_tier` to `full_verified` (even under `unknown_path_policy = "mapped_only"`):
 
-- `pyproject.toml`, `uv.lock`, `pytest.ini`, `setup.cfg`, `setup.py`, `.python-version`
+- `pyproject.toml`, `uv.lock`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, `setup.py`, `.python-version`
 - `.pyrn.toml`, `pyrn.toml`
 - `conftest.py`, `tests/conftest.py`
 - Any path listed in `extra_full_triggers`
 
-### Unknown-path policy
+Exception for linter-only edits: when a modification to `pyproject.toml` touches only pure linter/formatter `[tool.*]` tables (`ruff`, `black`, `isort`, `mypy`, `pyright`, `flake8`, `pylint`, `bandit`, `typos`, `codespell`, `pre-commit`, `pydocstyle`, `yapf`, `interrogate`) or an edit to an inactive `setup.cfg` touches only exact-case linter sections (comparing all other lines verbatim), `pyrn` classifies the diff as `ChangedSymbols::NonGlobalAssetOnly`—suppressing global `full_verified` fallback while still selecting any tests with explicit static or dynamic asset edges reading that config file.
 
-If a semantically changed file matches no dependency edge, no directory watcher, and no migration rule:
+### Unknown-path policy and deletions
 
-- It is treated as non-impacting only if it matches a known documentation/metadata file (`.md`, `.txt`, `.rst`, `.png`, `.jpg`, `.svg`, `license`, `.gitignore`, `.gitattributes`, `.gitmessage`, `.editorconfig`) **or** it is a known Python module whose reverse edges were all legitimately pruned by symbol-level TIA (`file_symbol_pruned > 0`).
-- Otherwise, under `unknown_path_policy = "full"` (the default), `pyrn` fails closed and escalates to `full_verified`. Under `unknown_path_policy = "mapped_only"`, unmapped paths do not trigger full fallback.
+If a semantically changed file reaches zero tests through dependency edges, directory watchers, or migration rules:
+
+- It is treated as non-impacting only if:
+  - it matches a known unreferenced documentation/metadata file (`.md`, `.txt`, `.rst`, `.png`, `.jpg`, `.svg`, `license`, `.gitignore`, `.gitattributes`, `.gitmessage`, `.editorconfig`),
+  - it is a `ChangedSymbols::NonGlobalAssetOnly` linter-only config edit,
+  - it is a known Python module whose reverse edges were all legitimately pruned by symbol-level TIA (`file_symbol_pruned > 0`),
+  - it is a `TYPE_CHECKING`-only module with zero runtime dependents and no test-reachable unresolved dynamic importers, or
+  - it is an unreferenced **deleted test file** (when all remaining Python files parse cleanly, `python_files` is not a catch-all, and no test-reachable unresolved dynamic importers exist—so deleting an unused test or renaming via `git mv` does not trigger a full fallback or wipe CAS).
+- Deleted non-test Python source modules remain fail-closed under `unknown_path_policy = "full"` (and retain wildcard `*`, Django synthetic, and unresolved dynamic importer dependents).
+- Otherwise, under `unknown_path_policy = "full"` (the default), `pyrn` fails closed and escalates to `full_verified`. Under `unknown_path_policy = "mapped_only"`, unmapped paths do not trigger full fallback (while still selecting test-reachable unresolved dynamic importers for affected Python files).
 
 ## Soundness limits and caveats
 

@@ -165,6 +165,7 @@ tests and files).
 | `0` | All selected tests passed (or passed on rerun as `flaky`), or informational command succeeded |
 | `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), or stopped daemon status |
 | `2` | Invalid CLI usage, configuration error, or operational/runtime error |
+| `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits when `--fail-on-empty` (or `--no-tests-exit-code 5`) is enabled |
 
 ## 4. Enable the persistent warm-daemon TDD loop
 
@@ -194,10 +195,12 @@ pyrn cache prune --repo . --max-age-days 30
 pyrn daemon stop --repo .
 ```
 
-The warm daemon automatically detects edits to source files, `conftest.py`, `pyproject.toml`,
-`.pyrn.toml`, or migrations via content-hashed BLAKE3 epochs and recycles workers transparently.
-When only test files change (including same-size edits or deletions), it broadcasts `Invalidate`
-to every worker without restarting Python.
+The warm daemon automatically detects edits to source files, `conftest.py`, pytest/project config
+files (`pyproject.toml`, `pytest.toml`, `pytest.ini`, `tox.ini`, `setup.cfg`, `.pyrn.toml`),
+migrations, or the Python runtime/`site-packages` environment via content-hashed BLAKE3 epochs and
+recycles workers transparently. When only test files change (including same-size edits or
+deletions), it unlinks stale external `.pyc` entries and broadcasts `Invalidate` to every worker
+without restarting Python.
 
 ## Next steps
 
