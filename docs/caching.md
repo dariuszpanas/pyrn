@@ -84,6 +84,14 @@ execution-reachable dependency receive `unresolved_namespace:<path>` safety reas
 AST dependency closures, and run whenever repository content changes. They are never served
 from or seeded into the passing-result cache. Historical traces cannot remove this uncertainty.
 Namespace access inside a Python file read solely as data does not activate this policy.
+Importing a namespace container or inspector under an alias has the same effect as reading its
+attribute, including relative imports and re-exports. Module lookup through `sys.modules` (with
+module or member aliases) and `inspect.getmodule` also uses this conservative policy. Ordinary
+module attributes, such as `sys.version`, keep normal symbol-level precision.
+The `modules` attribute and imported member name are conservatively treated as possible namespace
+registries without relying on receiver spelling. This also disables passing-result caching for
+application APIs such as a model's `.modules()` method; proving those receivers safe is outside the
+current analysis. This tradeoff keeps renamed or re-exported module registries from escaping detection.
 
 Generic function, class, and type-alias bounds and constraints participate in symbol references.
 Environment and repository asset reads inside those expressions also enter dependency analysis,

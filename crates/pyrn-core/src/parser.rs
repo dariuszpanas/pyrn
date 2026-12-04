@@ -1923,9 +1923,23 @@ fn is_namespace_inspector(name: &str) -> bool {
             | "get_annotations"
             | "getmembers"
             | "getmembers_static"
+            | "getmodule"
             | "getattr_static"
             | "getclosurevars"
             | "evaluate_forward_ref"
+    )
+}
+
+fn is_namespace_container(name: &str) -> bool {
+    matches!(
+        name,
+        "__dict__"
+            | "__globals__"
+            | "__builtins__"
+            | "f_globals"
+            | "f_locals"
+            | "f_builtins"
+            | "modules"
     )
 }
 
@@ -2374,6 +2388,15 @@ impl ExtractCtx<'_> {
     }
 
     fn record_loader_import_from(&mut self, imp: &ast::StmtImportFrom) {
+        // A from-import reads an attribute just like `module.__dict__`. Inspect the
+        // original name before aliasing or returning for a relative import: an escaped
+        // namespace/inspector can dispatch through strings invisible to name references.
+        if imp.names.iter().any(|alias| {
+            is_namespace_container(alias.name.as_str())
+                || is_namespace_inspector(alias.name.as_str())
+        }) {
+            self.uses_unresolved_namespace = true;
+        }
         if imp.level.is_some_and(|l| l.to_usize() > 0) {
             return;
         }
@@ -2400,7 +2423,13 @@ impl ExtractCtx<'_> {
         }
         if matches!(
             mod_name,
-            "operator" | "_operator" | "inspect" | "typing" | "typing_extensions" | "annotationlib"
+            "operator"
+                | "_operator"
+                | "inspect"
+                | "typing"
+                | "typing_extensions"
+                | "annotationlib"
+                | "sys"
         ) && imp
             .names
             .iter()
@@ -3808,15 +3837,7 @@ impl ExtractCtx<'_> {
                 if is_namespace_builtin(a.attr.as_str())
                     || is_namespace_inspector(a.attr.as_str())
                     || builtin_reflection
-                    || matches!(
-                        a.attr.as_str(),
-                        "__dict__"
-                            | "__globals__"
-                            | "__builtins__"
-                            | "f_globals"
-                            | "f_locals"
-                            | "f_builtins"
-                    )
+                    || is_namespace_container(a.attr.as_str())
                 {
                     self.uses_unresolved_namespace = true;
                 }
