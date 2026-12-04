@@ -2038,6 +2038,13 @@ struct ExtractCtx<'a> {
     loader_fn_aliases: BTreeMap<String, String>,
 }
 
+fn is_source_reader_name(name: &str) -> bool {
+    matches!(
+        name,
+        "getsource" | "getsourcelines" | "findsource" | "getcomments"
+    )
+}
+
 impl ExtractCtx<'_> {
     fn resolve_loader_module(&self, dotted: &str) -> Option<String> {
         let rewritten = if let Some((head, tail)) = dotted.split_once('.') {
@@ -2114,6 +2121,16 @@ impl ExtractCtx<'_> {
         let Some(mod_name) = imp.module.as_ref().map(|m| m.as_str()) else {
             return;
         };
+        // Imported source readers can escape under any alias or be re-exported without
+        // a direct call here. Conservatively retain raw source without treating them as
+        // dynamic import loaders.
+        if mod_name == "inspect"
+            && imp.names.iter().any(|alias| {
+                alias.name.as_str() == "*" || is_source_reader_name(alias.name.as_str())
+            })
+        {
+            self.uses_source_introspection = true;
+        }
         for alias in &imp.names {
             let orig = alias.name.as_str();
             if orig == "*" {
@@ -3032,6 +3049,13 @@ impl ExtractCtx<'_> {
                     .unwrap_or(raw_callee.as_str());
 
                 if (raw_callee == "getattr" || raw_callee == "builtins.getattr")
+                    && let Some(Expr::Constant(name)) = call.args.get(1)
+                    && let Constant::Str(ref attr) = name.value
+                    && is_source_reader_name(attr)
+                {
+                    self.uses_source_introspection = true;
+                }
+                if (raw_callee == "getattr" || raw_callee == "builtins.getattr")
                     && let Some(first_dotted) = call.args.first().and_then(dotted_expr_name)
                     && let Some(canon_mod) = self.resolve_loader_module(&first_dotted)
                     && is_dynamic_import_loader_module(&canon_mod)
@@ -3085,8 +3109,7 @@ impl ExtractCtx<'_> {
 
                 if callee == "inspect.getsource"
                     || callee == "inspect.getsourcelines"
-                    || callee == "getsource"
-                    || callee == "getsourcelines"
+                    || is_source_reader_name(callee)
                     || callee == "ast.parse"
                     || callee == "tokenize.generate_tokens"
                 {
@@ -3251,7 +3274,9 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Attribute(a) => {
-                if a.attr.as_str() == "__doc__" {
+                // Attribute reads include aliased modules and readers passed as values,
+                // such as `reader = i.getsource`; a call-name check cannot see those.
+                if a.attr.as_str() == "__doc__" || is_source_reader_name(a.attr.as_str()) {
                     self.uses_source_introspection = true;
                 }
                 if let Some(dotted) = dotted_expr_name(expr)
