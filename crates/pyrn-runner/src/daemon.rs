@@ -22,8 +22,9 @@ use crate::isolation::{
     CacheLayout, clean_canonical_path, extract_config_file_from_addopts,
     extract_config_file_from_args, generate_auth_token, has_non_empty_cov_filters,
     invalidate_pycache_for_dirs, invalidate_pycache_for_rel_paths,
-    merge_and_report_coverage_shards, path_is_within, prepare_pycache_prefix, resolve_cov_config,
-    short_sandbox_root, validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
+    merge_and_report_coverage_shards_with_env, path_is_within, prepare_pycache_prefix,
+    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
+    validate_cov_report_specs,
 };
 use crate::progress::DaemonProgressGuard;
 use crate::protocol::{
@@ -1077,6 +1078,12 @@ async fn execute_daemon_run_locked(
         rep
     };
 
+    let req_env_overrides = if params.client_env.is_empty() {
+        BTreeMap::new()
+    } else {
+        build_env_overrides_for_pool(&rt.daemon_base_env, &effective_raw_env)
+    };
+
     if files.is_empty() {
         let mut rep = build_empty_cov_append_report(rt, discovery_ms);
         if rep.coverage_file.is_some() {
@@ -1087,6 +1094,7 @@ async fn execute_daemon_run_locked(
                 cov_source: cov_source.clone(),
                 cov_include: cov_include.clone(),
                 cov_omit: cov_omit.clone(),
+                env_overrides: req_env_overrides.clone(),
                 ..RunConfig::default()
             };
             apply_coverage_reports(
@@ -1157,11 +1165,7 @@ async fn execute_daemon_run_locked(
             effective_env_addopts,
         );
         rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
-        rt.spawn_spec.env_overrides = if params.client_env.is_empty() {
-            BTreeMap::new()
-        } else {
-            build_env_overrides_for_pool(&rt.daemon_base_env, &effective_raw_env)
-        };
+        rt.spawn_spec.env_overrides = req_env_overrides.clone();
 
         let new_mig = compute_migrations_hash(&rt.cfg.project_root, &rt.spawn_spec.python_exe);
         if new_mig != rt.current_migrations_hash {
@@ -1224,6 +1228,7 @@ async fn execute_daemon_run_locked(
                 cov_source: cov_source.clone(),
                 cov_include: cov_include.clone(),
                 cov_omit: cov_omit.clone(),
+                env_overrides: req_env_overrides.clone(),
                 ..RunConfig::default()
             };
             apply_coverage_reports(
@@ -1352,7 +1357,7 @@ async fn execute_daemon_run_locked(
             .cov_out
             .clone()
             .unwrap_or_else(|| rt.cache.default_cov_out_path.clone());
-        match merge_and_report_coverage_shards(
+        match merge_and_report_coverage_shards_with_env(
             &rt.spawn_spec.python_exe,
             &rt.cfg.project_root,
             shard_dir,
@@ -1365,6 +1370,7 @@ async fn execute_daemon_run_locked(
             &parsed_cov_reports,
             validated_fail_under,
             params.collect_only,
+            &req_env_overrides,
         )
         .await
         {

@@ -11,7 +11,10 @@ use pyrn_runner::isolation::{
     CacheLayout, invalidate_stale_pycache, prepare_pycache_prefix, sanitize_pytest_addopts,
     short_pycache_prefix,
 };
-use pyrn_runner::protocol::{DaemonRequest, DaemonResponse, ExecVerdict, ResourceLane, SlotRole};
+use pyrn_runner::protocol::{
+    CoverageFilterOptions, DaemonRequest, DaemonResponse, DaemonRunOverrides, ExecVerdict,
+    IgnoreFilterOptions, LastFailedNoFailures, ResourceLane, SlotRole,
+};
 use pyrn_runner::supervisor::{RunConfig, execute_cold_run, find_conftest_seed_dir};
 use std::collections::BTreeMap;
 use std::fs;
@@ -1473,4 +1476,157 @@ fn sanitize_pytest_addopts_quotes_backslashes_for_python_shlex_roundtrip() {
         let unquoted = sanitize_pytest_addopts(r"-n auto --junitxml=C:\out\results.xml");
         assert_eq!(unquoted, r"'--junitxml=C:\out\results.xml'");
     }
+}
+
+#[tokio::test]
+async fn daemon_forwards_request_env_and_removals_to_coverage_reporting() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("daemon_cov_env_repo");
+    let cache = tmp.path().join("cache");
+    let out_dir = tmp.path().join("cov_out");
+    fs::create_dir_all(&repo).expect("repo");
+    fs::create_dir_all(&out_dir).expect("out_dir");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\".\"]\n",
+    );
+    write_file(
+        &repo,
+        ".coveragerc",
+        "[run]\nsource = ${PYRN_TEST_COV_SRC?}\n\n[xml]\noutput = ${PYRN_TEST_COV_DIR?}/${CARGO_PKG_NAME-removed_ok}.xml\n",
+    );
+    write_file(&repo, "pkg/__init__.py", "");
+    write_file(&repo, "pkg/core.py", "def double(x):\n    return x * 2\n");
+    write_file(
+        &repo,
+        "tests/test_core.py",
+        "from pkg.core import double\ndef test_double():\n    assert double(3) == 6\n",
+    );
+
+    let server = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    }));
+    assert!(
+        wait_for_daemon_ready(&repo, &python, SlotRole::Agent, &cache).await,
+        "daemon failed to start"
+    );
+
+    // 1. Daemon request supplies `PYRN_TEST_COV_SRC` & `PYRN_TEST_COV_DIR` absent from daemon
+    //    startup env; coverage combine/report must inherit them to resolve `.coveragerc`.
+    let out_dir_str = out_dir.to_string_lossy().replace('\\', "/");
+    let mut env_add = BTreeMap::new();
+    env_add.insert("PYRN_TEST_COV_SRC".to_owned(), "pkg".to_owned());
+    env_add.insert("PYRN_TEST_COV_DIR".to_owned(), out_dir_str.clone());
+    let r1 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        cov_sysmon: true,
+        cov_report: vec!["xml".to_owned()],
+        env_overrides: env_add,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon cov run with request env additions");
+    assert_eq!(r1.exit_code, 0, "{r1:?}");
+    let pkg_name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "removed_ok".to_owned());
+    let expected_add_xml = out_dir.join(format!("{pkg_name}.xml"));
+    assert!(
+        expected_add_xml.is_file(),
+        "coverage XML must be written using request env substitutions ({}): {:?}",
+        expected_add_xml.display(),
+        r1.coverage_reports
+    );
+    let xml1 = fs::read_to_string(&expected_add_xml).expect("read xml1");
+    assert!(xml1.contains("core.py"), "xml1 missing core.py: {xml1}");
+
+    // 2. Send a daemon request whose `client_env` removes `CARGO_PKG_NAME` (present in the daemon
+    //    startup env) while keeping `PYRN_TEST_COV_SRC` & `PYRN_TEST_COV_DIR`. Coverage reporting
+    //    must honor the removal so `${CARGO_PKG_NAME-removed_ok}` resolves to `removed_ok.xml`.
+    if std::env::var("CARGO_PKG_NAME").is_ok() {
+        let layout = CacheLayout::prepare(
+            Some(&cache),
+            SlotRole::Agent,
+            &repo,
+            &python,
+            "0000000000000000",
+        )
+        .expect("cache layout");
+        let mut client_env_removed = BTreeMap::new();
+        for (k, v) in std::env::vars() {
+            if !k.eq_ignore_ascii_case("CARGO_PKG_NAME") {
+                client_env_removed.insert(k, v);
+            }
+        }
+        client_env_removed.insert("PYRN_TEST_COV_SRC".to_owned(), "pkg".to_owned());
+        client_env_removed.insert("PYRN_TEST_COV_DIR".to_owned(), out_dir_str);
+
+        let resp =
+            send_daemon_request(&layout.daemon_state_path, |auth_token| DaemonRequest::Run {
+                auth_token,
+                paths: Vec::new(),
+                markers: None,
+                keyword: None,
+                test_timeout_secs: 20,
+                reruns: 0,
+                fast_path: true,
+                shard_heavy: true,
+                trace: false,
+                trace_granularity: "file".to_owned(),
+                trace_symbols: false,
+                cov_sysmon: true,
+                cov_out: None,
+                cov_filters: Box::new(CoverageFilterOptions::default()),
+                explicit_nodeids_by_file: None,
+                exclude_nodeids_by_file: None,
+                maxfail: None,
+                last_failed: false,
+                last_failed_no_failures: LastFailedNoFailures::All,
+                failed_first: false,
+                ignore_filters: Box::new(IgnoreFilterOptions::default()),
+                collect_only: false,
+                run_overrides: Box::new(DaemonRunOverrides {
+                    config_file: None,
+                    extra_pytest_args: Vec::new(),
+                    client_env: client_env_removed,
+                    passthrough_stdout: false,
+                    cov_report: vec!["xml".to_owned()],
+                    cov_fail_under: None,
+                }),
+            })
+            .await
+            .expect("daemon cov run with env removal");
+        let DaemonResponse::RunResult { report: r2 } = resp else {
+            panic!("expected RunResult, got {resp:?}");
+        };
+        assert_eq!(r2.exit_code, 0, "{r2:?}");
+        let expected_removed_xml = out_dir.join("removed_ok.xml");
+        assert!(
+            expected_removed_xml.is_file(),
+            "coverage XML must honor removed env vars ({}): {:?}",
+            expected_removed_xml.display(),
+            r2.coverage_reports
+        );
+        let xml2 = fs::read_to_string(&expected_removed_xml).expect("read xml2");
+        assert!(xml2.contains("core.py"), "xml2 missing core.py: {xml2}");
+    }
+
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
+    let _ = server.await;
 }
