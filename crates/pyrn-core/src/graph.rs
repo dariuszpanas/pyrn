@@ -514,6 +514,14 @@ impl DependencyGraph {
         }
 
         let all_dirs: BTreeSet<String> = all_paths.iter().flat_map(|p| ancestor_dirs(p)).collect();
+        // O(log P + K) prefix lookup index and O(1)-bucket basename suffix index to eliminate
+        // quadratic O(A * P) asset scans during graph construction.
+        let sorted_paths: BTreeSet<&str> = all_paths.iter().map(String::as_str).collect();
+        let mut paths_by_basename: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for p in all_paths {
+            let base = p.rsplit('/').next().unwrap_or(p.as_str());
+            paths_by_basename.entry(base).or_default().push(p.as_str());
+        }
 
         // 5. Build forward dependency edges with symbol specificity
         let mut forward_deps: BTreeMap<String, BTreeMap<String, EdgeDetail>> = BTreeMap::new();
@@ -821,17 +829,18 @@ impl DependencyGraph {
                                 .or_default()
                                 .insert(rel.clone());
                             let prefix = format!("{candidate}/");
-                            for path in all_paths {
-                                if path.starts_with(&prefix) {
-                                    add_edge(
-                                        &mut forward_deps,
-                                        rel,
-                                        path,
-                                        EdgeKind::RepoAssetDirPrefix,
-                                        SymbolFilter::All,
-                                        None,
-                                    );
-                                }
+                            for &path in sorted_paths
+                                .range(prefix.as_str()..)
+                                .take_while(|p| p.starts_with(prefix.as_str()))
+                            {
+                                add_edge(
+                                    &mut forward_deps,
+                                    rel,
+                                    path,
+                                    EdgeKind::RepoAssetDirPrefix,
+                                    SymbolFilter::All,
+                                    None,
+                                );
                             }
                         }
                     }
@@ -843,31 +852,35 @@ impl DependencyGraph {
                         .or_default()
                         .insert(rel.clone());
                     let prefix = format!("{norm}/");
-                    for path in all_paths {
-                        if path.starts_with(&prefix) {
-                            add_edge(
-                                &mut forward_deps,
-                                rel,
-                                path,
-                                EdgeKind::RepoAssetDirPrefix,
-                                SymbolFilter::All,
-                                None,
-                            );
-                        }
+                    for &path in sorted_paths
+                        .range(prefix.as_str()..)
+                        .take_while(|p| p.starts_with(prefix.as_str()))
+                    {
+                        add_edge(
+                            &mut forward_deps,
+                            rel,
+                            path,
+                            EdgeKind::RepoAssetDirPrefix,
+                            SymbolFilter::All,
+                            None,
+                        );
                     }
                 }
                 if is_suffix_matchable_asset(&norm) {
-                    let suffix = format!("/{norm}");
-                    for path in all_paths {
-                        if path == &norm || path.ends_with(&suffix) {
-                            add_edge(
-                                &mut forward_deps,
-                                rel,
-                                path,
-                                EdgeKind::RepoAssetLiteral,
-                                SymbolFilter::All,
-                                None,
-                            );
+                    let target_base = norm.rsplit('/').next().unwrap_or(norm.as_str());
+                    if let Some(bucket) = paths_by_basename.get(target_base) {
+                        let suffix = format!("/{norm}");
+                        for &path in bucket {
+                            if path == norm.as_str() || path.ends_with(&suffix) {
+                                add_edge(
+                                    &mut forward_deps,
+                                    rel,
+                                    path,
+                                    EdgeKind::RepoAssetLiteral,
+                                    SymbolFilter::All,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
@@ -1254,17 +1267,18 @@ impl DependencyGraph {
                         .or_default()
                         .insert(test_file.clone());
                     let prefix = format!("{norm_dir}/");
-                    for path in all_paths {
-                        if path.starts_with(&prefix) {
-                            add_edge(
-                                &mut forward_deps,
-                                test_file,
-                                path,
-                                EdgeKind::DynamicTraceAsset,
-                                SymbolFilter::All,
-                                None,
-                            );
-                        }
+                    for &path in sorted_paths
+                        .range(prefix.as_str()..)
+                        .take_while(|p| p.starts_with(prefix.as_str()))
+                    {
+                        add_edge(
+                            &mut forward_deps,
+                            test_file,
+                            path,
+                            EdgeKind::DynamicTraceAsset,
+                            SymbolFilter::All,
+                            None,
+                        );
                     }
                 }
             }

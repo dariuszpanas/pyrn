@@ -5,10 +5,12 @@
 //! modifying the target repository.
 
 use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{PyrnConfig, is_non_test_config_edit};
@@ -203,46 +205,68 @@ pub fn git_changed_specs_against_base(
     all_paths.extend(added_paths.iter().cloned());
     all_paths.extend(deleted_paths.iter().cloned());
 
-    let mut specs = Vec::new();
+    let mut deleted_only: Vec<String> = Vec::new();
+    let mut diff_candidates: Vec<String> = Vec::new();
+    let mut direct_all: Vec<String> = Vec::new();
+
     for path in all_paths {
         if deleted_paths.contains(&path)
             && !added_paths.contains(&path)
             && !modified_paths.contains(&path)
         {
-            specs.push(ChangedFileSpec::deleted(path));
-            continue;
-        }
-        if path.ends_with(".py")
-            && !added_paths.contains(&path)
-            && let (Some(before), Ok(after)) = (
-                git_show_bytes(repo_root, &format!("{resolved_base}:{git_prefix}{path}")),
-                std::fs::read(repo_root.join(&path)),
-            )
+            deleted_only.push(path);
+        } else if !added_paths.contains(&path)
+            && (path.ends_with(".py") || path == "pyproject.toml" || path == "setup.cfg")
         {
-            let raw_b = blake3_domain_hex(DOMAIN_RAW_BLOB, &before);
-            let raw_a = blake3_domain_hex(DOMAIN_RAW_BLOB, &after);
-            let pb = parse_python_file(&path, &before, &raw_b, config);
-            let pa = parse_python_file(&path, &after, &raw_a, config);
-            let syms = diff_python_symbols(&pb, &pa);
-            specs.push(ChangedFileSpec::with_symbols(path, syms));
-            continue;
+            diff_candidates.push(path);
+        } else {
+            direct_all.push(path);
         }
-        if (path == "pyproject.toml" || path == "setup.cfg")
-            && !added_paths.contains(&path)
-            && let (Some(before), Ok(after)) = (
-                git_show_bytes(repo_root, &format!("{resolved_base}:{git_prefix}{path}")),
-                std::fs::read(repo_root.join(&path)),
-            )
-            && is_non_test_config_edit(&path, &before, &after, config)
-        {
-            specs.push(ChangedFileSpec::with_symbols(
-                path,
-                ChangedSymbols::NonGlobalAssetOnly,
-            ));
-            continue;
-        }
+    }
+
+    // Batch-fetch all base blobs in a single `git cat-file --batch` subprocess, then
+    // read working-tree files and compute symbol-level AST diffs in parallel via Rayon.
+    let batch_specs: Vec<String> = diff_candidates
+        .iter()
+        .map(|p| format!("{resolved_base}:{git_prefix}{p}"))
+        .collect();
+    let base_blobs = git_cat_file_batch(repo_root, &batch_specs);
+
+    let diffed_specs: Vec<ChangedFileSpec> = diff_candidates
+        .into_par_iter()
+        .zip(base_blobs.into_par_iter())
+        .map(|(path, before_opt)| {
+            if let (Some(before), Ok(after)) = (before_opt, std::fs::read(repo_root.join(&path))) {
+                if path.ends_with(".py") {
+                    if before == after {
+                        return ChangedFileSpec::with_symbols(path, ChangedSymbols::None);
+                    }
+                    let raw_b = blake3_domain_hex(DOMAIN_RAW_BLOB, &before);
+                    let raw_a = blake3_domain_hex(DOMAIN_RAW_BLOB, &after);
+                    let pb = parse_python_file(&path, &before, &raw_b, config);
+                    let pa = parse_python_file(&path, &after, &raw_a, config);
+                    let syms = diff_python_symbols(&pb, &pa);
+                    return ChangedFileSpec::with_symbols(path, syms);
+                }
+                if (path == "pyproject.toml" || path == "setup.cfg")
+                    && is_non_test_config_edit(&path, &before, &after, config)
+                {
+                    return ChangedFileSpec::with_symbols(path, ChangedSymbols::NonGlobalAssetOnly);
+                }
+            }
+            ChangedFileSpec::all(path)
+        })
+        .collect();
+
+    let mut specs = Vec::with_capacity(deleted_only.len() + diffed_specs.len() + direct_all.len());
+    for path in deleted_only {
+        specs.push(ChangedFileSpec::deleted(path));
+    }
+    specs.extend(diffed_specs);
+    for path in direct_all {
         specs.push(ChangedFileSpec::all(path));
     }
+    specs.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(specs)
 }
 
@@ -287,32 +311,83 @@ pub fn replay_git_history(
             continue;
         }
 
-        // Compute exact symbol-level AST diff between `sha^:f` and `sha:f`
+        // Compute exact symbol-level AST diff between `sha^:f` and `sha:f` using a single
+        // `git cat-file --batch` invocation + Rayon parallel parsing.
+        let mut diff_indices: Vec<usize> = Vec::new();
+        let mut batch_queries: Vec<String> = Vec::new();
+        for (idx, f) in changed_files.iter().enumerate() {
+            let is_deleted_only = deleted_files.contains(f) && !added_files.contains(f);
+            if !is_deleted_only
+                && !added_files.contains(f)
+                && (f.ends_with(".py") || f == "pyproject.toml" || f == "setup.cfg")
+            {
+                diff_indices.push(idx);
+                batch_queries.push(format!("{sha}^:{git_prefix}{f}"));
+                batch_queries.push(format!("{sha}:{git_prefix}{f}"));
+            }
+        }
+        let fetched = git_cat_file_batch(repo_root, &batch_queries);
+        let proj_cfg = &graph.config.project;
+        let diff_pairs: Vec<(usize, ChangedFileSpec, bool)> = diff_indices
+            .into_par_iter()
+            .enumerate()
+            .map(|(pair_idx, file_idx)| {
+                let f = &changed_files[file_idx];
+                let before_opt = fetched.get(pair_idx * 2).and_then(Option::as_ref);
+                let after_opt = fetched.get(pair_idx * 2 + 1).and_then(Option::as_ref);
+                if f.ends_with(".py") {
+                    let syms = match (before_opt, after_opt) {
+                        (Some(before), Some(after)) => {
+                            if before == after {
+                                ChangedSymbols::None
+                            } else {
+                                let raw_before = blake3_domain_hex(DOMAIN_RAW_BLOB, before);
+                                let raw_after = blake3_domain_hex(DOMAIN_RAW_BLOB, after);
+                                let p_before = parse_python_file(f, before, &raw_before, proj_cfg);
+                                let p_after = parse_python_file(f, after, &raw_after, proj_cfg);
+                                diff_python_symbols(&p_before, &p_after)
+                            }
+                        }
+                        _ => ChangedSymbols::All,
+                    };
+                    let is_comment_only = syms == ChangedSymbols::None;
+                    (
+                        file_idx,
+                        ChangedFileSpec::with_symbols(f.clone(), syms),
+                        is_comment_only,
+                    )
+                } else if (f == "pyproject.toml" || f == "setup.cfg")
+                    && let (Some(before), Some(after)) = (before_opt, after_opt)
+                    && is_non_test_config_edit(f, before, after, proj_cfg)
+                {
+                    (
+                        file_idx,
+                        ChangedFileSpec::with_symbols(
+                            f.clone(),
+                            ChangedSymbols::NonGlobalAssetOnly,
+                        ),
+                        false,
+                    )
+                } else {
+                    (file_idx, ChangedFileSpec::all(f.clone()), false)
+                }
+            })
+            .collect();
+
+        let mut diff_map: std::collections::HashMap<usize, (ChangedFileSpec, bool)> = diff_pairs
+            .into_iter()
+            .map(|(i, s, c)| (i, (s, c)))
+            .collect();
         let mut specs = Vec::with_capacity(changed_files.len());
         let mut comment_only = Vec::new();
-
-        for f in &changed_files {
-            if deleted_files.contains(f) && !added_files.contains(f) {
-                specs.push(ChangedFileSpec::deleted(f.clone()));
-            } else if f.ends_with(".py") && !added_files.contains(f) {
-                let syms =
-                    diff_git_commit_python(repo_root, sha, &git_prefix, f, &graph.config.project);
-                if syms == ChangedSymbols::None {
+        for (idx, f) in changed_files.iter().enumerate() {
+            if let Some((spec, is_comment_only)) = diff_map.remove(&idx) {
+                if is_comment_only {
                     comment_only.push(f.clone());
                 }
-                specs.push(ChangedFileSpec::with_symbols(f.clone(), syms));
-            } else if (f == "pyproject.toml" || f == "setup.cfg")
-                && !added_files.contains(f)
-                && let (Some(before), Some(after)) = (
-                    git_show_bytes(repo_root, &format!("{sha}^:{git_prefix}{f}")),
-                    git_show_bytes(repo_root, &format!("{sha}:{git_prefix}{f}")),
-                )
-                && is_non_test_config_edit(f, &before, &after, &graph.config.project)
-            {
-                specs.push(ChangedFileSpec::with_symbols(
-                    f.clone(),
-                    ChangedSymbols::NonGlobalAssetOnly,
-                ));
+                specs.push(spec);
+            } else if deleted_files.contains(f) && !added_files.contains(f) {
+                specs.push(ChangedFileSpec::deleted(f.clone()));
             } else {
                 specs.push(ChangedFileSpec::all(f.clone()));
             }
@@ -601,39 +676,120 @@ fn git_commit_files(
     Ok((changed, added, deleted))
 }
 
-fn diff_git_commit_python(
-    repo_root: &Path,
-    sha: &str,
-    git_prefix: &str,
-    rel_path: &str,
-    config: &PyrnConfig,
-) -> ChangedSymbols {
-    let Some(before) = git_show_bytes(repo_root, &format!("{sha}^:{git_prefix}{rel_path}")) else {
-        return ChangedSymbols::All;
-    };
-    let Some(after) = git_show_bytes(repo_root, &format!("{sha}:{git_prefix}{rel_path}")) else {
-        return ChangedSymbols::All;
-    };
-    if before == after {
-        return ChangedSymbols::None;
+/// Parse a `git cat-file --batch` header line `<oid> <type> <size>` (returning `None` for
+/// `<spec> missing` / `<spec> ambiguous` lines).
+fn parse_cat_file_header(line: &str) -> Option<(&str, usize)> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let mut parts = trimmed.split(' ');
+    let oid = parts.next()?;
+    let obj_type = parts.next()?;
+    let size_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
     }
-    let raw_before = blake3_domain_hex(DOMAIN_RAW_BLOB, &before);
-    let raw_after = blake3_domain_hex(DOMAIN_RAW_BLOB, &after);
-    let p_before = parse_python_file(rel_path, &before, &raw_before, config);
-    let p_after = parse_python_file(rel_path, &after, &raw_after, config);
-    diff_python_symbols(&p_before, &p_after)
+    if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if !matches!(obj_type, "blob" | "tree" | "commit" | "tag") {
+        return None;
+    }
+    let size = size_str.parse::<usize>().ok()?;
+    Some((obj_type, size))
 }
 
-fn git_show_bytes(repo_root: &Path, spec: &str) -> Option<Vec<u8>> {
-    let out = Command::new("git")
+/// Fetch raw blob bytes for many Git object specs in a single `git cat-file --batch` subprocess.
+///
+/// Writes queries to `stdin` on a scoped worker thread while simultaneously streaming responses
+/// from `stdout` so large batches never deadlock on full OS pipe buffers.
+fn git_cat_file_batch(repo_root: &Path, specs: &[String]) -> Vec<Option<Vec<u8>>> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let mut results = vec![None; specs.len()];
+    let valid_indices: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| (!s.contains('\n') && !s.contains('\r')).then_some(idx))
+        .collect();
+    if valid_indices.is_empty() {
+        return results;
+    }
+
+    let Ok(mut child) = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["show", spec])
-        .output()
-        .ok()?;
-    if out.status.success() {
-        Some(out.stdout)
-    } else {
-        None
+        .args(["cat-file", "--batch"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return results;
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return results;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return results;
+    };
+
+    let valid_slice = valid_indices.as_slice();
+    let batch_blobs = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            for &idx in valid_slice {
+                if stdin.write_all(specs[idx].as_bytes()).is_err()
+                    || stdin.write_all(b"\n").is_err()
+                {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+            drop(stdin);
+        });
+
+        let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+        let mut header = String::new();
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(valid_slice.len());
+        for _ in 0..valid_slice.len() {
+            header.clear();
+            match reader.read_line(&mut header) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if let Some((obj_type, size)) = parse_cat_file_header(&header) {
+                let mut buf = vec![0u8; size];
+                if reader.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                let mut trailing_nl = [0u8; 1];
+                if reader.read_exact(&mut trailing_nl).is_err() {
+                    break;
+                }
+                if obj_type == "blob" {
+                    out.push(Some(buf));
+                } else {
+                    out.push(None);
+                }
+            } else {
+                out.push(None);
+            }
+        }
+        drop(reader);
+        let _ = writer.join();
+        out
+    });
+
+    let _ = child.wait();
+    for (&orig_idx, blob) in valid_indices.iter().zip(batch_blobs) {
+        results[orig_idx] = blob;
     }
+    results
 }
