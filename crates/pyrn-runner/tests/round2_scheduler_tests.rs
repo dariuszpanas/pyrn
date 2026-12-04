@@ -3501,3 +3501,206 @@ async fn pr92_inline_fixture_bodies_and_inline_class_hooks() {
         assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
     }
 }
+
+#[tokio::test]
+async fn pr92_custom_python_functions_and_python_classes_honor_sharding_safety() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests/cf_custom")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        concat!(
+            "[tool.pytest.ini_options]\n",
+            "pythonpath = [\"tests\"]\n",
+            "python_functions = [\"test_*\", \"check_*\", \"*_spec\"]\n",
+            "python_classes = [\"Test*\", \"Check*\", \"*Suite\"]\n",
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("tests/shared_custom_fx.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def shared():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+            "class StatefulBase:\n",
+            "    @classmethod\n",
+            "    def setup_class(cls):\n",
+            "        cls.calls = 0\n\n",
+            "    @classmethod\n",
+            "    def teardown_class(cls):\n",
+            "        assert cls.calls == 32, f\"expected 32 calls, got {cls.calls}\"\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Exact Codex repro: 32 `test_*` (no fixture) + 32 `check_*` requesting imported
+    //    module-scoped `shared` fixture must stay unsharded (1 unit) and pass all 64 tests.
+    let mut mixed_check = String::from("from shared_custom_fx import shared\n\n");
+    for i in 0..32 {
+        mixed_check.push_str(&format!("def test_plain_{i:02}():\n    assert True\n"));
+    }
+    for i in 0..32 {
+        mixed_check.push_str(&format!(
+            "def check_shared_{i:02}(shared):\n    shared['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_check_imported_fx.py"), mixed_check).unwrap();
+
+    // 2. `*_spec` functions requesting a `conftest.py` module-scoped fixture stay unsharded.
+    fs::write(
+        root.join("tests/cf_custom/conftest.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def cf_shared():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n",
+        ),
+    )
+    .unwrap();
+    let mut spec_cf = String::new();
+    for i in 0..32 {
+        spec_cf.push_str(&format!(
+            "def case_{i:02}_spec(cf_shared):\n    cf_shared['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/cf_custom/test_spec_cf.py"), spec_cf).unwrap();
+
+    // 3. `class CheckStateful` with `setup_class`/`teardown_class` AND `class OrderSuite(StatefulBase)`
+    //    inheriting stateful hooks from an imported base stay unsharded.
+    let mut check_cls = String::from(concat!(
+        "class CheckStateful:\n",
+        "    @classmethod\n",
+        "    def setup_class(cls):\n",
+        "        cls.calls = 0\n\n",
+        "    @classmethod\n",
+        "    def teardown_class(cls):\n",
+        "        assert cls.calls == 32, f\"expected 32 calls, got {cls.calls}\"\n\n",
+    ));
+    for i in 0..32 {
+        check_cls.push_str(&format!(
+            "    def check_m_{i:02}(self):\n        type(self).calls += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_check_stateful_cls.py"), check_cls).unwrap();
+
+    let mut suite_cls = String::from(concat!(
+        "from shared_custom_fx import StatefulBase\n\n",
+        "class OrderSuite(StatefulBase):\n",
+    ));
+    for i in 0..32 {
+        suite_cls.push_str(&format!(
+            "    def check_order_{i:02}(self):\n        type(self).calls += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_suite_inherited_cls.py"), suite_cls).unwrap();
+
+    // 4. Benign `check_*` functions without module fixtures must estimate >= 32 tests and shard!
+    let mut benign_check = String::new();
+    for i in 0..32 {
+        benign_check.push_str(&format!("def check_fast_{i:02}():\n    assert {i} >= 0\n"));
+    }
+    fs::write(root.join("tests/test_benign_check_shard.py"), benign_check).unwrap();
+
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    for rel in [
+        "tests/test_check_imported_fx.py",
+        "tests/cf_custom/test_spec_cf.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            f.has_module_fixture,
+            "{rel} must mark has_module_fixture=true under custom python_functions"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+        let rec = recommend_worker_count(std::slice::from_ref(&f), &TimingHistory::default(), 16);
+        assert_eq!(rec, 1, "{rel} must recommend 1 worker on cold run");
+    }
+
+    for rel in [
+        "tests/test_check_stateful_cls.py",
+        "tests/test_suite_inherited_cls.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            has_stateful_class(&f.abs_path),
+            "{rel} must mark has_stateful_class=true under custom python_classes"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+    }
+
+    let f_benign = find("tests/test_benign_check_shard.py");
+    assert!(
+        f_benign.estimated_tests >= 32,
+        "custom python_functions must count all 32 check_* tests, got {}",
+        f_benign.estimated_tests
+    );
+    assert!(!f_benign.has_module_fixture && !has_stateful_class(&f_benign.abs_path));
+    let (_q, benign_units, _) = AffinityWorkQueue::build(
+        std::slice::from_ref(&f_benign),
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        benign_units >= 4,
+        "benign check_* file must cold-shard cleanly, got {benign_units}"
+    );
+
+    // End-to-end 4-worker cold runs.
+    for (target, expected_passed) in [
+        ("tests/test_check_imported_fx.py", 64usize),
+        ("tests/cf_custom/test_spec_cf.py", 32),
+        ("tests/test_check_stateful_cls.py", 32),
+        ("tests/test_suite_inherited_cls.py", 32),
+        ("tests/test_benign_check_shard.py", 32),
+    ] {
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("custom python_functions/python_classes cold run");
+        assert_eq!(r_cold.exit_code, 0, "{target} cold run failed: {r_cold:?}");
+        assert_eq!(
+            r_cold.passed, expected_passed,
+            "{target} expected {expected_passed} passed"
+        );
+    }
+}
