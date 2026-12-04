@@ -124,6 +124,55 @@ fn contains_strict_module_hook(content: &str) -> bool {
         || contains_scope_assignment(content, "package")
 }
 
+const STATEFUL_CLASS_INDICATORS: &[&str] = &[
+    "def setup_class(",
+    "def teardown_class(",
+    "def setUpClass(",
+    "def tearDownClass(",
+    "@pytest.fixture(\"class\"",
+    "@pytest.fixture('class'",
+    "@fixture(\"class\"",
+    "@fixture('class'",
+];
+
+fn contains_class_fixture(content: &str) -> bool {
+    content.contains("@pytest.fixture(\"class\"")
+        || content.contains("@pytest.fixture('class'")
+        || content.contains("@fixture(\"class\"")
+        || content.contains("@fixture('class'")
+        || contains_scope_assignment(content, "class")
+}
+
+fn contains_stateful_class_hook(content: &str) -> bool {
+    if STATEFUL_CLASS_INDICATORS
+        .iter()
+        .any(|pat| content.contains(pat))
+        || contains_scope_assignment(content, "class")
+    {
+        return true;
+    }
+    for line in content.lines() {
+        let trimmed = line.split('#').next().unwrap_or(line).trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("def ")
+            .or_else(|| trimmed.strip_prefix("async def "))
+        {
+            let name = rest
+                .trim_start()
+                .split(|c: char| !is_py_ident_char(c))
+                .next()
+                .unwrap_or("");
+            if matches!(
+                name,
+                "setup_class" | "teardown_class" | "setUpClass" | "tearDownClass"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 const BLOCKING_IO_INDICATORS: &[&str] = &[
     "time.sleep(",
     "asyncio.sleep(",
@@ -143,6 +192,7 @@ const BLOCKING_IO_INDICATORS: &[&str] = &[
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FileHints {
     pub has_strict_module_hook: bool,
+    pub has_stateful_class: bool,
     pub has_blocking_io: bool,
 }
 
@@ -170,12 +220,14 @@ fn project_hints_cache() -> &'static RwLock<HashMap<PathBuf, ProjectWorkloadHint
 
 fn detect_file_hints(content: &str) -> FileHints {
     let has_strict_module_hook = contains_strict_module_hook(content);
+    let has_stateful_class = contains_stateful_class_hook(content);
     let has_blocking_io = BLOCKING_IO_INDICATORS
         .iter()
         .any(|pat| content.contains(pat))
         || (content.contains("from time import") && content.contains("sleep("));
     FileHints {
         has_strict_module_hook,
+        has_stateful_class,
         has_blocking_io,
     }
 }
@@ -277,6 +329,14 @@ fn lookup_file_hints(path: &Path) -> FileHints {
 #[must_use]
 pub fn has_strict_module_hook(path: &Path) -> bool {
     lookup_file_hints(path).has_strict_module_hook
+}
+
+/// Returns `true` if `path` defines stateful class lifecycle hooks (`setup_class`,
+/// `teardown_class`, `setUpClass`, `tearDownClass`) or uses a `scope="class"` fixture
+/// (inline or from an ancestor `conftest.py`) that must not be split across parallel shards.
+#[must_use]
+pub fn has_stateful_class(path: &Path) -> bool {
+    lookup_file_hints(path).has_stateful_class
 }
 
 pub(crate) fn file_has_blocking_io(path: &Path) -> bool {
@@ -3596,6 +3656,7 @@ struct ConftestFixtureDef {
     name: String,
     is_module_scope: bool,
     is_package_scope: bool,
+    is_class_scope: bool,
     autouse: bool,
     params: Vec<String>,
 }
@@ -3605,14 +3666,17 @@ struct ConftestFixtureSummary {
     defs: Vec<ConftestFixtureDef>,
     dynamic_module_scope: bool,
     dynamic_package_scope: bool,
+    dynamic_class_scope: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 struct EffectiveConftestModuleScope {
     module_names: BTreeSet<String>,
     package_names: BTreeSet<String>,
+    class_names: BTreeSet<String>,
     applies_to_all_module: bool,
     applies_to_all_package: bool,
+    applies_to_all_class: bool,
 }
 
 fn extract_quoted_string_value(raw: &str) -> Option<String> {
@@ -3859,10 +3923,12 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                 if let Some((fn_name, params)) = parse_def_name_and_params(&sig) {
                     let is_module_scope = matches!(scope.as_deref(), Some("module"));
                     let is_package_scope = matches!(scope.as_deref(), Some("package"));
+                    let is_class_scope = matches!(scope.as_deref(), Some("class"));
                     defs.push(ConftestFixtureDef {
                         name: name_override.unwrap_or(fn_name),
                         is_module_scope,
                         is_package_scope,
+                        is_class_scope,
                         autouse,
                         params,
                     });
@@ -3879,14 +3945,17 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
 
     let has_parsed_mod_or_pkg = defs.iter().any(|d| d.is_module_scope || d.is_package_scope);
     let has_parsed_pkg = defs.iter().any(|d| d.is_package_scope);
+    let has_parsed_cls = defs.iter().any(|d| d.is_class_scope);
     let dynamic_module_scope =
         contains_module_or_package_fixture(content) && !has_parsed_mod_or_pkg;
     let dynamic_package_scope = contains_strict_module_hook(content) && !has_parsed_pkg;
+    let dynamic_class_scope = contains_class_fixture(content) && !has_parsed_cls;
 
     ConftestFixtureSummary {
         defs,
         dynamic_module_scope,
         dynamic_package_scope,
+        dynamic_class_scope,
     }
 }
 
@@ -3911,6 +3980,7 @@ fn resolve_effective_conftest_module_scope<'a>(
         let mut all_defs = Vec::new();
         let mut dynamic_mod = false;
         let mut dynamic_pkg = false;
+        let mut dynamic_cls = false;
 
         for dir in chain_dirs {
             let summary = file_summary_cache.entry(dir.clone()).or_insert_with(|| {
@@ -3921,11 +3991,13 @@ fn resolve_effective_conftest_module_scope<'a>(
             });
             dynamic_mod |= summary.dynamic_module_scope;
             dynamic_pkg |= summary.dynamic_package_scope;
+            dynamic_cls |= summary.dynamic_class_scope;
             all_defs.extend(summary.defs.iter().cloned());
         }
 
         let mut module_names: BTreeSet<String> = BTreeSet::new();
         let mut package_names: BTreeSet<String> = BTreeSet::new();
+        let mut class_names: BTreeSet<String> = BTreeSet::new();
         for d in &all_defs {
             if d.is_module_scope || d.is_package_scope {
                 module_names.insert(d.name.clone());
@@ -3933,10 +4005,13 @@ fn resolve_effective_conftest_module_scope<'a>(
             if d.is_package_scope {
                 package_names.insert(d.name.clone());
             }
+            if d.is_class_scope {
+                class_names.insert(d.name.clone());
+            }
         }
 
         // Fixed-point transitive propagation through dependent fixtures (e.g. a function-scoped
-        // or autouse fixture requesting a `scope="module"` or `scope="package"` fixture).
+        // or autouse fixture requesting a `scope="module"`, `"package"`, or `"class"` fixture).
         loop {
             let mut changed = false;
             for d in &all_defs {
@@ -3947,6 +4022,11 @@ fn resolve_effective_conftest_module_scope<'a>(
                 }
                 if d.params.iter().any(|p| package_names.contains(p))
                     && package_names.insert(d.name.clone())
+                {
+                    changed = true;
+                }
+                if d.params.iter().any(|p| class_names.contains(p))
+                    && class_names.insert(d.name.clone())
                 {
                     changed = true;
                 }
@@ -3964,14 +4044,20 @@ fn resolve_effective_conftest_module_scope<'a>(
             || all_defs
                 .iter()
                 .any(|d| d.autouse && package_names.contains(&d.name));
+        let applies_to_all_class = dynamic_cls
+            || all_defs
+                .iter()
+                .any(|d| d.autouse && class_names.contains(&d.name));
 
         dir_effective_cache.insert(
             file_dir.to_path_buf(),
             EffectiveConftestModuleScope {
                 module_names,
                 package_names,
+                class_names,
                 applies_to_all_module,
                 applies_to_all_package,
+                applies_to_all_class,
             },
         );
     }
@@ -4175,6 +4261,14 @@ pub(crate) fn discover_test_files_with_options_and_env(
                         .iter()
                         .any(|name| identifier_in_source(&content, name)))
         });
+        let uses_conftest_class = conftest_scope.is_some_and(|scope| {
+            scope.applies_to_all_class
+                || (is_py
+                    && scope
+                        .class_names
+                        .iter()
+                        .any(|name| identifier_in_source(&content, name)))
+        });
 
         let inline_module_fixture = is_py && contains_module_or_package_fixture(&content);
         let has_module_fixture = inline_module_fixture || uses_conftest_module;
@@ -4185,6 +4279,9 @@ pub(crate) fn discover_test_files_with_options_and_env(
         };
         if uses_conftest_package {
             file_hints.has_strict_module_hook = true;
+        }
+        if uses_conftest_class {
+            file_hints.has_stateful_class = true;
         }
 
         let has_serial = expr_forces_serial
@@ -5172,13 +5269,22 @@ fn is_fingerprint_ignored_artifact(rel: &str, file_name: &str) -> bool {
     false
 }
 
-fn hash_file_for_fingerprint(path: &Path, size: u64, mtime_ns: u128) -> Option<[u8; 32]> {
+const FINGERPRINT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn hash_file_for_fingerprint(path: &Path, size: u64) -> Option<[u8; 32]> {
     if size > FINGERPRINT_MAX_ASSET_HASH_BYTES {
-        let mut h = blake3::Hasher::new();
-        h.update(b"pyrn.large-asset-meta.v1\0");
-        h.update(&size.to_le_bytes());
-        h.update(&mtime_ns.to_le_bytes());
-        return Some(*h.finalize().as_bytes());
+        use std::io::Read;
+        let mut file = fs::File::open(path).ok()?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; FINGERPRINT_STREAM_CHUNK_BYTES];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        return Some(*hasher.finalize().as_bytes());
     }
     let bytes = fs::read(path).ok()?;
     Some(*blake3::hash(&bytes).as_bytes())
@@ -5429,11 +5535,7 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
                             .iter()
                             .map(|&(idx, is_racy)| {
                                 let ent = &entries_ref[idx];
-                                (
-                                    idx,
-                                    is_racy,
-                                    hash_file_for_fingerprint(&ent.abs, ent.size, ent.mtime_ns),
-                                )
+                                (idx, is_racy, hash_file_for_fingerprint(&ent.abs, ent.size))
                             })
                             .collect::<Vec<_>>()
                     }));
@@ -5451,11 +5553,7 @@ pub fn scan_repo_fingerprint(project_root: &Path, config: &PyrnConfig) -> RepoFi
                 .iter()
                 .map(|&(idx, is_racy)| {
                     let ent = &entries[idx];
-                    (
-                        idx,
-                        is_racy,
-                        hash_file_for_fingerprint(&ent.abs, ent.size, ent.mtime_ns),
-                    )
+                    (idx, is_racy, hash_file_for_fingerprint(&ent.abs, ent.size))
                 })
                 .collect()
         };

@@ -670,7 +670,7 @@ pub fn recommend_worker_count(
         parallel_count += 1;
         test_counts.push(f.estimated_tests);
         max_file_tests = max_file_tests.max(f.estimated_tests);
-        if !f.has_module_fixture {
+        if !f.has_module_fixture && !crate::discovery::has_stateful_class(&f.abs_path) {
             max_shardable_tests = max_shardable_tests.max(f.estimated_tests);
         }
         if let Some(&hist_ms) = history.file_ms.get(&f.rel_path) {
@@ -1027,6 +1027,14 @@ fn compute_file_shard_count(
             median_tests,
             worker_test_share,
         );
+    }
+
+    if crate::discovery::has_stateful_class(&f.abs_path) {
+        // Keep files with stateful class lifecycle hooks (`setup_class`/`setUpClass`/
+        // `teardown_class`/`tearDownClass`) or `scope="class"` fixtures (inline or ancestor
+        // `conftest.py`) unsharded so class setup/teardown executes once per class rather than
+        // once per shard when `_select_shard` slices methods across workers.
+        return 1;
     }
 
     compute_shard_count(
