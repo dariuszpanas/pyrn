@@ -57,6 +57,13 @@ pub struct PyrnConfig {
     /// Python package source roots (e.g., `["src"]`, configured via `.pyrn.toml` / `[tool.pyrn]`,
     /// extracted from hatch, or auto-detected).
     pub source_roots: Vec<String>,
+    /// Named setuptools `[tool.setuptools.package-dir]` aliases mapping dotted package name
+    /// (e.g. `"myalias"`) to repository-relative directory (e.g. `"custom_code"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub package_dir_aliases: BTreeMap<String, String>,
+    /// Non-empty when `.pyrn.toml`, `pyrn.toml`, or `[tool.pyrn]` failed to parse cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_errors: Vec<String>,
     /// Opt-in project autouse fixtures verified to be pure/DB-conditional guards (zero hardcoding in engine!).
     pub pure_autouse_guards: Vec<String>,
     /// Opt-in repository-relative paths to `conftest.py` or plugin modules whose collection hooks
@@ -104,6 +111,8 @@ impl Default for PyrnConfig {
             norecursedirs: Vec::new(),
             pytest_config_source: None,
             source_roots: Vec::new(),
+            package_dir_aliases: BTreeMap::new(),
+            config_errors: Vec::new(),
             pure_autouse_guards: Vec::new(),
             pure_collection_hooks: Vec::new(),
             serial_markers: Vec::new(),
@@ -123,6 +132,7 @@ impl Default for PyrnConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PyrnTomlFile {
     #[serde(default)]
     testpaths: Option<Vec<String>>,
@@ -171,6 +181,7 @@ struct PyrnTomlFile {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PyrnRunnerSection {
     #[serde(default)]
     norecursedirs: Option<Vec<String>>,
@@ -195,6 +206,7 @@ struct PyrnRunnerSection {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PyrnTiaSection {
     #[serde(default)]
     conftest_policy: Option<ConftestPolicy>,
@@ -239,6 +251,33 @@ impl PyrnConfig {
         Self::load_with_reader(has_tests_dir, |rel| {
             std::fs::read_to_string(root.join(rel)).ok()
         })
+    }
+
+    /// Strict variant of [`Self::from_tree`] that fails loudly when `.pyrn.toml`, `pyrn.toml`,
+    /// or `pyproject.toml` `[tool.pyrn]` has invalid syntax, wrong value types, or unknown keys.
+    pub fn try_from_tree(tree: &dyn TreeSource) -> anyhow::Result<Self> {
+        let cfg = Self::from_tree(tree);
+        if !cfg.config_errors.is_empty() {
+            anyhow::bail!(
+                "invalid pyrn configuration: {}",
+                cfg.config_errors.join("; ")
+            );
+        }
+        Ok(cfg)
+    }
+
+    /// Strict variant of [`Self::load_from_dir`] that returns an error when `.pyrn.toml`,
+    /// `pyrn.toml`, or `pyproject.toml` `[tool.pyrn]` fails to parse (`fs` feature).
+    #[cfg(feature = "fs")]
+    pub fn try_load_from_dir(root: &std::path::Path) -> anyhow::Result<Self> {
+        let cfg = Self::load_from_dir(root);
+        if !cfg.config_errors.is_empty() {
+            anyhow::bail!(
+                "invalid pyrn configuration: {}",
+                cfg.config_errors.join("; ")
+            );
+        }
+        Ok(cfg)
     }
 
     /// Detect the active pytest configuration file in `root` following pytest's official precedence:
@@ -352,15 +391,23 @@ impl PyrnConfig {
             explicit_testpaths |= cfg.apply_pyproject_non_pytest_tracking(text);
         }
 
-        // 3. Parse `.pyrn.toml` or `pyrn.toml` (overrides all pytest and pyproject defaults).
-        for candidate in [".pyrn.toml", "pyrn.toml"] {
-            if let Some(text) = read(candidate)
-                && let Ok(parsed) = toml::from_str::<PyrnTomlFile>(&text)
-            {
-                if parsed.testpaths.is_some() {
-                    explicit_testpaths = true;
+        // 3. Parse `pyrn.toml` then `.pyrn.toml` so `.pyrn.toml` deterministically takes
+        //    precedence over `pyrn.toml` (matching `discovery.rs`), overriding pytest/pyproject.
+        for candidate in ["pyrn.toml", ".pyrn.toml"] {
+            if let Some(text) = read(candidate) {
+                match toml::from_str::<PyrnTomlFile>(&text) {
+                    Ok(parsed) => {
+                        if parsed.testpaths.is_some() {
+                            explicit_testpaths = true;
+                        }
+                        cfg.merge_toml_struct(parsed);
+                    }
+                    Err(err) => {
+                        let msg = format!("{candidate}: {err}");
+                        eprintln!("pyrn warning: failed to parse {msg}");
+                        cfg.config_errors.push(msg);
+                    }
                 }
-                cfg.merge_toml_struct(parsed);
             }
         }
 
@@ -520,10 +567,22 @@ impl PyrnConfig {
                     self.push_source_root(&r);
                 }
             }
-            if let Some(pkg_dir) = st.get("package-dir").and_then(toml::Value::as_table)
-                && let Some(root_dir) = pkg_dir.get("").and_then(toml::Value::as_str)
-            {
-                self.push_source_root(root_dir);
+            if let Some(pkg_dir) = st.get("package-dir").and_then(toml::Value::as_table) {
+                for (pkg_name, dir_val) in pkg_dir {
+                    let Some(dir_str) = dir_val.as_str() else {
+                        continue;
+                    };
+                    let pkg_trimmed = pkg_name.trim();
+                    if pkg_trimmed.is_empty() {
+                        self.push_source_root(dir_str);
+                    } else {
+                        let norm_dir = normalize_ignore_path(dir_str).trim_matches('/').to_owned();
+                        if !norm_dir.is_empty() {
+                            self.package_dir_aliases
+                                .insert(pkg_trimmed.to_owned(), norm_dir);
+                        }
+                    }
+                }
             }
         }
         // Poetry `[tool.poetry].packages = [{ include = "...", from = "src" }]`
@@ -540,13 +599,20 @@ impl PyrnConfig {
             }
         }
         let mut set_testpaths = false;
-        if let Some(tool_pyrn) = val.get("tool").and_then(|t| t.get("pyrn"))
-            && let Ok(parsed) = tool_pyrn.clone().try_into::<PyrnTomlFile>()
-        {
-            if parsed.testpaths.is_some() {
-                set_testpaths = true;
+        if let Some(tool_pyrn) = val.get("tool").and_then(|t| t.get("pyrn")) {
+            match tool_pyrn.clone().try_into::<PyrnTomlFile>() {
+                Ok(parsed) => {
+                    if parsed.testpaths.is_some() {
+                        set_testpaths = true;
+                    }
+                    self.merge_toml_struct(parsed);
+                }
+                Err(err) => {
+                    let msg = format!("pyproject.toml [tool.pyrn]: {err}");
+                    eprintln!("pyrn warning: failed to parse {msg}");
+                    self.config_errors.push(msg);
+                }
             }
-            self.merge_toml_struct(parsed);
         }
         set_testpaths
     }
@@ -559,8 +625,13 @@ impl PyrnConfig {
 
     /// Parse a standalone `.pyrn.toml` / `pyrn.toml` string.
     pub fn apply_pyrn_toml(&mut self, text: &str) {
-        if let Ok(parsed) = toml::from_str::<PyrnTomlFile>(text) {
-            self.merge_toml_struct(parsed);
+        match toml::from_str::<PyrnTomlFile>(text) {
+            Ok(parsed) => self.merge_toml_struct(parsed),
+            Err(err) => {
+                let msg = format!(".pyrn.toml: {err}");
+                eprintln!("pyrn warning: failed to parse {msg}");
+                self.config_errors.push(msg);
+            }
         }
     }
 

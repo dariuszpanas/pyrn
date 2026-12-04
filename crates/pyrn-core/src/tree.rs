@@ -110,6 +110,7 @@ impl InMemoryTree {
             .with_context(|| format!("failed to canonicalize repo root {}", root.display()))?;
 
         let mut candidate_paths = Vec::new();
+        let mut seen_rel = std::collections::HashSet::new();
         let walker = WalkBuilder::new(&canonical_root)
             .hidden(false)
             .git_ignore(true)
@@ -138,7 +139,7 @@ impl InMemoryTree {
                 Ok(r) => normalize_rel_path(&r.to_string_lossy()),
                 Err(_) => continue,
             };
-            if should_index_file(&rel) {
+            if should_index_file(&rel) && seen_rel.insert(rel.clone()) {
                 let is_python = rel.ends_with(".py") || rel.ends_with(".pyi");
                 let stream_only = !is_python
                     && (is_stream_only_asset(&rel)
@@ -148,6 +149,28 @@ impl InMemoryTree {
                             .unwrap_or(false));
                 candidate_paths.push((rel, path.to_path_buf(), stream_only));
             }
+        }
+
+        // Preserve parity with Git and discovery (`GitIgnoreMatcher`): tracked files matched by
+        // `.gitignore` (e.g. `git add -f generated/gen_mod.py` or `git add -f tests/gen/test_x.py`)
+        // MUST still be indexed so TIA and CAS never miss edits to tracked files.
+        for tracked_rel in load_git_tracked_rel_paths(&canonical_root) {
+            if !should_index_file(&tracked_rel) || !seen_rel.insert(tracked_rel.clone()) {
+                continue;
+            }
+            let abs = canonical_root.join(&tracked_rel);
+            let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            // Only index regular on-disk files (skip deleted-in-worktree entries, submodule dirs,
+            // and symlinks, keeping symlinked external targets handled via dynamic taint).
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let is_python = tracked_rel.ends_with(".py") || tracked_rel.ends_with(".pyi");
+            let stream_only = !is_python
+                && (is_stream_only_asset(&tracked_rel) || meta.len() > MAX_INDEXED_ASSET_BYTES);
+            candidate_paths.push((tracked_rel, abs, stream_only));
         }
 
         let loaded: Vec<LoadedEntry> = candidate_paths
@@ -237,6 +260,72 @@ pub fn should_skip_repo_dir(
         return !path.join("__init__.py").is_file();
     }
     false
+}
+
+#[cfg(feature = "fs")]
+fn root_has_git_ancestor(root: &std::path::Path) -> bool {
+    let mut cur = Some(root);
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+#[cfg(feature = "fs")]
+fn git_compatible_root(root: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let s = root.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with("UNC\\")
+            && stripped.len() < 240
+        {
+            return std::path::PathBuf::from(stripped);
+        }
+    }
+    root.to_path_buf()
+}
+
+/// Return repository-relative POSIX paths for Git-tracked files under `root`, so force-added
+/// tracked files (`git add -f`) matching `.gitignore` are never omitted from `InMemoryTree`.
+#[cfg(feature = "fs")]
+fn load_git_tracked_rel_paths(root: &std::path::Path) -> Vec<String> {
+    if !root_has_git_ancestor(root) {
+        return Vec::new();
+    }
+    let git_root = git_compatible_root(root);
+    let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["ls-files", "--cached", "-z"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw in output.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let norm = normalize_rel_path(&String::from_utf8_lossy(raw));
+        if !norm.is_empty() {
+            out.push(norm);
+        }
+    }
+    out
 }
 
 /// Type alias matching the filesystem-loaded `TreeSource` name expected by host consumers.
