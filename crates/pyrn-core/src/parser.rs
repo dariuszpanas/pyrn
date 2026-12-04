@@ -515,7 +515,7 @@ pub fn parse_python_file(
         module_usefixtures: Vec::new(),
         module_taint_reasons: BTreeSet::new(),
         imports_django: false,
-        imports_unittest_testcase: false,
+        unittest_testcase_aliases: BTreeSet::new(),
         uses_django_db_module: false,
         uses_migration_executor: false,
         uses_django_admin: false,
@@ -2102,7 +2102,7 @@ struct ExtractCtx<'a> {
     module_usefixtures: Vec<String>,
     module_taint_reasons: BTreeSet<String>,
     imports_django: bool,
-    imports_unittest_testcase: bool,
+    unittest_testcase_aliases: BTreeSet<String>,
     uses_django_db_module: bool,
     uses_migration_executor: bool,
     uses_django_admin: bool,
@@ -2299,7 +2299,12 @@ impl ExtractCtx<'_> {
                     if mod_name == "unittest" || mod_name.starts_with("unittest.") {
                         for alias in &imp.names {
                             if alias.name.as_str() == "TestCase" {
-                                self.imports_unittest_testcase = true;
+                                let bound = alias
+                                    .asname
+                                    .as_ref()
+                                    .map(|a| a.as_str())
+                                    .unwrap_or("TestCase");
+                                self.unittest_testcase_aliases.insert(bound.to_owned());
                             }
                         }
                     }
@@ -2501,9 +2506,8 @@ impl ExtractCtx<'_> {
             {
                 is_unittest_subclass = true;
                 let is_explicit_unittest = base_name.starts_with("unittest.")
-                    || (base_name == "TestCase"
-                        && self.imports_unittest_testcase
-                        && !self.imports_django);
+                    || (!self.imports_django
+                        && self.unittest_testcase_aliases.contains(&base_name));
                 let is_explicit_django = base_name.ends_with("TransactionTestCase")
                     || base_name.ends_with("LiveServerTestCase")
                     || base_name.ends_with("StaticLiveServerTestCase")
@@ -2511,11 +2515,7 @@ impl ExtractCtx<'_> {
                     || base_name.ends_with("APITransactionTestCase")
                     || base_name.starts_with("django.")
                     || base_name.starts_with("rest_framework.");
-                if is_explicit_django
-                    || (base_name != "SimpleTestCase"
-                        && !is_explicit_unittest
-                        && (self.imports_django || base_name != "TestCase"))
-                {
+                if is_explicit_django || (base_name != "SimpleTestCase" && !is_explicit_unittest) {
                     is_django_testcase = true;
                 }
             }

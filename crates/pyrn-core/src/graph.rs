@@ -3959,10 +3959,6 @@ fn is_helm_template_path(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool
             }
         }
     }
-    if (lower.starts_with("templates/") || lower.contains("/templates/")) && lower.ends_with(".tpl")
-    {
-        return true;
-    }
     if let Some((before_templates, after_templates)) = lower.split_once("/templates/")
         && before_templates.split('/').any(|seg| {
             matches!(
