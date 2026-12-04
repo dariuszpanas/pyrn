@@ -80,10 +80,15 @@ pub use supervisor::{
 
 use anyhow::{Context, Result, bail};
 use pyrn_core::cache::{CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache};
-use pyrn_core::config::PyrnConfig;
+use pyrn_core::config::{PyrnConfig, UnknownPathPolicy};
 use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
-use pyrn_core::git_replay::git_changed_specs_against_base;
-use pyrn_core::graph::{ChangedFileSpec, DependencyGraph, EdgeKind, GraphConfig, ImpactResult};
+use pyrn_core::git_replay::{
+    git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+};
+use pyrn_core::graph::{
+    ChangedFileSpec, DependencyGraph, EdgeKind, GraphConfig, ImpactResult,
+    is_django_synthetic_deleted_path,
+};
 use pyrn_core::key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -480,6 +485,62 @@ pub async fn execute_unified_run_with_env(
     {
         base_graph_cfg.django_settings_module = dsm.clone();
     }
+
+    // Resolve TIA diff specs and base-commit Django signals BEFORE building the dependency graph
+    // so deleting or editing away the last Django marker or import in the candidate tree cannot
+    // disable Django classification or deletion recovery under `unknown_path_policy = "mapped_only"`.
+    let precomputed_tia_diff: Option<std::result::Result<Vec<ChangedFileSpec>, String>> = if opts
+        .tia
+    {
+        if !opts.changed_files.is_empty() {
+            let specs: Vec<ChangedFileSpec> = opts
+                .changed_files
+                .iter()
+                .map(|p| ChangedFileSpec::all(p.as_str()))
+                .collect();
+            let base = opts.base_ref.as_deref().unwrap_or("HEAD");
+            match git_paths_indicated_django_at_base(
+                &project_root,
+                base,
+                &opts.changed_files,
+                &pyrn_cfg,
+            ) {
+                Ok(true) => {
+                    base_graph_cfg.trusted_is_django_project = true;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    // Without a readable git base, fail closed for deletion recovery if an
+                    // explicit deleted path is a Django semantic file under `mapped_only`.
+                    let has_unverifiable_django_del = base_graph_cfg.unknown_path_policy
+                        == UnknownPathPolicy::MappedOnly
+                        && specs.iter().any(|s| {
+                            tree.get(&s.path).is_none() && is_django_synthetic_deleted_path(&s.path)
+                        });
+                    if has_unverifiable_django_del {
+                        base_graph_cfg.trusted_is_django_project = true;
+                    }
+                }
+            }
+            Some(Ok(specs))
+        } else {
+            let base = opts.base_ref.as_deref().unwrap_or("HEAD");
+            match git_changed_specs_with_base_signals(&project_root, base, &pyrn_cfg) {
+                Ok(diff) => {
+                    if diff.base_indicated_django {
+                        base_graph_cfg.trusted_is_django_project = true;
+                    }
+                    Some(Ok(diff.specs))
+                }
+                Err(err) => Some(Err(format!(
+                    "git diff against {base} failed (fail-closed): {err}"
+                ))),
+            }
+        }
+    } else {
+        None
+    };
+
     let (eff_cfg, _) = base_graph_cfg.clone().effective_for_tier(run_cfg.tier);
 
     let graph = DependencyGraph::build(
@@ -494,34 +555,22 @@ pub async fn execute_unified_run_with_env(
     // Include ALL discovered test files when `!opts.tia` so files with 0 static `def test_*`
     // functions (e.g. inherited `unittest.TestCase` subclasses or `pytest_generate_tests`) are NEVER dropped!
     let (impact_opt, selected_files): (Option<ImpactResult>, BTreeSet<String>) = if opts.tia {
-        let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) =
-            if !opts.changed_files.is_empty() {
-                let specs: Vec<ChangedFileSpec> = opts
-                    .changed_files
-                    .iter()
-                    .map(|p| ChangedFileSpec::all(p.as_str()))
-                    .collect();
+        let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) = match precomputed_tia_diff
+        {
+            Some(Ok(specs)) => {
                 let impact = graph.compute_impact_with_symbols(&specs, run_cfg.tier);
                 (specs, impact)
-            } else {
-                let base = opts.base_ref.as_deref().unwrap_or("HEAD");
-                match git_changed_specs_against_base(&project_root, base, &pyrn_cfg) {
-                    Ok(specs) => {
-                        let impact = graph.compute_impact_with_symbols(&specs, run_cfg.tier);
-                        (specs, impact)
-                    }
-                    Err(err) => {
-                        // Fail closed whenever git diff / merge-base cannot be computed
-                        // (e.g. shallow clone missing base ref) instead of selecting 0 tests.
-                        let mut fallback =
-                            graph.compute_impact_with_symbols(&[], ConfidenceTier::FullVerified);
-                        fallback.full_fallback_reasons = vec![format!(
-                            "git diff against {base} failed (fail-closed): {err}"
-                        )];
-                        (Vec::new(), fallback)
-                    }
-                }
-            };
+            }
+            Some(Err(reason)) => {
+                // Fail closed whenever git diff / merge-base cannot be computed
+                // (e.g. shallow clone missing base ref) instead of selecting 0 tests.
+                let mut fallback =
+                    graph.compute_impact_with_symbols(&[], ConfidenceTier::FullVerified);
+                fallback.full_fallback_reasons = vec![reason];
+                (Vec::new(), fallback)
+            }
+            None => unreachable!("precomputed_tia_diff is always Some when opts.tia"),
+        };
         let discovered_paths = discover_test_paths_without_reread(
             &project_root,
             &resolved_targets,

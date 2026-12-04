@@ -3941,8 +3941,10 @@ def test_sort_reverse():
         cmd_plan.selected_files
     );
 
-    // Re-exported bare `reverse(...)` helper without a direct `django` import in the test file
-    // must still track Django `urls.py` edits in a detected Django project.
+    // Re-exported bare `reverse(...)`, aliased `reverse as rev`, and namespaced helper
+    // `from tests import url_helpers as routing; routing.reverse('home')` without a direct
+    // `django` import in the test file must still track Django `urls.py` edits in a detected
+    // Django project (while `xs.reverse()` in `test_pure_reverse.py` stays untracked).
     let mut rev_base = base.clone();
     rev_base.insert("webapp/__init__.py", b"".to_vec());
     rev_base.insert("webapp/urls.py", b"urlpatterns = []\n".to_vec());
@@ -3954,14 +3956,33 @@ def test_sort_reverse():
         "tests/test_reexported_reverse.py",
         b"from tests.url_helpers import reverse\ndef test_home_url():\n    assert reverse('home')\n".to_vec(),
     );
+    rev_base.insert(
+        "tests/test_namespaced_reverse.py",
+        b"from tests import url_helpers as routing\ndef test_home_url():\n    assert routing.reverse('home')\n".to_vec(),
+    );
+    rev_base.insert(
+        "tests/test_aliased_reverse.py",
+        b"from tests.url_helpers import reverse as rev\ndef test_home_url():\n    assert rev('home')\n".to_vec(),
+    );
     let mut rev_edit = rev_base.clone();
     rev_edit.insert("webapp/urls.py", b"urlpatterns = ['home']\n".to_vec());
     let rev_plan = plan_python_tests(Some(&rev_base), &rev_edit, None, &PlanOptions::default());
+    for expected in [
+        "tests/test_reexported_reverse.py",
+        "tests/test_namespaced_reverse.py",
+        "tests/test_aliased_reverse.py",
+    ] {
+        assert!(
+            rev_plan.selected_files.contains(&expected.to_owned()),
+            "{expected} must still track urls.py in Django projects, got {:?}",
+            rev_plan.selected_files
+        );
+    }
     assert!(
-        rev_plan
+        !rev_plan
             .selected_files
-            .contains(&"tests/test_reexported_reverse.py".to_owned()),
-        "re-exported bare reverse() must still track urls.py in Django projects, got {:?}",
+            .contains(&"tests/test_pure_reverse.py".to_owned()),
+        "list.reverse() must NOT track urls.py, got {:?}",
         rev_plan.selected_files
     );
 

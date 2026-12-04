@@ -5080,3 +5080,103 @@ def test_dict_assertion_diff():
         );
     }
 }
+
+#[tokio::test]
+async fn runner_tia_preserves_base_django_detection_when_last_django_module_is_deleted() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping base Django deletion recovery test: no Python with pytest found");
+        return;
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    let cache_dir = tempfile::tempdir().expect("cache");
+
+    fs::create_dir_all(repo.join("webapp")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join(".pyrn.toml"),
+        "[tia]\nunknown_path_policy = \"mapped_only\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("webapp/__init__.py"), "").unwrap();
+    // Sole Django-importing module in the repository (no manage.py, no DJANGO_SETTINGS_MODULE in config).
+    fs::write(
+        repo.join("webapp/models.py"),
+        "from django.db import models\nclass Widget(models.Model):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef db():\n    return 'fake_db'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_db_only.py"),
+        "def test_uses_db(db):\n    assert db == 'fake_db'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_unrelated.py"),
+        "def test_math():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+
+    // Delete the sole Django-importing module (`webapp/models.py`) in the candidate working tree.
+    fs::remove_file(repo.join("webapp/models.py")).unwrap();
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.to_path_buf(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        tia: true,
+        base_ref: Some("HEAD".to_owned()),
+        ..UnifiedRunOptions::default()
+    };
+    let res = execute_unified_run(&opts).await.expect("unified TIA run");
+    assert_eq!(res.report.exit_code, 0, "{res:?}");
+    let executed: Vec<&str> = res
+        .report
+        .results
+        .iter()
+        .map(|r| r.nodeid.as_str())
+        .collect();
+    assert!(
+        executed
+            .iter()
+            .any(|n| n.starts_with("tests/test_db_only.py::")),
+        "deleting sole Django models.py must still preserve base Django detection and run test_db_only.py, got {executed:?}"
+    );
+    assert!(
+        !executed
+            .iter()
+            .any(|n| n.starts_with("tests/test_unrelated.py::")),
+        "unrelated non-db test must stay unselected under mapped_only, got {executed:?}"
+    );
+}

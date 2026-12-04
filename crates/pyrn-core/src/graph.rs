@@ -4009,31 +4009,69 @@ fn is_helm_template_path(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool
     false
 }
 
+pub(crate) fn is_django_marker_candidate_path(rel: &str) -> bool {
+    rel == "manage.py"
+        || rel.ends_with("/manage.py")
+        || matches!(
+            rel,
+            "pyproject.toml" | "pytest.ini" | ".pytest.ini" | "setup.cfg" | "tox.ini"
+        )
+}
+
+pub(crate) fn path_blob_indicates_django_marker(rel: &str, bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if rel == "manage.py" || rel.ends_with("/manage.py") {
+        return text.contains("DJANGO_SETTINGS_MODULE") || text.contains("django");
+    }
+    if matches!(
+        rel,
+        "pyproject.toml" | "pytest.ini" | ".pytest.ini" | "setup.cfg" | "tox.ini"
+    ) {
+        return text.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with('#')
+                && !trimmed.starts_with(';')
+                && trimmed.contains("DJANGO_SETTINGS_MODULE")
+        });
+    }
+    false
+}
+
+/// Return `true` when `deleted` matches a Django semantic file category (models, migrations,
+/// admin, conf, backends, urls/views/api, management commands, or `manage.py`).
+#[must_use]
+pub fn is_django_synthetic_deleted_path(deleted: &str) -> bool {
+    let is_py = deleted.ends_with(".py");
+    deleted == "manage.py"
+        || deleted.ends_with("/manage.py")
+        || deleted == "models.py"
+        || deleted.ends_with("/models.py")
+        || (deleted.contains("/models/") && is_py)
+        || deleted == "apps.py"
+        || deleted.ends_with("/apps.py")
+        || (deleted.contains("/migrations/") && is_py)
+        || deleted == "admin.py"
+        || deleted.ends_with("/admin.py")
+        || (deleted.contains("/admin/") && is_py)
+        || ((deleted.starts_with("conf/") || deleted.contains("/conf/")) && is_py)
+        || deleted == "backends.py"
+        || deleted.ends_with("/backends.py")
+        || deleted == "urls.py"
+        || deleted.ends_with("/urls.py")
+        || deleted == "views.py"
+        || deleted.ends_with("/views.py")
+        || deleted == "api.py"
+        || deleted.ends_with("/api.py")
+        || (deleted.contains("/management/commands/") && is_py)
+}
+
 pub(crate) fn tree_has_django_marker_files(tree: &dyn TreeSource) -> bool {
     for rel in tree.paths() {
-        if (rel == "manage.py" || rel.ends_with("/manage.py"))
+        if is_django_marker_candidate_path(rel)
             && let Some(bytes) = tree.get(rel)
-            && let Ok(text) = std::str::from_utf8(bytes)
-            && (text.contains("DJANGO_SETTINGS_MODULE") || text.contains("django"))
-        {
-            return true;
-        }
-    }
-    for cfg_path in [
-        "pyproject.toml",
-        "pytest.ini",
-        ".pytest.ini",
-        "setup.cfg",
-        "tox.ini",
-    ] {
-        if let Some(bytes) = tree.get(cfg_path)
-            && let Ok(text) = std::str::from_utf8(bytes)
-            && text.lines().any(|line| {
-                let trimmed = line.trim();
-                !trimmed.starts_with('#')
-                    && !trimmed.starts_with(';')
-                    && trimmed.contains("DJANGO_SETTINGS_MODULE")
-            })
+            && path_blob_indicates_django_marker(rel, bytes)
         {
             return true;
         }
@@ -4041,7 +4079,7 @@ pub(crate) fn tree_has_django_marker_files(tree: &dyn TreeSource) -> bool {
     false
 }
 
-fn parsed_file_indicates_django(parsed: &ParsedPyFile) -> bool {
+pub(crate) fn parsed_file_indicates_django(parsed: &ParsedPyFile) -> bool {
     parsed.imports_django
         || parsed.uses_migration_executor
         || parsed.uses_django_admin
