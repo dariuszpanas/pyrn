@@ -195,6 +195,20 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `junitxml-path` | Written JUnit XML report path when `junitxml` is set and written. |
 | `trace-path` | Written dynamic trace JSON path when `trace-out` is set and written. |
 
+## Repository review automation
+
+This repository's `pr-review.yml` pins both YAGA review actions to an unreleased receipt
+compatibility fix. An authenticated, unedited clean Codex security receipt is neutral evidence:
+it cannot approve code, clear a finding, or advance the review's completion time. Required
+current-head code-review evidence and the existing admission policies still determine the
+verdict.
+
+The pinned source Action builds its own locked Rust sources in an isolated environment on the
+hosted runner; it does not require a new release or bundled binary. The write-capable job keeps
+the trusted default-branch checkout and never checks out the pull-request head. See
+[YAGA's source Action requirements](https://dariuszpanas.github.io/yaga/github-actions.html)
+for the build isolation and runner prerequisites.
+
 ## Related guides
 
 - [Assess and adopt in CI](ci-adoption.md) — staged rollout strategy from `pytest-xdist`.

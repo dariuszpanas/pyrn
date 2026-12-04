@@ -8,6 +8,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Fixed
+
+- Recognize clean Codex security receipts in repository review automation while retaining
+  required code-review evidence and outstanding findings.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
