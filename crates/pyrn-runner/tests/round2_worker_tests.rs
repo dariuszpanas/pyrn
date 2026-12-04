@@ -804,13 +804,26 @@ fn r2_23_daemon_invalidate_evicts_transitive_importers_and_parent_attrs() {
         .expect("r1");
     assert_eq!(r1["outcome"], "passed");
 
-    // Edit ONLY pkg/leaf.py and tests/test_chain.py (pkg/mid.py is untouched!).
-    fs::write(repo.join("pkg/leaf.py"), "VAL = 2\n").unwrap();
+    // Edit ONLY pkg/leaf.py and tests/test_chain.py with the exact same byte size and
+    // pinned mtime (simulating same-second Linux CI edits) — pkg/mid.py is untouched!
+    let leaf_path = repo.join("pkg/leaf.py");
+    let test_path = repo.join("tests/test_chain.py");
+    let leaf_mtime = fs::metadata(&leaf_path).unwrap().modified().unwrap();
+    let test_mtime = fs::metadata(&test_path).unwrap().modified().unwrap();
+    fs::write(&leaf_path, "VAL = 2\n").unwrap();
     fs::write(
-        repo.join("tests/test_chain.py"),
+        &test_path,
         "from pkg import mid\n\ndef test_val():\n    assert mid.VAL == 2\n",
     )
     .unwrap();
+    let _ = fs::File::options()
+        .write(true)
+        .open(&leaf_path)
+        .and_then(|f| f.set_modified(leaf_mtime));
+    let _ = fs::File::options()
+        .write(true)
+        .open(&test_path)
+        .and_then(|f| f.set_modified(test_mtime));
     w.invalidate(&["pkg/leaf.py", "tests/test_chain.py"]);
 
     let ev2 = w.run_unit(serde_json::json!({
@@ -825,6 +838,73 @@ fn r2_23_daemon_invalidate_evicts_transitive_importers_and_parent_attrs() {
     assert_eq!(
         r2["outcome"], "passed",
         "transitive importer pkg.mid must be evicted on invalidate: {r2}"
+    );
+    let (st, _) = w.shutdown();
+    assert!(st.success());
+}
+
+#[test]
+fn r2_23_daemon_invalidate_evicts_children_of_transitively_evicted_package() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    fs::create_dir_all(repo.join("demo")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("demo/__init__.py"), "from . import changed\n").unwrap();
+    fs::write(repo.join("demo/changed.py"), "X = 1\n").unwrap();
+    fs::write(repo.join("demo/sibling.py"), "Y = 10\n").unwrap();
+    fs::write(
+        repo.join("tests/test_load.py"),
+        "import demo.sibling\n\ndef test_initial():\n    assert demo.changed.X == 1 and demo.sibling.Y == 10\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_after.py"),
+        "def test_import_sibling_after_invalidation():\n    import demo.sibling\n    assert demo.sibling.Y == 10\n    assert demo.changed.X == 2\n",
+    )
+    .unwrap();
+
+    let mut w = WorkerHarness::spawn(
+        &python,
+        serde_json::json!({ "project_root": repo.to_string_lossy() }),
+    );
+    let ev1 = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u1",
+        "paths": ["tests/test_load.py"],
+    }));
+    let r1 = ev1
+        .iter()
+        .find(|e| e["event"] == "test_result")
+        .expect("r1");
+    assert_eq!(r1["outcome"], "passed");
+
+    // Edit and invalidate ONLY demo/changed.py (with same size + pinned mtime). Because
+    // demo/__init__.py imports changed, `demo` is transitively evicted and its loaded child
+    // `demo.sibling` must be evicted too.
+    let changed_path = repo.join("demo/changed.py");
+    let changed_mtime = fs::metadata(&changed_path).unwrap().modified().unwrap();
+    fs::write(&changed_path, "X = 2\n").unwrap();
+    let _ = fs::File::options()
+        .write(true)
+        .open(&changed_path)
+        .and_then(|f| f.set_modified(changed_mtime));
+    w.invalidate(&["demo/changed.py"]);
+
+    let ev2 = w.run_unit(serde_json::json!({
+        "cmd": "run_unit",
+        "unit_id": "u2",
+        "paths": ["tests/test_after.py"],
+    }));
+    let r2 = ev2
+        .iter()
+        .find(|e| e["event"] == "test_result")
+        .expect("r2");
+    assert_eq!(
+        r2["outcome"], "passed",
+        "importing demo.sibling after transitive eviction of demo must not fail with AttributeError: {r2}"
     );
     let (st, _) = w.shutdown();
     assert!(st.success());

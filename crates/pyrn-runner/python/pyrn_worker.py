@@ -2892,11 +2892,16 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
     )
 
     normalized_targets: set[str] = set()
+    pyc_source_paths: set[str] = set()
     for p in changed_paths:
         full = Path(p) if os.path.isabs(p) else (project_root / p)
-        normalized_targets.add(os.path.normcase(os.path.normpath(os.path.abspath(str(full)))))
+        abs_p = os.path.abspath(str(full))
+        pyc_source_paths.add(abs_p)
+        normalized_targets.add(os.path.normcase(os.path.normpath(abs_p)))
         with contextlib.suppress(OSError):
-            normalized_targets.add(os.path.normcase(os.path.normpath(os.path.realpath(str(full)))))
+            real_p = os.path.realpath(str(full))
+            pyc_source_paths.add(real_p)
+            normalized_targets.add(os.path.normcase(os.path.normpath(real_p)))
 
     # Single O(N) scan filtering to in-repo modules without calling Path.resolve() on stdlib/site-packages.
     repo_mods: dict[str, tuple[Any, str]] = {}
@@ -2927,13 +2932,28 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
                 if os.path.normcase(os.path.normpath(os.path.realpath(mod_file))) in normalized_targets:
                     direct_deleted.add(mod_name)
 
-    # Expand package __init__.py deletions to child submodules and find transitive in-repo importers.
+    # Expand package deletions (both direct and transitive) to child submodules and find
+    # transitive in-repo importers until fixed point so no retained child is orphaned from
+    # a reloaded parent package.
     to_delete: set[str] = set(direct_deleted)
-    for mod_name in list(direct_deleted):
-        prefix = f"{mod_name}."
-        for candidate in repo_mods:
-            if candidate.startswith(prefix):
-                to_delete.add(candidate)
+    expanded_prefixes: set[str] = set()
+
+    def _expand_package_descendants() -> None:
+        for mod_name in list(to_delete):
+            prefix = f"{mod_name}."
+            if prefix in expanded_prefixes:
+                continue
+            expanded_prefixes.add(prefix)
+            for cand_name in list(sys.modules):
+                if cand_name in to_delete or not cand_name.startswith(prefix):
+                    continue
+                cand_mod = sys.modules.get(cand_name)
+                cand_file = getattr(cand_mod, "__file__", None)
+                if isinstance(cand_file, str) and os.path.basename(cand_file).lower() == "conftest.py":
+                    continue
+                to_delete.add(cand_name)
+
+    _expand_package_descendants()
 
     changed = True
     while changed and to_delete:
@@ -2960,11 +2980,17 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
             if referenced:
                 to_delete.add(cand_name)
                 changed = True
+        if changed:
+            _expand_package_descendants()
 
     for mod_name in to_delete:
         mod_obj = sys.modules.pop(mod_name, None)
         if mod_obj is not None:
             _IMPORT_TOKENS_CACHE.pop(id(mod_obj), None)
+            if mod_name in direct_deleted:
+                mod_file = getattr(mod_obj, "__file__", None)
+                if isinstance(mod_file, str) and mod_file:
+                    pyc_source_paths.add(mod_file)
         if "." in mod_name:
             parent_name, child_attr = mod_name.rsplit(".", 1)
             parent_mod = sys.modules.get(parent_name)
@@ -2973,6 +2999,34 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
             ):
                 with contextlib.suppress(AttributeError):
                     delattr(parent_mod, child_attr)
+
+    # Remove cached CPython and pytest assertion-rewritten `.pyc` files for changed
+    # `.py` paths so same-second, same-size edits never reload stale bytecode even when
+    # a worker is invalidated directly without external PYTHONPYCACHEPREFIX pruning.
+    import importlib.util
+
+    pyc_dir_entries: dict[Path, list[str]] = {}
+    for src_str in pyc_source_paths:
+        if not src_str.lower().endswith(".py"):
+            continue
+        with contextlib.suppress(Exception):
+            pyc_path = Path(importlib.util.cache_from_source(src_str))
+            with contextlib.suppress(OSError):
+                pyc_path.unlink()
+            pyc_dir = pyc_path.parent
+            if pyc_dir.is_dir():
+                entries = pyc_dir_entries.get(pyc_dir)
+                if entries is None:
+                    try:
+                        entries = os.listdir(pyc_dir)
+                    except OSError:
+                        entries = []
+                    pyc_dir_entries[pyc_dir] = entries
+                rw_prefix = f"{pyc_path.stem}-pytest-"
+                for entry in entries:
+                    if entry.startswith(rw_prefix) and entry.endswith(".pyc"):
+                        with contextlib.suppress(OSError):
+                            (pyc_dir / entry).unlink()
 
     importlib.invalidate_caches()
     if hasattr(session, "_collection_cache"):
