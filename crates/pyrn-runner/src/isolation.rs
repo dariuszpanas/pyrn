@@ -48,10 +48,81 @@ const PORT_BLOCK_COUNT: usize = 290;
 /// 1-second timestamp truncation on same-second, same-size source edits.
 const PYCACHE_RACY_WINDOW_NS: u128 = 2_500_000_000;
 
-/// Window (seconds) within which an external or skipped-tree `.pyc` file's `mtime` is treated as
-/// racily close to its PEP 552 embedded source `mtime`. Wide enough to cover slow worker startups
-/// under heavy CI load while leaving steady-state stdlib and installed `site-packages` warm.
-const PYCACHE_EXT_RACY_SECS: u32 = 30;
+/// Window (seconds) within which an external installed-environment (`site-packages`,
+/// `dist-packages`, or stdlib) `.pyc` file's `mtime` is treated as racily close to its PEP 552
+/// embedded source `mtime`. Covers CPython's 1-second timestamp truncation plus clock jitter
+/// without repeatedly discarding freshly installed `site-packages` bytecode on fresh CI runners.
+const PYCACHE_EXT_RACY_SECS: u32 = 2;
+
+/// Wider racy-mtime window (seconds) for in-repo skipped subtrees (`.venv`, `venv`, nested
+/// `site-packages`, symlinked dirs) and arbitrary non-stdlib `PYTHONPATH` / editable directories,
+/// guarding against multi-run pinned-mtime same-size edits (e.g. `cp -p` / `git checkout`).
+const PYCACHE_LOCAL_RACY_SECS: u32 = 30;
+
+/// Bootstrap snippet that preserves pre-compiled stdlib and `site-packages` `.pyc` files on fresh
+/// CI runners while redirecting all repository bytecode (and any external module without a
+/// pre-existing `.pyc`) into `PYTHONPYCACHEPREFIX` so the repository stays 100% `__pycache__`-free.
+pub(crate) const SELECTIVE_PYCACHE_BOOTSTRAP_PY: &str = r#"
+def _pyrn_boot():
+    import importlib._bootstrap_external as _ibe, os, sys
+    _orig = _ibe.cache_from_source
+    _prefix, _root_raw, _script = sys.argv[1], sys.argv[2], sys.argv[3]
+    sys.argv = [_script, *sys.argv[4:]]
+    _sdir = os.path.dirname(os.path.abspath(_script))
+    if sys.path:
+        sys.path[0] = _sdir
+    else:
+        sys.path.insert(0, _sdir)
+    _roots = []
+    for _cand in (_root_raw, os.path.realpath(_root_raw)):
+        _n = os.path.normcase(os.path.abspath(_cand))
+        _s = _n if _n.endswith(os.sep) else _n + os.sep
+        if (_n, _s) not in _roots:
+            _roots.append((_n, _s))
+    _bases = []
+    _src_excl = []
+    for _p in (sys.base_prefix, sys.prefix):
+        if not _p:
+            continue
+        for _cand in (_p, os.path.realpath(_p)):
+            _n = os.path.normcase(os.path.abspath(_cand))
+            _s = _n if _n.endswith(os.sep) else _n + os.sep
+            if _s not in _bases:
+                _bases.append(_s)
+    if sys.prefix:
+        for _cand in (sys.prefix, os.path.realpath(sys.prefix)):
+            _sp = os.path.normcase(os.path.join(os.path.abspath(_cand), "src"))
+            _ss = _sp if _sp.endswith(os.sep) else _sp + os.sep
+            if _ss not in _src_excl:
+                _src_excl.append(_ss)
+    _bases_t = tuple(_bases)
+    _roots_t = tuple(_roots)
+    _src_t = tuple(_src_excl)
+    os.environ["PYTHONPYCACHEPREFIX"] = _prefix
+    sys.pycache_prefix = _prefix
+    def _cfs(path, debug_override=None, *, optimization=None):
+        ap = os.path.normcase(os.path.abspath(path))
+        for _rn, _rs in _roots_t:
+            if ap == _rn or ap.startswith(_rs):
+                return _orig(path, debug_override, optimization=optimization)
+        if any(ap.startswith(_b) for _b in _bases_t) and not any(ap.startswith(_e) for _e in _src_t):
+            prev = sys.pycache_prefix
+            sys.pycache_prefix = None
+            try:
+                classic = _orig(path, debug_override, optimization=optimization)
+            finally:
+                sys.pycache_prefix = prev
+            if os.path.isfile(classic):
+                return classic
+        return _orig(path, debug_override, optimization=optimization)
+    _ibe.cache_from_source = _cfs
+    with open(_script, "rb") as _f:
+        _src = _f.read()
+    return _script, compile(_src, _script, "exec")
+__file__, _pyrn_code = _pyrn_boot()
+del _pyrn_boot
+exec(globals().pop("_pyrn_code"), globals())
+"#;
 
 /// Cache layout segregated by `(role: agent|verify, project_fp, runtime_fp)`.
 #[derive(Clone, Debug)]
@@ -105,9 +176,84 @@ fn path_drive_key(path: &Path) -> String {
     }
 }
 
+/// Return `true` when `child` equals or lies inside `root` (case-insensitive on Windows).
+pub(crate) fn path_is_within(child: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let c = child
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let r = root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        c == r
+            || c.strip_prefix(&r)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        child == root || child.starts_with(root)
+    }
+}
+
+/// Return `true` when it is safe to boot Python without `PYTHONPYCACHEPREFIX` during `site.py`
+/// and install the selective `cache_from_source` redirector before importing `pytest` or project
+/// code. Returns `false` (keeping `PYTHONPYCACHEPREFIX` in the child environment from process
+/// start) when the interpreter or active `VIRTUAL_ENV` resides inside `project_root` or cannot be
+/// resolved, guaranteeing zero `__pycache__` creation inside the repository.
+pub(crate) fn should_use_selective_pycache_bootstrap(
+    python_exe: &str,
+    project_root: &Path,
+) -> bool {
+    let raw_proj = if project_root.is_absolute() {
+        clean_canonical_path(project_root.to_path_buf())
+    } else {
+        clean_canonical_path(
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(project_root),
+        )
+    };
+    let canon_proj =
+        clean_canonical_path(fs::canonicalize(&raw_proj).unwrap_or_else(|_| raw_proj.clone()));
+
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV")
+        && !venv.trim().is_empty()
+    {
+        let venv_raw = clean_canonical_path(PathBuf::from(&venv));
+        let venv_canon =
+            clean_canonical_path(fs::canonicalize(&venv_raw).unwrap_or_else(|_| venv_raw.clone()));
+        if path_is_within(&venv_raw, &canon_proj)
+            || path_is_within(&venv_canon, &canon_proj)
+            || path_is_within(&venv_raw, &raw_proj)
+        {
+            return false;
+        }
+    }
+
+    let env = crate::collect_normalized_env();
+    let Some(resolved) =
+        crate::env_fp::resolve_python_exe_for_project(python_exe, &canon_proj, &env)
+    else {
+        return false;
+    };
+    let resolved_raw = clean_canonical_path(resolved);
+    let resolved_canon = clean_canonical_path(
+        fs::canonicalize(&resolved_raw).unwrap_or_else(|_| resolved_raw.clone()),
+    );
+    !(path_is_within(&resolved_raw, &canon_proj)
+        || path_is_within(&resolved_canon, &canon_proj)
+        || path_is_within(&resolved_raw, &raw_proj))
+}
+
 /// Compute an ultra-short, persistent `PYTHONPYCACHEPREFIX` directory outside the repository
-/// (`<temp_dir>/pc/<12hex>`), keyed by OS, arch, canonicalized Python executable, and repository
-/// drive prefix.
+/// (`<temp_dir>/pc/<12hex>`), keyed by OS, arch, canonicalized Python executable, repository
+/// drive prefix, and canonical `project_root` so unrelated repositories never collide, delete
+/// each other's `.pyc` files, or accumulate unbounded walk overhead.
 ///
 /// Keeping the prefix ultra-short avoids Windows 260-char `MAX_PATH` silent `.pyc` write failures
 /// and `\\?\` stat overhead while keeping `__pycache__` completely out of the repository tree.
@@ -124,6 +270,13 @@ pub fn short_pycache_prefix(python_exe: &str, project_root: &Path) -> PathBuf {
     };
     let proj_canon = clean_canonical_path(fs::canonicalize(&raw_proj).unwrap_or(raw_proj));
     let drive_key = path_drive_key(&proj_canon);
+    #[cfg(windows)]
+    let proj_key = proj_canon
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let proj_key = proj_canon.to_string_lossy().into_owned();
 
     let py_path = Path::new(python_exe);
     let interp_key = if py_path.is_absolute() || python_exe.contains(['/', '\\']) {
@@ -132,16 +285,25 @@ pub fn short_pycache_prefix(python_exe: &str, project_root: &Path) -> PathBuf {
         } else {
             proj_canon.join(py_path)
         };
-        clean_canonical_path(fs::canonicalize(&candidate).unwrap_or(candidate))
-            .to_string_lossy()
-            .into_owned()
+        let canon = clean_canonical_path(fs::canonicalize(&candidate).unwrap_or(candidate));
+        #[cfg(windows)]
+        {
+            canon
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            canon.to_string_lossy().into_owned()
+        }
     } else {
         let venv = std::env::var("VIRTUAL_ENV").unwrap_or_default();
         format!("{python_exe}\0{venv}")
     };
 
     let mut h = blake3::Hasher::new();
-    h.update(b"pyrn.pycache.v1\0");
+    h.update(b"pyrn.pycache.v2\0");
     h.update(std::env::consts::OS.as_bytes());
     h.update(b"\0");
     h.update(std::env::consts::ARCH.as_bytes());
@@ -149,6 +311,8 @@ pub fn short_pycache_prefix(python_exe: &str, project_root: &Path) -> PathBuf {
     h.update(interp_key.as_bytes());
     h.update(b"\0");
     h.update(drive_key.as_bytes());
+    h.update(b"\0");
+    h.update(proj_key.as_bytes());
     let hex = h.finalize().to_hex();
     let short = &hex.as_str()[..12];
 
@@ -191,6 +355,14 @@ struct RepoPycacheManifest {
     /// that symlink even when old/new target files share identical sizes and non-racy timestamps.
     #[serde(default)]
     dir_symlinks: BTreeMap<String, String>,
+    /// Tracks repository-relative `.py` file symlinks (`rel_path -> canonical_target_path`) so
+    /// targeted invalidation (`invalidate_pycache_for_rel_paths`) resolves aliases in O(symlinks)
+    /// without re-walking the entire repository.
+    #[serde(default)]
+    file_symlinks: BTreeMap<String, String>,
+    /// True once `dir_symlinks` and `file_symlinks` have been completely indexed by a full scan.
+    #[serde(default)]
+    symlink_index_v1: bool,
 }
 
 fn repo_manifest_paths(pycache_prefix: &Path, canon_root: &Path) -> (PathBuf, PathBuf, String) {
@@ -382,10 +554,10 @@ fn is_pycache_scan_ignored_dir(path: &Path, name: &str, depth: usize) -> bool {
 }
 
 /// Inspect a `.pyc` file's 16-byte PEP 552 header and return `true` if the `.pyc` is
-/// racily-written (timestamp-based `.pyc` compiled within `<= PYCACHE_EXT_RACY_SECS` seconds of
-/// its recorded source `mtime`, or unreadable/truncated), meaning a same-second, same-size source
-/// overwrite could silently execute stale bytecode.
-fn is_pyc_racily_written(pyc_path: &Path, pyc_mtime_secs: u64) -> bool {
+/// racily-written (timestamp-based `.pyc` compiled within `<= racy_secs` seconds of its recorded
+/// source `mtime`, or unreadable/truncated), meaning a same-second, same-size source overwrite
+/// could silently execute stale bytecode.
+fn is_pyc_racily_written(pyc_path: &Path, pyc_mtime_secs: u64, racy_secs: u32) -> bool {
     let read_target = to_long_fs_path(pyc_path);
     let Ok(mut file) = fs::File::open(&read_target) else {
         return true;
@@ -407,9 +579,35 @@ fn is_pyc_racily_written(pyc_path: &Path, pyc_mtime_secs: u64) -> bool {
     let src_mtime_u32 = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     let pyc_mtime_u32 = (pyc_mtime_secs & 0xFFFF_FFFF) as u32;
     let delta = pyc_mtime_u32.wrapping_sub(src_mtime_u32);
-    // Racy when compiled within <= PYCACHE_EXT_RACY_SECS of the source file's truncated
+    // Racy when compiled within <= racy_secs of the source file's truncated
     // integer-second mtime (also guarding small backward clock/filesystem skew).
-    delta <= PYCACHE_EXT_RACY_SECS || delta >= u32::MAX - PYCACHE_EXT_RACY_SECS
+    delta <= racy_secs || delta >= u32::MAX - racy_secs
+}
+
+/// Return `true` when a mirrored external `.pyc` path (relative to `pycache_prefix`, forward
+/// slashes) belongs to an installed Python environment (`site-packages`, `dist-packages`, or
+/// Python stdlib) rather than an arbitrary `PYTHONPATH` or local editable source directory.
+fn is_installed_env_mirror_rel(rel_slash: &str) -> bool {
+    let lower = rel_slash.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').collect();
+    for (idx, seg) in parts.iter().enumerate() {
+        if matches!(*seg, "site-packages" | "dist-packages") {
+            return true;
+        }
+        // Unix stdlib layout: `.../lib/python3.12/...` or `.../lib64/python3.12/...`
+        if matches!(*seg, "lib" | "lib64")
+            && parts
+                .get(idx + 1)
+                .is_some_and(|next| next.starts_with("python"))
+        {
+            return true;
+        }
+        // Windows stdlib layout: `.../python312/lib/...` or `.../pythonsoftwarefoundation.../lib/...`
+        if seg.contains("python") && parts.get(idx + 1).is_some_and(|next| *next == "lib") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Push mirrored `pycache_prefix` paths for an in-repo directory (both canonical and raw root
@@ -447,6 +645,7 @@ fn inspect_and_prune_pyc_entry(
     entry: &walkdir::DirEntry,
     prev_safe: &BTreeMap<String, (u64, u32)>,
     next_safe: &mut BTreeMap<String, (u64, u32)>,
+    in_repo_skipped: bool,
 ) -> usize {
     if !entry.file_type().is_file() {
         return 0;
@@ -471,7 +670,12 @@ fn inspect_and_prune_pyc_entry(
         next_safe.insert(rel, stamp);
         return 0;
     }
-    if is_pyc_racily_written(path, stamp.0) {
+    let racy_secs = if !in_repo_skipped && is_installed_env_mirror_rel(&rel) {
+        PYCACHE_EXT_RACY_SECS
+    } else {
+        PYCACHE_LOCAL_RACY_SECS
+    };
+    if is_pyc_racily_written(path, stamp.0, racy_secs) {
         let rm_target = to_long_fs_path(path);
         if fs::remove_file(&rm_target).is_ok() {
             return 1;
@@ -487,9 +691,8 @@ fn inspect_and_prune_pyc_entry(
 /// such as `.venv`, `venv`, `site-packages`, and symlinked directories) inside `pycache_prefix`
 /// while leaving manifest-tracked repository `.pyc` files warm.
 ///
-/// Verified non-racy `.pyc` files (compiled > `PYCACHE_EXT_RACY_SECS` after their source's `mtime`,
-/// such as stdlib and steady-state `site-packages`) are recorded in `.pyrn-manifests/ext_safe_v1.json`
-/// so subsequent warm runs skip header reads in O(files) stat-only time.
+/// Verified non-racy `.pyc` files are recorded in `.pyrn-manifests/ext_safe_v1.json` so subsequent
+/// warm runs skip header reads in O(files) stat-only time.
 fn prune_racy_external_pycs(
     pycache_prefix: &Path,
     skip_mirror_roots: &[PathBuf],
@@ -519,7 +722,10 @@ fn prune_racy_external_pycs(
             {
                 return false;
             }
-            if skip_mirror_roots.iter().any(|root| p == root.as_path()) {
+            if skip_mirror_roots
+                .iter()
+                .any(|root| path_is_within(p, root.as_path()))
+            {
                 return false;
             }
         }
@@ -528,7 +734,8 @@ fn prune_racy_external_pycs(
         let Ok(entry) = entry else {
             continue;
         };
-        unlinked += inspect_and_prune_pyc_entry(pycache_prefix, &entry, &prev_safe, &mut next_safe);
+        unlinked +=
+            inspect_and_prune_pyc_entry(pycache_prefix, &entry, &prev_safe, &mut next_safe, false);
     }
 
     // Also prune skipped in-repo subtrees (e.g. `.venv`, `venv`, `site-packages`, root build
@@ -541,8 +748,13 @@ fn prune_racy_external_pycs(
             let Ok(entry) = entry else {
                 continue;
             };
-            unlinked +=
-                inspect_and_prune_pyc_entry(pycache_prefix, &entry, &prev_safe, &mut next_safe);
+            unlinked += inspect_and_prune_pyc_entry(
+                pycache_prefix,
+                &entry,
+                &prev_safe,
+                &mut next_safe,
+                true,
+            );
         }
     }
 
@@ -660,29 +872,25 @@ pub fn invalidate_pycache_for_rel_paths(
         changed_targets.insert(resolved);
     }
 
+    let (manifest_dir, manifest_path, proj_fp) = repo_manifest_paths(pycache_prefix, &canon_root);
+    let manifest_exists = manifest_path.is_file();
+    let mut manifest = if manifest_exists {
+        load_repo_manifest(&manifest_path)
+    } else {
+        RepoPycacheManifest::default()
+    };
+
     // Also invalidate any symlinked `.py` files (or `.py` files reachable through a symlinked
     // directory inside the repo) whose resolved target matches one of `changed_targets`.
+    // When the manifest already carries a complete symlink index, resolve aliases in O(symlinks)
+    // instead of walking the entire repository tree on every single-file warm daemon edit.
     if !changed_targets.is_empty() && canon_root.is_dir() {
-        let mut walker = WalkDir::new(&canon_root).follow_links(false).into_iter();
-        while let Some(entry) = walker.next() {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            if entry.depth() > 0
-                && entry.file_type().is_dir()
-                && entry.file_name().to_str().is_some_and(|name| {
-                    is_pycache_scan_ignored_dir(entry.path(), name, entry.depth())
-                })
-            {
-                walker.skip_current_dir();
-                continue;
-            }
-            if !entry.file_type().is_symlink() {
-                continue;
-            }
-            let sym_path = entry.path();
-            if sym_path.is_dir() {
-                if let Ok(dir_target) = fs::canonicalize(sym_path) {
+        if manifest_exists && manifest.symlink_index_v1 {
+            for rel_dir in manifest.dir_symlinks.keys() {
+                let sym_path = canon_root.join(rel_dir);
+                if sym_path.is_dir()
+                    && let Ok(dir_target) = fs::canonicalize(&sym_path)
+                {
                     let dir_target = clean_canonical_path(dir_target);
                     for changed in &changed_targets {
                         if let Ok(suffix) = changed.strip_prefix(&dir_target) {
@@ -701,33 +909,95 @@ pub fn invalidate_pycache_for_rel_paths(
                         }
                     }
                 }
-                continue;
             }
-            if !sym_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
-            {
-                continue;
-            }
-            let sym_target = if let Ok(canon) = fs::canonicalize(sym_path) {
-                Some(clean_canonical_path(canon))
-            } else if let Ok(raw_link) = fs::read_link(sym_path) {
-                let base_dir = sym_path.parent().unwrap_or(&canon_root);
-                Some(resolve_link_target_lexically(base_dir, &raw_link))
-            } else {
-                None
-            };
-            if let Some(target) = sym_target
-                && changed_targets.contains(&target)
-            {
-                unlinked += unlink_pyc_for_source(pycache_prefix, sym_path);
-                if let Ok(alias_rel) = sym_path.strip_prefix(&canon_root) {
+            for (rel_sym, recorded_target) in &manifest.file_symlinks {
+                let sym_path = canon_root.join(rel_sym);
+                let live_target = if let Ok(canon) = fs::canonicalize(&sym_path) {
+                    Some(clean_canonical_path(canon))
+                } else if let Ok(raw_link) = fs::read_link(&sym_path) {
+                    let base_dir = sym_path.parent().unwrap_or(&canon_root);
+                    Some(resolve_link_target_lexically(base_dir, &raw_link))
+                } else {
+                    Some(PathBuf::from(recorded_target))
+                };
+                if let Some(target) = live_target
+                    && (changed_targets.contains(&target)
+                        || changed_targets.contains(&PathBuf::from(recorded_target)))
+                {
+                    unlinked += unlink_pyc_for_source(pycache_prefix, &sym_path);
                     if raw_differs {
-                        unlinked +=
-                            unlink_pyc_for_source(pycache_prefix, &raw_root.join(alias_rel));
+                        unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(rel_sym));
                     }
-                    normalized_rels.insert(alias_rel.to_string_lossy().replace('\\', "/"));
+                    normalized_rels.insert(rel_sym.clone());
+                }
+            }
+        } else {
+            let mut walker = WalkDir::new(&canon_root).follow_links(false).into_iter();
+            while let Some(entry) = walker.next() {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if entry.depth() > 0
+                    && entry.file_type().is_dir()
+                    && entry.file_name().to_str().is_some_and(|name| {
+                        is_pycache_scan_ignored_dir(entry.path(), name, entry.depth())
+                    })
+                {
+                    walker.skip_current_dir();
+                    continue;
+                }
+                if !entry.file_type().is_symlink() {
+                    continue;
+                }
+                let sym_path = entry.path();
+                if sym_path.is_dir() {
+                    if let Ok(dir_target) = fs::canonicalize(sym_path) {
+                        let dir_target = clean_canonical_path(dir_target);
+                        for changed in &changed_targets {
+                            if let Ok(suffix) = changed.strip_prefix(&dir_target) {
+                                let alias_abs = sym_path.join(suffix);
+                                unlinked += unlink_pyc_for_source(pycache_prefix, &alias_abs);
+                                if let Ok(alias_rel) = alias_abs.strip_prefix(&canon_root) {
+                                    if raw_differs {
+                                        unlinked += unlink_pyc_for_source(
+                                            pycache_prefix,
+                                            &raw_root.join(alias_rel),
+                                        );
+                                    }
+                                    normalized_rels
+                                        .insert(alias_rel.to_string_lossy().replace('\\', "/"));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !sym_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+                {
+                    continue;
+                }
+                let sym_target = if let Ok(canon) = fs::canonicalize(sym_path) {
+                    Some(clean_canonical_path(canon))
+                } else if let Ok(raw_link) = fs::read_link(sym_path) {
+                    let base_dir = sym_path.parent().unwrap_or(&canon_root);
+                    Some(resolve_link_target_lexically(base_dir, &raw_link))
+                } else {
+                    None
+                };
+                if let Some(target) = sym_target
+                    && changed_targets.contains(&target)
+                {
+                    unlinked += unlink_pyc_for_source(pycache_prefix, sym_path);
+                    if let Ok(alias_rel) = sym_path.strip_prefix(&canon_root) {
+                        if raw_differs {
+                            unlinked +=
+                                unlink_pyc_for_source(pycache_prefix, &raw_root.join(alias_rel));
+                        }
+                        normalized_rels.insert(alias_rel.to_string_lossy().replace('\\', "/"));
+                    }
                 }
             }
         }
@@ -735,9 +1005,7 @@ pub fn invalidate_pycache_for_rel_paths(
 
     // Evict invalidated paths from the repo manifest (and prune any tracked directory symlinks
     // whose targets changed or were removed) so warm & subsequent cold runs stay consistent.
-    let (manifest_dir, manifest_path, proj_fp) = repo_manifest_paths(pycache_prefix, &canon_root);
-    if manifest_path.is_file() {
-        let mut manifest = load_repo_manifest(&manifest_path);
+    if manifest_exists {
         let mut modified = false;
         for norm in &normalized_rels {
             if manifest.files.remove(norm).is_some() {
@@ -823,7 +1091,10 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
 
-    let mut next = RepoPycacheManifest::default();
+    let mut next = RepoPycacheManifest {
+        symlink_index_v1: true,
+        ..RepoPycacheManifest::default()
+    };
     let mut skipped_mirror_roots: Vec<PathBuf> = Vec::new();
     let mut unlinked = 0usize;
     let raw_differs = raw_root != canon_root;
@@ -891,6 +1162,20 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         };
         let rel = rel_path.to_string_lossy().replace('\\', "/");
         let meta = if is_symlink {
+            if let Ok(canon) = fs::canonicalize(path) {
+                next.file_symlinks.insert(
+                    rel.clone(),
+                    clean_canonical_path(canon).to_string_lossy().into_owned(),
+                );
+            } else if let Ok(raw_link) = fs::read_link(path) {
+                let base_dir = path.parent().unwrap_or(&canon_root);
+                next.file_symlinks.insert(
+                    rel.clone(),
+                    resolve_link_target_lexically(base_dir, &raw_link)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
             match fs::metadata(path) {
                 Ok(m) if m.is_file() => m,
                 _ => continue,
@@ -1112,7 +1397,8 @@ impl CacheLayout {
     }
 }
 
-/// Ephemeral isolated workspace directory for one worker process (RAII-cleaned on drop).
+/// Ephemeral isolated workspace directory for one worker process (RAII-cleaned on drop unless
+/// handed off for asynchronous background removal via [`WorkerSandbox::take_deferred_cleanup_dir`]).
 #[derive(Debug)]
 pub struct WorkerSandbox {
     pub tmp_dir: PathBuf,
@@ -1121,6 +1407,7 @@ pub struct WorkerSandbox {
     pub worker_id: String,
     pub cov_data_file: Option<PathBuf>,
     pub pycache_prefix: Option<PathBuf>,
+    cleanup_on_drop: bool,
 }
 
 impl WorkerSandbox {
@@ -1165,7 +1452,19 @@ impl WorkerSandbox {
             port_end,
             cov_data_file,
             pycache_prefix,
+            cleanup_on_drop: true,
         })
+    }
+
+    /// Disarm synchronous `Drop` removal and return `tmp_dir` so the caller can delete the
+    /// ephemeral sandbox asynchronously on a blocking pool thread after the worker exits.
+    pub(crate) fn take_deferred_cleanup_dir(&mut self) -> Option<PathBuf> {
+        if self.cleanup_on_drop {
+            self.cleanup_on_drop = false;
+            Some(self.tmp_dir.clone())
+        } else {
+            None
+        }
     }
 
     /// Apply isolated environment variables to a Tokio child command.
@@ -1220,8 +1519,42 @@ impl WorkerSandbox {
 
 impl Drop for WorkerSandbox {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.tmp_dir);
+        if self.cleanup_on_drop {
+            let _ = fs::remove_dir_all(&self.tmp_dir);
+        }
     }
+}
+
+/// Opportunistically sweep orphaned worker sandbox directories (`w*-*`) older than one hour on a
+/// background blocking thread so deferred cleanup never leaks temp directories over time.
+pub(crate) fn spawn_stale_sandbox_sweep(parent: PathBuf) {
+    tokio::task::spawn_blocking(move || {
+        let Ok(entries) = fs::read_dir(&parent) else {
+            return;
+        };
+        let now = SystemTime::now();
+        let max_age = std::time::Duration::from_secs(3600);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_s) = name.to_str() else {
+                continue;
+            };
+            if !(name_s.starts_with('w') && name_s.contains('-')) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            if let Ok(modified) = meta.modified()
+                && now.duration_since(modified).is_ok_and(|age| age > max_age)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    });
 }
 
 /// Return `true` when any coverage filter list contains a non-blank entry.
@@ -1274,7 +1607,427 @@ pub fn resolve_cov_config(
     )))
 }
 
-/// Merge per-worker `.coverage.*` shards cleanly into `target_cov_file` using `<python> -m coverage combine`.
+const COV_BATCH_RESULT_PREFIX: &str = "PYRN_COV_JSON:";
+
+/// Single-process Python helper that combines `.coverage.*` shards, generates all requested report
+/// formats (`term`, `xml`, `json`, `html`), enforces CLI `--cov-fail-under` AND config-file
+/// `[report] fail_under`, and surfaces missing `coverage` / invalid `--cov-config` errors cleanly.
+const COVERAGE_BATCH_PY: &str = r#"
+import io, json, os, sys
+
+def _install_selective_pycache(prefix, root_raw):
+    import importlib._bootstrap_external as _ibe
+    _orig = _ibe.cache_from_source
+    _roots = []
+    for _cand in (root_raw, os.path.realpath(root_raw)):
+        _n = os.path.normcase(os.path.abspath(_cand))
+        _s = _n if _n.endswith(os.sep) else _n + os.sep
+        if (_n, _s) not in _roots:
+            _roots.append((_n, _s))
+    _bases = []
+    _src_excl = []
+    for _p in (sys.base_prefix, sys.prefix):
+        if not _p:
+            continue
+        for _cand in (_p, os.path.realpath(_p)):
+            _n = os.path.normcase(os.path.abspath(_cand))
+            _s = _n if _n.endswith(os.sep) else _n + os.sep
+            if _s not in _bases:
+                _bases.append(_s)
+    if sys.prefix:
+        for _cand in (sys.prefix, os.path.realpath(sys.prefix)):
+            _sp = os.path.normcase(os.path.join(os.path.abspath(_cand), "src"))
+            _ss = _sp if _sp.endswith(os.sep) else _sp + os.sep
+            if _ss not in _src_excl:
+                _src_excl.append(_ss)
+    _bases_t = tuple(_bases)
+    _roots_t = tuple(_roots)
+    _src_t = tuple(_src_excl)
+    os.environ["PYTHONPYCACHEPREFIX"] = prefix
+    sys.pycache_prefix = prefix
+    def _cfs(path, debug_override=None, *, optimization=None):
+        ap = os.path.normcase(os.path.abspath(path))
+        for _rn, _rs in _roots_t:
+            if ap == _rn or ap.startswith(_rs):
+                return _orig(path, debug_override, optimization=optimization)
+        if any(ap.startswith(_b) for _b in _bases_t) and not any(ap.startswith(_e) for _e in _src_t):
+            prev = sys.pycache_prefix
+            sys.pycache_prefix = None
+            try:
+                classic = _orig(path, debug_override, optimization=optimization)
+            finally:
+                sys.pycache_prefix = prev
+            if os.path.isfile(classic):
+                return classic
+        return _orig(path, debug_override, optimization=optimization)
+    _ibe.cache_from_source = _cfs
+
+def _check_fail_under(total, fail_under, precision):
+    if total is None or fail_under is None or fail_under <= 0.0:
+        return None
+    try:
+        from coverage.results import format_fail_under_msg, should_fail_under
+        if should_fail_under(total, fail_under, precision):
+            return "Coverage failure: " + format_fail_under_msg(total, fail_under, precision)
+        return None
+    except Exception:
+        if round(total, precision) < fail_under:
+            return f"Coverage failure: total of {total:.{precision}f} is less than fail-under={fail_under:.{precision}f}"
+        return None
+
+def _main():
+    req = json.loads(sys.argv[1])
+    if req.get("selective_pycache") and req.get("pycache_prefix"):
+        _install_selective_pycache(req["pycache_prefix"], req["project_root"])
+    try:
+        import coverage
+    except Exception as exc:
+        sys.stderr.write(f"coverage package is not installed or failed to import: {exc}\n")
+        return 10
+
+    rcfile = req.get("rcfile")
+    config_file = rcfile if rcfile else True
+    data_file = req["data_file"]
+    try:
+        cov = coverage.Coverage(data_file=data_file, config_file=config_file)
+    except Exception as exc:
+        sys.stderr.write(f"invalid coverage configuration: {exc}\n")
+        return 11
+
+    mode = req["mode"]
+    merged = False
+    if mode == "combine_and_report":
+        shards = req.get("shards") or []
+        append_existing = bool(req.get("append_existing", False))
+        try:
+            if append_existing:
+                cov.load()
+            if shards:
+                cov.combine(shards, strict=True, keep=False)
+                cov.save()
+                merged = True
+            elif append_existing:
+                merged = True
+        except Exception as exc:
+            sys.stderr.write(f"coverage combine failed: {exc}\n")
+            return 12
+        if not merged or req.get("skip_reports", False):
+            print("PYRN_COV_JSON:" + json.dumps({
+                "merged": merged,
+                "term_report": None,
+                "generated_reports": [],
+                "threshold_error": None,
+            }))
+            return 0
+    else:
+        try:
+            cov.load()
+            merged = True
+        except Exception as exc:
+            sys.stderr.write(f"coverage load failed: {exc}\n")
+            return 12
+
+    cli_fail_under = req.get("fail_under")
+    if cli_fail_under is not None:
+        cov.set_option("report:fail_under", cli_fail_under)
+    effective_fail_under = float(cov.get_option("report:fail_under") or 0.0)
+    precision = int(cov.get_option("report:precision") or 0)
+
+    include = req.get("include") or None
+    omit = req.get("omit") or None
+    specs = req.get("specs") or []
+    suppress_default_term = bool(req.get("suppress_default_term", False))
+
+    common_kw = {}
+    if include:
+        common_kw["include"] = include
+    if omit:
+        common_kw["omit"] = omit
+
+    term_report = None
+    generated_reports = []
+    threshold_error = None
+
+    try:
+        if not specs:
+            if effective_fail_under > 0.0 or cli_fail_under is not None:
+                buf = io.StringIO()
+                total = cov.report(file=buf, **common_kw)
+                err = _check_fail_under(total, effective_fail_under, precision)
+                if err and threshold_error is None:
+                    threshold_error = err
+                if not suppress_default_term and cli_fail_under is not None:
+                    text = buf.getvalue().rstrip()
+                    if text:
+                        term_report = text
+        else:
+            for spec in specs:
+                kind = spec["kind"]
+                if kind == "term":
+                    buf = io.StringIO()
+                    kw = dict(common_kw)
+                    if spec.get("show_missing"):
+                        kw["show_missing"] = True
+                    if spec.get("skip_covered"):
+                        kw["skip_covered"] = True
+                    total = cov.report(file=buf, **kw)
+                    err = _check_fail_under(total, effective_fail_under, precision)
+                    if err and threshold_error is None:
+                        threshold_error = err
+                    text = buf.getvalue().rstrip()
+                    if text:
+                        term_report = text
+                elif kind == "xml":
+                    outfile = spec.get("output")
+                    kw = dict(common_kw)
+                    if outfile:
+                        kw["outfile"] = outfile
+                    total = cov.xml_report(**kw)
+                    err = _check_fail_under(total, effective_fail_under, precision)
+                    if err and threshold_error is None:
+                        threshold_error = err
+                    reported = outfile or cov.get_option("xml:output") or os.path.join(req["project_root"], "coverage.xml")
+                    generated_reports.append(f"xml -> {reported}")
+                elif kind == "json":
+                    outfile = spec.get("output")
+                    kw = dict(common_kw)
+                    if outfile:
+                        kw["outfile"] = outfile
+                    total = cov.json_report(**kw)
+                    err = _check_fail_under(total, effective_fail_under, precision)
+                    if err and threshold_error is None:
+                        threshold_error = err
+                    reported = outfile or cov.get_option("json:output") or os.path.join(req["project_root"], "coverage.json")
+                    generated_reports.append(f"json -> {reported}")
+                elif kind == "html":
+                    directory = spec.get("directory")
+                    kw = dict(common_kw)
+                    if directory:
+                        kw["directory"] = directory
+                    total = cov.html_report(**kw)
+                    err = _check_fail_under(total, effective_fail_under, precision)
+                    if err and threshold_error is None:
+                        threshold_error = err
+                    reported = directory or cov.get_option("html:directory") or os.path.join(req["project_root"], "htmlcov")
+                    generated_reports.append(f"html -> {reported}")
+    except Exception as exc:
+        sys.stderr.write(f"coverage report failed: {exc}\n")
+        return 13
+
+    print("PYRN_COV_JSON:" + json.dumps({
+        "merged": merged,
+        "term_report": term_report,
+        "generated_reports": generated_reports,
+        "threshold_error": threshold_error,
+    }))
+    return 0
+
+raise SystemExit(_main())
+"#;
+
+#[derive(Debug, Deserialize)]
+struct CovBatchOutput {
+    merged: bool,
+    term_report: Option<String>,
+    #[serde(default)]
+    generated_reports: Vec<String>,
+    threshold_error: Option<String>,
+}
+
+fn serialize_cov_specs_json(
+    project_root: &Path,
+    specs: &[CoverageReportKind],
+) -> Result<(Vec<serde_json::Value>, bool)> {
+    let suppress_default_term = specs.iter().any(|s| matches!(s, CoverageReportKind::None));
+    let mut out = Vec::new();
+    for spec in specs {
+        match spec {
+            CoverageReportKind::None => {}
+            CoverageReportKind::Term {
+                show_missing,
+                skip_covered,
+            } => {
+                out.push(serde_json::json!({
+                    "kind": "term",
+                    "show_missing": show_missing,
+                    "skip_covered": skip_covered,
+                }));
+            }
+            CoverageReportKind::Xml { output } => {
+                let explicit = output.as_deref().map(|raw| {
+                    if raw.is_absolute() {
+                        raw.to_path_buf()
+                    } else {
+                        project_root.join(raw)
+                    }
+                });
+                if let Some(ref target) = explicit
+                    && let Some(parent) = target.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                out.push(serde_json::json!({
+                    "kind": "xml",
+                    "output": explicit.map(|p| p.to_string_lossy().into_owned()),
+                }));
+            }
+            CoverageReportKind::Json { output } => {
+                let explicit = output.as_deref().map(|raw| {
+                    if raw.is_absolute() {
+                        raw.to_path_buf()
+                    } else {
+                        project_root.join(raw)
+                    }
+                });
+                if let Some(ref target) = explicit
+                    && let Some(parent) = target.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                out.push(serde_json::json!({
+                    "kind": "json",
+                    "output": explicit.map(|p| p.to_string_lossy().into_owned()),
+                }));
+            }
+            CoverageReportKind::Html { directory } => {
+                let explicit = directory.as_deref().map(|raw| {
+                    if raw.is_absolute() {
+                        raw.to_path_buf()
+                    } else {
+                        project_root.join(raw)
+                    }
+                });
+                if let Some(ref target) = explicit {
+                    fs::create_dir_all(target)?;
+                }
+                out.push(serde_json::json!({
+                    "kind": "html",
+                    "directory": explicit.map(|p| p.to_string_lossy().into_owned()),
+                }));
+            }
+        }
+    }
+    Ok((out, suppress_default_term))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn invoke_coverage_batch(
+    python_exe: &str,
+    project_root: &Path,
+    mode: &str,
+    data_file: &Path,
+    shards: &[PathBuf],
+    append_existing: bool,
+    skip_reports: bool,
+    cov_config: Option<&Path>,
+    cov_source: &[String],
+    cov_include: &[String],
+    cov_omit: &[String],
+    specs: &[CoverageReportKind],
+    fail_under: Option<f64>,
+) -> Result<CovBatchOutput> {
+    let resolved_rc = cov_config.map(|rc| {
+        if rc.is_absolute() {
+            rc.to_path_buf()
+        } else {
+            project_root.join(rc)
+        }
+    });
+    let has_source = cov_source.iter().any(|s| !s.trim().is_empty());
+    let include_list: Vec<String> = if !has_source {
+        cov_include
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let omit_list: Vec<String> = cov_omit
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let (spec_json, suppress_default_term) = serialize_cov_specs_json(project_root, specs)?;
+
+    let pycache_prefix = prepare_pycache_prefix(python_exe, project_root).ok();
+    let selective = pycache_prefix.is_some()
+        && should_use_selective_pycache_bootstrap(python_exe, project_root);
+
+    let req_payload = serde_json::json!({
+        "mode": mode,
+        "project_root": project_root.to_string_lossy(),
+        "data_file": data_file.to_string_lossy(),
+        "shards": shards.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        "append_existing": append_existing,
+        "skip_reports": skip_reports,
+        "rcfile": resolved_rc.map(|p| p.to_string_lossy().into_owned()),
+        "include": include_list,
+        "omit": omit_list,
+        "specs": spec_json,
+        "suppress_default_term": suppress_default_term,
+        "fail_under": fail_under,
+        "selective_pycache": selective,
+        "pycache_prefix": pycache_prefix.as_ref().map(|p| p.to_string_lossy().into_owned()),
+    });
+
+    let mut cmd = tokio::process::Command::new(python_exe);
+    cmd.arg("-c")
+        .arg(COVERAGE_BATCH_PY)
+        .arg(req_payload.to_string())
+        .current_dir(project_root)
+        .env("COVERAGE_FILE", data_file)
+        .env("PYTHONUTF8", "1")
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if selective {
+        cmd.env_remove("PYTHONPYCACHEPREFIX");
+    } else if let Some(ref pycache) = pycache_prefix {
+        cmd.env("PYTHONPYCACHEPREFIX", pycache);
+    }
+
+    let output = cmd
+        .output()
+        .await
+        .with_context(|| format!("invoke `{python_exe}` for coverage processing"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        bail!("coverage {mode} failed (exit {code}): {detail}");
+    }
+
+    let json_line = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(COV_BATCH_RESULT_PREFIX))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing coverage helper result payload (stderr: {}, stdout: {})",
+                stderr.trim(),
+                stdout.trim()
+            )
+        })?;
+    let parsed: CovBatchOutput =
+        serde_json::from_str(json_line).context("decode coverage helper result payload")?;
+    Ok(parsed)
+}
+
+/// Merge per-worker `.coverage.*` shards cleanly into `target_cov_file` using `coverage.py`.
 /// Never writes inside `project_root` unless `target_cov_file` explicitly points there.
 pub async fn merge_coverage_shards(
     python_exe: &str,
@@ -1308,6 +2061,8 @@ pub async fn merge_coverage_shards_with_config(
 
 /// Merge per-worker `.coverage.*` shards into `target_cov_file`, optionally forwarding
 /// `--rcfile <cov_config>` and appending into an existing coverage data file (`cov_append`).
+/// Also validates that `coverage` is installed and `cov_config` is well-formed even if zero
+/// shards were produced so missing-package / malformed-config errors are never silently swallowed.
 pub async fn merge_coverage_shards_with_options(
     python_exe: &str,
     project_root: &Path,
@@ -1316,6 +2071,41 @@ pub async fn merge_coverage_shards_with_options(
     cov_config: Option<&Path>,
     cov_append: bool,
 ) -> Result<Option<PathBuf>> {
+    let (merged, _) = merge_and_report_coverage_shards(
+        python_exe,
+        project_root,
+        shard_dir,
+        target_cov_file,
+        cov_config,
+        cov_append,
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        true,
+    )
+    .await?;
+    Ok(merged)
+}
+
+/// Merge `.coverage.*` shards AND run all requested coverage reports (`term`, `term-missing`,
+/// `xml`, `json`, `html`) + CLI/config `fail_under` enforcement in ONE single Python subprocess.
+#[allow(clippy::too_many_arguments)]
+pub async fn merge_and_report_coverage_shards(
+    python_exe: &str,
+    project_root: &Path,
+    shard_dir: &Path,
+    target_cov_file: &Path,
+    cov_config: Option<&Path>,
+    cov_append: bool,
+    cov_source: &[String],
+    cov_include: &[String],
+    cov_omit: &[String],
+    specs: &[CoverageReportKind],
+    fail_under: Option<f64>,
+    skip_reports: bool,
+) -> Result<(Option<PathBuf>, CoverageReportOutcome)> {
     let mut shards = Vec::new();
     if let Ok(entries) = fs::read_dir(shard_dir) {
         for entry in entries.flatten() {
@@ -1329,6 +2119,7 @@ pub async fn merge_coverage_shards_with_options(
             }
         }
     }
+    shards.sort();
 
     let resolved_target = if target_cov_file.is_absolute() {
         target_cov_file.to_path_buf()
@@ -1336,64 +2127,45 @@ pub async fn merge_coverage_shards_with_options(
         project_root.join(target_cov_file)
     };
 
-    if shards.is_empty() {
-        let _ = fs::remove_dir_all(shard_dir);
-        if cov_append && resolved_target.is_file() {
-            return Ok(Some(resolved_target));
-        }
-        return Ok(None);
-    }
-
-    if let Some(parent) = resolved_target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
     let appending_existing = cov_append && resolved_target.is_file();
-    if !cov_append {
-        let _ = fs::remove_file(&resolved_target);
+    if !shards.is_empty() {
+        if let Some(parent) = resolved_target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        if !cov_append {
+            let _ = fs::remove_file(&resolved_target);
+        }
     }
 
-    let mut cmd = tokio::process::Command::new(python_exe);
-    cmd.arg("-m").arg("coverage").arg("combine");
-    if appending_existing {
-        cmd.arg("--append");
-    }
-    if let Some(rcfile) = cov_config {
-        let resolved_rc = if rcfile.is_absolute() {
-            rcfile.to_path_buf()
-        } else {
-            project_root.join(rcfile)
-        };
-        cmd.arg("--rcfile").arg(&resolved_rc);
-    }
-    cmd.arg("--data-file").arg(&resolved_target);
-    for s in &shards {
-        cmd.arg(s);
-    }
-    cmd.current_dir(project_root)
-        .env("COVERAGE_FILE", &resolved_target)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Ok(pycache) = prepare_pycache_prefix(python_exe, project_root) {
-        cmd.env_remove("PYTHONDONTWRITEBYTECODE")
-            .env("PYTHONPYCACHEPREFIX", pycache);
-    }
-
-    let output = cmd
-        .output()
-        .await
-        .with_context(|| format!("invoke `{python_exe} -m coverage combine`"));
+    let res = invoke_coverage_batch(
+        python_exe,
+        project_root,
+        "combine_and_report",
+        &resolved_target,
+        &shards,
+        appending_existing,
+        skip_reports,
+        cov_config,
+        cov_source,
+        cov_include,
+        cov_omit,
+        specs,
+        fail_under,
+    )
+    .await;
     // Always clean up ephemeral shard directory after combine finishes.
     let _ = fs::remove_dir_all(shard_dir);
-    let output = output?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let out = String::from_utf8_lossy(&output.stdout);
-        bail!("coverage combine failed: {} {}", err.trim(), out.trim());
-    }
+    let parsed = res?;
 
-    Ok(Some(resolved_target))
+    let merged_path = parsed.merged.then_some(resolved_target);
+    let outcome = CoverageReportOutcome {
+        term_report: parsed.term_report,
+        generated_reports: parsed.generated_reports,
+        threshold_error: parsed.threshold_error,
+    };
+    Ok((merged_path, outcome))
 }
 
 /// Parsed `--cov-report` output specification.
@@ -1503,36 +2275,9 @@ pub fn validate_cov_fail_under(fail_under: Option<f64>) -> Result<Option<f64>> {
     Ok(Some(pct))
 }
 
-fn extract_cov_threshold_message(stdout: &str, stderr: &str, fail_under: Option<f64>) -> String {
-    for src in [stderr, stdout] {
-        for line in src.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("Coverage failure")
-                || trimmed.to_ascii_lowercase().contains("fail-under")
-            {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    if let Some(pct) = fail_under {
-        format!("Coverage failure: total coverage is less than fail-under={pct}")
-    } else {
-        "Coverage failure: total coverage is less than configured fail_under threshold".to_owned()
-    }
-}
-
-fn strip_cov_failure_lines(stdout: &str) -> String {
-    stdout
-        .lines()
-        .filter(|line| !line.trim().starts_with("Coverage failure"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim_end()
-        .to_owned()
-}
-
 /// Execute requested post-merge coverage reports (`term`, `term-missing`, `xml`, `json`, `html`)
-/// and enforce `--cov-fail-under` (plus any `fail_under` configured in `.coveragerc`/`pyproject.toml`).
+/// and enforce `--cov-fail-under` (plus any `fail_under` configured in `.coveragerc`/`pyproject.toml`)
+/// inside a single Python subprocess.
 #[allow(clippy::too_many_arguments)]
 pub async fn generate_coverage_reports(
     python_exe: &str,
@@ -1545,217 +2290,28 @@ pub async fn generate_coverage_reports(
     specs: &[CoverageReportKind],
     fail_under: Option<f64>,
 ) -> Result<CoverageReportOutcome> {
-    let suppress_default_term = specs.iter().any(|s| matches!(s, CoverageReportKind::None));
-    let concrete_specs: Vec<&CoverageReportKind> = specs
-        .iter()
-        .filter(|s| !matches!(s, CoverageReportKind::None))
-        .collect();
-    if concrete_specs.is_empty() && fail_under.is_none() {
-        return Ok(CoverageReportOutcome::default());
-    }
+    let parsed = invoke_coverage_batch(
+        python_exe,
+        project_root,
+        "report_only",
+        data_file,
+        &[],
+        false,
+        false,
+        cov_config,
+        cov_source,
+        cov_include,
+        cov_omit,
+        specs,
+        fail_under,
+    )
+    .await?;
 
-    let fallback_term = CoverageReportKind::Term {
-        show_missing: false,
-        skip_covered: false,
-    };
-    let effective_specs: Vec<&CoverageReportKind> = if concrete_specs.is_empty() {
-        vec![&fallback_term]
-    } else {
-        concrete_specs
-    };
-    let store_term_report =
-        !(specs.iter().all(|s| matches!(s, CoverageReportKind::None)) && suppress_default_term);
-
-    let resolved_rc = cov_config.map(|rc| {
-        if rc.is_absolute() {
-            rc.to_path_buf()
-        } else {
-            project_root.join(rc)
-        }
-    });
-    let has_source = cov_source.iter().any(|s| !s.trim().is_empty());
-    let include_csv = if !has_source {
-        let items: Vec<&str> = cov_include
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        (!items.is_empty()).then(|| items.join(","))
-    } else {
-        None
-    };
-    let omit_csv = {
-        let items: Vec<&str> = cov_omit
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        (!items.is_empty()).then(|| items.join(","))
-    };
-
-    let mut outcome = CoverageReportOutcome::default();
-
-    for spec in effective_specs {
-        let mut cmd = tokio::process::Command::new(python_exe);
-        cmd.arg("-m").arg("coverage");
-
-        let (subcmd, artifact_label) = match spec {
-            CoverageReportKind::None => continue,
-            CoverageReportKind::Term {
-                show_missing,
-                skip_covered,
-            } => {
-                cmd.arg("report");
-                if *show_missing {
-                    cmd.arg("--show-missing");
-                }
-                if *skip_covered {
-                    cmd.arg("--skip-covered");
-                }
-                ("report", None)
-            }
-            CoverageReportKind::Xml { output } => {
-                let explicit = output.as_deref().map(|raw| {
-                    if raw.is_absolute() {
-                        raw.to_path_buf()
-                    } else {
-                        project_root.join(raw)
-                    }
-                });
-                cmd.arg("xml");
-                if let Some(ref target) = explicit {
-                    if let Some(parent) = target.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        fs::create_dir_all(parent)?;
-                    }
-                    cmd.arg("-o").arg(target);
-                }
-                (
-                    "xml",
-                    Some((
-                        "xml",
-                        explicit.unwrap_or_else(|| project_root.join("coverage.xml")),
-                    )),
-                )
-            }
-            CoverageReportKind::Json { output } => {
-                let explicit = output.as_deref().map(|raw| {
-                    if raw.is_absolute() {
-                        raw.to_path_buf()
-                    } else {
-                        project_root.join(raw)
-                    }
-                });
-                cmd.arg("json");
-                if let Some(ref target) = explicit {
-                    if let Some(parent) = target.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        fs::create_dir_all(parent)?;
-                    }
-                    cmd.arg("-o").arg(target);
-                }
-                (
-                    "json",
-                    Some((
-                        "json",
-                        explicit.unwrap_or_else(|| project_root.join("coverage.json")),
-                    )),
-                )
-            }
-            CoverageReportKind::Html { directory } => {
-                let explicit = directory.as_deref().map(|raw| {
-                    if raw.is_absolute() {
-                        raw.to_path_buf()
-                    } else {
-                        project_root.join(raw)
-                    }
-                });
-                cmd.arg("html");
-                if let Some(ref target) = explicit {
-                    fs::create_dir_all(target)?;
-                    cmd.arg("-d").arg(target);
-                }
-                (
-                    "html",
-                    Some((
-                        "html",
-                        explicit.unwrap_or_else(|| project_root.join("htmlcov")),
-                    )),
-                )
-            }
-        };
-
-        cmd.arg("--data-file").arg(data_file);
-        if let Some(ref rc) = resolved_rc {
-            cmd.arg("--rcfile").arg(rc);
-        }
-        if let Some(ref inc) = include_csv {
-            cmd.arg(format!("--include={inc}"));
-        }
-        if let Some(ref om) = omit_csv {
-            cmd.arg(format!("--omit={om}"));
-        }
-        if let Some(pct) = fail_under {
-            cmd.arg(format!("--fail-under={pct}"));
-        }
-        cmd.current_dir(project_root)
-            .env("COVERAGE_FILE", data_file)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        if let Ok(pycache) = prepare_pycache_prefix(python_exe, project_root) {
-            cmd.env_remove("PYTHONDONTWRITEBYTECODE")
-                .env("PYTHONPYCACHEPREFIX", pycache);
-        }
-
-        let output = cmd
-            .output()
-            .await
-            .with_context(|| format!("invoke `{python_exe} -m coverage {subcmd}`"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-        match output.status.code() {
-            Some(0) => {}
-            Some(2) => {
-                if outcome.threshold_error.is_none() {
-                    outcome.threshold_error =
-                        Some(extract_cov_threshold_message(&stdout, &stderr, fail_under));
-                }
-            }
-            other => {
-                bail!(
-                    "coverage {subcmd} failed (exit {}): {} {}",
-                    other.map_or_else(|| "signal".to_owned(), |c| c.to_string()),
-                    stderr.trim(),
-                    stdout.trim()
-                );
-            }
-        }
-
-        if matches!(spec, CoverageReportKind::Term { .. }) && store_term_report {
-            let cleaned = strip_cov_failure_lines(&stdout);
-            if !cleaned.is_empty() {
-                outcome.term_report = Some(cleaned);
-            }
-        }
-        if let Some((kind, default_path)) = artifact_label {
-            let reported = stdout
-                .lines()
-                .find_map(|line| {
-                    let t = line.trim();
-                    t.split_once(" report to ")
-                        .map(|(_, path)| path.trim().to_owned())
-                })
-                .unwrap_or_else(|| default_path.display().to_string());
-            outcome
-                .generated_reports
-                .push(format!("{kind} -> {reported}"));
-        }
-    }
-
-    Ok(outcome)
+    Ok(CoverageReportOutcome {
+        term_report: parsed.term_report,
+        generated_reports: parsed.generated_reports,
+        threshold_error: parsed.threshold_error,
+    })
 }
 
 /// Generate a random 128-bit hex session auth token for loopback TCP handshakes.
@@ -1922,24 +2478,69 @@ mod tests {
 
         let base_ts: u64 = 1_700_000_000;
         let ts_pyc = write_pyc("ts.pyc", 0, base_ts as u32);
-        assert!(is_pyc_racily_written(&ts_pyc, base_ts));
-        assert!(is_pyc_racily_written(&ts_pyc, base_ts + 10));
         assert!(is_pyc_racily_written(
             &ts_pyc,
-            base_ts + u64::from(PYCACHE_EXT_RACY_SECS)
+            base_ts,
+            PYCACHE_EXT_RACY_SECS
+        ));
+        assert!(is_pyc_racily_written(
+            &ts_pyc,
+            base_ts + 1,
+            PYCACHE_EXT_RACY_SECS
+        ));
+        assert!(is_pyc_racily_written(
+            &ts_pyc,
+            base_ts + u64::from(PYCACHE_EXT_RACY_SECS),
+            PYCACHE_EXT_RACY_SECS
         ));
         assert!(!is_pyc_racily_written(
             &ts_pyc,
-            base_ts + u64::from(PYCACHE_EXT_RACY_SECS) + 1
+            base_ts + u64::from(PYCACHE_EXT_RACY_SECS) + 1,
+            PYCACHE_EXT_RACY_SECS
         ));
-        assert!(!is_pyc_racily_written(&ts_pyc, base_ts + 86_400));
+        assert!(is_pyc_racily_written(
+            &ts_pyc,
+            base_ts + u64::from(PYCACHE_EXT_RACY_SECS) + 1,
+            PYCACHE_LOCAL_RACY_SECS
+        ));
+        assert!(!is_pyc_racily_written(
+            &ts_pyc,
+            base_ts + u64::from(PYCACHE_LOCAL_RACY_SECS) + 1,
+            PYCACHE_LOCAL_RACY_SECS
+        ));
+        assert!(!is_pyc_racily_written(
+            &ts_pyc,
+            base_ts + 86_400,
+            PYCACHE_LOCAL_RACY_SECS
+        ));
 
         // Checked hash-based `.pyc` validates content directly (not racy).
         let checked_hash = write_pyc("checked.pyc", 0b11, 0);
-        assert!(!is_pyc_racily_written(&checked_hash, base_ts));
+        assert!(!is_pyc_racily_written(
+            &checked_hash,
+            base_ts,
+            PYCACHE_LOCAL_RACY_SECS
+        ));
 
         // Unchecked hash-based `.pyc` never validates source changes (treat as racy).
         let unchecked_hash = write_pyc("unchecked.pyc", 0b01, 0);
-        assert!(is_pyc_racily_written(&unchecked_hash, base_ts));
+        assert!(is_pyc_racily_written(
+            &unchecked_hash,
+            base_ts,
+            PYCACHE_EXT_RACY_SECS
+        ));
+
+        assert!(is_installed_env_mirror_rel(
+            "opt/venv/lib/python3.12/site-packages/_pytest/main.cpython-312.pyc"
+        ));
+        assert!(is_installed_env_mirror_rel(
+            "usr/lib/python3/dist-packages/pkg/mod.cpython-312.pyc"
+        ));
+        assert!(is_installed_env_mirror_rel(
+            "ProgramFiles/Python312/Lib/json/__init__.cpython-312.pyc"
+        ));
+        assert!(!is_installed_env_mirror_rel(
+            "tmp/ext_site_packages/ext_live_dep.cpython-312.pyc"
+        ));
     }
 }
