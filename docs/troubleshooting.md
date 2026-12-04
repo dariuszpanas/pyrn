@@ -79,8 +79,9 @@ The warm daemon (`pyrn daemon start`) tracks repository state automatically:
 
 - **Source, `conftest.py`, repo asset, config, or migration edits:** `pyrn` computes a BLAKE3
   `core_epoch` (walking unlimited directory depth, including non-Python repo data assets and
-  cycle-safe symlinks) and `migrations_hash` before every warm run and transparently recycles the
-  entire worker pool whenever either changes.
+  cycle-safe symlinks while excluding configured in-repo report, log, coverage, cache, and runtime
+  state outputs so warm pools stay reusable) and `migrations_hash` before every warm run and
+  transparently recycles the entire worker pool whenever either changes.
 - **Test-only edits or deletions:** including same-second, same-size edits, `pyrn` broadcasts
   `Invalidate` to every worker (busy or idle) before dispatch, evicting modified modules,
   transitive repository importers, and parent package attributes while invalidating import caches;
