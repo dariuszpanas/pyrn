@@ -6394,344 +6394,222 @@ fn extract_def_inline_suite(code: &str) -> Option<&str> {
     None
 }
 
-fn extract_def_first_param_name(code: &str) -> Option<String> {
-    let open = code.find('(')?;
-    let rest = code[open + 1..].trim_start();
-    if rest.starts_with(')') {
+fn is_simple_dotted_ident(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with(|c: char| c.is_ascii_digit())
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// Extract the single parameter name from a plain, undecorated `def pytest_configure(...)`
+/// header with no default values, `*args`/`**kwargs`, or arbitrary expressions. Returns `None`
+/// (causing the caller to fail closed) for any other signature shape.
+fn extract_simple_pytest_configure_param(code: &str) -> Option<String> {
+    let after_def = code.strip_prefix("def ")?.trim_start();
+    let after_name = after_def.strip_prefix("pytest_configure")?.trim_start();
+    let after_open = after_name.strip_prefix('(')?;
+    let close_idx = after_open.find(')')?;
+    let params = after_open[..close_idx].trim();
+    let after_close = after_open[close_idx + 1..].trim_start();
+    // Reject any `(` inside params (such as calls in defaults/annotations).
+    if params.contains('(') || params.contains('=') || params.contains('*') || params.contains(',')
+    {
+        return None;
+    }
+    let ret_rest = if let Some(after_arrow) = after_close.strip_prefix("->") {
+        let colon_idx = after_arrow.find(':')?;
+        if !is_simple_dotted_ident(&after_arrow[..colon_idx]) {
+            return None;
+        }
+        &after_arrow[colon_idx..]
+    } else {
+        after_close
+    };
+    if !ret_rest.starts_with(':') {
+        return None;
+    }
+    if params.is_empty() {
         return Some(String::new());
     }
-    if rest.starts_with('*') {
+    let (param_name, ann_opt) = match params.split_once(':') {
+        Some((name, ann)) => (name.trim(), Some(ann.trim())),
+        None => (params, None),
+    };
+    if param_name.is_empty()
+        || param_name.starts_with(|c: char| c.is_ascii_digit())
+        || !param_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
         return None;
     }
-    let ident: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    if ident.is_empty() || ident.starts_with(|c: char| c.is_ascii_digit()) {
+    if let Some(ann) = ann_opt
+        && !is_simple_dotted_ident(ann)
+    {
         return None;
     }
-    Some(ident)
+    Some(param_name.to_owned())
 }
 
-fn is_provably_benign_addinivalue_line_args(after_open_paren: &str) -> bool {
-    let mut rest = after_open_paren.trim_start();
-    if let Some(after_kw) = rest.strip_prefix("name") {
-        let after_ws = after_kw.trim_start();
-        if let Some(after_eq) = after_ws.strip_prefix('=') {
-            rest = after_eq.trim_start();
+/// Consume a single closed, non-formatted Python string literal (`"..."`, `'...'`, `"""..."""`,
+/// `'''...'''`, with optional `r`/`R`/`u`/`U` prefix). Strictly rejects f-strings (`f`/`F`),
+/// t-strings (`t`/`T`), unclosed strings, and any non-literal expression.
+fn consume_plain_string_literal(input: &str) -> Option<(String, bool, &str)> {
+    let s = input.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let quote_start = match bytes[0] {
+        b'"' | b'\'' => 0usize,
+        b'r' | b'R' | b'u' | b'U' if bytes.get(1).is_some_and(|&b| b == b'"' || b == b'\'') => {
+            1usize
+        }
+        _ => return None,
+    };
+    let rest = &s[quote_start..];
+    let rbytes = rest.as_bytes();
+    let q = rbytes[0];
+    let delim_len = if rbytes.len() >= 3 && rbytes[1] == q && rbytes[2] == q {
+        3usize
+    } else {
+        1usize
+    };
+    let mut i = delim_len;
+    let mut content = String::new();
+    let mut escape = false;
+    let mut saw_backslash = false;
+    while i < rbytes.len() {
+        let ch = rest[i..].chars().next()?;
+        let b = rbytes[i];
+        if escape {
+            escape = false;
+            content.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' {
+            escape = true;
+            saw_backslash = true;
+            content.push('\\');
+            i += 1;
+            continue;
+        }
+        if delim_len == 3 {
+            if i + 2 < rbytes.len() && rbytes[i] == q && rbytes[i + 1] == q && rbytes[i + 2] == q {
+                return Some((content, saw_backslash, &rest[i + 3..]));
+            }
+        } else {
+            if b == q {
+                return Some((content, saw_backslash, &rest[i + 1..]));
+            }
+            if b == b'\n' || b == b'\r' {
+                return None;
+            }
+        }
+        content.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Consume one or more whitespace-separated plain non-f/non-t Python string literals
+/// (supporting implicit adjacent string literal concatenation such as `"a: " "b"`).
+fn consume_plain_string_concat(input: &str) -> Option<&str> {
+    let (_, _, mut rest) = consume_plain_string_literal(input)?;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some((_, _, next_rest)) = consume_plain_string_literal(trimmed) {
+            rest = next_rest;
+        } else {
+            return Some(rest);
         }
     }
-    let bytes = rest.as_bytes();
-    let Some(&q) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') else {
+}
+
+fn strip_optional_kwarg_prefix<'a>(input: &'a str, kw: &str) -> &'a str {
+    let trimmed = input.trim_start();
+    if let Some(after_kw) = trimmed.strip_prefix(kw) {
+        let after_ws = after_kw.trim_start();
+        if let Some(after_eq) = after_ws.strip_prefix('=')
+            && !after_eq.starts_with('=')
+        {
+            return after_eq.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn is_provably_benign_addinivalue_line_stmt(stmt: &str, cfg_param: &str) -> bool {
+    if cfg_param.is_empty() {
+        return false;
+    }
+    let Some(after_cfg) = stmt.strip_prefix(cfg_param) else {
         return false;
     };
-    let mut i = 1usize;
-    let mut val = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            return false;
-        }
-        if b == q {
-            let tail = rest[i + 1..].trim_start();
-            return (tail.starts_with(',') || tail.starts_with(')'))
-                && matches!(val.as_str(), "markers" | "filterwarnings");
-        }
-        val.push(b as char);
-        i += 1;
+    let Some(after_dot) = after_cfg.trim_start().strip_prefix('.') else {
+        return false;
+    };
+    let Some(after_method) = after_dot.trim_start().strip_prefix("addinivalue_line") else {
+        return false;
+    };
+    let Some(after_open) = after_method.trim_start().strip_prefix('(') else {
+        return false;
+    };
+    let arg1 = strip_optional_kwarg_prefix(after_open, "name");
+    let Some((ini_key, has_backslash, rest)) = consume_plain_string_literal(arg1) else {
+        return false;
+    };
+    if has_backslash || !matches!(ini_key.as_str(), "markers" | "filterwarnings") {
+        return false;
     }
-    false
+    let Some(after_comma) = rest.trim_start().strip_prefix(',') else {
+        return false;
+    };
+    let arg2 = strip_optional_kwarg_prefix(after_comma, "value");
+    let Some(after_val) = consume_plain_string_concat(arg2) else {
+        return false;
+    };
+    let mut tail = after_val.trim_start();
+    if let Some(after_trailing_comma) = tail.strip_prefix(',') {
+        tail = after_trailing_comma.trim_start();
+    }
+    let Some(after_close) = tail.strip_prefix(')') else {
+        return false;
+    };
+    after_close.trim().is_empty()
 }
 
-fn is_provably_benign_pytest_configure_callee(
-    callee: &str,
-    cfg_param: &str,
-    after_open_paren: &str,
-) -> bool {
-    if !cfg_param.is_empty()
-        && let Some(method) = callee.strip_prefix(&format!("{cfg_param}."))
-    {
-        return method == "addinivalue_line"
-            && is_provably_benign_addinivalue_line_args(after_open_paren);
-    }
-    if matches!(
-        callee,
-        "warnings.filterwarnings"
-            | "warnings.simplefilter"
-            | "logging.getLogger"
-            | "logging.basicConfig"
-            | "bool"
-            | "int"
-            | "str"
-            | "len"
-            | "tuple"
-            | "sorted"
-            | "any"
-            | "all"
-            | "isinstance"
-            | "frozenset"
-            | "enumerate"
-            | "zip"
-            | "range"
-            | "min"
-            | "max"
-    ) {
+fn is_provably_benign_pytest_configure_simple_stmt(stmt: &str, cfg_param: &str) -> bool {
+    let trimmed = stmt.trim();
+    if trimmed.is_empty() || matches!(trimmed, "pass" | "..." | "return" | "return None") {
         return true;
     }
-    if let Some((_, suffix)) = callee.rsplit_once('.')
-        && matches!(
-            suffix,
-            "strip"
-                | "lstrip"
-                | "rstrip"
-                | "lower"
-                | "upper"
-                | "split"
-                | "rsplit"
-                | "join"
-                | "startswith"
-                | "endswith"
-                | "replace"
-                | "format"
-        )
+    if let Some(rest) = consume_plain_string_concat(trimmed)
+        && rest.trim().is_empty()
     {
         return true;
     }
-    false
+    is_provably_benign_addinivalue_line_stmt(trimmed, cfg_param)
 }
 
-/// Reject any `config` reference inside `pytest_configure` that is NOT literally a
-/// `{cfg_param}.addinivalue_line(...)` call (preventing `config.getini(...)[:] = ...`,
-/// `config._inicache[...] = ...`, `cfg = config`, `helper(config)`, or `config.pluginmanager`),
-/// as well as any subscript/attribute mutation (`x[...] = ...`, `x.y = ...`, `:=`, `del `).
-fn contains_unsafe_config_or_mutation_in_pytest_configure(code: &str, cfg_param: &str) -> bool {
-    let bytes = code.as_bytes();
-    let cfg_bytes = cfg_param.as_bytes();
-    let mut quote: Option<(u8, bool)> = None;
-    let mut escape = false;
-    let mut depth = 0usize;
-    let mut saw_attr_or_subscript_at_top = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some((q, triple)) = quote {
-            if escape {
-                escape = false;
-                i += 1;
-                continue;
-            }
-            if b == b'\\' {
-                escape = true;
-                i += 1;
-                continue;
-            }
-            if triple {
-                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
-                    quote = None;
-                    i += 3;
-                    continue;
-                }
-            } else if b == q {
-                quote = None;
-                i += 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            break;
-        }
-        if b == b'"' || b == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
-                quote = Some((b, true));
-                i += 3;
-            } else {
-                quote = Some((b, false));
-                i += 1;
-            }
-            continue;
-        }
-        // Reject walrus operator `:=` anywhere inside pytest_configure.
-        if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-            return true;
-        }
-        if depth == 0 && (b == b'.' || b == b'[') {
-            saw_attr_or_subscript_at_top = true;
-        }
-        if depth == 0 && b == b'=' {
-            let prev = i.checked_sub(1).map(|idx| bytes[idx]);
-            let next = bytes.get(i + 1).copied();
-            let is_cmp = next == Some(b'=')
-                || matches!(prev, Some(b'=') | Some(b'!') | Some(b'<') | Some(b'>'));
-            if !is_cmp && saw_attr_or_subscript_at_top {
-                return true;
-            }
-        }
-        match b {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if !cfg_bytes.is_empty() && bytes[i..].starts_with(cfg_bytes) {
-            let before_ok = i == 0
-                || (!bytes[i - 1].is_ascii_alphanumeric()
-                    && bytes[i - 1] != b'_'
-                    && bytes[i - 1] != b'.');
-            let after_idx = i + cfg_bytes.len();
-            let after_ok = after_idx >= bytes.len()
-                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
-            if before_ok && after_ok {
-                let tail = code[after_idx..].trim_start();
-                if !tail.starts_with(".addinivalue_line(") {
-                    return true;
-                }
-            }
-        }
-        i += 1;
+/// Fail-closed positive allowlist for statements inside `def pytest_configure(config):`.
+/// Only no-op statements (`pass`, `...`, `return [None]`), plain non-formatted string literals
+/// (docstrings), and literal `config.addinivalue_line("markers" | "filterwarnings", "...")`
+/// calls are treated as provably benign; every other construct (including f-strings/t-strings,
+/// control-flow headers, helper calls, assignments, or `config` attribute access) fails closed
+/// and pins sharding.
+fn pytest_configure_stmt_is_dynamic(code: &str, cfg_param: &str) -> bool {
+    let parts = split_top_level_semicolons(code);
+    if parts.is_empty() {
+        return !code.trim().is_empty();
     }
-    false
-}
-
-fn contains_unverified_call_in_pytest_configure(code: &str, cfg_param: &str) -> bool {
-    let bytes = code.as_bytes();
-    let mut quote: Option<(u8, bool)> = None; // (quote_byte, is_triple)
-    let mut escape = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some((q, triple)) = quote {
-            if escape {
-                escape = false;
-                i += 1;
-                continue;
-            }
-            if b == b'\\' {
-                escape = true;
-                i += 1;
-                continue;
-            }
-            if triple {
-                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
-                    quote = None;
-                    i += 3;
-                    continue;
-                }
-            } else if b == q {
-                quote = None;
-                i += 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            break;
-        }
-        if b == b'"' || b == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
-                quote = Some((b, true));
-                i += 3;
-            } else {
-                quote = Some((b, false));
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'(' {
-            // Walk backward over whitespace before `(` to see whether this `(` is a call.
-            let mut end = i;
-            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-                end -= 1;
-            }
-            if end > 0 {
-                let prev = bytes[end - 1];
-                if prev == b')' || prev == b']' {
-                    // Indirect call like `funcs[0](config)` or `get_fn()(config)` -> fail closed.
-                    return true;
-                }
-                if prev.is_ascii_alphanumeric() || prev == b'_' {
-                    let mut start = end;
-                    while start > 0
-                        && (bytes[start - 1].is_ascii_alphanumeric()
-                            || bytes[start - 1] == b'_'
-                            || bytes[start - 1] == b'.')
-                    {
-                        start -= 1;
-                    }
-                    let callee = &code[start..end];
-                    let is_keyword = matches!(
-                        callee,
-                        "if" | "elif"
-                            | "while"
-                            | "return"
-                            | "assert"
-                            | "not"
-                            | "and"
-                            | "or"
-                            | "in"
-                            | "for"
-                            | "with"
-                            | "yield"
-                            | "del"
-                            | "raise"
-                            | "match"
-                            | "case"
-                            | "await"
-                            | "lambda"
-                    );
-                    if !is_keyword
-                        && !is_provably_benign_pytest_configure_callee(
-                            callee,
-                            cfg_param,
-                            &code[i + 1..],
-                        )
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn pytest_configure_stmt_is_dynamic(
-    code: &str,
-    cfg_param: &str,
-    dynamic_import_aliases: &HashSet<String>,
-    importlib_aliases: &HashSet<String>,
-    dynamic_exec_aliases: &HashSet<String>,
-) -> bool {
-    let trimmed_all = code.trim();
-    if trimmed_all.starts_with("def ")
-        || trimmed_all.starts_with("async def ")
-        || trimmed_all.starts_with("class ")
-        || trimmed_all.starts_with('@')
-        || contains_non_readonly_pluginmanager_access(trimmed_all)
-        || contains_unsafe_config_or_mutation_in_pytest_configure(trimmed_all, cfg_param)
-        || contains_dynamic_module_mutation(
-            trimmed_all,
-            dynamic_import_aliases,
-            importlib_aliases,
-            dynamic_exec_aliases,
-        )
-        || contains_unverified_call_in_pytest_configure(trimmed_all, cfg_param)
-    {
-        return true;
-    }
-    module_level_simple_stmts(code).into_iter().any(|part| {
-        let trimmed = part.trim();
-        trimmed.starts_with("import ")
-            || trimmed.starts_with("from ")
-            || trimmed.starts_with("global ")
-            || trimmed.starts_with("nonlocal ")
-            || trimmed.starts_with("del ")
-            || trimmed.starts_with("def ")
-            || trimmed.starts_with("async def ")
-            || trimmed.starts_with("class ")
-    })
+    !parts
+        .into_iter()
+        .all(|part| is_provably_benign_pytest_configure_simple_stmt(part, cfg_param))
 }
 
 fn contains_non_readonly_pluginmanager_access(code: &str) -> bool {
@@ -7170,6 +7048,7 @@ fn scan_module_level_fixture_bindings(
     let mut importlib_aliases: HashSet<String> = HashSet::new();
     let mut dynamic_exec_aliases: HashSet<String> = HashSet::new();
     let mut in_pytest_configure: Option<(usize, String)> = None;
+    let mut pending_decorator_indent: Option<usize> = None;
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
@@ -7188,17 +7067,22 @@ fn scan_module_level_fixture_bindings(
         if let Some((cfg_indent, ref cfg_param)) = in_pytest_configure {
             if indent <= cfg_indent {
                 in_pytest_configure = None;
-            } else if pytest_configure_stmt_is_dynamic(
-                code,
-                cfg_param,
-                &dynamic_import_aliases,
-                &importlib_aliases,
-                &dynamic_exec_aliases,
-            ) {
+            } else if pytest_configure_stmt_is_dynamic(code, cfg_param) {
                 summary.dynamic_module_scope = true;
                 summary.has_unresolved_wildcard_or_plugin = true;
             }
         }
+
+        let is_decorated = if code.starts_with('@') {
+            pending_decorator_indent = Some(indent);
+            false
+        } else if pending_decorator_indent.is_some_and(|d| indent <= d) {
+            let matched = pending_decorator_indent == Some(indent);
+            pending_decorator_indent = None;
+            matched
+        } else {
+            false
+        };
 
         if !scope_tracker.step(indent, code) {
             continue;
@@ -7208,20 +7092,16 @@ fn scan_module_level_fixture_bindings(
         if code.starts_with("def ") || code.starts_with("async def ") {
             if let Some(fn_name) = extract_def_name(code) {
                 if strict_conftest_mode && fn_name == "pytest_configure" {
-                    // Benign `def pytest_configure(config):` hooks (marker registration, ini
-                    // reading, etc., used by nearly every pytest plugin) do not introduce
-                    // module-scoped fixtures when every call in their body is provably benign;
-                    // any uninspected helper call, dynamic mutation, or non-readonly
-                    // `pluginmanager` access fails closed and pins sharding.
-                    if let Some(cfg_param) = extract_def_first_param_name(code) {
+                    // Benign, undecorated `def pytest_configure(config):` hooks (marker /
+                    // filterwarnings registration via literal `addinivalue_line` calls) do not
+                    // introduce module-scoped fixtures; every other construct (including
+                    // f-strings, control flow, decorators, default expressions, or helper calls)
+                    // fails closed and pins sharding.
+                    if !is_decorated
+                        && let Some(cfg_param) = extract_simple_pytest_configure_param(code)
+                    {
                         if let Some(inline_suite) = extract_def_inline_suite(code) {
-                            if pytest_configure_stmt_is_dynamic(
-                                inline_suite,
-                                &cfg_param,
-                                &dynamic_import_aliases,
-                                &importlib_aliases,
-                                &dynamic_exec_aliases,
-                            ) {
+                            if pytest_configure_stmt_is_dynamic(inline_suite, &cfg_param) {
                                 summary.dynamic_module_scope = true;
                                 summary.has_unresolved_wildcard_or_plugin = true;
                             }

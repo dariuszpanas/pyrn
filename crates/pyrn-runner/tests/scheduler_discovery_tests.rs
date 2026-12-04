@@ -2318,6 +2318,7 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     let root = dir.path();
 
     fs::create_dir_all(root.join("tests/benign")).unwrap();
+    fs::create_dir_all(root.join("tests/benign_doc")).unwrap();
     fs::create_dir_all(root.join("tests/inline_dyn")).unwrap();
     fs::create_dir_all(root.join("tests/inline_exec")).unwrap();
     fs::create_dir_all(root.join("tests/helper_delegation")).unwrap();
@@ -2325,6 +2326,10 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     fs::create_dir_all(root.join("tests/getini_mutate")).unwrap();
     fs::create_dir_all(root.join("tests/inicache_mutate")).unwrap();
     fs::create_dir_all(root.join("tests/if_header_mutate")).unwrap();
+    fs::create_dir_all(root.join("tests/fstring_mutate")).unwrap();
+    fs::create_dir_all(root.join("tests/fstring_arg")).unwrap();
+    fs::create_dir_all(root.join("tests/default_arg_mutate")).unwrap();
+    fs::create_dir_all(root.join("tests/decorated_hook")).unwrap();
 
     let sync_32: String = (0..32)
         .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
@@ -2337,6 +2342,13 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     )
     .unwrap();
     fs::write(root.join("tests/benign/test_ok.py"), &sync_32).unwrap();
+
+    fs::write(
+        root.join("tests/benign_doc/conftest.py"),
+        "def pytest_configure(config: object) -> None:\n    \"\"\"Register custom markers.\"\"\"\n    config.addinivalue_line('markers', 'slow: ' 'marks slow tests')\n    config.addinivalue_line(name='filterwarnings', value='ignore::DeprecationWarning')\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/benign_doc/test_ok.py"), &sync_32).unwrap();
 
     // Single-line pytest_configure aliasing config.pluginmanager MUST fail closed and pin!
     fs::write(
@@ -2398,6 +2410,39 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     .unwrap();
     fs::write(root.join("tests/if_header_mutate/test_pinned.py"), &sync_32).unwrap();
 
+    // pytest_configure evaluating expressions inside f-strings MUST fail closed!
+    fs::write(
+        root.join("tests/fstring_mutate/conftest.py"),
+        "def pytest_configure(config):\n    description = f\"enabled: {config.getini('usefixtures').append('shared')}\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/fstring_mutate/test_pinned.py"), &sync_32).unwrap();
+
+    fs::write(
+        root.join("tests/fstring_arg/conftest.py"),
+        "def pytest_configure(config):\n    config.addinivalue_line('markers', f\"x: {config.getini('usefixtures').append('shared')}\")\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/fstring_arg/test_pinned.py"), &sync_32).unwrap();
+
+    fs::write(
+        root.join("tests/default_arg_mutate/conftest.py"),
+        "def pytest_configure(config=evil()):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/default_arg_mutate/test_pinned.py"),
+        &sync_32,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("tests/decorated_hook/conftest.py"),
+        "@wrap\ndef pytest_configure(config):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/decorated_hook/test_pinned.py"), &sync_32).unwrap();
+
     let cfg = PyrnConfig::default();
     let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
     let find = |rel: &str| {
@@ -2410,6 +2455,10 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     assert!(
         !find("tests/benign/test_ok.py").has_module_fixture,
         "benign inline pytest_configure must preserve sharding"
+    );
+    assert!(
+        !find("tests/benign_doc/test_ok.py").has_module_fixture,
+        "benign typed pytest_configure with docstring and literal addinivalue_line must preserve sharding"
     );
     assert!(
         find("tests/inline_dyn/test_pinned.py").has_module_fixture,
@@ -2438,5 +2487,21 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     assert!(
         find("tests/if_header_mutate/test_pinned.py").has_module_fixture,
         "pytest_configure calling config.getini in an if-header must fail closed and pin sharding"
+    );
+    assert!(
+        find("tests/fstring_mutate/test_pinned.py").has_module_fixture,
+        "pytest_configure evaluating f-string assignment must fail closed and pin sharding"
+    );
+    assert!(
+        find("tests/fstring_arg/test_pinned.py").has_module_fixture,
+        "pytest_configure passing f-string to addinivalue_line must fail closed and pin sharding"
+    );
+    assert!(
+        find("tests/default_arg_mutate/test_pinned.py").has_module_fixture,
+        "pytest_configure with default arg expression must fail closed and pin sharding"
+    );
+    assert!(
+        find("tests/decorated_hook/test_pinned.py").has_module_fixture,
+        "decorated pytest_configure must fail closed and pin sharding"
     );
 }
