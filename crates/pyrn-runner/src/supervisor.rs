@@ -1028,6 +1028,33 @@ pub async fn execute_cold_run_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
+    execute_cold_run_inner(cfg, exclude_nodeids_by_file, true, None).await
+}
+
+/// Execute a cold one-shot test run while preserving incremental live NDJSON emission
+/// (`run_started`, `test_finished`, `worker_fault`) and deferring only the final `run_finished`
+/// event so `execute_unified_run` can emit normalized exit codes and full outcome counts.
+pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<(RunReport, bool)> {
+    let mut streamed_live = false;
+    let report = execute_cold_run_inner(
+        cfg,
+        exclude_nodeids_by_file,
+        false,
+        Some(&mut streamed_live),
+    )
+    .await?;
+    Ok((report, streamed_live))
+}
+
+async fn execute_cold_run_inner(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    emit_run_finished: bool,
+    streamed_live_out: Option<&mut bool>,
+) -> Result<RunReport> {
     let t_start = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
     let parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
@@ -1180,6 +1207,10 @@ pub async fn execute_cold_run_with_exclusions(
             }
         }
         return Ok(report);
+    }
+
+    if let Some(flag) = streamed_live_out {
+        *flag = cfg.ndjson;
     }
 
     // Re-resolve budget with exact scheduled unit cap so we never spawn idle interpreters.
@@ -1436,19 +1467,8 @@ pub async fn execute_cold_run_with_exclusions(
         last_failed_store.save(&cache.last_failed_path);
     }
 
-    if cfg.ndjson {
-        emit_stream(&StreamEvent::RunFinished {
-            verdict: report.verdict,
-            exit_code: report.exit_code,
-            wall_ms: report.wall_ms,
-            passed: report.passed,
-            cached: report.tests_cached,
-            failed: report.failed,
-            skipped: report.skipped,
-            flaky: report.flaky,
-            timed_out: report.timed_out,
-            crashed: report.crashed,
-        });
+    if cfg.ndjson && emit_run_finished {
+        crate::diagnostics::emit_ndjson_run_finished(&report);
     }
 
     Ok(report)

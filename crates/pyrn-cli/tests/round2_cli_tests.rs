@@ -1136,3 +1136,226 @@ print(json.dumps(res))
         ]
     );
 }
+
+#[test]
+fn r2_40_maxfail_with_multiple_explicit_nodeids_does_not_misclassify_unexecuted_as_not_found() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("tests/test_a.py"),
+        "def test_fail():\n    assert False\n\ndef test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_b.py"),
+        "def test_later():\n    assert True\n",
+    )
+    .unwrap();
+
+    // 1. Same-file multiple explicit selectors + `--maxfail=1`: must exit 1 (`Failed`), NOT 4.
+    let rep1_path = repo.path().join("out/rep1.json");
+    let r1 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--maxfail=1",
+            "-w",
+            "1",
+            "--json-out",
+            rep1_path.to_str().unwrap(),
+            "--json",
+            "tests/test_a.py::test_fail",
+            "tests/test_a.py::test_ok",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r1.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let rep1: serde_json::Value = serde_json::from_slice(&fs::read(&rep1_path).unwrap()).unwrap();
+    assert!(
+        rep1["collection_errors"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "aborted --maxfail run must not emit fake not-found errors: {rep1}"
+    );
+
+    // 2. Cross-file multiple explicit selectors + `-x`: must exit 1 (`Failed`), NOT 4.
+    let rep2_path = repo.path().join("out/rep2.json");
+    let r2 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "-x",
+            "-w",
+            "1",
+            "--json-out",
+            rep2_path.to_str().unwrap(),
+            "--json",
+            "tests/test_a.py::test_fail",
+            "tests/test_b.py::test_later",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r2.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let rep2: serde_json::Value = serde_json::from_slice(&fs::read(&rep2_path).unwrap()).unwrap();
+    assert!(
+        rep2["collection_errors"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "aborted -x run must not emit fake not-found errors: {rep2}"
+    );
+
+    // 3. `-x` with a genuinely nonexistent explicit nodeid (0 failures) must still exit 4.
+    let r3 = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "-x",
+            "-w",
+            "1",
+            "--json",
+            "tests/test_a.py::test_missing_for_real",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r3.status.code(),
+        Some(4),
+        "genuinely nonexistent selector under -x must still exit 4"
+    );
+}
+
+#[test]
+fn r2_43_cold_ndjson_streams_events_incrementally_before_run_finished() {
+    use std::io::{BufRead, BufReader};
+
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("tests/test_stream.py"),
+        r#"import time
+
+def test_01_fast():
+    assert True
+
+def test_02_slow():
+    time.sleep(1.5)
+    assert True
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--ndjson",
+            "-w",
+            "1",
+            "tests/test_stream.py",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let reader = BufReader::new(stdout);
+    let mut started_at: Option<Instant> = None;
+    let mut fast_finished_at: Option<Instant> = None;
+    let mut finished_at: Option<Instant> = None;
+    let mut finished_events: Vec<serde_json::Value> = Vec::new();
+
+    for line_res in reader.lines() {
+        let line = line_res.expect("read ndjson line");
+        if line.trim().is_empty() {
+            continue;
+        }
+        let ev: serde_json::Value =
+            serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid NDJSON ({e}): {line}"));
+        let now = Instant::now();
+        match ev["type"].as_str() {
+            Some("run_started") => {
+                started_at.get_or_insert(now);
+            }
+            Some("test_finished") => {
+                if ev["nodeid"]
+                    .as_str()
+                    .is_some_and(|n| n.ends_with("::test_01_fast"))
+                {
+                    fast_finished_at.get_or_insert(now);
+                }
+            }
+            Some("run_finished") => {
+                finished_at.get_or_insert(now);
+                finished_events.push(ev);
+            }
+            _ => {}
+        }
+    }
+
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let started_t = started_at.expect("expected live run_started event");
+    let fast_t = fast_finished_at.expect("expected live test_finished for test_01_fast");
+    let done_t = finished_at.expect("expected final run_finished event");
+    assert_eq!(
+        finished_events.len(),
+        1,
+        "must emit exactly one run_finished event: {finished_events:?}"
+    );
+    assert_eq!(finished_events[0]["passed"].as_u64(), Some(2));
+    assert_eq!(finished_events[0]["errors"].as_u64(), Some(0));
+    assert_eq!(finished_events[0]["xfailed"].as_u64(), Some(0));
+    assert_eq!(finished_events[0]["xpassed"].as_u64(), Some(0));
+    assert!(
+        fast_t >= started_t,
+        "test_01_fast must arrive after run_started"
+    );
+    let delta = done_t.saturating_duration_since(fast_t);
+    assert!(
+        delta >= Duration::from_millis(500),
+        "expected test_01_fast NDJSON event to stream incrementally before test_02_slow finished (delta={delta:?})"
+    );
+}

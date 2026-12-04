@@ -30,8 +30,8 @@ pub use daemon::{
 };
 pub use diagnostics::{
     DoctorReport, build_compact_receipt, build_run_metrics, collect_doctor_report, emit_metrics_kv,
-    emit_ndjson_from_report, format_junit_xml, format_metrics_kv, print_human_summary,
-    write_junit_xml,
+    emit_ndjson_from_report, emit_ndjson_run_finished, format_junit_xml, format_metrics_kv,
+    print_human_summary, write_junit_xml,
 };
 pub use discovery::{
     DiscoveredFile, FileContentSig, RepoFingerprint, ResolvedTargets, compute_migrations_hash,
@@ -249,20 +249,24 @@ pub async fn execute_unified_run_with_env(
         )?;
         let emit_ndjson = run_cfg.ndjson;
         let mut exec_cfg = run_cfg.clone();
-        exec_cfg.ndjson = false;
-        let mut report = if opts.daemon {
+        exec_cfg.ndjson = emit_ndjson && !opts.daemon;
+        let (mut report, streamed_live) = if opts.daemon {
             let rep = execute_via_daemon(&exec_cfg).await?;
             if !exec_cfg.trace {
                 mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
             }
-            rep
+            (rep, false)
         } else {
-            execute_cold_run(&exec_cfg).await?
+            supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, None).await?
         };
 
         normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, false);
         if emit_ndjson {
-            emit_ndjson_from_report(&report, &project_root);
+            if streamed_live {
+                emit_ndjson_run_finished(&report);
+            } else {
+                emit_ndjson_from_report(&report, &project_root);
+            }
         }
 
         if let Some(ref trace_out) = opts.trace_out {
@@ -839,6 +843,7 @@ pub async fn execute_unified_run_with_env(
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
     let emit_ndjson_after = run_cfg.ndjson;
+    let mut streamed_live_ndjson = false;
     let mut report = if files_to_run.is_empty() {
         let mode_label = if opts.daemon {
             "warm-daemon+cas"
@@ -939,7 +944,9 @@ pub async fn execute_unified_run_with_env(
         if cas_opt.is_some() {
             exec_cfg.trace = true;
         }
-        exec_cfg.ndjson = false;
+        let can_stream_cold_live =
+            emit_ndjson_after && !opts.daemon && cached_count == 0 && empty_cached_count == 0;
+        exec_cfg.ndjson = can_stream_cold_live;
 
         let exclude_arg = (!exclude_by_file.is_empty()).then_some(&exclude_by_file);
         let mut rep = if opts.daemon {
@@ -947,6 +954,12 @@ pub async fn execute_unified_run_with_env(
             if !exec_cfg.trace {
                 mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
             }
+            r
+        } else if can_stream_cold_live {
+            let (r, streamed) =
+                supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, exclude_arg)
+                    .await?;
+            streamed_live_ndjson = streamed;
             r
         } else {
             execute_cold_run_with_exclusions(&exec_cfg, exclude_arg).await?
@@ -1020,7 +1033,11 @@ pub async fn execute_unified_run_with_env(
 
     normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, opts.tia);
     if emit_ndjson_after {
-        emit_ndjson_from_report(&report, &project_root);
+        if streamed_live_ndjson {
+            emit_ndjson_run_finished(&report);
+        } else {
+            emit_ndjson_from_report(&report, &project_root);
+        }
     }
 
     // 5. Seed ONLY verified all-passing, non-tainted base nodeid families back into CasTestCache!
@@ -2312,22 +2329,32 @@ async fn daemon_untraced_marker_matches(
     }
 }
 
-fn extra_args_have_maxfail(extra_pytest_args: &[String]) -> bool {
+fn extra_args_maxfail_limit(extra_pytest_args: &[String]) -> Option<usize> {
+    let mut limit: Option<usize> = None;
     let mut i = 0usize;
     while i < extra_pytest_args.len() {
         let arg = &extra_pytest_args[i];
         if arg == "--" {
             break;
         }
-        if arg == "-x" || arg == "--exitfirst" || arg.starts_with("--maxfail=") {
-            return true;
-        }
-        if arg == "--maxfail" && extra_pytest_args.get(i + 1).is_some() {
-            return true;
+        if arg == "-x" || arg == "--exitfirst" {
+            limit = Some(1);
+        } else if let Some(raw) = arg.strip_prefix("--maxfail=") {
+            limit = raw.trim().parse::<usize>().ok().filter(|&n| n > 0);
+        } else if arg == "--maxfail"
+            && let Some(raw) = extra_pytest_args.get(i + 1)
+        {
+            limit = raw.trim().parse::<usize>().ok().filter(|&n| n > 0);
+            i += 2;
+            continue;
         }
         i += 1;
     }
-    false
+    limit
+}
+
+fn extra_args_have_maxfail(extra_pytest_args: &[String]) -> bool {
+    extra_args_maxfail_limit(extra_pytest_args).is_some()
 }
 
 fn extra_args_have_deselect(extra_pytest_args: &[String]) -> bool {
@@ -2369,8 +2396,25 @@ fn normalize_report_exit_code_and_errors(
         });
     }
 
+    let effective_maxfail = run_cfg
+        .maxfail
+        .filter(|&n| n > 0)
+        .or_else(|| extra_args_maxfail_limit(&run_cfg.extra_pytest_args));
+    let total_failures = report
+        .failed
+        .saturating_add(report.errors)
+        .saturating_add(report.crashed)
+        .saturating_add(report.timed_out);
+    let maxfail_reached = effective_maxfail.is_some_and(|limit| total_failures >= limit);
+    let execution_aborted = !run_cfg.collect_only
+        && (maxfail_reached
+            || report.crashed > 0
+            || report.timed_out > 0
+            || (report.total_collected > 0 && report.results.len() < report.total_collected));
+
     let can_check_missing_explicit_nodeids = !tia_enabled
         && !run_cfg.last_failed
+        && !execution_aborted
         && run_cfg.markers.is_none()
         && run_cfg.keyword.is_none()
         && !extra_args_have_deselect(&run_cfg.extra_pytest_args)
@@ -2381,17 +2425,15 @@ fn normalize_report_exit_code_and_errors(
         let mut missing_selectors: Vec<String> = Vec::new();
         for sels in resolved_targets.explicit_nodeids_by_file.values() {
             for sel in sels {
-                let matched = if run_cfg.collect_only {
-                    report
-                        .collected_nodeids
-                        .iter()
-                        .any(|nid| nodeid_matches_selector(nid, sel))
-                } else {
-                    report
-                        .results
-                        .iter()
-                        .any(|r| nodeid_matches_selector(&r.nodeid, sel))
-                };
+                let matched = report
+                    .collected_nodeids
+                    .iter()
+                    .any(|nid| nodeid_matches_selector(nid, sel))
+                    || (!run_cfg.collect_only
+                        && report
+                            .results
+                            .iter()
+                            .any(|r| nodeid_matches_selector(&r.nodeid, sel)));
                 if !matched {
                     missing_selectors.push(sel.clone());
                 }
