@@ -113,7 +113,7 @@ fn format_addopts_token(tok: &str) -> String {
     }
     let needs_quote = tok
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '"' | '\''));
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
     if !needs_quote {
         return tok.to_owned();
     }
@@ -415,11 +415,11 @@ pub(crate) fn path_is_within(child: &Path, root: &Path) -> bool {
     }
 }
 
-/// Return `true` when it is safe to boot Python without `PYTHONPYCACHEPREFIX` during `site.py`
-/// and install the selective `cache_from_source` redirector before importing `pytest` or project
-/// code. Returns `false` (keeping `PYTHONPYCACHEPREFIX` in the child environment from process
-/// start) when the interpreter or active `VIRTUAL_ENV` resides inside `project_root` or cannot be
-/// resolved, guaranteeing zero `__pycache__` creation inside the repository.
+/// Return `true` when it is safe to install the selective `cache_from_source` redirector after
+/// Python's `site.py` startup (with `PYTHONPYCACHEPREFIX` kept active in the child environment
+/// throughout startup so `sitecustomize.py` and `.pth` hooks never create in-repo `__pycache__`
+/// directories). Returns `false` when the interpreter or active `VIRTUAL_ENV` resides inside
+/// `project_root` or cannot be resolved, guaranteeing zero `__pycache__` creation inside the repo.
 pub(crate) fn should_use_selective_pycache_bootstrap(
     python_exe: &str,
     project_root: &Path,
