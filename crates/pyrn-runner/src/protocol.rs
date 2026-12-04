@@ -196,6 +196,8 @@ pub enum WorkerEvent {
     WorkerError {
         message: String,
     },
+    /// A project/plugin sessionfinish hook requires finalization before accepting this run.
+    SessionFinalizationRequired,
 }
 
 /// Per-test completed record retained by the Rust orchestrator.
@@ -308,6 +310,10 @@ pub struct RunReport {
     /// True when any worker observed a dynamic non-conftest plugin registration during collection.
     #[serde(default)]
     pub dynamic_plugin_registered: bool,
+    /// Project/plugin completion hooks were active; these sessions cannot seed cached passes.
+    /// `None` identifies older daemons without the completion contract.
+    #[serde(default)]
+    pub session_finalization_required: Option<bool>,
 }
 
 /// Client -> Warm Daemon RPC requests.

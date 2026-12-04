@@ -2021,6 +2021,18 @@ class _WorkerPlugin:
                 self.collected_modules.add(rel)
 
 
+def _requires_session_finalization(py_config: Any) -> bool:
+    """Project/plugin completion hooks must finish before a run can be accepted."""
+    # TerminalReporter dispatches terminal_summary from its built-in sessionfinish
+    # implementation, so custom summary validation must finalize too.
+    for hook in (py_config.hook.pytest_sessionfinish, py_config.hook.pytest_terminal_summary):
+        for impl in hook.get_hookimpls():
+            module = getattr(impl.function, "__module__", "") or ""
+            if not module.startswith("_pytest."):
+                return True
+    return False
+
+
 def _make_keepalive_item(session: Any) -> Any:
     """Create a Session-child sentinel item so teardown_exact preserves session fixtures."""
     import pytest
@@ -4162,6 +4174,9 @@ def main() -> int:
                     tracer.end_collect()
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
+            if _requires_session_finalization(py_config):
+                chan.send({"event": "session_finalization_required"})
+
             if collect_error or worker_plugin.collection_errors:
                 tracer.pause()
                 if active_cov is not None and cov_running:
@@ -4546,6 +4561,8 @@ def main() -> int:
             }
             if _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
+            if _requires_session_finalization(py_config):
+                chan.send({"event": "session_finalization_required"})
             chan.send(done_payload)
     finally:
         tracer.uninstall()
@@ -4593,6 +4610,16 @@ def main() -> int:
             teardown_errors.append(
                 f"pytest_sessionfinish error: {traceback.format_exc().rstrip()}"
             )
+        try:
+            final_status = int(session.exitstatus)
+            # Existing test/collection failures have already been reported. Only
+            # a new nonzero completion status needs a synthetic shutdown error.
+            if final_status != 0 and final_status != session_exitstatus:
+                teardown_errors.append(
+                    f"pytest_sessionfinish changed exit status from {session_exitstatus} to {final_status}"
+                )
+        except (TypeError, ValueError) as exc:
+            teardown_errors.append(f"invalid pytest_sessionfinish exit status: {exc}")
         with contextlib.suppress(Exception):
             py_config._ensure_unconfigure()
         if teardown_errors:
