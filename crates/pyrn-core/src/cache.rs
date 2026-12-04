@@ -9,11 +9,12 @@
 //!   skipped, flaky, or tainted entries are never returned as cache hits).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params, types::Value};
 use serde::{Deserialize, Serialize};
 
 use crate::receipt::{MAX_CRASH_CAPSULE_BYTES, SlotRole, truncate_utf8_bytes};
@@ -81,6 +82,21 @@ impl CasTestCache {
                 format!("failed to create cache directory {}", parent.display())
             })?;
         }
+        match Self::open_and_init(path) {
+            Ok(cache) => Ok(cache),
+            Err(err) if is_sqlite_corruption_error(&err) => {
+                let quarantine_note = quarantine_corrupt_sqlite_files(path);
+                eprintln!(
+                    "pyrn warning: corrupt SQLite CAS cache at {} ({err}); {quarantine_note} and recreated cleanly",
+                    path.display()
+                );
+                Self::open_and_init(path)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_and_init(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open SQLite cache {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -228,62 +244,60 @@ impl CasTestCache {
         Ok(row)
     }
 
-    /// Batch lookup returning ONLY verified passing (`outcome = 'passed'`) cache hits and
-    /// optionally incrementing `hit_count`. Failed, skipped, errored, or flaky rows are NEVER returned.
+    /// Batch read-only lookup returning ONLY verified passing (`outcome = 'passed'`) cache hits.
+    ///
+    /// Executes lock-free chunked `SELECT ... IN (...)` queries without opening a SQLite write
+    /// transaction (ignoring `record_hits` to avoid serializing warm readers on `UPDATE hit_count`).
+    /// Failed, skipped, errored, or flaky rows are NEVER returned.
     pub fn lookup_passing_hits(
         &mut self,
         role: SlotRole,
         project_fp: &str,
         env_fingerprint: &str,
         keys: &[String],
-        record_hits: bool,
+        _record_hits: bool,
     ) -> Result<BTreeMap<String, CachedTestEntry>> {
+        const CHUNK_SIZE: usize = 500;
         let mut found = BTreeMap::new();
         if keys.is_empty() {
             return Ok(found);
         }
-        let tx = self.conn.transaction()?;
-        {
-            let mut select_stmt = tx.prepare_cached(
-                r#"
-                SELECT role, project_fp, env_fingerprint, cache_key, nodeid,
-                       outcome, duration_ms, commit_sha, witness_128b,
-                       confidence_tier, created_at_epoch_s, hit_count
-                FROM test_cache
-                WHERE role = ?1 AND project_fp = ?2 AND env_fingerprint = ?3
-                  AND cache_key = ?4 AND outcome = 'passed'
-                "#,
-            )?;
-            let mut bump_stmt = tx.prepare_cached(
-                r#"
-                UPDATE test_cache
-                SET hit_count = hit_count + 1
-                WHERE role = ?1 AND project_fp = ?2 AND env_fingerprint = ?3
-                  AND cache_key = ?4 AND outcome = 'passed'
-                "#,
-            )?;
-            for key in keys {
-                if let Some(entry) = select_stmt
-                    .query_row(
-                        params![role.as_str(), project_fp, env_fingerprint, key],
-                        row_to_entry,
-                    )
-                    .optional()?
-                    && entry.outcome == "passed"
-                {
-                    if record_hits {
-                        bump_stmt.execute(params![
-                            role.as_str(),
-                            project_fp,
-                            env_fingerprint,
-                            key
-                        ])?;
-                    }
-                    found.insert(key.clone(), entry);
+        let role_str = role.as_str();
+        for chunk in keys.chunks(CHUNK_SIZE) {
+            let mut sql = String::from(
+                "SELECT role, project_fp, env_fingerprint, cache_key, nodeid, \
+                 outcome, duration_ms, commit_sha, witness_128b, \
+                 confidence_tier, created_at_epoch_s, hit_count \
+                 FROM test_cache \
+                 WHERE role = ?1 AND project_fp = ?2 AND env_fingerprint = ?3 \
+                   AND outcome = 'passed' AND cache_key IN (",
+            );
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                sql.push_str(&(idx + 4).to_string());
+            }
+            sql.push(')');
+
+            let mut bind_vals: Vec<Value> = Vec::with_capacity(chunk.len() + 3);
+            bind_vals.push(Value::Text(role_str.to_owned()));
+            bind_vals.push(Value::Text(project_fp.to_owned()));
+            bind_vals.push(Value::Text(env_fingerprint.to_owned()));
+            for key in chunk {
+                bind_vals.push(Value::Text(key.clone()));
+            }
+
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), row_to_entry)?;
+            for row in rows {
+                let entry = row?;
+                if entry.outcome == "passed" {
+                    found.insert(entry.cache_key.clone(), entry);
                 }
             }
         }
-        tx.commit()?;
         Ok(found)
     }
 
@@ -341,6 +355,8 @@ impl CasTestCache {
 
     /// Batch lookup returning verified empty-collection hits under
     /// `(role, project_fp, collection_env_fp, cache_key)` and optionally bumping `hit_count`.
+    /// Performs lock-free reads first and only opens a write transaction when `record_hits` is
+    /// requested and at least one hit was found.
     pub fn lookup_empty_collection_hits(
         &mut self,
         role: SlotRole,
@@ -353,20 +369,12 @@ impl CasTestCache {
         if keys.is_empty() {
             return Ok(found);
         }
-        let tx = self.conn.transaction()?;
         {
-            let mut select_stmt = tx.prepare_cached(
+            let mut select_stmt = self.conn.prepare_cached(
                 r#"
                 SELECT role, project_fp, collection_env_fp, cache_key, file_path,
                        deselected_count, commit_sha, confidence_tier, created_at_epoch_s, hit_count
                 FROM collection_empty_cache
-                WHERE role = ?1 AND project_fp = ?2 AND collection_env_fp = ?3 AND cache_key = ?4
-                "#,
-            )?;
-            let mut bump_stmt = tx.prepare_cached(
-                r#"
-                UPDATE collection_empty_cache
-                SET hit_count = hit_count + 1
                 WHERE role = ?1 AND project_fp = ?2 AND collection_env_fp = ?3 AND cache_key = ?4
                 "#,
             )?;
@@ -378,19 +386,31 @@ impl CasTestCache {
                     )
                     .optional()?
                 {
-                    if record_hits {
-                        bump_stmt.execute(params![
-                            role.as_str(),
-                            project_fp,
-                            collection_env_fp,
-                            key
-                        ])?;
-                    }
                     found.insert(key.clone(), entry);
                 }
             }
         }
-        tx.commit()?;
+        if record_hits && !found.is_empty() {
+            let tx = self.conn.transaction()?;
+            {
+                let mut bump_stmt = tx.prepare_cached(
+                    r#"
+                    UPDATE collection_empty_cache
+                    SET hit_count = hit_count + 1
+                    WHERE role = ?1 AND project_fp = ?2 AND collection_env_fp = ?3 AND cache_key = ?4
+                    "#,
+                )?;
+                for key in found.keys() {
+                    bump_stmt.execute(params![
+                        role.as_str(),
+                        project_fp,
+                        collection_env_fp,
+                        key
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
         Ok(found)
     }
 
@@ -513,6 +533,52 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedTestEntry> {
         created_at_epoch_s: r.get(10)?,
         hit_count: r.get(11)?,
     })
+}
+
+fn is_sqlite_corruption_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(rusqlite::Error::SqliteFailure(sqlite_err, _)) =
+            cause.downcast_ref::<rusqlite::Error>()
+            && matches!(
+                sqlite_err.code,
+                ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt
+            )
+        {
+            return true;
+        }
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not a database")
+        || msg.contains("database disk image is malformed")
+        || msg.contains("file is encrypted or is not a database")
+}
+
+fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn quarantine_corrupt_sqlite_files(path: &Path) -> String {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let quarantine = append_os_suffix(path, &format!(".corrupt.{}.{ts_ms}", std::process::id()));
+    for sidecar in ["-wal", "-shm"] {
+        let side_path = append_os_suffix(path, sidecar);
+        if side_path.exists() {
+            let _ = std::fs::remove_file(&side_path);
+        }
+    }
+    if path.exists() {
+        if std::fs::rename(path, &quarantine).is_ok() {
+            return format!("quarantined to {}", quarantine.display());
+        }
+        let _ = std::fs::remove_file(path);
+        return "removed corrupt cache file".to_owned();
+    }
+    "cleared corrupt cache state".to_owned()
 }
 
 fn now_epoch_s() -> i64 {
