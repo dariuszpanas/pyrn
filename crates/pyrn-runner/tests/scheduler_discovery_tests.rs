@@ -2324,6 +2324,7 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     fs::create_dir_all(root.join("tests/usefixtures_ini")).unwrap();
     fs::create_dir_all(root.join("tests/getini_mutate")).unwrap();
     fs::create_dir_all(root.join("tests/inicache_mutate")).unwrap();
+    fs::create_dir_all(root.join("tests/if_header_mutate")).unwrap();
 
     let sync_32: String = (0..32)
         .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
@@ -2389,6 +2390,14 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     .unwrap();
     fs::write(root.join("tests/inicache_mutate/test_pinned.py"), &sync_32).unwrap();
 
+    // pytest_configure mutating `config` inside a control-flow header expression MUST fail closed!
+    fs::write(
+        root.join("tests/if_header_mutate/conftest.py"),
+        "def pytest_configure(config):\n    if config.getini('usefixtures').append('shared'):\n        pass\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/if_header_mutate/test_pinned.py"), &sync_32).unwrap();
+
     let cfg = PyrnConfig::default();
     let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
     let find = |rel: &str| {
@@ -2425,5 +2434,9 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
     assert!(
         find("tests/inicache_mutate/test_pinned.py").has_module_fixture,
         "pytest_configure mutating config._inicache must fail closed and pin sharding"
+    );
+    assert!(
+        find("tests/if_header_mutate/test_pinned.py").has_module_fixture,
+        "pytest_configure calling config.getini in an if-header must fail closed and pin sharding"
     );
 }

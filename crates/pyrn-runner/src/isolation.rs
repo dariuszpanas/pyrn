@@ -539,14 +539,36 @@ pub(crate) fn should_use_selective_pycache_bootstrap(
     let resolved_canon = clean_canonical_path(
         fs::canonicalize(&resolved_raw).unwrap_or_else(|_| resolved_raw.clone()),
     );
-    // Reject only degenerate layouts where the interpreter sits directly in `project_root` itself
-    // (where `sys.prefix == project_root`). Normal `.venv/bin/python` or `.venv/Scripts/python.exe`
-    // subdirectories are safe and handled read-only by `SELECTIVE_PYCACHE_BOOTSTRAP_PY`.
-    let at_repo_root = |exe: &Path| {
-        exe.parent()
-            .is_some_and(|p| p == canon_proj.as_path() || p == raw_proj.as_path())
+    // On Windows, `std::process::Command` rejects multiline `-c` arguments passed to `.bat`/`.cmd`
+    // batch wrappers (CVE-2024-24576), so disable the multiline bootstrap for batch files.
+    let is_windows_batch = |exe: &Path| {
+        exe.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
     };
-    !(at_repo_root(&resolved_raw) || at_repo_root(&resolved_canon))
+    if is_windows_batch(&resolved_raw) || is_windows_batch(&resolved_canon) {
+        return false;
+    }
+    // For interpreters residing inside `project_root`, allow selective pycache bootstrap ONLY for
+    // real in-repo virtualenvs (layout `<venv>/{bin,Scripts}/python*` with `<venv>/pyvenv.cfg`),
+    // rejecting degenerate root interpreters and arbitrary in-repo wrapper scripts.
+    let in_repo = |exe: &Path| exe.starts_with(&canon_proj) || exe.starts_with(&raw_proj);
+    let is_real_venv_exe = |exe: &Path| {
+        exe.parent()
+            .and_then(Path::parent)
+            .is_some_and(|venv_root| {
+                venv_root != canon_proj.as_path()
+                    && venv_root != raw_proj.as_path()
+                    && venv_root.join("pyvenv.cfg").is_file()
+            })
+    };
+    if in_repo(&resolved_raw) {
+        return is_real_venv_exe(&resolved_raw);
+    }
+    if in_repo(&resolved_canon) {
+        return is_real_venv_exe(&resolved_canon);
+    }
+    true
 }
 
 /// Normalize a Python interpreter path for cache/runtime keys by canonicalizing its parent
@@ -3300,6 +3322,8 @@ mod tests {
             proj.join(".venv").join("bin")
         };
         fs::create_dir_all(&venv_bin).expect("create venv bin");
+        fs::write(proj.join(".venv").join("pyvenv.cfg"), b"home = /usr/bin\n")
+            .expect("write pyvenv.cfg");
         let venv_py = if cfg!(windows) {
             venv_bin.join("python.exe")
         } else {
@@ -3312,10 +3336,14 @@ mod tests {
             proj.join("python")
         };
         fs::write(&root_py, b"stub").expect("write root py");
+        let tools_dir = proj.join("tools");
+        fs::create_dir_all(&tools_dir).expect("create tools dir");
+        let batch_wrapper = tools_dir.join("fake_python.cmd");
+        fs::write(&batch_wrapper, b"@echo off\r\n").expect("write cmd wrapper");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for p in [&venv_py, &root_py] {
+            for p in [&venv_py, &root_py, &batch_wrapper] {
                 let mut perms = fs::metadata(p).unwrap().permissions();
                 perms.set_mode(0o755);
                 fs::set_permissions(p, perms).unwrap();
@@ -3329,6 +3357,10 @@ mod tests {
         assert!(
             !should_use_selective_pycache_bootstrap(&root_py.to_string_lossy(), &proj),
             "degenerate interpreter directly at project_root must stay disabled"
+        );
+        assert!(
+            !should_use_selective_pycache_bootstrap(&batch_wrapper.to_string_lossy(), &proj),
+            "in-repo batch/wrapper script without pyvenv.cfg must stay disabled"
         );
     }
 
