@@ -3037,3 +3037,263 @@ async fn pr92_fixture_decorator_aliases_partials_and_structural_scope_kwargs() {
         assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
     }
 }
+
+#[tokio::test]
+async fn pr92_getfixturevalue_usefixtures_indirect_chains_and_module_hooks() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests/chain/sub")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\"tests\"]\n",
+    )
+    .unwrap();
+
+    // Shared helper module providing:
+    // - `shared`: module-scoped fixture asserting all 32 tests ran on teardown
+    // - `auto_mod`: module-scoped autouse fixture asserting all 32 tests ran
+    // - `func_fix`: benign function-scoped fixture
+    // - `setup_module` / `teardown_module`: imported module lifecycle hooks
+    fs::write(
+        root.join("tests/shared_fx.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def shared():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+            "@pytest.fixture(scope='module', autouse=True)\n",
+            "def auto_mod():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n\n",
+            "@pytest.fixture\n",
+            "def func_fix():\n",
+            "    return 7\n\n",
+            "HOOK_STATE = {'calls': 0}\n\n",
+            "def setup_module(module):\n",
+            "    HOOK_STATE['calls'] = 0\n\n",
+            "def teardown_module(module):\n",
+            "    assert HOOK_STATE['calls'] == 32, f\"expected 32 calls, got {HOOK_STATE['calls']}\"\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Exact Codex repro: `from shared_fx import shared` + `request.getfixturevalue("shared")`.
+    let mut gv_literal = String::from("from shared_fx import shared\n\n");
+    for i in 0..32 {
+        gv_literal.push_str(&format!(
+            "def test_gv_{i:02}(request):\n    s = request.getfixturevalue(('shared'))\n    s['calls'] += 1\n"
+        ));
+    }
+    fs::write(
+        root.join("tests/test_getfixturevalue_imported.py"),
+        gv_literal,
+    )
+    .unwrap();
+
+    // 2. Dynamic `request.getfixturevalue(name)` must fail closed conservatively.
+    let mut gv_dynamic = String::from(concat!(
+        "from shared_fx import shared\n\n",
+        "FIX_NAME = 'shared'\n\n",
+    ));
+    for i in 0..32 {
+        gv_dynamic.push_str(&format!(
+            "def test_gvdyn_{i:02}(request):\n    s = request.getfixturevalue(FIX_NAME)\n    s['calls'] += 1\n"
+        ));
+    }
+    fs::write(
+        root.join("tests/test_getfixturevalue_dynamic.py"),
+        gv_dynamic,
+    )
+    .unwrap();
+
+    // 3. `pytestmark = pytest.mark.usefixtures("shared")` (multiline/parenthesized) + dynamic `usefixtures(*NAMES)`.
+    let mut pm_use = String::from(concat!(
+        "import pytest\n",
+        "from shared_fx import shared\n\n",
+        "pytestmark = [\n",
+        "    pytest.mark.usefixtures(('shared')),\n",
+        "]\n\n",
+    ));
+    for i in 0..32 {
+        pm_use.push_str(&format!(
+            "def test_pm_{i:02}(request):\n    request.getfixturevalue('shared')['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_pytestmark_usefixtures.py"), pm_use).unwrap();
+
+    let mut dyn_use = String::from(concat!(
+        "import pytest\n",
+        "NAMES = ('func_fix',)\n",
+        "pytestmark = pytest.mark.usefixtures(*NAMES)\n\n",
+    ));
+    for i in 0..32 {
+        dyn_use.push_str(&format!("def test_du_{i:02}():\n    assert True\n"));
+    }
+    fs::write(root.join("tests/test_dynamic_usefixtures.py"), dyn_use).unwrap();
+
+    // 4. Indirect fixture chain across ancestor `conftest.py` -> child `conftest.py` using
+    //    both parameter injection AND `request.getfixturevalue("ancestor_mod")`.
+    fs::write(
+        root.join("tests/chain/conftest.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(scope='module')\n",
+            "def ancestor_mod():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/chain/sub/conftest.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture\n",
+            "def wrapper_param(ancestor_mod):\n",
+            "    return ancestor_mod\n\n",
+            "@pytest.fixture\n",
+            "def wrapper_gv(request):\n",
+            "    return request.getfixturevalue('ancestor_mod')\n",
+        ),
+    )
+    .unwrap();
+    let mut chain_param = String::new();
+    let mut chain_gv = String::new();
+    for i in 0..32 {
+        chain_param.push_str(&format!(
+            "def test_cp_{i:02}(wrapper_param):\n    wrapper_param['calls'] += 1\n"
+        ));
+        chain_gv.push_str(&format!(
+            "def test_cg_{i:02}(wrapper_gv):\n    wrapper_gv['calls'] += 1\n"
+        ));
+    }
+    fs::write(
+        root.join("tests/chain/sub/test_chain_param.py"),
+        chain_param,
+    )
+    .unwrap();
+    fs::write(root.join("tests/chain/sub/test_chain_gv.py"), chain_gv).unwrap();
+
+    // 5. Imported `autouse=True` module fixture, imported `setup_module`/`teardown_module`,
+    //    and test-file `pytest_plugins = ...` fail closed.
+    let mut auto_file = String::from("from shared_fx import auto_mod\n\n");
+    for i in 0..32 {
+        auto_file.push_str(&format!("def test_auto_{i:02}():\n    assert True\n"));
+    }
+    fs::write(root.join("tests/test_imported_autouse.py"), auto_file).unwrap();
+
+    let mut hook_file =
+        String::from("from shared_fx import HOOK_STATE, setup_module, teardown_module\n\n");
+    for i in 0..32 {
+        hook_file.push_str(&format!(
+            "def test_hook_{i:02}():\n    HOOK_STATE['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_imported_setup_module.py"), hook_file).unwrap();
+
+    let mut plug_file = String::from("pytest_plugins = ['some_local_or_dyn_plugin']\n\n");
+    for i in 0..32 {
+        plug_file.push_str(&format!("def test_plug_{i:02}():\n    assert True\n"));
+    }
+    fs::write(root.join("tests/test_file_pytest_plugins.py"), plug_file).unwrap();
+
+    // 6. Benign `request.getfixturevalue("func_fix")` importing a function-scoped fixture must
+    //    stay shardable!
+    let mut benign_gv = String::from("from shared_fx import func_fix\n\n");
+    for i in 0..32 {
+        benign_gv.push_str(&format!(
+            "def test_benign_gv_{i:02}(request):\n    assert request.getfixturevalue('func_fix') == 7\n"
+        ));
+    }
+    fs::write(root.join("tests/test_benign_getfixturevalue.py"), benign_gv).unwrap();
+
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    for rel in [
+        "tests/test_getfixturevalue_imported.py",
+        "tests/test_getfixturevalue_dynamic.py",
+        "tests/test_pytestmark_usefixtures.py",
+        "tests/test_dynamic_usefixtures.py",
+        "tests/chain/sub/test_chain_param.py",
+        "tests/chain/sub/test_chain_gv.py",
+        "tests/test_imported_autouse.py",
+        "tests/test_imported_setup_module.py",
+        "tests/test_file_pytest_plugins.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            f.has_module_fixture,
+            "{rel} must mark has_module_fixture=true"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+        let rec = recommend_worker_count(std::slice::from_ref(&f), &TimingHistory::default(), 16);
+        assert_eq!(rec, 1, "{rel} must recommend 1 worker on cold run");
+    }
+
+    assert!(
+        has_strict_module_hook(&find("tests/test_imported_setup_module.py").abs_path),
+        "imported setup_module/teardown_module must set has_strict_module_hook"
+    );
+
+    let f_benign = find("tests/test_benign_getfixturevalue.py");
+    assert!(
+        !f_benign.has_module_fixture && !has_stateful_class(&f_benign.abs_path),
+        "benign getfixturevalue('func_fix') must stay stateless"
+    );
+    let (_q, benign_units, _) = AffinityWorkQueue::build(
+        std::slice::from_ref(&f_benign),
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        benign_units >= 4,
+        "benign getfixturevalue('func_fix') must still cold-shard, got {benign_units}"
+    );
+
+    // End-to-end 32-test 4-worker cold runs verifying zero cross-shard splits on all stateful cases
+    // and passing execution on the benign sharded case.
+    for target in [
+        "tests/test_getfixturevalue_imported.py",
+        "tests/test_getfixturevalue_dynamic.py",
+        "tests/test_pytestmark_usefixtures.py",
+        "tests/chain/sub/test_chain_param.py",
+        "tests/chain/sub/test_chain_gv.py",
+        "tests/test_imported_autouse.py",
+        "tests/test_imported_setup_module.py",
+        "tests/test_benign_getfixturevalue.py",
+    ] {
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("getfixturevalue / indirect chain cold run");
+        assert_eq!(r_cold.exit_code, 0, "{target} cold run failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
+    }
+}
