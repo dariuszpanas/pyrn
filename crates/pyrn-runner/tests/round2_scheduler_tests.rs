@@ -2685,3 +2685,151 @@ async fn pr92_multiline_and_parenthesized_literal_fixture_scopes_guard_cold_shar
         assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
     }
 }
+
+#[tokio::test]
+async fn pr92_unicode_identifiers_strings_and_comments_never_panic_in_discovery_scanners() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests/unicode_cf")).unwrap();
+
+    // 1. Exact Codex repro: non-ASCII identifier containing `fixture(` + Unicode docstring/comment
+    //    and string literal containing `fixture(scope=...)` must NOT panic in UTF-8 scanning
+    //    and must stay stateless.
+    let mut cafe_body = String::from(concat!(
+        "\"\"\"café docstring mentioning pytest.fixture(scope=SCOPE) safely.\"\"\"\n",
+        "# café comment mentioning pytest.fixture(scope=SCOPE)\n\n",
+        "def test_café_fixture():\n",
+        "    assert 'café pytest.fixture(scope=SCOPE)'.startswith('café')\n\n",
+    ));
+    for i in 0..32 {
+        cafe_body.push_str(&format!(
+            "def test_café_{i:02}():\n    assert '{i} café' != ''\n"
+        ));
+    }
+    fs::write(root.join("tests/test_unicode_cafe.py"), cafe_body).unwrap();
+
+    // 2. Unicode module-scoped fixture name + Unicode `name=` in multiline decorator in `conftest.py`
+    //    and custom `pytest_collect_file` comparison with non-ASCII UTF-8 strings/identifiers.
+    fs::write(
+        root.join("tests/unicode_cf/conftest.py"),
+        concat!(
+            "import pytest\n\n",
+            "café_ext = '.spec'\n\n",
+            "def pytest_collect_file(file_path, parent):\n",
+            "    if file_path.name == 'café.spec' or café_ext in file_path.name:\n",
+            "        return None\n\n",
+            "@pytest.fixture(\n",
+            "    name='café_lease',\n",
+            "    scope=  # café comment\n",
+            "    'module',\n",
+            ")\n",
+            "def _café_impl():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n",
+        ),
+    )
+    .unwrap();
+
+    let mut unicode_cf_user = String::new();
+    for i in 0..32 {
+        unicode_cf_user.push_str(&format!(
+            "def test_ucf_{i:02}(café_lease):\n    café_lease['calls'] += 1\n"
+        ));
+    }
+    fs::write(
+        root.join("tests/unicode_cf/test_unicode_cf_user.py"),
+        unicode_cf_user,
+    )
+    .unwrap();
+
+    // 3. Inline dynamic Unicode scope identifier (`scope=café_scope`).
+    let mut unicode_dyn = String::from(concat!(
+        "import pytest\n\n",
+        "café_scope = 'module'\n\n",
+        "@pytest.fixture(name='café_名前', scope=café_scope)\n",
+        "def _dyn_impl():\n",
+        "    state = {'calls': 0}\n",
+        "    yield state\n",
+        "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+    ));
+    for i in 0..32 {
+        unicode_dyn.push_str(&format!(
+            "def test_udyn_{i:02}(café_名前):\n    café_名前['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_unicode_dyn_scope.py"), unicode_dyn).unwrap();
+
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    let f_cafe = find("tests/test_unicode_cafe.py");
+    assert!(
+        !f_cafe.has_module_fixture && !has_stateful_class(&f_cafe.abs_path),
+        "Unicode docstring/comment/identifier `test_café_fixture` must stay stateless"
+    );
+
+    for rel in [
+        "tests/unicode_cf/test_unicode_cf_user.py",
+        "tests/test_unicode_dyn_scope.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            f.has_module_fixture,
+            "{rel} must detect Unicode module/dynamic fixture scope"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+    }
+
+    // End-to-end cold runs covering `test_café_fixture` (plus Unicode `PYTEST_ADDOPTS`)
+    // and the Unicode module-scoped fixtures.
+    let mut env_overrides = std::collections::BTreeMap::new();
+    env_overrides.insert("PYTEST_ADDOPTS".to_owned(), "-k \"café\"".to_owned());
+    let run_cafe = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_unicode_cafe.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides,
+        ..RunConfig::default()
+    };
+    let r_cafe = execute_cold_run(&run_cafe)
+        .await
+        .expect("unicode cafe cold run");
+    assert_eq!(r_cafe.exit_code, 0, "unicode cafe cold failed: {r_cafe:?}");
+    assert_eq!(r_cafe.passed, 33, "expected 33 café tests passed");
+
+    for target in [
+        "tests/unicode_cf/test_unicode_cf_user.py",
+        "tests/test_unicode_dyn_scope.py",
+    ] {
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("unicode stateful fixture cold run");
+        assert_eq!(r_cold.exit_code, 0, "{target} cold run failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
+    }
+}
