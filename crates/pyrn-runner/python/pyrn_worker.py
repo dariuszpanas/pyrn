@@ -3273,6 +3273,7 @@ def _create_coverage_controller(
 
 _CONFLICTING_ADDOPTS_WITH_ARG = frozenset(
     {
+        "--basetemp",
         "-n",
         "--numprocesses",
         "--maxprocesses",
@@ -3281,12 +3282,14 @@ _CONFLICTING_ADDOPTS_WITH_ARG = frozenset(
         "--testrunuid",
         "--dist",
         "--tx",
+        "--px",
         "--rsyncdir",
         "--rsyncignore",
         "--cov-report",
         "--cov-config",
         "--cov-fail-under",
         "--cov-context",
+        "--cov-precision",
         "--lfnf",
         "--last-failed-no-failures",
         "--junitxml",
@@ -3298,10 +3301,13 @@ _CONFLICTING_ADDOPTS_WITH_ARG = frozenset(
 _CONFLICTING_ADDOPTS_OPTIONAL_ARG = frozenset({"--cov", "--cache-show"})
 _CONFLICTING_ADDOPTS_BOOL = frozenset(
     {
+        "-f",
         "--looponfail",
+        "-d",
         "--boxed",
         "--forked",
         "--loadscope-reorder",
+        "--no-loadscope-reorder",
         "--worksteal",
         "--cov-reset",
         "--no-cov-on-fail",
@@ -3320,8 +3326,36 @@ _CONFLICTING_ADDOPTS_BOOL = frozenset(
 _DISABLED_WORKER_PLUGINS = frozenset(
     {"xdist", "xdist.looponfail", "cov", "pytest_cov", "cacheprovider"}
 )
+_KNOWN_BOOL_SHORT_FLAGS = frozenset({"v", "q", "x", "s", "l"})
+_KEPT_VALUE_FLAGS = frozenset(
+    {
+        "-c",
+        "--config-file",
+        "-k",
+        "-m",
+        "-o",
+        "--override-ini",
+        "-p",
+        "-r",
+        "-W",
+        "--pythonwarnings",
+        "--tb",
+        "--capture",
+        "--maxfail",
+        "--deselect",
+        "--ignore",
+        "--ignore-glob",
+        "--rootdir",
+        "--confcutdir",
+        "--durations",
+        "--durations-min",
+    }
+)
 _ADDOPTS_CONFLICT_HINTS = (
+    "--basetemp",
     "-n",
+    "-f",
+    "-d",
     "--numprocesses",
     "--maxprocesses",
     "--max-worker-restart",
@@ -3329,6 +3363,7 @@ _ADDOPTS_CONFLICT_HINTS = (
     "--testrunuid",
     "--dist",
     "--tx",
+    "--px",
     "--rsync",
     "--cov",
     "--no-cov",
@@ -3339,6 +3374,7 @@ _ADDOPTS_CONFLICT_HINTS = (
     "--boxed",
     "--forked",
     "--loadscope",
+    "--no-loadscope",
     "--worksteal",
     "--lf",
     "--ff",
@@ -3359,13 +3395,53 @@ _PYTEST_CONFIG_FILENAMES = (
 )
 
 
+def _strip_short_flag_cluster(
+    tok: str, next_tok: str | None
+) -> tuple[str | None, bool, bool] | None:
+    if not tok.startswith("-") or tok.startswith("--") or len(tok) < 2:
+        return None
+    body = tok[1:]
+    kept_prefix: list[str] = []
+    modified = False
+    for idx, ch in enumerate(body):
+        rest = body[idx + 1 :]
+        if ch in _KNOWN_BOOL_SHORT_FLAGS:
+            kept_prefix.append(ch)
+        elif ch in ("f", "d"):
+            modified = True
+        elif ch == "n":
+            consume_next = (not rest) and (next_tok is not None)
+            rebuilt = ("-" + "".join(kept_prefix)) if kept_prefix else None
+            return (rebuilt, consume_next, False)
+        elif ch == "p":
+            if rest:
+                if rest in _DISABLED_WORKER_PLUGINS:
+                    rebuilt = ("-" + "".join(kept_prefix)) if kept_prefix else None
+                    return (rebuilt, False, False)
+                return ("-" + "".join(kept_prefix) + "p" + rest, False, False) if modified else None
+            if next_tok is not None and next_tok in _DISABLED_WORKER_PLUGINS:
+                rebuilt = ("-" + "".join(kept_prefix)) if kept_prefix else None
+                return (rebuilt, True, False)
+            return ("-" + "".join(kept_prefix) + "p", False, True) if modified else None
+        else:
+            trailing_value = (not rest) and (ch in ("c", "k", "m", "o", "r", "W"))
+            return ("-" + "".join(kept_prefix) + body[idx:], False, trailing_value) if modified else None
+    if modified:
+        rebuilt = ("-" + "".join(kept_prefix)) if kept_prefix else None
+        return (rebuilt, False, False)
+    return None
+
+
 def _strip_conflicting_addopts(tokens: list[str]) -> list[str]:
-    """Strip only addopts flags that conflict with pyrn's worker plugins or shared output files."""
+    """Strip only addopts flags that conflict with pyrn's worker plugins, sandbox basetemp, or shared output files."""
     kept: list[str] = []
     i = 0
     n = len(tokens)
     while i < n:
         tok = tokens[i]
+        if tok == "--":
+            kept.extend(tokens[i:])
+            break
         flag = tok.split("=", 1)[0]
         has_eq = "=" in tok
 
@@ -3375,7 +3451,7 @@ def _strip_conflicting_addopts(tokens: list[str]) -> list[str]:
         if flag in _CONFLICTING_ADDOPTS_WITH_ARG:
             if has_eq:
                 i += 1
-            elif i + 1 < n and not tokens[i + 1].startswith("-"):
+            elif i + 1 < n:
                 i += 2
             else:
                 i += 1
@@ -3388,19 +3464,24 @@ def _strip_conflicting_addopts(tokens: list[str]) -> list[str]:
             else:
                 i += 1
             continue
-        if tok.startswith("-n") and len(tok) > 2 and not tok.startswith("--"):
-            i += 1
+        short_res = _strip_short_flag_cluster(tok, tokens[i + 1] if i + 1 < n else None)
+        if short_res is not None:
+            rebuilt, consume_next, trailing_value = short_res
+            if rebuilt is not None:
+                kept.append(rebuilt)
+                if trailing_value and i + 1 < n:
+                    kept.append(tokens[i + 1])
+                    i += 2
+                    continue
+            i += 2 if consume_next else 1
             continue
-        if tok == "-p" and i + 1 < n and tokens[i + 1] in _DISABLED_WORKER_PLUGINS:
-            i += 2
-            continue
-        if (
-            tok.startswith("-p")
-            and len(tok) > 2
-            and not tok.startswith("--")
-            and tok[2:] in _DISABLED_WORKER_PLUGINS
-        ):
-            i += 1
+        if not has_eq and tok in _KEPT_VALUE_FLAGS:
+            kept.append(tok)
+            if i + 1 < n:
+                kept.append(tokens[i + 1])
+                i += 2
+            else:
+                i += 1
             continue
         kept.append(tok)
         i += 1

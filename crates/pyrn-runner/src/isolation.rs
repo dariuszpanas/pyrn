@@ -134,6 +134,7 @@ pub fn sanitize_pytest_addopts(raw: &str) -> String {
         "--numprocesses",
         "--dist",
         "--tx",
+        "--px",
         "--maxprocesses",
         "--max-worker-restart",
         "--maxschedchunk",
@@ -144,12 +145,15 @@ pub fn sanitize_pytest_addopts(raw: &str) -> String {
         "--cov-config",
         "--cov-fail-under",
         "--cov-context",
+        "--cov-precision",
     ];
     const BOOL_FLAGS: &[&str] = &[
         "--loadscope-reorder",
+        "--no-loadscope-reorder",
         "--worksteal",
         "--looponfail",
         "-f",
+        "-d",
         "--boxed",
         "--forked",
         "--cov-branch",
@@ -168,6 +172,26 @@ pub fn sanitize_pytest_addopts(raw: &str) -> String {
             kept.extend(tokens[i..].iter().cloned());
             break;
         }
+        if matches!(
+            tok.as_str(),
+            "-c" | "--config-file"
+                | "-k"
+                | "-m"
+                | "-o"
+                | "--override-ini"
+                | "-r"
+                | "-W"
+                | "--pythonwarnings"
+        ) {
+            kept.push(tok.clone());
+            if i + 1 < tokens.len() {
+                kept.push(tokens[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if BOOL_FLAGS.contains(&tok.as_str()) {
             i += 1;
             continue;
@@ -185,8 +209,23 @@ pub fn sanitize_pytest_addopts(raw: &str) -> String {
             }
             continue;
         }
-        if tok.starts_with("-n") && tok.len() > 2 && !tok.starts_with("--") {
-            i += 1;
+        if let Some((rebuilt, consume_next, trailing_value)) =
+            crate::discovery::strip_conflicting_short_cluster(
+                tok,
+                tokens.get(i + 1).map(String::as_str),
+                false,
+                &[],
+            )
+        {
+            if let Some(out_tok) = rebuilt {
+                kept.push(out_tok);
+                if trailing_value && i + 1 < tokens.len() {
+                    kept.push(tokens[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += if consume_next { 2 } else { 1 };
             continue;
         }
         if let Some((flag, _)) = tok.split_once('=')

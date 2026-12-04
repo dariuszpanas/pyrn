@@ -4509,3 +4509,187 @@ async fn pr92_configured_in_repo_report_outputs_do_not_change_core_epoch_or_resp
         let _ = server.await;
     }
 }
+
+#[tokio::test]
+async fn pr93_pytest_addopts_basetemp_and_looponfail_preserve_worker_sandboxes_and_boot_cleanly() {
+    let py = test_python();
+
+    // 1. Multi-worker `--basetemp` isolation under `PYTEST_ADDOPTS` (`--basetemp=<dir>` and
+    //    `--basetemp <dir>`) plus `pytest.ini addopts`: every worker MUST stay inside its own
+    //    per-worker sandbox `tmp_path` and never wipe `<shared_dir>/canary.txt` or sibling files.
+    {
+        let dir = tempfile::tempdir().expect("basetemp repo tempdir");
+        let root = dir.path();
+        let cache = tempfile::tempdir().expect("basetemp cache tempdir");
+        let shared = tempfile::tempdir().expect("shared basetemp tempdir");
+        let log_dir = tempfile::tempdir().expect("basetemp log tempdir");
+        let canary = shared.path().join("canary.txt");
+        fs::write(&canary, "must-not-be-deleted").unwrap();
+
+        let shared_str = shared.path().to_string_lossy().replace('\\', "/");
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        for idx in 0..8 {
+            let rec_path = log_dir.path().join(format!("rec_{idx:02}.txt"));
+            let rec_path_py = rec_path.to_string_lossy().replace('\\', "/");
+            fs::write(
+                root.join(format!("tests/test_tmp_{idx:02}.py")),
+                format!(
+                    concat!(
+                        "import os, pathlib, time\n",
+                        "SHARED = os.path.normcase(os.path.realpath({shared:?}))\n",
+                        "REC = pathlib.Path({rec:?})\n",
+                        "def test_tmp_isolated_{idx:02}(tmp_path, pytestconfig):\n",
+                        "    f = tmp_path / 'worker_{idx:02}.txt'\n",
+                        "    f.write_text('alive-{idx:02}', encoding='utf-8')\n",
+                        "    time.sleep(0.04)\n",
+                        "    assert f.read_text(encoding='utf-8') == 'alive-{idx:02}'\n",
+                        "    real_tp = os.path.normcase(os.path.realpath(str(tmp_path)))\n",
+                        "    assert not real_tp.startswith(SHARED), f'leaked into shared basetemp: {{real_tp}}'\n",
+                        "    bt = str(pytestconfig.option.basetemp or '')\n",
+                        "    REC.write_text(f'{{os.getpid()}}|{{bt}}\\n', encoding='utf-8')\n",
+                    ),
+                    shared = shared_str,
+                    rec = rec_path_py,
+                    idx = idx,
+                ),
+            )
+            .unwrap();
+        }
+
+        for addopts in [
+            format!("--basetemp=\"{shared_str}\" -k test_tmp_isolated"),
+            format!("--basetemp \"{shared_str}\" -k test_tmp_isolated"),
+        ] {
+            for idx in 0..8 {
+                let _ = fs::remove_file(log_dir.path().join(format!("rec_{idx:02}.txt")));
+            }
+            let mut env = std::collections::BTreeMap::new();
+            env.insert("PYTEST_ADDOPTS".to_owned(), addopts.clone());
+            let rep = execute_cold_run(&RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py.clone(),
+                workers: Some(4),
+                cache_dir: Some(cache.path().to_path_buf()),
+                env_overrides: env,
+                test_timeout_secs: 30,
+                ..RunConfig::default()
+            })
+            .await
+            .expect("4-worker basetemp isolation run");
+            assert_eq!(
+                rep.exit_code, 0,
+                "PYTEST_ADDOPTS={addopts:?} failed: {rep:?}"
+            );
+            assert_eq!(rep.passed, 8, "PYTEST_ADDOPTS={addopts:?}");
+            assert!(
+                canary.is_file(),
+                "worker wiped shared basetemp canary under PYTEST_ADDOPTS={addopts:?}"
+            );
+            let mut recorded = Vec::new();
+            for idx in 0..8 {
+                let text = fs::read_to_string(log_dir.path().join(format!("rec_{idx:02}.txt")))
+                    .expect("read per-test basetemp record");
+                recorded.push(text.trim().to_owned());
+            }
+            assert_eq!(recorded.len(), 8);
+            let mut by_pid = std::collections::BTreeMap::<String, String>::new();
+            let mut unique_basetemps = BTreeSet::new();
+            for line in recorded {
+                let (pid, bt) = line.split_once('|').expect("pid|basetemp");
+                assert!(!bt.is_empty(), "worker must keep sandbox --basetemp");
+                unique_basetemps.insert(bt.to_owned());
+                if let Some(prev) = by_pid.insert(pid.to_owned(), bt.to_owned()) {
+                    assert_eq!(prev, bt);
+                }
+            }
+            assert_eq!(
+                unique_basetemps.len(),
+                by_pid.len(),
+                "distinct workers must never share a basetemp directory"
+            );
+        }
+    }
+
+    // 2. `-f` / `-vf` / `-d` / `--looponfail` / `-n4` / `--px` / `--no-loadscope-reorder` /
+    //    `--cov-precision` in `PYTEST_ADDOPTS` and `pytest.ini addopts` must strip cleanly without
+    //    `unrecognized arguments: -f` while still honoring `-k foo` and `-rfs`.
+    {
+        let dir = tempfile::tempdir().expect("looponfail repo tempdir");
+        let root = dir.path();
+        let cache = tempfile::tempdir().expect("looponfail cache tempdir");
+        let shared = tempfile::tempdir().expect("ini basetemp tempdir");
+        let canary = shared.path().join("canary.txt");
+        fs::write(&canary, "intact").unwrap();
+        let shared_str = shared.path().to_string_lossy().replace('\\', "/");
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/test_sel.py"),
+            concat!(
+                "def test_foo_one():\n",
+                "    assert True\n\n",
+                "def test_foo_two():\n",
+                "    assert True\n\n",
+                "def test_bar_excluded():\n",
+                "    assert False, 'must be deselected by -k foo'\n",
+            ),
+        )
+        .unwrap();
+
+        for addopts in [
+            "-f -k foo",
+            "-vf -d -n4 --no-loadscope-reorder --px id=1 --cov-precision=2 -rfs -k foo",
+        ] {
+            let mut env = std::collections::BTreeMap::new();
+            env.insert("PYTEST_ADDOPTS".to_owned(), addopts.to_owned());
+            let rep = execute_cold_run(&RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py.clone(),
+                workers: Some(2),
+                cache_dir: Some(cache.path().to_path_buf()),
+                env_overrides: env,
+                test_timeout_secs: 30,
+                ..RunConfig::default()
+            })
+            .await
+            .expect("looponfail addopts cold run");
+            assert_eq!(
+                rep.exit_code, 0,
+                "PYTEST_ADDOPTS={addopts:?} failed: {rep:?}"
+            );
+            assert_eq!(rep.passed, 2, "PYTEST_ADDOPTS={addopts:?}");
+            assert_eq!(rep.failed, 0, "PYTEST_ADDOPTS={addopts:?}");
+        }
+
+        // Also verify `pytest.ini addopts` containing `-f -d --basetemp=<shared> -k foo`.
+        fs::write(
+            root.join("pytest.ini"),
+            format!("[pytest]\naddopts = -f -d --basetemp=\"{shared_str}\" -k foo\n"),
+        )
+        .unwrap();
+        let mut clean_env = std::collections::BTreeMap::new();
+        clean_env.insert("PYTEST_ADDOPTS".to_owned(), String::new());
+        let rep_ini = execute_cold_run(&RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            workers: Some(2),
+            cache_dir: Some(cache.path().to_path_buf()),
+            env_overrides: clean_env,
+            test_timeout_secs: 30,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("pytest.ini addopts -f/--basetemp cold run");
+        assert_eq!(
+            rep_ini.exit_code, 0,
+            "pytest.ini addopts -f/--basetemp failed: {rep_ini:?}"
+        );
+        assert_eq!(rep_ini.passed, 2);
+        assert_eq!(rep_ini.failed, 0);
+        assert!(
+            canary.is_file(),
+            "pytest.ini addopts --basetemp must not touch shared canary dir"
+        );
+    }
+}
