@@ -281,6 +281,14 @@ struct RunArgs {
     #[arg(long = "ignore-glob")]
     ignore_glob: Vec<String>,
 
+    /// Exclude changed or deleted paths/globs from TIA impact triggering (repeatable).
+    #[arg(long = "tia-exclude")]
+    tia_exclude: Vec<String>,
+
+    /// Exempt a module path, dotted module name, or glob from speculative `dynamic_import_suspect` fan-out (repeatable).
+    #[arg(long = "exempt-dynamic-import")]
+    exempt_dynamic_import: Vec<String>,
+
     /// Collect matching tests inside pytest workers without executing any test bodies.
     #[arg(long = "collect-only", alias = "co")]
     collect_only: bool,
@@ -414,6 +422,14 @@ struct PlanArgs {
     /// Exclude test paths matching a glob pattern from planning (repeatable).
     #[arg(long = "ignore-glob")]
     ignore_glob: Vec<String>,
+
+    /// Exclude changed or deleted paths/globs from TIA impact triggering (repeatable).
+    #[arg(long = "tia-exclude")]
+    tia_exclude: Vec<String>,
+
+    /// Exempt a module path, dotted module name, or glob from speculative `dynamic_import_suspect` fan-out (repeatable).
+    #[arg(long = "exempt-dynamic-import")]
+    exempt_dynamic_import: Vec<String>,
 
     /// Emit structured JSON plan to stdout.
     #[arg(long)]
@@ -1051,6 +1067,8 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         trace_in: args.trace_in,
         trace_out: args.trace_out,
         commit_sha: args.commit_sha,
+        tia_exclude: args.tia_exclude,
+        exempt_dynamic_imports: args.exempt_dynamic_import,
     };
 
     let empty_exit_code = args
@@ -1240,6 +1258,11 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         extra_ignore: normalize_ignore_entries(&project_root, &args.ignore),
         extra_ignore_globs: args.ignore_glob,
         trusted_is_django_project,
+        extra_tia_exclude: normalize_ignore_entries(&project_root, &args.tia_exclude),
+        extra_exempt_dynamic_imports: normalize_ignore_entries(
+            &project_root,
+            &args.exempt_dynamic_import,
+        ),
         ..PlanOptions::default()
     };
     if let Ok(dsm) = std::env::var("DJANGO_SETTINGS_MODULE")
@@ -1622,6 +1645,8 @@ conftest_policy = \"smart_fixture_scoped\"\n\
 unknown_path_policy = \"full\"\n\
 env_allowlist_prefixes = [\"DJANGO_\"]\n\
 extra_full_triggers = []\n\
+tia_exclude = []\n\
+exempt_dynamic_imports = []\n\
 tainted_markers = []\n\
 tainted_fixtures = [\"live_server\"]\n\
 \n\
@@ -2189,6 +2214,8 @@ mod tests {
                 trace_in: None,
                 ignore: Vec::new(),
                 ignore_glob: Vec::new(),
+                tia_exclude: Vec::new(),
+                exempt_dynamic_import: Vec::new(),
                 json: false,
                 metrics_kv: true,
                 metrics_prefix: "CUSTOM_METRIC".to_owned(),

@@ -50,6 +50,8 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `worker_mem_mb` | top-level, `[runner]` | `u64` MiB (positive; `0` ignored) | unset (effective default `300`) | Estimated resident memory per worker used by the container cgroup OOM guard (`floor(mem_mb * 0.75 / worker_mem_mb)`). Overridden by `PYRN_WORKER_MEM_MB`. |
 | `env_allowlist_prefixes` | top-level, `[tia]` | `list[str]` | `["DJANGO_"]` | Environment variable name prefixes always hashed into `pyrn.test-key.v2` cache keys whenever present in the environment. |
 | `extra_full_triggers` | top-level, `[tia]` | `list[str]` | `[]` | Additional repo-relative paths whose modification forces `ConfidenceTier::FullVerified` (appended to the built-in global trigger list). |
+| `tia_exclude` | top-level, `[tia]` | `list[str]` | `[]` | Repo-relative paths, directories, or glob patterns whose edits or deletions are skipped by TIA (recorded in `excluded_changed_files`, never triggering tests or fail-closed fallbacks). |
+| `exempt_dynamic_imports` | top-level, `[tia]` | `list[str]` | `[]` | Repo-relative module paths, dotted module names, or globs exempted from speculative `dynamic_import_suspect` / `deleted_dynamic_import_suspect` fan-out while preserving real static imports, dynamic traces, and asset edges. |
 | `conftest_policy` | top-level, `[tia]` | `"smart_fixture_scoped"` \| `"strict_all_imports"` | `"smart_fixture_scoped"` | Controls how `conftest.py` local fixture imports fan out under `strict` tier. `transitive` and `full` tiers always force `"strict_all_imports"`. |
 | `unknown_path_policy` | top-level, `[tia]` | `"full"` \| `"mapped_only"` | `"full"` | Fail-closed policy when a changed file matches neither a known Python module/asset edge nor a known non-impacting file (`.md`, `.txt`, etc.). `"full"` upgrades the run to `FullVerified`; `"mapped_only"` runs only tests with explicit static or dynamic edges. |
 | `symbol_level_tia` | top-level, `[tia]` | `bool` | `true` | Enables `def`/`class`/constant symbol-level AST diffing, reverse BFS edge pruning, and symbol-scoped closure hashing under `strict` tier. Always disabled under `transitive` and `full` tiers. |
@@ -70,6 +72,8 @@ conftest_policy = "smart_fixture_scoped"
 unknown_path_policy = "full"
 env_allowlist_prefixes = ["DJANGO_", "RAY_", "APP_FEATURE_"]
 extra_full_triggers = ["config/runtime_defaults.yaml"]
+tia_exclude = ["charts/**", "scripts/release_notes.py"]
+exempt_dynamic_imports = ["src/myapp/plugins.py"]
 tainted_markers = ["live_cluster", "postgresql"]
 tainted_fixtures = ["live_server", "external_cluster"]
 

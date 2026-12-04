@@ -119,6 +119,12 @@ pub struct UnifiedRunOptions {
     pub trace_out: Option<PathBuf>,
     /// Optional commit SHA metadata recorded when seeding CAS cache entries.
     pub commit_sha: Option<String>,
+    /// Extra repository-relative paths or globs excluded from TIA impact triggering
+    /// (merged with `.pyrn.toml` `tia_exclude`).
+    pub tia_exclude: Vec<String>,
+    /// Extra module paths, dotted module names, or globs exempted from speculative
+    /// `dynamic_import_suspect` fan-out (merged with `.pyrn.toml` `exempt_dynamic_imports`).
+    pub exempt_dynamic_imports: Vec<String>,
 }
 
 /// Complete outcome of [`execute_unified_run`], ready for CLI output, receipts, and KV metrics.
@@ -416,6 +422,9 @@ pub async fn execute_unified_run_with_env(
     let mut pyrn_cfg = PyrnConfig::load_from_dir(&project_root);
     let norm_ignores = normalize_ignore_entries(&project_root, &run_cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &run_cfg.ignore_globs);
+    let norm_tia_exclude = normalize_ignore_entries(&project_root, &opts.tia_exclude);
+    let norm_exempt_dyn = normalize_ignore_entries(&project_root, &opts.exempt_dynamic_imports);
+    pyrn_cfg.extend_tia_exclusions(&norm_tia_exclude, &norm_exempt_dyn);
     let tree = InMemoryTree::load_from_fs(&project_root)
         .with_context(|| format!("load repo tree {}", project_root.display()))?;
 
@@ -604,7 +613,17 @@ pub async fn execute_unified_run_with_env(
             if imp.effective_tier == ConfidenceTier::FullVerified {
                 files.extend(zero_static);
             } else {
-                let reachable = reverse_reachable_from_changes(&graph, &changed_specs);
+                let excluded_set: BTreeSet<&str> = imp
+                    .excluded_changed_files
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let active_changed_specs: Vec<ChangedFileSpec> = changed_specs
+                    .iter()
+                    .filter(|s| !excluded_set.contains(normalize_rel_path(&s.path).as_str()))
+                    .cloned()
+                    .collect();
+                let reachable = reverse_reachable_from_changes(&graph, &active_changed_specs);
                 for rel in zero_static {
                     if reachable.contains(&rel) {
                         files.insert(rel);
