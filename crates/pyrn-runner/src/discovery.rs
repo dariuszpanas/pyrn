@@ -320,7 +320,15 @@ fn lookup_file_hints(path: &Path) -> FileHints {
         return FileHints::default();
     };
     let content = String::from_utf8_lossy(&bytes);
-    detect_file_hints(&content)
+    let mut hints = detect_file_hints(&content);
+    if !hints.has_stateful_class
+        && path.extension().and_then(|e| e.to_str()) == Some("py")
+        && let Some(parent) = path.parent()
+        && file_has_inherited_stateful_class(parent, path, &content, &[])
+    {
+        hints.has_stateful_class = true;
+    }
+    hints
 }
 
 /// Returns `true` if `path` defines imperative module hooks (`setUpModule`, `tearDownModule`,
@@ -4939,6 +4947,636 @@ fn resolve_test_file_direct_fixture_imports(
     (uses_mod, uses_pkg, uses_cls)
 }
 
+#[derive(Clone, Debug)]
+struct ParsedClassDef {
+    name: String,
+    bases: Vec<String>,
+    has_own_stateful_hook: bool,
+    has_usefixtures: bool,
+    has_test_method: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ParsedModuleClasses {
+    classes: HashMap<String, ParsedClassDef>,
+    from_imports: HashMap<String, (usize, String, String)>,
+    wildcard_imports: Vec<(usize, String)>,
+    module_imports: HashMap<String, String>,
+}
+
+fn is_stdlib_stateless_base(module: &str, attr: &str) -> bool {
+    matches!(
+        (module, attr),
+        ("unittest" | "unittest.case", "TestCase")
+            | (
+                "unittest" | "unittest.async_case",
+                "IsolatedAsyncioTestCase"
+            )
+            | ("typing" | "typing_extensions", "Generic")
+            | ("abc", "ABC")
+    )
+}
+
+fn is_non_test_builtin_base(base: &str) -> bool {
+    matches!(
+        base,
+        "Exception"
+            | "BaseException"
+            | "ValueError"
+            | "RuntimeError"
+            | "TypeError"
+            | "KeyError"
+            | "LookupError"
+            | "OSError"
+            | "IOError"
+            | "AssertionError"
+            | "AttributeError"
+            | "dict"
+            | "list"
+            | "tuple"
+            | "set"
+            | "int"
+            | "str"
+            | "bytes"
+            | "float"
+            | "NamedTuple"
+            | "Enum"
+            | "IntEnum"
+            | "StrEnum"
+            | "Flag"
+            | "IntFlag"
+            | "Protocol"
+            | "TypedDict"
+    )
+}
+
+fn parse_import_stmt_aliases(stmt: &str) -> Vec<(String, String)> {
+    let Some(rest) = stmt.strip_prefix("import ") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw_item in split_top_level_args(rest) {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(as_pos) = find_top_level_keyword(item, "as") {
+            let mod_name = item[..as_pos].trim();
+            let alias = item[as_pos + 2..].trim();
+            if !mod_name.is_empty() && !alias.is_empty() && alias.chars().all(is_py_ident_char) {
+                out.push((alias.to_owned(), mod_name.to_owned()));
+            }
+        } else if !item.is_empty() {
+            // `import a.b` binds both `a.b` lookup and top-level `a` prefix.
+            out.push((item.to_owned(), item.to_owned()));
+            if let Some(top) = item.split('.').next()
+                && top != item
+                && top.chars().all(is_py_ident_char)
+            {
+                out.push((top.to_owned(), top.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn parse_class_header(stmt: &str) -> Option<(String, Vec<String>)> {
+    let rest = stmt.strip_prefix("class ")?.trim_start();
+    let colon_pos = find_top_level_colon(rest)?;
+    let header = rest[..colon_pos].trim();
+    if let Some(open_pos) = header.find('(') {
+        let cls_name = header[..open_pos].trim();
+        if cls_name.is_empty() || !cls_name.chars().all(is_py_ident_char) {
+            return None;
+        }
+        let close_pos = header.rfind(')')?;
+        if close_pos < open_pos {
+            return None;
+        }
+        let bases_raw = header[open_pos + 1..close_pos].trim();
+        let mut bases = Vec::new();
+        for raw_arg in split_top_level_args(bases_raw) {
+            let arg = raw_arg.trim();
+            if arg.is_empty() {
+                continue;
+            }
+            // Skip keyword arguments like `metaclass=...`, except preserve unknown metaclasses
+            // by skipping only non-base kwargs if none; wait: `metaclass=...` could inject hooks,
+            // so treat `metaclass=...` as a base token that fails closed unless benign `ABCMeta`.
+            if let Some((k, v)) = arg.split_once('=') {
+                if k.trim() == "metaclass" {
+                    let meta = v.trim();
+                    if meta != "ABCMeta" && meta != "abc.ABCMeta" {
+                        bases.push(format!("__metaclass__:{meta}"));
+                    }
+                }
+                continue;
+            }
+            // Strip generic subscript `MyBase[T]` -> `MyBase`.
+            let clean = arg.split('[').next().unwrap_or(arg).trim();
+            if !clean.is_empty() {
+                bases.push(clean.to_owned());
+            }
+        }
+        Some((cls_name.to_owned(), bases))
+    } else {
+        if header.is_empty() || !header.chars().all(is_py_ident_char) {
+            return None;
+        }
+        Some((header.to_owned(), Vec::new()))
+    }
+}
+
+fn decorator_has_dynamic_fixture_scope(code: &str) -> bool {
+    if !code.contains("fixture(") {
+        return false;
+    }
+    let Some(open) = code.find('(') else {
+        return false;
+    };
+    let Some(close) = code.rfind(')') else {
+        return false;
+    };
+    if close <= open {
+        return false;
+    }
+    let args = &code[open + 1..close];
+    for (idx, raw_arg) in split_top_level_args(args).into_iter().enumerate() {
+        let arg = raw_arg.trim();
+        if let Some((k, v)) = arg.split_once('=') {
+            if k.trim() == "scope" && extract_quoted_string_value(v.trim()).is_none() {
+                return true;
+            }
+        } else if idx == 0 && !arg.is_empty() && extract_quoted_string_value(arg).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_module_classes(content: &str) -> ParsedModuleClasses {
+    let mut parsed = ParsedModuleClasses::default();
+    let logical_lines = split_python_logical_lines(content);
+    let mut class_stack: Vec<(usize, ParsedClassDef)> = Vec::new();
+    let mut pending_class_decorators: Vec<(usize, String)> = Vec::new();
+
+    let flush_finished = |cur_indent: usize,
+                          stack: &mut Vec<(usize, ParsedClassDef)>,
+                          classes: &mut HashMap<String, ParsedClassDef>| {
+        while stack.last().is_some_and(|(ci, _)| cur_indent <= *ci) {
+            if let Some((_, cls)) = stack.pop() {
+                classes
+                    .entry(cls.name.clone())
+                    .and_modify(|existing| {
+                        existing.has_own_stateful_hook |= cls.has_own_stateful_hook;
+                        existing.has_usefixtures |= cls.has_usefixtures;
+                        existing.has_test_method |= cls.has_test_method;
+                        for b in &cls.bases {
+                            if !existing.bases.contains(b) {
+                                existing.bases.push(b.clone());
+                            }
+                        }
+                    })
+                    .or_insert(cls);
+            }
+        }
+    };
+
+    for (indent, stmt) in logical_lines {
+        let code = stmt.trim();
+        if code.is_empty() {
+            continue;
+        }
+        flush_finished(indent, &mut class_stack, &mut parsed.classes);
+
+        if code.starts_with('@') {
+            if let Some((_, active_cls)) = class_stack.last_mut() {
+                if contains_class_fixture(code)
+                    || contains_module_or_package_fixture(code)
+                    || decorator_has_dynamic_fixture_scope(code)
+                {
+                    active_cls.has_own_stateful_hook = true;
+                }
+                if code.contains("usefixtures") {
+                    active_cls.has_usefixtures = true;
+                }
+            }
+            pending_class_decorators.retain(|(di, _)| *di == indent);
+            pending_class_decorators.push((indent, code.to_owned()));
+            continue;
+        }
+
+        if indent == 0 {
+            if let Some((dots, mod_name, items)) = parse_from_import_stmt(code) {
+                pending_class_decorators.clear();
+                match items {
+                    ParsedFromImportItems::Wildcard => {
+                        parsed.wildcard_imports.push((dots, mod_name));
+                    }
+                    ParsedFromImportItems::Named(pairs) => {
+                        for (orig, alias) in pairs {
+                            parsed
+                                .from_imports
+                                .insert(alias, (dots, mod_name.clone(), orig));
+                        }
+                    }
+                }
+                continue;
+            }
+            if code.starts_with("import ") {
+                pending_class_decorators.clear();
+                for (alias, mod_name) in parse_import_stmt_aliases(code) {
+                    parsed.module_imports.insert(alias, mod_name);
+                }
+                continue;
+            }
+        }
+
+        if code.starts_with("class ")
+            && let Some((cls_name, bases)) = parse_class_header(code)
+        {
+            let has_usefixtures = pending_class_decorators
+                .iter()
+                .any(|(di, dec)| *di == indent && dec.contains("usefixtures"));
+            pending_class_decorators.clear();
+            class_stack.push((
+                indent,
+                ParsedClassDef {
+                    name: cls_name,
+                    bases,
+                    has_own_stateful_hook: false,
+                    has_usefixtures,
+                    has_test_method: false,
+                },
+            ));
+            continue;
+        }
+
+        pending_class_decorators.clear();
+
+        if let Some((_, active_cls)) = class_stack.last_mut() {
+            if let Some(rest) = code
+                .strip_prefix("def ")
+                .or_else(|| code.strip_prefix("async def "))
+            {
+                let mname = rest
+                    .trim_start()
+                    .split(|c: char| !is_py_ident_char(c))
+                    .next()
+                    .unwrap_or("");
+                if matches!(
+                    mname,
+                    "setup_class" | "teardown_class" | "setUpClass" | "tearDownClass"
+                ) {
+                    active_cls.has_own_stateful_hook = true;
+                }
+                if mname.starts_with("test_") {
+                    active_cls.has_test_method = true;
+                }
+            } else if let Some((lhs, rhs)) = find_top_level_assign(code) {
+                if matches!(
+                    lhs,
+                    "setup_class" | "teardown_class" | "setUpClass" | "tearDownClass"
+                ) {
+                    active_cls.has_own_stateful_hook = true;
+                } else if lhs == "pytestmark" && rhs.contains("usefixtures") {
+                    active_cls.has_usefixtures = true;
+                }
+            }
+        }
+    }
+
+    flush_finished(0, &mut class_stack, &mut parsed.classes);
+    parsed
+}
+
+fn resolve_base_class_stateful_recursive(
+    root_canon: &Path,
+    current_file: &Path,
+    base_expr: &str,
+    source_roots: &[String],
+    module_cache: &mut HashMap<PathBuf, ParsedModuleClasses>,
+    active_classes: &mut HashSet<(PathBuf, String)>,
+    depth: usize,
+) -> bool {
+    if depth >= 12 {
+        return true;
+    }
+    let expr = base_expr.trim();
+    if expr.is_empty() || expr == "object" {
+        return false;
+    }
+    if expr.starts_with("__metaclass__:") {
+        return true;
+    }
+
+    let canon_file = clean_canonical_path(
+        fs::canonicalize(current_file).unwrap_or_else(|_| current_file.to_path_buf()),
+    );
+    let mod_info = module_cache
+        .entry(canon_file.clone())
+        .or_insert_with(|| {
+            read_text_lossy(current_file)
+                .map(|c| parse_module_classes(&c))
+                .unwrap_or_default()
+        })
+        .clone();
+
+    // Case 1: Dotted base expression, e.g. `unittest.TestCase` or `base_cases.StatefulBase` or `pkg.mod.Base`.
+    if let Some((prefix, cls_attr)) = expr.rsplit_once('.') {
+        if let Some(resolved_mod) = mod_info.module_imports.get(prefix) {
+            if is_stdlib_stateless_base(resolved_mod, cls_attr) {
+                return false;
+            }
+            if let Some(target) =
+                resolve_module_file_in_repo(root_canon, current_file, 0, resolved_mod, source_roots)
+            {
+                return resolve_named_class_in_file(
+                    root_canon,
+                    &target,
+                    cls_attr,
+                    source_roots,
+                    module_cache,
+                    active_classes,
+                    depth + 1,
+                );
+            }
+            return true;
+        }
+
+        // Check `from pkg import submod` followed by `submod.Base`.
+        if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(prefix) {
+            let full_mod = if from_mod.is_empty() {
+                orig_sym.clone()
+            } else {
+                format!("{from_mod}.{orig_sym}")
+            };
+            if *dots == 0 && is_stdlib_stateless_base(&full_mod, cls_attr) {
+                return false;
+            }
+            if let Some(target) = resolve_module_file_in_repo(
+                root_canon,
+                current_file,
+                *dots,
+                &full_mod,
+                source_roots,
+            ) {
+                return resolve_named_class_in_file(
+                    root_canon,
+                    &target,
+                    cls_attr,
+                    source_roots,
+                    module_cache,
+                    active_classes,
+                    depth + 1,
+                );
+            }
+            return true;
+        }
+
+        // Check `import a.b` with `a.b.Base` when `a` was imported.
+        if let Some(top) = prefix.split('.').next()
+            && let Some(mapped_top) = mod_info.module_imports.get(top)
+        {
+            let tail = &prefix[top.len()..];
+            let full_mod = format!("{mapped_top}{tail}");
+            if is_stdlib_stateless_base(&full_mod, cls_attr) {
+                return false;
+            }
+            if let Some(target) =
+                resolve_module_file_in_repo(root_canon, current_file, 0, &full_mod, source_roots)
+            {
+                return resolve_named_class_in_file(
+                    root_canon,
+                    &target,
+                    cls_attr,
+                    source_roots,
+                    module_cache,
+                    active_classes,
+                    depth + 1,
+                );
+            }
+        }
+
+        // Unresolvable dotted base -> fail closed.
+        return true;
+    }
+
+    // Case 2: Bare identifier base class (`StatefulBase`, `TestCase`, etc.).
+    // 2a. Same-file class definition.
+    if let Some(local_cls) = mod_info.classes.get(expr) {
+        return check_parsed_class_stateful(
+            root_canon,
+            &canon_file,
+            local_cls,
+            source_roots,
+            module_cache,
+            active_classes,
+            depth + 1,
+        );
+    }
+
+    // 2b. Explicit `from <mod> import <orig> [as <expr>]`.
+    if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(expr) {
+        if *dots == 0 && is_stdlib_stateless_base(from_mod, orig_sym) {
+            return false;
+        }
+        if let Some(target) =
+            resolve_module_file_in_repo(root_canon, current_file, *dots, from_mod, source_roots)
+        {
+            return resolve_named_class_in_file(
+                root_canon,
+                &target,
+                orig_sym,
+                source_roots,
+                module_cache,
+                active_classes,
+                depth + 1,
+            );
+        }
+        // Unresolvable external import -> fail closed.
+        return true;
+    }
+
+    // 2c. Wildcard `from <mod> import *`.
+    if !mod_info.wildcard_imports.is_empty() {
+        for (dots, from_mod) in &mod_info.wildcard_imports {
+            if *dots == 0 && is_stdlib_stateless_base(from_mod, expr) {
+                return false;
+            }
+            if let Some(target) =
+                resolve_module_file_in_repo(root_canon, current_file, *dots, from_mod, source_roots)
+            {
+                let canon_target = clean_canonical_path(
+                    fs::canonicalize(&target).unwrap_or_else(|_| target.clone()),
+                );
+                let target_info = module_cache
+                    .entry(canon_target.clone())
+                    .or_insert_with(|| {
+                        read_text_lossy(&target)
+                            .map(|c| parse_module_classes(&c))
+                            .unwrap_or_default()
+                    })
+                    .clone();
+                if target_info.classes.contains_key(expr)
+                    || target_info.from_imports.contains_key(expr)
+                {
+                    return resolve_named_class_in_file(
+                        root_canon,
+                        &target,
+                        expr,
+                        source_roots,
+                        module_cache,
+                        active_classes,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    }
+
+    // Unresolvable bare base class -> fail closed.
+    true
+}
+
+fn resolve_named_class_in_file(
+    root_canon: &Path,
+    target_file: &Path,
+    class_name: &str,
+    source_roots: &[String],
+    module_cache: &mut HashMap<PathBuf, ParsedModuleClasses>,
+    active_classes: &mut HashSet<(PathBuf, String)>,
+    depth: usize,
+) -> bool {
+    if depth >= 12 {
+        return true;
+    }
+    let canon_target = clean_canonical_path(
+        fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf()),
+    );
+    let target_info = module_cache
+        .entry(canon_target.clone())
+        .or_insert_with(|| {
+            read_text_lossy(target_file)
+                .map(|c| parse_module_classes(&c))
+                .unwrap_or_default()
+        })
+        .clone();
+
+    if let Some(cls) = target_info.classes.get(class_name) {
+        return check_parsed_class_stateful(
+            root_canon,
+            &canon_target,
+            cls,
+            source_roots,
+            module_cache,
+            active_classes,
+            depth,
+        );
+    }
+
+    // Follow re-exports (`from .other import BaseClass` inside `target_file`).
+    if target_info.from_imports.contains_key(class_name) || !target_info.wildcard_imports.is_empty()
+    {
+        return resolve_base_class_stateful_recursive(
+            root_canon,
+            &canon_target,
+            class_name,
+            source_roots,
+            module_cache,
+            active_classes,
+            depth + 1,
+        );
+    }
+
+    // Class definition not found statically in target module -> fail closed.
+    true
+}
+
+fn check_parsed_class_stateful(
+    root_canon: &Path,
+    file_canon: &Path,
+    cls: &ParsedClassDef,
+    source_roots: &[String],
+    module_cache: &mut HashMap<PathBuf, ParsedModuleClasses>,
+    active_classes: &mut HashSet<(PathBuf, String)>,
+    depth: usize,
+) -> bool {
+    if cls.has_own_stateful_hook || (depth > 0 && cls.has_usefixtures) {
+        return true;
+    }
+    let key = (file_canon.to_path_buf(), cls.name.clone());
+    if !active_classes.insert(key.clone()) {
+        // Cyclic inheritance fails closed.
+        return true;
+    }
+    let mut is_stateful = false;
+    for base in &cls.bases {
+        if resolve_base_class_stateful_recursive(
+            root_canon,
+            file_canon,
+            base,
+            source_roots,
+            module_cache,
+            active_classes,
+            depth + 1,
+        ) {
+            is_stateful = true;
+            break;
+        }
+    }
+    active_classes.remove(&key);
+    is_stateful
+}
+
+fn file_has_inherited_stateful_class(
+    root_canon: &Path,
+    abs_path: &Path,
+    content: &str,
+    source_roots: &[String],
+) -> bool {
+    if !content.contains("class ") {
+        return false;
+    }
+    let parsed = parse_module_classes(content);
+    let has_any_bases = parsed.classes.values().any(|c| !c.bases.is_empty());
+    if !has_any_bases {
+        return false;
+    }
+    let canon_file =
+        clean_canonical_path(fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf()));
+    let mut module_cache = HashMap::new();
+    module_cache.insert(canon_file.clone(), parsed.clone());
+    let mut active_classes = HashSet::new();
+
+    for cls in parsed.classes.values() {
+        if cls.bases.is_empty() {
+            continue;
+        }
+        // Ignore pure non-test helper classes like `class CustomErr(ValueError): pass` that do not
+        // follow pytest `Test*` naming and define no `test_*` methods, while inspecting every
+        // `Test*` class, every class with `test_*` methods, and every class inheriting a non-builtin base.
+        let is_potential_test_class = cls.name.starts_with("Test")
+            || cls.has_test_method
+            || cls.bases.iter().any(|b| !is_non_test_builtin_base(b));
+        if !is_potential_test_class {
+            continue;
+        }
+        if check_parsed_class_stateful(
+            root_canon,
+            &canon_file,
+            cls,
+            source_roots,
+            &mut module_cache,
+            &mut active_classes,
+            0,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_effective_conftest_module_scope<'a>(
     root_canon: &Path,
     file_dir: &Path,
@@ -5354,7 +5992,17 @@ pub(crate) fn discover_test_files_with_options_and_env(
         if uses_conftest_package || direct_pkg {
             file_hints.has_strict_module_hook = true;
         }
-        if uses_conftest_class || direct_cls {
+        if uses_conftest_class
+            || direct_cls
+            || (is_py
+                && !file_hints.has_stateful_class
+                && file_has_inherited_stateful_class(
+                    &root_canon,
+                    abs_path,
+                    &content,
+                    &cfg.source_roots,
+                ))
+        {
             file_hints.has_stateful_class = true;
         }
 
