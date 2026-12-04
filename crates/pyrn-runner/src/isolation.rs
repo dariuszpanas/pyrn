@@ -314,12 +314,14 @@ const PYCACHE_EXT_RACY_SECS: u32 = 2;
 const PYCACHE_LOCAL_RACY_SECS: u32 = 30;
 
 /// Bootstrap snippet that preserves pre-compiled stdlib and `site-packages` `.pyc` files on fresh
-/// CI runners while redirecting all repository bytecode (and any external module without a
-/// pre-existing `.pyc`) into `PYTHONPYCACHEPREFIX` so the repository stays 100% `__pycache__`-free.
+/// CI runners and in-repo `.venv` environments while redirecting all repository bytecode (and any
+/// missing, stale, or racily-written `.pyc`) into `PYTHONPYCACHEPREFIX` so the repository stays
+/// 100% `__pycache__`-free and zero writes ever touch in-repo `.venv/__pycache__`.
 pub(crate) const SELECTIVE_PYCACHE_BOOTSTRAP_PY: &str = r#"
 def _pyrn_boot():
     import importlib._bootstrap_external as _ibe, os, sys
     _orig = _ibe.cache_from_source
+    _magic = _ibe.MAGIC_NUMBER
     _prefix, _root_raw, _script = sys.argv[1], sys.argv[2], sys.argv[3]
     sys.argv = [_script, *sys.argv[4:]]
     _sdir = os.path.dirname(os.path.abspath(_script))
@@ -333,46 +335,96 @@ def _pyrn_boot():
         _s = _n if _n.endswith(os.sep) else _n + os.sep
         if (_n, _s) not in _roots:
             _roots.append((_n, _s))
-    _bases = []
+    _ext_bases = []
+    _in_repo_bases = []
     _src_excl = []
+    def _is_in_roots(_p):
+        for _rn, _rs in _roots:
+            if _p == _rn or _p.startswith(_rs):
+                return True
+        return False
     for _p in (sys.base_prefix, sys.prefix):
         if not _p:
             continue
         for _cand in (_p, os.path.realpath(_p)):
             _n = os.path.normcase(os.path.abspath(_cand))
             _s = _n if _n.endswith(os.sep) else _n + os.sep
-            if _s not in _bases:
-                _bases.append(_s)
+            if any(_n == _rn for _rn, _ in _roots):
+                continue
+            if _is_in_roots(_n):
+                if _s not in _in_repo_bases:
+                    _in_repo_bases.append(_s)
+            else:
+                if _s not in _ext_bases:
+                    _ext_bases.append(_s)
     if sys.prefix:
         for _cand in (sys.prefix, os.path.realpath(sys.prefix)):
             _sp = os.path.normcase(os.path.join(os.path.abspath(_cand), "src"))
             _ss = _sp if _sp.endswith(os.sep) else _sp + os.sep
             if _ss not in _src_excl:
                 _src_excl.append(_ss)
-    _bases_t = tuple(_bases)
+    _ext_bases_t = tuple(_ext_bases)
+    _in_repo_bases_t = tuple(_in_repo_bases)
     _roots_t = tuple(_roots)
     _src_t = tuple(_src_excl)
     os.environ["PYTHONPYCACHEPREFIX"] = _prefix
     sys.pycache_prefix = _prefix
+    def _classic_path(path, debug_override, optimization):
+        prev = sys.pycache_prefix
+        sys.pycache_prefix = None
+        try:
+            return _orig(path, debug_override, optimization=optimization)
+        finally:
+            sys.pycache_prefix = prev
+    def _in_repo_pyc_fresh_readonly(src_path, pyc_path):
+        try:
+            st_pyc = os.stat(pyc_path)
+            st_src = os.stat(src_path)
+            with open(pyc_path, "rb") as _pf:
+                hdr = _pf.read(16)
+        except OSError:
+            return False
+        if len(hdr) < 16 or hdr[:4] != _magic:
+            return False
+        bitfield = int.from_bytes(hdr[4:8], "little")
+        if (bitfield & 1) != 0:
+            if (bitfield & 2) == 0:
+                return False
+            try:
+                import importlib.util as _iu
+                with open(src_path, "rb") as _sf:
+                    return _iu.source_hash(_sf.read()) == hdr[8:16]
+            except OSError:
+                return False
+        src_mtime = int.from_bytes(hdr[8:12], "little")
+        src_size = int.from_bytes(hdr[12:16], "little")
+        if src_mtime != (int(st_src.st_mtime) & 0xFFFFFFFF):
+            return False
+        if src_size != (st_src.st_size & 0xFFFFFFFF):
+            return False
+        return (int(st_pyc.st_mtime) - int(st_src.st_mtime)) > 2
     def _cfs(path, debug_override=None, *, optimization=None):
         ap = os.path.normcase(os.path.abspath(path))
+        if _in_repo_bases_t and any(ap.startswith(_b) for _b in _in_repo_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
+            classic = _classic_path(path, debug_override, optimization)
+            if _in_repo_pyc_fresh_readonly(path, classic):
+                return classic
+            return _orig(path, debug_override, optimization=optimization)
         for _rn, _rs in _roots_t:
             if ap == _rn or ap.startswith(_rs):
                 return _orig(path, debug_override, optimization=optimization)
-        if any(ap.startswith(_b) for _b in _bases_t) and not any(ap.startswith(_e) for _e in _src_t):
-            prev = sys.pycache_prefix
-            sys.pycache_prefix = None
-            try:
-                classic = _orig(path, debug_override, optimization=optimization)
-            finally:
-                sys.pycache_prefix = prev
+        if any(ap.startswith(_b) for _b in _ext_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
+            classic = _classic_path(path, debug_override, optimization)
             if os.path.isfile(classic):
                 return classic
         return _orig(path, debug_override, optimization=optimization)
     _ibe.cache_from_source = _cfs
-    with open(_script, "rb") as _f:
-        _src = _f.read()
-    return _script, compile(_src, _script, "exec")
+    _code = _ibe.SourceFileLoader("__main__", _script).get_code("__main__")
+    if _code is None:
+        with open(_script, "rb") as _f:
+            _src = _f.read()
+        _code = compile(_src, _script, "exec")
+    return _script, _code
 __file__, _pyrn_code = _pyrn_boot()
 del _pyrn_boot
 exec(globals().pop("_pyrn_code"), globals())
@@ -457,8 +509,13 @@ pub(crate) fn path_is_within(child: &Path, root: &Path) -> bool {
 /// Return `true` when it is safe to install the selective `cache_from_source` redirector after
 /// Python's `site.py` startup (with `PYTHONPYCACHEPREFIX` kept active in the child environment
 /// throughout startup so `sitecustomize.py` and `.pth` hooks never create in-repo `__pycache__`
-/// directories). Returns `false` when the interpreter or active `VIRTUAL_ENV` resides inside
-/// `project_root` or cannot be resolved, guaranteeing zero `__pycache__` creation inside the repo.
+/// directories).
+///
+/// In-repo virtual environments (e.g. `<repo>/.venv`) are supported safely: the redirector only
+/// returns a pre-existing in-repo `.venv` `.pyc` when its 16-byte PEP 552 header matches the
+/// source file's exact `(mtime, size)` outside the 2-second racy window, guaranteeing zero writes
+/// inside `project_root` while reusing precompiled stdlib and `.venv` bytecode. Returns `false`
+/// only when the interpreter cannot be resolved or sits directly at `project_root`.
 pub(crate) fn should_use_selective_pycache_bootstrap(
     python_exe: &str,
     project_root: &Path,
@@ -475,20 +532,6 @@ pub(crate) fn should_use_selective_pycache_bootstrap(
     let canon_proj =
         clean_canonical_path(fs::canonicalize(&raw_proj).unwrap_or_else(|_| raw_proj.clone()));
 
-    if let Ok(venv) = std::env::var("VIRTUAL_ENV")
-        && !venv.trim().is_empty()
-    {
-        let venv_raw = clean_canonical_path(PathBuf::from(&venv));
-        let venv_canon =
-            clean_canonical_path(fs::canonicalize(&venv_raw).unwrap_or_else(|_| venv_raw.clone()));
-        if path_is_within(&venv_raw, &canon_proj)
-            || path_is_within(&venv_canon, &canon_proj)
-            || path_is_within(&venv_raw, &raw_proj)
-        {
-            return false;
-        }
-    }
-
     let env = crate::collect_normalized_env();
     let Some(resolved) =
         crate::env_fp::resolve_python_exe_for_project(python_exe, &canon_proj, &env)
@@ -499,9 +542,14 @@ pub(crate) fn should_use_selective_pycache_bootstrap(
     let resolved_canon = clean_canonical_path(
         fs::canonicalize(&resolved_raw).unwrap_or_else(|_| resolved_raw.clone()),
     );
-    !(path_is_within(&resolved_raw, &canon_proj)
-        || path_is_within(&resolved_canon, &canon_proj)
-        || path_is_within(&resolved_raw, &raw_proj))
+    // Reject only degenerate layouts where the interpreter sits directly in `project_root` itself
+    // (where `sys.prefix == project_root`). Normal `.venv/bin/python` or `.venv/Scripts/python.exe`
+    // subdirectories are safe and handled read-only by `SELECTIVE_PYCACHE_BOOTSTRAP_PY`.
+    let at_repo_root = |exe: &Path| {
+        exe.parent()
+            .is_some_and(|p| p == canon_proj.as_path() || p == raw_proj.as_path())
+    };
+    !(at_repo_root(&resolved_raw) || at_repo_root(&resolved_canon))
 }
 
 /// Normalize a Python interpreter path for cache/runtime keys by canonicalizing its parent
@@ -915,6 +963,24 @@ fn push_in_repo_mirror_paths(
     }
 }
 
+/// Return `true` when `rel_slash` points to a `.pyc` compiled from `pyrn`'s own content-addressed
+/// worker script (`pyrn_worker_<16-hex-blake3>.cpython-*.pyc`), which is written atomically and
+/// never mutated in place for a given filename hash.
+fn is_content_addressed_worker_pyc(rel_slash: &str) -> bool {
+    let fname = rel_slash.rsplit('/').next().unwrap_or(rel_slash);
+    let Some(rest) = fname.strip_prefix("pyrn_worker_") else {
+        return false;
+    };
+    let Some((hash_part, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    hash_part.len() == 16
+        && hash_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && tail.to_ascii_lowercase().ends_with(".pyc")
+}
+
 /// Inspect one `.pyc` entry inside `pycache_prefix`, unlinking it if racily written or recording
 /// its `(mtime_secs, mtime_nanos)` stamp in `next_safe` when verified non-racy.
 fn inspect_and_prune_pyc_entry(
@@ -943,7 +1009,7 @@ fn inspect_and_prune_pyc_entry(
         return 0;
     };
     let stamp = file_mtime_parts(&meta);
-    if prev_safe.get(&rel) == Some(&stamp) {
+    if prev_safe.get(&rel) == Some(&stamp) || is_content_addressed_worker_pyc(&rel) {
         next_safe.insert(rel, stamp);
         return 0;
     }
@@ -1929,45 +1995,93 @@ import io, json, os, sys
 def _install_selective_pycache(prefix, root_raw):
     import importlib._bootstrap_external as _ibe
     _orig = _ibe.cache_from_source
+    _magic = _ibe.MAGIC_NUMBER
     _roots = []
     for _cand in (root_raw, os.path.realpath(root_raw)):
         _n = os.path.normcase(os.path.abspath(_cand))
         _s = _n if _n.endswith(os.sep) else _n + os.sep
         if (_n, _s) not in _roots:
             _roots.append((_n, _s))
-    _bases = []
+    _ext_bases = []
+    _in_repo_bases = []
     _src_excl = []
+    def _is_in_roots(_p):
+        for _rn, _rs in _roots:
+            if _p == _rn or _p.startswith(_rs):
+                return True
+        return False
     for _p in (sys.base_prefix, sys.prefix):
         if not _p:
             continue
         for _cand in (_p, os.path.realpath(_p)):
             _n = os.path.normcase(os.path.abspath(_cand))
             _s = _n if _n.endswith(os.sep) else _n + os.sep
-            if _s not in _bases:
-                _bases.append(_s)
+            if any(_n == _rn for _rn, _ in _roots):
+                continue
+            if _is_in_roots(_n):
+                if _s not in _in_repo_bases:
+                    _in_repo_bases.append(_s)
+            else:
+                if _s not in _ext_bases:
+                    _ext_bases.append(_s)
     if sys.prefix:
         for _cand in (sys.prefix, os.path.realpath(sys.prefix)):
             _sp = os.path.normcase(os.path.join(os.path.abspath(_cand), "src"))
             _ss = _sp if _sp.endswith(os.sep) else _sp + os.sep
             if _ss not in _src_excl:
                 _src_excl.append(_ss)
-    _bases_t = tuple(_bases)
+    _ext_bases_t = tuple(_ext_bases)
+    _in_repo_bases_t = tuple(_in_repo_bases)
     _roots_t = tuple(_roots)
     _src_t = tuple(_src_excl)
     os.environ["PYTHONPYCACHEPREFIX"] = prefix
     sys.pycache_prefix = prefix
+    def _classic_path(path, debug_override, optimization):
+        prev = sys.pycache_prefix
+        sys.pycache_prefix = None
+        try:
+            return _orig(path, debug_override, optimization=optimization)
+        finally:
+            sys.pycache_prefix = prev
+    def _in_repo_pyc_fresh_readonly(src_path, pyc_path):
+        try:
+            st_pyc = os.stat(pyc_path)
+            st_src = os.stat(src_path)
+            with open(pyc_path, "rb") as _pf:
+                hdr = _pf.read(16)
+        except OSError:
+            return False
+        if len(hdr) < 16 or hdr[:4] != _magic:
+            return False
+        bitfield = int.from_bytes(hdr[4:8], "little")
+        if (bitfield & 1) != 0:
+            if (bitfield & 2) == 0:
+                return False
+            try:
+                import importlib.util as _iu
+                with open(src_path, "rb") as _sf:
+                    return _iu.source_hash(_sf.read()) == hdr[8:16]
+            except OSError:
+                return False
+        src_mtime = int.from_bytes(hdr[8:12], "little")
+        src_size = int.from_bytes(hdr[12:16], "little")
+        if src_mtime != (int(st_src.st_mtime) & 0xFFFFFFFF):
+            return False
+        if src_size != (st_src.st_size & 0xFFFFFFFF):
+            return False
+        return (int(st_pyc.st_mtime) - int(st_src.st_mtime)) > 2
     def _cfs(path, debug_override=None, *, optimization=None):
         ap = os.path.normcase(os.path.abspath(path))
+        if _in_repo_bases_t and any(ap.startswith(_b) for _b in _in_repo_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
+            classic = _classic_path(path, debug_override, optimization)
+            if _in_repo_pyc_fresh_readonly(path, classic):
+                return classic
+            return _orig(path, debug_override, optimization=optimization)
         for _rn, _rs in _roots_t:
             if ap == _rn or ap.startswith(_rs):
                 return _orig(path, debug_override, optimization=optimization)
-        if any(ap.startswith(_b) for _b in _bases_t) and not any(ap.startswith(_e) for _e in _src_t):
-            prev = sys.pycache_prefix
-            sys.pycache_prefix = None
-            try:
-                classic = _orig(path, debug_override, optimization=optimization)
-            finally:
-                sys.pycache_prefix = prev
+        if any(ap.startswith(_b) for _b in _ext_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
+            classic = _classic_path(path, debug_override, optimization)
             if os.path.isfile(classic):
                 return classic
         return _orig(path, debug_override, optimization=optimization)
@@ -3081,6 +3195,48 @@ mod tests {
         assert_eq!(
             short_pycache_prefix(&py_a_str, &proj),
             short_pycache_prefix(&dot_str, &proj)
+        );
+    }
+
+    #[test]
+    fn selective_pycache_bootstrap_allows_in_repo_venv_and_rejects_root_interpreter() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj = tmp.path().join("proj");
+        let venv_bin = if cfg!(windows) {
+            proj.join(".venv").join("Scripts")
+        } else {
+            proj.join(".venv").join("bin")
+        };
+        fs::create_dir_all(&venv_bin).expect("create venv bin");
+        let venv_py = if cfg!(windows) {
+            venv_bin.join("python.exe")
+        } else {
+            venv_bin.join("python")
+        };
+        fs::write(&venv_py, b"stub").expect("write venv py");
+        let root_py = if cfg!(windows) {
+            proj.join("python.exe")
+        } else {
+            proj.join("python")
+        };
+        fs::write(&root_py, b"stub").expect("write root py");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&venv_py, &root_py] {
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(p, perms).unwrap();
+            }
+        }
+
+        assert!(
+            should_use_selective_pycache_bootstrap(&venv_py.to_string_lossy(), &proj),
+            "in-repo .venv interpreter must enable read-only selective pycache bootstrap"
+        );
+        assert!(
+            !should_use_selective_pycache_bootstrap(&root_py.to_string_lossy(), &proj),
+            "degenerate interpreter directly at project_root must stay disabled"
         );
     }
 }

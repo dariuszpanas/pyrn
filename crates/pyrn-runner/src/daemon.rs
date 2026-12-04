@@ -397,7 +397,13 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
     );
     let pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
-    let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
+    let needs_sqlite_template = cfg.sqlite_template
+        && crate::discovery::project_needs_django_sqlite_template(&cfg.project_root, None);
+    let migrations_hash = if needs_sqlite_template {
+        compute_migrations_hash(&cfg.project_root, &cfg.python_exe)
+    } else {
+        "no-django-sqlite".to_owned()
+    };
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
         cfg.role,
@@ -504,9 +510,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         config_file: config_file.clone(),
         conftest_seed_dir,
         markers: None,
-        sqlite_template_path: cfg
-            .sqlite_template
-            .then_some(cache.sqlite_template_path.clone()),
+        sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
         cov_shard_dir: None,
         cov_sysmon: true, // Always expose COVERAGE_CORE=sysmon so per-run cov requests work zero-restart!
@@ -1328,7 +1332,16 @@ async fn execute_daemon_run_locked(
         rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
         rt.spawn_spec.env_overrides = req_env_overrides.clone();
 
-        let new_mig = compute_migrations_hash(&rt.cfg.project_root, &rt.spawn_spec.python_exe);
+        let needs_sqlite_template = rt.cfg.sqlite_template
+            && crate::discovery::project_needs_django_sqlite_template(
+                &rt.cfg.project_root,
+                Some(&effective_env_normalized),
+            );
+        let new_mig = if needs_sqlite_template {
+            compute_migrations_hash(&rt.cfg.project_root, &rt.spawn_spec.python_exe)
+        } else {
+            "no-django-sqlite".to_owned()
+        };
         if new_mig != rt.current_migrations_hash {
             rt.current_migrations_hash = new_mig;
             let new_cache = CacheLayout::prepare(
@@ -1345,10 +1358,8 @@ async fn execute_daemon_run_locked(
                     &rt.spawn_spec.sandbox_parent,
                     &effective_env_normalized,
                 ));
-            rt.spawn_spec.sqlite_template_path = rt
-                .cfg
-                .sqlite_template
-                .then_some(new_cache.sqlite_template_path);
+            rt.spawn_spec.sqlite_template_path =
+                needs_sqlite_template.then_some(new_cache.sqlite_template_path);
         }
 
         rt.pool = spawn_worker_pool(&rt.spawn_spec, &rt.worker_listener, &rt.base_lanes).await?;
@@ -1817,8 +1828,7 @@ pub async fn daemon_status(
     role: SlotRole,
     cache_dir: Option<&Path>,
 ) -> Result<DaemonResponse> {
-    let mig = compute_migrations_hash(project_root, python_exe);
-    let cache = CacheLayout::prepare(cache_dir, role, project_root, python_exe, &mig)?;
+    let cache = CacheLayout::prepare(cache_dir, role, project_root, python_exe, "")?;
     send_daemon_request(&cache.daemon_state_path, |auth_token| {
         DaemonRequest::Status { auth_token }
     })
@@ -1832,8 +1842,7 @@ pub async fn daemon_stop(
     role: SlotRole,
     cache_dir: Option<&Path>,
 ) -> Result<DaemonResponse> {
-    let mig = compute_migrations_hash(project_root, python_exe);
-    let cache = CacheLayout::prepare(cache_dir, role, project_root, python_exe, &mig)?;
+    let cache = CacheLayout::prepare(cache_dir, role, project_root, python_exe, "")?;
     send_daemon_request(&cache.daemon_state_path, |auth_token| DaemonRequest::Stop {
         auth_token,
     })
@@ -1857,13 +1866,12 @@ pub async fn execute_via_daemon_with_exclusions(
     let _ = resolve_targets(&cfg.project_root, &cfg.targets)?;
     let effective_cov_sysmon = cfg.coverage_enabled();
 
-    let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
         cfg.role,
         &cfg.project_root,
         &cfg.python_exe,
-        &migrations_hash,
+        "",
     )?;
 
     let client_env = collect_client_env_for_daemon(&cfg.env_overrides);

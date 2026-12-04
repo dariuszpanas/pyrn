@@ -4706,6 +4706,8 @@ struct ConftestFixtureSummary {
     dynamic_class_scope: bool,
     unresolved_imported_names: BTreeSet<String>,
     has_unresolved_wildcard_or_plugin: bool,
+    has_pytest_asyncio_plugin: bool,
+    has_anyio_plugin: bool,
     known_non_fixture_symbols: BTreeSet<String>,
     known_non_fixture_values: BTreeSet<String>,
 }
@@ -4721,6 +4723,8 @@ struct EffectiveConftestModuleScope {
     applies_to_all_package: bool,
     applies_to_all_class: bool,
     has_unresolved_wildcard_or_plugin: bool,
+    has_pytest_asyncio_plugin: bool,
+    has_anyio_plugin: bool,
 }
 
 fn is_known_static_fixture_scope(scope: &str) -> bool {
@@ -5545,6 +5549,8 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         dynamic_class_scope,
         unresolved_imported_names: BTreeSet::new(),
         has_unresolved_wildcard_or_plugin: false,
+        has_pytest_asyncio_plugin: false,
+        has_anyio_plugin: false,
         known_non_fixture_symbols: BTreeSet::new(),
         known_non_fixture_values: BTreeSet::new(),
     }
@@ -6332,6 +6338,69 @@ fn contains_token_outside_strings(code: &str, token: &str) -> bool {
 
 fn contains_pluginmanager_register(code: &str) -> bool {
     contains_py_call_outside_strings(code, "pluginmanager.register")
+        || contains_py_call_outside_strings(code, "pluginmanager.import_plugin")
+        || contains_py_call_outside_strings(code, "pluginmanager.consider_conftest")
+        || contains_py_call_outside_strings(code, "pluginmanager.consider_module")
+        || contains_py_call_outside_strings(code, "pluginmanager.consider_setuptools_entrypoints")
+        || contains_py_call_outside_strings(code, "pluginmanager.load_setuptools_entrypoints")
+}
+
+fn contains_non_readonly_pluginmanager_access(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"pluginmanager";
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_idx = i + needle.len();
+            let after_ok = after_idx >= bytes.len()
+                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
+            if before_ok && after_ok {
+                let trimmed = code[after_idx..].trim_start();
+                let is_readonly_method = [
+                    ".has_plugin(",
+                    ".hasplugin(",
+                    ".get_plugin(",
+                    ".getplugin(",
+                    ".is_blocked(",
+                    ".get_plugins(",
+                    ".list_name_plugin(",
+                ]
+                .iter()
+                .any(|m| trimmed.starts_with(m));
+                if !is_readonly_method {
+                    return true;
+                }
+            }
+            i = after_idx;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn contains_dynamic_module_mutation(
@@ -6711,17 +6780,35 @@ fn scan_module_level_fixture_bindings(
     let mut dynamic_import_aliases: HashSet<String> = HashSet::new();
     let mut importlib_aliases: HashSet<String> = HashSet::new();
     let mut dynamic_exec_aliases: HashSet<String> = HashSet::new();
+    let mut in_pytest_configure_indent: Option<usize> = None;
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
         if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
         }
-        // `pluginmanager.register(...)` can appear inside `def pytest_configure(config):` or any
-        // hook body (not just top-level statements), so detect it outside `if TYPE_CHECKING:`.
+        // `pluginmanager.register(...)` (and `import_plugin`/`consider_*`) can appear inside
+        // `def pytest_configure(config):` or any helper/hook body, so detect it everywhere
+        // outside `if TYPE_CHECKING:`.
         if contains_pluginmanager_register(code) {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
+        }
+
+        if let Some(cfg_indent) = in_pytest_configure_indent {
+            if indent <= cfg_indent {
+                in_pytest_configure_indent = None;
+            } else if contains_non_readonly_pluginmanager_access(code)
+                || contains_dynamic_module_mutation(
+                    code,
+                    &dynamic_import_aliases,
+                    &importlib_aliases,
+                    &dynamic_exec_aliases,
+                )
+            {
+                summary.dynamic_module_scope = true;
+                summary.has_unresolved_wildcard_or_plugin = true;
+            }
         }
 
         if !scope_tracker.step(indent, code) {
@@ -6731,7 +6818,14 @@ fn scan_module_level_fixture_bindings(
         // Inspect module-level `def`/`async def`/`class` headers.
         if code.starts_with("def ") || code.starts_with("async def ") {
             if let Some(fn_name) = extract_def_name(code) {
-                if strict_conftest_mode
+                if strict_conftest_mode && fn_name == "pytest_configure" {
+                    // Benign `def pytest_configure(config):` hooks (marker registration, ini
+                    // reading, etc., used by nearly every pytest plugin) do not introduce
+                    // module-scoped fixtures unless their body dynamically registers plugins or
+                    // mutates module globals, which we inspect directly inside the hook body.
+                    in_pytest_configure_indent = Some(indent);
+                    summary.known_non_fixture_symbols.insert(fn_name.to_owned());
+                } else if strict_conftest_mode
                     && (is_conftest_startup_hook_name(fn_name) || fn_name == "__getattr__")
                 {
                     summary.dynamic_module_scope = true;
@@ -8490,6 +8584,122 @@ fn file_has_inherited_stateful_class(
     false
 }
 
+fn is_site_packages_plugin_path(path: &Path) -> bool {
+    path.components().any(|comp| {
+        comp.as_os_str().to_str().is_some_and(|seg| {
+            matches!(
+                seg.to_ascii_lowercase().as_str(),
+                "site-packages" | "dist-packages"
+            )
+        })
+    })
+}
+
+fn make_plugin_fixture(
+    name: &str,
+    is_module_scope: bool,
+    is_package_scope: bool,
+    is_class_scope: bool,
+) -> ConftestFixtureDef {
+    ConftestFixtureDef {
+        name: name.to_owned(),
+        binding_name: name.to_owned(),
+        has_explicit_name: false,
+        is_module_scope,
+        is_package_scope,
+        is_class_scope,
+        autouse: false,
+        params: Vec::new(),
+    }
+}
+
+fn known_installed_pytest11_summary(plug: &str, target: &Path) -> Option<ConftestFixtureSummary> {
+    if !is_site_packages_plugin_path(target) {
+        return None;
+    }
+    match plug {
+        "pytest_asyncio" | "pytest_asyncio.plugin" => {
+            let mut s = ConftestFixtureSummary {
+                has_pytest_asyncio_plugin: true,
+                ..ConftestFixtureSummary::default()
+            };
+            for name in ["_module_scoped_runner", "event_loop"] {
+                s.defs.push(make_plugin_fixture(name, true, false, false));
+            }
+            s.defs.push(make_plugin_fixture(
+                "_package_scoped_runner",
+                false,
+                true,
+                false,
+            ));
+            s.defs.push(make_plugin_fixture(
+                "_class_scoped_runner",
+                false,
+                false,
+                true,
+            ));
+            for name in [
+                "_function_scoped_runner",
+                "event_loop_policy",
+                "unused_tcp_port",
+                "unused_tcp_port_factory",
+                "unused_udp_port",
+                "unused_udp_port_factory",
+            ] {
+                s.defs.push(make_plugin_fixture(name, false, false, false));
+            }
+            Some(s)
+        }
+        "pytest_mock" | "pytest_mock.plugin" => {
+            let mut s = ConftestFixtureSummary::default();
+            s.defs
+                .push(make_plugin_fixture("module_mocker", true, false, false));
+            s.defs
+                .push(make_plugin_fixture("package_mocker", false, true, false));
+            s.defs
+                .push(make_plugin_fixture("class_mocker", false, false, true));
+            for name in ["mocker", "session_mocker"] {
+                s.defs.push(make_plugin_fixture(name, false, false, false));
+            }
+            Some(s)
+        }
+        "anyio.pytest_plugin" => {
+            let mut s = ConftestFixtureSummary {
+                has_anyio_plugin: true,
+                ..ConftestFixtureSummary::default()
+            };
+            for name in ["anyio_backend", "anyio_backend_name"] {
+                s.defs.push(make_plugin_fixture(name, true, false, false));
+            }
+            for name in [
+                "free_tcp_port",
+                "free_udp_port",
+                "free_tcp_port_factory",
+                "free_udp_port_factory",
+            ] {
+                s.defs.push(make_plugin_fixture(name, false, false, false));
+            }
+            Some(s)
+        }
+        // Ubiquitous site-packages plugins that only define markers, CLI options, reporting,
+        // or function-scoped fixtures (zero autouse module/package/class fixtures).
+        "pytest_timeout"
+        | "pytest_env.plugin"
+        | "pytest_sugar"
+        | "pytest_randomly"
+        | "pytest_metadata.plugin"
+        | "pytest_html.plugin"
+        | "pytest_rerunfailures"
+        | "pytest_httpx"
+        | "pytest_httpx._httpx_mock"
+        | "syrupy"
+        | "respx.plugin"
+        | "responses._recorder"
+        | "pytest_freezegun" => Some(ConftestFixtureSummary::default()),
+        _ => None,
+    }
+}
+
 fn resolve_cli_plugins_fixture_summary(
     root_canon: &Path,
     active_plugins: &[String],
@@ -8505,18 +8715,22 @@ fn resolve_cli_plugins_fixture_summary(
     for plug in active_plugins {
         if let Some(target) = resolve_module_file_in_repo(root_canon, &anchor, 0, plug, pythonpath)
         {
-            let sub = parse_module_fixtures_recursive(
-                root_canon,
-                &target,
-                pythonpath,
-                &mut active_stack,
-                &mut memo,
-                0,
-            );
+            let sub = known_installed_pytest11_summary(plug, &target).unwrap_or_else(|| {
+                parse_module_fixtures_recursive(
+                    root_canon,
+                    &target,
+                    pythonpath,
+                    &mut active_stack,
+                    &mut memo,
+                    0,
+                )
+            });
             combined.dynamic_module_scope |= sub.dynamic_module_scope;
             combined.dynamic_package_scope |= sub.dynamic_package_scope;
             combined.dynamic_class_scope |= sub.dynamic_class_scope;
             combined.has_unresolved_wildcard_or_plugin |= sub.has_unresolved_wildcard_or_plugin;
+            combined.has_pytest_asyncio_plugin |= sub.has_pytest_asyncio_plugin;
+            combined.has_anyio_plugin |= sub.has_anyio_plugin;
             combined
                 .unresolved_imported_names
                 .extend(sub.unresolved_imported_names);
@@ -8558,6 +8772,8 @@ fn resolve_effective_conftest_module_scope<'a>(
         let mut unresolved_imported_names = root_plugin_summary.unresolved_imported_names.clone();
         let mut has_unresolved_wildcard_or_plugin =
             root_plugin_summary.has_unresolved_wildcard_or_plugin;
+        let has_pytest_asyncio_plugin = root_plugin_summary.has_pytest_asyncio_plugin;
+        let has_anyio_plugin = root_plugin_summary.has_anyio_plugin;
 
         let mut module_memo = HashMap::new();
         for dir in chain_dirs {
@@ -8681,6 +8897,8 @@ fn resolve_effective_conftest_module_scope<'a>(
                 applies_to_all_package,
                 applies_to_all_class,
                 has_unresolved_wildcard_or_plugin,
+                has_pytest_asyncio_plugin,
+                has_anyio_plugin,
             },
         );
     }
@@ -9113,8 +9331,17 @@ pub(crate) fn discover_test_files_with_options_and_env(
         let inline_module_fixture = is_py
             && (contains_module_or_package_fixture(&content)
                 || inline_fixture_scopes.has_module_or_dynamic);
-        let asyncio_stateful_loop =
-            is_py && effective.asyncio_stateful_loop_scope && content.contains("async def ");
+        let asyncio_stateful_loop = is_py
+            && (effective.asyncio_stateful_loop_scope
+                || conftest_scope.is_some_and(|s| s.has_pytest_asyncio_plugin))
+            && (content.contains("async def ")
+                || content.contains("mark.asyncio")
+                || content.contains("pytest_asyncio"));
+        let anyio_stateful_loop = is_py
+            && conftest_scope.is_some_and(|s| s.has_anyio_plugin)
+            && (content.contains("async def ")
+                || content.contains("mark.anyio")
+                || content.contains("anyio_backend"));
         let has_module_fixture = inline_module_fixture
             || uses_conftest_module
             || uses_conftest_package
@@ -9122,7 +9349,8 @@ pub(crate) fn discover_test_files_with_options_and_env(
             || direct_mod
             || direct_pkg
             || extracted_fixtures.has_dynamic_request
-            || asyncio_stateful_loop;
+            || asyncio_stateful_loop
+            || anyio_stateful_loop;
         let mut file_hints = if is_py {
             detect_file_hints(&content)
         } else {
@@ -10018,6 +10246,47 @@ fn estimate_test_count(content: &str, python_functions: &[String]) -> usize {
     }
 
     total_tests.max(1)
+}
+
+/// Fast O(1) check for whether a repository appears to use Django and therefore benefits from
+/// computing a Django migrations hash and installing the worker SQLite template hook.
+#[must_use]
+pub fn project_needs_django_sqlite_template(
+    project_root: &Path,
+    env_map: Option<&BTreeMap<String, String>>,
+) -> bool {
+    let has_env_dsm = match env_map {
+        Some(m) => crate::env_fp::env_get(m, "DJANGO_SETTINGS_MODULE")
+            .is_some_and(|v| !v.trim().is_empty()),
+        None => std::env::var("DJANGO_SETTINGS_MODULE").is_ok_and(|v| !v.trim().is_empty()),
+    };
+    if has_env_dsm || project_root.join("manage.py").is_file() {
+        return true;
+    }
+    for cfg_name in [
+        "pytest.ini",
+        ".pytest.ini",
+        "pyproject.toml",
+        "tox.ini",
+        "setup.cfg",
+        "pyrn.toml",
+        ".pyrn.toml",
+        "conftest.py",
+        "tests/conftest.py",
+    ] {
+        let p = project_root.join(cfg_name);
+        if let Ok(text) = fs::read_to_string(&p) {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("django_settings_module")
+                || lower.contains("pytest-django")
+                || lower.contains("pytest_django")
+                || (cfg_name.ends_with(".py") && lower.contains("django.setup"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Compute deterministic BLAKE3 fingerprint of Django migrations, models, settings, and conftest
@@ -12457,5 +12726,153 @@ mod tests {
             fp3.core_epoch, fp0.core_epoch,
             "editing an unrelated in-repo .log file must still change core_epoch"
         );
+    }
+
+    #[test]
+    fn benign_pytest_configure_and_known_site_plugins_preserve_sharding_while_dynamic_hooks_pin() {
+        use crate::scheduler::{AffinityWorkQueue, TimingHistory};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = PyrnConfig::default();
+
+        // Synthetic site-packages directory containing a benign `pytest_configure` plugin,
+        // `pytest_mock`, `anyio.pytest_plugin`, and `pytest_asyncio.plugin`.
+        let venv = tempfile::tempdir().unwrap();
+        let site_dir = venv.path().join("Lib/site-packages");
+        fs::create_dir_all(site_dir.join("benign_cfg-1.0.dist-info")).unwrap();
+        fs::create_dir_all(site_dir.join("pytest_mock-3.0.dist-info")).unwrap();
+        fs::create_dir_all(site_dir.join("pytest_mock")).unwrap();
+        fs::create_dir_all(site_dir.join("anyio-4.0.dist-info")).unwrap();
+        fs::create_dir_all(site_dir.join("anyio")).unwrap();
+        fs::create_dir_all(site_dir.join("pytest_asyncio-1.0.dist-info")).unwrap();
+        fs::create_dir_all(site_dir.join("pytest_asyncio")).unwrap();
+
+        fs::write(
+            site_dir.join("benign_cfg-1.0.dist-info/entry_points.txt"),
+            "[pytest11]\nbenign_cfg = benign_cfg\n",
+        )
+        .unwrap();
+        fs::write(
+            site_dir.join("benign_cfg.py"),
+            "def pytest_configure(config):\n    config.addinivalue_line('markers', 'demo: demo')\n",
+        )
+        .unwrap();
+        fs::write(
+            site_dir.join("pytest_mock-3.0.dist-info/entry_points.txt"),
+            "[pytest11]\npytest_mock = pytest_mock\n",
+        )
+        .unwrap();
+        fs::write(site_dir.join("pytest_mock/__init__.py"), "# stub\n").unwrap();
+        fs::write(
+            site_dir.join("anyio-4.0.dist-info/entry_points.txt"),
+            "[pytest11]\nanyio = anyio.pytest_plugin\n",
+        )
+        .unwrap();
+        fs::write(site_dir.join("anyio/pytest_plugin.py"), "# stub\n").unwrap();
+        fs::write(
+            site_dir.join("pytest_asyncio-1.0.dist-info/entry_points.txt"),
+            "[pytest11]\nasyncio = pytest_asyncio.plugin\n",
+        )
+        .unwrap();
+        fs::write(site_dir.join("pytest_asyncio/plugin.py"), "# stub\n").unwrap();
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let sync_32: String = (0..32)
+            .map(|i| format!("def test_sync_{i:02}():\n    assert {i} >= 0\n"))
+            .collect();
+        fs::write(root.join("tests/test_sync.py"), &sync_32).unwrap();
+        let async_32: String = (0..32)
+            .map(|i| format!("async def test_async_{i:02}():\n    assert {i} >= 0\n"))
+            .collect();
+        fs::write(root.join("tests/test_async.py"), &async_32).unwrap();
+        let anyio_32: String = "import pytest\n".to_owned()
+            + &(0..32)
+                .map(|i| {
+                    format!("@pytest.mark.anyio\ndef test_anyio_{i:02}():\n    assert {i} >= 0\n")
+                })
+                .collect::<String>();
+        fs::write(root.join("tests/test_anyio.py"), &anyio_32).unwrap();
+        let mod_mocker_32: String = (0..32)
+            .map(|i| format!("def test_mm_{i:02}(module_mocker):\n    assert module_mocker\n"))
+            .collect();
+        fs::write(root.join("tests/test_mod_mocker.py"), &mod_mocker_32).unwrap();
+
+        // Also create subdirs with `conftest.py` whose `pytest_configure` dynamically registers
+        // plugins directly or via a `pluginmanager` alias -> MUST still pin sharding!
+        fs::create_dir_all(root.join("tests/dyn_import_plug")).unwrap();
+        fs::write(
+            root.join("tests/dyn_import_plug/conftest.py"),
+            "def pytest_configure(config):\n    config.pluginmanager.import_plugin('ext_plug')\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/dyn_import_plug/test_dyn.py"), &sync_32).unwrap();
+
+        fs::create_dir_all(root.join("tests/dyn_alias_plug")).unwrap();
+        fs::write(
+            root.join("tests/dyn_alias_plug/conftest.py"),
+            "def pytest_configure(config):\n    pm = config.pluginmanager\n    pm.register(object())\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/dyn_alias_plug/test_alias.py"), &sync_32).unwrap();
+
+        let pp = site_dir.to_string_lossy().into_owned();
+        let (files, _) = discover_test_files_with_options_and_env(
+            root,
+            &["tests".to_owned()],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                pythonpath: Some(&pp),
+                ..DiscoveryEnv::default()
+            },
+        )
+        .unwrap();
+
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap();
+        assert!(
+            !find("tests/test_sync.py").has_module_fixture,
+            "sync tests must stay shardable with benign pytest_configure + pytest_mock + anyio + pytest_asyncio"
+        );
+        let (_q, sync_units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(find("tests/test_sync.py")),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            sync_units >= 4,
+            "sync file must cold-shard (>=4 units), got {sync_units}"
+        );
+
+        assert!(
+            find("tests/test_async.py").has_module_fixture,
+            "async test file must pin when pytest_asyncio is active"
+        );
+        assert!(
+            find("tests/test_anyio.py").has_module_fixture,
+            "@pytest.mark.anyio test file must pin when anyio plugin is active"
+        );
+        assert!(
+            find("tests/test_mod_mocker.py").has_module_fixture,
+            "module_mocker requester must pin when pytest_mock is active"
+        );
+        assert!(
+            find("tests/dyn_import_plug/test_dyn.py").has_module_fixture,
+            "pytest_configure calling pluginmanager.import_plugin must fail closed"
+        );
+        assert!(
+            find("tests/dyn_alias_plug/test_alias.py").has_module_fixture,
+            "pytest_configure aliasing config.pluginmanager must fail closed"
+        );
+
+        // Non-Django repo returns false for `project_needs_django_sqlite_template`; adding
+        // `manage.py` returns true.
+        assert!(!project_needs_django_sqlite_template(root, None));
+        fs::write(root.join("manage.py"), "# django\n").unwrap();
+        assert!(project_needs_django_sqlite_template(root, None));
     }
 }
