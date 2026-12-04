@@ -41,7 +41,8 @@ checked-out `HEAD`, and runs TIA against the supplied base with the agent CAS ca
 the complete outgoing range, even when the last commit changes only documentation. It never
 substitutes `HEAD` or `HEAD~1` for the supplied base.
 
-If no base is supplied, the base object is unavailable locally, or the native mode receives
+If no base is supplied, the base object is unavailable locally, the base cannot be verified as
+an ancestor of `HEAD` (including rollback or divergent force pushes), or the native mode receives
 different bases for the same candidate, it runs the full suite without CAS reads. No fetch is
 performed. The checkout must have no tracked or untracked changes (Git-ignored files are allowed).
 An unavailable candidate or a candidate other than `HEAD` exits `2` before tests run: check out

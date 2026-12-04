@@ -132,6 +132,34 @@ fn pre_commit_unknown_or_missing_base_runs_full_suite_without_cache() {
 }
 
 #[test]
+fn pre_commit_rollback_and_divergence_run_full_suite_without_cache() {
+    let Some(python) = python() else { return };
+    for diverged in [false, true] {
+        let (repo, original) = fixture();
+        let candidate = commit_regression(repo.path());
+        if diverged {
+            git(repo.path(), &["checkout", "--detach", &original]);
+        }
+        fs::write(repo.path().join("calc.py"), "def value():\n    return 1\n").unwrap();
+        fs::write(repo.path().join("README.md"), "Passing remote revision\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-qm", "passing remote revision"]);
+        let remote = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["checkout", "--detach", &candidate]);
+        let output = command(repo.path(), &python)
+            .env("PRE_COMMIT_FROM_REF", remote)
+            .env("PRE_COMMIT_TO_REF", candidate)
+            .output()
+            .unwrap();
+        assert_failed_test(&output);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(json["impact"].is_null());
+        assert_eq!(json["receipt"]["tests_cached"], 0);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("full suite without CAS reads"));
+    }
+}
+
+#[test]
 fn incomplete_pre_commit_metadata_falls_back_to_full_suite() {
     let Some(python) = python() else { return };
     let (repo, _) = fixture();
@@ -305,6 +333,37 @@ fn actual_git_pre_push_blocks_committed_regression_after_unrelated_commit() {
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("comparing outgoing HEAD"));
     assert_eq!(git(remote.path(), &["rev-parse", "refs/heads/main"]), base);
+}
+
+#[test]
+fn actual_git_pre_push_blocks_force_push_rollback_and_divergence() {
+    let Some(python) = python() else { return };
+    for diverged in [false, true] {
+        let (repo, original) = fixture();
+        let candidate = commit_regression(repo.path());
+        if diverged {
+            git(repo.path(), &["checkout", "--detach", &original]);
+        }
+        fs::write(repo.path().join("calc.py"), "def value():\n    return 1\n").unwrap();
+        fs::write(repo.path().join("README.md"), "Passing remote revision\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-qm", "passing remote revision"]);
+        let remote_tip = git(repo.path(), &["rev-parse", "HEAD"]);
+        let remote = remote_for(repo.path());
+        git(repo.path(), &["checkout", "--detach", &candidate]);
+        install_native_hook(repo.path(), &python);
+        let output = Command::new("git")
+            .args(["push", "--force", "origin", "HEAD:refs/heads/main"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("full suite without CAS reads"));
+        assert_eq!(
+            git(remote.path(), &["rev-parse", "refs/heads/main"]),
+            remote_tip
+        );
+    }
 }
 
 #[test]
