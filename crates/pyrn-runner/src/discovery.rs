@@ -771,6 +771,8 @@ pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) explicit_testpaths: bool,
     pub(crate) active_plugins: Vec<String>,
     pub(crate) extra_pythonpath: Vec<String>,
+    pub(crate) usefixtures: Vec<String>,
+    pub(crate) asyncio_stateful_loop_scope: bool,
     pub(crate) configured_report_outputs: Vec<PathBuf>,
 }
 
@@ -978,12 +980,78 @@ fn extend_unique_strings(dst: &mut Vec<String>, items: Vec<String>) {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ExtraPytestDiscoveryOpts {
+    usefixtures: Vec<String>,
+    asyncio_fixture_loop_scope: Option<String>,
+    asyncio_test_loop_scope: Option<String>,
+}
+
+fn is_stateful_asyncio_loop_scope(raw: &str) -> bool {
+    matches!(
+        raw.trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_ascii_lowercase()
+            .as_str(),
+        "module" | "package" | "class"
+    )
+}
+
+impl ExtraPytestDiscoveryOpts {
+    fn clear(&mut self) {
+        self.usefixtures.clear();
+        self.asyncio_fixture_loop_scope = None;
+        self.asyncio_test_loop_scope = None;
+    }
+
+    fn apply_from_toml_table(&mut self, table: &toml::Value) {
+        if let Some(v) = extract_toml_str_list(table.get("usefixtures")) {
+            extend_unique_strings(&mut self.usefixtures, v);
+        }
+        if let Some(s) = table
+            .get("asyncio_default_fixture_loop_scope")
+            .and_then(toml::Value::as_str)
+        {
+            self.asyncio_fixture_loop_scope = Some(s.trim().to_owned());
+        }
+        if let Some(s) = table
+            .get("asyncio_default_test_loop_scope")
+            .and_then(toml::Value::as_str)
+        {
+            self.asyncio_test_loop_scope = Some(s.trim().to_owned());
+        }
+    }
+
+    fn apply_from_ini_entries(&mut self, entries: &BTreeMap<String, String>) {
+        if let Some(raw) = entries.get("usefixtures") {
+            extend_unique_strings(&mut self.usefixtures, split_ini_values(raw));
+        }
+        if let Some(raw) = entries.get("asyncio_default_fixture_loop_scope") {
+            self.asyncio_fixture_loop_scope = Some(raw.trim().to_owned());
+        }
+        if let Some(raw) = entries.get("asyncio_default_test_loop_scope") {
+            self.asyncio_test_loop_scope = Some(raw.trim().to_owned());
+        }
+    }
+
+    fn has_stateful_asyncio_loop_scope(&self) -> bool {
+        self.asyncio_fixture_loop_scope
+            .as_deref()
+            .is_some_and(is_stateful_asyncio_loop_scope)
+            || self
+                .asyncio_test_loop_scope
+                .as_deref()
+                .is_some_and(is_stateful_asyncio_loop_scope)
+    }
+}
+
 fn apply_toml_pytest_table(
     cfg: &mut PyrnConfig,
     table: &toml::Value,
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
     extra_pythonpath: &mut Vec<String>,
+    extra_opts: &mut ExtraPytestDiscoveryOpts,
     pyrn_overrides: PyrnDiscoveryOverrides,
 ) {
     if let Some(v) = extract_toml_str_list(table.get("testpaths")) {
@@ -1019,6 +1087,7 @@ fn apply_toml_pytest_table(
     if !tokens.is_empty() {
         *config_addopts_tokens = tokens;
     }
+    extra_opts.apply_from_toml_table(table);
 }
 
 fn apply_ini_pytest_entries(
@@ -1027,6 +1096,7 @@ fn apply_ini_pytest_entries(
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
     extra_pythonpath: &mut Vec<String>,
+    extra_opts: &mut ExtraPytestDiscoveryOpts,
     pyrn_overrides: PyrnDiscoveryOverrides,
 ) {
     if !pyrn_overrides.testpaths
@@ -1076,6 +1146,7 @@ fn apply_ini_pytest_entries(
     if let Some(raw) = entries.get("addopts") {
         *config_addopts_tokens = split_shell_tokens(raw);
     }
+    extra_opts.apply_from_ini_entries(entries);
 }
 
 fn load_explicit_pytest_config_file(
@@ -1084,6 +1155,7 @@ fn load_explicit_pytest_config_file(
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
     extra_pythonpath: &mut Vec<String>,
+    extra_opts: &mut ExtraPytestDiscoveryOpts,
 ) {
     let Some(text) = read_text_lossy(cfg_path) else {
         return;
@@ -1104,6 +1176,7 @@ fn load_explicit_pytest_config_file(
     *explicit_testpaths = false;
     config_addopts_tokens.clear();
     extra_pythonpath.clear();
+    extra_opts.clear();
 
     let no_overrides = PyrnDiscoveryOverrides::default();
     if is_toml {
@@ -1115,6 +1188,7 @@ fn load_explicit_pytest_config_file(
                     explicit_testpaths,
                     config_addopts_tokens,
                     extra_pythonpath,
+                    extra_opts,
                     no_overrides,
                 );
             } else if let Some(tbl) = val
@@ -1129,6 +1203,7 @@ fn load_explicit_pytest_config_file(
                     explicit_testpaths,
                     config_addopts_tokens,
                     extra_pythonpath,
+                    extra_opts,
                     no_overrides,
                 );
             } else if let Some(tbl) = val
@@ -1142,6 +1217,7 @@ fn load_explicit_pytest_config_file(
                     explicit_testpaths,
                     config_addopts_tokens,
                     extra_pythonpath,
+                    extra_opts,
                     no_overrides,
                 );
             }
@@ -1155,6 +1231,7 @@ fn load_explicit_pytest_config_file(
             explicit_testpaths,
             config_addopts_tokens,
             extra_pythonpath,
+            extra_opts,
             PyrnDiscoveryOverrides::default(),
         );
     }
@@ -1166,6 +1243,7 @@ fn inspect_project_pytest_configs(
     explicit_testpaths: &mut bool,
     config_addopts_tokens: &mut Vec<String>,
     extra_pythonpath: &mut Vec<String>,
+    extra_opts: &mut ExtraPytestDiscoveryOpts,
 ) {
     // Record discovery fields explicitly overridden by `.pyrn.toml`, `pyrn.toml`, or `[tool.pyrn]`
     // so lower-precedence native `pytest.toml` / `[tool.pytest]` defaults never clobber them.
@@ -1214,6 +1292,7 @@ fn inspect_project_pytest_configs(
                     explicit_testpaths,
                     config_addopts_tokens,
                     extra_pythonpath,
+                    extra_opts,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some(native_toml.to_owned());
@@ -1228,6 +1307,7 @@ fn inspect_project_pytest_configs(
                 if !toks.is_empty() {
                     *config_addopts_tokens = toks;
                 }
+                extra_opts.apply_from_toml_table(tbl);
             }
             return;
         }
@@ -1245,6 +1325,7 @@ fn inspect_project_pytest_configs(
                     explicit_testpaths,
                     config_addopts_tokens,
                     extra_pythonpath,
+                    extra_opts,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some(ini_name.to_owned());
@@ -1261,6 +1342,7 @@ fn inspect_project_pytest_configs(
                 if let Some(raw) = entries.get("addopts") {
                     *config_addopts_tokens = split_shell_tokens(raw);
                 }
+                extra_opts.apply_from_ini_entries(&entries);
             }
             return;
         }
@@ -1283,6 +1365,7 @@ fn inspect_project_pytest_configs(
                     explicit_testpaths,
                     config_addopts_tokens,
                     extra_pythonpath,
+                    extra_opts,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some("pyproject.toml".to_owned());
@@ -1297,6 +1380,7 @@ fn inspect_project_pytest_configs(
                 if !toks.is_empty() {
                     *config_addopts_tokens = toks;
                 }
+                extra_opts.apply_from_toml_table(tbl);
             }
             return;
         }
@@ -1312,6 +1396,7 @@ fn inspect_project_pytest_configs(
                     explicit_testpaths,
                     config_addopts_tokens,
                     extra_pythonpath,
+                    extra_opts,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some("pyproject.toml".to_owned());
@@ -1326,6 +1411,7 @@ fn inspect_project_pytest_configs(
                 if !toks.is_empty() {
                     *config_addopts_tokens = toks;
                 }
+                extra_opts.apply_from_toml_table(tbl);
             }
             return;
         }
@@ -1343,6 +1429,7 @@ fn inspect_project_pytest_configs(
                     explicit_testpaths,
                     config_addopts_tokens,
                     extra_pythonpath,
+                    extra_opts,
                     pyrn_overrides,
                 );
                 cfg.pytest_config_source = Some(fname.to_owned());
@@ -1359,6 +1446,7 @@ fn inspect_project_pytest_configs(
                 if let Some(raw) = entries.get("addopts") {
                     *config_addopts_tokens = split_shell_tokens(raw);
                 }
+                extra_opts.apply_from_ini_entries(&entries);
             }
             return;
         }
@@ -1528,6 +1616,7 @@ fn resolve_effective_discovery_config_with_env(
     let mut explicit_testpaths = base.testpaths != vec!["tests".to_owned()];
     let mut config_addopts_tokens = Vec::new();
     let mut extra_pythonpath = Vec::new();
+    let mut extra_opts = ExtraPytestDiscoveryOpts::default();
 
     let mut cli_config_file: Option<PathBuf> = None;
     let mut cli_overrides = Vec::new();
@@ -1572,6 +1661,7 @@ fn resolve_effective_discovery_config_with_env(
             &mut explicit_testpaths,
             &mut config_addopts_tokens,
             &mut extra_pythonpath,
+            &mut extra_opts,
         );
     } else {
         inspect_project_pytest_configs(
@@ -1580,8 +1670,42 @@ fn resolve_effective_discovery_config_with_env(
             &mut explicit_testpaths,
             &mut config_addopts_tokens,
             &mut extra_pythonpath,
+            &mut extra_opts,
         );
     }
+
+    let apply_addopts_ini_overrides =
+        |tokens: &[String], extra_opts: &mut ExtraPytestDiscoveryOpts| {
+            if tokens.is_empty() {
+                return;
+            }
+            let mut addopts_cfg = None;
+            let mut addopts_overrides = Vec::new();
+            let mut addopts_doc = false;
+            parse_pytest_override_args(
+                tokens,
+                &mut addopts_cfg,
+                &mut addopts_overrides,
+                &mut addopts_doc,
+            );
+            for (key, val) in addopts_overrides {
+                match key.as_str() {
+                    "usefixtures" => {
+                        extra_opts.usefixtures = split_ini_values(&val);
+                    }
+                    "asyncio_default_fixture_loop_scope" => {
+                        extra_opts.asyncio_fixture_loop_scope = Some(val.trim().to_owned());
+                    }
+                    "asyncio_default_test_loop_scope" => {
+                        extra_opts.asyncio_test_loop_scope = Some(val.trim().to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+    // Apply `-o` overrides embedded inside config `addopts` BEFORE explicit `PYTEST_ADDOPTS`/CLI `-o`.
+    apply_addopts_ini_overrides(&config_addopts_tokens, &mut extra_opts);
 
     let mut addopts_doctest = config_addopts_tokens
         .iter()
@@ -1618,11 +1742,21 @@ fn resolve_effective_discovery_config_with_env(
             "pythonpath" => {
                 extend_unique_strings(&mut extra_pythonpath, split_ini_values(&val));
             }
+            "usefixtures" => {
+                extra_opts.usefixtures = split_ini_values(&val);
+            }
+            "asyncio_default_fixture_loop_scope" => {
+                extra_opts.asyncio_fixture_loop_scope = Some(val.trim().to_owned());
+            }
+            "asyncio_default_test_loop_scope" => {
+                extra_opts.asyncio_test_loop_scope = Some(val.trim().to_owned());
+            }
             "addopts" => {
                 config_addopts_tokens = split_shell_tokens(&val);
                 addopts_doctest = config_addopts_tokens
                     .iter()
                     .any(|t| t == "--doctest-modules");
+                apply_addopts_ini_overrides(&config_addopts_tokens, &mut extra_opts);
             }
             _ => {}
         }
@@ -1649,12 +1783,15 @@ fn resolve_effective_discovery_config_with_env(
     collect_report_outputs_from_tokens(&env_tokens, &mut configured_report_outputs);
     collect_report_outputs_from_tokens(options.extra_pytest_args, &mut configured_report_outputs);
 
+    let asyncio_stateful_loop_scope = extra_opts.has_stateful_asyncio_loop_scope();
     EffectiveDiscoveryConfig {
         config: cfg,
         doctest_modules: cli_doctest_modules || addopts_doctest,
         explicit_testpaths,
         active_plugins,
         extra_pythonpath,
+        usefixtures: extra_opts.usefixtures,
+        asyncio_stateful_loop_scope,
         configured_report_outputs,
     }
 }
@@ -5190,6 +5327,84 @@ fn is_known_non_fixture_module_root(top_pkg: &str) -> bool {
             | "gc"
             | "atexit"
             | "builtins"
+            | "hmac"
+            | "shlex"
+            | "ssl"
+            | "zoneinfo"
+            | "ipaddress"
+            | "ctypes"
+            | "html"
+            | "calendar"
+            | "lzma"
+            | "bz2"
+            | "select"
+            | "selectors"
+            | "runpy"
+            | "site"
+            | "sysconfig"
+            | "dis"
+            | "mmap"
+            | "filecmp"
+            | "mimetypes"
+            | "webbrowser"
+            | "wsgiref"
+            | "zipimport"
+            | "graphlib"
+            | "getopt"
+            | "getpass"
+            | "linecache"
+            | "marshal"
+            | "py_compile"
+            | "reprlib"
+            | "smtplib"
+            | "socketserver"
+            | "trace"
+            | "tokenize"
+            | "token"
+            | "keyword"
+            | "faulthandler"
+            | "colorsys"
+            | "compileall"
+            | "dbm"
+            | "fcntl"
+            | "fileinput"
+            | "ftplib"
+            | "grp"
+            | "imaplib"
+            | "mailbox"
+            | "modulefinder"
+            | "msvcrt"
+            | "netrc"
+            | "ntpath"
+            | "opcode"
+            | "optparse"
+            | "poplib"
+            | "posixpath"
+            | "profile"
+            | "pstats"
+            | "pty"
+            | "pwd"
+            | "pyclbr"
+            | "pydoc"
+            | "quopri"
+            | "readline"
+            | "resource"
+            | "rlcompleter"
+            | "sched"
+            | "spwd"
+            | "stringprep"
+            | "symtable"
+            | "syslog"
+            | "termios"
+            | "tty"
+            | "turtle"
+            | "uu"
+            | "venv"
+            | "wave"
+            | "winreg"
+            | "winsound"
+            | "xmlrpc"
+            | "zipapp"
             | "flask"
             | "django"
             | "fastapi"
@@ -5545,6 +5760,7 @@ fn parse_module_fixtures_recursive(
                                 || sub.dynamic_class_scope
                             {
                                 summary.unresolved_imported_names.insert(alias);
+                                summary.dynamic_module_scope = true;
                             }
                         }
                     }
@@ -5558,6 +5774,12 @@ fn parse_module_fixtures_recursive(
                         summary.dynamic_module_scope = true;
                     }
                     ParsedFromImportItems::Named(pairs) => {
+                        // An unresolvable external `from <pkg> import <sym>` into `conftest.py` or
+                        // a plugin module may bind an `autouse=True` module/package-scoped fixture
+                        // into module globals (activating even for parameterless tests).
+                        if !pairs.is_empty() {
+                            summary.dynamic_module_scope = true;
+                        }
                         for (_, alias) in pairs {
                             summary.unresolved_imported_names.insert(alias);
                         }
@@ -6065,14 +6287,14 @@ fn resolve_test_file_direct_fixture_imports(
                             {
                                 continue;
                             }
-                            if requested.contains(&alias)
-                                && (sub.unresolved_imported_names.contains(&orig)
-                                    || sub.has_unresolved_wildcard_or_plugin
-                                    || sub.dynamic_module_scope
-                                    || sub.dynamic_package_scope
-                                    || sub.dynamic_class_scope)
+                            if sub.unresolved_imported_names.contains(&orig)
+                                || sub.has_unresolved_wildcard_or_plugin
+                                || sub.dynamic_module_scope
+                                || sub.dynamic_package_scope
+                                || sub.dynamic_class_scope
                             {
                                 summary.unresolved_imported_names.insert(alias);
+                                summary.dynamic_module_scope = true;
                             }
                         }
                     }
@@ -6087,10 +6309,14 @@ fn resolve_test_file_direct_fixture_imports(
                         summary.dynamic_module_scope = true;
                     }
                     ParsedFromImportItems::Named(pairs) => {
+                        // An unresolvable external `from <pkg> import <sym>` directly in a test
+                        // file may bind an `autouse=True` module-scoped fixture into module
+                        // globals (activating even for parameterless tests); fail closed.
+                        if !pairs.is_empty() {
+                            summary.dynamic_module_scope = true;
+                        }
                         for (_, alias) in pairs {
-                            if requested.contains(&alias) {
-                                summary.unresolved_imported_names.insert(alias);
-                            }
+                            summary.unresolved_imported_names.insert(alias);
                         }
                     }
                 }
@@ -7249,11 +7475,16 @@ pub(crate) fn discover_test_files_with_options_and_env(
 
         let parent_dir = abs_path.parent().unwrap_or(&root_canon);
         let conftest_scope = conftest_effective_cache.get(parent_dir);
-        let extracted_fixtures = if is_py {
+        let mut extracted_fixtures = if is_py {
             extract_test_requested_fixtures(&content, &cfg.python_functions, &cfg.python_classes)
         } else {
             ExtractedTestFixtures::default()
         };
+        if is_py && !effective.usefixtures.is_empty() {
+            extracted_fixtures
+                .names
+                .extend(effective.usefixtures.iter().cloned());
+        }
         let requested_fixtures = &extracted_fixtures.names;
 
         let uses_unresolved_conftest_fixture = conftest_scope.is_some_and(|scope| {
@@ -7325,13 +7556,16 @@ pub(crate) fn discover_test_files_with_options_and_env(
         let inline_module_fixture = is_py
             && (contains_module_or_package_fixture(&content)
                 || inline_fixture_scopes.has_module_or_dynamic);
+        let asyncio_stateful_loop =
+            is_py && effective.asyncio_stateful_loop_scope && content.contains("async def ");
         let has_module_fixture = inline_module_fixture
             || uses_conftest_module
             || uses_conftest_package
             || uses_unresolved_conftest_fixture
             || direct_mod
             || direct_pkg
-            || extracted_fixtures.has_dynamic_request;
+            || extracted_fixtures.has_dynamic_request
+            || asyncio_stateful_loop;
         let mut file_hints = if is_py {
             detect_file_hints(&content)
         } else {

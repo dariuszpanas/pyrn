@@ -1487,11 +1487,20 @@ async fn pr89_imported_and_pytest_plugins_fixture_scopes_guard_cold_sharding() {
             .collect();
         fs::write(root.join("tests/plug/test_uses_plug.py"), plug_tests).unwrap();
 
-        // Unresolvable named external import in `tests/ext/conftest.py` pins tests requesting the
-        // unresolved name while keeping builtin/local-only tests cold-shardable.
+        // Unresolvable named external import in `tests/ext/conftest.py` fails closed on ALL tests
+        // under it (including builtin/parameterless tests) because the imported symbol may be an
+        // `autouse=True` module-scoped fixture bound into `conftest.py` module globals.
         fs::write(
             root.join("tests/ext/conftest.py"),
             "from external_opaque_pkg import ext_lease\n",
+        )
+        .unwrap();
+        // Stdlib imports in `tests/ext_stdlib/conftest.py` never bind `autouse=True` fixtures,
+        // keeping builtin/local-only tests cold-shardable.
+        fs::create_dir_all(root.join("tests/ext_stdlib")).unwrap();
+        fs::write(
+            root.join("tests/ext_stdlib/conftest.py"),
+            "from pathlib import Path\nfrom typing import Any\n",
         )
         .unwrap();
         // Unresolvable external `pytest_plugins` in `tests/ext_plug/conftest.py` fails closed on
@@ -1524,6 +1533,11 @@ async fn pr89_imported_and_pytest_plugins_fixture_scopes_guard_cold_sharding() {
         fs::write(root.join("tests/ext/test_ext_lease.py"), ext_mystery).unwrap();
         fs::write(root.join("tests/ext/test_builtin_only.py"), ext_builtins).unwrap();
         fs::write(
+            root.join("tests/ext_stdlib/test_builtin_only.py"),
+            ext_builtins,
+        )
+        .unwrap();
+        fs::write(
             root.join("tests/ext_plug/test_plug_mystery.py"),
             ext_plugin_mystery,
         )
@@ -1539,16 +1553,20 @@ async fn pr89_imported_and_pytest_plugins_fixture_scopes_guard_cold_sharding() {
 
         assert!(find("tests/plug/test_uses_plug.py").has_module_fixture);
         assert!(find("tests/ext/test_ext_lease.py").has_module_fixture);
+        assert!(
+            find("tests/ext/test_builtin_only.py").has_module_fixture,
+            "unresolved non-stdlib from-import in conftest.py must fail closed even for builtin-only tests"
+        );
         assert!(find("tests/ext_plug/test_plug_mystery.py").has_module_fixture);
         assert!(
             find("tests/ext_plug/test_plug_parameterless.py").has_module_fixture,
             "unresolved pytest_plugins must fail closed on parameterless tests too"
         );
         assert!(
-            !find("tests/ext/test_builtin_only.py").has_module_fixture,
-            "builtin pytest fixtures + parametrize args + local function fixture must stay shardable"
+            !find("tests/ext_stdlib/test_builtin_only.py").has_module_fixture,
+            "stdlib conftest imports + builtin pytest fixtures + local function fixture must stay shardable"
         );
-        let f_builtin = find("tests/ext/test_builtin_only.py");
+        let f_builtin = find("tests/ext_stdlib/test_builtin_only.py");
         let (_q, u_builtin, _) = AffinityWorkQueue::build(
             std::slice::from_ref(&f_builtin),
             &TimingHistory::default(),
@@ -5071,4 +5089,396 @@ async fn pr93_pytest_plugins_env_guards_cold_sharding_and_daemon_runs() {
 
     let _ = daemon_stop(root, &py, SlotRole::Agent, Some(daemon_cache.path())).await;
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn pr93_config_usefixtures_and_asyncio_loop_scope_guard_cold_sharding() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("usefixtures repo tempdir");
+    let root = dir.path();
+    let log_dir = tempfile::tempdir().expect("usefixtures log tempdir");
+    let cache = tempfile::tempdir().expect("usefixtures cache tempdir");
+
+    let guard_log = log_dir.path().join("guard_setup.log");
+    let guard_log_py = guard_log.to_string_lossy().replace('\\', "/");
+
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/conftest.py"),
+        format!(
+            concat!(
+                "import os, pathlib, pytest\n",
+                "LOG = pathlib.Path({log:?})\n",
+                "@pytest.fixture(scope='module')\n",
+                "def guard():\n",
+                "    with LOG.open('a', encoding='utf-8') as f:\n",
+                "        f.write(f'{{os.getpid()}}\\n')\n",
+                "    lines = [l for l in LOG.read_text(encoding='utf-8').splitlines() if l.strip()]\n",
+                "    assert len(lines) == 1, f'usefixtures module guard split across shards: {{lines}}'\n",
+                "    yield\n\n",
+                "@pytest.fixture\n",
+                "def func_fix():\n",
+                "    return 1\n",
+            ),
+            log = guard_log_py,
+        ),
+    )
+    .unwrap();
+    let paramless_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+    fs::write(root.join("tests/test_paramless.py"), &paramless_32).unwrap();
+    let async_32: String = (0..32)
+        .map(|i| format!("async def test_async_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+    fs::write(root.join("tests/test_async_only.py"), &async_32).unwrap();
+
+    // 1. `pytest.ini` `usefixtures = guard` pins 32 parameterless tests to 1 unit and passes 4w E2E.
+    fs::write(root.join("pytest.ini"), "[pytest]\nusefixtures = guard\n").unwrap();
+    let cfg_ini = PyrnConfig::load_from_dir(root);
+    let (files_ini, _) = discover_test_files_with_options(
+        root,
+        &["tests/test_paramless.py".to_owned()],
+        None,
+        &cfg_ini,
+        &DiscoveryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(files_ini.len(), 1);
+    assert!(
+        files_ini[0].has_module_fixture,
+        "pytest.ini usefixtures=guard must mark parameterless test file stateful"
+    );
+    let (_q, u_ini, _) =
+        AffinityWorkQueue::build(&files_ini, &TimingHistory::default(), 16, true, None, None);
+    assert_eq!(u_ini, 1);
+
+    let r_ini = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("4w cold run with pytest.ini usefixtures=guard");
+    assert_eq!(r_ini.exit_code, 0, "{r_ini:?}");
+    assert_eq!(r_ini.passed, 32);
+
+    // 2. CLI `-o usefixtures=func_fix` overrides `pytest.ini` `usefixtures = guard` -> shardable.
+    let (files_benign_o, _) = discover_test_files_with_options(
+        root,
+        &["tests/test_paramless.py".to_owned()],
+        None,
+        &cfg_ini,
+        &DiscoveryOptions {
+            extra_pytest_args: &["-o".to_owned(), "usefixtures=func_fix".to_owned()],
+            ..DiscoveryOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!files_benign_o[0].has_module_fixture);
+    let (_q, u_benign_o, _) = AffinityWorkQueue::build(
+        &files_benign_o,
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        u_benign_o >= 4,
+        "benign -o usefixtures=func_fix must cold-shard into >= 4 units, got {u_benign_o}"
+    );
+
+    // 3. No config `usefixtures` + CLI `-o usefixtures=guard` -> pinned (`1` unit) and passes 4w E2E.
+    fs::remove_file(root.join("pytest.ini")).unwrap();
+    let _ = fs::remove_file(&guard_log);
+    let cfg_plain = PyrnConfig::load_from_dir(root);
+    let (files_cli_o, _) = discover_test_files_with_options(
+        root,
+        &["tests/test_paramless.py".to_owned()],
+        None,
+        &cfg_plain,
+        &DiscoveryOptions {
+            extra_pytest_args: &["-o".to_owned(), "usefixtures=guard".to_owned()],
+            ..DiscoveryOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(files_cli_o[0].has_module_fixture);
+    let (_q, u_cli_o, _) = AffinityWorkQueue::build(
+        &files_cli_o,
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(u_cli_o, 1);
+
+    let r_cli_o = execute_cold_run(&RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: py.clone(),
+        targets: vec!["tests/test_paramless.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        cache_dir: Some(cache.path().to_path_buf()),
+        extra_pytest_args: vec!["-o".to_owned(), "usefixtures=guard".to_owned()],
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("4w cold run with -o usefixtures=guard");
+    assert_eq!(r_cli_o.exit_code, 0, "{r_cli_o:?}");
+    assert_eq!(r_cli_o.passed, 32);
+
+    // 4. `pyproject.toml [tool.pytest.ini_options]` `usefixtures = ["func_fix"]` stays shardable,
+    //    while `usefixtures = ["external_unknown_guard"]` fails closed (`1` unit).
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nusefixtures = [\"func_fix\"]\n",
+    )
+    .unwrap();
+    let cfg_toml_safe = PyrnConfig::load_from_dir(root);
+    let (f_toml_safe, _) = discover_test_files_with_options(
+        root,
+        &["tests/test_paramless.py".to_owned()],
+        None,
+        &cfg_toml_safe,
+        &DiscoveryOptions::default(),
+    )
+    .unwrap();
+    assert!(!f_toml_safe[0].has_module_fixture);
+    let (_q, u_toml_safe, _) = AffinityWorkQueue::build(
+        &f_toml_safe,
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(u_toml_safe >= 4);
+
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nusefixtures = [\"external_unknown_guard\"]\n",
+    )
+    .unwrap();
+    let cfg_toml_ext = PyrnConfig::load_from_dir(root);
+    let (f_toml_ext, _) = discover_test_files_with_options(
+        root,
+        &["tests/test_paramless.py".to_owned()],
+        None,
+        &cfg_toml_ext,
+        &DiscoveryOptions::default(),
+    )
+    .unwrap();
+    assert!(f_toml_ext[0].has_module_fixture);
+
+    // 5. `asyncio_default_fixture_loop_scope = "module"` pins `async def` files while keeping
+    //    sync-only files shardable; `-o asyncio_default_fixture_loop_scope=function` overrides.
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nasyncio_default_fixture_loop_scope = \"module\"\n",
+    )
+    .unwrap();
+    let cfg_async = PyrnConfig::load_from_dir(root);
+    let (f_async_all, _) = discover_test_files_with_options(
+        root,
+        &[
+            "tests/test_async_only.py".to_owned(),
+            "tests/test_paramless.py".to_owned(),
+        ],
+        None,
+        &cfg_async,
+        &DiscoveryOptions::default(),
+    )
+    .unwrap();
+    let async_file = f_async_all
+        .iter()
+        .find(|f| f.rel_path == "tests/test_async_only.py")
+        .unwrap();
+    let sync_file = f_async_all
+        .iter()
+        .find(|f| f.rel_path == "tests/test_paramless.py")
+        .unwrap();
+    assert!(
+        async_file.has_module_fixture,
+        "asyncio_default_fixture_loop_scope=module must pin async test files"
+    );
+    assert!(
+        !sync_file.has_module_fixture,
+        "asyncio_default_fixture_loop_scope=module must keep sync-only files shardable"
+    );
+    let (f_async_override, _) = discover_test_files_with_options(
+        root,
+        &["tests/test_async_only.py".to_owned()],
+        None,
+        &cfg_async,
+        &DiscoveryOptions {
+            extra_pytest_args: &[
+                "-o".to_owned(),
+                "asyncio_default_fixture_loop_scope=function".to_owned(),
+            ],
+            ..DiscoveryOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !f_async_override[0].has_module_fixture,
+        "-o asyncio_default_fixture_loop_scope=function must override config module loop scope"
+    );
+}
+
+#[tokio::test]
+async fn pr93_unresolved_external_from_imports_guard_parameterless_tests() {
+    let py = test_python();
+    let dir = tempfile::tempdir().expect("external from-import repo tempdir");
+    let root = dir.path();
+    let ext_site = tempfile::tempdir().expect("external_guard site tempdir");
+    let log_dir = tempfile::tempdir().expect("external_guard log tempdir");
+    let cache = tempfile::tempdir().expect("external_guard cache tempdir");
+
+    let cf_log = log_dir.path().join("cf_guard.log");
+    let cf_log_py = cf_log.to_string_lossy().replace('\\', "/");
+    let direct_log = log_dir.path().join("direct_guard.log");
+    let direct_log_py = direct_log.to_string_lossy().replace('\\', "/");
+
+    fs::write(
+        ext_site.path().join("external_guard.py"),
+        format!(
+            concat!(
+                "import os, pathlib, pytest\n",
+                "CF_LOG = pathlib.Path({cf_log:?})\n",
+                "DIRECT_LOG = pathlib.Path({direct_log:?})\n",
+                "@pytest.fixture(scope='module', autouse=True)\n",
+                "def guard():\n",
+                "    log = pathlib.Path(os.environ['PYRN_EXT_GUARD_LOG'])\n",
+                "    with log.open('a', encoding='utf-8') as f:\n",
+                "        f.write(f'{{os.getpid()}}\\n')\n",
+                "    lines = [l for l in log.read_text(encoding='utf-8').splitlines() if l.strip()]\n",
+                "    assert len(lines) == 1, f'external_guard autouse module fixture split: {{lines}}'\n",
+                "    yield\n",
+            ),
+            cf_log = cf_log_py,
+            direct_log = direct_log_py,
+        ),
+    )
+    .unwrap();
+
+    for sub in ["tests/cf_ext", "tests/direct_ext", "tests/stdlib_ok"] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    let paramless_32: String = (0..32)
+        .map(|i| format!("def test_case_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+
+    // 1. `conftest.py` with unresolved `from external_guard import guard` + 32 parameterless tests.
+    fs::write(
+        root.join("tests/cf_ext/conftest.py"),
+        "from external_guard import guard\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/cf_ext/test_paramless.py"), &paramless_32).unwrap();
+
+    // 2. Test file directly importing `from external_guard import guard` + 32 parameterless tests.
+    fs::write(
+        root.join("tests/direct_ext/test_direct.py"),
+        format!("from external_guard import guard\n\n{paramless_32}"),
+    )
+    .unwrap();
+
+    // 3. Stdlib `from pathlib import Path` / `from typing import Any` / `from hmac import compare_digest`
+    //    in both `conftest.py` and test file stays cold-shardable (`>= 4` units).
+    fs::write(
+        root.join("tests/stdlib_ok/conftest.py"),
+        "from pathlib import Path\nfrom typing import Any\nfrom hmac import compare_digest\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/stdlib_ok/test_stdlib.py"),
+        format!("from pathlib import Path\nfrom typing import Any\n\n{paramless_32}"),
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::default();
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    for pinned in [
+        "tests/cf_ext/test_paramless.py",
+        "tests/direct_ext/test_direct.py",
+    ] {
+        let f = find(pinned);
+        assert!(
+            f.has_module_fixture,
+            "{pinned} with unresolved non-stdlib from-import must fail closed"
+        );
+        let (_q, u, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(u, 1, "{pinned} must stay unsharded (1 unit), got {u}");
+    }
+
+    let stdlib_f = find("tests/stdlib_ok/test_stdlib.py");
+    assert!(
+        !stdlib_f.has_module_fixture,
+        "stdlib from-imports must remain cold-shardable"
+    );
+    let (_q, u_stdlib, _) = AffinityWorkQueue::build(
+        std::slice::from_ref(&stdlib_f),
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        u_stdlib >= 4,
+        "stdlib from-import control must cold-shard into >= 4 units, got {u_stdlib}"
+    );
+
+    // Live 4-worker cold runs proving BOTH `conftest.py` and direct test-file
+    // `from external_guard import guard` execute the external autouse module fixture once!
+    let ext_site_str = ext_site.path().to_string_lossy().into_owned();
+    let combined_pp = match std::env::var("PYTHONPATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            format!("{ext_site_str}{sep}{existing}")
+        }
+        _ => ext_site_str,
+    };
+
+    for (target, log_file) in [
+        ("tests/cf_ext/test_paramless.py", &cf_log_py),
+        ("tests/direct_ext/test_direct.py", &direct_log_py),
+    ] {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PYTHONPATH".to_owned(), combined_pp.clone());
+        env.insert("PYRN_EXT_GUARD_LOG".to_owned(), log_file.clone());
+        let rep = execute_cold_run(&RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            env_overrides: env,
+            test_timeout_secs: 30,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("4w cold run with external_guard from-import");
+        assert_eq!(rep.exit_code, 0, "{target} failed: {rep:?}");
+        assert_eq!(rep.passed, 32, "{target}");
+    }
 }
