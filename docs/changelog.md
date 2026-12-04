@@ -41,6 +41,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Preserve pytest's thread and unraisable exception handling by using the full test protocol
   while those built-in plugins are active. Background failures now honor warning filters,
   including `-W error`, and remain attributed to the test that produced them (`#113`).
+- Honor nonzero `session.exitstatus` changes made by `pytest_sessionfinish`, reporting
+  completion failures in the CLI, run report, and receipt, including failures in
+  `pytest_terminal_summary` callbacks. Warm runs with project/plugin
+  completion hooks now finalize their worker sessions before responding and start fresh
+  workers on the next request. Such runs do not seed test or empty-collection caches;
+  older cached passes are invalidated. Shutdown timeouts fail instead of returning success
+  while validation remains unfinished, and older daemons must be restarted (`#114`).
 
 ## [0.4.0] - 2026-12-04
 

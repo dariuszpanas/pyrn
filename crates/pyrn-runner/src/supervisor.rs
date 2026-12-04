@@ -311,7 +311,18 @@ impl LiveWorker {
                     ));
                 }
             }
-            Ok(Err(_)) | Err(()) => {
+            Ok(Err(err)) => {
+                errors.push(format!(
+                    "worker {} session shutdown failed: {err}",
+                    self.worker_id
+                ));
+                kill_process_tree(self.pid, &mut self.child).await;
+            }
+            Err(()) => {
+                errors.push(format!(
+                    "worker {} session shutdown timed out before completion",
+                    self.worker_id
+                ));
                 kill_process_tree(self.pid, &mut self.child).await;
             }
         }
@@ -1383,67 +1394,7 @@ async fn execute_cold_run_inner(
     )
     .await?;
 
-    // Shut down all ephemeral workers in parallel, collecting any session teardown failures while
-    // handing off ephemeral sandbox directory removal to background threads once each child exits.
-    let mut shut_handles = Vec::with_capacity(surviving_workers.len());
-    for w in surviving_workers {
-        let wid = w.worker_id.clone();
-        let lane = w.lane;
-        shut_handles.push(tokio::spawn(async move {
-            let errs = w.graceful_shutdown_collect_errors_async_cleanup().await;
-            (wid, lane, errs)
-        }));
-    }
-    let mut teardown_errors = Vec::new();
-    for h in shut_handles {
-        if let Ok((wid, lane, errs)) = h.await {
-            for (idx, msg) in errs.into_iter().enumerate() {
-                teardown_errors.push((wid.clone(), lane, idx, msg));
-            }
-        }
-    }
-    if !teardown_errors.is_empty() {
-        teardown_errors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        for (wid, lane, idx, msg) in teardown_errors {
-            let nodeid = if idx == 0 {
-                format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid}>")
-            } else {
-                format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid}#{idx}>")
-            };
-            report.errors += 1;
-            if cfg.ndjson {
-                emit_stream(&StreamEvent::TestFinished {
-                    nodeid: nodeid.clone(),
-                    outcome: TestOutcome::Error,
-                    duration_ms: 0.0,
-                    worker_id: wid.clone(),
-                    fast_path: false,
-                });
-            }
-            report.results.push(TestRecord {
-                nodeid,
-                outcome: TestOutcome::Error,
-                setup_ms: 0.0,
-                call_ms: 0.0,
-                teardown_ms: 0.0,
-                total_ms: 0.0,
-                worker_id: wid,
-                lane,
-                fast_path: false,
-                attempts: 1,
-                longrepr: Some(msg),
-            });
-        }
-        report.verdict = compute_verdict(
-            report.failed,
-            report.errors,
-            report.timed_out,
-            report.crashed,
-            report.flaky,
-            !report.collection_errors.is_empty(),
-        );
-        report.exit_code = report.verdict.exit_code();
-    }
+    finalize_worker_sessions(surviving_workers, &mut report, cfg).await;
 
     // Merge isolated per-worker sysmon coverage shards AND generate all requested reports +
     // enforce CLI/config `fail_under` inside ONE single Python subprocess.
@@ -1524,6 +1475,77 @@ async fn execute_cold_run_inner(
     Ok(report)
 }
 
+/// Finish worker sessions before returning a verified report, including warm completion hooks.
+pub(crate) async fn finalize_worker_sessions(
+    surviving_workers: Vec<LiveWorker>,
+    report: &mut RunReport,
+    cfg: &RunConfig,
+) {
+    // Shut down all ephemeral workers in parallel, collecting any session teardown failures while
+    // handing off ephemeral sandbox directory removal to background threads once each child exits.
+    let mut shut_handles = Vec::with_capacity(surviving_workers.len());
+    for w in surviving_workers {
+        let wid = w.worker_id.clone();
+        let lane = w.lane;
+        shut_handles.push((
+            wid,
+            lane,
+            tokio::spawn(async move { w.graceful_shutdown_collect_errors_async_cleanup().await }),
+        ));
+    }
+    let mut teardown_errors = Vec::new();
+    for (wid, lane, h) in shut_handles {
+        let errs = h
+            .await
+            .unwrap_or_else(|err| vec![format!("session shutdown task failed: {err}")]);
+        for (idx, msg) in errs.into_iter().enumerate() {
+            teardown_errors.push((wid.clone(), lane, idx, msg));
+        }
+    }
+    if !teardown_errors.is_empty() {
+        teardown_errors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        for (wid, lane, idx, msg) in teardown_errors {
+            let nodeid = if idx == 0 {
+                format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid}>")
+            } else {
+                format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid}#{idx}>")
+            };
+            report.errors += 1;
+            if cfg.ndjson {
+                emit_stream(&StreamEvent::TestFinished {
+                    nodeid: nodeid.clone(),
+                    outcome: TestOutcome::Error,
+                    duration_ms: 0.0,
+                    worker_id: wid.clone(),
+                    fast_path: false,
+                });
+            }
+            report.results.push(TestRecord {
+                nodeid,
+                outcome: TestOutcome::Error,
+                setup_ms: 0.0,
+                call_ms: 0.0,
+                teardown_ms: 0.0,
+                total_ms: 0.0,
+                worker_id: wid,
+                lane,
+                fast_path: false,
+                attempts: 1,
+                longrepr: Some(msg),
+            });
+        }
+        report.verdict = compute_verdict(
+            report.failed,
+            report.errors,
+            report.timed_out,
+            report.crashed,
+            report.flaky,
+            !report.collection_errors.is_empty(),
+        );
+        report.exit_code = report.verdict.exit_code();
+    }
+}
+
 struct PoolExecState {
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
@@ -1532,6 +1554,7 @@ struct PoolExecState {
     shared_collect_errors: Arc<Mutex<Vec<String>>>,
     shared_empty_files: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     shared_dynamic_plugin: Arc<AtomicBool>,
+    shared_session_finalization: Arc<AtomicBool>,
     shared_deselected: Arc<AtomicUsize>,
     shared_failures: Arc<AtomicUsize>,
     next_recovery_id: Arc<AtomicUsize>,
@@ -1620,6 +1643,7 @@ impl PoolExecState {
             shared_collect_errors: Arc::new(Mutex::new(Vec::new())),
             shared_empty_files: Arc::new(Mutex::new(Vec::new())),
             shared_dynamic_plugin: Arc::new(AtomicBool::new(false)),
+            shared_session_finalization: Arc::new(AtomicBool::new(false)),
             shared_deselected: Arc::new(AtomicUsize::new(0)),
             shared_failures: Arc::new(AtomicUsize::new(0)),
             next_recovery_id: Arc::new(AtomicUsize::new(1)),
@@ -1657,6 +1681,7 @@ impl PoolExecState {
         let col_errs = Arc::clone(&self.shared_collect_errors);
         let empty_files_store = Arc::clone(&self.shared_empty_files);
         let dyn_plugin_flag = Arc::clone(&self.shared_dynamic_plugin);
+        let session_finalization_flag = Arc::clone(&self.shared_session_finalization);
         let desel = Arc::clone(&self.shared_deselected);
         let fail_cnt = Arc::clone(&self.shared_failures);
         let rec_seq = Arc::clone(&self.next_recovery_id);
@@ -1692,6 +1717,7 @@ impl PoolExecState {
                 col_errs,
                 empty_files_store,
                 dyn_plugin_flag,
+                session_finalization_flag,
                 desel,
                 fail_cnt,
                 abort_flag,
@@ -2026,6 +2052,10 @@ impl PoolExecState {
                             if rerun.dynamic_plugin_registered {
                                 self.shared_dynamic_plugin.store(true, Ordering::Release);
                             }
+                            if rerun.session_finalization_required {
+                                self.shared_session_finalization
+                                    .store(true, Ordering::Release);
+                            }
 
                             let mut handled: HashSet<String> = HashSet::new();
                             for (nid, out) in rerun.outcomes {
@@ -2244,6 +2274,9 @@ impl PoolExecState {
             empty_collected_files,
             empty_collection_cached: 0,
             dynamic_plugin_registered,
+            session_finalization_required: Some(
+                self.shared_session_finalization.load(Ordering::Acquire),
+            ),
         };
 
         Ok((report, surviving_workers))
@@ -2652,6 +2685,7 @@ async fn run_worker_loop(
     collect_errors: Arc<Mutex<Vec<String>>>,
     empty_files_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     dynamic_plugin_flag: Arc<AtomicBool>,
+    session_finalization_flag: Arc<AtomicBool>,
     deselected_counter: Arc<AtomicUsize>,
     failure_count: Arc<AtomicUsize>,
     abort_flag: Arc<AtomicBool>,
@@ -3002,6 +3036,9 @@ async fn run_worker_loop(
                         progress.on_unit_finished();
                         unit_finished = true;
                     }
+                    WorkerEvent::SessionFinalizationRequired => {
+                        session_finalization_flag.store(true, Ordering::Release);
+                    }
                     WorkerEvent::WorkerError { message } => {
                         collect_errors.lock().await.push(message);
                         if record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1) {
@@ -3244,6 +3281,9 @@ async fn run_worker_loop(
                         if rerun.dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
                         }
+                        if rerun.session_finalization_required {
+                            session_finalization_flag.store(true, Ordering::Release);
+                        }
 
                         let mut handled: HashSet<String> = HashSet::new();
                         {
@@ -3378,6 +3418,7 @@ struct FlakeRerunResult {
     fault_kind: Option<&'static str>,
     blamed_nodeid: Option<String>,
     dynamic_plugin_registered: bool,
+    session_finalization_required: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3399,6 +3440,7 @@ async fn run_single_unit_for_flake(
         fault_kind: None,
         blamed_nodeid: None,
         dynamic_plugin_registered: false,
+        session_finalization_required: false,
     };
     let cmd = WorkerCommand::RunUnit {
         unit_id: unit.unit_id.clone(),
@@ -3436,6 +3478,9 @@ async fn run_single_unit_for_flake(
                     if dynamic_plugin_registered {
                         res.dynamic_plugin_registered = true;
                     }
+                }
+                WorkerEvent::SessionFinalizationRequired => {
+                    res.session_finalization_required = true;
                 }
                 WorkerEvent::TestStart { nodeid, .. } => {
                     current_test = Some(nodeid);
@@ -3728,6 +3773,7 @@ pub fn empty_report(
         empty_collected_files: Vec::new(),
         empty_collection_cached: 0,
         dynamic_plugin_registered: false,
+        session_finalization_required: Some(false),
     }
 }
 

@@ -37,7 +37,8 @@ use crate::resources::{ResourceBudget, detect_worker_budget};
 use crate::scheduler::{AffinityWorkQueue, LastFailedStore, TimingHistory};
 use crate::supervisor::{
     ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports,
-    empty_report, execute_on_pool, find_daemon_root_seed_anchor, spawn_worker, spawn_worker_pool,
+    empty_report, execute_on_pool, finalize_worker_sessions, find_daemon_root_seed_anchor,
+    spawn_worker, spawn_worker_pool,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
@@ -1507,7 +1508,7 @@ async fn execute_daemon_run_locked(
 
     let run_subdir_conftests = collect_subdir_conftest_dirs(&rt.canon_root, &files);
     let taken_pool: Vec<LiveWorker> = std::mem::take(&mut rt.pool);
-    let (mut report, surviving) = execute_on_pool(
+    let (mut report, mut surviving) = execute_on_pool(
         taken_pool,
         queue,
         &rt.spawn_spec,
@@ -1525,6 +1526,14 @@ async fn execute_daemon_run_locked(
 
     rt.loaded_subdir_conftests.extend(run_subdir_conftests);
     rt.pool_has_executed_runs = true;
+
+    // Custom completion validation must run before the client sees success. Such
+    // sessions cannot stay warm; the next request transparently starts a new pool.
+    if report.session_finalization_required == Some(true) {
+        finalize_worker_sessions(std::mem::take(&mut surviving), &mut report, &run_cfg).await;
+        rt.loaded_subdir_conftests.clear();
+        rt.pool_has_executed_runs = false;
+    }
 
     if let Some(ref shard_dir) = cov_shard_dir {
         let target_cov = run_cfg
@@ -1932,6 +1941,11 @@ pub async fn execute_via_daemon_with_exclusions(
 
     match resp {
         DaemonResponse::RunResult { mut report } => {
+            if report.session_finalization_required.is_none() {
+                bail!(
+                    "daemon does not verify pytest session completion; restart the daemon before running tests"
+                );
+            }
             report.tier = cfg.tier;
             Ok(*report)
         }

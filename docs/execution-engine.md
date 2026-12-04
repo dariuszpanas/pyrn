@@ -7,7 +7,7 @@
 - **Self-contained worker materialization**: `pyrn_worker.py` is embedded into the Rust binary via `include_str!` and materialized outside the target repository at `<cache_dir>/<role>/<project_fp>/<runtime_fp[:16]>/pyrn_worker_<16hex>.py` using an atomic write-and-rename.
 - **Dedicated loopback TCP NDJSON channel & streaming cold dispatch**: The Rust supervisor binds `127.0.0.1:0` (`TCP_NODELAY`) and generates a random 128-bit hex `auth_token`. Workers connect back and authenticate with a `WorkerEvent::Hello` handshake; cold runs dispatch units as soon as each worker sends `Hello` (`spawn_and_execute_cold_streaming`) and clean up ephemeral sandboxes asynchronously after deterministic child exit waits and teardown error collection. Startup handshakes poll child exit status so worker boot errors fail fast with captured Python `stderr` instead of waiting for the startup timeout. Test `stdout` and `stderr` are drained independently on pipes with UTF-8 char-boundary-safe tail slicing, and lone UTF-16 surrogates are sanitized before TCP JSON serialization so test output can never corrupt the control protocol.
 - **Supervisor commands (`WorkerCommand`)**: `run_unit`, `invalidate`, `ping`, `shutdown`.
-- **Worker events (`WorkerEvent`)**: `hello`, `pong`, `invalidated`, `unit_collected`, `unit_collect_error`, `test_start`, `test_result`, `unit_done`, `worker_error`.
+- **Worker events (`WorkerEvent`)**: `hello`, `pong`, `invalidated`, `unit_collected`, `unit_collect_error`, `test_start`, `test_result`, `unit_done`, `session_finalization_required`, `worker_error`.
 
 ## Persistent live `pytest.Session` and pytest 9.2 `FixtureManager` rebinding
 
@@ -18,6 +18,28 @@ Each worker boots a single persistent `pytest.Config` and `pytest.Session` once 
 - **`O(N)` incremental collection filtering (`_WorkerPlugin.pytest_ignore_collect`)**: restricts each incremental `session.perform_collect(args=paths, genitems=True)` to the requested target files (including custom `pytest_collect_file` non-`.py` targets and directory subtrees) and their ancestor packages/directories, eliminating `O(N^2)` sibling directory re-scans while preserving `conftest.py`, package, nested directory, and nodeid parity. `_has_unverified_collection_hooks()` is cached per worker keyed by the active plugin set, and worker working directory (`os.chdir(project_root)`) is reset before each unit.
 - **Session keep-alive and teardown error propagation**: A synthetic `_KeepAliveItem` (`__pyrn_session_keepalive__`) attached to `session` is passed to `session._setupstate.teardown_exact(keepalive_sentinel)` after every work unit. Function, class, and module fixtures tear down cleanly between units while session-scoped fixtures stay alive; on graceful shutdown, `pyrn` passes the real `exitstatus` to `pytest_sessionfinish` (never passing `ExitCode.INTERRUPTED` on collection errors or when `TerminalReporter._keyboardinterrupt_memo is None`) and surfaces any session-fixture teardown failure in `RunReport` and the CLI exit code.
 - **Pytest 9.2+ `FixtureManager` node-identity rebinding (`_prepare_fixturemanager_for_unit`)**: Before each incremental collection, the worker prunes non-session node keys from `session._fixturemanager._node_autousenames` and `_arg2node2fixturedefs`, saves and rebinds `scope="session"` `FixtureDef` instances (preserving their `cached_result` and finalizers, and reusing the active same-parameter instance for parametrized session fixtures across `WorkUnit`s while letting pytest finalize the previous parameter instance before setting up a new parameter rather than stashing multiple parameters simultaneously) from subdirectory `conftest.py` modules, and repopulates `_pending_conftests` for both resolved and un-resolved/junctioned subdirectory `conftest.py` paths. Fresh `Directory` collector nodes therefore receive exact directory-scoped fixtures without losing session fixtures or weakening sibling `conftest.py` isolation.
+
+## Completion hooks and warm runs
+
+Project and third-party `pytest_sessionfinish` and `pytest_terminal_summary` hooks must complete
+before `pyrn` accepts a run. Pytest's built-in terminal reporter dispatches summary hooks during
+session completion, so custom summary validation requires the same finalization boundary.
+On shutdown, a new nonzero `session.exitstatus` set by a hook becomes a session teardown error
+in the run report and receipt, with CLI exit code `1`. Hook exceptions remain errors; an
+existing test failure is not counted again simply because its exit status remains nonzero.
+The diagnostic includes the status chosen by the hook. A shutdown that cannot complete
+within 15 seconds also fails the run.
+
+When these hooks are present, warm daemon runs finalize their worker sessions before returning
+the response, and the next request starts fresh workers. Each hook runs once per worker
+session, as in cold execution. Sessions using only pytest's built-in completion hooks retain
+the normal warm lifecycle. Restart older daemons after upgrading; clients reject responses
+that lack the session completion contract.
+
+Runs with project/plugin completion hooks do not seed test or empty-collection CAS entries,
+even when their hooks pass: external completion checks must run again on the next invocation.
+`RunReport.session_finalization_required` records this condition. The cache identity excludes
+entries produced before this contract, including historical passes that skipped validation.
 
 ## Affinity lanes and worker pool sizing
 

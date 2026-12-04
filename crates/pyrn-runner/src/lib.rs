@@ -1223,6 +1223,7 @@ pub async fn execute_unified_run_with_env(
         runtime_fp_opt.as_ref(),
     ) && daemon_env_matches
         && !has_session_teardown_error
+        && report.session_finalization_required == Some(false)
         && !report.dynamic_plugin_registered
         && !report.results.is_empty()
     {
@@ -1478,6 +1479,7 @@ pub async fn execute_unified_run_with_env(
         && !run_cfg.last_failed
         && !maxfail_aborted
         && !has_session_teardown_error
+        && report.session_finalization_required == Some(false)
         && report.collection_errors.is_empty()
         && !report.dynamic_plugin_registered
         && !report.empty_collected_files.is_empty()
@@ -2271,6 +2273,9 @@ fn compute_cas_env_fingerprint(
         hasher.update(data);
     };
     write_lp(&mut h, b"pyrn.cas-env.v3");
+    // Invalidate passes/empty-collection records created before completion hooks
+    // were finalized and excluded from caching, before attempting any lookup.
+    write_lp(&mut h, b"pyrn.session-completion.v1");
     write_lp(&mut h, base_env_fp.as_bytes());
     write_lp(&mut h, runtime_env_fp.as_bytes());
     match markers {
@@ -3608,6 +3613,13 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         empty_collected_files: Vec::new(),
         empty_collection_cached: 0,
         dynamic_plugin_registered: true,
+        session_finalization_required: match (
+            pass1.session_finalization_required,
+            pass2.session_finalization_required,
+        ) {
+            (Some(a), Some(b)) => Some(a || b),
+            _ => None,
+        },
     }
 }
 
