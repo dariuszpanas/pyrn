@@ -219,8 +219,9 @@ fn project_hints_cache() -> &'static RwLock<HashMap<PathBuf, ProjectWorkloadHint
 }
 
 fn detect_file_hints(content: &str) -> FileHints {
-    let has_strict_module_hook = contains_strict_module_hook(content);
-    let has_stateful_class = contains_stateful_class_hook(content);
+    let parsed_scopes = classify_parsed_fixture_scopes(content);
+    let has_strict_module_hook = contains_strict_module_hook(content) || parsed_scopes.has_package;
+    let has_stateful_class = contains_stateful_class_hook(content) || parsed_scopes.has_class;
     let has_blocking_io = BLOCKING_IO_INDICATORS
         .iter()
         .any(|pat| content.contains(pat))
@@ -2583,7 +2584,8 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
         while i < bytes.len() {
             let b = bytes[i];
             if let Some(q) = quote {
-                piece.push(b as char);
+                let ch = trimmed_start[i..].chars().next().unwrap_or(' ');
+                piece.push(ch);
                 if escape {
                     escape = false;
                 } else if b == b'\\' {
@@ -2591,7 +2593,7 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
                 } else if b == q {
                     quote = None;
                 }
-                i += 1;
+                i += ch.len_utf8();
                 continue;
             }
             if i + 2 < bytes.len()
@@ -3839,6 +3841,13 @@ fn split_top_level_args(args: &str) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ParsedFileFixtureScopes {
+    has_module_or_dynamic: bool,
+    has_package: bool,
+    has_class: bool,
+}
+
 fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
     let mut parsed = ParsedFixtureDecoratorArgs::default();
     let mut pos_idx = 0usize;
@@ -3857,7 +3866,7 @@ fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
             && k.trim().chars().all(is_py_ident_char)
         {
             let key = k.trim();
-            let val = v.trim();
+            let val = strip_balanced_outer_parens(v.trim());
             match key {
                 "scope" => {
                     if let Some(s) = strip_python_string_literal(val)
@@ -3884,7 +3893,8 @@ fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
             }
         } else {
             if pos_idx == 0 {
-                if let Some(s) = strip_python_string_literal(arg)
+                let unparen = strip_balanced_outer_parens(arg);
+                if let Some(s) = strip_python_string_literal(unparen)
                     && is_known_static_fixture_scope(&s)
                 {
                     parsed.scope = Some(s);
@@ -3896,6 +3906,24 @@ fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
         }
     }
     parsed
+}
+
+fn record_parsed_decorator_scope(
+    meta: &ParsedFixtureDecoratorArgs,
+    out: &mut ParsedFileFixtureScopes,
+) {
+    if meta.scope_is_dynamic {
+        out.has_module_or_dynamic = true;
+    }
+    match meta.scope.as_deref() {
+        Some("module") => out.has_module_or_dynamic = true,
+        Some("package") => {
+            out.has_module_or_dynamic = true;
+            out.has_package = true;
+        }
+        Some("class") => out.has_class = true,
+        _ => {}
+    }
 }
 
 fn extract_balanced_paren_inner(code: &str, open_idx: usize) -> Option<&str> {
@@ -3929,9 +3957,9 @@ fn extract_balanced_paren_inner(code: &str, open_idx: usize) -> Option<&str> {
     None
 }
 
-fn non_decorator_fixture_call_has_dynamic_scope(code: &str) -> bool {
+fn inspect_non_decorator_fixture_calls(code: &str, out: &mut ParsedFileFixtureScopes) {
     if !code.contains("fixture(") {
-        return false;
+        return;
     }
     let bytes = code.as_bytes();
     let mut quote: Option<u8> = None;
@@ -3955,52 +3983,71 @@ fn non_decorator_fixture_call_has_dynamic_scope(code: &str) -> bool {
             i += 1;
             continue;
         }
-        if code[i..].starts_with("pytest.fixture(")
+        if code[i..].starts_with("fixture(")
             && (i == 0 || !code[..i].chars().next_back().is_some_and(is_py_ident_char))
         {
-            let open_idx = i + "pytest.fixture".len();
+            let before = &code[..i];
+            let is_known_pytest_fixture_call = before.ends_with("pytest.")
+                || before.ends_with("pytest_asyncio.")
+                || before.ends_with("anyio.");
+            let open_idx = i + "fixture".len();
             if let Some(inner) = extract_balanced_paren_inner(code, open_idx) {
                 for raw_arg in split_top_level_args(inner) {
                     let arg = raw_arg.trim();
-                    if arg.starts_with('*') {
-                        return true;
+                    if arg.starts_with('*') && is_known_pytest_fixture_call {
+                        out.has_module_or_dynamic = true;
+                        continue;
                     }
                     if let Some((k, v)) = arg.split_once('=')
                         && k.trim() == "scope"
                     {
-                        let val = v.trim();
-                        if !strip_python_string_literal(val)
-                            .is_some_and(|s| is_known_static_fixture_scope(&s))
-                        {
-                            return true;
+                        let val = strip_balanced_outer_parens(v.trim());
+                        match strip_python_string_literal(val).as_deref() {
+                            Some("function" | "session") => {}
+                            Some("module") => out.has_module_or_dynamic = true,
+                            Some("package") => {
+                                out.has_module_or_dynamic = true;
+                                out.has_package = true;
+                            }
+                            Some("class") => out.has_class = true,
+                            _ => out.has_module_or_dynamic = true,
                         }
                     }
                 }
+            } else if is_known_pytest_fixture_call {
+                out.has_module_or_dynamic = true;
             }
         }
         i += 1;
     }
-    false
 }
 
-fn contains_dynamic_fixture_scope(content: &str) -> bool {
+fn classify_parsed_fixture_scopes(content: &str) -> ParsedFileFixtureScopes {
     if !content.contains("fixture") {
-        return false;
+        return ParsedFileFixtureScopes::default();
     }
+    let mut out = ParsedFileFixtureScopes::default();
     for (_, stmt) in split_python_logical_lines(content) {
         let code = stmt.trim();
         if code.is_empty() {
             continue;
         }
         if code.starts_with('@') {
-            if decorator_has_dynamic_fixture_scope(code) {
-                return true;
+            if is_fixture_decorator(code)
+                && let Some(open) = code.find('(')
+            {
+                if let Some(inner) = extract_balanced_paren_inner(code, open) {
+                    let meta = parse_fixture_decorator_args(inner);
+                    record_parsed_decorator_scope(&meta, &mut out);
+                } else {
+                    out.has_module_or_dynamic = true;
+                }
             }
-        } else if non_decorator_fixture_call_has_dynamic_scope(code) {
-            return true;
+        } else {
+            inspect_non_decorator_fixture_calls(code, &mut out);
         }
     }
-    false
+    out
 }
 
 fn parse_def_name_and_params(sig: &str) -> Option<(String, Vec<String>)> {
@@ -4066,49 +4113,24 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         return ConftestFixtureSummary::default();
     }
 
-    let lines: Vec<&str> = content.lines().collect();
     let mut defs = Vec::new();
-    let mut i = 0usize;
     let mut pending_fixture: Option<ParsedFixtureDecoratorArgs> = None;
-    let mut saw_unmatched_dynamic_scope = false;
+    let mut unmatched_scopes = ParsedFileFixtureScopes::default();
+    let mut non_decorator_scopes = ParsedFileFixtureScopes::default();
 
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
+    for (_, stmt) in split_python_logical_lines(content) {
+        let code = stmt.trim();
+        if code.is_empty() {
             continue;
         }
 
-        if trimmed.starts_with('@') {
-            let code = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        if code.starts_with('@') {
             if is_fixture_decorator(code) {
-                if pending_fixture.as_ref().is_some_and(|p| p.scope_is_dynamic) {
-                    saw_unmatched_dynamic_scope = true;
+                if let Some(prev) = pending_fixture.take() {
+                    record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
                 }
-                let mut combined = code.to_owned();
-                if let Some(open_pos) = combined.find('(') {
-                    let mut depth = 0isize;
-                    for ch in combined[open_pos..].chars() {
-                        match ch {
-                            '(' => depth += 1,
-                            ')' => depth -= 1,
-                            _ => {}
-                        }
-                    }
-                    while depth > 0 && i + 1 < lines.len() {
-                        i += 1;
-                        let next_code = lines[i].split('#').next().unwrap_or(lines[i]).trim();
-                        combined.push(' ');
-                        combined.push_str(next_code);
-                        for ch in next_code.chars() {
-                            match ch {
-                                '(' => depth += 1,
-                                ')' => depth -= 1,
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(inner) = extract_balanced_paren_inner(&combined, open_pos) {
+                if let Some(open_pos) = code.find('(') {
+                    if let Some(inner) = extract_balanced_paren_inner(code, open_pos) {
                         pending_fixture = Some(parse_fixture_decorator_args(inner));
                     } else {
                         pending_fixture = Some(ParsedFixtureDecoratorArgs {
@@ -4120,35 +4142,12 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                     pending_fixture = Some(ParsedFixtureDecoratorArgs::default());
                 }
             }
-            i += 1;
             continue;
         }
 
-        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+        if code.starts_with("def ") || code.starts_with("async def ") {
             if let Some(meta) = pending_fixture.take() {
-                let mut sig = trimmed.split('#').next().unwrap_or(trimmed).to_owned();
-                let mut depth = 0isize;
-                for ch in sig.chars() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                while depth > 0 && i + 1 < lines.len() {
-                    i += 1;
-                    let next_code = lines[i].split('#').next().unwrap_or(lines[i]).trim();
-                    sig.push(' ');
-                    sig.push_str(next_code);
-                    for ch in next_code.chars() {
-                        match ch {
-                            '(' => depth += 1,
-                            ')' => depth -= 1,
-                            _ => {}
-                        }
-                    }
-                }
-                if let Some((fn_name, params)) = parse_def_name_and_params(&sig) {
+                if let Some((fn_name, params)) = parse_def_name_and_params(code) {
                     let is_module_scope =
                         matches!(meta.scope.as_deref(), Some("module")) || meta.scope_is_dynamic;
                     let is_package_scope = matches!(meta.scope.as_deref(), Some("package"));
@@ -4156,7 +4155,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                     if meta.name_is_dynamic
                         && (is_module_scope || is_package_scope || is_class_scope)
                     {
-                        saw_unmatched_dynamic_scope = true;
+                        record_parsed_decorator_scope(&meta, &mut unmatched_scopes);
                     }
                     let has_explicit_name = meta.name_override.is_some();
                     let exposed_name = meta.name_override.unwrap_or_else(|| fn_name.clone());
@@ -4170,40 +4169,37 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                         autouse: meta.autouse,
                         params,
                     });
-                } else if meta.scope_is_dynamic {
-                    saw_unmatched_dynamic_scope = true;
+                } else {
+                    record_parsed_decorator_scope(&meta, &mut unmatched_scopes);
                 }
             }
-            i += 1;
             continue;
         }
 
-        // Non-decorator, non-def statement clears any stray pending decorator.
-        if pending_fixture.take().is_some_and(|p| p.scope_is_dynamic) {
-            saw_unmatched_dynamic_scope = true;
+        // Non-decorator, non-def statement clears any stray pending decorator and inspects
+        // non-decorator `pytest.fixture(...)` calls.
+        if let Some(prev) = pending_fixture.take() {
+            record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
         }
-        i += 1;
+        inspect_non_decorator_fixture_calls(code, &mut non_decorator_scopes);
     }
 
-    if pending_fixture.take().is_some_and(|p| p.scope_is_dynamic) {
-        saw_unmatched_dynamic_scope = true;
+    if let Some(prev) = pending_fixture.take() {
+        record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
     }
 
     let has_parsed_mod_or_pkg = defs.iter().any(|d| d.is_module_scope || d.is_package_scope);
     let has_parsed_pkg = defs.iter().any(|d| d.is_package_scope);
     let has_parsed_cls = defs.iter().any(|d| d.is_class_scope);
-    let has_non_decorator_dyn_call = content.contains("pytest.fixture(")
-        && split_python_logical_lines(content)
-            .into_iter()
-            .any(|(_, s)| {
-                let c = s.trim();
-                !c.starts_with('@') && non_decorator_fixture_call_has_dynamic_scope(c)
-            });
-    let dynamic_module_scope = saw_unmatched_dynamic_scope
-        || has_non_decorator_dyn_call
+    let dynamic_module_scope = unmatched_scopes.has_module_or_dynamic
+        || non_decorator_scopes.has_module_or_dynamic
         || (contains_module_or_package_fixture(content) && !has_parsed_mod_or_pkg);
-    let dynamic_package_scope = contains_strict_module_hook(content) && !has_parsed_pkg;
-    let dynamic_class_scope = contains_class_fixture(content) && !has_parsed_cls;
+    let dynamic_package_scope = unmatched_scopes.has_package
+        || non_decorator_scopes.has_package
+        || (contains_strict_module_hook(content) && !has_parsed_pkg);
+    let dynamic_class_scope = unmatched_scopes.has_class
+        || non_decorator_scopes.has_class
+        || (contains_class_fixture(content) && !has_parsed_cls);
 
     ConftestFixtureSummary {
         defs,
@@ -5284,7 +5280,7 @@ fn parse_class_header(stmt: &str) -> Option<(String, Vec<String>)> {
     }
 }
 
-fn decorator_has_dynamic_fixture_scope(code: &str) -> bool {
+fn decorator_has_stateful_fixture_scope(code: &str) -> bool {
     if !is_fixture_decorator(code) {
         return false;
     }
@@ -5294,7 +5290,8 @@ fn decorator_has_dynamic_fixture_scope(code: &str) -> bool {
     let Some(inner) = extract_balanced_paren_inner(code, open) else {
         return true;
     };
-    parse_fixture_decorator_args(inner).scope_is_dynamic
+    let meta = parse_fixture_decorator_args(inner);
+    meta.scope_is_dynamic || matches!(meta.scope.as_deref(), Some("class" | "module" | "package"))
 }
 
 fn parse_module_classes(content: &str) -> ParsedModuleClasses {
@@ -5336,7 +5333,7 @@ fn parse_module_classes(content: &str) -> ParsedModuleClasses {
             if let Some((_, active_cls)) = class_stack.last_mut() {
                 if contains_class_fixture(code)
                     || contains_module_or_package_fixture(code)
-                    || decorator_has_dynamic_fixture_scope(code)
+                    || decorator_has_stateful_fixture_scope(code)
                 {
                     active_cls.has_own_stateful_hook = true;
                 }
@@ -6162,9 +6159,14 @@ pub(crate) fn discover_test_files_with_options_and_env(
                         .any(|name| identifier_in_source(&content, name)))
         });
 
+        let inline_fixture_scopes = if is_py {
+            classify_parsed_fixture_scopes(&content)
+        } else {
+            ParsedFileFixtureScopes::default()
+        };
         let inline_module_fixture = is_py
             && (contains_module_or_package_fixture(&content)
-                || contains_dynamic_fixture_scope(&content));
+                || inline_fixture_scopes.has_module_or_dynamic);
         let has_module_fixture = inline_module_fixture
             || uses_conftest_module
             || uses_unresolved_conftest_fixture

@@ -2440,3 +2440,248 @@ async fn pr92_dynamic_fixture_scopes_fail_closed_and_preserve_empty_addopts_quot
         }
     }
 }
+
+#[tokio::test]
+async fn pr92_multiline_and_parenthesized_literal_fixture_scopes_guard_cold_sharding() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = tempfile::tempdir().expect("cache");
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests/cf_multiline")).unwrap();
+
+    // 1. Inline multiline `scope=\n"module"` with inline comments.
+    let mut ml_mod = String::from(concat!(
+        "import pytest\n\n",
+        "@pytest.fixture(\n",
+        "    # keep all 32 tests in one module instance\n",
+        "    scope=  # split across lines\n",
+        "    'module',\n",
+        ")\n",
+        "def shared_mod():\n",
+        "    state = {'calls': 0}\n",
+        "    yield state\n",
+        "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+    ));
+    for i in 0..32 {
+        ml_mod.push_str(&format!(
+            "def test_ml_mod_{i:02}(shared_mod):\n    shared_mod['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_multiline_mod.py"), ml_mod).unwrap();
+
+    // 2. Inline parenthesized literal `scope=(\n"module"\n)`.
+    let mut paren_mod = String::from(concat!(
+        "import pytest\n\n",
+        "@pytest.fixture(\n",
+        "    scope=(\n",
+        "        'module'\n",
+        "    )\n",
+        ")\n",
+        "def shared_paren():\n",
+        "    state = {'calls': 0}\n",
+        "    yield state\n",
+        "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+    ));
+    for i in 0..32 {
+        paren_mod.push_str(&format!(
+            "def test_paren_{i:02}(shared_paren):\n    shared_paren['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_paren_mod.py"), paren_mod).unwrap();
+
+    // 3. Inline multiline positional `@pytest.fixture(\n "module"\n)`.
+    let mut pos_mod = String::from(concat!(
+        "import pytest\n\n",
+        "@pytest.fixture(\n",
+        "    'module',\n",
+        ")\n",
+        "def shared_pos():\n",
+        "    return 1\n\n",
+    ));
+    for i in 0..32 {
+        pos_mod.push_str(&format!(
+            "def test_pos_{i:02}(shared_pos):\n    assert shared_pos == 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_pos_mod.py"), pos_mod).unwrap();
+
+    // 4. Inline multiline `scope=\n"class"` fixture.
+    let mut ml_cls = String::from(concat!(
+        "import pytest\n\n",
+        "@pytest.fixture(\n",
+        "    scope=\n",
+        "    'class'\n",
+        ")\n",
+        "def cls_state():\n",
+        "    state = {'calls': 0}\n",
+        "    yield state\n",
+        "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n\n",
+        "class TestMultilineCls:\n",
+    ));
+    for i in 0..32 {
+        ml_cls.push_str(&format!(
+            "    def test_cls_{i:02}(self, cls_state):\n        cls_state['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/test_multiline_cls.py"), ml_cls).unwrap();
+
+    // 5. Inline multiline `scope=\n"package"` fixture.
+    let mut ml_pkg = String::from(concat!(
+        "import pytest\n\n",
+        "@pytest.fixture(\n",
+        "    scope=\n",
+        "    'package'\n",
+        ")\n",
+        "def pkg_state():\n",
+        "    return {'ok': True}\n\n",
+    ));
+    for i in 0..32 {
+        ml_pkg.push_str(&format!(
+            "def test_pkg_{i:02}(pkg_state):\n    assert pkg_state['ok']\n"
+        ));
+    }
+    fs::write(root.join("tests/test_multiline_pkg.py"), ml_pkg).unwrap();
+
+    // 6. Multiline `scope=\n"function"` and parenthesized `scope=('function')` stay shardable.
+    let mut ml_fn = String::from(concat!(
+        "import pytest\n\n",
+        "@pytest.fixture(\n",
+        "    scope=\n",
+        "    ('function'),\n",
+        ")\n",
+        "def fresh_item():\n",
+        "    return 5\n\n",
+    ));
+    for i in 0..32 {
+        ml_fn.push_str(&format!(
+            "def test_fn_{i:02}(fresh_item):\n    assert fresh_item == 5\n"
+        ));
+    }
+    fs::write(root.join("tests/test_multiline_fn.py"), ml_fn).unwrap();
+
+    // 7. `conftest.py` with multiline `scope=\n"module"` and inline comments.
+    fs::write(
+        root.join("tests/cf_multiline/conftest.py"),
+        concat!(
+            "import pytest\n\n",
+            "@pytest.fixture(\n",
+            "    # module-scoped in conftest\n",
+            "    scope=  # comment\n",
+            "    ('module'),\n",
+            ")\n",
+            "def cf_ml_lease():\n",
+            "    state = {'calls': 0}\n",
+            "    yield state\n",
+            "    assert state['calls'] == 32, f\"expected 32 calls, got {state['calls']}\"\n",
+        ),
+    )
+    .unwrap();
+    let mut cf_user = String::new();
+    for i in 0..32 {
+        cf_user.push_str(&format!(
+            "def test_cf_ml_{i:02}(cf_ml_lease):\n    cf_ml_lease['calls'] += 1\n"
+        ));
+    }
+    fs::write(root.join("tests/cf_multiline/test_cf_user.py"), cf_user).unwrap();
+    let mut cf_other = String::new();
+    for i in 0..32 {
+        cf_other.push_str(&format!("def test_other_{i:02}():\n    assert True\n"));
+    }
+    fs::write(root.join("tests/cf_multiline/test_cf_other.py"), cf_other).unwrap();
+
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+    let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+    for rel in [
+        "tests/test_multiline_mod.py",
+        "tests/test_paren_mod.py",
+        "tests/test_pos_mod.py",
+        "tests/test_multiline_pkg.py",
+        "tests/cf_multiline/test_cf_user.py",
+    ] {
+        let f = find(rel);
+        assert!(
+            f.has_module_fixture,
+            "{rel} must detect multiline/parenthesized module or package fixture scope"
+        );
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, 1, "{rel} must stay unsharded (1 unit)");
+        let rec = recommend_worker_count(std::slice::from_ref(&f), &TimingHistory::default(), 16);
+        assert_eq!(rec, 1, "{rel} must recommend 1 worker on cold run");
+    }
+
+    let f_cls = find("tests/test_multiline_cls.py");
+    assert!(
+        has_stateful_class(&f_cls.abs_path),
+        "multiline class-scoped fixture must set has_stateful_class"
+    );
+    let (_q, cls_units, _) = AffinityWorkQueue::build(
+        std::slice::from_ref(&f_cls),
+        &TimingHistory::default(),
+        16,
+        true,
+        None,
+        None,
+    );
+    assert_eq!(
+        cls_units, 1,
+        "multiline class-scoped fixture must stay 1 unit"
+    );
+
+    let f_pkg = find("tests/test_multiline_pkg.py");
+    assert!(
+        has_strict_module_hook(&f_pkg.abs_path),
+        "multiline package-scoped fixture must set has_strict_module_hook"
+    );
+
+    for rel in [
+        "tests/test_multiline_fn.py",
+        "tests/cf_multiline/test_cf_other.py",
+    ] {
+        let f = find(rel);
+        assert!(!f.has_module_fixture && !has_stateful_class(&f.abs_path));
+        let (_q, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(&f),
+            &TimingHistory::default(),
+            16,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            units >= 4,
+            "{rel} must still cold-shard across workers, got {units}"
+        );
+    }
+
+    for target in [
+        "tests/test_multiline_mod.py",
+        "tests/test_paren_mod.py",
+        "tests/test_multiline_cls.py",
+        "tests/cf_multiline/test_cf_user.py",
+    ] {
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec![target.to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("multiline literal scope cold run");
+        assert_eq!(r_cold.exit_code, 0, "{target} cold run failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 32, "{target} expected 32 passed");
+    }
+}
