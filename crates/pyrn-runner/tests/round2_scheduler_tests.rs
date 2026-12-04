@@ -1855,3 +1855,184 @@ async fn pr89_imported_autouse_and_renamed_fixture_bindings_guard_sharding() {
         assert_eq!(r_cold.passed, 64);
     }
 }
+
+#[tokio::test]
+async fn pr89_local_wrapper_fixture_and_scoped_parametrize_exclusions() {
+    let py = test_python();
+    let cfg = PyrnConfig::default();
+
+    // 1. Local function-scoped `wrapper(lease)` wrapping an imported module-scoped `lease`
+    //    fixture AND a local `autouse=True` wrapper must propagate module scope.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\npythonpath = [\"tests\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/shared_fixtures.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module')\n",
+                "def lease():\n",
+                "    state = {'calls': 0}\n",
+                "    yield state\n",
+                "    assert state['calls'] == 64, f\"expected 64 calls, got {state['calls']}\"\n",
+            ),
+        )
+        .unwrap();
+
+        let mut wrap_body = String::from(concat!(
+            "import pytest\n",
+            "from shared_fixtures import lease\n\n",
+            "@pytest.fixture\n",
+            "def wrapper(lease):\n",
+            "    return lease\n\n",
+        ));
+        for i in 0..64 {
+            wrap_body.push_str(&format!(
+                "def test_step_{i:02}(wrapper):\n    wrapper['calls'] += 1\n"
+            ));
+        }
+        fs::write(root.join("tests/test_local_wrapper.py"), wrap_body).unwrap();
+
+        let mut autowrap_body = String::from(concat!(
+            "import pytest\n",
+            "from shared_fixtures import lease\n\n",
+            "@pytest.fixture(autouse=True)\n",
+            "def auto_wrapper(lease):\n",
+            "    return lease\n\n",
+        ));
+        for i in 0..64 {
+            autowrap_body.push_str(&format!("def test_auto_{i:02}():\n    assert True\n"));
+        }
+        fs::write(root.join("tests/test_local_autowrapper.py"), autowrap_body).unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        for rel in [
+            "tests/test_local_wrapper.py",
+            "tests/test_local_autowrapper.py",
+        ] {
+            let f = find(rel);
+            assert!(
+                f.has_module_fixture,
+                "{rel} must propagate imported module scope through local wrapper fixture"
+            );
+            let (_q, units, _) = AffinityWorkQueue::build(
+                std::slice::from_ref(&f),
+                &TimingHistory::default(),
+                16,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(units, 1, "{rel} must stay 1 shard");
+        }
+
+        // End-to-end 64-test cold run with 4 workers verifying `wrapper(lease)` stays unsharded.
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec!["tests/test_local_wrapper.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg)
+            .await
+            .expect("local wrapper cold");
+        assert_eq!(r_cold.exit_code, 0, "local wrapper cold failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 64);
+    }
+
+    // 2. Scoped `@pytest.mark.parametrize` exclusions: 1 test parametrizing `lease` MUST NOT hide
+    //    `lease` from 64 other tests requesting the imported module-scoped `lease` fixture, AND
+    //    `indirect=True` must NOT exclude `lease` either.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = tempfile::tempdir().expect("cache");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\npythonpath = [\"tests\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/shared_fixtures.py"),
+            concat!(
+                "import pytest\n\n",
+                "@pytest.fixture(scope='module')\n",
+                "def lease():\n",
+                "    state = {'calls': 0}\n",
+                "    yield state\n",
+                "    assert state['calls'] == 64, f\"expected 64 calls, got {state['calls']}\"\n",
+            ),
+        )
+        .unwrap();
+
+        let mut mixed_body = String::from(concat!(
+            "import pytest\n",
+            "from shared_fixtures import lease\n\n",
+            "@pytest.mark.parametrize('lease', [1, 2])\n",
+            "def test_override_param(lease):\n",
+            "    assert lease in (1, 2)\n\n",
+        ));
+        for i in 0..64 {
+            mixed_body.push_str(&format!(
+                "def test_real_{i:02}(lease):\n    lease['calls'] += 1\n"
+            ));
+        }
+        fs::write(root.join("tests/test_mixed_param.py"), mixed_body).unwrap();
+
+        let indirect_body = concat!(
+            "import pytest\n",
+            "from shared_fixtures import lease\n\n",
+            "@pytest.mark.parametrize('lease', list(range(64)), indirect=True)\n",
+            "def test_indirect_lease(lease):\n",
+            "    assert lease is not None\n",
+        );
+        fs::write(root.join("tests/test_indirect_param.py"), indirect_body).unwrap();
+
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        let find = |rel: &str| files.iter().find(|f| f.rel_path == rel).unwrap().clone();
+
+        for rel in ["tests/test_mixed_param.py", "tests/test_indirect_param.py"] {
+            let f = find(rel);
+            assert!(
+                f.has_module_fixture,
+                "{rel} must still detect imported module fixture `lease`"
+            );
+            let (_q, units, _) = AffinityWorkQueue::build(
+                std::slice::from_ref(&f),
+                &TimingHistory::default(),
+                16,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(units, 1, "{rel} must stay 1 shard");
+        }
+
+        // End-to-end cold run with 4 workers on `test_mixed_param.py` (2 override + 64 real = 66).
+        let run_cfg = RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py,
+            targets: vec!["tests/test_mixed_param.py".to_owned()],
+            workers: Some(4),
+            shard_heavy: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let r_cold = execute_cold_run(&run_cfg).await.expect("mixed param cold");
+        assert_eq!(r_cold.exit_code, 0, "mixed param cold failed: {r_cold:?}");
+        assert_eq!(r_cold.passed, 66);
+    }
+}

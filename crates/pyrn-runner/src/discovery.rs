@@ -4497,119 +4497,217 @@ fn parse_module_fixtures_recursive(
     summary
 }
 
-fn extract_parametrize_argnames(content: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    if !content.contains("parametrize") {
-        return names;
-    }
-    let lines: Vec<&str> = content.lines().collect();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let code = lines[i].split('#').next().unwrap_or(lines[i]).trim();
-        if code.starts_with('@')
-            && code.contains("parametrize(")
-            && let Some(open_pos) = code.find("parametrize(")
-        {
-            let mut combined = code[open_pos + "parametrize(".len()..].to_owned();
-            let mut depth = 1isize;
-            for ch in combined.chars() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-            }
-            while depth > 0 && i + 1 < lines.len() {
-                i += 1;
-                let next_code = lines[i].split('#').next().unwrap_or(lines[i]).trim();
-                combined.push(' ');
-                combined.push_str(next_code);
-                for ch in next_code.chars() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(first_arg) = split_top_level_args(&combined).first() {
-                let raw = first_arg
-                    .split_once('=')
-                    .map_or(first_arg.as_str(), |(_, v)| v.trim());
-                if let Some(s) = strip_python_string_literal(raw) {
+fn parse_parametrize_direct_argnames(call_inner: &str) -> BTreeSet<String> {
+    let args = split_top_level_args(call_inner);
+    let mut argnames: Vec<String> = Vec::new();
+    let mut indirect_all = false;
+    let mut indirect_subset: BTreeSet<String> = BTreeSet::new();
+
+    for (idx, raw_arg) in args.iter().enumerate() {
+        let trimmed = raw_arg.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "argnames" {
+                if let Some(s) = strip_python_string_literal(val) {
                     for part in s.split(',') {
                         let p = part.trim();
                         if !p.is_empty() && p.chars().all(is_py_ident_char) {
-                            names.insert(p.to_owned());
+                            argnames.push(p.to_owned());
                         }
                     }
-                } else if let Some(seq) = parse_string_sequence_literal(raw) {
+                } else if let Some(seq) = parse_string_sequence_literal(val) {
                     for p in seq {
                         let clean = p.trim();
                         if !clean.is_empty() && clean.chars().all(is_py_ident_char) {
-                            names.insert(clean.to_owned());
+                            argnames.push(clean.to_owned());
                         }
+                    }
+                }
+            } else if key == "indirect" {
+                if val == "False" || val == "0" || val == "None" {
+                    // Explicit false -> all argnames are direct.
+                } else if val == "True" || val == "1" {
+                    indirect_all = true;
+                } else if let Some(seq) = parse_string_sequence_literal(val) {
+                    indirect_subset.extend(seq);
+                } else {
+                    // Dynamic/unknown `indirect=...` expression fails closed (treat all as
+                    // potentially indirect fixtures so they are never excluded).
+                    indirect_all = true;
+                }
+            }
+        } else if idx == 0 {
+            if let Some(s) = strip_python_string_literal(trimmed) {
+                for part in s.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() && p.chars().all(is_py_ident_char) {
+                        argnames.push(p.to_owned());
+                    }
+                }
+            } else if let Some(seq) = parse_string_sequence_literal(trimmed) {
+                for p in seq {
+                    let clean = p.trim();
+                    if !clean.is_empty() && clean.chars().all(is_py_ident_char) {
+                        argnames.push(clean.to_owned());
                     }
                 }
             }
         }
-        i += 1;
     }
-    names
+
+    if indirect_all {
+        return BTreeSet::new();
+    }
+    argnames
+        .into_iter()
+        .filter(|name| !indirect_subset.contains(name))
+        .collect()
+}
+
+fn extract_parametrize_calls_direct_argnames(expr: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = expr[search_from..].find("parametrize(") {
+        let start = search_from + rel + "parametrize(".len();
+        let mut depth = 1isize;
+        let mut quote: Option<char> = None;
+        let mut escape = false;
+        let mut end = expr.len();
+        for (off, ch) in expr[start..].char_indices() {
+            if let Some(q) = quote {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + off;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.extend(parse_parametrize_direct_argnames(&expr[start..end]));
+        search_from = (end + 1).min(expr.len());
+    }
+    out
+}
+
+fn extract_usefixtures_names(expr: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = expr[search_from..].find("usefixtures(") {
+        let start = search_from + rel + "usefixtures(".len();
+        let rest = &expr[start..];
+        if let Some(close) = rest.find(')') {
+            for raw_arg in split_top_level_args(&rest[..close]) {
+                if let Some(s) = strip_python_string_literal(&raw_arg) {
+                    out.insert(s);
+                }
+            }
+            search_from = start + close + 1;
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn extract_test_requested_fixtures(content: &str) -> BTreeSet<String> {
     let mut requested = BTreeSet::new();
-    let param_names = extract_parametrize_argnames(content);
-    let lines: Vec<&str> = content.lines().collect();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let code = lines[i].split('#').next().unwrap_or(lines[i]).trim();
-        if code.contains("usefixtures(")
-            && let Some(pos) = code.find("usefixtures(")
-        {
-            let rest = &code[pos + "usefixtures(".len()..];
-            if let Some(close) = rest.find(')') {
-                for raw_arg in split_top_level_args(&rest[..close]) {
-                    if let Some(s) = strip_python_string_literal(&raw_arg) {
-                        requested.insert(s);
-                    }
-                }
-            }
+    let logical_lines = split_python_logical_lines(content);
+    let mut module_param_names = BTreeSet::<String>::new();
+    let mut class_stack: Vec<(usize, BTreeSet<String>)> = Vec::new();
+    let mut pending_param_names = BTreeSet::<String>::new();
+    let mut pending_indent: Option<usize> = None;
+
+    for (indent, stmt) in logical_lines {
+        let code = stmt.trim();
+        if code.is_empty() {
+            continue;
         }
+
+        if code.contains("usefixtures(") {
+            requested.extend(extract_usefixtures_names(code));
+        }
+
+        while class_stack
+            .last()
+            .is_some_and(|&(cls_indent, _)| indent <= cls_indent)
+        {
+            class_stack.pop();
+        }
+
+        if code.starts_with('@') {
+            if pending_indent != Some(indent) {
+                pending_param_names.clear();
+                pending_indent = Some(indent);
+            }
+            if code.contains("parametrize(") {
+                pending_param_names.extend(extract_parametrize_calls_direct_argnames(code));
+            }
+            continue;
+        }
+
+        if indent == 0
+            && let Some((lhs, rhs)) = find_top_level_assign(code)
+            && lhs == "pytestmark"
+        {
+            if rhs.contains("parametrize(") {
+                module_param_names.extend(extract_parametrize_calls_direct_argnames(rhs));
+            }
+            pending_param_names.clear();
+            pending_indent = None;
+            continue;
+        }
+
+        if code.starts_with("class ") {
+            let cls_params = if pending_indent == Some(indent) {
+                std::mem::take(&mut pending_param_names)
+            } else {
+                BTreeSet::new()
+            };
+            class_stack.push((indent, cls_params));
+            pending_param_names.clear();
+            pending_indent = None;
+            continue;
+        }
+
         if code.starts_with("def test_") || code.starts_with("async def test_") {
-            let mut sig = code.to_owned();
-            let mut depth = 0isize;
-            for ch in sig.chars() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
+            let mut direct_params = module_param_names.clone();
+            for (_, cls_params) in &class_stack {
+                direct_params.extend(cls_params.iter().cloned());
             }
-            while depth > 0 && i + 1 < lines.len() {
-                i += 1;
-                let next_code = lines[i].split('#').next().unwrap_or(lines[i]).trim();
-                sig.push(' ');
-                sig.push_str(next_code);
-                for ch in next_code.chars() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                }
+            if pending_indent == Some(indent) {
+                direct_params.extend(pending_param_names.iter().cloned());
             }
-            if let Some((_, params)) = parse_def_name_and_params(&sig) {
+            if let Some((_, params)) = parse_def_name_and_params(code) {
                 for p in params {
-                    if !param_names.contains(&p) {
+                    if !direct_params.contains(&p) {
                         requested.insert(p);
                     }
                 }
             }
+            pending_param_names.clear();
+            pending_indent = None;
+            continue;
         }
-        i += 1;
+
+        pending_param_names.clear();
+        pending_indent = None;
     }
+
     requested
 }
 
@@ -4619,15 +4717,24 @@ fn resolve_test_file_direct_fixture_imports(
     content: &str,
     pythonpath: &[String],
     requested: &BTreeSet<String>,
+    conftest_scope: Option<&EffectiveConftestModuleScope>,
 ) -> (bool, bool, bool) {
     // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture)`.
     // Always inspect `from ... import ...` even when `requested` is empty so imported
-    // `autouse=True` fixtures and renamed `@pytest.fixture(name=...)` bindings are detected.
-    if !content.contains("pytest_plugins") && !content.contains("from ") {
+    // `autouse=True` fixtures and renamed `@pytest.fixture(name=...)` bindings are detected,
+    // and seed locally defined fixtures so local wrappers like `wrapper(lease)` inherit scope.
+    let has_local_fixture = content.contains("fixture");
+    let has_conftest_unresolved = conftest_scope.is_some_and(|s| {
+        !s.unresolved_imported_names.is_empty() || s.has_unresolved_wildcard_or_plugin
+    });
+    if !content.contains("pytest_plugins")
+        && !content.contains("from ")
+        && !(has_local_fixture && has_conftest_unresolved)
+    {
         return (false, false, false);
     }
 
-    let mut summary = ConftestFixtureSummary::default();
+    let mut summary = parse_conftest_module_fixtures(content);
     let mut active_stack = HashSet::new();
     let mut memo = HashMap::new();
     let logical_lines = split_python_logical_lines(content);
@@ -4733,9 +4840,20 @@ fn resolve_test_file_direct_fixture_imports(
         }
     }
 
-    let mut module_names: BTreeSet<String> = BTreeSet::new();
-    let mut package_names: BTreeSet<String> = BTreeSet::new();
-    let mut class_names: BTreeSet<String> = BTreeSet::new();
+    let mut module_names: BTreeSet<String> = conftest_scope
+        .map(|s| s.module_names.clone())
+        .unwrap_or_default();
+    let mut package_names: BTreeSet<String> = conftest_scope
+        .map(|s| s.package_names.clone())
+        .unwrap_or_default();
+    let mut class_names: BTreeSet<String> = conftest_scope
+        .map(|s| s.class_names.clone())
+        .unwrap_or_default();
+    if let Some(scope) = conftest_scope {
+        summary
+            .unresolved_imported_names
+            .extend(scope.unresolved_imported_names.iter().cloned());
+    }
     for d in &summary.defs {
         if d.is_module_scope || d.is_package_scope {
             module_names.insert(d.name.clone());
@@ -4765,16 +4883,24 @@ fn resolve_test_file_direct_fixture_imports(
             {
                 changed = true;
             }
+            if d.params
+                .iter()
+                .any(|p| summary.unresolved_imported_names.contains(p))
+                && summary.unresolved_imported_names.insert(d.name.clone())
+            {
+                changed = true;
+            }
         }
         if !changed {
             break;
         }
     }
 
-    let autouse_mod = summary
-        .defs
-        .iter()
-        .any(|d| d.autouse && module_names.contains(&d.name));
+    let autouse_mod = summary.defs.iter().any(|d| {
+        d.autouse
+            && (module_names.contains(&d.name)
+                || summary.unresolved_imported_names.contains(&d.name))
+    });
     let autouse_pkg = summary
         .defs
         .iter()
@@ -4784,13 +4910,25 @@ fn resolve_test_file_direct_fixture_imports(
         .iter()
         .any(|d| d.autouse && class_names.contains(&d.name));
 
+    let known_safe_local_or_conftest = |name: &str| -> bool {
+        is_builtin_pytest_fixture(name)
+            || conftest_scope.is_some_and(|s| s.known_safe_names.contains(name))
+            || summary.defs.iter().any(|d| {
+                d.name == name
+                    && !module_names.contains(name)
+                    && !package_names.contains(name)
+                    && !class_names.contains(name)
+                    && !summary.unresolved_imported_names.contains(name)
+            })
+    };
+
     let uses_mod = summary.dynamic_module_scope
         || autouse_mod
         || requested
             .iter()
             .any(|r| module_names.contains(r) || summary.unresolved_imported_names.contains(r))
         || (summary.has_unresolved_wildcard_or_plugin
-            && requested.iter().any(|r| !is_builtin_pytest_fixture(r)));
+            && requested.iter().any(|r| !known_safe_local_or_conftest(r)));
     let uses_pkg = summary.dynamic_package_scope
         || autouse_pkg
         || requested.iter().any(|r| package_names.contains(r));
@@ -5172,6 +5310,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                 &content,
                 &cfg.source_roots,
                 &requested_fixtures,
+                conftest_scope,
             )
         } else {
             (false, false, false)
