@@ -150,6 +150,10 @@ pub struct ParsedPyFile {
     pub uses_django_settings: bool,
     pub uses_django_tasks: bool,
     pub uses_source_introspection: bool,
+    /// Namespace access whose runtime targets cannot be proved from a constant lookup.
+    /// Consumers must disable symbol pruning and cannot reuse passing cached results.
+    #[serde(default)]
+    pub uses_unresolved_namespace: bool,
     /// True when the file may execute other files dynamically (subprocess, runpy, exec, etc.),
     /// keeping `RepoAssetLiteral`/`RepoAssetDirPrefix` edges transitively expanded.
     #[serde(default)]
@@ -201,6 +205,9 @@ impl ParsedPyFile {
     /// all top-level symbols reachable by following `referenced_names` from `seed_names`.
     #[must_use]
     pub fn intra_symbol_deps(&self, seed_names: &BTreeSet<String>) -> BTreeSet<String> {
+        if self.uses_unresolved_namespace {
+            return self.symbols.keys().cloned().collect();
+        }
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
         for name in seed_names {
@@ -226,7 +233,7 @@ impl ParsedPyFile {
     /// whole module's import-time behavior may have changed -> degrade conservatively to `All`).
     #[must_use]
     pub fn affected_exports(&self, changed_syms: &BTreeSet<String>) -> Option<BTreeSet<String>> {
-        if self.parse_fallback {
+        if self.parse_fallback || self.uses_unresolved_namespace {
             return None;
         }
         // Build reverse intra-file reference map: target_sym -> referencing_syms
@@ -266,7 +273,7 @@ impl ParsedPyFile {
     /// or if this file had a parse fallback.
     #[must_use]
     pub fn symbol_scoped_digest(&self, requested_names: &BTreeSet<String>) -> String {
-        if self.parse_fallback || requested_names.is_empty() {
+        if self.parse_fallback || self.uses_unresolved_namespace || requested_names.is_empty() {
             return self.ast_hash.clone();
         }
         // Fail closed to full AST hash if any requested symbol isn't a known top-level symbol
@@ -503,6 +510,7 @@ pub fn parse_python_file(
         config,
         provenance: &provenance,
         nested_rebindings: &nested_rebindings,
+        namespace_bindings: &module_bound_names,
         is_conftest: rel_path == "conftest.py" || rel_path.ends_with("/conftest.py"),
         imports: Vec::new(),
         type_checking_imports: Vec::new(),
@@ -530,6 +538,7 @@ pub fn parse_python_file(
         uses_django_settings: false,
         uses_django_tasks: false,
         uses_source_introspection: false,
+        uses_unresolved_namespace: false,
         uses_dynamic_file_exec: false,
         uses_unresolvable_dynamic_import: false,
         dynamic_import_reasons: BTreeSet::new(),
@@ -614,6 +623,7 @@ pub fn parse_python_file(
         uses_django_settings: ctx.uses_django_settings,
         uses_django_tasks: ctx.uses_django_tasks,
         uses_source_introspection: ctx.uses_source_introspection,
+        uses_unresolved_namespace: ctx.uses_unresolved_namespace,
         uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
         uses_unresolvable_dynamic_import: ctx.uses_unresolvable_dynamic_import,
         dynamic_import_reasons: ctx.dynamic_import_reasons.into_iter().collect(),
@@ -623,8 +633,8 @@ pub fn parse_python_file(
         defines_module_getattr: pure_surface.defines_module_getattr,
         top_level_runtime_imports: pure_surface.top_level_runtime_imports,
         top_level_runtime_bound_names: pure_surface.top_level_runtime_bound_names,
-        module_bound_names,
         type_checking_imports: ctx.type_checking_imports,
+        module_bound_names,
     }
 }
 
@@ -1602,6 +1612,7 @@ fn collect_nested_module_rebindings(suite: &[Stmt]) -> BTreeSet<String> {
 fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
     match stmt {
         Stmt::FunctionDef(f) => {
+            collect_type_param_name_refs(&f.type_params, out);
             for d in &f.decorator_list {
                 collect_expr_name_refs(d, out);
             }
@@ -1614,6 +1625,7 @@ fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
             }
         }
         Stmt::AsyncFunctionDef(f) => {
+            collect_type_param_name_refs(&f.type_params, out);
             for d in &f.decorator_list {
                 collect_expr_name_refs(d, out);
             }
@@ -1626,6 +1638,7 @@ fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
             }
         }
         Stmt::ClassDef(c) => {
+            collect_type_param_name_refs(&c.type_params, out);
             for d in &c.decorator_list {
                 collect_expr_name_refs(d, out);
             }
@@ -1667,9 +1680,11 @@ fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
             }
         }
         Stmt::TypeAlias(ta) => {
+            collect_type_param_name_refs(&ta.type_params, out);
             collect_expr_name_refs(&ta.value, out);
         }
         Stmt::For(f) => {
+            collect_expr_name_refs(&f.target, out);
             collect_expr_name_refs(&f.iter, out);
             for s in &f.body {
                 collect_stmt_name_refs(s, out);
@@ -1679,6 +1694,7 @@ fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
             }
         }
         Stmt::AsyncFor(f) => {
+            collect_expr_name_refs(&f.target, out);
             collect_expr_name_refs(&f.iter, out);
             for s in &f.body {
                 collect_stmt_name_refs(s, out);
@@ -1708,6 +1724,9 @@ fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
         Stmt::With(w) => {
             for it in &w.items {
                 collect_expr_name_refs(&it.context_expr, out);
+                if let Some(target) = &it.optional_vars {
+                    collect_expr_name_refs(target, out);
+                }
             }
             for s in &w.body {
                 collect_stmt_name_refs(s, out);
@@ -1716,6 +1735,9 @@ fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
         Stmt::AsyncWith(w) => {
             for it in &w.items {
                 collect_expr_name_refs(&it.context_expr, out);
+                if let Some(target) = &it.optional_vars {
+                    collect_expr_name_refs(target, out);
+                }
             }
             for s in &w.body {
                 collect_stmt_name_refs(s, out);
@@ -1724,6 +1746,11 @@ fn collect_stmt_name_refs(stmt: &Stmt, out: &mut BTreeSet<String>) {
         Stmt::Match(m) => {
             collect_expr_name_refs(&m.subject, out);
             for c in &m.cases {
+                walk_pattern_parts(
+                    &c.pattern,
+                    &mut |expr| collect_expr_name_refs(expr, out),
+                    &mut |_| {},
+                );
                 if let Some(g) = &c.guard {
                     collect_expr_name_refs(g, out);
                 }
@@ -1823,7 +1850,89 @@ fn collect_args_name_refs(args: &Arguments, out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_type_param_name_refs(params: &[ast::TypeParam], out: &mut BTreeSet<String>) {
+    for param in params {
+        match param {
+            ast::TypeParam::TypeVar(var) => {
+                if let Some(bound) = &var.bound {
+                    collect_expr_name_refs(bound, out);
+                }
+            }
+            ast::TypeParam::ParamSpec(_) | ast::TypeParam::TypeVarTuple(_) => {}
+        }
+    }
+}
+
+fn is_namespace_builtin(name: &str) -> bool {
+    matches!(name, "globals" | "locals" | "vars")
+}
+
+fn is_reflection_builtin(name: &str) -> bool {
+    is_namespace_builtin(name)
+        || matches!(
+            name,
+            "getattr" | "setattr" | "delattr" | "dir" | "eval" | "exec"
+        )
+}
+
+/// Syntactic constant lookup; the extraction visitor additionally verifies that the
+/// builtin and named binding are known. Aliases and escaped mappings fail closed.
+fn constant_namespace_lookup(expr: &Expr) -> Option<(&str, &str)> {
+    let (namespace, key) = match expr {
+        Expr::Subscript(sub) if matches!(sub.ctx, ast::ExprContext::Load) => {
+            (sub.value.as_ref(), sub.slice.as_ref())
+        }
+        Expr::Call(call) if call.keywords.is_empty() && (1..=2).contains(&call.args.len()) => {
+            let Expr::Attribute(attr) = call.func.as_ref() else {
+                return None;
+            };
+            if attr.attr.as_str() != "get" {
+                return None;
+            }
+            (attr.value.as_ref(), &call.args[0])
+        }
+        _ => return None,
+    };
+    let Expr::Call(call) = namespace else {
+        return None;
+    };
+    let Expr::Name(name) = call.func.as_ref() else {
+        return None;
+    };
+    if !is_namespace_builtin(name.id.as_str()) || !call.args.is_empty() || !call.keywords.is_empty()
+    {
+        return None;
+    }
+    let Expr::Constant(constant) = key else {
+        return None;
+    };
+    let Constant::Str(key) = &constant.value else {
+        return None;
+    };
+    Some((name.id.as_str(), key.as_str()))
+}
+
+fn is_namespace_inspector(name: &str) -> bool {
+    matches!(
+        name,
+        "__getattribute__"
+            | "__getattr__"
+            | "attrgetter"
+            | "methodcaller"
+            | "get_type_hints"
+            | "get_annotations"
+            | "getmembers"
+            | "getmembers_static"
+            | "getattr_static"
+            | "getclosurevars"
+            | "evaluate_forward_ref"
+    )
+}
+
 fn collect_expr_name_refs(expr: &Expr, out: &mut BTreeSet<String>) {
+    if let Some((_, key)) = constant_namespace_lookup(expr) {
+        out.insert(key.to_owned());
+    }
     match expr {
         Expr::Name(n) => {
             out.insert(n.id.to_string());
@@ -1954,9 +2063,63 @@ fn collect_expr_name_refs(expr: &Expr, out: &mut BTreeSet<String>) {
 }
 
 fn collect_comp_name_refs(g: &Comprehension, out: &mut BTreeSet<String>) {
+    collect_expr_name_refs(&g.target, out);
     collect_expr_name_refs(&g.iter, out);
     for cond in &g.ifs {
         collect_expr_name_refs(cond, out);
+    }
+}
+
+/// Traverse every expression and binding inside a pattern. Matching classes and mapping
+/// keys can resolve module attributes even though the case body never mentions them.
+fn walk_pattern_parts(
+    pattern: &ast::Pattern,
+    expr: &mut dyn FnMut(&Expr),
+    bound: &mut dyn FnMut(&str),
+) {
+    match pattern {
+        ast::Pattern::MatchValue(p) => expr(&p.value),
+        ast::Pattern::MatchSingleton(_) => {}
+        ast::Pattern::MatchSequence(p) => {
+            for child in &p.patterns {
+                walk_pattern_parts(child, expr, bound);
+            }
+        }
+        ast::Pattern::MatchMapping(p) => {
+            for key in &p.keys {
+                expr(key);
+            }
+            for child in &p.patterns {
+                walk_pattern_parts(child, expr, bound);
+            }
+            if let Some(name) = &p.rest {
+                bound(name.as_str());
+            }
+        }
+        ast::Pattern::MatchClass(p) => {
+            expr(&p.cls);
+            for child in p.patterns.iter().chain(&p.kwd_patterns) {
+                walk_pattern_parts(child, expr, bound);
+            }
+        }
+        ast::Pattern::MatchStar(p) => {
+            if let Some(name) = &p.name {
+                bound(name.as_str());
+            }
+        }
+        ast::Pattern::MatchAs(p) => {
+            if let Some(child) = &p.pattern {
+                walk_pattern_parts(child, expr, bound);
+            }
+            if let Some(name) = &p.name {
+                bound(name.as_str());
+            }
+        }
+        ast::Pattern::MatchOr(p) => {
+            for child in &p.patterns {
+                walk_pattern_parts(child, expr, bound);
+            }
+        }
     }
 }
 
@@ -2076,6 +2239,7 @@ fn fallback_parsed(
             || source.contains("django.conf"),
         uses_django_tasks: source.contains("django.tasks") || source.contains("task_backends"),
         uses_source_introspection: true,
+        uses_unresolved_namespace: false,
         uses_dynamic_file_exec: true,
         uses_unresolvable_dynamic_import: true,
         dynamic_import_reasons: vec!["parse_fallback".to_string()],
@@ -2095,6 +2259,7 @@ struct ExtractCtx<'a> {
     config: &'a PyrnConfig,
     provenance: &'a TopLevelProvenance,
     nested_rebindings: &'a BTreeSet<String>,
+    namespace_bindings: &'a BTreeSet<String>,
     is_conftest: bool,
     imports: Vec<ImportRef>,
     type_checking_imports: Vec<ImportRef>,
@@ -2122,6 +2287,7 @@ struct ExtractCtx<'a> {
     uses_django_settings: bool,
     uses_django_tasks: bool,
     uses_source_introspection: bool,
+    uses_unresolved_namespace: bool,
     uses_dynamic_file_exec: bool,
     uses_unresolvable_dynamic_import: bool,
     dynamic_import_reasons: BTreeSet<String>,
@@ -2223,6 +2389,24 @@ impl ExtractCtx<'_> {
             })
         {
             self.uses_source_introspection = true;
+        }
+        if mod_name == "builtins"
+            && imp.names.iter().any(|alias| {
+                is_reflection_builtin(alias.name.as_str()) || alias.name.as_str() == "*"
+            })
+        {
+            // Aliased or escaped builtins cannot be proved by a local constant lookup.
+            self.uses_unresolved_namespace = true;
+        }
+        if matches!(
+            mod_name,
+            "operator" | "_operator" | "inspect" | "typing" | "typing_extensions" | "annotationlib"
+        ) && imp
+            .names
+            .iter()
+            .any(|alias| is_namespace_inspector(alias.name.as_str()) || alias.name.as_str() == "*")
+        {
+            self.uses_unresolved_namespace = true;
         }
         for alias in &imp.names {
             let orig = alias.name.as_str();
@@ -2522,6 +2706,10 @@ impl ExtractCtx<'_> {
     }
 
     fn visit_class(&mut self, c: &ast::StmtClassDef) {
+        self.visit_type_params(&c.type_params, &mut Vec::new());
+        for keyword in &c.keywords {
+            self.visit_expr(&keyword.value, &mut Vec::new());
+        }
         let mut class_markers = Vec::new();
         let mut class_usefixtures = Vec::new();
         for dec in &c.decorator_list {
@@ -2673,6 +2861,21 @@ impl ExtractCtx<'_> {
             .current_enclosing_symbol
             .replace(enclosing_sym.to_owned());
         let mut fn_taints = dec_taints;
+        match full_stmt {
+            Stmt::FunctionDef(f) => self.visit_function_header(
+                &f.args,
+                f.returns.as_deref(),
+                &f.type_params,
+                &mut fn_taints,
+            ),
+            Stmt::AsyncFunctionDef(f) => self.visit_function_header(
+                &f.args,
+                f.returns.as_deref(),
+                &f.type_params,
+                &mut fn_taints,
+            ),
+            _ => {}
+        }
         let prev_import_len = self.imports.len();
         let prev_explicit_refs: BTreeSet<String> = self
             .explicit_module_refs
@@ -2786,6 +2989,11 @@ impl ExtractCtx<'_> {
         enclosing_symbol: Option<&str>,
         taints: &mut Vec<String>,
     ) {
+        let mut bound_names = BTreeSet::new();
+        collect_stmt_bound_names_shallow(stmt, &mut bound_names);
+        if bound_names.iter().any(|name| is_namespace_builtin(name)) {
+            self.uses_unresolved_namespace = true;
+        }
         match stmt {
             Stmt::Import(imp) => {
                 self.record_loader_import(imp);
@@ -2847,6 +3055,7 @@ impl ExtractCtx<'_> {
                 });
             }
             Stmt::FunctionDef(f) => {
+                self.visit_function_header(&f.args, f.returns.as_deref(), &f.type_params, taints);
                 for d in &f.decorator_list {
                     self.visit_expr(d, taints);
                 }
@@ -2866,6 +3075,7 @@ impl ExtractCtx<'_> {
                 self.loader_fn_aliases = prev_fn_aliases;
             }
             Stmt::AsyncFunctionDef(f) => {
+                self.visit_function_header(&f.args, f.returns.as_deref(), &f.type_params, taints);
                 for d in &f.decorator_list {
                     self.visit_expr(d, taints);
                 }
@@ -2885,6 +3095,10 @@ impl ExtractCtx<'_> {
                 self.loader_fn_aliases = prev_fn_aliases;
             }
             Stmt::ClassDef(c) => {
+                self.visit_type_params(&c.type_params, taints);
+                for keyword in &c.keywords {
+                    self.visit_expr(&keyword.value, taints);
+                }
                 for d in &c.decorator_list {
                     self.visit_expr(d, taints);
                 }
@@ -2942,6 +3156,7 @@ impl ExtractCtx<'_> {
                 self.visit_expr(&a.value, taints);
             }
             Stmt::AnnAssign(a) => {
+                self.visit_expr(&a.annotation, taints);
                 let tracked_loader_alias = a.value.as_ref().is_some_and(|v| {
                     self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), v, is_local)
                 });
@@ -2953,6 +3168,7 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::For(f) => {
+                self.visit_expr(&f.target, taints);
                 self.visit_expr(&f.iter, taints);
                 for s in &f.body {
                     self.visit_stmt_deep(
@@ -2976,6 +3192,7 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::AsyncFor(f) => {
+                self.visit_expr(&f.target, taints);
                 self.visit_expr(&f.iter, taints);
                 for s in &f.body {
                     self.visit_stmt_deep(
@@ -3060,6 +3277,9 @@ impl ExtractCtx<'_> {
             Stmt::With(w) => {
                 for item in &w.items {
                     self.visit_expr(&item.context_expr, taints);
+                    if let Some(target) = &item.optional_vars {
+                        self.visit_expr(target, taints);
+                    }
                 }
                 for s in &w.body {
                     self.visit_stmt_deep(
@@ -3075,6 +3295,9 @@ impl ExtractCtx<'_> {
             Stmt::AsyncWith(w) => {
                 for item in &w.items {
                     self.visit_expr(&item.context_expr, taints);
+                    if let Some(target) = &item.optional_vars {
+                        self.visit_expr(target, taints);
+                    }
                 }
                 for s in &w.body {
                     self.visit_stmt_deep(
@@ -3100,6 +3323,16 @@ impl ExtractCtx<'_> {
                 }
                 for h in &t.handlers {
                     let ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(exception) = &eh.type_ {
+                        self.visit_expr(exception, taints);
+                    }
+                    if eh
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| is_namespace_builtin(name.as_str()))
+                    {
+                        self.uses_unresolved_namespace = true;
+                    }
                     for s in &eh.body {
                         self.visit_stmt_deep(
                             s,
@@ -3145,6 +3378,16 @@ impl ExtractCtx<'_> {
                 }
                 for h in &t.handlers {
                     let ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(exception) = &eh.type_ {
+                        self.visit_expr(exception, taints);
+                    }
+                    if eh
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| is_namespace_builtin(name.as_str()))
+                    {
+                        self.uses_unresolved_namespace = true;
+                    }
                     for s in &eh.body {
                         self.visit_stmt_deep(
                             s,
@@ -3180,6 +3423,13 @@ impl ExtractCtx<'_> {
             Stmt::Match(m) => {
                 self.visit_expr(&m.subject, taints);
                 for case in &m.cases {
+                    let mut namespace_binding = false;
+                    walk_pattern_parts(
+                        &case.pattern,
+                        &mut |expr| self.visit_expr(expr, taints),
+                        &mut |name| namespace_binding |= is_namespace_builtin(name),
+                    );
+                    self.uses_unresolved_namespace |= namespace_binding;
                     if let Some(g) = &case.guard {
                         self.visit_expr(g, taints);
                     }
@@ -3210,7 +3460,11 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::Expr(e) => self.visit_expr(&e.value, taints),
-            Stmt::TypeAlias(ta) => self.visit_expr(&ta.value, taints),
+            Stmt::TypeAlias(ta) => {
+                self.visit_expr(&ta.name, taints);
+                self.visit_type_params(&ta.type_params, taints);
+                self.visit_expr(&ta.value, taints);
+            }
             Stmt::Global(_)
             | Stmt::Nonlocal(_)
             | Stmt::Pass(_)
@@ -3219,7 +3473,78 @@ impl ExtractCtx<'_> {
         }
     }
 
+    fn visit_type_params(&mut self, params: &[ast::TypeParam], taints: &mut Vec<String>) {
+        for param in params {
+            match param {
+                ast::TypeParam::TypeVar(var) => {
+                    self.uses_unresolved_namespace |= is_namespace_builtin(var.name.as_str());
+                    if let Some(bound) = &var.bound {
+                        self.visit_expr(bound, taints);
+                    }
+                }
+                ast::TypeParam::ParamSpec(var) => {
+                    self.uses_unresolved_namespace |= is_namespace_builtin(var.name.as_str());
+                }
+                ast::TypeParam::TypeVarTuple(var) => {
+                    self.uses_unresolved_namespace |= is_namespace_builtin(var.name.as_str());
+                }
+            }
+        }
+    }
+
+    fn visit_function_header(
+        &mut self,
+        args: &Arguments,
+        returns: Option<&Expr>,
+        params: &[ast::TypeParam],
+        taints: &mut Vec<String>,
+    ) {
+        if extract_param_names(args)
+            .iter()
+            .any(|name| is_namespace_builtin(name))
+        {
+            self.uses_unresolved_namespace = true;
+        }
+        for arg in args
+            .posonlyargs
+            .iter()
+            .chain(&args.args)
+            .chain(&args.kwonlyargs)
+        {
+            if let Some(annotation) = &arg.def.annotation {
+                self.visit_expr(annotation, taints);
+            }
+            if let Some(default) = &arg.default {
+                self.visit_expr(default, taints);
+            }
+        }
+        for arg in args.vararg.iter().chain(args.kwarg.iter()) {
+            self.uses_unresolved_namespace |= is_namespace_builtin(arg.arg.as_str());
+            if let Some(annotation) = &arg.annotation {
+                self.visit_expr(annotation, taints);
+            }
+        }
+        if let Some(returns) = returns {
+            self.visit_expr(returns, taints);
+        }
+        self.visit_type_params(params, taints);
+    }
+
     fn visit_expr(&mut self, expr: &Expr, taints: &mut Vec<String>) {
+        if let Some((builtin, key)) = constant_namespace_lookup(expr)
+            && !self.namespace_bindings.contains(builtin)
+            && !self.namespace_bindings.contains("*")
+            && self.namespace_bindings.contains(key)
+        {
+            // The name-reference visitor records `key`. Do not visit the namespace
+            // producer as an escaped value; a .get() default still executes normally.
+            if let Expr::Call(call) = expr {
+                for default in call.args.iter().skip(1) {
+                    self.visit_expr(default, taints);
+                }
+            }
+            return;
+        }
         match expr {
             Expr::Call(call) => {
                 let raw_callee = dotted_expr_name(&call.func).unwrap_or_default();
@@ -3475,6 +3800,26 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Attribute(a) => {
+                let builtin_reflection = is_reflection_builtin(a.attr.as_str())
+                    && dotted_expr_name(&a.value)
+                        .and_then(|name| self.resolve_loader_module(&name))
+                        .as_deref()
+                        == Some("builtins");
+                if is_namespace_builtin(a.attr.as_str())
+                    || is_namespace_inspector(a.attr.as_str())
+                    || builtin_reflection
+                    || matches!(
+                        a.attr.as_str(),
+                        "__dict__"
+                            | "__globals__"
+                            | "__builtins__"
+                            | "f_globals"
+                            | "f_locals"
+                            | "f_builtins"
+                    )
+                {
+                    self.uses_unresolved_namespace = true;
+                }
                 // Attribute reads include aliased modules and readers passed as values,
                 // such as `reader = i.getsource`; a call-name check cannot see those.
                 if a.attr.as_str() == "__doc__" || is_source_reader_name(a.attr.as_str()) {
@@ -3499,7 +3844,10 @@ impl ExtractCtx<'_> {
                 self.visit_expr(&n.value, taints);
             }
             Expr::UnaryOp(u) => self.visit_expr(&u.operand, taints),
-            Expr::Lambda(l) => self.visit_expr(&l.body, taints),
+            Expr::Lambda(l) => {
+                self.visit_function_header(&l.args, None, &[], taints);
+                self.visit_expr(&l.body, taints);
+            }
             Expr::IfExp(i) => {
                 self.visit_expr(&i.test, taints);
                 self.visit_expr(&i.body, taints);
@@ -3511,23 +3859,26 @@ impl ExtractCtx<'_> {
                     || self.rel_path.ends_with("_settings.py")
                     || self.rel_path.ends_with("/__init__.py");
                 for (k, v) in d.keys.iter().zip(d.values.iter()) {
-                    if let Some(ke) = k {
-                        if !is_settings_or_conftest
-                            && let Expr::Constant(kc) = ke
-                            && let Constant::Str(ref key_str) = kc.value
-                            && matches!(
-                                key_str.as_str(),
-                                "BACKEND" | "ROOT_URLCONF" | "DJANGO_SETTINGS_MODULE"
-                            )
-                            && let Expr::Constant(vc) = v
-                            && let Constant::Str(ref vs) = vc.value
-                            && looks_like_explicit_module_ref(vs)
-                        {
-                            self.explicit_module_refs.insert((vs.clone(), None));
-                        }
-                        self.visit_expr(ke, taints);
+                    if let Some(ke) = k
+                        && !is_settings_or_conftest
+                        && let Expr::Constant(kc) = ke
+                        && let Constant::Str(ref key_str) = kc.value
+                        && matches!(
+                            key_str.as_str(),
+                            "BACKEND" | "ROOT_URLCONF" | "DJANGO_SETTINGS_MODULE"
+                        )
+                        && let Expr::Constant(vc) = v
+                        && let Constant::Str(ref vs) = vc.value
+                        && looks_like_explicit_module_ref(vs)
+                    {
+                        self.explicit_module_refs.insert((vs.clone(), None));
                     }
-                    self.visit_expr(v, taints);
+                }
+                for key in d.keys.iter().flatten() {
+                    self.visit_expr(key, taints);
+                }
+                for value in &d.values {
+                    self.visit_expr(value, taints);
                 }
             }
             Expr::Set(s) => {
@@ -3607,6 +3958,12 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Name(n) => {
+                if is_reflection_builtin(n.id.as_str())
+                    || is_namespace_inspector(n.id.as_str())
+                    || n.id.as_str() == "__builtins__"
+                {
+                    self.uses_unresolved_namespace = true;
+                }
                 if let Some(canon) = self.resolve_dynamic_import_callee(n.id.as_str()) {
                     self.uses_unresolvable_dynamic_import = true;
                     self.dynamic_import_reasons
@@ -3617,6 +3974,7 @@ impl ExtractCtx<'_> {
     }
 
     fn visit_comprehension(&mut self, g: &Comprehension, taints: &mut Vec<String>) {
+        self.visit_expr(&g.target, taints);
         self.visit_expr(&g.iter, taints);
         for cond in &g.ifs {
             self.visit_expr(cond, taints);

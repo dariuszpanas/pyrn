@@ -93,6 +93,7 @@ pub(crate) struct DependencyClosure {
     pub paths: BTreeMap<String, SymbolFilter>,
     pub raw_sources: BTreeSet<String>,
     pub source_introspection: bool,
+    pub unresolved_namespaces: BTreeSet<String>,
 }
 
 /// Metadata attached to a directed dependency edge `from -> to`.
@@ -338,6 +339,8 @@ pub struct DependencyGraph {
     pub is_django_project: bool,
     /// Repository-relative chart root directories containing `Chart.yaml`/`Chart.yml` (Helm charts).
     pub(crate) helm_chart_roots: BTreeSet<String>,
+    /// Test file -> execution-reachable files with unbounded reflective namespace access.
+    unresolved_namespace_test_files: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// One impacted test file with explainable dependency reasons.
@@ -1682,7 +1685,7 @@ impl DependencyGraph {
             total_ms,
         };
 
-        Self {
+        let mut graph = Self {
             config,
             timings,
             raw_hashes,
@@ -1705,7 +1708,38 @@ impl DependencyGraph {
             type_checking_only_files,
             is_django_project,
             helm_chart_roots,
+            unresolved_namespace_test_files: BTreeMap::new(),
+        };
+        if graph.py_files.values().any(|p| p.uses_unresolved_namespace) {
+            let test_files: Vec<_> = graph.tests_by_file.keys().cloned().collect();
+            graph.unresolved_namespace_test_files = test_files
+                .par_iter()
+                .filter_map(|tf| {
+                    let closure = graph.dependency_closure(tf, graph.config.symbol_level_tia);
+                    (!closure.unresolved_namespaces.is_empty())
+                        .then(|| (tf.clone(), closure.unresolved_namespaces))
+                })
+                .collect();
+            for (idx, test) in graph.tests.iter().enumerate() {
+                if let Some(files) = graph.unresolved_namespace_test_files.get(&test.file_path) {
+                    let mut reasons: BTreeSet<String> = files
+                        .iter()
+                        .map(|file| format!("unresolved_namespace:{file}"))
+                        .collect();
+                    if let CacheSafety::TaintedAlwaysRun { reasons: previous } =
+                        &graph.test_safety[idx]
+                    {
+                        reasons.extend(previous.iter().cloned());
+                    }
+                    graph.test_safety[idx] = CacheSafety::TaintedAlwaysRun {
+                        reasons: reasons.into_iter().collect(),
+                    };
+                }
+            }
         }
+        graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
+        graph.timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        graph
     }
 
     /// Compute the full transitive forward closure for any file (returning each reachable file
@@ -1732,7 +1766,7 @@ impl DependencyGraph {
         symbol_aware: bool,
     ) -> DependencyClosure {
         let mut closure = self.walk_dependency_closure(start_file, symbol_aware);
-        if closure.source_introspection {
+        if closure.source_introspection || !closure.unresolved_namespaces.is_empty() {
             // A helper may inspect an object supplied by its caller, including a dependency
             // reached through a sibling edge. Without argument-level dataflow, the entire
             // executable closure is observable. Repeat without symbol pruning so selection
@@ -1740,7 +1774,9 @@ impl DependencyGraph {
             if symbol_aware {
                 closure = self.walk_dependency_closure(start_file, false);
             }
-            closure.raw_sources.extend(closure.paths.keys().cloned());
+            if closure.source_introspection {
+                closure.raw_sources.extend(closure.paths.keys().cloned());
+            }
         }
         closure
     }
@@ -1750,6 +1786,7 @@ impl DependencyGraph {
         let mut visited: BTreeMap<String, (bool, bool, SymbolFilter)> = BTreeMap::new();
         let mut raw_sources = BTreeSet::new();
         let mut source_introspection = false;
+        let mut unresolved_namespaces = BTreeSet::new();
         let mut queue = VecDeque::new();
         visited.insert(start_file.to_string(), (false, true, SymbolFilter::All));
         queue.push_back((start_file.to_string(), false, SymbolFilter::All));
@@ -1759,6 +1796,9 @@ impl DependencyGraph {
             // Only expanded (executed) nodes can activate introspection. Reading a Python
             // file as data must not execute the introspection calls or imports it contains.
             source_introspection |= curr_parsed.is_some_and(|p| p.uses_source_introspection);
+            if curr_parsed.is_some_and(|p| p.uses_unresolved_namespace) {
+                unresolved_namespaces.insert(curr.clone());
+            }
             let Some(neighbors) = self.forward_deps.get(&curr) else {
                 continue;
             };
@@ -1926,6 +1966,7 @@ impl DependencyGraph {
                 .collect(),
             raw_sources,
             source_introspection,
+            unresolved_namespaces,
         }
     }
 
@@ -2025,6 +2066,19 @@ impl DependencyGraph {
                         effective_helm_roots.remove(&parent_dir(changed));
                     }
                 }
+            }
+        }
+
+        // An escaped/computed namespace can dispatch outside the modeled import set.
+        // Historical traces cannot prove future dispatch, so retain these consumers for
+        // any repository change and never reuse or seed passing results for them.
+        if !normalized_changed.is_empty() {
+            for (tf, files) in &self.unresolved_namespace_test_files {
+                impacted_map.entry(tf.clone()).or_default().extend(
+                    files
+                        .iter()
+                        .map(|file| format!("unresolved_namespace:{file}")),
+                );
             }
         }
 

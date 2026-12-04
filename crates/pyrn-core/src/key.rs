@@ -81,7 +81,7 @@ impl DependencyGraph {
                         .unwrap_or(true);
                 let closure = self.dependency_closure(tf, symbol_aware && !uses_raw);
                 let uses_raw = uses_raw || closure.source_introspection;
-                let use_sym = symbol_aware && !uses_raw;
+                let use_sym = symbol_aware && !uses_raw && closure.unresolved_namespaces.is_empty();
 
                 let mut missing_dep: Option<String> = None;
                 let mut hasher = blake3::Hasher::new();

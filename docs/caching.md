@@ -69,6 +69,31 @@ a Python file as data does not execute its imports or source-introspection calls
 enter the closure only when another executable path reaches it. Tests that only execute ordinary
 Python code retain semantic comment/format pruning under the strict tier.
 
+### Reflective namespaces and generic declarations
+
+A constant lookup of a known binding, such as `globals()["helper"]()` or
+`globals().get("helper")()`, contributes an ordinary symbol reference. This tracks local and
+imported helpers while preserving precision for unrelated symbols. Constant `locals()` and
+zero-argument `vars()` lookups use the same rule when their binding is known.
+
+Computed or escaped namespaces, foreign `__dict__`/`__globals__`/`__builtins__` access, and other
+unproven reflection fail closed. This includes builtin `getattr`, `eval`, and `exec`, indirect
+attribute access through `__getattribute__`, `operator.attrgetter` or `operator.methodcaller`,
+frame namespace access, and annotation inspectors such as `typing.get_type_hints`. Tests with such an
+execution-reachable dependency receive `unresolved_namespace:<path>` safety reasons, use full
+AST dependency closures, and run whenever repository content changes. They are never served
+from or seeded into the passing-result cache. Historical traces cannot remove this uncertainty.
+Namespace access inside a Python file read solely as data does not activate this policy.
+
+Generic function, class, and type-alias bounds and constraints participate in symbol references.
+Environment and repository asset reads inside those expressions also enter dependency analysis,
+including when a bound is evaluated later through a type parameter's `__bound__` attribute.
+The input visitors also traverse class keyword values (including `metaclass`), function headers,
+match-pattern expressions, exception types, and assignment targets in loops and context managers.
+Namespace, environment, and asset observations in these positions receive the same treatment as
+ordinary expression statements. Bindings that can shadow a namespace builtin disable the constant
+lookup proof, including wildcard imports, type parameters, and pattern or exception bindings.
+
 Non-Python repository files read by tests or imported modules—including root-level files such as `VERSION`, `config.ini`, `schema.sql`, `README.md`, templates (including compiled Jinja2/Mako `.html` templates recorded in `executed_py_files`), non-ignored `.tmp` fixtures, `git add -f` force-tracked files, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., fingerprinted via 64 KiB streaming BLAKE3 without holding raw bytes in RAM)—enter component 6 (`pyrn.closure.v1`) via their raw BLAKE3 blob digests (`pyrn.blob.raw.v1`) whenever they are linked either statically (`RepoAssetLiteral` / `RepoAssetDirPrefix`) or dynamically through PEP 578 `sys.addaudithook` (`DynamicTraceAsset` in `read_assets` / `listed_dirs`). Editing any such file immediately invalidates the cache key of every test that reads it. When a test executes an unindexed Python file (`unindexed_executed_py_file:<path>`, such as gitignored generated code), executes or reads through a repo-interior or out-of-repo symlink (preserving lexical paths and emitting `dynamic:symlink_code` / `dynamic:symlink_read`, including `__editable__.*` symlinks, while pure repo-root aliases where `raw_lex_rel == real_rel` stay untainted), references an unindexed repository asset (`unindexed_closure_dep:<path>`), or reads a non-benign external file outside the repository (including `<venv>/src/` editable VCS checkouts, `dynamic:external_file_read`), `pyrn` taints the test and fails closed rather than serving a stale passing cache entry.
 
 ### Runtime environment, marker, and keyword isolation (`cas_env_fp`)
@@ -149,6 +174,8 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 - **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.check_output`, `subprocess.check_call`, `ray.init`, `init_local_ray`.
 - **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`.
 - **Parse fallback (`parse_fallback`)**: AST parsing failed for the test file.
+- **Unresolved namespace (`unresolved_namespace:<path>`)**: an execution-reachable dependency
+  performs reflective access whose runtime targets cannot be proved from a constant namespace lookup.
 - **Dynamic audit hooks**: `dynamic:subprocess.Popen`, `dynamic:socket.connect` (exempting CPython stdlib `socketpair` / `_fallback_socketpair` / `_make_self_pipe` loopback setup used by Windows `asyncio` while keeping user sockets tainted), and `dynamic:external_file_read` (reading a non-benign file outside the repository, including `<venv>/src/` editable VCS checkouts) captured by PEP 578 `sys.addaudithook`.
 - **Repo-interior and out-of-repo symlinks (`dynamic:symlink_code`, `dynamic:symlink_read`)**: executing code or reading files through any repo-interior or out-of-repo symlink (including `__editable__.*` symlinks) preserves lexical paths and taints the test fail-closed so symlink retargeting never serves stale CAS hits; only pure repo-root aliases (`raw_lex_rel == real_rel`) stay untainted.
 - **Unindexed closure or executed files (`unindexed_closure_dep:<path>`, `unindexed_executed_py_file:<path>`)**: a test's closure or runtime execution touches a path absent from both `py_files` and `raw_hashes` (such as gitignored generated Python code).
