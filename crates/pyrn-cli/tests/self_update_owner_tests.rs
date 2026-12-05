@@ -634,18 +634,15 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
         .expect("uv-project self status");
     let uv_proj_status = parse_status_json(&uv_proj_status_out, "uv-project self status");
     assert_eq!(uv_proj_status["install_owner"], "uv-project");
-    let expected_sync_hint = if cfg!(windows) {
-        "uv lock --upgrade-package pyrn; if ($?) { uv sync }"
-    } else {
-        "uv lock --upgrade-package pyrn && uv sync"
-    };
+    let uv_proj_hint = uv_proj_status["update_hint"].as_str().unwrap();
+    let uv_proj_hint_norm = normalize_text_paths(uv_proj_hint);
+    let expected_proj_norm = normalize_path_for_assert(&uv_proj);
     assert!(
-        uv_proj_status["update_hint"]
-            .as_str()
-            .unwrap()
-            .contains(expected_sync_hint),
-        "unexpected uv-project hint: {}",
-        uv_proj_status["update_hint"]
+        uv_proj_hint.contains("uv lock --project ")
+            && uv_proj_hint.contains("--upgrade-package pyrn")
+            && uv_proj_hint.contains("uv sync --project ")
+            && uv_proj_hint_norm.contains(&expected_proj_norm),
+        "uv-project hint must include --project <project_root> on both lock and sync: {uv_proj_hint}"
     );
 
     let uv_proj_dry_out = Command::new(&uv_proj_pyrn)
@@ -699,13 +696,12 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
     let ext_active_status =
         parse_status_json(&ext_active_status_out, "external active uv-project status");
     assert_eq!(ext_active_status["install_owner"], "uv-project");
+    let ext_active_hint = ext_active_status["update_hint"].as_str().unwrap();
     assert!(
-        ext_active_status["update_hint"]
-            .as_str()
-            .unwrap()
-            .contains("uv sync --active"),
-        "expected --active sync hint, got: {}",
-        ext_active_status["update_hint"]
+        ext_active_hint.contains("uv lock --project ")
+            && ext_active_hint.contains("uv sync --project ")
+            && ext_active_hint.contains("--active"),
+        "expected --project and --active sync hint, got: {ext_active_hint}"
     );
     let ext_active_dry_out = Command::new(&ext_active_pyrn)
         .current_dir(&uv_proj)
