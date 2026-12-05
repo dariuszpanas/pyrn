@@ -35,8 +35,8 @@ pub use dynamic::{
     TRACE_SCHEMA_VERSION_V2, base_nodeid,
 };
 pub use graph::{
-    BuildTimings, CacheSafety, ChangedFileSpec, DependencyGraph, EdgeDetail, EdgeKind, GraphConfig,
-    ImpactResult, ImpactedTestFile, SymbolFilter,
+    BuildTimings, CacheSafety, ChangedFileSpec, DependencyGraph, DynamicImportSource, EdgeDetail,
+    EdgeKind, GraphConfig, ImpactResult, ImpactedTestFile, SymbolFilter,
 };
 pub use key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 pub use parser::{
