@@ -15,10 +15,14 @@ use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
 use clap_complete::Shell;
 use presentation::{RichOutput, TracebackStyle};
+use pyrn_core::git_replay::{
+    git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+};
+use pyrn_core::graph::is_django_synthetic_path_for_tree;
 use pyrn_core::{
     ChangedFileSpec, ConfidenceTier, DEFAULT_METRICS_PREFIX, DependencyGraph, DynamicTraceIndex,
-    ExecVerdict, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig, SlotRole,
-    git_changed_specs_against_base, plan_python_tests, replay_git_history,
+    ExecVerdict, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig, SlotRole, TreeSource,
+    plan_python_tests, replay_git_history,
 };
 use pyrn_runner::{
     CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, TimingHistory,
@@ -1190,19 +1194,37 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut trusted_is_django_project = false;
     let explicit_changed: Option<Vec<ChangedFileSpec>> = if !changed_files.is_empty() {
-        Some(
-            changed_files
-                .iter()
-                .map(|p| ChangedFileSpec::all(p.as_str()))
-                .collect(),
-        )
+        let specs: Vec<ChangedFileSpec> = changed_files
+            .iter()
+            .map(|p| {
+                let norm = pyrn_core::normalize_rel_path(p);
+                if tree.raw_blob_hash(&norm).is_none() {
+                    ChangedFileSpec::deleted(&norm)
+                } else {
+                    ChangedFileSpec::all(&norm)
+                }
+            })
+            .collect();
+        let has_django_semantic_change = specs
+            .iter()
+            .any(|s| is_django_synthetic_path_for_tree(&s.path, tree.paths()));
+        if let Some(base) = args.base.as_deref() {
+            match git_paths_indicated_django_at_base(&project_root, base, &changed_files, &cfg) {
+                Ok(true) => trusted_is_django_project = true,
+                Ok(false) => {}
+                Err(_) if has_django_semantic_change => trusted_is_django_project = true,
+                Err(_) => {}
+            }
+        } else if has_django_semantic_change {
+            trusted_is_django_project = true;
+        }
+        Some(specs)
     } else if let Some(ref base_ref) = args.base {
-        Some(git_changed_specs_against_base(
-            &project_root,
-            base_ref,
-            &cfg,
-        )?)
+        let diff = git_changed_specs_with_base_signals(&project_root, base_ref, &cfg)?;
+        trusted_is_django_project = diff.base_indicated_django;
+        Some(diff.specs)
     } else {
         None
     };
@@ -1214,6 +1236,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         explicit_changed,
         extra_ignore: normalize_ignore_entries(&project_root, &args.ignore),
         extra_ignore_globs: args.ignore_glob,
+        trusted_is_django_project,
         ..PlanOptions::default()
     };
     if let Ok(dsm) = std::env::var("DJANGO_SETTINGS_MODULE")

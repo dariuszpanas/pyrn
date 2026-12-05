@@ -6860,3 +6860,164 @@ fn non_django_db_fixture_classifies_as_hermetic_while_django_db_stays_sqlite_dja
         "Django repo with `db` fixture must still classify as SqliteDjango"
     );
 }
+
+#[tokio::test]
+async fn explicit_changed_without_base_and_unreadable_head_fail_closed_for_django_db_tests() {
+    use pyrn_core::git_replay::git_paths_indicated_django_at_base;
+    use pyrn_runner::{UnifiedRunOptions, execute_unified_run};
+    use std::process::Command;
+
+    let py = test_python();
+
+    // 1. Committed PR with `unknown_path_policy = "mapped_only"`, `--changed webapp/models.py`,
+    //    and NO `--base`: `HEAD` IS the candidate commit that removed the last `django` import.
+    //    Runner must NOT trust candidate `HEAD` to turn off Django classification and must still
+    //    select & run `tests/test_db_only.py`.
+    let repo_dir = tempfile::tempdir().unwrap();
+    let cache1 = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    fs::create_dir_all(root.join("webapp")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join(".pyrn.toml"),
+        "[tia]\nunknown_path_policy = \"mapped_only\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("webapp/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("webapp/models.py"),
+        "from django.db import models\nclass Widget(models.Model):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/conftest.py"),
+        "import pytest\n@pytest.fixture\ndef db():\n    return 'db-conn'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_db_only.py"),
+        "def test_uses_db(db):\n    assert db == 'db-conn'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_unrelated.py"),
+        "def test_plain():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "ci@example.com"][..],
+        &["config", "user.name", "CI"][..],
+        &["add", "."][..],
+        &["commit", "-m", "base django repo"][..],
+    ] {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    // Commit candidate PR removing the last Django import from `webapp/models.py`.
+    fs::write(root.join("webapp/models.py"), "WIDGET = 2\n").unwrap();
+    for args in [
+        &["add", "webapp/models.py"][..],
+        &["commit", "-m", "rewrite models without django"][..],
+    ] {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py.clone(),
+            targets: vec!["tests".to_owned()],
+            workers: Some(1),
+            cache_dir: Some(cache1.path().to_path_buf()),
+            ..RunConfig::default()
+        },
+        tia: true,
+        base_ref: None,
+        changed_files: vec!["webapp/models.py".to_owned()],
+        ..UnifiedRunOptions::default()
+    };
+    let res = execute_unified_run(&opts).await.expect("unified run");
+    assert_eq!(res.report.exit_code, 0, "{res:?}");
+    assert!(
+        res.report
+            .results
+            .iter()
+            .any(|r| r.nodeid.starts_with("tests/test_db_only.py::")),
+        "committed PR with --changed and omitted --base must still run unchanged db test, got {:?}",
+        res.report.results
+    );
+
+    // 2. Non-git archive / unreadable `HEAD` with explicit `--base HEAD --changed webapp/models.py`
+    //    and deleted `webapp/models.py`: `git_paths_indicated_django_at_base` MUST return `Err(_)`
+    //    (not `Ok(false)`) and the runner MUST fail closed and still run `tests/test_db_only.py`.
+    let archive_dir = tempfile::tempdir().unwrap();
+    let cache2 = tempfile::tempdir().unwrap();
+    let aroot = archive_dir.path();
+    fs::create_dir_all(aroot.join("webapp")).unwrap();
+    fs::create_dir_all(aroot.join("tests")).unwrap();
+    fs::write(
+        aroot.join(".pyrn.toml"),
+        "[tia]\nunknown_path_policy = \"mapped_only\"\n",
+    )
+    .unwrap();
+    fs::write(aroot.join("webapp/__init__.py"), "").unwrap();
+    fs::write(
+        aroot.join("tests/conftest.py"),
+        "import pytest\n@pytest.fixture\ndef db():\n    return 'db-conn'\n",
+    )
+    .unwrap();
+    fs::write(
+        aroot.join("tests/test_db_only.py"),
+        "def test_uses_db(db):\n    assert db == 'db-conn'\n",
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::load_from_dir(aroot);
+    let base_lookup =
+        git_paths_indicated_django_at_base(aroot, "HEAD", &["webapp/models.py".to_owned()], &cfg);
+    assert!(
+        base_lookup.is_err(),
+        "unreadable HEAD in non-git archive must return Err, got {base_lookup:?}"
+    );
+
+    let archive_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: aroot.to_path_buf(),
+            python_exe: py,
+            targets: vec!["tests".to_owned()],
+            workers: Some(1),
+            cache_dir: Some(cache2.path().to_path_buf()),
+            ..RunConfig::default()
+        },
+        tia: true,
+        base_ref: Some("HEAD".to_owned()),
+        changed_files: vec!["webapp/models.py".to_owned()],
+        ..UnifiedRunOptions::default()
+    };
+    let ares = execute_unified_run(&archive_opts)
+        .await
+        .expect("archive unified run");
+    assert_eq!(ares.report.exit_code, 0, "{ares:?}");
+    assert!(
+        ares.report
+            .results
+            .iter()
+            .any(|r| r.nodeid.starts_with("tests/test_db_only.py::")),
+        "unreadable HEAD with deleted webapp/models.py must fail closed and run db test, got {:?}",
+        ares.report.results
+    );
+}

@@ -80,14 +80,14 @@ pub use supervisor::{
 
 use anyhow::{Context, Result, bail};
 use pyrn_core::cache::{CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache};
-use pyrn_core::config::{PyrnConfig, UnknownPathPolicy};
+use pyrn_core::config::PyrnConfig;
 use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
 use pyrn_core::git_replay::{
     git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
 };
 use pyrn_core::graph::{
     ChangedFileSpec, DependencyGraph, EdgeKind, GraphConfig, ImpactResult,
-    is_django_synthetic_deleted_path,
+    is_django_synthetic_path_for_tree,
 };
 use pyrn_core::key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
@@ -489,57 +489,67 @@ pub async fn execute_unified_run_with_env(
     // Resolve TIA diff specs and base-commit Django signals BEFORE building the dependency graph
     // so deleting or editing away the last Django marker or import in the candidate tree cannot
     // disable Django classification or deletion recovery under `unknown_path_policy = "mapped_only"`.
-    let precomputed_tia_diff: Option<std::result::Result<Vec<ChangedFileSpec>, String>> = if opts
-        .tia
-    {
-        if !opts.changed_files.is_empty() {
-            let specs: Vec<ChangedFileSpec> = opts
-                .changed_files
-                .iter()
-                .map(|p| ChangedFileSpec::all(p.as_str()))
-                .collect();
-            let base = opts.base_ref.as_deref().unwrap_or("HEAD");
-            match git_paths_indicated_django_at_base(
-                &project_root,
-                base,
-                &opts.changed_files,
-                &pyrn_cfg,
-            ) {
-                Ok(true) => {
+    let precomputed_tia_diff: Option<std::result::Result<Vec<ChangedFileSpec>, String>> =
+        if opts.tia {
+            if !opts.changed_files.is_empty() {
+                let specs: Vec<ChangedFileSpec> = opts
+                    .changed_files
+                    .iter()
+                    .map(|p| {
+                        let norm = normalize_rel_path(p);
+                        if tree.raw_blob_hash(&norm).is_none() {
+                            ChangedFileSpec::deleted(&norm)
+                        } else {
+                            ChangedFileSpec::all(&norm)
+                        }
+                    })
+                    .collect();
+                let has_django_semantic_change = specs
+                    .iter()
+                    .any(|s| is_django_synthetic_path_for_tree(&s.path, tree.paths()));
+                if let Some(base) = opts.base_ref.as_deref() {
+                    match git_paths_indicated_django_at_base(
+                        &project_root,
+                        base,
+                        &opts.changed_files,
+                        &pyrn_cfg,
+                    ) {
+                        Ok(true) => {
+                            base_graph_cfg.trusted_is_django_project = true;
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            // Without a readable trusted base, fail closed whenever an explicit
+                            // changed path is a Django semantic file (edited or deleted).
+                            if has_django_semantic_change {
+                                base_graph_cfg.trusted_is_django_project = true;
+                            }
+                        }
+                    }
+                } else if has_django_semantic_change {
+                    // Explicit `--changed` without `--base` cannot trust `HEAD` (in a committed PR
+                    // `HEAD` IS the candidate), so fail closed when any changed path is a Django
+                    // semantic file.
                     base_graph_cfg.trusted_is_django_project = true;
                 }
-                Ok(false) => {}
-                Err(_) => {
-                    // Without a readable git base, fail closed for deletion recovery if an
-                    // explicit deleted path is a Django semantic file under `mapped_only`.
-                    let has_unverifiable_django_del = base_graph_cfg.unknown_path_policy
-                        == UnknownPathPolicy::MappedOnly
-                        && specs.iter().any(|s| {
-                            tree.get(&s.path).is_none() && is_django_synthetic_deleted_path(&s.path)
-                        });
-                    if has_unverifiable_django_del {
-                        base_graph_cfg.trusted_is_django_project = true;
+                Some(Ok(specs))
+            } else {
+                let base = opts.base_ref.as_deref().unwrap_or("HEAD");
+                match git_changed_specs_with_base_signals(&project_root, base, &pyrn_cfg) {
+                    Ok(diff) => {
+                        if diff.base_indicated_django {
+                            base_graph_cfg.trusted_is_django_project = true;
+                        }
+                        Some(Ok(diff.specs))
                     }
+                    Err(err) => Some(Err(format!(
+                        "git diff against {base} failed (fail-closed): {err}"
+                    ))),
                 }
             }
-            Some(Ok(specs))
         } else {
-            let base = opts.base_ref.as_deref().unwrap_or("HEAD");
-            match git_changed_specs_with_base_signals(&project_root, base, &pyrn_cfg) {
-                Ok(diff) => {
-                    if diff.base_indicated_django {
-                        base_graph_cfg.trusted_is_django_project = true;
-                    }
-                    Some(Ok(diff.specs))
-                }
-                Err(err) => Some(Err(format!(
-                    "git diff against {base} failed (fail-closed): {err}"
-                ))),
-            }
-        }
-    } else {
-        None
-    };
+            None
+        };
 
     let (eff_cfg, _) = base_graph_cfg.clone().effective_for_tier(run_cfg.tier);
 

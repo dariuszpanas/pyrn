@@ -4067,6 +4067,25 @@ pub fn is_django_synthetic_deleted_path(deleted: &str) -> bool {
         || (deleted.contains("/management/commands/") && is_py)
 }
 
+/// True when `path` is a Django synthetic semantic path (including non-Helm `templates/` and
+/// `static/` assets relative to `tree_paths`) whose edit or deletion requires Django project
+/// classification to remain intact when no trusted base ref can be verified.
+#[must_use]
+pub fn is_django_synthetic_path_for_tree(path: &str, tree_paths: &[String]) -> bool {
+    if is_django_synthetic_deleted_path(path) {
+        return true;
+    }
+    let is_tpl_or_static = path.starts_with("templates/")
+        || path.contains("/templates/")
+        || path.starts_with("static/")
+        || path.contains("/static/");
+    if !is_tpl_or_static {
+        return false;
+    }
+    let helm_roots = collect_helm_chart_roots(tree_paths);
+    !is_helm_template_path(path, &helm_roots)
+}
+
 pub(crate) fn tree_has_django_marker_files(tree: &dyn TreeSource) -> bool {
     for rel in tree.paths() {
         if is_django_marker_candidate_path(rel)

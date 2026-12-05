@@ -34,6 +34,9 @@ pub struct PlanOptions {
     pub extra_ignore: Vec<String>,
     /// Extra glob patterns to ignore during planning (merged with `.pyrn.toml` `ignore_globs`).
     pub extra_ignore_globs: Vec<String>,
+    /// When `true` (resolved from a trusted git base or fail-closed fallback), keeps Django
+    /// project classification enabled even if candidate edits removed Django markers/imports.
+    pub trusted_is_django_project: bool,
 }
 
 impl Default for PlanOptions {
@@ -48,6 +51,7 @@ impl Default for PlanOptions {
             explicit_changed: None,
             extra_ignore: Vec::new(),
             extra_ignore_globs: Vec::new(),
+            trusted_is_django_project: false,
         }
     }
 }
@@ -143,12 +147,13 @@ pub fn plan_python_tests(
     base_graph_cfg.platform_tag = opts.platform_tag.clone();
     base_graph_cfg.python_version = opts.python_version.clone();
     base_graph_cfg.django_settings_module = opts.django_settings_module.clone();
+    base_graph_cfg.trusted_is_django_project = opts.trusted_is_django_project;
     if let Some(bt) = base_tree
         && !bt.paths().is_empty()
     {
         base_graph_cfg.trusted_helm_chart_roots =
             Some(crate::graph::collect_helm_chart_roots(bt.paths()));
-        base_graph_cfg.trusted_is_django_project = crate::graph::tree_is_django_project(
+        base_graph_cfg.trusted_is_django_project |= crate::graph::tree_is_django_project(
             bt,
             &auth_project,
             &base_graph_cfg.django_settings_module,
