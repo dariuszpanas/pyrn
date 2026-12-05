@@ -983,13 +983,14 @@ fn find_associated_uv_project(
         return Some((clean_path_for_platform(project_root, is_windows), false));
     }
 
-    // 2. External venv bound via `UV_PROJECT_ENVIRONMENT`.
-    if let Some(proj_env) = ctx.uv_project_environment.as_deref() {
-        let resolved_proj_env = resolve_env_path_against_cwd(proj_env, ctx.cwd.as_deref());
-        if same_executable_path(&resolved_proj_env, env_root, is_windows)
-            && let Some(cwd) = ctx.cwd.as_deref()
-            && let Some(project_root) = find_ancestor_uv_lock(cwd, false)
-        {
+    // 2. External venv bound via `UV_PROJECT_ENVIRONMENT`. Relative paths resolve against
+    //    the discovered project root (where `uv.lock` lives), matching `uv sync`.
+    if let Some(proj_env) = ctx.uv_project_environment.as_deref()
+        && let Some(cwd) = ctx.cwd.as_deref()
+        && let Some(project_root) = find_ancestor_uv_lock(cwd, false)
+    {
+        let resolved_proj_env = resolve_env_path_against_cwd(proj_env, Some(&project_root));
+        if same_executable_path(&resolved_proj_env, env_root, is_windows) {
             return Some((clean_path_for_platform(&project_root, is_windows), false));
         }
     }
@@ -2304,7 +2305,7 @@ mod tests {
         assert!(det_active.update_hint.contains("uv sync --active"));
         assert!(build_update_plan_for_install(&det_active, None, cfg!(windows)).is_err());
 
-        // 2. Explicit UV_PROJECT_ENVIRONMENT inside project -> uv-project
+        // 2. Explicit UV_PROJECT_ENVIRONMENT inside project (absolute and relative from subdir) -> uv-project
         let proj_env_ctx = RuntimeContext {
             cwd: Some(proj.clone()),
             virtual_env: None,
@@ -2313,6 +2314,18 @@ mod tests {
         let det_proj_env = detect_install_with_context(&exe, None, &proj_env_ctx, cfg!(windows));
         assert_eq!(det_proj_env.owner(), "uv-project");
         assert!(build_update_plan_for_install(&det_proj_env, None, cfg!(windows)).is_err());
+
+        let subdir = proj.join("subdir");
+        fs::create_dir_all(&subdir).unwrap();
+        let rel_proj_env_ctx = RuntimeContext {
+            cwd: Some(subdir),
+            virtual_env: None,
+            uv_project_environment: Some(PathBuf::from("../external-venv")),
+        };
+        let det_rel_proj_env =
+            detect_install_with_context(&exe, None, &rel_proj_env_ctx, cfg!(windows));
+        assert_eq!(det_rel_proj_env.owner(), "uv-project");
+        assert!(build_update_plan_for_install(&det_rel_proj_env, None, cfg!(windows)).is_err());
 
         // 3. Unrelated uv.lock (does not lock pyrn) with VIRTUAL_ENV stays uv-venv
         let unrelated_ctx = RuntimeContext {
