@@ -617,19 +617,19 @@ def test_reads_external_file():
 
     // M-31: PYTHONPYCACHEPREFIX excluded from env_vars_read
     assert!(
-        !t1.env_vars_read.contains_key("PYTHONPYCACHEPREFIX"),
+        !t1.env_vars_read.contains("PYTHONPYCACHEPREFIX"),
         "PYTHONPYCACHEPREFIX must be ignored: {:?}",
         t1.env_vars_read
     );
 
     // M-11: import-time & collection-time env vars and repo file reads captured
     assert!(
-        t1.env_vars_read.contains_key("PYRN_IMPORT_ENV_PROBE"),
+        t1.env_vars_read.contains("PYRN_IMPORT_ENV_PROBE"),
         "expected import-time env var captured: {:?}",
         t1.env_vars_read
     );
     assert!(
-        t1.env_vars_read.contains_key("PYRN_GEN_ENV_PROBE"),
+        t1.env_vars_read.contains("PYRN_GEN_ENV_PROBE"),
         "expected pytest_generate_tests env var captured: {:?}",
         t1.env_vars_read
     );

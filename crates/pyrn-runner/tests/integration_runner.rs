@@ -129,7 +129,7 @@ async fn discovers_custom_suffix_and_preserves_indirect_and_fast_path_parity() {
     assert!(
         env_trace
             .env_vars_read
-            .keys()
+            .iter()
             .any(|k| k.eq_ignore_ascii_case("PYRN_TEST_ENV_PROBE")),
         "expected PYRN_TEST_ENV_PROBE in env_vars_read, got {:?}",
         env_trace.env_vars_read
@@ -137,7 +137,7 @@ async fn discovers_custom_suffix_and_preserves_indirect_and_fast_path_parity() {
     assert!(
         env_trace
             .env_vars_read
-            .keys()
+            .iter()
             .any(|k| k.eq_ignore_ascii_case("PYRN_TEST_ENV_ABSENT")),
         "expected PYRN_TEST_ENV_ABSENT in env_vars_read, got {:?}",
         env_trace.env_vars_read

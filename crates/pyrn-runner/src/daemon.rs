@@ -1602,7 +1602,7 @@ async fn execute_daemon_run_locked(
     report.daemon_runtime_env_fp = rt.daemon_runtime_env_fp.clone();
     let mut startup_env: BTreeMap<String, Option<String>> = BTreeMap::new();
     for tr in &report.traces {
-        for k in tr.env_vars_read.keys() {
+        for k in &tr.env_vars_read {
             startup_env.entry(k.clone()).or_insert_with(|| {
                 env_fp::env_get(&rt.active_env_normalized, k).map(str::to_owned)
             });

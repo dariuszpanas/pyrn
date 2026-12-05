@@ -211,6 +211,7 @@ fn dynamic_read_assets_invalidate_cas_and_taint_unindexed_assets_and_guard_broad
                 ..DynamicTestTrace::default()
             },
         ],
+        ..Default::default()
     };
     let dyn_idx = DynamicTraceIndex::from_trace_file(trace);
     let g_base = DependencyGraph::build(&base, Some(&dyn_idx), GraphConfig::default());
@@ -1788,6 +1789,7 @@ fn dynamic_listed_dirs_retains_observed_broad_source_roots_without_transitive_le
                 ..DynamicTestTrace::default()
             },
         ],
+        ..Default::default()
     };
     let dyn_idx = DynamicTraceIndex::from_trace_file(trace);
     let g_base = DependencyGraph::build(&base, Some(&dyn_idx), GraphConfig::default());
@@ -2182,6 +2184,7 @@ max-line-length = 100
             read_assets: vec!["pyproject.toml".to_owned()],
             ..DynamicTestTrace::default()
         }],
+        ..Default::default()
     };
     let dyn_idx = DynamicTraceIndex::from_trace_file(trace);
 

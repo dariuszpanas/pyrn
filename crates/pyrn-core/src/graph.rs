@@ -1552,7 +1552,7 @@ impl DependencyGraph {
                     for r in &d.taint_reasons {
                         taint_reasons.insert(r.clone());
                     }
-                    for k in d.env_vars_read.keys() {
+                    for k in &d.env_vars_read {
                         env_keys.insert(k.clone());
                     }
                     for py_dep in &d.executed_py_files {

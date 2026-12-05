@@ -1204,7 +1204,7 @@ pub async fn execute_unified_run_with_env(
                         }) && report
                             .traces
                             .iter()
-                            .all(|tr| tr.env_vars_read.keys().all(|k| startup.contains_key(k)))
+                            .all(|tr| tr.env_vars_read.iter().all(|k| startup.contains_key(k)))
                     })
             })
     } else {
@@ -1275,10 +1275,11 @@ pub async fn execute_unified_run_with_env(
             // in-memory aggregates used to compute seeded cache keys match what the next run
             // loads from `dynamic_traces.json` (dropping stale aggregates from overwritten runs).
             dynamic_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
-                schema_version: 1,
+                schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
                 python_version: persisted_py_ver,
                 monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
                 total_wall_ms: report.wall_ms as f64,
+                file_shared: BTreeMap::new(),
                 tests: merged_list,
             });
 
@@ -2952,13 +2953,12 @@ fn write_trace_file(
     {
         fs::create_dir_all(parent)?;
     }
-    let payload = DynamicTraceFile {
-        schema_version: 1,
-        python_version: python_version.to_owned(),
-        monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+    let payload = DynamicTraceFile::compact_v2(
+        traces,
         total_wall_ms,
-        tests: traces.to_vec(),
-    };
+        python_version.to_owned(),
+        "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+    );
     let bytes = if compact {
         serde_json::to_vec(&payload)?
     } else {

@@ -547,12 +547,10 @@ fn dynamic_env_proxy_and_allowlisted_env_prefixes_invalidate_cache_keys() {
             file_path: "tests/unit/test_core.py".to_string(),
             outcome: "passed".to_string(),
             duration_ms: 1.0,
-            env_vars_read: BTreeMap::from([(
-                "CUSTOM_FEATURE_FLAG".to_string(),
-                Some("1".to_string()),
-            )]),
+            env_vars_read: BTreeSet::from(["CUSTOM_FEATURE_FLAG".to_string()]),
             ..Default::default()
         }],
+        ..Default::default()
     });
 
     let g = DependencyGraph::build(&tree, Some(&dyn_idx), GraphConfig::default());
@@ -733,6 +731,7 @@ fn cache_refuses_failed_partial_fail_cross_role_and_supports_pruning() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     });
     assert!(
         !dyn_idx
