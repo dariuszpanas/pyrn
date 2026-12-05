@@ -3,13 +3,26 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const INSTALL_SH_URL: &str = "https://dariuszpanas.github.io/pyrn/install.sh";
 const INSTALL_PS1_URL: &str = "https://dariuszpanas.github.io/pyrn/install.ps1";
+
+const LAUNCHER_BINARY_ENV: &str = "PYRN_LAUNCHER_BINARY";
+const LAUNCHER_PYTHON_ENV: &str = "PYRN_LAUNCHER_PYTHON";
+const LAUNCHER_PREFIX_ENV: &str = "PYRN_LAUNCHER_PREFIX";
+const LAUNCHER_INSTALLER_ENV: &str = "PYRN_LAUNCHER_INSTALLER";
+
+const LAUNCHER_ENV_KEYS: [&str; 4] = [
+    LAUNCHER_BINARY_ENV,
+    LAUNCHER_PYTHON_ENV,
+    LAUNCHER_PREFIX_ENV,
+    LAUNCHER_INSTALLER_ENV,
+];
 
 /// Structured snapshot returned by `pyrn self status`.
 #[derive(Debug, Clone, Serialize)]
@@ -28,6 +41,62 @@ pub struct UpdatePlan {
     pub args: Vec<String>,
     pub env: Vec<(String, OsString)>,
     pub display: String,
+}
+
+/// Optional metadata passed by the Python wheel console launcher (`pyrn.entrypoint`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LauncherMetadata {
+    pub binary: Option<PathBuf>,
+    pub python: Option<PathBuf>,
+    pub prefix: Option<PathBuf>,
+    pub installer: Option<String>,
+}
+
+/// Resolved directories for a verified `uv tool` installation of `pyrn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UvToolInstall {
+    pub tool_dir: PathBuf,
+    pub tool_bin_dir: Option<PathBuf>,
+}
+
+/// Detailed installation owner classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallOwnerKind {
+    Cargo,
+    CargoBuild,
+    Standalone,
+    UvTool(Option<UvToolInstall>),
+    UvVenv { python: PathBuf },
+    UvProject { project_root: PathBuf },
+    Uvx,
+    Pip { python: PathBuf },
+    PythonEnv { reason: String },
+}
+
+/// Result of inspecting the running `pyrn` executable and its surrounding environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedInstall {
+    pub exe: PathBuf,
+    pub kind: InstallOwnerKind,
+    pub update_hint: String,
+}
+
+impl DetectedInstall {
+    /// Stable owner identifier exposed in `pyrn self status` and `pyrn self update --json`.
+    #[must_use]
+    pub fn owner(&self) -> &'static str {
+        match self.kind {
+            InstallOwnerKind::Cargo => "cargo",
+            InstallOwnerKind::CargoBuild => "cargo-build",
+            InstallOwnerKind::Standalone => "standalone",
+            InstallOwnerKind::UvTool(_) => "uv-tool",
+            InstallOwnerKind::UvVenv { .. } => "uv-venv",
+            InstallOwnerKind::UvProject { .. } => "uv-project",
+            InstallOwnerKind::Uvx => "uvx",
+            InstallOwnerKind::Pip { .. } => "pip",
+            InstallOwnerKind::PythonEnv { .. } => "python-env",
+        }
+    }
 }
 
 #[must_use]
@@ -69,33 +138,1060 @@ pub fn current_target_triple() -> &'static str {
     }
 }
 
-/// Detect how the current `pyrn` executable was installed.
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.len() >= 2
+        && rest.as_bytes()[1] == b':'
+    {
+        return rest.to_owned();
+    }
+    raw.to_owned()
+}
+
+fn clean_path_for_platform(path: &Path, is_windows: bool) -> PathBuf {
+    if is_windows && let Some(raw) = path.to_str() {
+        return PathBuf::from(strip_windows_verbatim_prefix(raw));
+    }
+    path.to_path_buf()
+}
+
+fn clean_display_path(path: &Path, is_windows: bool) -> String {
+    if is_windows {
+        strip_windows_verbatim_prefix(&path.to_string_lossy())
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn format_display_arg(raw: &str) -> String {
+    if raw.chars().any(char::is_whitespace) {
+        format!("\"{raw}\"")
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn format_env_prefix(env_pairs: &[(String, OsString)]) -> String {
+    env_pairs
+        .iter()
+        .map(|(k, v)| {
+            let rendered = v.to_string_lossy();
+            format!("{k}={} ", format_display_arg(&rendered))
+        })
+        .collect()
+}
+
+fn normalize_comparison_path(path: &Path, is_windows: bool) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if is_windows {
+        strip_windows_verbatim_prefix(&raw)
+    } else {
+        raw.into_owned()
+    };
+    let unified = stripped.replace('\\', "/");
+    let trimmed = if unified.len() > 1 {
+        unified.trim_end_matches('/').to_owned()
+    } else {
+        unified
+    };
+    if is_windows {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed
+    }
+}
+
+fn canonicalize_dir_preserving_leaf(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(file_name);
+    }
+    path.to_path_buf()
+}
+
+fn same_executable_path(a: &Path, b: &Path, is_windows: bool) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if is_windows {
+            return normalize_comparison_path(&ca, true) == normalize_comparison_path(&cb, true);
+        }
+        return ca == cb;
+    }
+    normalize_comparison_path(a, is_windows) == normalize_comparison_path(b, is_windows)
+}
+
+fn path_is_descendant(
+    child: &Path,
+    ancestor: &Path,
+    preserve_child_leaf: bool,
+    is_windows: bool,
+) -> bool {
+    let resolved_child = if preserve_child_leaf {
+        canonicalize_dir_preserving_leaf(child)
+    } else {
+        fs::canonicalize(child).unwrap_or_else(|_| child.to_path_buf())
+    };
+    let resolved_ancestor = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+
+    if is_windows {
+        let child_norm = normalize_comparison_path(&resolved_child, true);
+        let anc_norm = normalize_comparison_path(&resolved_ancestor, true);
+        child_norm == anc_norm
+            || child_norm
+                .strip_prefix(&anc_norm)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        resolved_child.starts_with(&resolved_ancestor)
+    }
+}
+
+fn file_name_ascii_lower(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+}
+
+fn normalize_package_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn normalize_entrypoint_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+/// Read launcher environment metadata if and only if `PYRN_LAUNCHER_BINARY` verifies against `exe`.
 #[must_use]
-pub fn detect_install_owner(exe: &Path) -> (&'static str, String) {
+pub fn read_verified_launcher_metadata(exe: &Path) -> Option<LauncherMetadata> {
+    let binary = env::var_os(LAUNCHER_BINARY_ENV).filter(|v| !v.is_empty())?;
+    let binary_path = PathBuf::from(binary);
+    if !same_executable_path(&binary_path, exe, cfg!(windows)) {
+        return None;
+    }
+    let python = env::var_os(LAUNCHER_PYTHON_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let prefix = env::var_os(LAUNCHER_PREFIX_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let installer = env::var(LAUNCHER_INSTALLER_ENV)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+
+    Some(LauncherMetadata {
+        binary: Some(binary_path),
+        python,
+        prefix,
+        installer,
+    })
+}
+
+fn verified_launcher_for_exe<'a>(
+    exe: &Path,
+    launcher: Option<&'a LauncherMetadata>,
+    is_windows: bool,
+) -> Option<&'a LauncherMetadata> {
+    let meta = launcher?;
+    let binary = meta.binary.as_deref()?;
+    if same_executable_path(binary, exe, is_windows) {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+/// If `exe` sits at `<site-packages|dist-packages>/pyrn/_bin/<exe>`, return that packages directory.
+fn extract_wheel_site_packages(exe: &Path) -> Option<PathBuf> {
+    let bin_dir = exe.parent()?;
+    if file_name_ascii_lower(bin_dir).as_deref() != Some("_bin") {
+        return None;
+    }
+    let pkg_dir = bin_dir.parent()?;
+    if file_name_ascii_lower(pkg_dir).as_deref() != Some("pyrn") {
+        return None;
+    }
+    let site_packages = pkg_dir.parent()?;
+    match file_name_ascii_lower(site_packages).as_deref() {
+        Some("site-packages" | "dist-packages") => Some(site_packages.to_path_buf()),
+        _ => None,
+    }
+}
+
+/// Infer the Python environment root enclosing a `site-packages` / `dist-packages` directory.
+fn resolve_wheel_env_root(
+    site_packages: &Path,
+    launcher: Option<&LauncherMetadata>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if let Some(prefix) = launcher.and_then(|l| l.prefix.as_deref())
+        && path_is_descendant(site_packages, prefix, false, is_windows)
+    {
+        return Some(clean_path_for_platform(prefix, is_windows));
+    }
+
+    let parent = site_packages.parent()?;
+    let parent_name = file_name_ascii_lower(parent)?;
+
+    // Windows venv / uv tool / CPython: `<env_root>/Lib/site-packages`
+    if parent_name == "lib" {
+        return parent
+            .parent()
+            .map(|p| clean_path_for_platform(p, is_windows));
+    }
+
+    // POSIX venv / uv tool / CPython / PyPy:
+    // `<env_root>/lib/python3.12/site-packages`, `<env_root>/lib64/python3.12/site-packages`,
+    // `<env_root>/lib/python3/dist-packages`, `<env_root>/lib/pypy3.10/site-packages`
+    if parent_name.starts_with("python") || parent_name.starts_with("pypy") {
+        let lib_dir = parent.parent()?;
+        if matches!(
+            file_name_ascii_lower(lib_dir).as_deref(),
+            Some("lib" | "lib64")
+        ) {
+            return lib_dir
+                .parent()
+                .map(|p| clean_path_for_platform(p, is_windows));
+        }
+    }
+
+    None
+}
+
+fn read_dist_info_installer(site_packages: &Path) -> Option<String> {
+    let entries = fs::read_dir(site_packages).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("pyrn-") else {
+            continue;
+        };
+        if !rest.ends_with(".dist-info") {
+            continue;
+        }
+        // Require a version-like digit immediately after `pyrn-` so `pyrn-other-1.0.dist-info`
+        // cannot match.
+        if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+        let installer_path = entry.path().join("INSTALLER");
+        if let Ok(raw) = fs::read_to_string(installer_path) {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn find_env_python(
+    env_root: &Path,
+    launcher: Option<&LauncherMetadata>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if let Some(py) = launcher.and_then(|l| l.python.as_deref())
+        && path_is_descendant(py, env_root, true, is_windows)
+        && py.is_file()
+    {
+        return Some(clean_path_for_platform(py, is_windows));
+    }
+
+    let candidates: &[&[&str]] = if is_windows {
+        &[
+            &["Scripts", "python.exe"],
+            &["Scripts", "python3.exe"],
+            &["python.exe"],
+        ]
+    } else {
+        &[&["bin", "python3"], &["bin", "python"]]
+    };
+
+    for rel in candidates {
+        let mut candidate = env_root.to_path_buf();
+        for seg in *rel {
+            candidate.push(seg);
+        }
+        if candidate.is_file() {
+            return Some(clean_path_for_platform(&candidate, is_windows));
+        }
+    }
+
+    None
+}
+
+fn is_versioned_cache_bucket(name: &str) -> bool {
+    for prefix in ["archive-v", "environments-v", "ephemeral-v"] {
+        if let Some(suffix) = name.strip_prefix(prefix)
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect ephemeral `uvx` / `uv run --with` cache environments.
+fn is_ephemeral_uv_env(env_root: &Path, is_windows: bool) -> bool {
+    if env_root.join("uv-receipt.toml").is_file() {
+        return false;
+    }
+    let Some(bucket_dir) = env_root.parent() else {
+        return false;
+    };
+    let Some(bucket_name) = file_name_ascii_lower(bucket_dir) else {
+        return false;
+    };
+    if !is_versioned_cache_bucket(&bucket_name) {
+        return false;
+    }
+    let has_cache_tag = env_root.join("CACHEDIR.TAG").is_file()
+        || bucket_dir
+            .parent()
+            .is_some_and(|cache_root| cache_root.join("CACHEDIR.TAG").is_file());
+    if has_cache_tag {
+        return true;
+    }
+    let norm = normalize_comparison_path(env_root, is_windows);
+    norm.contains("/uv/cache/") || norm.contains("/uv-cache/")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UvReceiptMatch {
+    OwnsPyrn(UvToolInstall),
+    OtherTool(Option<String>),
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReceiptEntry {
+    name: Option<String>,
+    from: Option<String>,
+    install_path: Option<String>,
+}
+
+fn strip_toml_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        let mut in_basic = false;
+        let mut in_literal = false;
+        while i < chars.len() {
+            let ch = chars[i];
+            if in_basic {
+                out.push(ch);
+                if ch == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                    out.push(chars[i]);
+                } else if ch == '"' {
+                    in_basic = false;
+                }
+            } else if in_literal {
+                out.push(ch);
+                if ch == '\'' {
+                    in_literal = false;
+                }
+            } else if ch == '"' {
+                in_basic = true;
+                out.push(ch);
+            } else if ch == '\'' {
+                in_literal = true;
+                out.push(ch);
+            } else if ch == '#' {
+                break;
+            } else {
+                out.push(ch);
+            }
+            i += 1;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_toml_string(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '"' => return Some((out, &rest[idx + 1..])),
+                '\\' => {
+                    let (_, esc) = chars.next()?;
+                    match esc {
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'u' | 'U' => {
+                            let count = if esc == 'u' { 4 } else { 8 };
+                            let mut hex = String::with_capacity(count);
+                            for _ in 0..count {
+                                hex.push(chars.next()?.1);
+                            }
+                            let code = u32::from_str_radix(&hex, 16).ok()?;
+                            out.push(char::from_u32(code)?);
+                        }
+                        other => out.push(other),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        None
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        Some((rest[..end].to_owned(), &rest[end + 1..]))
+    } else {
+        None
+    }
+}
+
+fn parse_inline_table_entry(body: &str) -> ReceiptEntry {
+    let mut entry = ReceiptEntry::default();
+    let mut rest = body.trim();
+
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let Some(eq_idx) = rest.find('=') else {
+            break;
+        };
+        let key = rest[..eq_idx].trim().trim_matches('"').trim_matches('\'');
+        rest = rest[eq_idx + 1..].trim_start();
+
+        if rest.starts_with('"') || rest.starts_with('\'') {
+            let Some((val, after)) = parse_toml_string(rest) else {
+                break;
+            };
+            match key {
+                "name" => entry.name = Some(val),
+                "from" => entry.from = Some(val),
+                "install-path" => entry.install_path = Some(val),
+                _ => {}
+            }
+            rest = after;
+        } else {
+            // Skip non-string value (array, inline table, bool, number) up to next top-level comma.
+            let mut depth = 0usize;
+            let mut in_basic = false;
+            let mut in_literal = false;
+            let mut escape = false;
+            let mut end = rest.len();
+            for (idx, ch) in rest.char_indices() {
+                if in_basic {
+                    if escape {
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == '"' {
+                        in_basic = false;
+                    }
+                } else if in_literal {
+                    if ch == '\'' {
+                        in_literal = false;
+                    }
+                } else {
+                    match ch {
+                        '"' => in_basic = true,
+                        '\'' => in_literal = true,
+                        '[' | '{' => depth += 1,
+                        ']' | '}' => depth = depth.saturating_sub(1),
+                        ',' if depth == 0 => {
+                            end = idx;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            rest = &rest[end..];
+        }
+    }
+
+    entry
+}
+
+fn extract_bracketed_value(input: &str, open: char, close: char) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escape = false;
+    let open_len = open.len_utf8();
+    for (idx, ch) in trimmed.char_indices() {
+        if in_basic {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_basic = false;
+            }
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+        } else if ch == '"' {
+            in_basic = true;
+        } else if ch == '\'' {
+            in_literal = true;
+        } else if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some((&trimmed[open_len..idx], &trimmed[idx + close.len_utf8()..]));
+            }
+        }
+    }
+    None
+}
+
+fn extract_inline_tables_from_array(array_body: &str) -> Vec<ReceiptEntry> {
+    let mut entries = Vec::new();
+    let mut rest = array_body;
+    while let Some(brace_idx) = rest.find('{') {
+        let slice = &rest[brace_idx..];
+        let Some((table_body, after)) = extract_bracketed_value(slice, '{', '}') else {
+            break;
+        };
+        entries.push(parse_inline_table_entry(table_body));
+        rest = after;
+    }
+    entries
+}
+
+fn normalize_receipt_install_path(raw: &str, is_windows: bool) -> PathBuf {
+    let cleaned = if is_windows {
+        strip_windows_verbatim_prefix(raw).replace('/', "\\")
+    } else {
+        raw.to_owned()
+    };
+    PathBuf::from(cleaned)
+}
+
+fn parse_uv_tool_receipt(env_root: &Path, is_windows: bool) -> Option<UvReceiptMatch> {
+    let receipt_path = env_root.join("uv-receipt.toml");
+    if !receipt_path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&receipt_path).ok()?;
+    let stripped = strip_toml_comments(&raw);
+
+    let mut requirements: Vec<ReceiptEntry> = Vec::new();
+    let mut entrypoints: Vec<ReceiptEntry> = Vec::new();
+    let mut section = String::new();
+    let mut current_aot: Option<ReceiptEntry> = None;
+
+    let flush_aot = |sec: &str,
+                     aot: &mut Option<ReceiptEntry>,
+                     reqs: &mut Vec<ReceiptEntry>,
+                     eps: &mut Vec<ReceiptEntry>| {
+        if let Some(entry) = aot.take() {
+            match sec {
+                "tool.requirements" => reqs.push(entry),
+                "tool.entrypoints" => eps.push(entry),
+                _ => {}
+            }
+        }
+    };
+
+    let mut cursor = stripped.as_str();
+    while !cursor.is_empty() {
+        let trimmed = cursor.trim_start();
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.starts_with('[') {
+            let line_end = trimmed.find('\n').unwrap_or(trimmed.len());
+            let header = trimmed[..line_end].trim();
+            flush_aot(
+                &section,
+                &mut current_aot,
+                &mut requirements,
+                &mut entrypoints,
+            );
+            if let Some(inner) = header.strip_prefix("[[").and_then(|h| h.strip_suffix("]]")) {
+                section = inner.trim().to_owned();
+                if matches!(section.as_str(), "tool.requirements" | "tool.entrypoints") {
+                    current_aot = Some(ReceiptEntry::default());
+                }
+            } else if let Some(inner) = header.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+                section = inner.trim().to_owned();
+            }
+            cursor = &trimmed[line_end..];
+            continue;
+        }
+
+        let line_end = trimmed.find('\n').unwrap_or(trimmed.len());
+        let line = &trimmed[..line_end];
+        if let Some(eq_idx) = line.find('=') {
+            let key = line[..eq_idx].trim();
+            let rhs_start = &trimmed[eq_idx + 1..];
+            if section == "tool" && matches!(key, "requirements" | "entrypoints") {
+                if let Some((array_body, after)) = extract_bracketed_value(rhs_start, '[', ']') {
+                    let parsed = extract_inline_tables_from_array(array_body);
+                    if key == "requirements" {
+                        requirements.extend(parsed);
+                    } else {
+                        entrypoints.extend(parsed);
+                    }
+                    cursor = after;
+                    continue;
+                }
+            } else if let Some(entry) = current_aot.as_mut()
+                && let Some((val, _)) = parse_toml_string(rhs_start)
+            {
+                match key {
+                    "name" => entry.name = Some(val),
+                    "from" => entry.from = Some(val),
+                    "install-path" => entry.install_path = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        cursor = &trimmed[line_end..];
+    }
+    flush_aot(
+        &section,
+        &mut current_aot,
+        &mut requirements,
+        &mut entrypoints,
+    );
+
+    let env_dir_raw = env_root
+        .file_name()
+        .and_then(OsStr::to_str)
+        .map(str::to_owned);
+    let env_dir_is_pyrn = env_dir_raw
+        .as_deref()
+        .is_some_and(|n| normalize_package_name(n) == "pyrn");
+
+    let has_pyrn_req = requirements.iter().any(|r| {
+        r.name
+            .as_deref()
+            .is_some_and(|n| normalize_package_name(n) == "pyrn")
+    });
+
+    let pyrn_entrypoint = entrypoints.iter().find(|ep| {
+        ep.name
+            .as_deref()
+            .is_some_and(|n| normalize_entrypoint_name(n) == "pyrn")
+            && ep
+                .from
+                .as_deref()
+                .is_none_or(|f| normalize_package_name(f) == "pyrn")
+    });
+
+    if env_dir_is_pyrn && (has_pyrn_req || pyrn_entrypoint.is_some()) {
+        let tool_dir = env_root
+            .parent()
+            .map(|p| clean_path_for_platform(p, is_windows))?;
+        let tool_bin_dir = pyrn_entrypoint
+            .and_then(|ep| ep.install_path.as_deref())
+            .map(|p| normalize_receipt_install_path(p, is_windows))
+            .and_then(|p| p.parent().map(|d| clean_path_for_platform(d, is_windows)));
+        return Some(UvReceiptMatch::OwnsPyrn(UvToolInstall {
+            tool_dir,
+            tool_bin_dir,
+        }));
+    }
+
+    let other_name = env_dir_raw
+        .or_else(|| requirements.first().and_then(|r| r.name.clone()))
+        .or_else(|| entrypoints.first().and_then(|ep| ep.from.clone()));
+    Some(UvReceiptMatch::OtherTool(other_name))
+}
+
+fn uv_tool_update_hint(info: Option<&UvToolInstall>, is_windows: bool) -> String {
+    match info {
+        Some(tool) => {
+            let mut env_pairs = vec![(
+                "UV_TOOL_DIR".to_owned(),
+                OsString::from(clean_display_path(&tool.tool_dir, is_windows)),
+            )];
+            if let Some(bin_dir) = &tool.tool_bin_dir {
+                env_pairs.push((
+                    "UV_TOOL_BIN_DIR".to_owned(),
+                    OsString::from(clean_display_path(bin_dir, is_windows)),
+                ));
+            }
+            format!("{}uv tool upgrade pyrn", format_env_prefix(&env_pairs))
+        }
+        None => "uv tool upgrade pyrn".to_owned(),
+    }
+}
+
+fn detect_wheel_install(
+    exe: &Path,
+    site_packages: &Path,
+    launcher: Option<&LauncherMetadata>,
+    is_windows: bool,
+) -> DetectedInstall {
+    let clean_exe = clean_path_for_platform(exe, is_windows);
+    let env_root = resolve_wheel_env_root(site_packages, launcher, is_windows);
+
+    if let Some(root) = env_root {
+        // 1. Verified uv tool receipt takes precedence over generic venv/installer checks.
+        if let Some(receipt) = parse_uv_tool_receipt(&root, is_windows) {
+            return match receipt {
+                UvReceiptMatch::OwnsPyrn(info) => {
+                    let hint = uv_tool_update_hint(Some(&info), is_windows);
+                    DetectedInstall {
+                        exe: clean_exe,
+                        kind: InstallOwnerKind::UvTool(Some(info)),
+                        update_hint: hint,
+                    }
+                }
+                UvReceiptMatch::OtherTool(other_name) => {
+                    let (reason, hint) = match other_name {
+                        Some(name) => (
+                            format!("pyrn is installed inside uv tool environment '{name}'"),
+                            format!(
+                                "update the owning uv tool instead (for example: `uv tool upgrade {name}`)"
+                            ),
+                        ),
+                        None => (
+                            format!(
+                                "the uv tool receipt at {} does not identify pyrn as the owning tool",
+                                clean_display_path(&root, is_windows)
+                            ),
+                            format!(
+                                "update pyrn using the package manager that owns {}",
+                                clean_display_path(&root, is_windows)
+                            ),
+                        ),
+                    };
+                    DetectedInstall {
+                        exe: clean_exe,
+                        kind: InstallOwnerKind::PythonEnv { reason },
+                        update_hint: hint,
+                    }
+                }
+            };
+        }
+
+        // 2. Ephemeral `uvx` / `uv run --with` cache environments must never be mutated in place.
+        if is_ephemeral_uv_env(&root, is_windows) {
+            return DetectedInstall {
+                exe: clean_exe,
+                kind: InstallOwnerKind::Uvx,
+                update_hint: "uvx --refresh pyrn@latest".to_owned(),
+            };
+        }
+
+        // 3. Inspect virtualenv marker, package INSTALLER metadata, and owning interpreter.
+        let has_pyvenv_cfg = root.join("pyvenv.cfg").is_file();
+        let installer = read_dist_info_installer(site_packages)
+            .or_else(|| launcher.and_then(|l| l.installer.clone()));
+        let python = find_env_python(&root, launcher, is_windows);
+
+        if has_pyvenv_cfg {
+            match installer.as_deref() {
+                Some("pip") => {
+                    if let Some(py) = python {
+                        let py_disp = clean_display_path(&py, is_windows);
+                        return DetectedInstall {
+                            exe: clean_exe,
+                            kind: InstallOwnerKind::Pip { python: py },
+                            update_hint: format!(
+                                "{} -m pip install --upgrade pyrn",
+                                format_display_arg(&py_disp)
+                            ),
+                        };
+                    }
+                    return DetectedInstall {
+                        exe: clean_exe,
+                        kind: InstallOwnerKind::PythonEnv {
+                            reason: format!(
+                                "the pip virtual environment at {} has no discoverable Python interpreter",
+                                clean_display_path(&root, is_windows)
+                            ),
+                        },
+                        update_hint: format!(
+                            "activate {} and run `python -m pip install --upgrade pyrn`",
+                            clean_display_path(&root, is_windows)
+                        ),
+                    };
+                }
+                Some("uv") => {
+                    if let Some(project_root) = root.parent()
+                        && project_root.join("uv.lock").is_file()
+                    {
+                        let clean_project = clean_path_for_platform(project_root, is_windows);
+                        return DetectedInstall {
+                            exe: clean_exe,
+                            kind: InstallOwnerKind::UvProject {
+                                project_root: clean_project,
+                            },
+                            update_hint: "uv lock --upgrade-package pyrn && uv sync".to_owned(),
+                        };
+                    }
+                    if let Some(py) = python {
+                        let py_disp = clean_display_path(&py, is_windows);
+                        return DetectedInstall {
+                            exe: clean_exe,
+                            kind: InstallOwnerKind::UvVenv { python: py },
+                            update_hint: format!(
+                                "uv pip install --python {} --upgrade pyrn",
+                                format_display_arg(&py_disp)
+                            ),
+                        };
+                    }
+                    return DetectedInstall {
+                        exe: clean_exe,
+                        kind: InstallOwnerKind::PythonEnv {
+                            reason: format!(
+                                "the uv virtual environment at {} has no discoverable Python interpreter",
+                                clean_display_path(&root, is_windows)
+                            ),
+                        },
+                        update_hint: format!(
+                            "run `uv pip install --python {} --upgrade pyrn`",
+                            format_display_arg(&clean_display_path(&root, is_windows))
+                        ),
+                    };
+                }
+                Some(other) => {
+                    let hint = if let Some(py) = python {
+                        format!(
+                            "update pyrn using `{other}` in {} (interpreter: {})",
+                            clean_display_path(&root, is_windows),
+                            clean_display_path(&py, is_windows)
+                        )
+                    } else {
+                        format!(
+                            "update pyrn using `{other}` in {}",
+                            clean_display_path(&root, is_windows)
+                        )
+                    };
+                    return DetectedInstall {
+                        exe: clean_exe,
+                        kind: InstallOwnerKind::PythonEnv {
+                            reason: format!(
+                                "the virtual environment at {} was installed by '{other}' rather than a supported self-update channel",
+                                clean_display_path(&root, is_windows)
+                            ),
+                        },
+                        update_hint: hint,
+                    };
+                }
+                None => {
+                    let hint = if let Some(py) = python {
+                        let py_disp = clean_display_path(&py, is_windows);
+                        format!(
+                            "update pyrn using the package manager that owns {} (for example: `{} -m pip install --upgrade pyrn` or `uv pip install --python {} --upgrade pyrn`)",
+                            clean_display_path(&root, is_windows),
+                            format_display_arg(&py_disp),
+                            format_display_arg(&py_disp)
+                        )
+                    } else {
+                        format!(
+                            "update pyrn using the package manager that owns {}",
+                            clean_display_path(&root, is_windows)
+                        )
+                    };
+                    return DetectedInstall {
+                        exe: clean_exe,
+                        kind: InstallOwnerKind::PythonEnv {
+                            reason: format!(
+                                "pyrn installation ownership in {} is ambiguous (missing dist-info INSTALLER metadata)",
+                                clean_display_path(&root, is_windows)
+                            ),
+                        },
+                        update_hint: hint,
+                    };
+                }
+            }
+        }
+
+        // Not a virtual environment (no pyvenv.cfg) and not a uv tool/uvx environment.
+        let hint = if let Some(py) = python {
+            let py_disp = clean_display_path(&py, is_windows);
+            format!(
+                "update pyrn using the package manager that owns {} (for example: `{} -m pip install --upgrade pyrn`)",
+                clean_display_path(&root, is_windows),
+                format_display_arg(&py_disp)
+            )
+        } else {
+            format!(
+                "update pyrn using the package manager that owns {}",
+                clean_display_path(site_packages, is_windows)
+            )
+        };
+        return DetectedInstall {
+            exe: clean_exe,
+            kind: InstallOwnerKind::PythonEnv {
+                reason: format!(
+                    "wheel installation under {} has no verifiable uv tool receipt or virtual environment metadata",
+                    clean_display_path(site_packages, is_windows)
+                ),
+            },
+            update_hint: hint,
+        };
+    }
+
+    DetectedInstall {
+        exe: clean_exe,
+        kind: InstallOwnerKind::PythonEnv {
+            reason: format!(
+                "wheel installation under {} has an unrecognized Python environment layout",
+                clean_display_path(site_packages, is_windows)
+            ),
+        },
+        update_hint: format!(
+            "update pyrn using the package manager that owns {}",
+            clean_display_path(site_packages, is_windows)
+        ),
+    }
+}
+
+/// Detect the detailed installation owner for `exe` on the given target platform.
+#[must_use]
+pub fn detect_install_for_platform(
+    exe: &Path,
+    launcher: Option<&LauncherMetadata>,
+    is_windows: bool,
+) -> DetectedInstall {
+    let clean_exe = clean_path_for_platform(exe, is_windows);
+    let verified_launcher = verified_launcher_for_exe(exe, launcher, is_windows);
+
+    // Wheel-bundled binaries (`.../site-packages/pyrn/_bin/pyrn(.exe)`) always classify by their
+    // owning Python environment rather than inferring a global uv tool solely from `site-packages`.
+    if let Some(site_packages) = extract_wheel_site_packages(exe) {
+        return detect_wheel_install(exe, &site_packages, verified_launcher, is_windows);
+    }
+
     let norm = exe
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
+
     if norm.contains("/.cargo/bin/") {
-        return (
-            "cargo",
-            "cargo install --locked --force pyrn-cli".to_owned(),
-        );
-    }
-    if norm.contains("/uv/tools/") || norm.contains("/site-packages/pyrn/_bin/") {
-        return ("uv-tool", "uv tool upgrade pyrn".to_owned());
+        return DetectedInstall {
+            exe: clean_exe,
+            kind: InstallOwnerKind::Cargo,
+            update_hint: "cargo install --locked --force pyrn-cli".to_owned(),
+        };
     }
     if norm.contains("/target/debug/") || norm.contains("/target/release/") {
-        return (
-            "cargo-build",
-            "rebuild from local checkout with `cargo build --release -p pyrn-cli`".to_owned(),
-        );
+        return DetectedInstall {
+            exe: clean_exe,
+            kind: InstallOwnerKind::CargoBuild,
+            update_hint: "rebuild from local checkout with `cargo build --release -p pyrn-cli`"
+                .to_owned(),
+        };
     }
-    if cfg!(windows) {
-        ("standalone", format!("irm {INSTALL_PS1_URL} | iex"))
+
+    // Direct executables inside a `uv tool` env (`<tool_dir>/<tool>/bin/pyrn` or `Scripts/pyrn.exe`).
+    if let Some(env_root) = exe.parent().and_then(Path::parent)
+        && let Some(receipt) = parse_uv_tool_receipt(env_root, is_windows)
+    {
+        return match receipt {
+            UvReceiptMatch::OwnsPyrn(info) => {
+                let hint = uv_tool_update_hint(Some(&info), is_windows);
+                DetectedInstall {
+                    exe: clean_exe,
+                    kind: InstallOwnerKind::UvTool(Some(info)),
+                    update_hint: hint,
+                }
+            }
+            UvReceiptMatch::OtherTool(other_name) => {
+                let hint = match other_name.as_deref() {
+                    Some(name) => format!(
+                        "update the owning uv tool instead (for example: `uv tool upgrade {name}`)"
+                    ),
+                    None => format!(
+                        "update pyrn using the package manager that owns {}",
+                        clean_display_path(env_root, is_windows)
+                    ),
+                };
+                DetectedInstall {
+                    exe: clean_exe,
+                    kind: InstallOwnerKind::PythonEnv {
+                        reason: format!(
+                            "executable at {} belongs to a different uv tool environment",
+                            clean_display_path(exe, is_windows)
+                        ),
+                    },
+                    update_hint: hint,
+                }
+            }
+        };
+    }
+
+    // Fallback for non-existent synthetic `/uv/tools/pyrn/...` paths (no filesystem metadata).
+    if has_uv_tools_pyrn_segments(exe) {
+        return DetectedInstall {
+            exe: clean_exe,
+            kind: InstallOwnerKind::UvTool(None),
+            update_hint: uv_tool_update_hint(None, is_windows),
+        };
+    }
+
+    let hint = if is_windows {
+        format!("irm {INSTALL_PS1_URL} | iex")
     } else {
-        ("standalone", format!("curl -fsSL {INSTALL_SH_URL} | sh"))
+        format!("curl -fsSL {INSTALL_SH_URL} | sh")
+    };
+    DetectedInstall {
+        exe: clean_exe,
+        kind: InstallOwnerKind::Standalone,
+        update_hint: hint,
     }
+}
+
+fn has_uv_tools_pyrn_segments(path: &Path) -> bool {
+    let segs: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str().map(str::to_ascii_lowercase),
+            _ => None,
+        })
+        .collect();
+    segs.windows(3)
+        .any(|w| w[0] == "uv" && w[1] == "tools" && normalize_package_name(&w[2]) == "pyrn")
+}
+
+/// Detect how the current `pyrn` executable was installed.
+#[cfg(test)]
+#[must_use]
+pub fn detect_install_owner(exe: &Path) -> (&'static str, String) {
+    let detected = detect_install_for_platform(exe, None, cfg!(windows));
+    (detected.owner(), detected.update_hint)
 }
 
 /// Normalize an optional user-supplied version string, stripping at most one leading `v`/`V`.
@@ -134,19 +1230,6 @@ fn is_final_release_version(version: &str) -> bool {
             && seg.bytes().all(|b| b.is_ascii_digit())
             && (seg == "0" || !seg.starts_with('0'))
     })
-}
-
-fn strip_windows_verbatim_prefix(raw: &str) -> String {
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{unc}");
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\")
-        && rest.len() >= 2
-        && rest.as_bytes()[1] == b':'
-    {
-        return rest.to_owned();
-    }
-    raw.to_owned()
 }
 
 fn standalone_install_dir(exe: &Path, is_windows: bool) -> Option<OsString> {
@@ -246,10 +1329,52 @@ pub fn prune_stale_install_backups(install_dir: &Path) -> usize {
     removed
 }
 
-/// Build the concrete update execution plan for the given installation owner and platform.
-pub fn build_update_plan(
+fn build_standalone_update_plan(
     exe: &Path,
-    owner: &str,
+    clean_version: Option<String>,
+    is_windows: bool,
+) -> Result<UpdatePlan> {
+    if let Some(ref ver) = clean_version
+        && !is_final_release_version(ver)
+    {
+        bail!("standalone --version must be a final X.Y.Z release (got '{ver}')");
+    }
+    let mut env_pairs: Vec<(String, OsString)> = Vec::new();
+    if let Some(install_dir) = standalone_install_dir(exe, is_windows) {
+        env_pairs.push(("PYRN_INSTALL_DIR".to_owned(), install_dir));
+    }
+    if let Some(ver) = clean_version {
+        env_pairs.push(("PYRN_VERSION".to_owned(), OsString::from(ver)));
+    }
+    let env_prefix = format_env_prefix(&env_pairs);
+    if is_windows {
+        let ps_cmd = format!("irm {INSTALL_PS1_URL} | iex");
+        Ok(UpdatePlan {
+            program: "powershell".to_owned(),
+            args: vec![
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-Command".to_owned(),
+                ps_cmd.clone(),
+            ],
+            env: env_pairs,
+            display: format!("{env_prefix}{ps_cmd}"),
+        })
+    } else {
+        let sh_cmd = format!("curl -fsSL {INSTALL_SH_URL} | sh");
+        Ok(UpdatePlan {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), sh_cmd.clone()],
+            env: env_pairs,
+            display: format!("{env_prefix}{sh_cmd}"),
+        })
+    }
+}
+
+/// Build the concrete update execution plan from a detailed installation inspection.
+pub fn build_update_plan_for_install(
+    detected: &DetectedInstall,
     version: Option<&str>,
     is_windows: bool,
 ) -> Result<UpdatePlan> {
@@ -258,14 +1383,14 @@ pub fn build_update_plan(
         None => None,
     };
 
-    match owner {
-        "cargo-build" => {
+    match &detected.kind {
+        InstallOwnerKind::CargoBuild => {
             bail!(
                 "cannot self-update a local Cargo target build ({}); rebuild from your checkout or install a standalone release",
-                exe.display()
+                clean_display_path(&detected.exe, is_windows)
             );
         }
-        "cargo" => {
+        InstallOwnerKind::Cargo => {
             let mut args = vec![
                 "install".to_owned(),
                 "--locked".to_owned(),
@@ -284,7 +1409,7 @@ pub fn build_update_plan(
                 display,
             })
         }
-        "uv-tool" => {
+        InstallOwnerKind::UvTool(tool_info) => {
             let args = match clean_version {
                 Some(ver) => vec![
                     "tool".to_owned(),
@@ -294,7 +1419,97 @@ pub fn build_update_plan(
                 ],
                 None => vec!["tool".to_owned(), "upgrade".to_owned(), "pyrn".to_owned()],
             };
-            let display = format!("uv {}", args.join(" "));
+            let mut env_pairs = Vec::new();
+            if let Some(info) = tool_info {
+                env_pairs.push((
+                    "UV_TOOL_DIR".to_owned(),
+                    clean_path_for_platform(&info.tool_dir, is_windows).into_os_string(),
+                ));
+                if let Some(bin_dir) = &info.tool_bin_dir {
+                    env_pairs.push((
+                        "UV_TOOL_BIN_DIR".to_owned(),
+                        clean_path_for_platform(bin_dir, is_windows).into_os_string(),
+                    ));
+                }
+            }
+            let env_prefix = format_env_prefix(&env_pairs);
+            let display = format!("{env_prefix}uv {}", args.join(" "));
+            Ok(UpdatePlan {
+                program: "uv".to_owned(),
+                args,
+                env: env_pairs,
+                display,
+            })
+        }
+        InstallOwnerKind::Pip { python } => {
+            let python_str = python.to_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "owning Python interpreter path is not valid UTF-8: {}",
+                    python.display()
+                )
+            })?;
+            let python_clean = if is_windows {
+                strip_windows_verbatim_prefix(python_str)
+            } else {
+                python_str.to_owned()
+            };
+            let args = match clean_version {
+                Some(ver) => vec![
+                    "-m".to_owned(),
+                    "pip".to_owned(),
+                    "install".to_owned(),
+                    format!("pyrn=={ver}"),
+                ],
+                None => vec![
+                    "-m".to_owned(),
+                    "pip".to_owned(),
+                    "install".to_owned(),
+                    "--upgrade".to_owned(),
+                    "pyrn".to_owned(),
+                ],
+            };
+            let display = format!("{} {}", format_display_arg(&python_clean), args.join(" "));
+            Ok(UpdatePlan {
+                program: python_clean,
+                args,
+                env: Vec::new(),
+                display,
+            })
+        }
+        InstallOwnerKind::UvVenv { python } => {
+            let python_str = python.to_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "owning Python interpreter path is not valid UTF-8: {}",
+                    python.display()
+                )
+            })?;
+            let python_clean = if is_windows {
+                strip_windows_verbatim_prefix(python_str)
+            } else {
+                python_str.to_owned()
+            };
+            let mut args = vec![
+                "pip".to_owned(),
+                "install".to_owned(),
+                "--python".to_owned(),
+                python_clean.clone(),
+            ];
+            let spec_display = match clean_version {
+                Some(ver) => {
+                    let spec = format!("pyrn=={ver}");
+                    args.push(spec.clone());
+                    spec
+                }
+                None => {
+                    args.push("--upgrade".to_owned());
+                    args.push("pyrn".to_owned());
+                    "--upgrade pyrn".to_owned()
+                }
+            };
+            let display = format!(
+                "uv pip install --python {} {spec_display}",
+                format_display_arg(&python_clean)
+            );
             Ok(UpdatePlan {
                 program: "uv".to_owned(),
                 args,
@@ -302,83 +1517,124 @@ pub fn build_update_plan(
                 display,
             })
         }
-        _ => {
-            if let Some(ref ver) = clean_version
-                && !is_final_release_version(ver)
-            {
-                bail!("standalone --version must be a final X.Y.Z release (got '{ver}')");
-            }
-            let mut env_pairs: Vec<(String, OsString)> = Vec::new();
-            if let Some(install_dir) = standalone_install_dir(exe, is_windows) {
-                env_pairs.push(("PYRN_INSTALL_DIR".to_owned(), install_dir));
-            }
-            if let Some(ver) = clean_version {
-                env_pairs.push(("PYRN_VERSION".to_owned(), OsString::from(ver)));
-            }
-            let env_prefix = env_pairs
-                .iter()
-                .map(|(k, v)| format!("{k}={} ", v.to_string_lossy()))
-                .collect::<String>();
-            if is_windows {
-                let ps_cmd = format!("irm {INSTALL_PS1_URL} | iex");
-                Ok(UpdatePlan {
-                    program: "powershell".to_owned(),
-                    args: vec![
-                        "-NoProfile".to_owned(),
-                        "-ExecutionPolicy".to_owned(),
-                        "Bypass".to_owned(),
-                        "-Command".to_owned(),
-                        ps_cmd.clone(),
-                    ],
-                    env: env_pairs,
-                    display: format!("{env_prefix}{ps_cmd}"),
-                })
-            } else {
-                let sh_cmd = format!("curl -fsSL {INSTALL_SH_URL} | sh");
-                Ok(UpdatePlan {
-                    program: "sh".to_owned(),
-                    args: vec!["-c".to_owned(), sh_cmd.clone()],
-                    env: env_pairs,
-                    display: format!("{env_prefix}{sh_cmd}"),
-                })
-            }
+        InstallOwnerKind::UvProject { project_root } => {
+            let cmd = match clean_version {
+                Some(ver) => format!("uv add pyrn=={ver}"),
+                None => "uv lock --upgrade-package pyrn && uv sync".to_owned(),
+            };
+            bail!(
+                "cannot automatically self-update lockfile-managed uv project environment in {}; update it in the project with `{cmd}`",
+                clean_display_path(project_root, is_windows)
+            );
+        }
+        InstallOwnerKind::Uvx => {
+            let cmd = match clean_version {
+                Some(ver) => format!("uvx pyrn=={ver}"),
+                None => "uvx --refresh pyrn@latest".to_owned(),
+            };
+            bail!(
+                "cannot self-update an ephemeral uvx environment in place; re-run with `{cmd}` or install persistently with `uv tool install pyrn`"
+            );
+        }
+        InstallOwnerKind::PythonEnv { reason } => {
+            bail!(
+                "cannot automatically self-update pyrn at {} because {reason}; {}",
+                clean_display_path(&detected.exe, is_windows),
+                detected.update_hint
+            );
+        }
+        InstallOwnerKind::Standalone => {
+            build_standalone_update_plan(&detected.exe, clean_version, is_windows)
         }
     }
+}
+
+/// Build the concrete update execution plan for the given installation owner and platform.
+#[cfg(test)]
+pub fn build_update_plan(
+    exe: &Path,
+    owner: &str,
+    version: Option<&str>,
+    is_windows: bool,
+) -> Result<UpdatePlan> {
+    let detected = match owner {
+        "cargo-build" => DetectedInstall {
+            exe: exe.to_path_buf(),
+            kind: InstallOwnerKind::CargoBuild,
+            update_hint: "rebuild from local checkout with `cargo build --release -p pyrn-cli`"
+                .to_owned(),
+        },
+        "cargo" => DetectedInstall {
+            exe: exe.to_path_buf(),
+            kind: InstallOwnerKind::Cargo,
+            update_hint: "cargo install --locked --force pyrn-cli".to_owned(),
+        },
+        "uv-tool" => {
+            let probed = detect_install_for_platform(exe, None, is_windows);
+            if matches!(probed.kind, InstallOwnerKind::UvTool(_)) {
+                probed
+            } else {
+                DetectedInstall {
+                    exe: exe.to_path_buf(),
+                    kind: InstallOwnerKind::UvTool(None),
+                    update_hint: uv_tool_update_hint(None, is_windows),
+                }
+            }
+        }
+        "uvx" => DetectedInstall {
+            exe: exe.to_path_buf(),
+            kind: InstallOwnerKind::Uvx,
+            update_hint: "uvx --refresh pyrn@latest".to_owned(),
+        },
+        "pip" | "uv-venv" | "uv-project" | "python-env" => {
+            detect_install_for_platform(exe, None, is_windows)
+        }
+        _ => DetectedInstall {
+            exe: exe.to_path_buf(),
+            kind: InstallOwnerKind::Standalone,
+            update_hint: if is_windows {
+                format!("irm {INSTALL_PS1_URL} | iex")
+            } else {
+                format!("curl -fsSL {INSTALL_SH_URL} | sh")
+            },
+        },
+    };
+    build_update_plan_for_install(&detected, version, is_windows)
 }
 
 /// Collect current installation diagnostics.
 pub fn inspect_self_status() -> Result<SelfStatus> {
     let exe = env::current_exe().context("resolve current pyrn executable path")?;
-    let (owner, hint) = detect_install_owner(&exe);
+    let launcher = read_verified_launcher_metadata(&exe);
+    let detected = detect_install_for_platform(&exe, launcher.as_ref(), cfg!(windows));
+    let owner = detected.owner();
     if owner == "standalone"
         && let Some(parent) = exe.parent()
     {
         let _ = prune_stale_install_backups(parent);
     }
-    let clean_exe = if cfg!(windows) {
-        PathBuf::from(strip_windows_verbatim_prefix(&exe.to_string_lossy()))
-    } else {
-        exe
-    };
+    let clean_exe = clean_path_for_platform(&exe, cfg!(windows));
     Ok(SelfStatus {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         executable: clean_exe.display().to_string(),
         target: current_target_triple().to_owned(),
         install_owner: owner.to_owned(),
-        update_hint: hint,
+        update_hint: detected.update_hint,
     })
 }
 
 /// Perform (or preview with `dry_run`) a self-update through the owning installation channel.
 pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
     let exe_path = env::current_exe().context("resolve current pyrn executable path")?;
-    let (owner, _) = detect_install_owner(&exe_path);
+    let launcher = read_verified_launcher_metadata(&exe_path);
+    let detected = detect_install_for_platform(&exe_path, launcher.as_ref(), cfg!(windows));
+    let owner = detected.owner();
     if owner == "standalone"
         && let Some(parent) = exe_path.parent()
     {
         let _ = prune_stale_install_backups(parent);
     }
-    let plan = build_update_plan(&exe_path, owner, version, cfg!(windows))?;
+    let plan = build_update_plan_for_install(&detected, version, cfg!(windows))?;
 
     if dry_run {
         return Ok(format!("[dry-run] would run: {}", plan.display));
@@ -386,6 +1642,9 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
 
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args);
+    for key in LAUNCHER_ENV_KEYS {
+        cmd.env_remove(key);
+    }
     if plan.program == "powershell" {
         // Avoid inheriting PowerShell 7 (`pwsh`) module paths into Windows PowerShell 5.1,
         // which breaks `Microsoft.PowerShell.Utility` cmdlets such as `irm`.
@@ -394,9 +1653,20 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
     for (key, val) in &plan.env {
         cmd.env(key, val);
     }
-    let st = cmd
-        .status()
-        .with_context(|| format!("invoke {}", plan.program))?;
+    let st = match cmd.status() {
+        Ok(status) => status,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!(
+                "cannot run `{}` because `{}` was not found on PATH; install `{}` or update this {} installation manually: {}",
+                plan.display,
+                plan.program,
+                plan.program,
+                owner,
+                detected.update_hint
+            );
+        }
+        Err(err) => return Err(err).with_context(|| format!("invoke {}", plan.program)),
+    };
     if !st.success() {
         bail!("`{}` exited with status {st}", plan.display);
     }
@@ -482,7 +1752,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn standalone_unix_update_plan_preserves_non_utf8_install_dir_bytes() {
-        use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
         let raw_exe = OsStr::from_bytes(b"/opt/pyrn-\xff/bin/pyrn");
@@ -539,6 +1808,223 @@ mod tests {
             uv_plan.args,
             vec!["tool", "install", "--force", "pyrn==0.2.3"]
         );
+    }
+
+    #[test]
+    fn synthetic_site_packages_layout_is_not_classified_as_uv_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir
+            .path()
+            .join("pip-env")
+            .join("Lib")
+            .join("site-packages")
+            .join("pyrn")
+            .join("_bin")
+            .join("pyrn.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"synthetic").unwrap();
+
+        let detected = detect_install_for_platform(&exe, None, true);
+        assert_eq!(detected.owner(), "python-env");
+        assert!(
+            !detected.update_hint.contains("uv tool upgrade"),
+            "synthetic site-packages layout must never suggest uv tool upgrade: {}",
+            detected.update_hint
+        );
+        let err = build_update_plan_for_install(&detected, None, true)
+            .expect_err("ambiguous wheel layout must decline automatic self-update");
+        assert!(
+            err.to_string().contains("cannot automatically self-update"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn wheel_owner_distinguishes_pip_uv_venv_uv_project_uv_tool_and_uvx() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Real-shaped pip venv (Windows layout)
+        let pip_env = dir.path().join("pip-venv");
+        let pip_sp = pip_env.join("Lib").join("site-packages");
+        let pip_exe = pip_sp.join("pyrn").join("_bin").join("pyrn.exe");
+        let pip_py = pip_env.join("Scripts").join("python.exe");
+        fs::create_dir_all(pip_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(pip_py.parent().unwrap()).unwrap();
+        fs::create_dir_all(pip_sp.join("pyrn-0.4.0.dist-info")).unwrap();
+        fs::write(&pip_exe, b"bin").unwrap();
+        fs::write(&pip_py, b"py").unwrap();
+        fs::write(pip_env.join("pyvenv.cfg"), "home = C:\\Python312\n").unwrap();
+        fs::write(
+            pip_sp.join("pyrn-0.4.0.dist-info").join("INSTALLER"),
+            "pip\n",
+        )
+        .unwrap();
+
+        let pip_det = detect_install_for_platform(&pip_exe, None, true);
+        assert_eq!(pip_det.owner(), "pip");
+        let pip_plan = build_update_plan_for_install(&pip_det, Some("v0.5.0"), true).unwrap();
+        assert_eq!(PathBuf::from(&pip_plan.program), pip_py);
+        assert_eq!(pip_plan.args, vec!["-m", "pip", "install", "pyrn==0.5.0"]);
+
+        // 2. Imperative uv venv (POSIX layout, no uv.lock)
+        let uv_env = dir.path().join("uv-venv");
+        let uv_sp = uv_env.join("lib").join("python3.12").join("site-packages");
+        let uv_exe = uv_sp.join("pyrn").join("_bin").join("pyrn");
+        let uv_py = uv_env.join("bin").join("python3");
+        fs::create_dir_all(uv_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(uv_py.parent().unwrap()).unwrap();
+        fs::create_dir_all(uv_sp.join("pyrn-0.4.0.dist-info")).unwrap();
+        fs::write(&uv_exe, b"bin").unwrap();
+        fs::write(&uv_py, b"py").unwrap();
+        fs::write(uv_env.join("pyvenv.cfg"), "uv = 0.9.0\n").unwrap();
+        fs::write(uv_sp.join("pyrn-0.4.0.dist-info").join("INSTALLER"), "uv\n").unwrap();
+
+        let uv_det = detect_install_for_platform(&uv_exe, None, false);
+        assert_eq!(uv_det.owner(), "uv-venv");
+        let uv_plan = build_update_plan_for_install(&uv_det, None, false).unwrap();
+        assert_eq!(uv_plan.program, "uv");
+        assert_eq!(
+            uv_plan.args,
+            vec![
+                "pip",
+                "install",
+                "--python",
+                uv_py.to_str().unwrap(),
+                "--upgrade",
+                "pyrn"
+            ]
+        );
+
+        // 3. Locked uv project (.venv next to uv.lock)
+        let proj = dir.path().join("my-proj");
+        let proj_env = proj.join(".venv");
+        let proj_sp = proj_env
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages");
+        let proj_exe = proj_sp.join("pyrn").join("_bin").join("pyrn");
+        fs::create_dir_all(proj_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(proj_sp.join("pyrn-0.4.0.dist-info")).unwrap();
+        fs::write(&proj_exe, b"bin").unwrap();
+        fs::write(proj.join("uv.lock"), "version = 1\n").unwrap();
+        fs::write(proj_env.join("pyvenv.cfg"), "uv = 0.9.0\n").unwrap();
+        fs::write(
+            proj_sp.join("pyrn-0.4.0.dist-info").join("INSTALLER"),
+            "uv\n",
+        )
+        .unwrap();
+
+        let proj_det = detect_install_for_platform(&proj_exe, None, false);
+        assert_eq!(proj_det.owner(), "uv-project");
+        assert!(build_update_plan_for_install(&proj_det, None, false).is_err());
+
+        // 4. Custom UV_TOOL_DIR + UV_TOOL_BIN_DIR with uv-receipt.toml
+        let custom_tools = dir.path().join("custom-tools");
+        let custom_bin = dir.path().join("custom-bin");
+        let tool_env = custom_tools.join("pyrn");
+        let tool_sp = if cfg!(windows) {
+            tool_env.join("Lib").join("site-packages")
+        } else {
+            tool_env
+                .join("lib")
+                .join("python3.12")
+                .join("site-packages")
+        };
+        let tool_exe_name = if cfg!(windows) { "pyrn.exe" } else { "pyrn" };
+        let tool_exe = tool_sp.join("pyrn").join("_bin").join(tool_exe_name);
+        fs::create_dir_all(tool_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(&custom_bin).unwrap();
+        fs::write(&tool_exe, b"bin").unwrap();
+        fs::write(tool_env.join("pyvenv.cfg"), "uv = 0.9.0\n").unwrap();
+        let receipt_bin = custom_bin
+            .join(tool_exe_name)
+            .to_string_lossy()
+            .replace('\\', "/");
+        fs::write(
+            tool_env.join("uv-receipt.toml"),
+            format!(
+                "[tool]\nrequirements = [{{ name = \"pyrn\" }}]\nentrypoints = [\n    {{ name = \"pyrn\", install-path = \"{receipt_bin}\", from = \"pyrn\" }},\n]\n"
+            ),
+        )
+        .unwrap();
+
+        let tool_det = detect_install_for_platform(&tool_exe, None, cfg!(windows));
+        assert_eq!(tool_det.owner(), "uv-tool");
+        let tool_plan = build_update_plan_for_install(&tool_det, None, cfg!(windows)).unwrap();
+        assert_eq!(tool_plan.program, "uv");
+        assert_eq!(tool_plan.args, vec!["tool", "upgrade", "pyrn"]);
+        assert_eq!(
+            tool_plan.env,
+            vec![
+                (
+                    "UV_TOOL_DIR".to_owned(),
+                    clean_path_for_platform(&custom_tools, cfg!(windows)).into_os_string()
+                ),
+                (
+                    "UV_TOOL_BIN_DIR".to_owned(),
+                    clean_path_for_platform(&custom_bin, cfg!(windows)).into_os_string()
+                ),
+            ]
+        );
+
+        // 5. Dependency inside another uv tool (`other-tool --with pyrn`) is NOT `uv-tool`
+        let other_env = dir.path().join("other-tools").join("other-tool");
+        let other_sp = other_env
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages");
+        let other_exe = other_sp.join("pyrn").join("_bin").join("pyrn");
+        fs::create_dir_all(other_exe.parent().unwrap()).unwrap();
+        fs::write(&other_exe, b"bin").unwrap();
+        fs::write(
+            other_env.join("uv-receipt.toml"),
+            "[tool]\nrequirements = [{ name = \"other-tool\" }, { name = \"pyrn\" }]\nentrypoints = [{ name = \"other-tool\", install-path = \"/bin/other-tool\", from = \"other-tool\" }]\n",
+        )
+        .unwrap();
+
+        let other_det = detect_install_for_platform(&other_exe, None, false);
+        assert_eq!(other_det.owner(), "python-env");
+        assert!(other_det.update_hint.contains("uv tool upgrade other-tool"));
+        assert!(build_update_plan_for_install(&other_det, None, false).is_err());
+
+        // 6. Ephemeral uvx cache env
+        let uvx_cache = dir.path().join("my-cache");
+        let uvx_env = uvx_cache.join("archive-v0").join("abc123");
+        let uvx_sp = uvx_env.join("lib").join("python3.12").join("site-packages");
+        let uvx_exe = uvx_sp.join("pyrn").join("_bin").join("pyrn");
+        fs::create_dir_all(uvx_exe.parent().unwrap()).unwrap();
+        fs::write(&uvx_exe, b"bin").unwrap();
+        fs::write(
+            uvx_cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(uvx_env.join("pyvenv.cfg"), "uv = 0.9.0\n").unwrap();
+
+        let uvx_det = detect_install_for_platform(&uvx_exe, None, false);
+        assert_eq!(uvx_det.owner(), "uvx");
+        assert!(uvx_det.update_hint.contains("uvx --refresh"));
+        assert!(build_update_plan_for_install(&uvx_det, None, false).is_err());
+    }
+
+    #[test]
+    fn mismatched_launcher_metadata_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("standalone").join("pyrn");
+        let other = dir.path().join("other").join("pyrn");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&exe, b"a").unwrap();
+        fs::write(&other, b"b").unwrap();
+
+        let stale = LauncherMetadata {
+            binary: Some(other),
+            python: Some(PathBuf::from("/fake/venv/bin/python")),
+            prefix: Some(PathBuf::from("/fake/venv")),
+            installer: Some("pip".to_owned()),
+        };
+        let detected = detect_install_for_platform(&exe, Some(&stale), false);
+        assert_eq!(detected.owner(), "standalone");
     }
 
     #[test]
