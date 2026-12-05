@@ -3816,6 +3816,7 @@ def main() -> int:
     # all project imports, class/function definitions, and module constants are measured.
     cov_ctrl: Any = None
     cov_running = False
+    finalize_cov_on_shutdown = False
     if cov_data_file:
         try:
             cov_ctrl = _create_coverage_controller(
@@ -4061,6 +4062,7 @@ def main() -> int:
                     session.shouldfail = False
                 worker_had_failures = False
                 worker_had_collect_errors = False
+                finalize_cov_on_shutdown = False
                 chan.send({"event": "invalidated", "worker_id": worker_id})
                 continue
             if cmd != "run_unit":
@@ -4163,6 +4165,7 @@ def main() -> int:
                         cov_ctrl.stop()
                         cov_ctrl.save()
                     cov_running = False
+                finalize_cov_on_shutdown = False
                 active_cov = None
             else:
                 active_cov = cov_ctrl
@@ -4201,6 +4204,7 @@ def main() -> int:
                     cov_opts = effective_cov_opts
                     cov_save_count = 0
                     cov_save_budget_ms = 0.0
+                    finalize_cov_on_shutdown = False
             continuous_cold_cov = bool(
                 boot_cov_data_file
                 and effective_cov_file == boot_cov_data_file
@@ -4264,6 +4268,8 @@ def main() -> int:
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
             if _requires_session_finalization(py_config):
+                if active_cov is not None and not continuous_cold_cov:
+                    finalize_cov_on_shutdown = True
                 chan.send({"event": "session_finalization_required"})
 
             if collect_error or worker_plugin.collection_errors:
@@ -4471,7 +4477,6 @@ def main() -> int:
             total_items = len(items)
             unit_failures = 0
             unit_teardown_error: str | None = None
-            last_cov_save_idx = -1
             capture_disabled = getattr(py_config.option, "capture", None) == "no"
             try:
                 for idx, item in enumerate(items):
@@ -4567,7 +4572,6 @@ def main() -> int:
                                 cov_save_budget_ms += (t_sv1 - t_sv0) * 1000.0
                             cov_save_count += 1
                             last_cov_save_t = t_sv1
-                            last_cov_save_idx = idx
 
                     if res["outcome"] in ("failed", "error"):
                         unit_failures += 1
@@ -4607,16 +4611,16 @@ def main() -> int:
                     unit_teardown_error = (
                         f"unit teardown error: {traceback.format_exc().rstrip()}"
                     )
-                # Keep cold-run worker coverage running continuously until worker shutdown,
-                # flushing a durable checkpoint at unit completion so a later worker crash
-                # preserves all earlier completed units' coverage.
+                # Keep cold-run worker coverage running continuously through worker shutdown,
+                # flushing a durable checkpoint after every unit's fixture teardown so a later
+                # worker crash preserves both test and module/package teardown coverage.
                 if active_cov is not None and cov_running:
                     if not continuous_cold_cov:
                         with contextlib.suppress(Exception):
                             active_cov.stop()
                             active_cov.save()
                         cov_running = False
-                    elif total_items == 0 or last_cov_save_idx != total_items - 1:
+                    else:
                         with contextlib.suppress(Exception):
                             _checkpoint_coverage_fast(active_cov)
                         last_cov_save_t = time.perf_counter()
@@ -4651,66 +4655,84 @@ def main() -> int:
             if _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
             if _requires_session_finalization(py_config):
+                if active_cov is not None and not continuous_cold_cov:
+                    finalize_cov_on_shutdown = True
                 chan.send({"event": "session_finalization_required"})
             chan.send(done_payload)
     finally:
         tracer.uninstall()
-        if cov_ctrl is not None and cov_running:
-            with contextlib.suppress(Exception):
-                cov_ctrl.stop()
-                cov_ctrl.save()
         teardown_errors: list[str] = []
+        # Keep cold-run coverage active across final session fixture teardown,
+        # pytest_sessionfinish, and pytest_unconfigure. Warm daemon workers only resume
+        # coverage during shutdown when session finalization was required for the active
+        # run; standard warm runs keep session fixtures alive and never attribute deferred
+        # shutdown teardown retroactively to an already-completed run.
+        if cov_ctrl is not None and not cov_running and finalize_cov_on_shutdown:
+            with contextlib.suppress(Exception):
+                cov_ctrl.start()
+                cov_running = True
         try:
-            session._setupstate.teardown_exact(None)
-        except BaseException as exc:
-            if isinstance(exc, KeyboardInterrupt):
-                raise
-            import traceback
+            try:
+                session._setupstate.teardown_exact(None)
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                import traceback
 
-            teardown_errors.append(f"session teardown error: {traceback.format_exc().rstrip()}")
-
-        if session_exited is not None:
-            session_exitstatus = session_exited
-        elif worker_had_collect_errors:
-            session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
-        elif worker_had_failures or teardown_errors:
-            session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
-        elif not worker_executed_any_test:
-            session_exitstatus = int(pytest.ExitCode.NO_TESTS_COLLECTED)
-        else:
-            session_exitstatus = int(pytest.ExitCode.OK)
-
-        # TerminalReporter.pytest_sessionfinish asserts `_keyboardinterrupt_memo is not None`
-        # whenever `exitstatus == ExitCode.INTERRUPTED`. Never pass INTERRUPTED unless pytest
-        # actually recorded a keyboard-interrupt exception memo.
-        if session_exitstatus == int(pytest.ExitCode.INTERRUPTED):
-            tr = py_config.pluginmanager.get_plugin("terminalreporter")
-            if tr is not None and getattr(tr, "_keyboardinterrupt_memo", None) is None:
-                session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
-
-        session.exitstatus = session_exitstatus
-        try:
-            py_config.hook.pytest_sessionfinish(session=session, exitstatus=session_exitstatus)
-        except BaseException as exc:
-            if isinstance(exc, KeyboardInterrupt):
-                raise
-            import traceback
-
-            teardown_errors.append(
-                f"pytest_sessionfinish error: {traceback.format_exc().rstrip()}"
-            )
-        try:
-            final_status = int(session.exitstatus)
-            # Existing test/collection failures have already been reported. Only
-            # a new nonzero completion status needs a synthetic shutdown error.
-            if final_status != 0 and final_status != session_exitstatus:
                 teardown_errors.append(
-                    f"pytest_sessionfinish changed exit status from {session_exitstatus} to {final_status}"
+                    f"session teardown error: {traceback.format_exc().rstrip()}"
                 )
-        except (TypeError, ValueError) as exc:
-            teardown_errors.append(f"invalid pytest_sessionfinish exit status: {exc}")
-        with contextlib.suppress(Exception):
-            py_config._ensure_unconfigure()
+
+            if session_exited is not None:
+                session_exitstatus = session_exited
+            elif worker_had_collect_errors:
+                session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
+            elif worker_had_failures or teardown_errors:
+                session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
+            elif not worker_executed_any_test:
+                session_exitstatus = int(pytest.ExitCode.NO_TESTS_COLLECTED)
+            else:
+                session_exitstatus = int(pytest.ExitCode.OK)
+
+            # TerminalReporter.pytest_sessionfinish asserts `_keyboardinterrupt_memo is not None`
+            # whenever `exitstatus == ExitCode.INTERRUPTED`. Never pass INTERRUPTED unless pytest
+            # actually recorded a keyboard-interrupt exception memo.
+            if session_exitstatus == int(pytest.ExitCode.INTERRUPTED):
+                tr = py_config.pluginmanager.get_plugin("terminalreporter")
+                if tr is not None and getattr(tr, "_keyboardinterrupt_memo", None) is None:
+                    session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
+
+            session.exitstatus = session_exitstatus
+            try:
+                py_config.hook.pytest_sessionfinish(session=session, exitstatus=session_exitstatus)
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                import traceback
+
+                teardown_errors.append(
+                    f"pytest_sessionfinish error: {traceback.format_exc().rstrip()}"
+                )
+            try:
+                final_status = int(session.exitstatus)
+                # Existing test/collection failures have already been reported. Only
+                # a new nonzero completion status needs a synthetic shutdown error.
+                if final_status != 0 and final_status != session_exitstatus:
+                    teardown_errors.append(
+                        f"pytest_sessionfinish changed exit status from {session_exitstatus} to {final_status}"
+                    )
+            except (TypeError, ValueError) as exc:
+                teardown_errors.append(f"invalid pytest_sessionfinish exit status: {exc}")
+            with contextlib.suppress(Exception):
+                py_config._ensure_unconfigure()
+        finally:
+            if cov_ctrl is not None and cov_running:
+                with contextlib.suppress(OSError):
+                    os.chdir(project_root)
+                with contextlib.suppress(Exception):
+                    cov_ctrl.stop()
+                    cov_ctrl.save()
+                cov_running = False
         if teardown_errors:
             exit_code = 1
             for err_msg in teardown_errors:
