@@ -4471,21 +4471,26 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
         "candidate-added Chart.yaml must not mark non-Helm deploy/values.yaml as safe"
     );
 
-    // 7. Subprocess Python execution: `[sys.executable, "-m", "cli"]` resolves to an exact static
-    //    module edge (no repo-wide fan-out on unrelated modules, while editing `cli.py` selects
-    //    BOTH static importers and the subprocess test), `[sys.executable, "scripts/runner.py"]`
-    //    fails closed so script-directory shadowing (`scripts/helper.py` vs root `helper.py`) is
-    //    never silently skipped, and non-repo runners (`-m pytest`) / dynamic `-m` targets also
-    //    fail closed with explicit `dynamic_import_sources`.
+    // 7. Subprocess Python execution: ALL Python subprocess invocations (`-m cli`, `-P -m cli`,
+    //    `scripts/runner.py`, `-m pytest`, aliased `from subprocess import run`) fail closed onto
+    //    `dynamic_import_suspect` (naming the module and reason in `dynamic_import_sources`) AND
+    //    still record static `-m` module edges so users who explicitly exempt them via
+    //    `exempt_dynamic_imports` keep direct `cli.py` tracking, while non-Python external binaries
+    //    (`git`, `/usr/bin/git`) avoid speculative fan-out.
     let mut sub_base = InMemoryTree::default();
     sub_base.insert(
         "pyproject.toml",
         b"[project]\nname = \"sub-demo\"\n".to_vec(),
     );
     sub_base.insert("cli.py", b"def main():\n    return 'v1'\n".to_vec());
+    sub_base.insert("other.py", b"X = 1\n".to_vec());
     sub_base.insert(
         "tests/test_cli_static.py",
         b"import cli\ndef test_static():\n    assert cli.main() == 'v1'\n".to_vec(),
+    );
+    sub_base.insert(
+        "tests/test_other_static.py",
+        b"import other\ndef test_other():\n    assert other.X == 1\n".to_vec(),
     );
     sub_base.insert(
         "tests/test_cli_subproc.py",
@@ -4497,8 +4502,8 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
             .to_vec(),
     );
 
-    // Editing `cli.py` MUST select BOTH `test_cli_static.py` AND `test_cli_subproc.py`, without
-    // pulling in `test_git_subproc.py`.
+    // Editing `cli.py` selects BOTH `test_cli_static.py` AND `test_cli_subproc.py`, without
+    // pulling in `test_git_subproc.py`, and surfaces `subprocess.run(python -m cli)`.
     let mut sub_edit_cli = sub_base.clone();
     sub_edit_cli.insert("cli.py", b"def main():\n    return 'v2'\n".to_vec());
     let sub_cli_plan = plan_python_tests(
@@ -4513,9 +4518,74 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
             "tests/test_cli_static.py".to_owned(),
             "tests/test_cli_subproc.py".to_owned(),
         ],
-        "subprocess [sys.executable, '-m', 'cli'] must track cli.py without unrelated fan-out"
+        "subprocess [sys.executable, '-m', 'cli'] must select test_cli_subproc without git fan-out"
     );
-    assert!(sub_cli_plan.impact.dynamic_import_sources.is_empty());
+    assert!(
+        sub_cli_plan
+            .impact
+            .dynamic_import_sources
+            .iter()
+            .any(|s| s.module == "tests/test_cli_subproc.py"
+                && s.reasons
+                    .iter()
+                    .any(|r| r == "subprocess.run(python -m cli)")),
+        "Python -m subprocess must surface explicit reason in dynamic_import_sources: {:?}",
+        sub_cli_plan.impact.dynamic_import_sources
+    );
+
+    // Inherited `PYTHONPATH` mutation + `[sys.executable, '-P', '-m', 'cli']`: editing `tools/cli.py`
+    // MUST still select the subprocess test even when another test statically imports `tools.cli`.
+    let mut pyenv_base = sub_base.clone();
+    pyenv_base.insert("tools/__init__.py", b"".to_vec());
+    pyenv_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
+    pyenv_base.insert(
+        "tests/test_tools_static.py",
+        b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
+    );
+    pyenv_base.insert(
+        "tests/test_pypath_subproc.py",
+        b"import subprocess, sys\ndef test_pp(monkeypatch):\n    monkeypatch.setenv('PYTHONPATH', 'tools')\n    subprocess.run([sys.executable, '-P', '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    let mut pyenv_edit = pyenv_base.clone();
+    pyenv_edit.insert("tools/cli.py", b"def run():\n    return 2\n".to_vec());
+    let pyenv_plan = plan_python_tests(
+        Some(&pyenv_base),
+        &pyenv_edit,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        pyenv_plan
+            .selected_files
+            .contains(&"tests/test_pypath_subproc.py".to_owned()),
+        "PYTHONPATH + -P -m cli must fail closed when tools/cli.py changes: {:?}",
+        pyenv_plan.selected_files
+    );
+
+    // Exempting `tests/test_cli_subproc.py` via `exempt_dynamic_imports` suppresses speculative
+    // fan-out on `other.py` while STILL keeping its direct static edge to `cli.py` active!
+    let exempt_sub_opts = PlanOptions {
+        extra_exempt_dynamic_imports: vec!["tests/test_cli_subproc.py".to_owned()],
+        ..PlanOptions::default()
+    };
+    let mut sub_edit_other = sub_base.clone();
+    sub_edit_other.insert("other.py", b"X = 2\n".to_vec());
+    let exempt_other_plan =
+        plan_python_tests(Some(&sub_base), &sub_edit_other, None, &exempt_sub_opts);
+    assert_eq!(
+        exempt_other_plan.selected_files,
+        vec!["tests/test_other_static.py".to_owned()],
+        "exempted Python subprocess test must not fan out on unrelated other.py"
+    );
+    let exempt_cli_plan = plan_python_tests(Some(&sub_base), &sub_edit_cli, None, &exempt_sub_opts);
+    assert_eq!(
+        exempt_cli_plan.selected_files,
+        vec![
+            "tests/test_cli_static.py".to_owned(),
+            "tests/test_cli_subproc.py".to_owned(),
+        ],
+        "exempted Python -m subprocess test must retain its direct static edge to cli.py"
+    );
 
     // Script-directory shadowing: when both root `helper.py` and `scripts/helper.py` exist,
     // `python scripts/runner.py` loads `scripts/helper.py` first (`sys.path[0] = scripts/`).
@@ -4590,8 +4660,10 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
             .dynamic_import_sources
             .iter()
             .any(|s| s.module == "tests/test_pytest_mod_subproc.py"
-                && s.reasons.iter().any(|r| r == "subprocess(-m pytest)")),
-        "external runner -m pytest must surface subprocess(-m pytest): {:?}",
+                && s.reasons
+                    .iter()
+                    .any(|r| r == "subprocess.run(python -m pytest)")),
+        "external runner -m pytest must surface subprocess.run(python -m pytest): {:?}",
         sub_dyn_plan.impact.dynamic_import_sources
     );
     assert!(
@@ -4675,46 +4747,19 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
     );
 
     // 11. Positional Popen/subprocess.run args (which can pass `executable`/`shell`/`cwd`/`env`
-    //     positionally) and `chdir` + `-m <module>` MUST fail closed onto `dynamic_import_suspect`!
-    let mut pos_base = sub_base.clone();
-    pos_base.insert("tools/__init__.py", b"".to_vec());
-    pos_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
-    pos_base.insert(
-        "tests/test_tools_static.py",
-        b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
-    );
-    pos_base.insert(
-        "tests/test_popen_positional.py",
-        b"import subprocess, sys\ndef test_pos():\n    subprocess.Popen(['git', 'status'], -1, sys.executable)\n".to_vec(),
-    );
-    pos_base.insert(
-        "tests/test_chdir_subproc.py",
-        b"import subprocess, sys\ndef test_cd(monkeypatch):\n    monkeypatch.chdir('tools')\n    subprocess.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
-    );
-    let mut pos_edit = pos_base.clone();
-    pos_edit.insert("tools/cli.py", b"def run():\n    return 2\n".to_vec());
-    let pos_plan = plan_python_tests(Some(&pos_base), &pos_edit, None, &PlanOptions::default());
-    assert!(
-        pos_plan
-            .selected_files
-            .contains(&"tests/test_popen_positional.py".to_owned())
-            && pos_plan
-                .selected_files
-                .contains(&"tests/test_chdir_subproc.py".to_owned()),
-        "positional Popen args and chdir + -m must fail closed: {:?}",
-        pos_plan.selected_files
-    );
-
-    // 12. Aliased subprocess imports (`from subprocess import run`, `import subprocess as sp`,
-    //     `runner = sp.run`) MUST preserve exact `-m cli` tracking (and non-Python `git` freedom
-    //     from fan-out), while transitive multi-hop `chdir` helpers (`test -> setup_dir -> switch_dir`)
-    //     MUST still fail closed when invoking `[sys.executable, '-m', 'cli']`.
+    //     positionally) and aliased Python subprocess imports (`from subprocess import run`,
+    //     `import subprocess as sp`) MUST fail closed, while aliased non-Python `git` stays free
+    //     from fan-out unless a reachable transitive helper mutates `PATH`.
     let mut alias_base = sub_base.clone();
     alias_base.insert("tools/__init__.py", b"".to_vec());
     alias_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
     alias_base.insert(
         "tests/test_tools_static.py",
         b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_popen_positional.py",
+        b"import subprocess, sys\ndef test_pos():\n    subprocess.Popen(['git', 'status'], -1, sys.executable)\n".to_vec(),
     );
     alias_base.insert(
         "tests/test_from_run_alias.py",
@@ -4726,21 +4771,26 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
     );
     alias_base.insert(
         "tests/test_sp_git_alias.py",
-        b"import subprocess as sp\ndef test_g():\n    sp.run(['git', 'status'], check=True)\n"
+        b"import subprocess as sp\ndef test_g(monkeypatch):\n    monkeypatch.setenv('DEBUG', '1')\n    sp.run(['git', 'status'], check=True)\n"
             .to_vec(),
     );
     alias_base.insert("helpers/__init__.py", b"".to_vec());
     alias_base.insert(
-        "helpers/switch_dir.py",
-        b"from os import chdir as cd\ndef enter_tools():\n    cd('tools')\n".to_vec(),
+        "helpers/patch_path.py",
+        b"import os\ndef prepend_tools():\n    os.environ['PATH'] = 'tools:' + os.environ.get('PATH', '')\n".to_vec(),
     );
     alias_base.insert(
-        "helpers/setup_dir.py",
-        b"from helpers.switch_dir import enter_tools\ndef prepare():\n    enter_tools()\n".to_vec(),
+        "helpers/setup_env.py",
+        b"from helpers.patch_path import prepend_tools\ndef prepare():\n    prepend_tools()\n"
+            .to_vec(),
     );
     alias_base.insert(
-        "tests/test_transitive_chdir_subproc.py",
-        b"import subprocess, sys\nfrom helpers.setup_dir import prepare\ndef test_t():\n    prepare()\n    subprocess.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+        "tests/test_transitive_path_git.py",
+        b"import subprocess\nfrom helpers.setup_env import prepare\ndef test_t():\n    prepare()\n    subprocess.run(['git', 'status'], check=True)\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_abs_git_with_path.py",
+        b"import subprocess\nfrom helpers.setup_env import prepare\ndef test_abs():\n    prepare()\n    subprocess.run(['/usr/bin/git', 'status'], check=True)\n".to_vec(),
     );
 
     let mut alias_edit_cli = alias_base.clone();
@@ -4757,42 +4807,32 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
             .contains(&"tests/test_from_run_alias.py".to_owned())
             && alias_cli_plan
                 .selected_files
-                .contains(&"tests/test_sp_alias.py".to_owned()),
-        "aliased subprocess calls must track cli.py: {:?}",
+                .contains(&"tests/test_sp_alias.py".to_owned())
+            && alias_cli_plan
+                .selected_files
+                .contains(&"tests/test_popen_positional.py".to_owned())
+            && alias_cli_plan
+                .selected_files
+                .contains(&"tests/test_transitive_path_git.py".to_owned()),
+        "aliased Python subprocesses, positional Popen args, and transitive PATH mutation + bare git must fail closed: {:?}",
         alias_cli_plan.selected_files
     );
     assert!(
         !alias_cli_plan
             .selected_files
             .contains(&"tests/test_sp_git_alias.py".to_owned()),
-        "aliased non-Python git subprocess must not trigger fan-out: {:?}",
+        "non-PATH setenv + aliased git subprocess must not trigger fan-out: {:?}",
+        alias_cli_plan.selected_files
+    );
+    assert!(
+        !alias_cli_plan
+            .selected_files
+            .contains(&"tests/test_abs_git_with_path.py".to_owned()),
+        "system absolute /usr/bin/git ignores PATH mutation and must not trigger fan-out: {:?}",
         alias_cli_plan.selected_files
     );
 
-    let mut alias_edit_tools = alias_base.clone();
-    alias_edit_tools.insert("tools/cli.py", b"def run():\n    return 2\n".to_vec());
-    let alias_tools_plan = plan_python_tests(
-        Some(&alias_base),
-        &alias_edit_tools,
-        None,
-        &PlanOptions::default(),
-    );
-    assert!(
-        alias_tools_plan
-            .selected_files
-            .contains(&"tests/test_transitive_chdir_subproc.py".to_owned()),
-        "transitive 2-hop chdir helper must fail closed and select subprocess test: {:?}",
-        alias_tools_plan.selected_files
-    );
-    assert!(
-        !alias_tools_plan
-            .selected_files
-            .contains(&"tests/test_from_run_alias.py".to_owned()),
-        "unrelated non-chdir subprocess test must stay unaffected by another test's chdir helper: {:?}",
-        alias_tools_plan.selected_files
-    );
-
-    // 13. Escaping subprocess module references (`self.proc = subprocess; self.proc.run(...)`),
+    // 12. Escaping subprocess module references (`self.proc = subprocess; self.proc.run(...)`),
     //     repository-local executable wrappers (`tools/git`), and `env=` PATH overrides MUST
     //     fail closed, while inert attributes (`subprocess.PIPE`, `subprocess.CalledProcessError`)
     //     MUST NOT falsely poison normal `subprocess.run(['git', 'status'], stdout=subprocess.PIPE)`.

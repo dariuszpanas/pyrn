@@ -2942,31 +2942,19 @@ impl DependencyGraph {
     /// Analyze all unexempted Python files performing unresolvable dynamic imports or parse
     /// fallbacks, returning both per-test triggering importers and a sorted summary of sources.
     ///
-    /// Provably non-Python external binaries (`git`, `helm`, etc.) and statically resolved
-    /// repo-local Python `-m <module>` calls stay tracked on `uses_dynamic_file_exec` for
-    /// transitive `RepoAssetLiteral` edges and CAS tainting without causing speculative repo-wide
-    /// `dynamic_import_suspect` fan-out; unresolved/dynamic subprocesses, shell wrappers, and
-    /// `chdir`-affected `-m` calls fail closed.
+    /// Provably non-Python external binaries (`git`, `helm`, `/usr/bin/git`, etc.) stay tracked on
+    /// `uses_dynamic_file_exec` for transitive `RepoAssetLiteral` edges and CAS tainting without
+    /// causing speculative repo-wide `dynamic_import_suspect` fan-out (unless a bare `PATH` binary
+    /// is reachable alongside a transitive `PATH` mutation). Python subprocesses, unresolved or
+    /// dynamic commands, and shell wrappers fail closed with explicit `dynamic_import_sources`.
     fn unresolved_dynamic_importer_analysis(&self) -> DynamicImporterAnalysis {
         let mut test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut sources: Vec<DynamicImportSource> = Vec::new();
 
         for (importer, parsed) in &self.py_files {
-            let unresolved_subproc_mods: Vec<String> = parsed
-                .subprocess_python_modules
-                .iter()
-                .filter(|m| {
-                    !self.module_to_path.contains_key(*m)
-                        && !self.module_to_path.contains_key(&format!("{m}.__main__"))
-                })
-                .cloned()
-                .collect();
-            let has_subproc_mods = !parsed.subprocess_python_modules.is_empty();
-            if !(parsed.uses_unresolvable_dynamic_import
-                || parsed.parse_fallback
-                || !unresolved_subproc_mods.is_empty()
-                || has_subproc_mods)
-            {
+            let unconditional_fallback =
+                parsed.uses_unresolvable_dynamic_import || parsed.parse_fallback;
+            if !(unconditional_fallback || parsed.has_bare_external_subprocess) {
                 continue;
             }
             let mod_name = self.path_to_module.get(importer).map(String::as_str);
@@ -2998,23 +2986,18 @@ impl DependencyGraph {
             if reached_tests.is_empty() {
                 continue;
             }
-            let unconditional_fallback = parsed.uses_unresolvable_dynamic_import
-                || parsed.parse_fallback
-                || !unresolved_subproc_mods.is_empty();
-            let (effective_tests, chdir_subproc_fallback): (BTreeSet<String>, bool) =
+            let (effective_tests, path_env_fallback): (BTreeSet<String>, bool) =
                 if unconditional_fallback {
                     (reached_tests, false)
-                } else if has_subproc_mods {
-                    let chdir_tests: BTreeSet<String> = reached_tests
+                } else {
+                    let path_tests: BTreeSet<String> = reached_tests
                         .into_iter()
                         .filter(|tf| {
-                            self.forward_closure_uses_chdir(&[tf.as_str(), importer.as_str()])
+                            self.forward_closure_mutates_path_env(&[tf.as_str(), importer.as_str()])
                         })
                         .collect();
-                    let triggered = !chdir_tests.is_empty();
-                    (chdir_tests, triggered)
-                } else {
-                    (BTreeSet::new(), false)
+                    let triggered = !path_tests.is_empty();
+                    (path_tests, triggered)
                 };
             if effective_tests.is_empty() {
                 continue;
@@ -3027,14 +3010,8 @@ impl DependencyGraph {
                     .insert(importer.clone());
             }
             let mut reasons = parsed.dynamic_import_reasons.clone();
-            for m in unresolved_subproc_mods {
-                let tag = format!("subprocess(-m {m})");
-                if !reasons.contains(&tag) {
-                    reasons.push(tag);
-                }
-            }
-            if chdir_subproc_fallback {
-                let tag = "subprocess(-m <chdir>)".to_string();
+            if path_env_fallback {
+                let tag = "subprocess(<bare-bin:path-env>)".to_string();
                 if !reasons.contains(&tag) {
                     reasons.push(tag);
                 }
@@ -3066,8 +3043,8 @@ impl DependencyGraph {
     }
 
     /// Return `true` iff any Python module in the transitive forward dependency closure seeded by
-    /// `seeds` invokes `chdir` (`os.chdir`, `monkeypatch.chdir`, or `contextlib.chdir`).
-    fn forward_closure_uses_chdir(&self, seeds: &[&str]) -> bool {
+    /// `seeds` may mutate the inherited `PATH` environment variable.
+    fn forward_closure_mutates_path_env(&self, seeds: &[&str]) -> bool {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut q: VecDeque<&str> = VecDeque::new();
         for &s in seeds {
@@ -3076,7 +3053,11 @@ impl DependencyGraph {
             }
         }
         while let Some(curr) = q.pop_front() {
-            if self.py_files.get(curr).is_some_and(|p| p.uses_chdir) {
+            if self
+                .py_files
+                .get(curr)
+                .is_some_and(|p| p.uses_path_env_mutation)
+            {
                 return true;
             }
             if let Some(deps) = self.forward_deps.get(curr) {
