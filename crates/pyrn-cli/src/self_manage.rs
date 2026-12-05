@@ -218,12 +218,17 @@ fn format_display_arg(raw: &str) -> String {
     }
 }
 
-fn format_env_prefix(env_pairs: &[(String, OsString)]) -> String {
+fn format_env_prefix(env_pairs: &[(String, OsString)], is_windows: bool) -> String {
     env_pairs
         .iter()
         .map(|(k, v)| {
             let rendered = v.to_string_lossy();
-            format!("{k}={} ", format_display_arg(&rendered))
+            let formatted = if is_windows {
+                format_display_arg(&rendered)
+            } else {
+                posix_arg(&rendered)
+            };
+            format!("{k}={formatted} ")
         })
         .collect()
 }
@@ -884,7 +889,8 @@ fn ps_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "''"))
 }
 
-fn uv_tool_update_hint(info: Option<&UvToolInstall>, is_windows: bool) -> String {
+fn format_uv_tool_command(info: Option<&UvToolInstall>, args: &[&str], is_windows: bool) -> String {
+    let base = format!("uv {}", args.join(" "));
     match info {
         Some(tool) if is_windows => {
             let mut parts = vec![format!(
@@ -897,24 +903,29 @@ fn uv_tool_update_hint(info: Option<&UvToolInstall>, is_windows: bool) -> String
                     ps_single_quote(&clean_display_path(bin_dir, true))
                 ));
             }
-            parts.push("uv tool upgrade pyrn".to_owned());
+            parts.push(base);
             parts.join("; ")
         }
         Some(tool) => {
-            let mut env_pairs = vec![(
-                "UV_TOOL_DIR".to_owned(),
-                OsString::from(clean_display_path(&tool.tool_dir, false)),
+            let mut parts = vec![format!(
+                "UV_TOOL_DIR={}",
+                posix_arg(&clean_display_path(&tool.tool_dir, false))
             )];
             if let Some(bin_dir) = &tool.tool_bin_dir {
-                env_pairs.push((
-                    "UV_TOOL_BIN_DIR".to_owned(),
-                    OsString::from(clean_display_path(bin_dir, false)),
+                parts.push(format!(
+                    "UV_TOOL_BIN_DIR={}",
+                    posix_arg(&clean_display_path(bin_dir, false))
                 ));
             }
-            format!("{}uv tool upgrade pyrn", format_env_prefix(&env_pairs))
+            parts.push(base);
+            parts.join(" ")
         }
-        None => "uv tool upgrade pyrn".to_owned(),
+        None => base,
     }
+}
+
+fn uv_tool_update_hint(info: Option<&UvToolInstall>, is_windows: bool) -> String {
+    format_uv_tool_command(info, &["tool", "upgrade", "pyrn"], is_windows)
 }
 
 fn uv_lock_mentions_pyrn(lock_path: &Path) -> bool {
@@ -1092,13 +1103,31 @@ fn find_associated_uv_project(
 }
 
 fn ps_arg(raw: &str) -> String {
-    if raw.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\'' | '"' | '$' | '`' | ';' | '(' | ')' | '{' | '}' | '&' | '|' | '#' | ','
-            )
-    }) {
+    if raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"'
+                        | '$'
+                        | '`'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | '['
+                        | ']'
+                        | '<'
+                        | '>'
+                        | '&'
+                        | '|'
+                        | '#'
+                        | ','
+                        | '@'
+                )
+        })
+    {
         ps_single_quote(raw)
     } else {
         raw.to_owned()
@@ -1106,31 +1135,34 @@ fn ps_arg(raw: &str) -> String {
 }
 
 fn posix_arg(raw: &str) -> String {
-    if raw.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\'' | '"'
-                    | '$'
-                    | '`'
-                    | '\\'
-                    | ';'
-                    | '('
-                    | ')'
-                    | '{'
-                    | '}'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '*'
-                    | '?'
-                    | '['
-                    | ']'
-                    | '#'
-                    | '~'
-            )
-    }) {
+    if raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"'
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '#'
+                        | '~'
+                        | '!'
+                )
+        })
+    {
         format!("'{}'", raw.replace('\'', "'\\''"))
     } else {
         raw.to_owned()
@@ -1254,7 +1286,8 @@ fn detect_wheel_install(
                         Some(name) => (
                             format!("pyrn is installed inside uv tool environment '{name}'"),
                             format!(
-                                "update the owning uv tool instead (for example: `uv tool upgrade {name}`)"
+                                "update the owning uv tool instead (for example: `uv tool upgrade {}`)",
+                                shell_arg(&name, is_windows)
                             ),
                         ),
                         None => (
@@ -1519,7 +1552,8 @@ pub fn detect_install_with_context(
             UvReceiptMatch::OtherTool(other_name) => {
                 let hint = match other_name.as_deref() {
                     Some(name) => format!(
-                        "update the owning uv tool instead (for example: `uv tool upgrade {name}`)"
+                        "update the owning uv tool instead (for example: `uv tool upgrade {}`)",
+                        shell_arg(name, is_windows)
                     ),
                     None => format!(
                         "update pyrn using the package manager that owns {}",
@@ -1733,7 +1767,7 @@ fn build_standalone_update_plan(
     if let Some(ver) = clean_version {
         env_pairs.push(("PYRN_VERSION".to_owned(), OsString::from(ver)));
     }
-    let env_prefix = format_env_prefix(&env_pairs);
+    let env_prefix = format_env_prefix(&env_pairs, is_windows);
     if is_windows {
         let ps_cmd = format!("irm {INSTALL_PS1_URL} | iex");
         Ok(UpdatePlan {
@@ -1819,8 +1853,8 @@ pub fn build_update_plan_for_install(
                     ));
                 }
             }
-            let env_prefix = format_env_prefix(&env_pairs);
-            let display = format!("{env_prefix}uv {}", args.join(" "));
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let display = format_uv_tool_command(tool_info.as_ref(), &arg_refs, is_windows);
             Ok(UpdatePlan {
                 program: "uv".to_owned(),
                 args,
@@ -2540,7 +2574,7 @@ mod tests {
         let expected_assign = if cfg!(windows) {
             format!("$env:UV_PROJECT_ENVIRONMENT={}", ps_single_quote(&ext_disp))
         } else {
-            format!("UV_PROJECT_ENVIRONMENT={}", format_display_arg(&ext_disp))
+            format!("UV_PROJECT_ENVIRONMENT={}", posix_arg(&ext_disp))
         };
         assert!(
             det_direct.update_hint.contains(&expected_assign)
@@ -2604,6 +2638,36 @@ mod tests {
         assert_eq!(
             format_shell_command_path("/opt/my venv/bin/python3", false),
             "'/opt/my venv/bin/python3'"
+        );
+
+        // Verify POSIX and Windows shell-escaping for custom uv tool directories.
+        let tricky_unix_tool = UvToolInstall {
+            tool_dir: PathBuf::from("/opt/o'neil/tools"),
+            tool_bin_dir: Some(PathBuf::from("/opt/$HOME/my bin")),
+        };
+        assert_eq!(
+            uv_tool_update_hint(Some(&tricky_unix_tool), false),
+            "UV_TOOL_DIR='/opt/o'\\''neil/tools' UV_TOOL_BIN_DIR='/opt/$HOME/my bin' uv tool upgrade pyrn"
+        );
+        let tricky_unix_detected = DetectedInstall {
+            exe: PathBuf::from("/opt/o'neil/tools/pyrn/bin/pyrn"),
+            kind: InstallOwnerKind::UvTool(Some(tricky_unix_tool)),
+            update_hint: String::new(),
+        };
+        let tricky_unix_plan =
+            build_update_plan_for_install(&tricky_unix_detected, Some("0.5.0"), false).unwrap();
+        assert_eq!(
+            tricky_unix_plan.display,
+            "UV_TOOL_DIR='/opt/o'\\''neil/tools' UV_TOOL_BIN_DIR='/opt/$HOME/my bin' uv tool install --force pyrn==0.5.0"
+        );
+
+        let tricky_win_tool = UvToolInstall {
+            tool_dir: PathBuf::from(r"C:\O'Neil\uv tools"),
+            tool_bin_dir: Some(PathBuf::from(r"C:\O'Neil\uv bin")),
+        };
+        assert_eq!(
+            uv_tool_update_hint(Some(&tricky_win_tool), true),
+            r"$env:UV_TOOL_DIR='C:\O''Neil\uv tools'; $env:UV_TOOL_BIN_DIR='C:\O''Neil\uv bin'; uv tool upgrade pyrn"
         );
     }
 
