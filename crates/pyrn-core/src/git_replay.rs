@@ -4,7 +4,7 @@
 //! between `sha^` and `sha` (or between `--base <ref>` and current working tree) without ever
 //! modifying the target repository.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -121,8 +121,90 @@ fn resolve_git_base_ref(repo_root: &Path, base_ref: &str) -> Result<String> {
     Ok(sha)
 }
 
+fn blob_indicates_django(path: &str, bytes: &[u8], config: &PyrnConfig) -> bool {
+    if path_blob_indicates_django_marker(path, bytes) {
+        return true;
+    }
+    if path.ends_with(".py") && !config.is_ignored(path) {
+        let parsed = parse_python_file(path, bytes, "", config);
+        if parsed_file_indicates_django(&parsed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// If `sub_rel` is a gitlink (mode `160000`) at `resolved_base`, returns its recorded commit SHA.
+fn resolve_gitlink_commit_at_base(
+    repo_root: &Path,
+    resolved_base: &str,
+    git_prefix: &str,
+    sub_rel: &str,
+) -> Option<String> {
+    let tree_path = format!("{git_prefix}{sub_rel}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-tree", resolved_base, "--", &tree_path])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        // Format: "<mode> <type> <object>\t<path>"
+        let Some((meta, _)) = line.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next()?;
+        let obj_type = parts.next()?;
+        let sha = parts.next()?;
+        if mode == "160000" && obj_type == "commit" && !sha.is_empty() {
+            return Some(sha.to_owned());
+        }
+    }
+    None
+}
+
+/// Returns `true` if any path in `paths` was a submodule gitlink (`160000`) at `resolved_base`.
+fn any_path_was_gitlink_at_base(
+    repo_root: &Path,
+    resolved_base: &str,
+    git_prefix: &str,
+    paths: &[String],
+) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let tree_paths: Vec<String> = paths.iter().map(|p| format!("{git_prefix}{p}")).collect();
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("ls-tree")
+        .arg(resolved_base)
+        .arg("--")
+        .args(&tree_paths)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.starts_with("160000 commit "))
+}
+
 /// Inspect whether any of `paths` indicated Django at `base_ref` (via `merge-base` when
-/// `base_ref != "HEAD"`), using a single batched `git cat-file --batch` call.
+/// `base_ref != "HEAD"`), using a single batched `git cat-file --batch` call and resolving
+/// submodule gitlinks when a path resides inside a git submodule.
 pub fn git_paths_indicated_django_at_base(
     repo_root: &Path,
     base_ref: &str,
@@ -148,18 +230,37 @@ pub fn git_paths_indicated_django_at_base(
         .map(|p| format!("{resolved_base}:{git_prefix}{p}"))
         .collect();
     let blobs = git_cat_file_batch_strict(repo_root, &batch_specs)?;
+    let mut gitlink_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (path, blob_opt) in check_paths.iter().zip(blobs) {
-        let Some(bytes) = blob_opt else {
-            continue;
-        };
-        if path_blob_indicates_django_marker(path, &bytes) {
-            return Ok(true);
-        }
-        if path.ends_with(".py") && !config.is_ignored(path) {
-            let parsed = parse_python_file(path, &bytes, "", config);
-            if parsed_file_indicates_django(&parsed) {
+        if let Some(bytes) = blob_opt {
+            if blob_indicates_django(path, &bytes, config) {
                 return Ok(true);
             }
+            continue;
+        }
+        // Path was absent from the superproject tree at `resolved_base`; check whether any
+        // ancestor directory is a recorded submodule gitlink and inspect the blob inside it.
+        let mut cursor = path.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            let sub_base = gitlink_cache
+                .entry(parent.to_owned())
+                .or_insert_with(|| {
+                    resolve_gitlink_commit_at_base(repo_root, &resolved_base, &git_prefix, parent)
+                })
+                .clone();
+            if let Some(sub_sha) = sub_base {
+                let inner = &path[parent.len() + 1..];
+                let sub_root = repo_root.join(parent);
+                let sub_blobs =
+                    git_cat_file_batch_strict(&sub_root, &[format!("{sub_sha}:{inner}")])?;
+                if let Some(Some(bytes)) = sub_blobs.into_iter().next()
+                    && blob_indicates_django(path, &bytes, config)
+                {
+                    return Ok(true);
+                }
+                break;
+            }
+            cursor = parent;
         }
     }
     Ok(false)
@@ -225,6 +326,7 @@ pub fn git_changed_specs_with_base_signals(
     let mut modified_paths: BTreeSet<String> = BTreeSet::new();
     let mut added_paths: BTreeSet<String> = BTreeSet::new();
     let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
+    let mut submodule_base_indicated_django = false;
 
     for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
         let mut parts = line.split('\t');
@@ -276,14 +378,20 @@ pub fn git_changed_specs_with_base_signals(
             // submodule against the recorded gitlink SHA at `resolved_base` when available; fall
             // back to keeping the gitlink directory path so `DependencyGraph` expands all indexed
             // nodes under `<submodule>/`.
-            let (sub_mod, sub_add, sub_del, exact_diff_ok) =
-                collect_dirty_submodule_paths(repo_root, &resolved_base, &git_prefix, &norm1);
-            if !exact_diff_ok {
+            let sub_diff = collect_dirty_submodule_paths(
+                repo_root,
+                &resolved_base,
+                &git_prefix,
+                &norm1,
+                config,
+            );
+            submodule_base_indicated_django |= sub_diff.base_indicated_django;
+            if !sub_diff.exact_diff_ok {
                 modified_paths.insert(norm1);
             } else {
-                modified_paths.extend(sub_mod);
-                added_paths.extend(sub_add);
-                deleted_paths.extend(sub_del);
+                modified_paths.extend(sub_diff.modified);
+                added_paths.extend(sub_diff.added);
+                deleted_paths.extend(sub_diff.deleted);
             }
         } else {
             modified_paths.insert(norm1);
@@ -351,7 +459,11 @@ pub fn git_changed_specs_with_base_signals(
         .chain(extra_django_check_paths.iter())
         .map(|p| format!("{resolved_base}:{git_prefix}{p}"))
         .collect();
-    let mut all_base_blobs = git_cat_file_batch(repo_root, &batch_specs);
+    let (mut all_base_blobs, base_cat_failed) =
+        match git_cat_file_batch_strict(repo_root, &batch_specs) {
+            Ok(blobs) => (blobs, false),
+            Err(_) => (vec![None; batch_specs.len()], true),
+        };
     let extra_base_blobs = all_base_blobs.split_off(diff_count);
     let base_blobs = all_base_blobs;
 
@@ -393,22 +505,18 @@ pub fn git_changed_specs_with_base_signals(
         })
         .collect();
 
-    let mut base_indicated_django = diff_results.iter().any(|(_, is_dj)| *is_dj);
+    let mut base_indicated_django = base_cat_failed
+        || submodule_base_indicated_django
+        || diff_results.iter().any(|(_, is_dj)| *is_dj)
+        || any_path_was_gitlink_at_base(repo_root, &resolved_base, &git_prefix, &deleted_only);
     if !base_indicated_django {
         for (path, blob_opt) in extra_django_check_paths.iter().zip(extra_base_blobs) {
             let Some(bytes) = blob_opt else {
                 continue;
             };
-            if path_blob_indicates_django_marker(path, &bytes) {
+            if blob_indicates_django(path, &bytes, config) {
                 base_indicated_django = true;
                 break;
-            }
-            if path.ends_with(".py") && !config.is_ignored(path) {
-                let parsed = parse_python_file(path, &bytes, "", config);
-                if parsed_file_indicates_django(&parsed) {
-                    base_indicated_django = true;
-                    break;
-                }
             }
         }
     }
@@ -1044,16 +1152,31 @@ fn is_untracked_build_or_cache_noise(norm: &str) -> bool {
 /// Inspect a dirty Git submodule directory `sub_rel` under `repo_root` against the recorded
 /// gitlink commit at `resolved_base` and return `(modified, added, deleted, diff_succeeded)`
 /// repository-relative paths prefixed with `sub_rel/`.
+struct SubmoduleDiffResult {
+    modified: Vec<String>,
+    added: Vec<String>,
+    deleted: Vec<String>,
+    exact_diff_ok: bool,
+    base_indicated_django: bool,
+}
+
+/// Expand a changed or dirty git submodule gitlink into concrete repo-relative modified, added,
+/// and deleted paths, while also checking whether any modified/deleted file at the submodule's
+/// recorded base commit indicated Django (failing closed if the submodule base is unreadable).
 fn collect_dirty_submodule_paths(
     repo_root: &Path,
     resolved_base: &str,
     git_prefix: &str,
     sub_rel: &str,
-) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
+    config: &PyrnConfig,
+) -> SubmoduleDiffResult {
     let sub_root = repo_root.join(sub_rel);
     let mut modified = Vec::new();
     let mut added = Vec::new();
     let mut deleted = Vec::new();
+    let mut sub_check_pairs: Vec<(String, String)> = Vec::new(); // (full_path, sub_path)
+    let mut sub_deleted_rel: Vec<String> = Vec::new();
+    let mut nested_gitlink_touched = false;
 
     // Resolve the superproject's recorded gitlink commit at `resolved_base` so both committed
     // submodule pointer updates and uncommitted working-tree edits inside `sub_rel` are diffed.
@@ -1073,7 +1196,13 @@ fn collect_dirty_submodule_paths(
         .filter(|s| !s.is_empty());
 
     let Some(sub_base) = sub_base_opt else {
-        return (modified, added, deleted, false);
+        return SubmoduleDiffResult {
+            modified,
+            added,
+            deleted,
+            exact_diff_ok: false,
+            base_indicated_django: true,
+        };
     };
 
     let diff_ok = if let Ok(diff_out) = Command::new("git")
@@ -1104,11 +1233,13 @@ fn collect_dirty_submodule_paths(
                 continue;
             }
             let full1 = format!("{sub_rel}/{sub1}");
+            let mut existed_at_base = true;
             if status.starts_with('D') {
                 if exact_case_path_exists(&sub_root, &sub1) {
-                    modified.push(full1);
+                    modified.push(full1.clone());
                 } else {
-                    deleted.push(full1);
+                    deleted.push(full1.clone());
+                    sub_deleted_rel.push(sub1.clone());
                 }
             } else if status.starts_with('R') {
                 let sub2_opt = parts
@@ -1119,22 +1250,56 @@ fn collect_dirty_submodule_paths(
                     .as_deref()
                     .is_some_and(|s2| s2 != sub1 && s2.eq_ignore_ascii_case(&sub1));
                 if is_case_only_rename || !exact_case_path_exists(&sub_root, &sub1) {
-                    deleted.push(full1);
+                    deleted.push(full1.clone());
+                    sub_deleted_rel.push(sub1.clone());
                 } else {
-                    modified.push(full1);
+                    modified.push(full1.clone());
                 }
                 if let Some(sub2) = sub2_opt {
                     added.push(format!("{sub_rel}/{sub2}"));
                 }
             } else if status.starts_with('A') {
-                added.push(full1);
+                existed_at_base = false;
+                added.push(full1.clone());
             } else {
-                modified.push(full1);
+                if sub_root.join(&sub1).is_dir() {
+                    nested_gitlink_touched = true;
+                }
+                modified.push(full1.clone());
+            }
+            if existed_at_base
+                && (is_django_marker_candidate_path(&full1)
+                    || (full1.ends_with(".py") && !config.is_ignored(&full1)))
+            {
+                sub_check_pairs.push((full1, sub1));
             }
         }
         true
     } else {
         false
+    };
+
+    let base_indicated_django = if !diff_ok
+        || nested_gitlink_touched
+        || any_path_was_gitlink_at_base(&sub_root, &sub_base, "", &sub_deleted_rel)
+    {
+        true
+    } else if sub_check_pairs.is_empty() {
+        false
+    } else {
+        let sub_specs: Vec<String> = sub_check_pairs
+            .iter()
+            .map(|(_, sub_p)| format!("{sub_base}:{sub_p}"))
+            .collect();
+        match git_cat_file_batch_strict(&sub_root, &sub_specs) {
+            Ok(blobs) => sub_check_pairs
+                .iter()
+                .zip(blobs)
+                .any(|((full_p, _), blob_opt)| {
+                    blob_opt.is_some_and(|bytes| blob_indicates_django(full_p, &bytes, config))
+                }),
+            Err(_) => true,
+        }
     };
 
     if let Ok(untracked_out) = Command::new("git")
@@ -1168,5 +1333,11 @@ fn collect_dirty_submodule_paths(
         }
     }
 
-    (modified, added, deleted, diff_ok)
+    SubmoduleDiffResult {
+        modified,
+        added,
+        deleted,
+        exact_diff_ok: diff_ok,
+        base_indicated_django,
+    }
 }
