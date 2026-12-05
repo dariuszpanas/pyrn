@@ -348,6 +348,21 @@ fn assert_is_venv_python(candidate: &Path, venv: &Path) {
     );
 }
 
+fn run_output_retry_busy(cmd: &mut Command, context: &str) -> Output {
+    for attempt in 0..20 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt + 1 < 20 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => panic!("{context}: {err}"),
+        }
+    }
+    unreachable!()
+}
+
 #[test]
 fn synthetic_site_packages_layout_never_infers_uv_tool() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -363,10 +378,9 @@ fn synthetic_site_packages_layout_never_infers_uv_tool() {
     fs::create_dir_all(exe.parent().unwrap()).expect("create synthetic layout");
     fs::copy(env!("CARGO_BIN_EXE_pyrn"), &exe).expect("copy pyrn binary");
 
-    let status_out = Command::new(&exe)
-        .args(["self", "status", "--json"])
-        .output()
-        .expect("run self status on synthetic layout");
+    let mut status_cmd = Command::new(&exe);
+    status_cmd.args(["self", "status", "--json"]);
+    let status_out = run_output_retry_busy(&mut status_cmd, "run self status on synthetic layout");
     let status = parse_status_json(&status_out, "synthetic self status");
     assert_eq!(status["install_owner"], "python-env");
     let hint = status["update_hint"].as_str().expect("update_hint string");
@@ -375,10 +389,12 @@ fn synthetic_site_packages_layout_never_infers_uv_tool() {
         "synthetic site-packages layout must not claim uv-tool: {hint}"
     );
 
-    let dry_out = Command::new(&exe)
-        .args(["self", "update", "--dry-run"])
-        .output()
-        .expect("run self update --dry-run on synthetic layout");
+    let mut dry_cmd = Command::new(&exe);
+    dry_cmd.args(["self", "update", "--dry-run"]);
+    let dry_out = run_output_retry_busy(
+        &mut dry_cmd,
+        "run self update --dry-run on synthetic layout",
+    );
     assert!(
         !dry_out.status.success(),
         "ambiguous synthetic wheel layout must decline self update --dry-run"
@@ -877,15 +893,16 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
     fs::copy(env!("CARGO_BIN_EXE_pyrn"), &standalone_exe).expect("copy standalone binary");
 
     // Direct run with spoofed PYRN_LAUNCHER_* vars pointing to another binary must stay standalone.
-    let standalone_status_out = Command::new(&standalone_exe)
+    let mut standalone_status_cmd = Command::new(&standalone_exe);
+    standalone_status_cmd
         .args(["self", "status", "--json"])
         .env("PATH", &restricted_path)
         .env("PYRN_LAUNCHER_BINARY", &pip_pyrn)
         .env("PYRN_LAUNCHER_PYTHON", &pip_py)
         .env("PYRN_LAUNCHER_PREFIX", &pip_venv)
-        .env("PYRN_LAUNCHER_INSTALLER", "pip")
-        .output()
-        .expect("standalone self status");
+        .env("PYRN_LAUNCHER_INSTALLER", "pip");
+    let standalone_status_out =
+        run_output_retry_busy(&mut standalone_status_cmd, "standalone self status");
     let standalone_status = parse_status_json(&standalone_status_out, "standalone self status");
     assert_eq!(standalone_status["install_owner"], "standalone");
 
@@ -900,11 +917,12 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
     let override_status = parse_status_json(&override_status_out, "PYRN_BIN override self status");
     assert_eq!(override_status["install_owner"], "standalone");
 
-    let standalone_dry_out = Command::new(&standalone_exe)
+    let mut standalone_dry_cmd = Command::new(&standalone_exe);
+    standalone_dry_cmd
         .args(["self", "update", "--dry-run", "--version", "v0.4.1"])
-        .env("PATH", &restricted_path)
-        .output()
-        .expect("standalone self update --dry-run");
+        .env("PATH", &restricted_path);
+    let standalone_dry_out =
+        run_output_retry_busy(&mut standalone_dry_cmd, "standalone self update --dry-run");
     assert_ok(&standalone_dry_out, "standalone self update --dry-run");
     let standalone_dry_raw = String::from_utf8_lossy(&standalone_dry_out.stdout);
     let standalone_dry_norm = normalize_text_paths(&standalone_dry_raw);
