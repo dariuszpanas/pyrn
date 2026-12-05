@@ -4791,4 +4791,49 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
         "unrelated non-chdir subprocess test must stay unaffected by another test's chdir helper: {:?}",
         alias_tools_plan.selected_files
     );
+
+    // 13. Escaping subprocess module references (`self.proc = subprocess; self.proc.run(...)`),
+    //     repository-local executable wrappers (`tools/git`), and `env=` PATH overrides MUST
+    //     fail closed, while inert attributes (`subprocess.PIPE`, `subprocess.CalledProcessError`)
+    //     MUST NOT falsely poison normal `subprocess.run(['git', 'status'], stdout=subprocess.PIPE)`.
+    let mut esc_base = sub_base.clone();
+    esc_base.insert(
+        "tests/test_git_pipe.py",
+        b"import subprocess\ndef test_gp():\n    try:\n        subprocess.run(['git', 'status'], stdout=subprocess.PIPE, check=True)\n    except subprocess.CalledProcessError:\n        pass\n".to_vec(),
+    );
+    esc_base.insert(
+        "tests/test_escaped_mod.py",
+        b"import subprocess, sys\nclass Runner:\n    def go(self):\n        self.proc = subprocess\n        self.proc.run([sys.executable, '-m', 'cli'], check=True)\ndef test_e():\n    Runner().go()\n".to_vec(),
+    );
+    esc_base.insert(
+        "tests/test_repo_local_git.py",
+        b"import subprocess\ndef test_local_git():\n    subprocess.run(['tools/git', 'status'], check=True)\n".to_vec(),
+    );
+    esc_base.insert(
+        "tests/test_env_path_git.py",
+        b"import subprocess\ndef test_env_git():\n    subprocess.run(['git', 'status'], env={'PATH': 'tools'}, check=True)\n".to_vec(),
+    );
+    let mut esc_edit = esc_base.clone();
+    esc_edit.insert("cli.py", b"def main():\n    return 'v10'\n".to_vec());
+    let esc_plan = plan_python_tests(Some(&esc_base), &esc_edit, None, &PlanOptions::default());
+    assert!(
+        esc_plan
+            .selected_files
+            .contains(&"tests/test_escaped_mod.py".to_owned())
+            && esc_plan
+                .selected_files
+                .contains(&"tests/test_repo_local_git.py".to_owned())
+            && esc_plan
+                .selected_files
+                .contains(&"tests/test_env_path_git.py".to_owned()),
+        "escaped subprocess module, tools/git wrapper, and env= override must fail closed: {:?}",
+        esc_plan.selected_files
+    );
+    assert!(
+        !esc_plan
+            .selected_files
+            .contains(&"tests/test_git_pipe.py".to_owned()),
+        "subprocess.PIPE / CalledProcessError must not trigger false fan-out: {:?}",
+        esc_plan.selected_files
+    );
 }

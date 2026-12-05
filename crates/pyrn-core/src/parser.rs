@@ -2205,6 +2205,15 @@ impl ExtractCtx<'_> {
             .is_some_and(|c| matches!(c.as_str(), "os.chdir" | "contextlib.chdir"))
     }
 
+    fn resolve_subprocess_module(&self, dotted: &str) -> Option<String> {
+        self.resolve_loader_module(dotted).filter(|m| {
+            matches!(
+                m.as_str(),
+                "subprocess" | "pty" | "asyncio.subprocess" | "runpy"
+            )
+        })
+    }
+
     fn record_loader_import(&mut self, imp: &ast::StmtImport) {
         for alias in &imp.names {
             let full = alias.name.as_str();
@@ -3552,8 +3561,23 @@ impl ExtractCtx<'_> {
                         self.dynamic_import_reasons
                             .insert(format!("loader_ref:{canon}"));
                     }
+                    if let Some(canon_mod) = self.resolve_subprocess_module(&dotted) {
+                        self.uses_unresolvable_dynamic_import = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("module_ref:{canon_mod}"));
+                    }
                 }
-                self.visit_expr(&a.value, taints);
+                // Do not treat inert `subprocess` constants/exceptions/types (e.g.
+                // `subprocess.PIPE`, `subprocess.CalledProcessError`) as escaping module
+                // references that could later invoke unclassified `.run(...)` calls.
+                let is_inert_subproc_attr = dotted_expr_name(&a.value)
+                    .and_then(|v| self.resolve_subprocess_module(&v))
+                    .is_some_and(|canon_mod| {
+                        is_inert_subprocess_module_attr(&canon_mod, a.attr.as_str())
+                    });
+                if !is_inert_subproc_attr {
+                    self.visit_expr(&a.value, taints);
+                }
             }
             Expr::BoolOp(b) => {
                 for v in &b.values {
@@ -3680,6 +3704,11 @@ impl ExtractCtx<'_> {
                     self.uses_unresolvable_dynamic_import = true;
                     self.dynamic_import_reasons
                         .insert(format!("loader_ref:{canon}"));
+                }
+                if let Some(canon_mod) = self.resolve_subprocess_module(n.id.as_str()) {
+                    self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("module_ref:{canon_mod}"));
                 }
             }
         }
@@ -4654,19 +4683,77 @@ fn find_call_str_arg<'a>(
 /// (even inside `__init__.py` / `conftest.py` / `settings.py`).
 /// Returns `true` if positional argument 0 was a handled string literal that does not need
 /// re-scanning as a bare string literal.
-fn is_known_non_python_external_binary(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
+fn is_inert_subprocess_module_attr(canon_mod: &str, attr: &str) -> bool {
+    match canon_mod {
+        "subprocess" => matches!(
+            attr,
+            "PIPE"
+                | "STDOUT"
+                | "DEVNULL"
+                | "SubprocessError"
+                | "CalledProcessError"
+                | "TimeoutExpired"
+                | "CompletedProcess"
+                | "STARTUPINFO"
+                | "STARTF_USESHOWWINDOW"
+                | "STARTF_USESTDHANDLES"
+                | "SW_HIDE"
+                | "CREATE_NO_WINDOW"
+                | "CREATE_NEW_CONSOLE"
+                | "CREATE_NEW_PROCESS_GROUP"
+                | "DETACHED_PROCESS"
+                | "BELOW_NORMAL_CLASS"
+                | "ABOVE_NORMAL_CLASS"
+                | "HIGH_PRIORITY_CLASS"
+                | "IDLE_PRIORITY_CLASS"
+                | "NORMAL_PRIORITY_CLASS"
+                | "REALTIME_PRIORITY_CLASS"
+                | "STD_INPUT_HANDLE"
+                | "STD_OUTPUT_HANDLE"
+                | "STD_ERROR_HANDLE"
+        ),
+        "asyncio.subprocess" => matches!(attr, "PIPE" | "STDOUT" | "DEVNULL" | "Process"),
+        _ => false,
     }
-    let base = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+}
+
+/// Extract a lowercase executable stem (without `.exe`) ONLY when `raw` refers to a bare
+/// PATH-resolved command (e.g. `"git"`, `"helm"`) or an executable directly inside a standard
+/// system binary directory (`/usr/bin/`, `/bin/`, `/usr/local/bin/`, `/opt/homebrew/bin/`,
+/// `/sbin/`, `/usr/sbin/`). Repository-local or relative paths such as `"tools/git"`, `"./git"`,
+/// or arbitrary paths return `None` so local Python wrapper scripts fail closed.
+fn extract_system_binary_stem(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        return None;
+    }
+    let base = if !trimmed.contains('/') && !trimmed.contains('\\') {
+        trimmed
+    } else if !trimmed.contains('\\') && !trimmed.contains("..") {
+        let rest = trimmed
+            .strip_prefix("/usr/bin/")
+            .or_else(|| trimmed.strip_prefix("/bin/"))
+            .or_else(|| trimmed.strip_prefix("/usr/local/bin/"))
+            .or_else(|| trimmed.strip_prefix("/opt/homebrew/bin/"))
+            .or_else(|| trimmed.strip_prefix("/usr/sbin/"))
+            .or_else(|| trimmed.strip_prefix("/sbin/"))?;
+        if rest.is_empty() || rest.contains('/') {
+            return None;
+        }
+        rest
+    } else {
+        return None;
+    };
+    let lower = base.to_ascii_lowercase();
+    Some(lower.strip_suffix(".exe").unwrap_or(&lower).to_owned())
+}
+
+fn is_known_non_python_external_binary(raw: &str) -> bool {
+    let Some(stem) = extract_system_binary_stem(raw) else {
+        return false;
+    };
     matches!(
-        stem,
+        stem.as_str(),
         "git"
             | "helm"
             | "kubectl"
@@ -4763,14 +4850,9 @@ fn is_known_non_python_external_binary(raw: &str) -> bool {
 fn is_python_interpreter_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Constant(c) => {
-            if let Constant::Str(ref s) = c.value {
-                let base = s
-                    .trim()
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(s.trim())
-                    .to_ascii_lowercase();
-                let stem = base.strip_suffix(".exe").unwrap_or(&base);
+            if let Constant::Str(ref s) = c.value
+                && let Some(stem) = extract_system_binary_stem(s)
+            {
                 stem == "py"
                     || stem == "python"
                     || stem
@@ -4821,9 +4903,10 @@ fn classify_subprocess_python_exec(
         return;
     }
     // Reject `shell=True` (or dynamic `shell=`), `executable=...` (unless `None`), or `**kwargs`.
-    // Also track `cwd=` / `env=` overrides (unless `None`) so Python invocations with altered
-    // working directory or `PYTHONPATH` fail closed instead of resolving against repo root.
-    let mut has_cwd_or_env = false;
+    // Also track `cwd=` and `env=` overrides (unless `None`) so Python invocations with altered
+    // working directory or `PYTHONPATH`—and external binaries with altered `PATH`—fail closed.
+    let mut has_cwd = false;
+    let mut has_env = false;
     for kw in &call.keywords {
         let Some(arg_name) = kw.arg.as_ref().map(|id| id.as_str()) else {
             *uses_unresolvable_dynamic_import = true;
@@ -4850,13 +4933,21 @@ fn classify_subprocess_python_exec(
                 dynamic_import_reasons.insert(format!("{callee}(executable=<dynamic>)"));
                 return;
             }
-        } else if arg_name == "cwd" || arg_name == "env" {
+        } else if arg_name == "cwd" {
             let is_none = matches!(
                 &kw.value,
                 Expr::Constant(c) if matches!(c.value, Constant::None)
             );
             if !is_none {
-                has_cwd_or_env = true;
+                has_cwd = true;
+            }
+        } else if arg_name == "env" {
+            let is_none = matches!(
+                &kw.value,
+                Expr::Constant(c) if matches!(c.value, Constant::None)
+            );
+            if !is_none {
+                has_env = true;
             }
         }
     }
@@ -4888,19 +4979,21 @@ fn classify_subprocess_python_exec(
     }
 
     let first = argv[0];
-    // 1. Provably non-Python external CLI binary (e.g. `["git", "status"]`, `["helm", "lint"]`).
-    if let Expr::Constant(c) = first
+    // 1. Provably non-Python external CLI binary (e.g. `["git", "status"]`, `["helm", "lint"]`)
+    //    when `env=` is not overridden (custom `env=` could redirect `PATH` to a repo wrapper).
+    if !has_env
+        && let Expr::Constant(c) = first
         && let Constant::Str(ref bin) = c.value
         && is_known_non_python_external_binary(bin)
     {
         return;
     }
 
-    // 2. Python interpreter invocation: resolve literal `-m <module>` or literal `<script.py>`
-    //    into exact static edges when `cwd`/`env` are unchanged, and fail closed for `cwd`/`env`
-    //    overrides, `-c`, dynamic flags, or non-literal targets.
+    // 2. Python interpreter invocation: resolve literal `-m <module>` into exact static edges
+    //    when `cwd`/`env` are unchanged, and fail closed for script paths (`sys.path[0]`
+    //    shadowing), `cwd`/`env` overrides, `-c`, dynamic flags, or non-literal targets.
     if is_python_interpreter_expr(first) {
-        if has_cwd_or_env {
+        if has_cwd || has_env {
             *uses_unresolvable_dynamic_import = true;
             dynamic_import_reasons.insert(format!("{callee}(<python:cwd/env>)"));
             return;
