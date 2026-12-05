@@ -84,7 +84,23 @@ pub struct GitChangedSpecsWithBase {
 
 fn resolve_git_base_ref(repo_root: &Path, base_ref: &str) -> Result<String> {
     if base_ref == "HEAD" {
-        return Ok("HEAD".to_owned());
+        let rev_out = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .output()
+            .context("failed to run git rev-parse --verify HEAD^{commit}")?;
+        if !rev_out.status.success() {
+            anyhow::bail!(
+                "git rev-parse HEAD failed: {}",
+                String::from_utf8_lossy(&rev_out.stderr).trim()
+            );
+        }
+        let sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_owned();
+        if sha.is_empty() {
+            anyhow::bail!("git rev-parse HEAD returned empty output");
+        }
+        return Ok(sha);
     }
     let mb_out = Command::new("git")
         .arg("-C")
@@ -131,7 +147,7 @@ pub fn git_paths_indicated_django_at_base(
         .iter()
         .map(|p| format!("{resolved_base}:{git_prefix}{p}"))
         .collect();
-    let blobs = git_cat_file_batch(repo_root, &batch_specs);
+    let blobs = git_cat_file_batch_strict(repo_root, &batch_specs)?;
     for (path, blob_opt) in check_paths.iter().zip(blobs) {
         let Some(bytes) = blob_opt else {
             continue;
@@ -856,8 +872,24 @@ fn git_cat_file_batch(repo_root: &Path, specs: &[String]) -> Vec<Option<Vec<u8>>
     if valid_indices.is_empty() {
         return results;
     }
+    let valid_specs: Vec<String> = valid_indices.iter().map(|&i| specs[i].clone()).collect();
+    if let Ok(batch_blobs) = git_cat_file_batch_strict(repo_root, &valid_specs) {
+        for (&orig_idx, blob) in valid_indices.iter().zip(batch_blobs) {
+            results[orig_idx] = blob;
+        }
+    }
+    results
+}
 
-    let Ok(mut child) = Command::new("git")
+fn git_cat_file_batch_strict(repo_root: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if specs.iter().any(|s| s.contains('\n') || s.contains('\r')) {
+        anyhow::bail!("git cat-file spec contains newline");
+    }
+
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(repo_root)
         .args(["cat-file", "--batch"])
@@ -865,54 +897,61 @@ fn git_cat_file_batch(repo_root: &Path, specs: &[String]) -> Vec<Option<Vec<u8>>
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-    else {
-        return results;
-    };
+        .context("failed to spawn git cat-file --batch")?;
 
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return results;
+        anyhow::bail!("git cat-file --batch stdin unavailable");
     };
     let Some(stdout) = child.stdout.take() else {
         drop(stdin);
         let _ = child.kill();
         let _ = child.wait();
-        return results;
+        anyhow::bail!("git cat-file --batch stdout unavailable");
     };
 
-    let valid_slice = valid_indices.as_slice();
-    let batch_blobs = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            for &idx in valid_slice {
-                if stdin.write_all(specs[idx].as_bytes()).is_err()
-                    || stdin.write_all(b"\n").is_err()
-                {
-                    break;
-                }
+    let (write_res, read_res) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            for spec in specs {
+                stdin.write_all(spec.as_bytes())?;
+                stdin.write_all(b"\n")?;
             }
-            let _ = stdin.flush();
+            stdin.flush()?;
             drop(stdin);
+            Ok(())
         });
 
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
         let mut header = String::new();
-        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(valid_slice.len());
-        for _ in 0..valid_slice.len() {
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(specs.len());
+        let mut read_err: Option<anyhow::Error> = None;
+        for _ in 0..specs.len() {
             header.clear();
             match reader.read_line(&mut header) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    read_err = Some(anyhow::anyhow!(
+                        "git cat-file --batch truncated response stream"
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    read_err = Some(e.into());
+                    break;
+                }
                 Ok(_) => {}
             }
             if let Some((obj_type, size)) = parse_cat_file_header(&header) {
                 let mut buf = vec![0u8; size];
-                if reader.read_exact(&mut buf).is_err() {
+                if let Err(e) = reader.read_exact(&mut buf) {
+                    read_err = Some(e.into());
                     break;
                 }
                 let mut trailing_nl = [0u8; 1];
-                if reader.read_exact(&mut trailing_nl).is_err() {
+                if let Err(e) = reader.read_exact(&mut trailing_nl) {
+                    read_err = Some(e.into());
                     break;
                 }
                 if obj_type == "blob" {
@@ -925,15 +964,35 @@ fn git_cat_file_batch(repo_root: &Path, specs: &[String]) -> Vec<Option<Vec<u8>>
             }
         }
         drop(reader);
-        let _ = writer.join();
-        out
+        let w = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("git cat-file writer panicked")));
+        let r = match read_err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        };
+        (w, r)
     });
 
-    let _ = child.wait();
-    for (&orig_idx, blob) in valid_indices.iter().zip(batch_blobs) {
-        results[orig_idx] = blob;
+    let output = child
+        .wait_with_output()
+        .context("failed to wait for git cat-file --batch")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git cat-file --batch failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
-    results
+    write_res.context("failed to write specs to git cat-file --batch")?;
+    let batch_blobs = read_res?;
+    if batch_blobs.len() != specs.len() {
+        anyhow::bail!(
+            "git cat-file --batch returned {} responses for {} specs",
+            batch_blobs.len(),
+            specs.len()
+        );
+    }
+    Ok(batch_blobs)
 }
 
 /// Check whether `norm_rel` exists on disk under `repo_root` with **exact path casing**.
