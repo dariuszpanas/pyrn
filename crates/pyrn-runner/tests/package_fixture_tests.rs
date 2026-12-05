@@ -733,6 +733,21 @@ def test_b2(package_once):
     );
 }
 
+fn read_events_dir(dir: &Path) -> Vec<String> {
+    let mut entries: Vec<_> = match fs::read_dir(dir) {
+        Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+        Err(_) => return Vec::new(),
+    };
+    entries.sort();
+    let mut out = Vec::new();
+    for path in entries {
+        if path.is_file() {
+            out.extend(read_events(&path));
+        }
+    }
+    out
+}
+
 #[tokio::test]
 async fn parallel_workers_keep_each_package_single_worker_and_run_non_package_scope_per_worker() {
     let Some(python) = find_test_python() else {
@@ -740,10 +755,12 @@ async fn parallel_workers_keep_each_package_single_worker_and_run_non_package_sc
     };
     let tmp = tempfile::tempdir().expect("temp repo");
     let repo = tmp.path().to_path_buf();
-    let log_file = repo.join("events.log");
+    let events_dir = repo.join("events");
+    fs::create_dir_all(&events_dir).expect("create events dir");
 
     // Two independent packages with package-scoped fixtures should each stay intact on a single
     // worker while remaining parallelizable across workers without cross-worker fixture sharing.
+    // Write per-PID log files so parallel workers never race on Windows non-atomic append writes.
     for pkg in ["pkg_a", "pkg_b"] {
         write_repo_file(&repo, &format!("tests/{pkg}/__init__.py"), "");
         write_repo_file(
@@ -754,7 +771,7 @@ async fn parallel_workers_keep_each_package_single_worker_and_run_non_package_sc
 import pathlib
 import pytest
 
-LOG = pathlib.Path(__file__).resolve().parents[2] / "events.log"
+LOG_DIR = pathlib.Path(__file__).resolve().parents[2] / "events"
 count = 0
 
 @pytest.fixture(scope="package")
@@ -762,10 +779,11 @@ def {pkg}_fix():
     global count
     count += 1
     pid = os.getpid()
-    with LOG.open("a", encoding="utf-8") as fh:
+    log = LOG_DIR / f"{{pid}}.log"
+    with log.open("a", encoding="utf-8") as fh:
         fh.write(f"setup:{pkg}:{{pid}}:{{count}}\n")
     yield (pid, count)
-    with LOG.open("a", encoding="utf-8") as fh:
+    with log.open("a", encoding="utf-8") as fh:
         fh.write(f"teardown:{pkg}:{{pid}}:{{count}}\n")
 "#
             ),
@@ -822,7 +840,7 @@ def test_{pkg}_{leaf}({pkg}_fix):
     assert_eq!(workers_by_pkg["pkg_a"].len(), 1);
     assert_eq!(workers_by_pkg["pkg_b"].len(), 1);
 
-    let events = read_events(&log_file);
+    let events = read_events_dir(&events_dir);
     for pkg in ["pkg_a", "pkg_b"] {
         assert_eq!(
             events
@@ -847,7 +865,8 @@ def test_{pkg}_{leaf}({pkg}_fix):
     // duplicate setup across separate file units on the same worker).
     let tmp2 = tempfile::tempdir().expect("temp plain repo");
     let repo2 = tmp2.path().to_path_buf();
-    let log2 = repo2.join("plain_events.log");
+    let plain_events_dir = repo2.join("plain_events");
+    fs::create_dir_all(&plain_events_dir).expect("create plain_events dir");
     write_repo_file(
         &repo2,
         "tests/plain/conftest.py",
@@ -855,7 +874,7 @@ def test_{pkg}_{leaf}({pkg}_fix):
 import pathlib
 import pytest
 
-LOG = pathlib.Path(__file__).resolve().parents[2] / "plain_events.log"
+LOG_DIR = pathlib.Path(__file__).resolve().parents[2] / "plain_events"
 count = 0
 
 @pytest.fixture(scope="package")
@@ -863,10 +882,11 @@ def plain_pkg_fix():
     global count
     count += 1
     pid = os.getpid()
-    with LOG.open("a", encoding="utf-8") as fh:
+    log = LOG_DIR / f"{pid}.log"
+    with log.open("a", encoding="utf-8") as fh:
         fh.write(f"setup:{pid}:{count}\n")
     yield count
-    with LOG.open("a", encoding="utf-8") as fh:
+    with log.open("a", encoding="utf-8") as fh:
         fh.write(f"teardown:{pid}:{count}\n")
 "#,
     );
@@ -895,7 +915,7 @@ def plain_pkg_fix():
     assert_eq!(rep_plain.verdict, ExecVerdict::Pass, "plain: {rep_plain:?}");
     assert_eq!(rep_plain.passed, 2);
 
-    let plain_events = read_events(&log2);
+    let plain_events = read_events_dir(&plain_events_dir);
     assert_eq!(
         plain_events
             .iter()
@@ -915,7 +935,8 @@ def plain_pkg_fix():
 
     // Same non-Package repo with -w 2: each participating worker sets up once and tears down once
     // without requiring global cross-worker fixture sharing.
-    let _ = fs::remove_file(&log2);
+    let _ = fs::remove_dir_all(&plain_events_dir);
+    fs::create_dir_all(&plain_events_dir).expect("recreate plain_events dir");
     let cache_dir3 = tempfile::tempdir().expect("cache dir plain 2w");
     let cfg_plain_2w = RunConfig {
         project_root: repo2.clone(),
@@ -934,7 +955,7 @@ def plain_pkg_fix():
     );
     assert_eq!(rep_plain_2w.passed, 2);
 
-    let plain_2w_events = read_events(&log2);
+    let plain_2w_events = read_events_dir(&plain_events_dir);
     let mut setups_by_pid: BTreeMap<String, usize> = BTreeMap::new();
     let mut teardowns_by_pid: BTreeMap<String, usize> = BTreeMap::new();
     for ev in &plain_2w_events {
