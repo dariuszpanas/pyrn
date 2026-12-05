@@ -59,6 +59,17 @@ pub struct UvToolInstall {
     pub tool_bin_dir: Option<PathBuf>,
 }
 
+/// How a lockfile-managed `uv` project targets its virtual environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UvProjectTarget {
+    /// Standard in-project `.venv` (default `uv sync` target).
+    Default,
+    /// Currently active `VIRTUAL_ENV` (`uv sync --active`).
+    Active,
+    /// Externally located venv targeted explicitly via `UV_PROJECT_ENVIRONMENT`.
+    External(PathBuf),
+}
+
 /// Detailed installation owner classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallOwnerKind {
@@ -71,7 +82,7 @@ pub enum InstallOwnerKind {
     },
     UvProject {
         project_root: PathBuf,
-        active_env: bool,
+        target: UvProjectTarget,
     },
     Uvx,
     Pip {
@@ -975,12 +986,17 @@ fn find_associated_uv_project(
     site_packages: &Path,
     ctx: &RuntimeContext,
     is_windows: bool,
-) -> Option<(PathBuf, bool)> {
+) -> Option<(PathBuf, UvProjectTarget)> {
     // 1. Venv located directly inside a lockfile-managed project (e.g. `<project>/.venv`).
     if let Some(project_root) = env_root.parent()
         && project_root.join("uv.lock").is_file()
     {
-        return Some((clean_path_for_platform(project_root, is_windows), false));
+        let target = if file_name_ascii_lower(env_root).as_deref() == Some(".venv") {
+            UvProjectTarget::Default
+        } else {
+            UvProjectTarget::External(clean_path_for_platform(env_root, is_windows))
+        };
+        return Some((clean_path_for_platform(project_root, is_windows), target));
     }
 
     // 2. External venv bound via `UV_PROJECT_ENVIRONMENT`. Relative paths resolve against
@@ -991,7 +1007,10 @@ fn find_associated_uv_project(
     {
         let resolved_proj_env = resolve_env_path_against_cwd(proj_env, Some(&project_root));
         if same_executable_path(&resolved_proj_env, env_root, is_windows) {
-            return Some((clean_path_for_platform(&project_root, is_windows), false));
+            return Some((
+                clean_path_for_platform(&project_root, is_windows),
+                UvProjectTarget::External(clean_path_for_platform(env_root, is_windows)),
+            ));
         }
     }
 
@@ -1003,7 +1022,10 @@ fn find_associated_uv_project(
             && let Some(cwd) = ctx.cwd.as_deref()
             && let Some(project_root) = find_ancestor_uv_lock(cwd, true)
         {
-            return Some((clean_path_for_platform(&project_root, is_windows), true));
+            return Some((
+                clean_path_for_platform(&project_root, is_windows),
+                UvProjectTarget::Active,
+            ));
         }
     }
 
@@ -1040,12 +1062,38 @@ fn find_associated_uv_project(
             if local_dir.is_dir()
                 && let Some(project_root) = find_ancestor_uv_lock(&local_dir, true)
             {
-                return Some((clean_path_for_platform(&project_root, is_windows), true));
+                return Some((
+                    clean_path_for_platform(&project_root, is_windows),
+                    UvProjectTarget::External(clean_path_for_platform(env_root, is_windows)),
+                ));
             }
         }
     }
 
     None
+}
+
+fn uv_project_update_command(
+    target: &UvProjectTarget,
+    clean_version: Option<&str>,
+    is_windows: bool,
+) -> String {
+    match (target, clean_version) {
+        (UvProjectTarget::Default, None) => "uv lock --upgrade-package pyrn && uv sync".to_owned(),
+        (UvProjectTarget::Default, Some(ver)) => format!("uv add pyrn=={ver}"),
+        (UvProjectTarget::Active, None) => {
+            "uv lock --upgrade-package pyrn && uv sync --active".to_owned()
+        }
+        (UvProjectTarget::Active, Some(ver)) => format!("uv add --active pyrn=={ver}"),
+        (UvProjectTarget::External(env_root), None) => {
+            let env_disp = format_display_arg(&clean_display_path(env_root, is_windows));
+            format!("uv lock --upgrade-package pyrn && UV_PROJECT_ENVIRONMENT={env_disp} uv sync")
+        }
+        (UvProjectTarget::External(env_root), Some(ver)) => {
+            let env_disp = format_display_arg(&clean_display_path(env_root, is_windows));
+            format!("UV_PROJECT_ENVIRONMENT={env_disp} uv add pyrn=={ver}")
+        }
+    }
 }
 
 fn detect_wheel_install(
@@ -1142,21 +1190,17 @@ fn detect_wheel_install(
                     };
                 }
                 Some("uv") => {
-                    if let Some((project_root, active_env)) =
+                    if let Some((project_root, target)) =
                         find_associated_uv_project(&root, site_packages, ctx, is_windows)
                     {
-                        let sync_cmd = if active_env {
-                            "uv lock --upgrade-package pyrn && uv sync --active"
-                        } else {
-                            "uv lock --upgrade-package pyrn && uv sync"
-                        };
+                        let sync_cmd = uv_project_update_command(&target, None, is_windows);
                         return DetectedInstall {
                             exe: clean_exe,
                             kind: InstallOwnerKind::UvProject {
                                 project_root,
-                                active_env,
+                                target,
                             },
-                            update_hint: sync_cmd.to_owned(),
+                            update_hint: sync_cmd,
                         };
                     }
                     if let Some(py) = python {
@@ -1730,15 +1774,9 @@ pub fn build_update_plan_for_install(
         }
         InstallOwnerKind::UvProject {
             project_root,
-            active_env,
+            target,
         } => {
-            let cmd = match clean_version {
-                Some(ver) => format!("uv add pyrn=={ver}"),
-                None if *active_env => {
-                    "uv lock --upgrade-package pyrn && uv sync --active".to_owned()
-                }
-                None => "uv lock --upgrade-package pyrn && uv sync".to_owned(),
-            };
+            let cmd = uv_project_update_command(target, clean_version.as_deref(), is_windows);
             bail!(
                 "cannot automatically self-update lockfile-managed uv project environment in {}; update it in the project with `{cmd}`",
                 clean_display_path(project_root, is_windows)
@@ -2352,7 +2390,22 @@ mod tests {
         let det_direct =
             detect_install_with_context(&exe, None, &RuntimeContext::default(), cfg!(windows));
         assert_eq!(det_direct.owner(), "uv-project");
-        assert!(build_update_plan_for_install(&det_direct, None, cfg!(windows)).is_err());
+        let ext_disp = clean_display_path(&ext_venv, cfg!(windows));
+        assert!(
+            det_direct.update_hint.contains(&format!(
+                "UV_PROJECT_ENVIRONMENT={}",
+                format_display_arg(&ext_disp)
+            )) && !det_direct.update_hint.contains("--active"),
+            "unactivated direct_url.json external venv must target UV_PROJECT_ENVIRONMENT instead of --active: {}",
+            det_direct.update_hint
+        );
+        let direct_err = build_update_plan_for_install(&det_direct, None, cfg!(windows))
+            .expect_err("external direct_url uv-project must decline automatic update");
+        assert!(
+            direct_err.to_string().contains("UV_PROJECT_ENVIRONMENT=")
+                && !direct_err.to_string().contains("--active"),
+            "refusal message must target UV_PROJECT_ENVIRONMENT: {direct_err}"
+        );
     }
 
     #[test]
