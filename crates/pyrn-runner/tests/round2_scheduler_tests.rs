@@ -64,6 +64,7 @@ fn synthetic_file(
         estimated_tests,
         line_count,
         has_module_fixture,
+        package_fixture_roots: Vec::new(),
     }
 }
 

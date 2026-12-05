@@ -2710,15 +2710,37 @@ def _fixture_params_equal(a: Any, b: Any) -> bool:
         return False
 
 
+def _is_session_lifetime_fdef(node: Any, fdef: Any) -> bool:
+    """Return True when pytest attaches `fdef` to Session (surviving across units).
+
+    In pytest, `scope="session"` fixtures always attach to `Session`, and
+    `scope="package"` fixtures defined on non-`Package` collector nodes (for
+    example a `conftest.py` directory without `__init__.py`) fall back to
+    `Session` in `get_scope_package`.
+    """
+    scope = getattr(fdef, "scope", None)
+    if scope == "session":
+        return True
+    if scope != "package":
+        return False
+    try:
+        from _pytest.python import Package as _PytestPackage
+
+        return not isinstance(node, _PytestPackage)
+    except Exception:
+        return type(node).__name__ != "Package"
+
+
 def _install_session_fixture_preserver(
     session: Any,
     saved_session_fdefs: dict[tuple[str, str], list[Any]],
 ) -> None:
-    """Wrap FixtureManager.parsefactories so scope='session' FixtureDefs preserve active instances across units.
+    """Wrap FixtureManager.parsefactories so session-lifetime FixtureDefs preserve active instances across units.
 
-    Preserves the active `FixtureDef` (and its currently cached parameter instance) across
-    units while leaving pytest's own `FixtureDef.execute` / `FixtureDef.finish` untouched so
-    switching parameters finalizes the previous parameter instance before setting up the next.
+    Preserves active `scope="session"` (and non-Package `scope="package"` Session-fallback)
+    `FixtureDef` instances and their currently cached parameter instance across units while
+    leaving pytest's own `FixtureDef.execute` / `FixtureDef.finish` untouched so switching
+    parameters finalizes the previous parameter instance before setting up the next.
     """
     fm = getattr(session, "_fixturemanager", None)
     if fm is None or not hasattr(fm, "_arg2node2fixturedefs"):
@@ -2750,13 +2772,14 @@ def _install_session_fixture_preserver(
             current_list = node_map[node]
             updated = False
             for idx, new_fdef in enumerate(current_list):
-                if getattr(new_fdef, "scope", None) != "session":
+                if not _is_session_lifetime_fdef(node, new_fdef):
                     continue
+                new_scope = getattr(new_fdef, "scope", None)
                 new_func = getattr(new_fdef, "func", None)
                 new_params = getattr(new_fdef, "params", None)
                 for old_fdef in saved_list:
                     if (
-                        getattr(old_fdef, "scope", None) == "session"
+                        getattr(old_fdef, "scope", None) == new_scope
                         and getattr(old_fdef, "func", None) is new_func
                         and _fixture_params_equal(
                             getattr(old_fdef, "params", None), new_params
@@ -2805,7 +2828,7 @@ def _prepare_fixturemanager_for_unit(
                     continue
                 if type(node).__name__ in ("Dir", "Package", "Directory"):
                     session_defs = [
-                        fd for fd in fdefs if getattr(fd, "scope", None) == "session"
+                        fd for fd in fdefs if _is_session_lifetime_fdef(node, fd)
                     ]
                     if session_defs:
                         dir_key = _normalize_collector_dir_key(node)

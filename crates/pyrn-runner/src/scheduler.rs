@@ -4,7 +4,7 @@
 use crate::discovery::DiscoveredFile;
 use crate::protocol::{ResourceLane, TestRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -344,6 +344,9 @@ impl AffinityWorkQueue {
         let mut hermetic_units = Vec::new();
         let mut sqlite_units = Vec::new();
         let mut serial_units = Vec::new();
+        let mut package_hermetic_units = Vec::new();
+        let mut package_sqlite_units = Vec::new();
+        let mut package_serial_units = Vec::new();
         let mut empty_herm_units = Vec::new();
         let mut empty_sqlite_units = Vec::new();
 
@@ -375,7 +378,105 @@ impl AffinityWorkQueue {
         };
         let worker_test_share = (total_tests as f64) / (planning_workers as f64);
 
+        // Group files sharing any active pytest `Package` fixture scope into connected
+        // lifecycle-aware WorkUnits so package fixtures set up once, stay alive across
+        // all selected files/nodeids in the package (including nested packages and
+        // parametrized package fixtures), and run their finalizer once at unit end.
+        let pkg_indices: Vec<usize> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, f)| (!f.package_fixture_roots.is_empty()).then_some(idx))
+            .collect();
+        if !pkg_indices.is_empty() {
+            let mut parent: Vec<usize> = (0..pkg_indices.len()).collect();
+            let mut first_by_root: HashMap<&str, usize> = HashMap::new();
+            for (pos, &file_idx) in pkg_indices.iter().enumerate() {
+                for root in &files[file_idx].package_fixture_roots {
+                    if let Some(&other_pos) = first_by_root.get(root.as_str()) {
+                        dsu_union(&mut parent, pos, other_pos);
+                    } else {
+                        first_by_root.insert(root.as_str(), pos);
+                    }
+                }
+            }
+            let mut components: BTreeMap<usize, Vec<&DiscoveredFile>> = BTreeMap::new();
+            for (pos, &file_idx) in pkg_indices.iter().enumerate() {
+                let rep = dsu_find(&mut parent, pos);
+                components.entry(rep).or_default().push(&files[file_idx]);
+            }
+            for mut group in components.into_values() {
+                let mut priority_prefixes = BTreeSet::new();
+                let mut group_priority = false;
+                for f in &group {
+                    if priority_files.is_some_and(|pf| pf.contains(&f.rel_path)) {
+                        group_priority = true;
+                        insert_path_prefixes(&f.rel_path, &mut priority_prefixes);
+                    }
+                }
+                group.sort_by(|a, b| {
+                    package_tree_sort_key(&a.rel_path, &priority_prefixes)
+                        .cmp(&package_tree_sort_key(&b.rel_path, &priority_prefixes))
+                });
+
+                let mut lane = ResourceLane::Hermetic;
+                let mut est_ms = 0.0f64;
+                let mut paths = Vec::with_capacity(group.len());
+                let any_explicit = group.iter().any(|f| {
+                    nodeid_filters_by_file
+                        .get(&f.rel_path)
+                        .is_some_and(|v| !v.is_empty())
+                });
+                let mut combined_explicit = Vec::new();
+                let mut combined_exclude = Vec::new();
+                for f in &group {
+                    lane = strictest_lane(lane, f.lane);
+                    est_ms += estimate_file_ms(f, history);
+                    paths.push(f.rel_path.clone());
+                    if any_explicit {
+                        if let Some(nids) = nodeid_filters_by_file
+                            .get(&f.rel_path)
+                            .filter(|v| !v.is_empty())
+                        {
+                            combined_explicit.extend(nids.iter().cloned());
+                        } else {
+                            // Whole sibling file selected alongside explicit nodeid(s) in
+                            // another file of the same package: file-path selector keeps all
+                            // items from this file via `wanted_prefixes` (`"<file>::"`).
+                            combined_explicit.push(f.rel_path.clone());
+                        }
+                    }
+                    if let Some(ex) = exclude_nodeids_by_file
+                        .and_then(|m| m.get(&f.rel_path))
+                        .filter(|v| !v.is_empty())
+                    {
+                        combined_exclude.extend(ex.iter().cloned());
+                    }
+                }
+                let unit = WorkUnit {
+                    unit_id: format!("u{next_id:04}"),
+                    lane,
+                    paths,
+                    shard_index: 0,
+                    shard_total: 1,
+                    explicit_nodeids: (!combined_explicit.is_empty()).then_some(combined_explicit),
+                    exclude_nodeids: (!combined_exclude.is_empty()).then_some(combined_exclude),
+                    estimated_ms: est_ms,
+                    retry_attempt: 0,
+                    priority: group_priority,
+                };
+                next_id += 1;
+                match lane {
+                    ResourceLane::Hermetic => package_hermetic_units.push(unit),
+                    ResourceLane::SqliteDjango => package_sqlite_units.push(unit),
+                    ResourceLane::SerialExternal => package_serial_units.push(unit),
+                }
+            }
+        }
+
         for f in files {
+            if !f.package_fixture_roots.is_empty() {
+                continue;
+            }
             let explicit = nodeid_filters_by_file
                 .get(&f.rel_path)
                 .filter(|v| !v.is_empty());
@@ -512,8 +613,13 @@ impl AffinityWorkQueue {
 
         // Batch tiny unsharded single-file units smoothly to cut repeated pytest
         // collection and fixture-manager setup overhead while preserving LPT load balance.
+        // Package-fixture units stay isolated from unrelated batching so package scopes
+        // remain strictly bounded to their owning WorkUnit.
         hermetic_units = batch_small_units(hermetic_units, planning_workers, history, &mut next_id);
         sqlite_units = batch_small_units(sqlite_units, planning_workers, history, &mut next_id);
+        hermetic_units.extend(package_hermetic_units);
+        sqlite_units.extend(package_sqlite_units);
+        serial_units.extend(package_serial_units);
         hermetic_units.extend(batch_empty_candidate_units(empty_herm_units, &mut next_id));
         sqlite_units.extend(batch_empty_candidate_units(
             empty_sqlite_units,
@@ -753,6 +859,73 @@ pub fn recommend_worker_count(
     };
     let _ = max_file_tests;
     ideal.clamp(floor, cap)
+}
+
+fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn dsu_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = dsu_find(parent, a);
+    let rb = dsu_find(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+fn strictest_lane(a: ResourceLane, b: ResourceLane) -> ResourceLane {
+    match (a, b) {
+        (ResourceLane::SerialExternal, _) | (_, ResourceLane::SerialExternal) => {
+            ResourceLane::SerialExternal
+        }
+        (ResourceLane::SqliteDjango, _) | (_, ResourceLane::SqliteDjango) => {
+            ResourceLane::SqliteDjango
+        }
+        (ResourceLane::Hermetic, ResourceLane::Hermetic) => ResourceLane::Hermetic,
+    }
+}
+
+fn insert_path_prefixes(rel_path: &str, out: &mut BTreeSet<String>) {
+    let norm = rel_path.replace('\\', "/");
+    let mut prefix = String::new();
+    for seg in norm.split('/').filter(|s| !s.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        out.insert(prefix.clone());
+    }
+}
+
+/// Tree-preorder key guaranteeing every nested directory subtree forms a single contiguous
+/// interval inside a package WorkUnit's `paths`, while still running `--ff` priority subtrees
+/// first without breaking inner-package contiguity.
+fn package_tree_sort_key(
+    rel_path: &str,
+    priority_prefixes: &BTreeSet<String>,
+) -> Vec<(bool, u8, String)> {
+    let norm = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let mut key = Vec::with_capacity(parts.len());
+    let mut prefix = String::new();
+    for (idx, seg) in parts.iter().enumerate() {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        let is_dir = u8::from(idx + 1 < parts.len());
+        let not_priority = !priority_prefixes.contains(&prefix);
+        key.push((not_priority, is_dir, (*seg).to_owned()));
+    }
+    key
 }
 
 fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
@@ -1283,6 +1456,7 @@ mod tests {
                 estimated_tests: 5,
                 line_count: 50,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             },
             DiscoveredFile {
                 rel_path: "tests/unit/test_big.py".to_owned(),
@@ -1291,6 +1465,7 @@ mod tests {
                 estimated_tests: 100,
                 line_count: 800,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             },
             DiscoveredFile {
                 rel_path: "tests/integration/test_db.py".to_owned(),
@@ -1299,6 +1474,7 @@ mod tests {
                 estimated_tests: 50,
                 line_count: 1500,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             },
         ];
 
@@ -1334,6 +1510,7 @@ mod tests {
                 estimated_tests: 10,
                 line_count: 100,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             });
         }
         // Medium DB file in a large 4-worker suite should stay unsharded instead of re-collecting.
@@ -1344,6 +1521,7 @@ mod tests {
             estimated_tests: 80,
             line_count: 1800,
             has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
         });
         let history = TimingHistory::default();
         let (_q, h_units, db_units) =
@@ -1368,6 +1546,7 @@ mod tests {
                 estimated_tests: 4,
                 line_count: 40,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             },
             DiscoveredFile {
                 rel_path: "tests/test_b.py".to_owned(),
@@ -1376,6 +1555,7 @@ mod tests {
                 estimated_tests: 4,
                 line_count: 40,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             },
         ];
         let mut filters = BTreeMap::new();
@@ -1477,6 +1657,7 @@ mod tests {
                 estimated_tests: 120,
                 line_count: 1000,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             },
             DiscoveredFile {
                 rel_path: "tests/test_b.py".to_owned(),
@@ -1485,6 +1666,7 @@ mod tests {
                 estimated_tests: 1,
                 line_count: 10,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             },
         ];
         let priority = BTreeSet::from(["tests/test_b.py".to_owned()]);
@@ -1515,6 +1697,7 @@ mod tests {
             estimated_tests: 1,
             line_count: 20,
             has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
         }];
         assert_eq!(
             plan_worker_split(&serial_files, &TimingHistory::default(), 4, 0, 0),
@@ -1722,6 +1905,7 @@ mod tests {
                 estimated_tests: 5,
                 line_count: 30,
                 has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
             })
             .collect();
         let mut warm = TimingHistory::default();

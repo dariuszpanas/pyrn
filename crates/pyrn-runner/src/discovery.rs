@@ -23,6 +23,11 @@ pub struct DiscoveredFile {
     pub estimated_tests: usize,
     pub line_count: usize,
     pub has_module_fixture: bool,
+    /// Enclosing pytest `Package` directories (`<dir>/__init__.py`) whose `scope="package"`
+    /// fixtures (directly, transitively, or via fail-closed dynamic/autouse conftest definitions)
+    /// are active for this test file. Files sharing any package root are scheduled as a
+    /// lifecycle-aware group so package fixtures set up and tear down once per package.
+    pub package_fixture_roots: Vec<String>,
 }
 
 const UNAMBIGUOUS_DJANGO_DB_INDICATORS: &[&str] = &[
@@ -4693,6 +4698,8 @@ struct ConftestFixtureDef {
     has_explicit_name: bool,
     is_module_scope: bool,
     is_package_scope: bool,
+    is_dynamic_scope: bool,
+    has_dynamic_getfixturevalue: bool,
     is_class_scope: bool,
     is_async: bool,
     autouse: bool,
@@ -4704,6 +4711,7 @@ struct ConftestFixtureSummary {
     defs: Vec<ConftestFixtureDef>,
     dynamic_module_scope: bool,
     dynamic_package_scope: bool,
+    has_dynamic_scope: bool,
     dynamic_class_scope: bool,
     unresolved_imported_names: BTreeSet<String>,
     has_unresolved_wildcard_or_plugin: bool,
@@ -4720,6 +4728,15 @@ struct EffectiveConftestModuleScope {
     class_names: BTreeSet<String>,
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
+    /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
+    /// `scope="package"` (or dynamic/unresolved package-conftest) fixtures it depends on.
+    package_fixture_owners: BTreeMap<String, BTreeSet<String>>,
+    /// Enclosing pytest `Package` directories whose `conftest.py` applies a package-scoped
+    /// fixture (or dynamic/wildcard package scope) to every test file under that package.
+    autouse_package_roots: BTreeSet<String>,
+    /// All enclosing pytest `Package` directories defining any package-scoped or unresolved
+    /// fixture, used fail-closed when a test file performs dynamic fixture requests.
+    all_package_roots: BTreeSet<String>,
     applies_to_all_module: bool,
     applies_to_all_package: bool,
     applies_to_all_class: bool,
@@ -5128,6 +5145,7 @@ fn split_top_level_args(args: &str) -> Vec<String> {
 struct ParsedFileFixtureScopes {
     has_module_or_dynamic: bool,
     has_package: bool,
+    has_dynamic_scope: bool,
     has_class: bool,
 }
 
@@ -5217,6 +5235,7 @@ fn record_parsed_decorator_scope(
 ) {
     if meta.scope_is_dynamic || meta.loop_scope_is_dynamic {
         out.has_module_or_dynamic = true;
+        out.has_dynamic_scope = true;
     }
     for scope in [meta.scope.as_deref(), meta.loop_scope.as_deref()] {
         match scope {
@@ -5474,10 +5493,10 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
             if let Some(meta) = pending_fixture.take() {
                 if let Some((fn_name, params)) = parse_def_name_and_params(code) {
                     let is_async = code.starts_with("async def ");
+                    let is_dynamic_scope = meta.scope_is_dynamic || meta.loop_scope_is_dynamic;
                     let is_module_scope = matches!(meta.scope.as_deref(), Some("module"))
-                        || meta.scope_is_dynamic
-                        || matches!(meta.loop_scope.as_deref(), Some("module"))
-                        || meta.loop_scope_is_dynamic;
+                        || is_dynamic_scope
+                        || matches!(meta.loop_scope.as_deref(), Some("module"));
                     let is_package_scope = matches!(meta.scope.as_deref(), Some("package"))
                         || matches!(meta.loop_scope.as_deref(), Some("package"));
                     let is_class_scope = matches!(meta.scope.as_deref(), Some("class"))
@@ -5499,6 +5518,8 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                         has_explicit_name,
                         is_module_scope,
                         is_package_scope,
+                        is_dynamic_scope,
+                        has_dynamic_getfixturevalue: false,
                         is_class_scope,
                         is_async,
                         autouse: meta.autouse,
@@ -5524,6 +5545,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                                 }
                                 if gv_dynamic {
                                     def.is_module_scope = true;
+                                    def.has_dynamic_getfixturevalue = true;
                                 }
                             }
                         } else if gv_dynamic {
@@ -5560,6 +5582,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                     }
                     if gv_dynamic {
                         def.is_module_scope = true;
+                        def.has_dynamic_getfixturevalue = true;
                     }
                 }
             } else if gv_dynamic {
@@ -5586,6 +5609,8 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
     let dynamic_package_scope = unmatched_scopes.has_package
         || non_decorator_scopes.has_package
         || (contains_strict_module_hook(content) && !has_parsed_pkg);
+    let has_dynamic_scope =
+        unmatched_scopes.has_dynamic_scope || non_decorator_scopes.has_dynamic_scope;
     let dynamic_class_scope = unmatched_scopes.has_class
         || non_decorator_scopes.has_class
         || (contains_class_fixture(content) && !has_parsed_cls);
@@ -5594,6 +5619,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         defs,
         dynamic_module_scope,
         dynamic_package_scope,
+        has_dynamic_scope,
         dynamic_class_scope,
         unresolved_imported_names: BTreeSet::new(),
         has_unresolved_wildcard_or_plugin: false,
@@ -7043,6 +7069,7 @@ fn resolve_single_module_attr_binding(
         let sub_is_clean = !has_nested_obj
             && !sub.dynamic_module_scope
             && !sub.dynamic_package_scope
+            && !sub.has_dynamic_scope
             && !sub.dynamic_class_scope
             && !sub.has_unresolved_wildcard_or_plugin
             && !sub.unresolved_imported_names.contains(leaf_attr);
@@ -7310,6 +7337,7 @@ fn scan_module_level_fixture_bindings(
                         ParsedFromImportItems::Wildcard => {
                             summary.dynamic_module_scope |= sub.dynamic_module_scope;
                             summary.dynamic_package_scope |= sub.dynamic_package_scope;
+                            summary.has_dynamic_scope |= sub.has_dynamic_scope;
                             summary.dynamic_class_scope |= sub.dynamic_class_scope;
                             summary.has_unresolved_wildcard_or_plugin |=
                                 sub.has_unresolved_wildcard_or_plugin;
@@ -7351,6 +7379,7 @@ fn scan_module_level_fixture_bindings(
                                     || sub.has_unresolved_wildcard_or_plugin
                                     || sub.dynamic_module_scope
                                     || sub.dynamic_package_scope
+                                    || sub.has_dynamic_scope
                                     || sub.dynamic_class_scope
                                 {
                                     summary.unresolved_imported_names.insert(alias);
@@ -7427,6 +7456,7 @@ fn scan_module_level_fixture_bindings(
                             );
                             summary.dynamic_module_scope |= sub.dynamic_module_scope;
                             summary.dynamic_package_scope |= sub.dynamic_package_scope;
+                            summary.has_dynamic_scope |= sub.has_dynamic_scope;
                             summary.dynamic_class_scope |= sub.dynamic_class_scope;
                             summary.has_unresolved_wildcard_or_plugin |=
                                 sub.has_unresolved_wildcard_or_plugin;
@@ -7593,6 +7623,7 @@ fn scan_module_level_fixture_bindings(
                         );
                         if sub.dynamic_module_scope
                             || sub.dynamic_package_scope
+                            || sub.has_dynamic_scope
                             || sub.dynamic_class_scope
                             || sub.has_unresolved_wildcard_or_plugin
                             || !sub.defs.is_empty()
@@ -8094,8 +8125,8 @@ fn resolve_test_file_direct_fixture_imports(
     requested: &BTreeSet<String>,
     conftest_scope: Option<&EffectiveConftestModuleScope>,
     asyncio_stateful_loop_scope: bool,
-) -> (bool, bool, bool) {
-    // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture)`.
+) -> (bool, bool, bool, BTreeSet<String>) {
+    // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture, local_pkg_roots)`.
     // Always inspect `from ... import ...` even when `requested` is empty so imported
     // `autouse=True` fixtures, `setup_module`/`teardown_module` imports, `pytest_plugins`,
     // and renamed `@pytest.fixture(name=...)` bindings are detected, and seed locally
@@ -8126,7 +8157,7 @@ fn resolve_test_file_direct_fixture_imports(
         && !has_dynamic_indicator
         && !(has_local_fixture && has_conftest_unresolved)
     {
-        return (false, false, false);
+        return (false, false, false, BTreeSet::new());
     }
 
     let mut summary = parse_conftest_module_fixtures(content);
@@ -8153,6 +8184,9 @@ fn resolve_test_file_direct_fixture_imports(
     let mut class_names: BTreeSet<String> = conftest_scope
         .map(|s| s.class_names.clone())
         .unwrap_or_default();
+    let mut package_owners: BTreeMap<String, BTreeSet<String>> = conftest_scope
+        .map(|s| s.package_fixture_owners.clone())
+        .unwrap_or_default();
     if let Some(scope) = conftest_scope {
         summary
             .unresolved_imported_names
@@ -8169,6 +8203,15 @@ fn resolve_test_file_direct_fixture_imports(
         }
         if d.is_class_scope {
             class_names.insert(d.name.clone());
+        }
+        if d.has_dynamic_getfixturevalue
+            && let Some(scope) = conftest_scope
+            && !scope.all_package_roots.is_empty()
+        {
+            package_owners
+                .entry(d.name.clone())
+                .or_default()
+                .extend(scope.all_package_roots.iter().cloned());
         }
     }
     let mut all_known_def_names: BTreeSet<String> =
@@ -8212,6 +8255,20 @@ fn resolve_test_file_direct_fixture_imports(
             {
                 changed = true;
             }
+            let inherited_owners: Vec<String> = d
+                .params
+                .iter()
+                .filter_map(|p| package_owners.get(p))
+                .flat_map(|roots| roots.iter().cloned())
+                .collect();
+            if !inherited_owners.is_empty() {
+                let entry = package_owners.entry(d.name.clone()).or_default();
+                let before = entry.len();
+                entry.extend(inherited_owners);
+                if entry.len() > before {
+                    changed = true;
+                }
+            }
         }
         if !changed {
             break;
@@ -8231,6 +8288,20 @@ fn resolve_test_file_direct_fixture_imports(
         .defs
         .iter()
         .any(|d| d.autouse && class_names.contains(&d.name));
+
+    let mut local_pkg_roots = BTreeSet::new();
+    for d in &summary.defs {
+        if d.autouse
+            && let Some(roots) = package_owners.get(&d.name)
+        {
+            local_pkg_roots.extend(roots.iter().cloned());
+        }
+    }
+    for r in requested {
+        if let Some(roots) = package_owners.get(r) {
+            local_pkg_roots.extend(roots.iter().cloned());
+        }
+    }
 
     let known_safe_local_or_conftest = |name: &str| -> bool {
         is_builtin_pytest_fixture(name)
@@ -8264,7 +8335,7 @@ fn resolve_test_file_direct_fixture_imports(
         || autouse_cls
         || requested.iter().any(|r| class_names.contains(r));
 
-    (uses_mod || uses_pkg, uses_pkg, uses_cls)
+    (uses_mod || uses_pkg, uses_pkg, uses_cls, local_pkg_roots)
 }
 
 #[derive(Clone, Debug)]
@@ -8946,6 +9017,8 @@ fn make_plugin_fixture(
         has_explicit_name: false,
         is_module_scope,
         is_package_scope,
+        is_dynamic_scope: false,
+        has_dynamic_getfixturevalue: false,
         is_class_scope,
         is_async: false,
         autouse: false,
@@ -9067,6 +9140,7 @@ fn resolve_cli_plugins_fixture_summary(
             });
             combined.dynamic_module_scope |= sub.dynamic_module_scope;
             combined.dynamic_package_scope |= sub.dynamic_package_scope;
+            combined.has_dynamic_scope |= sub.has_dynamic_scope;
             combined.dynamic_class_scope |= sub.dynamic_class_scope;
             combined.has_unresolved_wildcard_or_plugin |= sub.has_unresolved_wildcard_or_plugin;
             combined.has_pytest_asyncio_plugin |= sub.has_pytest_asyncio_plugin;
@@ -9118,7 +9192,18 @@ fn resolve_effective_conftest_module_scope<'a>(
         let has_anyio_plugin = root_plugin_summary.has_anyio_plugin;
 
         let mut module_memo = HashMap::new();
+        let mut package_fixture_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut autouse_package_roots: BTreeSet<String> = BTreeSet::new();
+        let mut all_package_roots: BTreeSet<String> = BTreeSet::new();
         for dir in chain_dirs {
+            let pkg_dir_rel = if dir != root_canon && dir.join("__init__.py").is_file() {
+                dir.strip_prefix(root_canon)
+                    .ok()
+                    .map(|p| normalize_rel_path(&p.to_string_lossy()))
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
             let summary = file_summary_cache.entry(dir.clone()).or_insert_with(|| {
                 let conftest = dir.join("conftest.py");
                 if conftest.is_file() {
@@ -9140,6 +9225,39 @@ fn resolve_effective_conftest_module_scope<'a>(
             dynamic_cls |= summary.dynamic_class_scope;
             has_unresolved_wildcard_or_plugin |= summary.has_unresolved_wildcard_or_plugin;
             unresolved_imported_names.extend(summary.unresolved_imported_names.iter().cloned());
+            if let Some(ref pkg_rel) = pkg_dir_rel {
+                for d in &summary.defs {
+                    if d.is_package_scope || d.is_dynamic_scope {
+                        package_fixture_owners
+                            .entry(d.name.clone())
+                            .or_default()
+                            .insert(pkg_rel.clone());
+                        all_package_roots.insert(pkg_rel.clone());
+                    }
+                }
+                if summary.dynamic_package_scope
+                    || summary.has_dynamic_scope
+                    || summary.has_unresolved_wildcard_or_plugin
+                {
+                    autouse_package_roots.insert(pkg_rel.clone());
+                    all_package_roots.insert(pkg_rel.clone());
+                }
+                for u in &summary.unresolved_imported_names {
+                    package_fixture_owners
+                        .entry(u.clone())
+                        .or_default()
+                        .insert(pkg_rel.clone());
+                    all_package_roots.insert(pkg_rel.clone());
+                }
+            }
+            for d in &summary.defs {
+                if d.has_dynamic_getfixturevalue && !all_package_roots.is_empty() {
+                    package_fixture_owners
+                        .entry(d.name.clone())
+                        .or_default()
+                        .extend(all_package_roots.iter().cloned());
+                }
+            }
             all_defs.extend(summary.defs.iter().cloned());
         }
 
@@ -9198,6 +9316,20 @@ fn resolve_effective_conftest_module_scope<'a>(
                 {
                     changed = true;
                 }
+                let inherited_owners: Vec<String> = d
+                    .params
+                    .iter()
+                    .filter_map(|p| package_fixture_owners.get(p))
+                    .flat_map(|roots| roots.iter().cloned())
+                    .collect();
+                if !inherited_owners.is_empty() {
+                    let entry = package_fixture_owners.entry(d.name.clone()).or_default();
+                    let before = entry.len();
+                    entry.extend(inherited_owners);
+                    if entry.len() > before {
+                        changed = true;
+                    }
+                }
             }
             if !changed {
                 break;
@@ -9212,6 +9344,14 @@ fn resolve_effective_conftest_module_scope<'a>(
                 && !unresolved_imported_names.contains(&d.name)
             {
                 known_safe_names.insert(d.name.clone());
+            }
+        }
+
+        for d in &all_defs {
+            if d.autouse
+                && let Some(roots) = package_fixture_owners.get(&d.name)
+            {
+                autouse_package_roots.extend(roots.iter().cloned());
             }
         }
 
@@ -9238,6 +9378,9 @@ fn resolve_effective_conftest_module_scope<'a>(
                 class_names,
                 known_safe_names,
                 unresolved_imported_names,
+                package_fixture_owners,
+                autouse_package_roots,
+                all_package_roots,
                 applies_to_all_module,
                 applies_to_all_package,
                 applies_to_all_class,
@@ -9634,7 +9777,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
             false
         });
 
-        let (direct_mod, direct_pkg, direct_cls) = if is_py {
+        let (direct_mod, direct_pkg, direct_cls, local_pkg_roots) = if is_py {
             resolve_test_file_direct_fixture_imports(
                 &root_canon,
                 abs_path,
@@ -9645,8 +9788,26 @@ pub(crate) fn discover_test_files_with_options_and_env(
                 effective.asyncio_stateful_loop_scope,
             )
         } else {
-            (false, false, false)
+            (false, false, false, BTreeSet::new())
         };
+
+        let mut package_fixture_roots_set: BTreeSet<String> = local_pkg_roots;
+        if let Some(scope) = conftest_scope {
+            package_fixture_roots_set.extend(scope.autouse_package_roots.iter().cloned());
+            if is_py {
+                if extracted_fixtures.has_dynamic_request {
+                    package_fixture_roots_set.extend(scope.all_package_roots.iter().cloned());
+                } else {
+                    for (name, owners) in &scope.package_fixture_owners {
+                        if requested_fixtures.contains(name) || identifier_in_source(&content, name)
+                        {
+                            package_fixture_roots_set.extend(owners.iter().cloned());
+                        }
+                    }
+                }
+            }
+        }
+        let package_fixture_roots: Vec<String> = package_fixture_roots_set.into_iter().collect();
 
         let uses_conftest_module = conftest_scope.is_some_and(|scope| {
             scope.applies_to_all_module
@@ -9692,6 +9853,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
         let has_module_fixture = inline_module_fixture
             || uses_conftest_module
             || uses_conftest_package
+            || !package_fixture_roots.is_empty()
             || uses_unresolved_conftest_fixture
             || direct_mod
             || direct_pkg
@@ -9703,7 +9865,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
         } else {
             FileHints::default()
         };
-        if uses_conftest_package || direct_pkg {
+        if uses_conftest_package || direct_pkg || !package_fixture_roots.is_empty() {
             file_hints.has_strict_module_hook = true;
         }
         if uses_conftest_class
@@ -9761,6 +9923,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                 estimated_tests,
                 line_count,
                 has_module_fixture,
+                package_fixture_roots,
             },
             file_hints,
             is_io_heavy,

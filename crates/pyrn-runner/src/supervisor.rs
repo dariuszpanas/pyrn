@@ -3962,6 +3962,7 @@ mod tests {
             line_count: 5,
             estimated_tests: 1,
             has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
         };
         let (queue, _, _) = AffinityWorkQueue::build(
             &[discovered],

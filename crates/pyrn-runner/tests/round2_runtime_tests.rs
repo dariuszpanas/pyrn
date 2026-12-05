@@ -1020,6 +1020,7 @@ async fn find_conftest_seed_dir_never_leaks_sibling_subdir_conftest_when_root_ha
             line_count: 3,
             estimated_tests: 1,
             has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
         },
         DiscoveredFile {
             rel_path: "tests/b_sub/test_b.py".to_owned(),
@@ -1028,6 +1029,7 @@ async fn find_conftest_seed_dir_never_leaks_sibling_subdir_conftest_when_root_ha
             line_count: 3,
             estimated_tests: 1,
             has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
         },
     ];
     assert_eq!(
