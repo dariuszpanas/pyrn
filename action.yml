@@ -553,13 +553,213 @@ runs:
         PYRN_INPUT_LAST_FAILED_NO_FAILURES="$(strip_cr "${PYRN_INPUT_LAST_FAILED_NO_FAILURES:-}")"
         PYRN_INPUT_SHOW_FAILURES="$(strip_cr "${PYRN_INPUT_SHOW_FAILURES:-}")"
 
+        to_shell_path() {
+          local clean
+          clean="$(strip_cr "$1")"
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -u "$clean"
+          else
+            printf '%s' "$clean"
+          fi
+        }
+
+        STAGE_BASE="$(to_shell_path "${RUNNER_TEMP:-/tmp}")"
+        mkdir -p "$STAGE_BASE"
+        INV_STAGE_DIR="$(mktemp -d "${STAGE_BASE%/}/pyrn-stage-XXXXXX")"
+        cleanup_stage() {
+          rm -rf "$INV_STAGE_DIR"
+        }
+        trap cleanup_stage EXIT
+
+        is_abs_path() {
+          case "$1" in
+            /*|[A-Za-z]:/*|[A-Za-z]:\\*) return 0 ;;
+            *) return 1 ;;
+          esac
+        }
+
+        resolve_cov_dest() {
+          local raw="$1"
+          local repo_clean="${PYRN_INPUT_REPO%/}"
+          repo_clean="${repo_clean%\\}"
+          if [[ -z "$raw" ]]; then
+            printf ''
+          elif is_abs_path "$raw" || [[ "$repo_clean" == "." || -z "$repo_clean" ]]; then
+            printf '%s' "$raw"
+          else
+            printf '%s/%s' "$repo_clean" "$raw"
+          fi
+        }
+
+        paths_refer_to_same_file() {
+          local a b sa sb
+          a="$1"
+          b="$2"
+          if [[ -z "$a" || -z "$b" ]]; then
+            return 1
+          fi
+          sa="$(to_shell_path "$a")"
+          sb="$(to_shell_path "$b")"
+          if [[ -e "$sa" && -e "$sb" && "$sa" -ef "$sb" ]]; then
+            return 0
+          fi
+          local na nb
+          na="$(to_native_path "$a")"
+          nb="$(to_native_path "$b")"
+          if [[ "${RUNNER_OS:-}" == "Windows" || -n "${MSYSTEM:-}" ]]; then
+            na="$(printf '%s' "$na" | tr '[:upper:]' '[:lower:]')"
+            nb="$(printf '%s' "$nb" | tr '[:upper:]' '[:lower:]')"
+          fi
+          [[ "$na" == "$nb" ]]
+        }
+
+        publish_staged_file() {
+          local staged="$1"
+          local dest_shell
+          dest_shell="$(to_shell_path "$2")"
+          local dest_dir
+          dest_dir="$(dirname "$dest_shell")"
+          if [[ -n "$dest_dir" && "$dest_dir" != "." ]]; then
+            mkdir -p "$dest_dir"
+          fi
+          if ! mv -f "$staged" "$dest_shell" 2>/dev/null; then
+            cp -f "$staged" "$dest_shell"
+            rm -f "$staged"
+          fi
+        }
+
+        backdate_staged_file() {
+          local p="$1"
+          if [[ -n "$PY_EXE" && -f "$p" ]]; then
+            "$PY_EXE" -c '
+        import os, sys
+        p = sys.argv[1]
+        st = os.stat(p)
+        os.utime(p, (st.st_atime, st.st_mtime - 10.0))
+        ' "$(to_native_path "$p")" 2>/dev/null || true
+          fi
+        }
+
+        file_fingerprint() {
+          local p="$1"
+          if [[ ! -f "$p" ]]; then
+            printf ''
+            return 0
+          fi
+          if [[ -n "$PY_EXE" ]]; then
+            "$PY_EXE" -c '
+        import hashlib, os, sys
+        p = sys.argv[1]
+        st = os.stat(p)
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        print(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{h.hexdigest()}")
+        ' "$(to_native_path "$p")" 2>/dev/null || cksum "$p"
+          else
+            cksum "$p"
+          fi
+        }
+
         CMD=("$PYRN_BIN")
         if [[ "${PYRN_INPUT_PLAIN:-false}" == "true" ]]; then
           CMD+=(--plain)
         fi
 
-        RECEIPT_PATH=""
-        CLEAN_TEMP_RECEIPT=0
+        STAGE_RECEIPT=""
+        STAGE_JSON=""
+        STAGE_JUNIT=""
+        STAGE_TRACE=""
+        STAGE_COV=""
+        COV_DEST=""
+        COV_APPEND_SEEDED=0
+        COV_PRE_SIG=""
+        TRACE_ALIASES_IN=0
+
+        if [[ "$PYRN_INPUT_COMMAND" == "run" ]]; then
+          if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then
+            COV_DEST="$(resolve_cov_dest "$PYRN_INPUT_COV_OUT")"
+          fi
+          if [[ -n "$PYRN_INPUT_TRACE_OUT" && -n "$PYRN_INPUT_TRACE_IN" ]] && paths_refer_to_same_file "$PYRN_INPUT_TRACE_OUT" "$PYRN_INPUT_TRACE_IN"; then
+            TRACE_ALIASES_IN=1
+          fi
+        fi
+
+        clear_stale_outputs() {
+          local p_shell
+          if [[ "$PYRN_INPUT_COMMAND" == "run" || "$PYRN_INPUT_COMMAND" == "plan" ]]; then
+            if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
+              p_shell="$(to_shell_path "$PYRN_INPUT_RECEIPT_OUT")"
+              if [[ -f "$p_shell" ]]; then rm -f "$p_shell"; fi
+            fi
+          fi
+          if [[ "$PYRN_INPUT_COMMAND" == "run" ]]; then
+            if [[ -n "$PYRN_INPUT_JSON_OUT" ]]; then
+              p_shell="$(to_shell_path "$PYRN_INPUT_JSON_OUT")"
+              if [[ -f "$p_shell" ]]; then rm -f "$p_shell"; fi
+            fi
+            if [[ -n "$PYRN_INPUT_JUNITXML" ]]; then
+              p_shell="$(to_shell_path "$PYRN_INPUT_JUNITXML")"
+              if [[ -f "$p_shell" ]]; then rm -f "$p_shell"; fi
+            fi
+            if [[ -n "$PYRN_INPUT_TRACE_OUT" && "$TRACE_ALIASES_IN" -eq 0 ]]; then
+              p_shell="$(to_shell_path "$PYRN_INPUT_TRACE_OUT")"
+              if [[ -f "$p_shell" ]]; then rm -f "$p_shell"; fi
+            fi
+            if [[ -n "$COV_DEST" && "${PYRN_INPUT_COV_APPEND:-false}" != "true" ]]; then
+              p_shell="$(to_shell_path "$COV_DEST")"
+              if [[ -f "$p_shell" ]]; then rm -f "$p_shell"; fi
+            fi
+          fi
+        }
+
+        emit_step_summary() {
+          local exit_status="$1"
+          local verdict_val="${2:-}"
+          local passed_val="${3:-0}"
+          local cached_val="${4:-0}"
+          local failed_val="${5:-0}"
+          local skipped_val="${6:-0}"
+          local wall_ms_val="${7:-0}"
+          local fp_pct_val="${8:-0.0}"
+          if [[ "${PYRN_INPUT_STEP_SUMMARY:-true}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            local badge="PASS"
+            if [[ "$exit_status" -eq 1 ]]; then badge="FAIL"; elif [[ "$exit_status" -eq 5 ]]; then badge="NO TESTS"; elif [[ "$exit_status" -ne 0 ]]; then badge="ERROR"; fi
+            {
+              printf '### pyrn `%s` — **%s** (exit `%s`)\n\n' "$PYRN_INPUT_COMMAND" "$badge" "$exit_status"
+              if [[ -n "$verdict_val" ]]; then
+                local wall_s
+                wall_s="$(awk -v ms="${wall_ms_val:-0}" 'BEGIN { printf "%.2fs", ms / 1000.0 }')"
+                printf '| Verdict | Passed | Cached | Failed | Skipped | Wall | Fast-path |\n'
+                printf '| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n'
+                printf '| `%s` | %s | %s | %s | %s | %s | %s%% |\n\n' \
+                  "$verdict_val" "${passed_val:-0}" "${cached_val:-0}" "${failed_val:-0}" "${skipped_val:-0}" "$wall_s" "${fp_pct_val:-0.0}"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        }
+
+        fail_early() {
+          local code="$1"
+          clear_stale_outputs
+          {
+            printf 'exit-code=%s\n' "$code"
+            printf 'coverage-path=\n'
+            printf 'junitxml-path=\n'
+            printf 'receipt-path=\n'
+            printf 'trace-path=\n'
+            printf 'verdict=\n'
+            printf 'passed=\n'
+            printf 'failed=\n'
+            printf 'cached=\n'
+            printf 'skipped=\n'
+            printf 'wall-ms=\n'
+            printf 'fast-path-pct=\n'
+          } >> "$GITHUB_OUTPUT"
+          emit_step_summary "$code"
+          exit "$code"
+        }
 
         case "$PYRN_INPUT_COMMAND" in
           run)
@@ -588,8 +788,18 @@ runs:
             if [[ "$PYRN_INPUT_NO_COV" == "true" ]]; then CMD+=(--no-cov); fi
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
             if [[ "$PYRN_INPUT_COV_BRANCH" == "true" ]]; then CMD+=(--cov-branch); fi
-            if [[ "$PYRN_INPUT_COV_APPEND" == "true" ]]; then CMD+=(--cov-append); fi
-            if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then CMD+=(--cov-out "$(to_native_path "$PYRN_INPUT_COV_OUT")"); fi
+            if [[ "${PYRN_INPUT_COV_APPEND:-false}" == "true" ]]; then CMD+=(--cov-append); fi
+            if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then
+              STAGE_COV="${INV_STAGE_DIR}/coverage.db"
+              COV_DEST_SHELL="$(to_shell_path "$COV_DEST")"
+              if [[ "${PYRN_INPUT_COV_APPEND:-false}" == "true" && "${PYRN_INPUT_NO_COV:-false}" != "true" && -f "$COV_DEST_SHELL" ]]; then
+                cp -f "$COV_DEST_SHELL" "$STAGE_COV"
+                backdate_staged_file "$STAGE_COV"
+                COV_APPEND_SEEDED=1
+                COV_PRE_SIG="$(file_fingerprint "$STAGE_COV")"
+              fi
+              CMD+=(--cov-out "$(to_native_path "$STAGE_COV")")
+            fi
             if [[ -n "$PYRN_INPUT_COV_SOURCE" ]]; then
               while IFS= read -r line; do
                 line="${line%$'\r'}"
@@ -631,7 +841,10 @@ runs:
               done <<< "$PYRN_INPUT_CHANGED"
             fi
             if [[ "$PYRN_INPUT_TRACE" == "true" ]]; then CMD+=(--trace); fi
-            if [[ -n "$PYRN_INPUT_TRACE_OUT" ]]; then CMD+=(--trace-out "$(to_native_path "$PYRN_INPUT_TRACE_OUT")"); fi
+            if [[ -n "$PYRN_INPUT_TRACE_OUT" ]]; then
+              STAGE_TRACE="${INV_STAGE_DIR}/trace.json"
+              CMD+=(--trace-out "$(to_native_path "$STAGE_TRACE")")
+            fi
             if [[ -n "$PYRN_INPUT_TRACE_IN" ]]; then CMD+=(--trace-in "$(to_native_path "$PYRN_INPUT_TRACE_IN")"); fi
             if [[ -n "$PYRN_INPUT_TRACE_GRANULARITY" ]]; then CMD+=(--trace-granularity "$PYRN_INPUT_TRACE_GRANULARITY"); fi
             if [[ "$PYRN_INPUT_TRACE_SYMBOLS" == "true" ]]; then CMD+=(--trace-symbols); fi
@@ -647,8 +860,14 @@ runs:
             if [[ -n "$PYRN_INPUT_TEST_TIMEOUT" ]]; then CMD+=(--test-timeout "$(strip_cr "$PYRN_INPUT_TEST_TIMEOUT")"); fi
             if [[ "$PYRN_INPUT_METRICS_KV" == "true" ]]; then CMD+=(--metrics-kv); fi
             if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$(strip_cr "$PYRN_INPUT_METRICS_PREFIX")"); fi
-            if [[ -n "$PYRN_INPUT_JSON_OUT" ]]; then CMD+=(--json-out "$(to_native_path "$PYRN_INPUT_JSON_OUT")"); fi
-            if [[ -n "$PYRN_INPUT_JUNITXML" ]]; then CMD+=(--junitxml "$(to_native_path "$PYRN_INPUT_JUNITXML")"); fi
+            if [[ -n "$PYRN_INPUT_JSON_OUT" ]]; then
+              STAGE_JSON="${INV_STAGE_DIR}/report.json"
+              CMD+=(--json-out "$(to_native_path "$STAGE_JSON")")
+            fi
+            if [[ -n "$PYRN_INPUT_JUNITXML" ]]; then
+              STAGE_JUNIT="${INV_STAGE_DIR}/junit.xml"
+              CMD+=(--junitxml "$(to_native_path "$STAGE_JUNIT")")
+            fi
             if [[ -n "$PYRN_INPUT_JUNIT_SUITE_NAME" ]]; then CMD+=(--junit-suite-name "$(strip_cr "$PYRN_INPUT_JUNIT_SUITE_NAME")"); fi
             if [[ -n "$PYRN_INPUT_TB" ]]; then CMD+=(--tb "$(strip_cr "$PYRN_INPUT_TB")"); fi
             case "$(strip_cr "${PYRN_INPUT_VERBOSE:-}")" in
@@ -657,8 +876,7 @@ runs:
               "2") CMD+=(-vv) ;;
               *)
                 printf '::error title=pyrn action::Invalid verbose input "%s" (expected 0, 1, 2, true, or false)\n' "$PYRN_INPUT_VERBOSE" >&2
-                printf 'exit-code=2\n' >> "$GITHUB_OUTPUT"
-                exit 2
+                fail_early 2
                 ;;
             esac
             if [[ "$PYRN_INPUT_QUIET" == "true" ]]; then CMD+=(-q); fi
@@ -684,13 +902,8 @@ runs:
             if [[ "$PYRN_INPUT_NO_SHARD_HEAVY" == "true" ]]; then CMD+=(--no-shard-heavy); fi
             if [[ "$PYRN_INPUT_NO_SQLITE_TEMPLATE" == "true" ]]; then CMD+=(--no-sqlite-template); fi
 
-            if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
-              RECEIPT_PATH="$PYRN_INPUT_RECEIPT_OUT"
-            else
-              RECEIPT_PATH="${RUNNER_TEMP}/pyrn-receipt-$$-${RANDOM}.json"
-              CLEAN_TEMP_RECEIPT=1
-            fi
-            CMD+=(--receipt-out "$(to_native_path "$RECEIPT_PATH")")
+            STAGE_RECEIPT="${INV_STAGE_DIR}/receipt.json"
+            CMD+=(--receipt-out "$(to_native_path "$STAGE_RECEIPT")")
 
             if [[ -n "$PYRN_INPUT_TARGETS" ]]; then
               if [[ -n "$PY_EXE" ]]; then
@@ -731,8 +944,7 @@ runs:
                 fh.write(tok.encode("utf-8") + b"\0")
         ' "$(to_native_path "$TARGETS_TOK_FILE")"; then
                   rm -f "$TARGETS_TOK_FILE"
-                  printf 'exit-code=2\n' >> "$GITHUB_OUTPUT"
-                  exit 2
+                  fail_early 2
                 fi
                 while IFS= read -r -d '' tok; do
                   CMD+=("$tok")
@@ -778,8 +990,7 @@ runs:
                 fh.write(tok.encode("utf-8") + b"\0")
         ' "$(to_native_path "$EXTRA_TOK_FILE")"; then
                   rm -f "$EXTRA_TOK_FILE"
-                  printf 'exit-code=2\n' >> "$GITHUB_OUTPUT"
-                  exit 2
+                  fail_early 2
                 fi
                 while IFS= read -r -d '' tok; do
                   extra_parts+=("$tok")
@@ -830,13 +1041,8 @@ runs:
             if [[ "$PYRN_INPUT_METRICS_KV" == "true" ]]; then CMD+=(--metrics-kv); fi
             if [[ -n "$PYRN_INPUT_METRICS_PREFIX" ]]; then CMD+=(--metrics-prefix "$(strip_cr "$PYRN_INPUT_METRICS_PREFIX")"); fi
 
-            if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
-              RECEIPT_PATH="$PYRN_INPUT_RECEIPT_OUT"
-            else
-              RECEIPT_PATH="${RUNNER_TEMP}/pyrn-plan-receipt-$$-${RANDOM}.json"
-              CLEAN_TEMP_RECEIPT=1
-            fi
-            CMD+=(--receipt-out "$(to_native_path "$RECEIPT_PATH")")
+            STAGE_RECEIPT="${INV_STAGE_DIR}/plan-receipt.json"
+            CMD+=(--receipt-out "$(to_native_path "$STAGE_RECEIPT")")
             ;;
 
           doctor)
@@ -851,10 +1057,11 @@ runs:
 
           *)
             printf '::error title=pyrn action::Unsupported command "%s" (expected run, plan, doctor, or config)\n' "$PYRN_INPUT_COMMAND" >&2
-            printf 'exit-code=2\n' >> "$GITHUB_OUTPUT"
-            exit 2
+            fail_early 2
             ;;
         esac
+
+        clear_stale_outputs
 
         set +e
         "${CMD[@]}"
@@ -863,32 +1070,35 @@ runs:
 
         printf 'exit-code=%s\n' "$STATUS" >> "$GITHUB_OUTPUT"
         COV_PATH_OUT=""
-        if [[ "$PYRN_INPUT_COMMAND" == "run" && -n "$PYRN_INPUT_COV_OUT" ]]; then
-          if [[ -f "$PYRN_INPUT_COV_OUT" ]]; then
-            COV_PATH_OUT="$PYRN_INPUT_COV_OUT"
-          elif [[ -f "${PYRN_INPUT_REPO%/}/${PYRN_INPUT_COV_OUT}" ]]; then
-            COV_PATH_OUT="${PYRN_INPUT_REPO%/}/${PYRN_INPUT_COV_OUT}"
+        if [[ -n "$STAGE_COV" && -f "$STAGE_COV" ]]; then
+          COV_FRESH=1
+          if [[ "$COV_APPEND_SEEDED" -eq 1 ]]; then
+            COV_POST_SIG="$(file_fingerprint "$STAGE_COV")"
+            if [[ "$COV_POST_SIG" == "$COV_PRE_SIG" ]]; then
+              COV_FRESH=0
+            fi
+          fi
+          if [[ "$COV_FRESH" -eq 1 ]]; then
+            publish_staged_file "$STAGE_COV" "$COV_DEST"
+            COV_PATH_OUT="$COV_DEST"
           fi
         fi
         printf 'coverage-path=%s\n' "$COV_PATH_OUT" >> "$GITHUB_OUTPUT"
-        if [[ -n "$PYRN_INPUT_JUNITXML" && -f "$PYRN_INPUT_JUNITXML" ]]; then
-          printf 'junitxml-path=%s\n' "$PYRN_INPUT_JUNITXML" >> "$GITHUB_OUTPUT"
-        else
-          printf 'junitxml-path=\n' >> "$GITHUB_OUTPUT"
-        fi
-        if [[ -n "$PYRN_INPUT_RECEIPT_OUT" && -f "$RECEIPT_PATH" ]]; then
-          printf 'receipt-path=%s\n' "$RECEIPT_PATH" >> "$GITHUB_OUTPUT"
-        else
-          printf 'receipt-path=\n' >> "$GITHUB_OUTPUT"
-        fi
-        if [[ -n "$PYRN_INPUT_TRACE_OUT" && -f "$PYRN_INPUT_TRACE_OUT" ]]; then
-          printf 'trace-path=%s\n' "$PYRN_INPUT_TRACE_OUT" >> "$GITHUB_OUTPUT"
-        else
-          printf 'trace-path=\n' >> "$GITHUB_OUTPUT"
+
+        if [[ -n "$STAGE_JSON" && -f "$STAGE_JSON" ]]; then
+          publish_staged_file "$STAGE_JSON" "$PYRN_INPUT_JSON_OUT"
         fi
 
+        JUNIT_PATH_OUT=""
+        if [[ -n "$STAGE_JUNIT" && -f "$STAGE_JUNIT" ]]; then
+          publish_staged_file "$STAGE_JUNIT" "$PYRN_INPUT_JUNITXML"
+          JUNIT_PATH_OUT="$PYRN_INPUT_JUNITXML"
+        fi
+        printf 'junitxml-path=%s\n' "$JUNIT_PATH_OUT" >> "$GITHUB_OUTPUT"
+
         VERDICT="" PASSED="" FAILED="" CACHED="" SKIPPED="" WALL_MS="" FP_PCT=""
-        if [[ -n "$RECEIPT_PATH" && -f "$RECEIPT_PATH" ]]; then
+        RECEIPT_PATH_OUT=""
+        if [[ -n "$STAGE_RECEIPT" && -f "$STAGE_RECEIPT" ]]; then
           if [[ -n "$PY_EXE" ]]; then
             while IFS='=' read -r k v; do
               v="${v%$'\r'}"
@@ -924,9 +1134,21 @@ runs:
                 print(f"{k}={clean}")
         except Exception:
             pass
-        ' "$(to_native_path "$RECEIPT_PATH")")
+        ' "$(to_native_path "$STAGE_RECEIPT")")
+          fi
+          if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
+            publish_staged_file "$STAGE_RECEIPT" "$PYRN_INPUT_RECEIPT_OUT"
+            RECEIPT_PATH_OUT="$PYRN_INPUT_RECEIPT_OUT"
           fi
         fi
+        printf 'receipt-path=%s\n' "$RECEIPT_PATH_OUT" >> "$GITHUB_OUTPUT"
+
+        TRACE_PATH_OUT=""
+        if [[ -n "$STAGE_TRACE" && -f "$STAGE_TRACE" ]]; then
+          publish_staged_file "$STAGE_TRACE" "$PYRN_INPUT_TRACE_OUT"
+          TRACE_PATH_OUT="$PYRN_INPUT_TRACE_OUT"
+        fi
+        printf 'trace-path=%s\n' "$TRACE_PATH_OUT" >> "$GITHUB_OUTPUT"
 
         printf 'verdict=%s\n' "$VERDICT" >> "$GITHUB_OUTPUT"
         printf 'passed=%s\n' "$PASSED" >> "$GITHUB_OUTPUT"
@@ -936,24 +1158,7 @@ runs:
         printf 'wall-ms=%s\n' "$WALL_MS" >> "$GITHUB_OUTPUT"
         printf 'fast-path-pct=%s\n' "$FP_PCT" >> "$GITHUB_OUTPUT"
 
-        if [[ "${PYRN_INPUT_STEP_SUMMARY:-true}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-          BADGE="PASS"
-          if [[ "$STATUS" -eq 1 ]]; then BADGE="FAIL"; elif [[ "$STATUS" -eq 5 ]]; then BADGE="NO TESTS"; elif [[ "$STATUS" -ne 0 ]]; then BADGE="ERROR"; fi
-          {
-            printf '### pyrn `%s` — **%s** (exit `%s`)\n\n' "$PYRN_INPUT_COMMAND" "$BADGE" "$STATUS"
-            if [[ -n "$VERDICT" ]]; then
-              WALL_S="$(awk -v ms="${WALL_MS:-0}" 'BEGIN { printf "%.2fs", ms / 1000.0 }')"
-              printf '| Verdict | Passed | Cached | Failed | Skipped | Wall | Fast-path |\n'
-              printf '| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n'
-              printf '| `%s` | %s | %s | %s | %s | %s | %s%% |\n\n' \
-                "$VERDICT" "${PASSED:-0}" "${CACHED:-0}" "${FAILED:-0}" "${SKIPPED:-0}" "$WALL_S" "${FP_PCT:-0.0}"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-        fi
-
-        if [[ "$CLEAN_TEMP_RECEIPT" -eq 1 && -f "$RECEIPT_PATH" ]]; then
-          rm -f "$RECEIPT_PATH"
-        fi
+        emit_step_summary "$STATUS" "$VERDICT" "$PASSED" "$CACHED" "$FAILED" "$SKIPPED" "$WALL_MS" "$FP_PCT"
 
         exit "$STATUS"
 
