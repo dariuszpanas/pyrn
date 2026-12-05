@@ -163,6 +163,12 @@ pub struct ParsedPyFile {
     /// (e.g. `"importlib.import_module(<dynamic>)"`, `"runpy.run_path"`, `"exec"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_import_reasons: Vec<String>,
+    /// Literal module names invoked via structured Python `-m <module>` subprocess calls
+    /// (without `cwd`/`env`/`shell`/`executable` overrides). In `DependencyGraph`, any module not
+    /// present in `module_to_path` (such as external runners like `-m pytest` or `-m coverage`)
+    /// fails closed onto `unresolved_dynamic_importer_analysis`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subprocess_python_modules: Vec<String>,
     pub module_taint_reasons: Vec<String>,
     /// True when this module's top-level collection surface (as a pytest test module) is provably
     /// static and side-effect-free (fail-closed for empty-collection caching).
@@ -532,6 +538,7 @@ pub fn parse_python_file(
         uses_dynamic_file_exec: false,
         uses_unresolvable_dynamic_import: false,
         dynamic_import_reasons: BTreeSet::new(),
+        subprocess_python_modules: BTreeSet::new(),
         loader_module_aliases: BTreeMap::new(),
         loader_fn_aliases: BTreeMap::new(),
     };
@@ -616,6 +623,7 @@ pub fn parse_python_file(
         uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
         uses_unresolvable_dynamic_import: ctx.uses_unresolvable_dynamic_import,
         dynamic_import_reasons: ctx.dynamic_import_reasons.into_iter().collect(),
+        subprocess_python_modules: ctx.subprocess_python_modules.into_iter().collect(),
         module_taint_reasons: mod_taints,
         has_pure_static_collection_surface: pure_surface.has_pure_static_collection_surface,
         has_pure_static_import_surface: pure_surface.has_pure_static_import_surface,
@@ -2078,6 +2086,7 @@ fn fallback_parsed(
         uses_dynamic_file_exec: true,
         uses_unresolvable_dynamic_import: true,
         dynamic_import_reasons: vec!["parse_fallback".to_string()],
+        subprocess_python_modules: Vec::new(),
         module_taint_reasons: vec!["parse_fallback".to_string()],
         has_pure_static_collection_surface: false,
         has_pure_static_import_surface: false,
@@ -2124,6 +2133,7 @@ struct ExtractCtx<'a> {
     uses_dynamic_file_exec: bool,
     uses_unresolvable_dynamic_import: bool,
     dynamic_import_reasons: BTreeSet<String>,
+    subprocess_python_modules: BTreeSet<String>,
     /// Local alias -> canonical dynamic loader module (e.g. `"il" -> "importlib"`).
     loader_module_aliases: BTreeMap<String, String>,
     /// Local alias -> canonical dynamic loader callable (e.g. `"load" -> "importlib.import_module"`).
@@ -3333,6 +3343,7 @@ impl ExtractCtx<'_> {
                         call,
                         false,
                         &mut self.explicit_module_refs,
+                        &mut self.subprocess_python_modules,
                         &mut self.asset_path_refs,
                         &mut self.uses_unresolvable_dynamic_import,
                         &mut self.dynamic_import_reasons,
@@ -3371,6 +3382,7 @@ impl ExtractCtx<'_> {
                         call,
                         direct_argv,
                         &mut self.explicit_module_refs,
+                        &mut self.subprocess_python_modules,
                         &mut self.asset_path_refs,
                         &mut self.uses_unresolvable_dynamic_import,
                         &mut self.dynamic_import_reasons,
@@ -4741,11 +4753,13 @@ fn is_valid_dotted_python_module(s: &str) -> bool {
 /// tools and statically resolvable Python invocations (`[sys.executable, "-m", "cli"]` or
 /// `[sys.executable, "scripts/cli.py"]`), while failing closed for unresolved targets,
 /// console-script entry points, `shell=True`, `-c` snippets, and dynamic commands.
+#[allow(clippy::too_many_arguments)]
 fn classify_subprocess_python_exec(
     callee: &str,
     call: &ast::ExprCall,
     direct_argv: bool,
     explicit_module_refs: &mut BTreeSet<(String, Option<String>)>,
+    subprocess_python_modules: &mut BTreeSet<String>,
     asset_path_refs: &mut BTreeSet<String>,
     uses_unresolvable_dynamic_import: &mut bool,
     dynamic_import_reasons: &mut BTreeSet<String>,
@@ -4855,6 +4869,7 @@ fn classify_subprocess_python_exec(
                     let trimmed = mod_name.trim();
                     explicit_module_refs.insert((trimmed.to_owned(), None));
                     explicit_module_refs.insert((format!("{trimmed}.__main__"), None));
+                    subprocess_python_modules.insert(trimmed.to_owned());
                     return;
                 }
                 *uses_unresolvable_dynamic_import = true;
@@ -4882,7 +4897,12 @@ fn classify_subprocess_python_exec(
                 continue;
             }
             if !tok.starts_with('-') && tok.ends_with(".py") && is_valid_io_asset_path(tok) {
+                // Record the direct script asset edge AND retain conservative dynamic-import
+                // fallback because `python scripts/runner.py` prepends the script's directory to
+                // `sys.path[0]`, which can shadow root modules when importing sibling helpers.
                 record_io_asset_path(tok, asset_path_refs);
+                *uses_unresolvable_dynamic_import = true;
+                dynamic_import_reasons.insert(format!("{callee}({tok})"));
                 return;
             }
             *uses_unresolvable_dynamic_import = true;

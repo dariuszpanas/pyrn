@@ -4474,7 +4474,8 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
     // 7. Subprocess Python execution: `[sys.executable, "-m", "cli"]` resolves to an exact static
     //    module edge (no repo-wide fan-out on unrelated modules, while editing `cli.py` selects
     //    BOTH static importers and the subprocess test), `[sys.executable, "scripts/runner.py"]`
-    //    resolves to a transitive script edge, and unresolved Python/dynamic subprocess calls still
+    //    fails closed so script-directory shadowing (`scripts/helper.py` vs root `helper.py`) is
+    //    never silently skipped, and non-repo runners (`-m pytest`) / dynamic `-m` targets also
     //    fail closed with explicit `dynamic_import_sources`.
     let mut sub_base = InMemoryTree::default();
     sub_base.insert(
@@ -4482,11 +4483,6 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
         b"[project]\nname = \"sub-demo\"\n".to_vec(),
     );
     sub_base.insert("cli.py", b"def main():\n    return 'v1'\n".to_vec());
-    sub_base.insert("other.py", b"def helper():\n    return 1\n".to_vec());
-    sub_base.insert(
-        "scripts/runner.py",
-        b"from other import helper\nprint(helper())\n".to_vec(),
-    );
     sub_base.insert(
         "tests/test_cli_static.py",
         b"import cli\ndef test_static():\n    assert cli.main() == 'v1'\n".to_vec(),
@@ -4496,17 +4492,13 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
         b"import subprocess, sys\ndef test_subproc():\n    subprocess.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
     );
     sub_base.insert(
-        "tests/test_script_subproc.py",
-        b"import subprocess, sys\ndef test_script():\n    subprocess.run([sys.executable, 'scripts/runner.py'], check=True)\n".to_vec(),
-    );
-    sub_base.insert(
         "tests/test_git_subproc.py",
         b"import subprocess\ndef test_git():\n    subprocess.run(['git', 'status'], check=True)\n"
             .to_vec(),
     );
 
     // Editing `cli.py` MUST select BOTH `test_cli_static.py` AND `test_cli_subproc.py`, without
-    // pulling in `test_git_subproc.py` or `test_script_subproc.py`.
+    // pulling in `test_git_subproc.py`.
     let mut sub_edit_cli = sub_base.clone();
     sub_edit_cli.insert("cli.py", b"def main():\n    return 'v2'\n".to_vec());
     let sub_cli_plan = plan_python_tests(
@@ -4525,28 +4517,54 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
     );
     assert!(sub_cli_plan.impact.dynamic_import_sources.is_empty());
 
-    // Editing `other.py` (imported by `scripts/runner.py`) MUST transitively select `test_script_subproc.py`
-    // without pulling in `test_cli_subproc.py` or `test_git_subproc.py`.
-    let mut sub_edit_other = sub_base.clone();
-    sub_edit_other.insert("other.py", b"def helper():\n    return 2\n".to_vec());
-    let sub_other_plan = plan_python_tests(
-        Some(&sub_base),
-        &sub_edit_other,
+    // Script-directory shadowing: when both root `helper.py` and `scripts/helper.py` exist,
+    // `python scripts/runner.py` loads `scripts/helper.py` first (`sys.path[0] = scripts/`).
+    // Editing `scripts/helper.py` MUST select BOTH the static importer and the subprocess test!
+    let mut script_base = sub_base.clone();
+    script_base.insert("helper.py", b"VAL = 'root'\n".to_vec());
+    script_base.insert("scripts/__init__.py", b"".to_vec());
+    script_base.insert("scripts/helper.py", b"VAL = 'shadow1'\n".to_vec());
+    script_base.insert(
+        "scripts/runner.py",
+        b"import helper\nprint(helper.VAL)\n".to_vec(),
+    );
+    script_base.insert(
+        "tests/test_scripts_helper_static.py",
+        b"from scripts import helper\ndef test_h():\n    assert helper.VAL\n".to_vec(),
+    );
+    script_base.insert(
+        "tests/test_script_subproc.py",
+        b"import subprocess, sys\ndef test_script():\n    subprocess.run([sys.executable, 'scripts/runner.py'], check=True)\n".to_vec(),
+    );
+    let mut script_edit_shadow = script_base.clone();
+    script_edit_shadow.insert("scripts/helper.py", b"VAL = 'shadow2'\n".to_vec());
+    let script_shadow_plan = plan_python_tests(
+        Some(&script_base),
+        &script_edit_shadow,
         None,
         &PlanOptions::default(),
     );
-    assert_eq!(
-        sub_other_plan.selected_files,
-        vec!["tests/test_script_subproc.py".to_owned()],
-        "subprocess [sys.executable, 'scripts/runner.py'] must track transitive imports of runner.py"
+    assert!(
+        script_shadow_plan
+            .selected_files
+            .contains(&"tests/test_scripts_helper_static.py".to_owned())
+            && script_shadow_plan
+                .selected_files
+                .contains(&"tests/test_script_subproc.py".to_owned()),
+        "editing shadowed scripts/helper.py must still select subprocess script test: {:?}",
+        script_shadow_plan.selected_files
     );
 
-    // Unresolved dynamic subprocess (`subprocess.run([sys.executable, '-m', target])`) MUST still
-    // fail closed onto `dynamic_import_suspect` and report the offending test module!
+    // Non-repo runner module (`-m pytest`) and unresolved dynamic `-m` MUST fail closed onto
+    // `dynamic_import_suspect` and report the offending test module in `dynamic_import_sources`!
     let mut sub_dyn_base = sub_base.clone();
     sub_dyn_base.insert(
         "tests/test_dyn_subproc.py",
         b"import subprocess, sys\ndef test_dyn(mod):\n    subprocess.run([sys.executable, '-m', mod], check=True)\n".to_vec(),
+    );
+    sub_dyn_base.insert(
+        "tests/test_pytest_mod_subproc.py",
+        b"import subprocess, sys\ndef test_pm():\n    subprocess.run([sys.executable, '-m', 'pytest', 'tests/test_cli_static.py'], check=True)\n".to_vec(),
     );
     let mut sub_dyn_edit = sub_dyn_base.clone();
     sub_dyn_edit.insert("cli.py", b"def main():\n    return 'v3'\n".to_vec());
@@ -4559,9 +4577,22 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
     assert!(
         sub_dyn_plan
             .selected_files
-            .contains(&"tests/test_dyn_subproc.py".to_owned()),
-        "unresolved dynamic python -m subprocess must still fail closed: {:?}",
+            .contains(&"tests/test_dyn_subproc.py".to_owned())
+            && sub_dyn_plan
+                .selected_files
+                .contains(&"tests/test_pytest_mod_subproc.py".to_owned()),
+        "dynamic -m and external runner -m pytest subprocesses must fail closed: {:?}",
         sub_dyn_plan.selected_files
+    );
+    assert!(
+        sub_dyn_plan
+            .impact
+            .dynamic_import_sources
+            .iter()
+            .any(|s| s.module == "tests/test_pytest_mod_subproc.py"
+                && s.reasons.iter().any(|r| r == "subprocess(-m pytest)")),
+        "external runner -m pytest must surface subprocess(-m pytest): {:?}",
+        sub_dyn_plan.impact.dynamic_import_sources
     );
     assert!(
         sub_dyn_plan

@@ -2950,7 +2950,19 @@ impl DependencyGraph {
         let mut sources: Vec<DynamicImportSource> = Vec::new();
 
         for (importer, parsed) in &self.py_files {
-            if !(parsed.uses_unresolvable_dynamic_import || parsed.parse_fallback) {
+            let unresolved_subproc_mods: Vec<String> = parsed
+                .subprocess_python_modules
+                .iter()
+                .filter(|m| {
+                    !self.module_to_path.contains_key(*m)
+                        && !self.module_to_path.contains_key(&format!("{m}.__main__"))
+                })
+                .cloned()
+                .collect();
+            if !(parsed.uses_unresolvable_dynamic_import
+                || parsed.parse_fallback
+                || !unresolved_subproc_mods.is_empty())
+            {
                 continue;
             }
             let mod_name = self.path_to_module.get(importer).map(String::as_str);
@@ -2990,6 +3002,12 @@ impl DependencyGraph {
                     .insert(importer.clone());
             }
             let mut reasons = parsed.dynamic_import_reasons.clone();
+            for m in unresolved_subproc_mods {
+                let tag = format!("subprocess(-m {m})");
+                if !reasons.contains(&tag) {
+                    reasons.push(tag);
+                }
+            }
             if reasons.is_empty() {
                 if parsed.parse_fallback {
                     reasons.push("parse_fallback".to_string());
