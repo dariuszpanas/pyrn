@@ -479,3 +479,36 @@ fn nonexecuted_namespace_access_does_not_taint_unrelated_tests() {
         assert!(!after.cache_keys[0].safety.is_tainted());
     }
 }
+
+#[test]
+fn tia_exclude_suppresses_unresolved_namespace_selection_when_all_changes_excluded() {
+    let base = tree(&[
+        (".pyrn.toml", "tia_exclude = [\"docs/**\"]\n"),
+        (
+            "mod.py",
+            "def value():\n    namespace = globals()\n    return namespace['helper']()\n",
+        ),
+        ("docs/guide.md", "v1\n"),
+        ("other.py", "def helper():\n    return 1\n"),
+    ]);
+    let mut candidate = base.clone();
+    candidate.insert("docs/guide.md", b"v2\n".to_vec());
+    let after = plan(&base, &candidate, ConfidenceTier::StrictImpacted, None);
+    assert!(
+        after.selected_files.is_empty(),
+        "excluded-only edit should not select unresolved-namespace tests: {:?}",
+        after.impact
+    );
+    assert_eq!(after.impact.excluded_changed_files, vec!["docs/guide.md"]);
+    assert!(
+        after.cache_keys[0].safety.is_tainted(),
+        "unresolved-namespace consumer must remain tainted against passing cache reuse"
+    );
+
+    candidate.insert(
+        "other.py",
+        b"# comment change\ndef helper():\n    return 1\n".to_vec(),
+    );
+    let mixed = plan(&base, &candidate, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(mixed.selected_files, [TEST]);
+}

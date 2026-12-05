@@ -2071,8 +2071,8 @@ impl DependencyGraph {
 
         // An escaped/computed namespace can dispatch outside the modeled import set.
         // Historical traces cannot prove future dispatch, so retain these consumers for
-        // any repository change and never reuse or seed passing results for them.
-        if !normalized_changed.is_empty() {
+        // any non-excluded repository change and never reuse or seed passing results for them.
+        if !semantic_specs.is_empty() || !comment_or_format_only.is_empty() {
             for (tf, files) in &self.unresolved_namespace_test_files {
                 impacted_map.entry(tf.clone()).or_default().extend(
                     files
