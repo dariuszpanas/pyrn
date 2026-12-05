@@ -4588,4 +4588,58 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
             "unmapped Python module {code_path} must fail closed, not be treated as safe metadata"
         );
     }
+
+    // 9. Python subprocess with `cwd=` override (`subprocess.run([sys.executable, '-m', 'cli'], cwd='tools')`)
+    //    MUST fail closed so editing `tools/cli.py` still selects the subprocess test even when
+    //    another test statically imports `tools.cli`.
+    let mut cwd_base = InMemoryTree::default();
+    cwd_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"cwd-demo\"\n".to_vec(),
+    );
+    cwd_base.insert("tools/__init__.py", b"".to_vec());
+    cwd_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
+    cwd_base.insert(
+        "tests/test_tools_static.py",
+        b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
+    );
+    cwd_base.insert(
+        "tests/test_tools_cwd_subproc.py",
+        b"import subprocess, sys\ndef test_cwd():\n    subprocess.run([sys.executable, '-m', 'cli'], cwd='tools', check=True)\n".to_vec(),
+    );
+    let mut cwd_edit = cwd_base.clone();
+    cwd_edit.insert("tools/cli.py", b"def run():\n    return 2\n".to_vec());
+    let cwd_plan = plan_python_tests(Some(&cwd_base), &cwd_edit, None, &PlanOptions::default());
+    assert!(
+        cwd_plan
+            .selected_files
+            .contains(&"tests/test_tools_cwd_subproc.py".to_owned()),
+        "subprocess Python -m with cwd='tools' must fail closed and select test when tools/cli.py changes: {:?}",
+        cwd_plan.selected_files
+    );
+
+    // 10. `tia_exclude` MUST also suppress `raw_source_dependency` propagation when a test calls
+    //     `open('data.json')` on an excluded file!
+    let mut raw_base = InMemoryTree::default();
+    raw_base.insert(
+        ".pyrn.toml",
+        b"[tia]\ntia_exclude = [\"data.json\"]\n".to_vec(),
+    );
+    raw_base.insert("data.json", b"{\"v\": 1}\n".to_vec());
+    raw_base.insert(
+        "tests/test_reads_data.py",
+        b"def test_data():\n    assert open('data.json').read()\n".to_vec(),
+    );
+    let mut raw_edit = raw_base.clone();
+    raw_edit.insert("data.json", b"{\"v\": 2}\n".to_vec());
+    let raw_plan = plan_python_tests(Some(&raw_base), &raw_edit, None, &PlanOptions::default());
+    assert_eq!(
+        raw_plan.impact.excluded_changed_files,
+        vec!["data.json".to_owned()]
+    );
+    assert!(
+        raw_plan.selected_files.is_empty(),
+        "tia_exclude must also suppress raw_source_dependency propagation, got {:?}",
+        raw_plan.selected_files
+    );
 }

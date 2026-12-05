@@ -4751,6 +4751,9 @@ fn classify_subprocess_python_exec(
     dynamic_import_reasons: &mut BTreeSet<String>,
 ) {
     // Reject `shell=True` (or dynamic `shell=`), `executable=...` (unless `None`), or `**kwargs`.
+    // Also track `cwd=` / `env=` overrides (unless `None`) so Python invocations with altered
+    // working directory or `PYTHONPATH` fail closed instead of resolving against repo root.
+    let mut has_cwd_or_env = false;
     for kw in &call.keywords {
         let Some(arg_name) = kw.arg.as_ref().map(|id| id.as_str()) else {
             *uses_unresolvable_dynamic_import = true;
@@ -4776,6 +4779,14 @@ fn classify_subprocess_python_exec(
                 *uses_unresolvable_dynamic_import = true;
                 dynamic_import_reasons.insert(format!("{callee}(executable=<dynamic>)"));
                 return;
+            }
+        } else if arg_name == "cwd" || arg_name == "env" {
+            let is_none = matches!(
+                &kw.value,
+                Expr::Constant(c) if matches!(c.value, Constant::None)
+            );
+            if !is_none {
+                has_cwd_or_env = true;
             }
         }
     }
@@ -4816,8 +4827,14 @@ fn classify_subprocess_python_exec(
     }
 
     // 2. Python interpreter invocation: resolve literal `-m <module>` or literal `<script.py>`
-    //    into exact static edges, and fail closed for `-c`, dynamic flags, or non-literal targets.
+    //    into exact static edges when `cwd`/`env` are unchanged, and fail closed for `cwd`/`env`
+    //    overrides, `-c`, dynamic flags, or non-literal targets.
     if is_python_interpreter_expr(first) {
+        if has_cwd_or_env {
+            *uses_unresolvable_dynamic_import = true;
+            dynamic_import_reasons.insert(format!("{callee}(<python:cwd/env>)"));
+            return;
+        }
         let mut idx = 1usize;
         while idx < argv.len() {
             let Expr::Constant(c) = argv[idx] else {

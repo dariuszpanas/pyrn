@@ -2649,8 +2649,14 @@ impl DependencyGraph {
         if requested_tier == ConfidenceTier::StrictImpacted
             && effective_tier != ConfidenceTier::FullVerified
         {
+            let excluded_set: BTreeSet<&str> =
+                excluded_changed_files.iter().map(String::as_str).collect();
+            let raw_changed: Vec<&String> = normalized_changed
+                .iter()
+                .filter(|p| !excluded_set.contains(p.as_str()))
+                .collect();
             let mut raw_candidates = BTreeSet::new();
-            let mut visited: BTreeSet<String> = normalized_changed.iter().cloned().collect();
+            let mut visited: BTreeSet<String> = raw_changed.iter().map(|s| (*s).clone()).collect();
             let mut queue: VecDeque<String> = visited.iter().cloned().collect();
             while let Some(curr) = queue.pop_front() {
                 if self.tests_by_file.contains_key(&curr) && !impacted_map.contains_key(&curr) {
@@ -2668,8 +2674,8 @@ impl DependencyGraph {
                 let use_symbols =
                     use_symbol_tia && self.py_files.get(&tf).is_some_and(|p| !p.parse_fallback);
                 let closure = self.dependency_closure(&tf, use_symbols);
-                for changed in &normalized_changed {
-                    if closure.raw_sources.contains(changed) {
+                for changed in &raw_changed {
+                    if closure.raw_sources.contains(*changed) {
                         impacted_map
                             .entry(tf.clone())
                             .or_default()
