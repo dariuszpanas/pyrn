@@ -7,6 +7,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Changed
+
+- Pin all repository YAGA actions to the verified v0.7.1 release commit, replacing the
+  v0.7.0 pins and unreleased receipt compatibility fix.
+
 ### Fixed
 
 - Update the repository's YAGA review actions to recognize authenticated clean Codex security
