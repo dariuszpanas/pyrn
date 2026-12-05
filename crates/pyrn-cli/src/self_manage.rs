@@ -880,17 +880,35 @@ fn parse_uv_tool_receipt(env_root: &Path, is_windows: bool) -> Option<UvReceiptM
     Some(UvReceiptMatch::OtherTool(other_name))
 }
 
+fn ps_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "''"))
+}
+
 fn uv_tool_update_hint(info: Option<&UvToolInstall>, is_windows: bool) -> String {
     match info {
+        Some(tool) if is_windows => {
+            let mut parts = vec![format!(
+                "$env:UV_TOOL_DIR={}",
+                ps_single_quote(&clean_display_path(&tool.tool_dir, true))
+            )];
+            if let Some(bin_dir) = &tool.tool_bin_dir {
+                parts.push(format!(
+                    "$env:UV_TOOL_BIN_DIR={}",
+                    ps_single_quote(&clean_display_path(bin_dir, true))
+                ));
+            }
+            parts.push("uv tool upgrade pyrn".to_owned());
+            parts.join("; ")
+        }
         Some(tool) => {
             let mut env_pairs = vec![(
                 "UV_TOOL_DIR".to_owned(),
-                OsString::from(clean_display_path(&tool.tool_dir, is_windows)),
+                OsString::from(clean_display_path(&tool.tool_dir, false)),
             )];
             if let Some(bin_dir) = &tool.tool_bin_dir {
                 env_pairs.push((
                     "UV_TOOL_BIN_DIR".to_owned(),
-                    OsString::from(clean_display_path(bin_dir, is_windows)),
+                    OsString::from(clean_display_path(bin_dir, false)),
                 ));
             }
             format!("{}uv tool upgrade pyrn", format_env_prefix(&env_pairs))
@@ -1078,20 +1096,47 @@ fn uv_project_update_command(
     clean_version: Option<&str>,
     is_windows: bool,
 ) -> String {
-    match (target, clean_version) {
-        (UvProjectTarget::Default, None) => "uv lock --upgrade-package pyrn && uv sync".to_owned(),
-        (UvProjectTarget::Default, Some(ver)) => format!("uv add pyrn=={ver}"),
-        (UvProjectTarget::Active, None) => {
-            "uv lock --upgrade-package pyrn && uv sync --active".to_owned()
+    if is_windows {
+        match (target, clean_version) {
+            (UvProjectTarget::Default, None) => {
+                "uv lock --upgrade-package pyrn; if ($?) { uv sync }".to_owned()
+            }
+            (UvProjectTarget::Default, Some(ver)) => format!("uv add pyrn=={ver}"),
+            (UvProjectTarget::Active, None) => {
+                "uv lock --upgrade-package pyrn; if ($?) { uv sync --active }".to_owned()
+            }
+            (UvProjectTarget::Active, Some(ver)) => format!("uv add --active pyrn=={ver}"),
+            (UvProjectTarget::External(env_root), None) => {
+                let env_ps = ps_single_quote(&clean_display_path(env_root, true));
+                format!(
+                    "$env:UV_PROJECT_ENVIRONMENT={env_ps}; uv lock --upgrade-package pyrn; if ($?) {{ uv sync }}"
+                )
+            }
+            (UvProjectTarget::External(env_root), Some(ver)) => {
+                let env_ps = ps_single_quote(&clean_display_path(env_root, true));
+                format!("$env:UV_PROJECT_ENVIRONMENT={env_ps}; uv add pyrn=={ver}")
+            }
         }
-        (UvProjectTarget::Active, Some(ver)) => format!("uv add --active pyrn=={ver}"),
-        (UvProjectTarget::External(env_root), None) => {
-            let env_disp = format_display_arg(&clean_display_path(env_root, is_windows));
-            format!("uv lock --upgrade-package pyrn && UV_PROJECT_ENVIRONMENT={env_disp} uv sync")
-        }
-        (UvProjectTarget::External(env_root), Some(ver)) => {
-            let env_disp = format_display_arg(&clean_display_path(env_root, is_windows));
-            format!("UV_PROJECT_ENVIRONMENT={env_disp} uv add pyrn=={ver}")
+    } else {
+        match (target, clean_version) {
+            (UvProjectTarget::Default, None) => {
+                "uv lock --upgrade-package pyrn && uv sync".to_owned()
+            }
+            (UvProjectTarget::Default, Some(ver)) => format!("uv add pyrn=={ver}"),
+            (UvProjectTarget::Active, None) => {
+                "uv lock --upgrade-package pyrn && uv sync --active".to_owned()
+            }
+            (UvProjectTarget::Active, Some(ver)) => format!("uv add --active pyrn=={ver}"),
+            (UvProjectTarget::External(env_root), None) => {
+                let env_disp = format_display_arg(&clean_display_path(env_root, false));
+                format!(
+                    "uv lock --upgrade-package pyrn && UV_PROJECT_ENVIRONMENT={env_disp} uv sync"
+                )
+            }
+            (UvProjectTarget::External(env_root), Some(ver)) => {
+                let env_disp = format_display_arg(&clean_display_path(env_root, false));
+                format!("UV_PROJECT_ENVIRONMENT={env_disp} uv add pyrn=={ver}")
+            }
         }
     }
 }
@@ -2391,20 +2436,52 @@ mod tests {
             detect_install_with_context(&exe, None, &RuntimeContext::default(), cfg!(windows));
         assert_eq!(det_direct.owner(), "uv-project");
         let ext_disp = clean_display_path(&ext_venv, cfg!(windows));
+        let expected_assign = if cfg!(windows) {
+            format!("$env:UV_PROJECT_ENVIRONMENT={}", ps_single_quote(&ext_disp))
+        } else {
+            format!("UV_PROJECT_ENVIRONMENT={}", format_display_arg(&ext_disp))
+        };
         assert!(
-            det_direct.update_hint.contains(&format!(
-                "UV_PROJECT_ENVIRONMENT={}",
-                format_display_arg(&ext_disp)
-            )) && !det_direct.update_hint.contains("--active"),
+            det_direct.update_hint.contains(&expected_assign)
+                && !det_direct.update_hint.contains("--active"),
             "unactivated direct_url.json external venv must target UV_PROJECT_ENVIRONMENT instead of --active: {}",
             det_direct.update_hint
         );
         let direct_err = build_update_plan_for_install(&det_direct, None, cfg!(windows))
             .expect_err("external direct_url uv-project must decline automatic update");
         assert!(
-            direct_err.to_string().contains("UV_PROJECT_ENVIRONMENT=")
+            direct_err.to_string().contains(&expected_assign)
                 && !direct_err.to_string().contains("--active"),
             "refusal message must target UV_PROJECT_ENVIRONMENT: {direct_err}"
+        );
+
+        // Verify both Windows PowerShell and POSIX sh hint rendering explicitly.
+        let win_ext_cmd = uv_project_update_command(
+            &UvProjectTarget::External(PathBuf::from(r"C:\envs\my venv")),
+            None,
+            true,
+        );
+        assert_eq!(
+            win_ext_cmd,
+            r"$env:UV_PROJECT_ENVIRONMENT='C:\envs\my venv'; uv lock --upgrade-package pyrn; if ($?) { uv sync }"
+        );
+        let win_ext_ver = uv_project_update_command(
+            &UvProjectTarget::External(PathBuf::from(r"C:\envs\o'neil")),
+            Some("0.5.0"),
+            true,
+        );
+        assert_eq!(
+            win_ext_ver,
+            r"$env:UV_PROJECT_ENVIRONMENT='C:\envs\o''neil'; uv add pyrn==0.5.0"
+        );
+        let unix_ext_cmd = uv_project_update_command(
+            &UvProjectTarget::External(PathBuf::from("/opt/ext-venv")),
+            None,
+            false,
+        );
+        assert_eq!(
+            unix_ext_cmd,
+            "uv lock --upgrade-package pyrn && UV_PROJECT_ENVIRONMENT=/opt/ext-venv uv sync"
         );
     }
 

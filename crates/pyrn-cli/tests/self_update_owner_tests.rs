@@ -618,11 +618,18 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
         .expect("uv-project self status");
     let uv_proj_status = parse_status_json(&uv_proj_status_out, "uv-project self status");
     assert_eq!(uv_proj_status["install_owner"], "uv-project");
+    let expected_sync_hint = if cfg!(windows) {
+        "uv lock --upgrade-package pyrn; if ($?) { uv sync }"
+    } else {
+        "uv lock --upgrade-package pyrn && uv sync"
+    };
     assert!(
         uv_proj_status["update_hint"]
             .as_str()
             .unwrap()
-            .contains("uv lock --upgrade-package pyrn && uv sync")
+            .contains(expected_sync_hint),
+        "unexpected uv-project hint: {}",
+        uv_proj_status["update_hint"]
     );
 
     let uv_proj_dry_out = Command::new(&uv_proj_pyrn)
