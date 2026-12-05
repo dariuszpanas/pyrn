@@ -2505,3 +2505,117 @@ fn inline_and_indented_pytest_configure_bodies_preserve_sharding_when_benign_and
         "decorated pytest_configure must fail closed and pin sharding"
     );
 }
+
+#[test]
+fn async_conftest_fixture_loop_scopes_pin_synchronous_callers_while_pure_sync_shards() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("tests/default_loop_scope")).unwrap();
+    fs::create_dir_all(root.join("tests/explicit_loop_scope")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\nasyncio_default_fixture_loop_scope = \"module\"\n",
+    )
+    .unwrap();
+
+    let sync_with_async_fx: String = (0..32)
+        .map(|i| {
+            format!("def test_case_{i:02}(shared_async):\n    assert shared_async == {i} or True\n")
+        })
+        .collect();
+    let sync_with_wrapper_fx: String = (0..32)
+        .map(|i| {
+            format!("def test_wrap_{i:02}(sync_wrapper):\n    assert sync_wrapper == {i} or True\n")
+        })
+        .collect();
+    let sync_pure: String = (0..32)
+        .map(|i| format!("def test_plain_{i:02}():\n    assert {i} >= 0\n"))
+        .collect();
+
+    // 1. Function-scoped async fixture in conftest.py under `asyncio_default_fixture_loop_scope = "module"`
+    //    (plus a synchronous wrapper fixture requesting it) MUST pin synchronous callers.
+    fs::write(
+        root.join("tests/default_loop_scope/conftest.py"),
+        concat!(
+            "import pytest_asyncio\n\n",
+            "@pytest_asyncio.fixture\n",
+            "async def shared_async():\n",
+            "    return 1\n\n",
+            "import pytest\n\n",
+            "@pytest.fixture\n",
+            "def sync_wrapper(shared_async):\n",
+            "    return shared_async\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/default_loop_scope/test_sync_caller.py"),
+        &sync_with_async_fx,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/default_loop_scope/test_sync_transitive.py"),
+        &sync_with_wrapper_fx,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/default_loop_scope/test_pure_sync.py"),
+        &sync_pure,
+    )
+    .unwrap();
+
+    // 2. Explicit `loop_scope="module"` on a fixture decorator MUST pin synchronous callers even
+    //    without `asyncio_default_fixture_loop_scope`.
+    let dir2 = tempfile::tempdir().expect("tempdir2");
+    let root2 = dir2.path();
+    fs::create_dir_all(root2.join("tests")).unwrap();
+    fs::write(
+        root2.join("tests/conftest.py"),
+        "import pytest_asyncio\n@pytest_asyncio.fixture(loop_scope='module')\nasync def shared_async():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root2.join("tests/test_explicit_loop_scope.py"),
+        &sync_with_async_fx,
+    )
+    .unwrap();
+    fs::write(root2.join("tests/test_plain.py"), &sync_pure).unwrap();
+
+    let cfg = PyrnConfig::default();
+    let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).expect("discover");
+    let find = |rel: &str| {
+        files
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    };
+    assert!(
+        find("tests/default_loop_scope/test_sync_caller.py").has_module_fixture,
+        "synchronous caller requesting conftest async fixture under module loop_scope must pin"
+    );
+    assert!(
+        find("tests/default_loop_scope/test_sync_transitive.py").has_module_fixture,
+        "synchronous caller requesting sync fixture wrapping async fixture must pin transitively"
+    );
+    assert!(
+        !find("tests/default_loop_scope/test_pure_sync.py").has_module_fixture,
+        "pure synchronous test not requesting async fixtures must remain shardable"
+    );
+
+    let files2 = discover_test_files(root2, &["tests".to_owned()], None, &cfg).expect("discover2");
+    let find2 = |rel: &str| {
+        files2
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    };
+    assert!(
+        find2("tests/test_explicit_loop_scope.py").has_module_fixture,
+        "explicit loop_scope='module' on conftest fixture must pin synchronous caller"
+    );
+    assert!(
+        !find2("tests/test_plain.py").has_module_fixture,
+        "plain test without loop_scope fixture must stay shardable"
+    );
+}

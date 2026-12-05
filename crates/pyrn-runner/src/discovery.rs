@@ -4694,6 +4694,7 @@ struct ConftestFixtureDef {
     is_module_scope: bool,
     is_package_scope: bool,
     is_class_scope: bool,
+    is_async: bool,
     autouse: bool,
     params: Vec<String>,
 }
@@ -4738,6 +4739,8 @@ fn is_known_static_fixture_scope(scope: &str) -> bool {
 struct ParsedFixtureDecoratorArgs {
     scope: Option<String>,
     scope_is_dynamic: bool,
+    loop_scope: Option<String>,
+    loop_scope_is_dynamic: bool,
     autouse: bool,
     name_override: Option<String>,
     name_is_dynamic: bool,
@@ -4776,6 +4779,13 @@ fn merge_fixture_decorator_args(
     } else {
         (base.scope.clone(), base.scope_is_dynamic)
     };
+    let (loop_scope, loop_scope_is_dynamic) = if call.loop_scope_is_dynamic {
+        (None, true)
+    } else if call.loop_scope.is_some() {
+        (call.loop_scope.clone(), false)
+    } else {
+        (base.loop_scope.clone(), base.loop_scope_is_dynamic)
+    };
     let (name_override, name_is_dynamic) = if call.name_is_dynamic {
         (None, true)
     } else if call.name_override.is_some() {
@@ -4786,6 +4796,8 @@ fn merge_fixture_decorator_args(
     ParsedFixtureDecoratorArgs {
         scope,
         scope_is_dynamic,
+        loop_scope,
+        loop_scope_is_dynamic,
         autouse: base.autouse || call.autouse,
         name_override,
         name_is_dynamic,
@@ -4973,7 +4985,7 @@ fn parse_arbitrary_decorator_scope_kwarg(args_str: &str) -> Option<ParsedFixture
     for raw_arg in split_top_level_args(args_str) {
         let arg = raw_arg.trim();
         if let Some((k, _)) = arg.split_once('=')
-            && k.trim() == "scope"
+            && matches!(k.trim(), "scope" | "loop_scope")
         {
             saw_scope_kw = true;
             break;
@@ -4982,8 +4994,8 @@ fn parse_arbitrary_decorator_scope_kwarg(args_str: &str) -> Option<ParsedFixture
     if !saw_scope_kw {
         return None;
     }
-    // Parse keyword args (`scope`, `autouse`, `name`) without treating unrelated positional args
-    // on a custom wrapper decorator as positional `scope`.
+    // Parse keyword args (`scope`, `loop_scope`, `autouse`, `name`) without treating unrelated
+    // positional args on a custom wrapper decorator as positional `scope`.
     let mut parsed = ParsedFixtureDecoratorArgs::default();
     for raw_arg in split_top_level_args(args_str) {
         let arg = raw_arg.trim();
@@ -5001,6 +5013,17 @@ fn parse_arbitrary_decorator_scope_kwarg(args_str: &str) -> Option<ParsedFixture
                         parsed.scope = Some(s);
                     } else {
                         parsed.scope_is_dynamic = true;
+                    }
+                }
+                "loop_scope" => {
+                    if val == "None" {
+                        parsed.loop_scope = None;
+                    } else if let Some(s) = strip_python_string_literal(val)
+                        && is_known_static_fixture_scope(&s)
+                    {
+                        parsed.loop_scope = Some(s);
+                    } else {
+                        parsed.loop_scope_is_dynamic = true;
                     }
                 }
                 "autouse" => {
@@ -5141,6 +5164,20 @@ fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
                         parsed.scope_is_dynamic = true;
                     }
                 }
+                "loop_scope" => {
+                    if val == "None" {
+                        parsed.loop_scope = None;
+                        parsed.loop_scope_is_dynamic = false;
+                    } else if let Some(s) = strip_python_string_literal(val)
+                        && is_known_static_fixture_scope(&s)
+                    {
+                        parsed.loop_scope = Some(s);
+                        parsed.loop_scope_is_dynamic = false;
+                    } else {
+                        parsed.loop_scope = None;
+                        parsed.loop_scope_is_dynamic = true;
+                    }
+                }
                 "autouse" => {
                     if val != "False" && val != "0" && val != "None" {
                         parsed.autouse = true;
@@ -5178,17 +5215,19 @@ fn record_parsed_decorator_scope(
     meta: &ParsedFixtureDecoratorArgs,
     out: &mut ParsedFileFixtureScopes,
 ) {
-    if meta.scope_is_dynamic {
+    if meta.scope_is_dynamic || meta.loop_scope_is_dynamic {
         out.has_module_or_dynamic = true;
     }
-    match meta.scope.as_deref() {
-        Some("module") => out.has_module_or_dynamic = true,
-        Some("package") => {
-            out.has_module_or_dynamic = true;
-            out.has_package = true;
+    for scope in [meta.scope.as_deref(), meta.loop_scope.as_deref()] {
+        match scope {
+            Some("module") => out.has_module_or_dynamic = true,
+            Some("package") => {
+                out.has_module_or_dynamic = true;
+                out.has_package = true;
+            }
+            Some("class") => out.has_class = true,
+            _ => {}
         }
-        Some("class") => out.has_class = true,
-        _ => {}
     }
 }
 
@@ -5434,14 +5473,22 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         if code.starts_with("def ") || code.starts_with("async def ") {
             if let Some(meta) = pending_fixture.take() {
                 if let Some((fn_name, params)) = parse_def_name_and_params(code) {
-                    let is_module_scope =
-                        matches!(meta.scope.as_deref(), Some("module")) || meta.scope_is_dynamic;
-                    let is_package_scope = matches!(meta.scope.as_deref(), Some("package"));
-                    let is_class_scope = matches!(meta.scope.as_deref(), Some("class"));
+                    let is_async = code.starts_with("async def ");
+                    let is_module_scope = matches!(meta.scope.as_deref(), Some("module"))
+                        || meta.scope_is_dynamic
+                        || matches!(meta.loop_scope.as_deref(), Some("module"))
+                        || meta.loop_scope_is_dynamic;
+                    let is_package_scope = matches!(meta.scope.as_deref(), Some("package"))
+                        || matches!(meta.loop_scope.as_deref(), Some("package"));
+                    let is_class_scope = matches!(meta.scope.as_deref(), Some("class"))
+                        || matches!(meta.loop_scope.as_deref(), Some("class"));
                     if meta.name_is_dynamic
-                        && (is_module_scope || is_package_scope || is_class_scope)
+                        && (is_module_scope || is_package_scope || is_class_scope || is_async)
                     {
                         record_parsed_decorator_scope(&meta, &mut unmatched_scopes);
+                        if is_async {
+                            unmatched_scopes.has_module_or_dynamic = true;
+                        }
                     }
                     let has_explicit_name = meta.name_override.is_some();
                     let exposed_name = meta.name_override.unwrap_or_else(|| fn_name.clone());
@@ -5453,6 +5500,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
                         is_module_scope,
                         is_package_scope,
                         is_class_scope,
+                        is_async,
                         autouse: meta.autouse,
                         params,
                     });
@@ -8045,6 +8093,7 @@ fn resolve_test_file_direct_fixture_imports(
     pythonpath: &[String],
     requested: &BTreeSet<String>,
     conftest_scope: Option<&EffectiveConftestModuleScope>,
+    asyncio_stateful_loop_scope: bool,
 ) -> (bool, bool, bool) {
     // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture)`.
     // Always inspect `from ... import ...` even when `requested` is empty so imported
@@ -8109,8 +8158,10 @@ fn resolve_test_file_direct_fixture_imports(
             .unresolved_imported_names
             .extend(scope.unresolved_imported_names.iter().cloned());
     }
+    let async_fixtures_share_loop = asyncio_stateful_loop_scope
+        || conftest_scope.is_some_and(|s| s.has_pytest_asyncio_plugin || s.has_anyio_plugin);
     for d in &summary.defs {
-        if d.is_module_scope || d.is_package_scope {
+        if d.is_module_scope || d.is_package_scope || (d.is_async && async_fixtures_share_loop) {
             module_names.insert(d.name.clone());
         }
         if d.is_package_scope {
@@ -8896,6 +8947,7 @@ fn make_plugin_fixture(
         is_module_scope,
         is_package_scope,
         is_class_scope,
+        is_async: false,
         autouse: false,
         params: Vec::new(),
     }
@@ -9033,11 +9085,13 @@ fn resolve_cli_plugins_fixture_summary(
     combined
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_effective_conftest_module_scope<'a>(
     root_canon: &Path,
     file_dir: &Path,
     pythonpath: &[String],
     root_plugin_summary: &ConftestFixtureSummary,
+    asyncio_stateful_loop_scope: bool,
     file_summary_cache: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     dir_effective_cache: &'a mut HashMap<PathBuf, EffectiveConftestModuleScope>,
 ) -> &'a EffectiveConftestModuleScope {
@@ -9099,11 +9153,14 @@ fn resolve_effective_conftest_module_scope<'a>(
             }
         }
 
+        let async_fixtures_share_loop =
+            asyncio_stateful_loop_scope || has_pytest_asyncio_plugin || has_anyio_plugin;
         let mut module_names: BTreeSet<String> = BTreeSet::new();
         let mut package_names: BTreeSet<String> = BTreeSet::new();
         let mut class_names: BTreeSet<String> = BTreeSet::new();
         for d in &all_defs {
-            if d.is_module_scope || d.is_package_scope {
+            if d.is_module_scope || d.is_package_scope || (d.is_async && async_fixtures_share_loop)
+            {
                 module_names.insert(d.name.clone());
             }
             if d.is_package_scope {
@@ -9517,6 +9574,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
             parent_dir,
             &search_pythonpath,
             &cli_plugin_summary,
+            effective.asyncio_stateful_loop_scope,
             &mut conftest_summary_cache,
             &mut conftest_effective_cache,
         );
@@ -9584,6 +9642,7 @@ pub(crate) fn discover_test_files_with_options_and_env(
                 &search_pythonpath,
                 requested_fixtures,
                 conftest_scope,
+                effective.asyncio_stateful_loop_scope,
             )
         } else {
             (false, false, false)
