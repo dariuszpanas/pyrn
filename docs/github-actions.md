@@ -190,10 +190,13 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `skipped` | Number of skipped tests. |
 | `wall-ms` | End-to-end wall-clock runtime in milliseconds. |
 | `fast-path-pct` | Percentage of executed tests handled by the direct fast-path. |
-| `receipt-path` | Persisted `CompactReceipt` path when `receipt-out` is set and written. |
-| `coverage-path` | Merged coverage path when `command: run`, `cov-out` is set, and the file exists. |
-| `junitxml-path` | Written JUnit XML report path when `junitxml` is set and written. |
-| `trace-path` | Written dynamic trace JSON path when `trace-out` is set and written. |
+| `receipt-path` | Persisted `CompactReceipt` path when `receipt-out` is set and written by the current invocation. |
+| `coverage-path` | Merged coverage path when `command: run`, `cov-out` is set, and written by the current invocation. |
+| `junitxml-path` | Written JUnit XML report path when `command: run`, `junitxml` is set, and written by the current invocation. |
+| `trace-path` | Written dynamic trace JSON path when `command: run`, `trace-out` is set, and written by the current invocation. |
+
+> [!NOTE]
+> All report files (`receipt-out`, `cov-out`, `junitxml`, `trace-out`, and `json-out`) are staged in a fresh per-invocation temporary directory and moved to their configured destinations only when produced by the current invocation. Early startup, target, configuration, or interrupted failures leave artifact outputs and verdict counts empty instead of republishing stale reports from an earlier invocation, while deterministic test failures and collection errors continue publishing current reports. When `cov-append: "true"` or when `trace-out` aliases `trace-in`, pre-existing input files are preserved on disk if the invocation fails early without publishing them as newly produced outputs.
 
 ## Repository review automation
 
