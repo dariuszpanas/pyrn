@@ -1137,6 +1137,27 @@ fn posix_arg(raw: &str) -> String {
     }
 }
 
+fn shell_arg(raw: &str, is_windows: bool) -> String {
+    if is_windows {
+        ps_arg(raw)
+    } else {
+        posix_arg(raw)
+    }
+}
+
+fn format_shell_command_path(raw: &str, is_windows: bool) -> String {
+    if is_windows {
+        let quoted = ps_arg(raw);
+        if quoted.starts_with('\'') {
+            format!("& {quoted}")
+        } else {
+            quoted
+        }
+    } else {
+        posix_arg(raw)
+    }
+}
+
 fn uv_project_update_command(
     project_root: &Path,
     target: &UvProjectTarget,
@@ -1281,7 +1302,7 @@ fn detect_wheel_install(
                             kind: InstallOwnerKind::Pip { python: py },
                             update_hint: format!(
                                 "{} -m pip install --upgrade pyrn",
-                                format_display_arg(&py_disp)
+                                format_shell_command_path(&py_disp, is_windows)
                             ),
                         };
                     }
@@ -1321,7 +1342,7 @@ fn detect_wheel_install(
                             kind: InstallOwnerKind::UvVenv { python: py },
                             update_hint: format!(
                                 "uv pip install --python {} --upgrade pyrn",
-                                format_display_arg(&py_disp)
+                                shell_arg(&py_disp, is_windows)
                             ),
                         };
                     }
@@ -1335,7 +1356,7 @@ fn detect_wheel_install(
                         },
                         update_hint: format!(
                             "run `uv pip install --python {} --upgrade pyrn`",
-                            format_display_arg(&clean_display_path(&root, is_windows))
+                            shell_arg(&clean_display_path(&root, is_windows), is_windows)
                         ),
                     };
                 }
@@ -1369,8 +1390,8 @@ fn detect_wheel_install(
                         format!(
                             "update pyrn using the package manager that owns {} (for example: `{} -m pip install --upgrade pyrn` or `uv pip install --python {} --upgrade pyrn`)",
                             clean_display_path(&root, is_windows),
-                            format_display_arg(&py_disp),
-                            format_display_arg(&py_disp)
+                            format_shell_command_path(&py_disp, is_windows),
+                            shell_arg(&py_disp, is_windows)
                         )
                     } else {
                         format!(
@@ -1398,7 +1419,7 @@ fn detect_wheel_install(
             format!(
                 "update pyrn using the package manager that owns {} (for example: `{} -m pip install --upgrade pyrn`)",
                 clean_display_path(&root, is_windows),
-                format_display_arg(&py_disp)
+                format_shell_command_path(&py_disp, is_windows)
             )
         } else {
             format!(
@@ -1834,7 +1855,11 @@ pub fn build_update_plan_for_install(
                     "pyrn".to_owned(),
                 ],
             };
-            let display = format!("{} {}", format_display_arg(&python_clean), args.join(" "));
+            let display = format!(
+                "{} {}",
+                format_shell_command_path(&python_clean, is_windows),
+                args.join(" ")
+            );
             Ok(UpdatePlan {
                 program: python_clean,
                 args,
@@ -1874,7 +1899,7 @@ pub fn build_update_plan_for_install(
             };
             let display = format!(
                 "uv pip install --python {} {spec_display}",
-                format_display_arg(&python_clean)
+                shell_arg(&python_clean, is_windows)
             );
             Ok(UpdatePlan {
                 program: "uv".to_owned(),
@@ -2561,6 +2586,24 @@ mod tests {
         assert_eq!(
             unix_ext_cmd,
             "uv lock --project '/srv/my proj' --upgrade-package pyrn && UV_PROJECT_ENVIRONMENT=/opt/ext-venv uv sync --project '/srv/my proj'"
+        );
+
+        // Verify PowerShell call-operator quoting for Python paths with spaces / apostrophes.
+        assert_eq!(
+            format_shell_command_path(r"C:\Users\Jane Doe\venv\Scripts\python.exe", true),
+            r"& 'C:\Users\Jane Doe\venv\Scripts\python.exe'"
+        );
+        assert_eq!(
+            format_shell_command_path(r"C:\Users\O'Neil\venv\Scripts\python.exe", true),
+            r"& 'C:\Users\O''Neil\venv\Scripts\python.exe'"
+        );
+        assert_eq!(
+            format_shell_command_path(r"C:\venv\Scripts\python.exe", true),
+            r"C:\venv\Scripts\python.exe"
+        );
+        assert_eq!(
+            format_shell_command_path("/opt/my venv/bin/python3", false),
+            "'/opt/my venv/bin/python3'"
         );
     }
 
