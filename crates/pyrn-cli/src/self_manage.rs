@@ -4,13 +4,18 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const INSTALL_SH_URL: &str = "https://dariuszpanas.github.io/pyrn/install.sh";
 const INSTALL_PS1_URL: &str = "https://dariuszpanas.github.io/pyrn/install.ps1";
+const MAX_INSTALLER_SCRIPT_BYTES: usize = 1024 * 1024;
+
+static TEMP_INSTALLER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const LAUNCHER_BINARY_ENV: &str = "PYRN_LAUNCHER_BINARY";
 const LAUNCHER_PYTHON_ENV: &str = "PYRN_LAUNCHER_PYTHON";
@@ -34,11 +39,20 @@ pub struct SelfStatus {
     pub update_hint: String,
 }
 
-/// Concrete command and environment plan for `pyrn self update`.
+/// Execution strategy for `pyrn self update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateAction {
+    /// Execute a single command directly.
+    Command { program: String, args: Vec<String> },
+    /// Download the Unix standalone installer into a private temporary directory,
+    /// verify acquisition and completeness, and execute it with `sh`.
+    UnixStandaloneInstaller { url: String },
+}
+
+/// Concrete execution and environment plan for `pyrn self update`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdatePlan {
-    pub program: String,
-    pub args: Vec<String>,
+    pub action: UpdateAction,
     pub env: Vec<(String, OsString)>,
     pub display: String,
 }
@@ -1586,7 +1600,7 @@ pub fn detect_install_with_context(
     let hint = if is_windows {
         format!("irm {INSTALL_PS1_URL} | iex")
     } else {
-        format!("curl -fsSL {INSTALL_SH_URL} | sh")
+        unix_standalone_update_hint(INSTALL_SH_URL)
     };
     DetectedInstall {
         exe: clean_exe,
@@ -1750,6 +1764,270 @@ pub fn prune_stale_install_backups(install_dir: &Path) -> usize {
     removed
 }
 
+fn unix_standalone_update_hint(url: &str) -> String {
+    format!(
+        "sh -c 'd=${{TMPDIR:-/tmp}}; tmp=$(umask 077 && mktemp \"${{d%/}}/pyrn-install.XXXXXX\") || exit 1; trap \"rm -f -- \\\"\\$tmp\\\"\" EXIT; curl -fsSL --proto \"=https\" --proto-redir \"=https\" -o \"$tmp\" {url} && [ -s \"$tmp\" ] && sh \"$tmp\"'"
+    )
+}
+
+struct TempInstallerDir(PathBuf);
+
+impl TempInstallerDir {
+    fn script_path(&self) -> PathBuf {
+        self.0.join("install.sh")
+    }
+}
+
+impl Drop for TempInstallerDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_temp_installer_dir() -> Result<TempInstallerDir> {
+    let raw_base = env::temp_dir();
+    let base = if raw_base.is_absolute() {
+        raw_base
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(raw_base)
+    } else {
+        PathBuf::from(".").join(raw_base)
+    };
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..128u32 {
+        let seq = TEMP_INSTALLER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("pyrn-self-update.{pid}.{nanos}.{seq}.{attempt}"));
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(TempInstallerDir(candidate)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "create private temporary directory under {}",
+                        base.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "could not create unique private temporary directory under {}",
+        base.display()
+    )
+}
+
+fn create_private_temp_installer_file(path: &Path) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .with_context(|| format!("create private installer file at {}", path.display()))?;
+    Ok(())
+}
+
+fn validate_unix_installer_bytes(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        bail!("downloaded standalone installer is empty");
+    }
+    if bytes.len() > MAX_INSTALLER_SCRIPT_BYTES {
+        bail!(
+            "downloaded standalone installer exceeds maximum allowed size ({MAX_INSTALLER_SCRIPT_BYTES} bytes)"
+        );
+    }
+    if bytes.contains(&0) {
+        bail!("downloaded standalone installer contains NUL bytes (corrupted or binary content)");
+    }
+    let text =
+        std::str::from_utf8(bytes).context("downloaded standalone installer is not valid UTF-8")?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        bail!("downloaded standalone installer contains only whitespace");
+    }
+    let prefix: String = trimmed
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if prefix.starts_with("<!doctype")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<?xml")
+        || prefix.starts_with("<head")
+    {
+        bail!(
+            "downloaded standalone installer looks like an HTML/XML error page, not a shell script"
+        );
+    }
+    let has_executable_line = text.lines().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
+    if !has_executable_line {
+        bail!("downloaded standalone installer contains no executable shell commands");
+    }
+    // If this is the pyrn release installer (`docs/install.sh`), ensure the final entrypoint
+    // invocation is present so a cleanly truncated prefix cannot no-op and exit 0.
+    let looks_like_pyrn_installer = text.contains("install_pyrn()")
+        || text.contains("# Install the standalone pyrn release executable");
+    if looks_like_pyrn_installer
+        && !text.lines().any(|line| {
+            let t = line.trim();
+            t == "install_pyrn" || t == "install_pyrn \"$@\"" || t.starts_with("install_pyrn ")
+        })
+    {
+        bail!(
+            "downloaded standalone installer appears incomplete or truncated (missing install_pyrn invocation)"
+        );
+    }
+    Ok(())
+}
+
+fn run_unix_standalone_installer(
+    url: &str,
+    env_pairs: &[(String, OsString)],
+    update_hint: &str,
+) -> Result<()> {
+    let temp_dir = create_private_temp_installer_dir()?;
+    let script_path = temp_dir.script_path();
+    create_private_temp_installer_file(&script_path)?;
+
+    let mut dl_cmd = Command::new("curl");
+    dl_cmd
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "120",
+            "--output",
+        ])
+        .arg(&script_path)
+        .arg(url);
+    for key in LAUNCHER_ENV_KEYS {
+        dl_cmd.env_remove(key);
+    }
+
+    let dl_status = match dl_cmd.status() {
+        Ok(status) => status,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!(
+                "cannot download standalone installer from {url} because `curl` was not found on PATH; install `curl` or update this standalone installation manually: {update_hint}"
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("invoke curl to download {url}"));
+        }
+    };
+    if !dl_status.success() {
+        bail!(
+            "failed to download standalone installer from {url} (`curl` exited with status {dl_status})"
+        );
+    }
+
+    let meta = fs::symlink_metadata(&script_path).with_context(|| {
+        format!(
+            "inspect downloaded standalone installer at {}",
+            script_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!("downloaded standalone installer path is not a regular file");
+    }
+    if meta.len() == 0 {
+        bail!("downloaded standalone installer from {url} is empty");
+    }
+    if meta.len() > MAX_INSTALLER_SCRIPT_BYTES as u64 {
+        bail!(
+            "downloaded standalone installer from {url} exceeds maximum allowed size ({MAX_INSTALLER_SCRIPT_BYTES} bytes)"
+        );
+    }
+    let bytes = fs::read(&script_path).with_context(|| {
+        format!(
+            "read downloaded standalone installer at {}",
+            script_path.display()
+        )
+    })?;
+    validate_unix_installer_bytes(&bytes)?;
+
+    let mut syntax_cmd = Command::new("sh");
+    syntax_cmd.arg("-n").arg(&script_path);
+    for key in LAUNCHER_ENV_KEYS {
+        syntax_cmd.env_remove(key);
+    }
+    let syntax_out = match syntax_cmd.output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!(
+                "cannot verify standalone installer because `sh` was not found on PATH; update this standalone installation manually: {update_hint}"
+            );
+        }
+        Err(err) => return Err(err).context("invoke sh -n to verify downloaded installer"),
+    };
+    if !syntax_out.status.success() {
+        let detail = String::from_utf8_lossy(&syntax_out.stderr)
+            .trim()
+            .to_owned();
+        if detail.is_empty() {
+            bail!(
+                "downloaded standalone installer from {url} is incomplete or invalid POSIX shell (`sh -n` exited with status {})",
+                syntax_out.status
+            );
+        }
+        bail!(
+            "downloaded standalone installer from {url} is incomplete or invalid POSIX shell (`sh -n` exited with status {}): {detail}",
+            syntax_out.status
+        );
+    }
+
+    let mut exec_cmd = Command::new("sh");
+    exec_cmd.arg(&script_path);
+    for key in LAUNCHER_ENV_KEYS {
+        exec_cmd.env_remove(key);
+    }
+    for (key, val) in env_pairs {
+        exec_cmd.env(key, val);
+    }
+    let exec_status = match exec_cmd.status() {
+        Ok(status) => status,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!(
+                "cannot run standalone installer because `sh` was not found on PATH; update this standalone installation manually: {update_hint}"
+            );
+        }
+        Err(err) => return Err(err).context("invoke sh to execute downloaded installer"),
+    };
+    if !exec_status.success() {
+        bail!("standalone installer from {url} exited with status {exec_status}");
+    }
+
+    Ok(())
+}
+
 fn build_standalone_update_plan(
     exe: &Path,
     clean_version: Option<String>,
@@ -1771,24 +2049,27 @@ fn build_standalone_update_plan(
     if is_windows {
         let ps_cmd = format!("irm {INSTALL_PS1_URL} | iex");
         Ok(UpdatePlan {
-            program: "powershell".to_owned(),
-            args: vec![
-                "-NoProfile".to_owned(),
-                "-ExecutionPolicy".to_owned(),
-                "Bypass".to_owned(),
-                "-Command".to_owned(),
-                ps_cmd.clone(),
-            ],
+            action: UpdateAction::Command {
+                program: "powershell".to_owned(),
+                args: vec![
+                    "-NoProfile".to_owned(),
+                    "-ExecutionPolicy".to_owned(),
+                    "Bypass".to_owned(),
+                    "-Command".to_owned(),
+                    ps_cmd.clone(),
+                ],
+            },
             env: env_pairs,
             display: format!("{env_prefix}{ps_cmd}"),
         })
     } else {
-        let sh_cmd = format!("curl -fsSL {INSTALL_SH_URL} | sh");
+        let sh_hint = unix_standalone_update_hint(INSTALL_SH_URL);
         Ok(UpdatePlan {
-            program: "sh".to_owned(),
-            args: vec!["-c".to_owned(), sh_cmd.clone()],
+            action: UpdateAction::UnixStandaloneInstaller {
+                url: INSTALL_SH_URL.to_owned(),
+            },
             env: env_pairs,
-            display: format!("{env_prefix}{sh_cmd}"),
+            display: format!("{env_prefix}{sh_hint}"),
         })
     }
 }
@@ -1824,8 +2105,10 @@ pub fn build_update_plan_for_install(
             }
             let display = format!("cargo {}", args.join(" "));
             Ok(UpdatePlan {
-                program: "cargo".to_owned(),
-                args,
+                action: UpdateAction::Command {
+                    program: "cargo".to_owned(),
+                    args,
+                },
                 env: Vec::new(),
                 display,
             })
@@ -1856,8 +2139,10 @@ pub fn build_update_plan_for_install(
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let display = format_uv_tool_command(tool_info.as_ref(), &arg_refs, is_windows);
             Ok(UpdatePlan {
-                program: "uv".to_owned(),
-                args,
+                action: UpdateAction::Command {
+                    program: "uv".to_owned(),
+                    args,
+                },
                 env: env_pairs,
                 display,
             })
@@ -1895,8 +2180,10 @@ pub fn build_update_plan_for_install(
                 args.join(" ")
             );
             Ok(UpdatePlan {
-                program: python_clean,
-                args,
+                action: UpdateAction::Command {
+                    program: python_clean,
+                    args,
+                },
                 env: Vec::new(),
                 display,
             })
@@ -1936,8 +2223,10 @@ pub fn build_update_plan_for_install(
                 shell_arg(&python_clean, is_windows)
             );
             Ok(UpdatePlan {
-                program: "uv".to_owned(),
-                args,
+                action: UpdateAction::Command {
+                    program: "uv".to_owned(),
+                    args,
+                },
                 env: Vec::new(),
                 display,
             })
@@ -2025,7 +2314,7 @@ pub fn build_update_plan(
             update_hint: if is_windows {
                 format!("irm {INSTALL_PS1_URL} | iex")
             } else {
-                format!("curl -fsSL {INSTALL_SH_URL} | sh")
+                unix_standalone_update_hint(INSTALL_SH_URL)
             },
         },
     };
@@ -2072,35 +2361,42 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
         return Ok(format!("[dry-run] would run: {}", plan.display));
     }
 
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args);
-    for key in LAUNCHER_ENV_KEYS {
-        cmd.env_remove(key);
-    }
-    if plan.program == "powershell" {
-        // Avoid inheriting PowerShell 7 (`pwsh`) module paths into Windows PowerShell 5.1,
-        // which breaks `Microsoft.PowerShell.Utility` cmdlets such as `irm`.
-        cmd.env_remove("PSModulePath");
-    }
-    for (key, val) in &plan.env {
-        cmd.env(key, val);
-    }
-    let st = match cmd.status() {
-        Ok(status) => status,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            bail!(
-                "cannot run `{}` because `{}` was not found on PATH; install `{}` or update this {} installation manually: {}",
-                plan.display,
-                plan.program,
-                plan.program,
-                owner,
-                detected.update_hint
-            );
+    match &plan.action {
+        UpdateAction::Command { program, args } => {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            for key in LAUNCHER_ENV_KEYS {
+                cmd.env_remove(key);
+            }
+            if program == "powershell" {
+                // Avoid inheriting PowerShell 7 (`pwsh`) module paths into Windows PowerShell 5.1,
+                // which breaks `Microsoft.PowerShell.Utility` cmdlets such as `irm`.
+                cmd.env_remove("PSModulePath");
+            }
+            for (key, val) in &plan.env {
+                cmd.env(key, val);
+            }
+            let st = match cmd.status() {
+                Ok(status) => status,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    bail!(
+                        "cannot run `{}` because `{}` was not found on PATH; install `{}` or update this {} installation manually: {}",
+                        plan.display,
+                        program,
+                        program,
+                        owner,
+                        detected.update_hint
+                    );
+                }
+                Err(err) => return Err(err).with_context(|| format!("invoke {program}")),
+            };
+            if !st.success() {
+                bail!("`{}` exited with status {st}", plan.display);
+            }
         }
-        Err(err) => return Err(err).with_context(|| format!("invoke {}", plan.program)),
-    };
-    if !st.success() {
-        bail!("`{}` exited with status {st}", plan.display);
+        UpdateAction::UnixStandaloneInstaller { url } => {
+            run_unix_standalone_installer(url, &plan.env, &detected.update_hint)?;
+        }
     }
 
     if owner == "standalone" {
@@ -2132,16 +2428,18 @@ mod tests {
         let exe = Path::new(r"\\?\C:\tools\pyrn-bin\pyrn.exe");
         let plan = build_update_plan(exe, "standalone", Some("v0.2.3"), true)
             .expect("build windows standalone plan");
-        assert_eq!(plan.program, "powershell");
         assert_eq!(
-            plan.args,
-            vec![
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "irm https://dariuszpanas.github.io/pyrn/install.ps1 | iex",
-            ]
+            plan.action,
+            UpdateAction::Command {
+                program: "powershell".to_owned(),
+                args: vec![
+                    "-NoProfile".to_owned(),
+                    "-ExecutionPolicy".to_owned(),
+                    "Bypass".to_owned(),
+                    "-Command".to_owned(),
+                    "irm https://dariuszpanas.github.io/pyrn/install.ps1 | iex".to_owned(),
+                ],
+            }
         );
         assert_eq!(
             plan.env,
@@ -2161,13 +2459,27 @@ mod tests {
         let exe = Path::new("/opt/custom/bin/pyrn");
         let plan = build_update_plan(exe, "standalone", Some("v0.2.3"), false)
             .expect("build unix standalone plan");
-        assert_eq!(plan.program, "sh");
         assert_eq!(
-            plan.args,
-            vec![
-                "-c",
-                "curl -fsSL https://dariuszpanas.github.io/pyrn/install.sh | sh"
-            ]
+            plan.action,
+            UpdateAction::UnixStandaloneInstaller {
+                url: INSTALL_SH_URL.to_owned(),
+            }
+        );
+        assert!(
+            !plan.display.contains("| sh"),
+            "Unix standalone update plan must not pipe curl directly into sh: {}",
+            plan.display
+        );
+        assert!(
+            !plan.display.contains("pipefail"),
+            "Unix standalone update plan must not rely on nonportable pipefail: {}",
+            plan.display
+        );
+        assert!(
+            plan.display
+                .starts_with("PYRN_INSTALL_DIR=/opt/custom/bin PYRN_VERSION=0.2.3 "),
+            "unexpected display prefix: {}",
+            plan.display
         );
         assert_eq!(
             plan.env,
@@ -2178,6 +2490,13 @@ mod tests {
                 ),
                 ("PYRN_VERSION".to_owned(), OsString::from("0.2.3")),
             ]
+        );
+        let detected = detect_install_for_platform(exe, None, false);
+        assert_eq!(detected.owner(), "standalone");
+        assert!(
+            !detected.update_hint.contains("| sh") && !detected.update_hint.contains("pipefail"),
+            "Unix standalone update hint must download before executing without pipefail: {}",
+            detected.update_hint
         );
     }
 
@@ -2215,17 +2534,19 @@ mod tests {
             false,
         )
         .expect("cargo plan");
-        assert_eq!(cargo_plan.program, "cargo");
         assert_eq!(
-            cargo_plan.args,
-            vec![
-                "install",
-                "--locked",
-                "--force",
-                "pyrn-cli",
-                "--version",
-                "0.2.3"
-            ]
+            cargo_plan.action,
+            UpdateAction::Command {
+                program: "cargo".to_owned(),
+                args: vec![
+                    "install".to_owned(),
+                    "--locked".to_owned(),
+                    "--force".to_owned(),
+                    "pyrn-cli".to_owned(),
+                    "--version".to_owned(),
+                    "0.2.3".to_owned(),
+                ],
+            }
         );
 
         let uv_plan = build_update_plan(
@@ -2235,10 +2556,17 @@ mod tests {
             false,
         )
         .expect("uv plan");
-        assert_eq!(uv_plan.program, "uv");
         assert_eq!(
-            uv_plan.args,
-            vec!["tool", "install", "--force", "pyrn==0.2.3"]
+            uv_plan.action,
+            UpdateAction::Command {
+                program: "uv".to_owned(),
+                args: vec![
+                    "tool".to_owned(),
+                    "install".to_owned(),
+                    "--force".to_owned(),
+                    "pyrn==0.2.3".to_owned(),
+                ],
+            }
         );
     }
 
@@ -2295,8 +2623,18 @@ mod tests {
         let pip_det = detect_install_for_platform(&pip_exe, None, true);
         assert_eq!(pip_det.owner(), "pip");
         let pip_plan = build_update_plan_for_install(&pip_det, Some("v0.5.0"), true).unwrap();
-        assert_eq!(PathBuf::from(&pip_plan.program), pip_py);
-        assert_eq!(pip_plan.args, vec!["-m", "pip", "install", "pyrn==0.5.0"]);
+        assert_eq!(
+            pip_plan.action,
+            UpdateAction::Command {
+                program: clean_display_path(&pip_py, true),
+                args: vec![
+                    "-m".to_owned(),
+                    "pip".to_owned(),
+                    "install".to_owned(),
+                    "pyrn==0.5.0".to_owned(),
+                ],
+            }
+        );
 
         // 2. Imperative uv venv (POSIX layout, no uv.lock)
         let uv_env = dir.path().join("uv-venv");
@@ -2314,17 +2652,19 @@ mod tests {
         let uv_det = detect_install_for_platform(&uv_exe, None, false);
         assert_eq!(uv_det.owner(), "uv-venv");
         let uv_plan = build_update_plan_for_install(&uv_det, None, false).unwrap();
-        assert_eq!(uv_plan.program, "uv");
         assert_eq!(
-            uv_plan.args,
-            vec![
-                "pip",
-                "install",
-                "--python",
-                uv_py.to_str().unwrap(),
-                "--upgrade",
-                "pyrn"
-            ]
+            uv_plan.action,
+            UpdateAction::Command {
+                program: "uv".to_owned(),
+                args: vec![
+                    "pip".to_owned(),
+                    "install".to_owned(),
+                    "--python".to_owned(),
+                    uv_py.to_str().unwrap().to_owned(),
+                    "--upgrade".to_owned(),
+                    "pyrn".to_owned(),
+                ],
+            }
         );
 
         // 3. Locked uv project (.venv next to uv.lock)
@@ -2383,8 +2723,13 @@ mod tests {
         let tool_det = detect_install_for_platform(&tool_exe, None, cfg!(windows));
         assert_eq!(tool_det.owner(), "uv-tool");
         let tool_plan = build_update_plan_for_install(&tool_det, None, cfg!(windows)).unwrap();
-        assert_eq!(tool_plan.program, "uv");
-        assert_eq!(tool_plan.args, vec!["tool", "upgrade", "pyrn"]);
+        assert_eq!(
+            tool_plan.action,
+            UpdateAction::Command {
+                program: "uv".to_owned(),
+                args: vec!["tool".to_owned(), "upgrade".to_owned(), "pyrn".to_owned()],
+            }
+        );
         assert_eq!(
             tool_plan.env,
             vec![
@@ -2716,5 +3061,73 @@ mod tests {
         fs::create_dir_all(dir.path().join(".pyrn-native-lock")).unwrap();
         assert_eq!(prune_stale_install_backups(dir.path()), 0);
         assert!(locked_valid.join("previous.exe").is_file());
+    }
+
+    #[test]
+    fn validate_unix_installer_bytes_rejects_empty_corrupt_and_truncated_scripts() {
+        assert!(validate_unix_installer_bytes(b"").is_err());
+        assert!(validate_unix_installer_bytes(b"   \n\t\r\n  ").is_err());
+        assert!(validate_unix_installer_bytes(b"#!/bin/sh\n# only comments\n").is_err());
+        assert!(validate_unix_installer_bytes(b"\x00\x01\x02").is_err());
+        assert!(validate_unix_installer_bytes(&[0xff, 0xfe]).is_err());
+        assert!(
+            validate_unix_installer_bytes(b"<!DOCTYPE html><html><body>502</body></html>").is_err()
+        );
+        assert!(validate_unix_installer_bytes(b"<html><body>Not Found</body></html>").is_err());
+        let oversized = vec![b'a'; MAX_INSTALLER_SCRIPT_BYTES + 1];
+        assert!(validate_unix_installer_bytes(&oversized).is_err());
+
+        // Real docs/install.sh must pass verbatim while every truncated prefix fails.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let real_install_sh = fs::read_to_string(repo_root.join("docs").join("install.sh"))
+            .expect("read docs/install.sh");
+        validate_unix_installer_bytes(real_install_sh.as_bytes())
+            .expect("complete docs/install.sh must validate");
+
+        let lines: Vec<&str> = real_install_sh.lines().collect();
+        for cut in [1usize, 2, 3, 52, 188, 250, lines.len().saturating_sub(1)] {
+            let truncated = lines[..cut].join("\n");
+            assert!(
+                validate_unix_installer_bytes(truncated.as_bytes()).is_err(),
+                "truncated docs/install.sh prefix ({cut} lines) must be rejected"
+            );
+        }
+
+        // Minimal standalone POSIX shell installer script passes byte validation.
+        validate_unix_installer_bytes(b"#!/bin/sh\nset -eu\necho updated\n")
+            .expect("minimal valid shell script must pass");
+    }
+
+    #[test]
+    fn private_temp_installer_dir_cleans_up_on_drop() {
+        let dir_path;
+        {
+            let guard = create_private_temp_installer_dir().expect("create private temp dir");
+            let script = guard.script_path();
+            create_private_temp_installer_file(&script).expect("create private installer file");
+            assert!(guard.0.is_dir());
+            assert!(script.is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&guard.0).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_eq!(
+                    fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            dir_path = guard.0.clone();
+        }
+        assert!(
+            !dir_path.exists(),
+            "TempInstallerDir must remove private temp directory on drop: {}",
+            dir_path.display()
+        );
     }
 }
