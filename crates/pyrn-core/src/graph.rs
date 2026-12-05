@@ -4328,8 +4328,21 @@ fn format_dynamic_import_reason(
 }
 
 fn is_helm_chart_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
-    if is_helm_template_path(rel, helm_chart_roots) {
-        return true;
+    if helm_chart_roots.is_empty() {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    for chart_root in helm_chart_roots {
+        if chart_root.is_empty() {
+            if lower.starts_with("templates/") {
+                return true;
+            }
+        } else {
+            let prefix = format!("{}/templates/", chart_root.to_ascii_lowercase());
+            if lower.starts_with(&prefix) {
+                return true;
+            }
+        }
     }
     let dir = parent_dir(rel);
     if !helm_chart_roots.contains(&dir) {
