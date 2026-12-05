@@ -2939,22 +2939,18 @@ impl DependencyGraph {
         !dep_can_exec_assets
     }
 
-    /// Analyze all unexempted Python files performing unresolvable dynamic imports or parse
-    /// fallbacks, returning both per-test triggering importers and a sorted summary of sources.
-    ///
-    /// Provably non-Python external binaries (`git`, `helm`, `/usr/bin/git`, etc.) stay tracked on
-    /// `uses_dynamic_file_exec` for transitive `RepoAssetLiteral` edges and CAS tainting without
-    /// causing speculative repo-wide `dynamic_import_suspect` fan-out (unless a bare `PATH` binary
-    /// is reachable alongside a transitive `PATH` mutation). Python subprocesses, unresolved or
-    /// dynamic commands, and shell wrappers fail closed with explicit `dynamic_import_sources`.
+    /// Analyze all unexempted Python files performing unresolvable dynamic imports, dynamic file
+    /// execution (`subprocess`, `runpy`, `exec`, `eval`, etc.), or parse fallbacks, returning both
+    /// per-test triggering importers and a sorted summary of sources.
     fn unresolved_dynamic_importer_analysis(&self) -> DynamicImporterAnalysis {
         let mut test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut sources: Vec<DynamicImportSource> = Vec::new();
 
         for (importer, parsed) in &self.py_files {
-            let unconditional_fallback =
-                parsed.uses_unresolvable_dynamic_import || parsed.parse_fallback;
-            if !(unconditional_fallback || parsed.has_bare_external_subprocess) {
+            if !(parsed.uses_unresolvable_dynamic_import
+                || parsed.uses_dynamic_file_exec
+                || parsed.parse_fallback)
+            {
                 continue;
             }
             let mod_name = self.path_to_module.get(importer).map(String::as_str);
@@ -2986,39 +2982,19 @@ impl DependencyGraph {
             if reached_tests.is_empty() {
                 continue;
             }
-            let (effective_tests, path_env_fallback): (BTreeSet<String>, bool) =
-                if unconditional_fallback {
-                    (reached_tests, false)
-                } else {
-                    let path_tests: BTreeSet<String> = reached_tests
-                        .into_iter()
-                        .filter(|tf| {
-                            self.forward_closure_mutates_path_env(&[tf.as_str(), importer.as_str()])
-                        })
-                        .collect();
-                    let triggered = !path_tests.is_empty();
-                    (path_tests, triggered)
-                };
-            if effective_tests.is_empty() {
-                continue;
-            }
-            let affected_test_count = effective_tests.len();
-            for tf in effective_tests {
+            let affected_test_count = reached_tests.len();
+            for tf in reached_tests {
                 test_to_importers
                     .entry(tf)
                     .or_default()
                     .insert(importer.clone());
             }
             let mut reasons = parsed.dynamic_import_reasons.clone();
-            if path_env_fallback {
-                let tag = "subprocess(<bare-bin:path-env>)".to_string();
-                if !reasons.contains(&tag) {
-                    reasons.push(tag);
-                }
-            }
             if reasons.is_empty() {
                 if parsed.parse_fallback {
                     reasons.push("parse_fallback".to_string());
+                } else if parsed.uses_dynamic_file_exec {
+                    reasons.push("dynamic_file_exec".to_string());
                 } else {
                     reasons.push("dynamic_import".to_string());
                 }
@@ -3040,38 +3016,6 @@ impl DependencyGraph {
             test_to_importers,
             sources,
         }
-    }
-
-    /// Return `true` iff any Python module in the transitive forward dependency closure seeded by
-    /// `seeds` may mutate the inherited `PATH` environment variable.
-    fn forward_closure_mutates_path_env(&self, seeds: &[&str]) -> bool {
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut q: VecDeque<&str> = VecDeque::new();
-        for &s in seeds {
-            if seen.insert(s) {
-                q.push_back(s);
-            }
-        }
-        while let Some(curr) = q.pop_front() {
-            if self
-                .py_files
-                .get(curr)
-                .is_some_and(|p| p.uses_path_env_mutation)
-            {
-                return true;
-            }
-            if let Some(deps) = self.forward_deps.get(curr) {
-                for dep in deps.keys() {
-                    if self.py_files.contains_key(dep)
-                        && !self.is_non_transitive_asset_edge(curr, dep)
-                        && seen.insert(dep.as_str())
-                    {
-                        q.push_back(dep.as_str());
-                    }
-                }
-            }
-        }
-        false
     }
 
     /// Return `true` iff `start` is itself a test file or can reach at least one test file via
