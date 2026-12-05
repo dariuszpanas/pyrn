@@ -85,6 +85,15 @@ pub struct PyrnConfig {
     pub ignore: Vec<String>,
     /// Glob patterns excluded from test discovery and TIA (e.g. `*_slow.py`, `tests/e2e/*`).
     pub ignore_globs: Vec<String>,
+    /// Repository-relative paths or glob patterns excluded from TIA impact triggering
+    /// (edits or deletions matching these patterns never trigger tests or fail-closed fallbacks).
+    #[serde(default)]
+    pub tia_exclude: Vec<String>,
+    /// Repository-relative module paths, dotted module names, or globs exempted from broad
+    /// `dynamic_import_suspect` / `deleted_dynamic_import_suspect` fan-out (static imports,
+    /// dynamic traces, and asset edges remain active).
+    #[serde(default)]
+    pub exempt_dynamic_imports: Vec<String>,
     /// Optional hard cap on worker count (`[runner].max_workers` or top-level `max_workers`).
     pub max_workers: Option<usize>,
     /// Estimated per-worker memory budget in MiB for container OOM protection (default 300 MiB).
@@ -120,6 +129,8 @@ impl Default for PyrnConfig {
             tainted_fixtures: vec!["live_server".to_string()],
             ignore: Vec::new(),
             ignore_globs: Vec::new(),
+            tia_exclude: Vec::new(),
+            exempt_dynamic_imports: Vec::new(),
             max_workers: None,
             worker_mem_mb: None,
             env_allowlist_prefixes: vec!["DJANGO_".to_string()],
@@ -168,6 +179,10 @@ struct PyrnTomlFile {
     env_allowlist_prefixes: Option<Vec<String>>,
     #[serde(default)]
     extra_full_triggers: Option<Vec<String>>,
+    #[serde(default)]
+    tia_exclude: Option<Vec<String>>,
+    #[serde(default)]
+    exempt_dynamic_imports: Option<Vec<String>>,
     #[serde(default)]
     conftest_policy: Option<ConftestPolicy>,
     #[serde(default)]
@@ -224,6 +239,10 @@ struct PyrnTiaSection {
     tainted_fixtures: Option<Vec<String>>,
     #[serde(default)]
     source_roots: Option<Vec<String>>,
+    #[serde(default)]
+    tia_exclude: Option<Vec<String>>,
+    #[serde(default)]
+    exempt_dynamic_imports: Option<Vec<String>>,
 }
 
 impl PyrnConfig {
@@ -682,6 +701,12 @@ impl PyrnConfig {
         if let Some(v) = parsed.extra_full_triggers {
             self.extra_full_triggers = v;
         }
+        if let Some(v) = parsed.tia_exclude {
+            self.tia_exclude = v;
+        }
+        if let Some(v) = parsed.exempt_dynamic_imports {
+            self.exempt_dynamic_imports = v;
+        }
         if let Some(v) = parsed.conftest_policy {
             self.conftest_policy = v;
         }
@@ -748,6 +773,12 @@ impl PyrnConfig {
             if let Some(v) = tia.source_roots {
                 self.source_roots = normalize_source_roots(v);
             }
+            if let Some(v) = tia.tia_exclude {
+                self.tia_exclude = v;
+            }
+            if let Some(v) = tia.exempt_dynamic_imports {
+                self.exempt_dynamic_imports = v;
+            }
         }
     }
 
@@ -790,6 +821,77 @@ impl PyrnConfig {
                 self.ignore_globs.push(trimmed.to_owned());
             }
         }
+    }
+
+    /// Append CLI or caller-supplied `tia_exclude` and `exempt_dynamic_imports` patterns without duplicates.
+    pub fn extend_tia_exclusions(
+        &mut self,
+        tia_exclude: &[String],
+        exempt_dynamic_imports: &[String],
+    ) {
+        for raw in tia_exclude {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !self.tia_exclude.iter().any(|x| x == trimmed) {
+                self.tia_exclude.push(trimmed.to_owned());
+            }
+        }
+        for raw in exempt_dynamic_imports {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !self.exempt_dynamic_imports.iter().any(|x| x == trimmed) {
+                self.exempt_dynamic_imports.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    /// Return `true` if `rel_path` matches any configured `tia_exclude` path, directory, or glob.
+    #[must_use]
+    pub fn is_tia_excluded(&self, rel_path: &str) -> bool {
+        if self.tia_exclude.is_empty() {
+            return false;
+        }
+        let norm = normalize_ignore_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        self.tia_exclude
+            .iter()
+            .any(|pat| matches_path_or_glob(&norm, pat))
+    }
+
+    /// Return `true` if a module (identified by repo-relative `rel_path` and optional dotted
+    /// `module_name`) matches any configured `exempt_dynamic_imports` entry.
+    #[must_use]
+    pub fn is_dynamic_import_exempt(&self, rel_path: &str, module_name: Option<&str>) -> bool {
+        if self.exempt_dynamic_imports.is_empty() {
+            return false;
+        }
+        let norm = normalize_ignore_path(rel_path);
+        for raw in &self.exempt_dynamic_imports {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !norm.is_empty() && matches_path_or_glob(&norm, trimmed) {
+                return true;
+            }
+            if let Some(mod_name) = module_name
+                && !trimmed.contains('/')
+                && !trimmed.contains('\\')
+            {
+                let mod_pat = trimmed.trim_end_matches('.');
+                if mod_pat.is_empty() {
+                    continue;
+                }
+                if mod_pat.contains('*') || mod_pat.contains('?') {
+                    if simple_glob_match(mod_pat, mod_name) {
+                        return true;
+                    }
+                } else if mod_name == mod_pat || mod_name.starts_with(&format!("{mod_pat}.")) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Return `true` if `rel_path` matches any configured `ignore` path/directory or `ignore_globs` pattern.
@@ -1185,6 +1287,33 @@ fn normalize_pure_collection_hooks(raw: Vec<String>) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+fn matches_path_or_glob(norm: &str, raw_pat: &str) -> bool {
+    let pat = normalize_ignore_path(raw_pat);
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('*') || pat.contains('?') {
+        if simple_glob_match(&pat, norm) {
+            return true;
+        }
+        if let Some(rest) = pat.strip_prefix("**/")
+            && simple_glob_match(rest, norm)
+        {
+            return true;
+        }
+        if !pat.contains('/') {
+            let fname = norm.rsplit('/').next().unwrap_or(norm);
+            if simple_glob_match(&pat, fname)
+                || norm.split('/').any(|seg| simple_glob_match(&pat, seg))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    norm == pat || norm.starts_with(&format!("{pat}/"))
 }
 
 fn normalize_ignore_path(raw: &str) -> String {

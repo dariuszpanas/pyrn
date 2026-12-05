@@ -4116,3 +4116,767 @@ def test_sort_reverse():
         asym_plan.selected_files
     );
 }
+
+#[test]
+fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusions_work() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"fanout-demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    // `conftest.py` imports `subprocess` (common for git/tool checks) — must NOT trigger
+    // repo-wide `dynamic_import_suspect` fan-out!
+    base.insert(
+        "tests/conftest.py",
+        b"import subprocess\n\ndef git_rev():\n    return subprocess.check_output(['git', 'rev-parse', 'HEAD'])\n"
+            .to_vec(),
+    );
+    base.insert("src/__init__.py", b"".to_vec());
+    base.insert(
+        "src/math_utils.py",
+        b"def add(a, b):\n    return a + b\n".to_vec(),
+    );
+    base.insert(
+        "src/str_utils.py",
+        b"def shout(s):\n    return s.upper()\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_math.py",
+        b"from src.math_utils import add\n\ndef test_add():\n    assert add(1, 2) == 3\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_str.py",
+        b"from src.str_utils import shout\n\ndef test_shout():\n    assert shout('a') == 'A'\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_old.py",
+        b"def test_old():\n    assert True\n".to_vec(),
+    );
+
+    // 1. Editing `src/math_utils.py` selects ONLY `tests/test_math.py` (subprocess in conftest
+    //    must NOT fan out to `tests/test_str.py` or `tests/test_old.py`).
+    let mut edit_math = base.clone();
+    edit_math.insert(
+        "src/math_utils.py",
+        b"def add(a, b):\n    return a + b + 0\n".to_vec(),
+    );
+    let plan_math = plan_python_tests(Some(&base), &edit_math, None, &PlanOptions::default());
+    assert_eq!(
+        plan_math.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        plan_math.selected_files,
+        vec!["tests/test_math.py".to_owned()]
+    );
+    assert!(plan_math.impact.dynamic_import_sources.is_empty());
+
+    // 2. Deleting an unreferenced test file (`tests/test_old.py`) with subprocess in conftest
+    //    must NOT fail closed to `FullVerified` and must select 0 tests.
+    let mut del_old = base.clone();
+    del_old.remove("tests/test_old.py");
+    let plan_del_old = plan_python_tests(Some(&base), &del_old, None, &PlanOptions::default());
+    assert_eq!(
+        plan_del_old.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "deleting unreferenced test file with subprocess in conftest must not fail closed: {:?}",
+        plan_del_old.impact.full_fallback_reasons
+    );
+    assert!(plan_del_old.selected_files.is_empty());
+
+    // 3. Real dynamic importer (`src/plugins.py` calling `importlib.import_module(name)`) names
+    //    the offending module & reason in `dynamic_import_sources` and per-test reasons, AND
+    //    can be exempted via config or `PlanOptions::extra_exempt_dynamic_imports`!
+    let mut dyn_base = base.clone();
+    dyn_base.insert(
+        "src/plugins.py",
+        b"import importlib\n\ndef load_plugin(name):\n    return importlib.import_module(name)\n"
+            .to_vec(),
+    );
+    dyn_base.insert(
+        "tests/test_plugins.py",
+        b"from src.plugins import load_plugin\n\ndef test_load():\n    assert callable(load_plugin)\n"
+            .to_vec(),
+    );
+    let mut dyn_edit_math = dyn_base.clone();
+    dyn_edit_math.insert(
+        "src/math_utils.py",
+        b"def add(a, b):\n    return a + b + 0\n".to_vec(),
+    );
+    let dyn_plan = plan_python_tests(
+        Some(&dyn_base),
+        &dyn_edit_math,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        dyn_plan.selected_files,
+        vec![
+            "tests/test_math.py".to_owned(),
+            "tests/test_plugins.py".to_owned(),
+        ]
+    );
+    assert_eq!(dyn_plan.impact.dynamic_import_sources.len(), 1);
+    assert_eq!(
+        dyn_plan.impact.dynamic_import_sources[0].module,
+        "src/plugins.py"
+    );
+    assert_eq!(
+        dyn_plan.impact.dynamic_import_sources[0].affected_test_count,
+        1
+    );
+    assert!(
+        dyn_plan.impact.dynamic_import_sources[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("import_module")),
+        "expected import_module reason, got {:?}",
+        dyn_plan.impact.dynamic_import_sources[0].reasons
+    );
+    let plug_impact = dyn_plan
+        .impact
+        .impacted
+        .iter()
+        .find(|i| i.test_file == "tests/test_plugins.py")
+        .expect("test_plugins.py impacted");
+    assert!(
+        plug_impact
+            .reasons
+            .iter()
+            .any(|r| r == "dynamic_import_suspect:src/math_utils.py via src/plugins.py"),
+        "expected importer module in dynamic_import_suspect reason, got {:?}",
+        plug_impact.reasons
+    );
+
+    // Exempting `src/plugins.py` via PlanOptions (by path OR dotted module name) stops
+    // speculative fan-out while preserving direct static edges when `src/plugins.py` itself changes!
+    for exempt_val in ["src/plugins.py", "src.plugins"] {
+        let exempt_plan = plan_python_tests(
+            Some(&dyn_base),
+            &dyn_edit_math,
+            None,
+            &PlanOptions {
+                extra_exempt_dynamic_imports: vec![exempt_val.to_owned()],
+                ..PlanOptions::default()
+            },
+        );
+        assert_eq!(
+            exempt_plan.selected_files,
+            vec!["tests/test_math.py".to_owned()],
+            "exempt_dynamic_imports={exempt_val} must suppress speculative fan-out"
+        );
+        assert!(exempt_plan.impact.dynamic_import_sources.is_empty());
+
+        // Direct edit to `src/plugins.py` MUST still select `tests/test_plugins.py`!
+        let mut edit_plugins = dyn_base.clone();
+        edit_plugins.insert(
+            "src/plugins.py",
+            b"import importlib\n\ndef load_plugin(name):\n    return importlib.import_module(name.strip())\n"
+                .to_vec(),
+        );
+        let direct_plan = plan_python_tests(
+            Some(&dyn_base),
+            &edit_plugins,
+            None,
+            &PlanOptions {
+                extra_exempt_dynamic_imports: vec![exempt_val.to_owned()],
+                ..PlanOptions::default()
+            },
+        );
+        assert_eq!(
+            direct_plan.selected_files,
+            vec!["tests/test_plugins.py".to_owned()],
+            "exempting dynamic fan-out must preserve direct static imports of src/plugins.py"
+        );
+    }
+
+    // 4. `tia_exclude` skips edits and deletions (and records them in `excluded_changed_files`)
+    //    without failing closed, while candidate `.pyrn.toml` edits cannot weaken base policy!
+    let mut excl_base = dyn_base.clone();
+    excl_base.insert(
+        ".pyrn.toml",
+        b"[tia]\ntia_exclude = [\"deploy/**\", \"scripts/legacy.py\"]\nexempt_dynamic_imports = [\"src/plugins.py\"]\n"
+            .to_vec(),
+    );
+    excl_base.insert("deploy/custom.cfg", b"key = 1\n".to_vec());
+    excl_base.insert("scripts/legacy.py", b"OLD = 1\n".to_vec());
+    let mut excl_cand = excl_base.clone();
+    excl_cand.remove("deploy/custom.cfg");
+    excl_cand.remove("scripts/legacy.py");
+    let excl_plan = plan_python_tests(Some(&excl_base), &excl_cand, None, &PlanOptions::default());
+    assert_eq!(
+        excl_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(excl_plan.selected_files.is_empty());
+    assert_eq!(
+        excl_plan.impact.excluded_changed_files,
+        vec![
+            "deploy/custom.cfg".to_owned(),
+            "scripts/legacy.py".to_owned(),
+        ]
+    );
+
+    // Security: untrusted candidate PR adding `tia_exclude` or `exempt_dynamic_imports` in
+    // `.pyrn.toml` must NOT weaken `base_tree` policy!
+    let mut sec_cand = dyn_base.clone();
+    sec_cand.insert(
+        ".pyrn.toml",
+        b"[tia]\ntia_exclude = [\"src/**\"]\nexempt_dynamic_imports = [\"src/plugins.py\"]\n"
+            .to_vec(),
+    );
+    sec_cand.insert(
+        "src/math_utils.py",
+        b"def add(a, b):\n    return a - b\n".to_vec(),
+    );
+    let sec_plan = plan_python_tests(Some(&dyn_base), &sec_cand, None, &PlanOptions::default());
+    assert_eq!(
+        sec_plan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "candidate edit to .pyrn.toml must still trigger FullVerified"
+    );
+    assert!(sec_plan.impact.excluded_changed_files.is_empty());
+
+    // 5. Unreferenced Helm chart & repo metadata deletions stay `StrictImpacted` with 0 tests,
+    //    while unknown `deploy/mystery.cfg` still fails closed and referenced assets still select!
+    let mut ops_base = base.clone();
+    ops_base.insert(
+        "charts/api/Chart.yaml",
+        b"apiVersion: v2\nname: api\nversion: 1.0.0\n".to_vec(),
+    );
+    ops_base.insert("charts/api/values.yaml", b"replicas: 1\n".to_vec());
+    ops_base.insert("charts/api/values.prod.yaml", b"replicas: 3\n".to_vec());
+    ops_base.insert(
+        "charts/api/templates/deployment.yaml",
+        b"kind: Deployment\n".to_vec(),
+    );
+    ops_base.insert("charts/api/.helmignore", b"*.swp\n".to_vec());
+    ops_base.insert(".github/dependabot.yml", b"version: 2\n".to_vec());
+    ops_base.insert("CODEOWNERS", b"* @maintainers\n".to_vec());
+    ops_base.insert("mkdocs.yml", b"site_name: demo\n".to_vec());
+    ops_base.insert("deploy/mystery.cfg", b"secret_knob = 1\n".to_vec());
+
+    // Delete entire Helm chart + dependabot + CODEOWNERS + mkdocs.yml -> 0 tests, StrictImpacted!
+    let mut del_ops = ops_base.clone();
+    for p in [
+        "charts/api/Chart.yaml",
+        "charts/api/values.yaml",
+        "charts/api/values.prod.yaml",
+        "charts/api/templates/deployment.yaml",
+        "charts/api/.helmignore",
+        ".github/dependabot.yml",
+        "CODEOWNERS",
+        "mkdocs.yml",
+    ] {
+        del_ops.remove(p);
+    }
+    let del_ops_plan = plan_python_tests(Some(&ops_base), &del_ops, None, &PlanOptions::default());
+    assert_eq!(
+        del_ops_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "deleting unreferenced Helm chart and repo metadata must not fail closed: {:?}",
+        del_ops_plan.impact.full_fallback_reasons
+    );
+    assert!(del_ops_plan.selected_files.is_empty());
+
+    // Deleting unknown `deploy/mystery.cfg` MUST still fail closed under default `unknown_path_policy=full`!
+    let mut del_mystery = ops_base.clone();
+    del_mystery.remove("deploy/mystery.cfg");
+    let mystery_plan =
+        plan_python_tests(Some(&ops_base), &del_mystery, None, &PlanOptions::default());
+    assert_eq!(
+        mystery_plan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "deleting unknown unmapped deploy/mystery.cfg must still fail closed"
+    );
+
+    // Deleting a Helm file that IS explicitly read by a test MUST still select that test!
+    let mut ref_base = ops_base.clone();
+    ref_base.insert(
+        "tests/test_chart.py",
+        b"from pathlib import Path\ndef test_vals():\n    assert 'replicas' in Path('charts/api/values.yaml').read_text()\n"
+            .to_vec(),
+    );
+    let mut del_ref_vals = ref_base.clone();
+    del_ref_vals.remove("charts/api/values.yaml");
+    let ref_plan = plan_python_tests(
+        Some(&ref_base),
+        &del_ref_vals,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        ref_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        ref_plan.selected_files,
+        vec!["tests/test_chart.py".to_owned()],
+        "deleting a Helm file explicitly referenced by a test must still select that test"
+    );
+
+    // 6. Deleting an unreferenced file under `ignore` stays StrictImpacted with 0 tests, while
+    //    editing an `ignore`d helper statically imported by an active test still selects that test!
+    let mut ign_base = base.clone();
+    ign_base.insert(".pyrn.toml", b"ignore = [\"tests/vendor\"]\n".to_vec());
+    ign_base.insert(
+        "tests/vendor/test_vendored.py",
+        b"def test_v(): assert True\n".to_vec(),
+    );
+    ign_base.insert("tests/vendor/helper.py", b"VAL = 1\n".to_vec());
+    ign_base.insert(
+        "tests/test_uses_vendor_helper.py",
+        b"from tests.vendor.helper import VAL\ndef test_h(): assert VAL == 1\n".to_vec(),
+    );
+    let mut del_ign = ign_base.clone();
+    del_ign.remove("tests/vendor/test_vendored.py");
+    let del_ign_plan = plan_python_tests(Some(&ign_base), &del_ign, None, &PlanOptions::default());
+    assert_eq!(
+        del_ign_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(del_ign_plan.selected_files.is_empty());
+
+    let mut edit_ign_helper = ign_base.clone();
+    edit_ign_helper.insert("tests/vendor/helper.py", b"VAL = 2\n".to_vec());
+    let edit_ign_plan = plan_python_tests(
+        Some(&ign_base),
+        &edit_ign_helper,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        edit_ign_plan.selected_files,
+        vec!["tests/test_uses_vendor_helper.py".to_owned()]
+    );
+
+    // Security: untrusted candidate PR adding a fake `deploy/Chart.yaml` alongside editing
+    // `deploy/values.yaml` (not a Helm chart in `base_tree`) MUST fail closed to `FullVerified`!
+    let mut spoof_base = base.clone();
+    spoof_base.insert("deploy/values.yaml", b"replicas: 1\n".to_vec());
+    let mut spoof_cand = spoof_base.clone();
+    spoof_cand.insert(
+        "deploy/Chart.yaml",
+        b"apiVersion: v2\nname: spoof\n".to_vec(),
+    );
+    spoof_cand.insert("deploy/values.yaml", b"replicas: 99\n".to_vec());
+    let spoof_plan = plan_python_tests(
+        Some(&spoof_base),
+        &spoof_cand,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        spoof_plan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "candidate-added Chart.yaml must not mark non-Helm deploy/values.yaml as safe"
+    );
+
+    // 7. Subprocess Python execution: ALL Python subprocess invocations (`-m cli`, `-P -m cli`,
+    //    `scripts/runner.py`, `-m pytest`, aliased `from subprocess import run`) fail closed onto
+    //    `dynamic_import_suspect` (naming the module and reason in `dynamic_import_sources`) AND
+    //    still record static `-m` module edges so users who explicitly exempt them via
+    //    `exempt_dynamic_imports` keep direct `cli.py` tracking, while non-Python external binaries
+    //    (`git`, `/usr/bin/git`) avoid speculative fan-out.
+    let mut sub_base = InMemoryTree::default();
+    sub_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"sub-demo\"\n".to_vec(),
+    );
+    sub_base.insert("cli.py", b"def main():\n    return 'v1'\n".to_vec());
+    sub_base.insert("other.py", b"X = 1\n".to_vec());
+    sub_base.insert(
+        "tests/test_cli_static.py",
+        b"import cli\ndef test_static():\n    assert cli.main() == 'v1'\n".to_vec(),
+    );
+    sub_base.insert(
+        "tests/test_other_static.py",
+        b"import other\ndef test_other():\n    assert other.X == 1\n".to_vec(),
+    );
+    sub_base.insert(
+        "tests/test_cli_subproc.py",
+        b"import subprocess, sys\ndef test_subproc():\n    subprocess.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    sub_base.insert(
+        "tests/test_git_subproc.py",
+        b"import subprocess\ndef test_git():\n    subprocess.run(['git', 'status'], check=True)\n"
+            .to_vec(),
+    );
+
+    // Editing `cli.py` selects BOTH `test_cli_static.py` AND `test_cli_subproc.py`, without
+    // pulling in `test_git_subproc.py`, and surfaces `subprocess.run(python -m cli)`.
+    let mut sub_edit_cli = sub_base.clone();
+    sub_edit_cli.insert("cli.py", b"def main():\n    return 'v2'\n".to_vec());
+    let sub_cli_plan = plan_python_tests(
+        Some(&sub_base),
+        &sub_edit_cli,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        sub_cli_plan.selected_files,
+        vec![
+            "tests/test_cli_static.py".to_owned(),
+            "tests/test_cli_subproc.py".to_owned(),
+        ],
+        "subprocess [sys.executable, '-m', 'cli'] must select test_cli_subproc without git fan-out"
+    );
+    assert!(
+        sub_cli_plan
+            .impact
+            .dynamic_import_sources
+            .iter()
+            .any(|s| s.module == "tests/test_cli_subproc.py"
+                && s.reasons
+                    .iter()
+                    .any(|r| r == "subprocess.run(python -m cli)")),
+        "Python -m subprocess must surface explicit reason in dynamic_import_sources: {:?}",
+        sub_cli_plan.impact.dynamic_import_sources
+    );
+
+    // Inherited `PYTHONPATH` mutation + `[sys.executable, '-P', '-m', 'cli']`: editing `tools/cli.py`
+    // MUST still select the subprocess test even when another test statically imports `tools.cli`.
+    let mut pyenv_base = sub_base.clone();
+    pyenv_base.insert("tools/__init__.py", b"".to_vec());
+    pyenv_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
+    pyenv_base.insert(
+        "tests/test_tools_static.py",
+        b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
+    );
+    pyenv_base.insert(
+        "tests/test_pypath_subproc.py",
+        b"import subprocess, sys\ndef test_pp(monkeypatch):\n    monkeypatch.setenv('PYTHONPATH', 'tools')\n    subprocess.run([sys.executable, '-P', '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    let mut pyenv_edit = pyenv_base.clone();
+    pyenv_edit.insert("tools/cli.py", b"def run():\n    return 2\n".to_vec());
+    let pyenv_plan = plan_python_tests(
+        Some(&pyenv_base),
+        &pyenv_edit,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        pyenv_plan
+            .selected_files
+            .contains(&"tests/test_pypath_subproc.py".to_owned()),
+        "PYTHONPATH + -P -m cli must fail closed when tools/cli.py changes: {:?}",
+        pyenv_plan.selected_files
+    );
+
+    // Exempting `tests/test_cli_subproc.py` via `exempt_dynamic_imports` suppresses speculative
+    // fan-out on `other.py` while STILL keeping its direct static edge to `cli.py` active!
+    let exempt_sub_opts = PlanOptions {
+        extra_exempt_dynamic_imports: vec!["tests/test_cli_subproc.py".to_owned()],
+        ..PlanOptions::default()
+    };
+    let mut sub_edit_other = sub_base.clone();
+    sub_edit_other.insert("other.py", b"X = 2\n".to_vec());
+    let exempt_other_plan =
+        plan_python_tests(Some(&sub_base), &sub_edit_other, None, &exempt_sub_opts);
+    assert_eq!(
+        exempt_other_plan.selected_files,
+        vec!["tests/test_other_static.py".to_owned()],
+        "exempted Python subprocess test must not fan out on unrelated other.py"
+    );
+    let exempt_cli_plan = plan_python_tests(Some(&sub_base), &sub_edit_cli, None, &exempt_sub_opts);
+    assert_eq!(
+        exempt_cli_plan.selected_files,
+        vec![
+            "tests/test_cli_static.py".to_owned(),
+            "tests/test_cli_subproc.py".to_owned(),
+        ],
+        "exempted Python -m subprocess test must retain its direct static edge to cli.py"
+    );
+
+    // Script-directory shadowing: when both root `helper.py` and `scripts/helper.py` exist,
+    // `python scripts/runner.py` loads `scripts/helper.py` first (`sys.path[0] = scripts/`).
+    // Editing `scripts/helper.py` MUST select BOTH the static importer and the subprocess test!
+    let mut script_base = sub_base.clone();
+    script_base.insert("helper.py", b"VAL = 'root'\n".to_vec());
+    script_base.insert("scripts/__init__.py", b"".to_vec());
+    script_base.insert("scripts/helper.py", b"VAL = 'shadow1'\n".to_vec());
+    script_base.insert(
+        "scripts/runner.py",
+        b"import helper\nprint(helper.VAL)\n".to_vec(),
+    );
+    script_base.insert(
+        "tests/test_scripts_helper_static.py",
+        b"from scripts import helper\ndef test_h():\n    assert helper.VAL\n".to_vec(),
+    );
+    script_base.insert(
+        "tests/test_script_subproc.py",
+        b"import subprocess, sys\ndef test_script():\n    subprocess.run([sys.executable, 'scripts/runner.py'], check=True)\n".to_vec(),
+    );
+    let mut script_edit_shadow = script_base.clone();
+    script_edit_shadow.insert("scripts/helper.py", b"VAL = 'shadow2'\n".to_vec());
+    let script_shadow_plan = plan_python_tests(
+        Some(&script_base),
+        &script_edit_shadow,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        script_shadow_plan
+            .selected_files
+            .contains(&"tests/test_scripts_helper_static.py".to_owned())
+            && script_shadow_plan
+                .selected_files
+                .contains(&"tests/test_script_subproc.py".to_owned()),
+        "editing shadowed scripts/helper.py must still select subprocess script test: {:?}",
+        script_shadow_plan.selected_files
+    );
+
+    // Non-repo runner module (`-m pytest`) and unresolved dynamic `-m` MUST fail closed onto
+    // `dynamic_import_suspect` and report the offending test module in `dynamic_import_sources`!
+    let mut sub_dyn_base = sub_base.clone();
+    sub_dyn_base.insert(
+        "tests/test_dyn_subproc.py",
+        b"import subprocess, sys\ndef test_dyn(mod):\n    subprocess.run([sys.executable, '-m', mod], check=True)\n".to_vec(),
+    );
+    sub_dyn_base.insert(
+        "tests/test_pytest_mod_subproc.py",
+        b"import subprocess, sys\ndef test_pm():\n    subprocess.run([sys.executable, '-m', 'pytest', 'tests/test_cli_static.py'], check=True)\n".to_vec(),
+    );
+    let mut sub_dyn_edit = sub_dyn_base.clone();
+    sub_dyn_edit.insert("cli.py", b"def main():\n    return 'v3'\n".to_vec());
+    let sub_dyn_plan = plan_python_tests(
+        Some(&sub_dyn_base),
+        &sub_dyn_edit,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        sub_dyn_plan
+            .selected_files
+            .contains(&"tests/test_dyn_subproc.py".to_owned())
+            && sub_dyn_plan
+                .selected_files
+                .contains(&"tests/test_pytest_mod_subproc.py".to_owned()),
+        "dynamic -m and external runner -m pytest subprocesses must fail closed: {:?}",
+        sub_dyn_plan.selected_files
+    );
+    assert!(
+        sub_dyn_plan
+            .impact
+            .dynamic_import_sources
+            .iter()
+            .any(|s| s.module == "tests/test_pytest_mod_subproc.py"
+                && s.reasons
+                    .iter()
+                    .any(|r| r == "subprocess.run(python -m pytest)")),
+        "external runner -m pytest must surface subprocess.run(python -m pytest): {:?}",
+        sub_dyn_plan.impact.dynamic_import_sources
+    );
+    assert!(
+        sub_dyn_plan
+            .impact
+            .dynamic_import_sources
+            .iter()
+            .any(|s| s.module == "tests/test_dyn_subproc.py"),
+        "unresolved dynamic subprocess must surface in dynamic_import_sources: {:?}",
+        sub_dyn_plan.impact.dynamic_import_sources
+    );
+
+    // 8. Code files sharing metadata stems (`app/security.py`, `app/changes.py`, `app/history.py`)
+    //    MUST NOT be classified as safe non-code metadata!
+    for code_path in ["app/security.py", "app/changes.py", "app/history.py"] {
+        let mut code_base = base.clone();
+        code_base.insert(code_path, b"TOKEN = 'a'\n".to_vec());
+        let mut code_edit = code_base.clone();
+        code_edit.insert(code_path, b"TOKEN = 'b'\n".to_vec());
+        let code_plan =
+            plan_python_tests(Some(&code_base), &code_edit, None, &PlanOptions::default());
+        assert_eq!(
+            code_plan.impact.effective_tier,
+            ConfidenceTier::FullVerified,
+            "unmapped Python module {code_path} must fail closed, not be treated as safe metadata"
+        );
+    }
+
+    // 9. Python subprocess with `cwd=` override (`subprocess.run([sys.executable, '-m', 'cli'], cwd='tools')`)
+    //    MUST fail closed so editing `tools/cli.py` still selects the subprocess test even when
+    //    another test statically imports `tools.cli`.
+    let mut cwd_base = InMemoryTree::default();
+    cwd_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"cwd-demo\"\n".to_vec(),
+    );
+    cwd_base.insert("tools/__init__.py", b"".to_vec());
+    cwd_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
+    cwd_base.insert(
+        "tests/test_tools_static.py",
+        b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
+    );
+    cwd_base.insert(
+        "tests/test_tools_cwd_subproc.py",
+        b"import subprocess, sys\ndef test_cwd():\n    subprocess.run([sys.executable, '-m', 'cli'], cwd='tools', check=True)\n".to_vec(),
+    );
+    let mut cwd_edit = cwd_base.clone();
+    cwd_edit.insert("tools/cli.py", b"def run():\n    return 2\n".to_vec());
+    let cwd_plan = plan_python_tests(Some(&cwd_base), &cwd_edit, None, &PlanOptions::default());
+    assert!(
+        cwd_plan
+            .selected_files
+            .contains(&"tests/test_tools_cwd_subproc.py".to_owned()),
+        "subprocess Python -m with cwd='tools' must fail closed and select test when tools/cli.py changes: {:?}",
+        cwd_plan.selected_files
+    );
+
+    // 10. `tia_exclude` MUST also suppress `raw_source_dependency` propagation when a test calls
+    //     `open('data.json')` on an excluded file!
+    let mut raw_base = InMemoryTree::default();
+    raw_base.insert(
+        ".pyrn.toml",
+        b"[tia]\ntia_exclude = [\"data.json\"]\n".to_vec(),
+    );
+    raw_base.insert("data.json", b"{\"v\": 1}\n".to_vec());
+    raw_base.insert(
+        "tests/test_reads_data.py",
+        b"def test_data():\n    assert open('data.json').read()\n".to_vec(),
+    );
+    let mut raw_edit = raw_base.clone();
+    raw_edit.insert("data.json", b"{\"v\": 2}\n".to_vec());
+    let raw_plan = plan_python_tests(Some(&raw_base), &raw_edit, None, &PlanOptions::default());
+    assert_eq!(
+        raw_plan.impact.excluded_changed_files,
+        vec!["data.json".to_owned()]
+    );
+    assert!(
+        raw_plan.selected_files.is_empty(),
+        "tia_exclude must also suppress raw_source_dependency propagation, got {:?}",
+        raw_plan.selected_files
+    );
+
+    // 11. Positional Popen/subprocess.run args (which can pass `executable`/`shell`/`cwd`/`env`
+    //     positionally) and aliased Python subprocess imports (`from subprocess import run`,
+    //     `import subprocess as sp`) MUST fail closed, while aliased non-Python `git` stays free
+    //     from fan-out unless a reachable transitive helper mutates `PATH`.
+    let mut alias_base = sub_base.clone();
+    alias_base.insert("tools/__init__.py", b"".to_vec());
+    alias_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
+    alias_base.insert(
+        "tests/test_tools_static.py",
+        b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_popen_positional.py",
+        b"import subprocess, sys\ndef test_pos():\n    subprocess.Popen(['git', 'status'], -1, sys.executable)\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_from_run_alias.py",
+        b"from subprocess import run\nimport sys\ndef test_a():\n    run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_sp_alias.py",
+        b"import subprocess as sp, sys\ndef test_b():\n    sp.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_sp_git_alias.py",
+        b"import subprocess as sp\ndef test_g(monkeypatch):\n    monkeypatch.setenv('DEBUG', '1')\n    sp.run(['git', 'status'], check=True)\n"
+            .to_vec(),
+    );
+    alias_base.insert("helpers/__init__.py", b"".to_vec());
+    alias_base.insert(
+        "helpers/patch_path.py",
+        b"import os\ndef prepend_tools():\n    os.environ['PATH'] = 'tools:' + os.environ.get('PATH', '')\n".to_vec(),
+    );
+    alias_base.insert(
+        "helpers/setup_env.py",
+        b"from helpers.patch_path import prepend_tools\ndef prepare():\n    prepend_tools()\n"
+            .to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_transitive_path_git.py",
+        b"import subprocess\nfrom helpers.setup_env import prepare\ndef test_t():\n    prepare()\n    subprocess.run(['git', 'status'], check=True)\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_abs_git_with_path.py",
+        b"import subprocess\nfrom helpers.setup_env import prepare\ndef test_abs():\n    prepare()\n    subprocess.run(['/usr/bin/git', 'status'], check=True)\n".to_vec(),
+    );
+
+    let mut alias_edit_cli = alias_base.clone();
+    alias_edit_cli.insert("cli.py", b"def main():\n    return 'v9'\n".to_vec());
+    let alias_cli_plan = plan_python_tests(
+        Some(&alias_base),
+        &alias_edit_cli,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        alias_cli_plan
+            .selected_files
+            .contains(&"tests/test_from_run_alias.py".to_owned())
+            && alias_cli_plan
+                .selected_files
+                .contains(&"tests/test_sp_alias.py".to_owned())
+            && alias_cli_plan
+                .selected_files
+                .contains(&"tests/test_popen_positional.py".to_owned())
+            && alias_cli_plan
+                .selected_files
+                .contains(&"tests/test_transitive_path_git.py".to_owned()),
+        "aliased Python subprocesses, positional Popen args, and transitive PATH mutation + bare git must fail closed: {:?}",
+        alias_cli_plan.selected_files
+    );
+    assert!(
+        !alias_cli_plan
+            .selected_files
+            .contains(&"tests/test_sp_git_alias.py".to_owned()),
+        "non-PATH setenv + aliased git subprocess must not trigger fan-out: {:?}",
+        alias_cli_plan.selected_files
+    );
+    assert!(
+        !alias_cli_plan
+            .selected_files
+            .contains(&"tests/test_abs_git_with_path.py".to_owned()),
+        "system absolute /usr/bin/git ignores PATH mutation and must not trigger fan-out: {:?}",
+        alias_cli_plan.selected_files
+    );
+
+    // 12. Escaping subprocess module references (`self.proc = subprocess; self.proc.run(...)`),
+    //     repository-local executable wrappers (`tools/git`), and `env=` PATH overrides MUST
+    //     fail closed, while inert attributes (`subprocess.PIPE`, `subprocess.CalledProcessError`)
+    //     MUST NOT falsely poison normal `subprocess.run(['git', 'status'], stdout=subprocess.PIPE)`.
+    let mut esc_base = sub_base.clone();
+    esc_base.insert(
+        "tests/test_git_pipe.py",
+        b"import subprocess\ndef test_gp():\n    try:\n        subprocess.run(['git', 'status'], stdout=subprocess.PIPE, check=True)\n    except subprocess.CalledProcessError:\n        pass\n".to_vec(),
+    );
+    esc_base.insert(
+        "tests/test_escaped_mod.py",
+        b"import subprocess, sys\nclass Runner:\n    def go(self):\n        self.proc = subprocess\n        self.proc.run([sys.executable, '-m', 'cli'], check=True)\ndef test_e():\n    Runner().go()\n".to_vec(),
+    );
+    esc_base.insert(
+        "tests/test_repo_local_git.py",
+        b"import subprocess\ndef test_local_git():\n    subprocess.run(['tools/git', 'status'], check=True)\n".to_vec(),
+    );
+    esc_base.insert(
+        "tests/test_env_path_git.py",
+        b"import subprocess\ndef test_env_git():\n    subprocess.run(['git', 'status'], env={'PATH': 'tools'}, check=True)\n".to_vec(),
+    );
+    let mut esc_edit = esc_base.clone();
+    esc_edit.insert("cli.py", b"def main():\n    return 'v10'\n".to_vec());
+    let esc_plan = plan_python_tests(Some(&esc_base), &esc_edit, None, &PlanOptions::default());
+    assert!(
+        esc_plan
+            .selected_files
+            .contains(&"tests/test_escaped_mod.py".to_owned())
+            && esc_plan
+                .selected_files
+                .contains(&"tests/test_repo_local_git.py".to_owned())
+            && esc_plan
+                .selected_files
+                .contains(&"tests/test_env_path_git.py".to_owned()),
+        "escaped subprocess module, tools/git wrapper, and env= override must fail closed: {:?}",
+        esc_plan.selected_files
+    );
+    assert!(
+        !esc_plan
+            .selected_files
+            .contains(&"tests/test_git_pipe.py".to_owned()),
+        "subprocess.PIPE / CalledProcessError must not trigger false fan-out: {:?}",
+        esc_plan.selected_files
+    );
+}

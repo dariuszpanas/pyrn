@@ -37,6 +37,12 @@ pub struct PlanOptions {
     /// When `true` (resolved from a trusted git base or fail-closed fallback), keeps Django
     /// project classification enabled even if candidate edits removed Django markers/imports.
     pub trusted_is_django_project: bool,
+    /// Extra repository-relative paths or glob patterns excluded from TIA impact triggering
+    /// (merged with `.pyrn.toml` `tia_exclude`).
+    pub extra_tia_exclude: Vec<String>,
+    /// Extra module paths, dotted names, or globs exempted from `dynamic_import_suspect` fan-out
+    /// (merged with `.pyrn.toml` `exempt_dynamic_imports`).
+    pub extra_exempt_dynamic_imports: Vec<String>,
 }
 
 impl Default for PlanOptions {
@@ -52,6 +58,8 @@ impl Default for PlanOptions {
             extra_ignore: Vec::new(),
             extra_ignore_globs: Vec::new(),
             trusted_is_django_project: false,
+            extra_tia_exclude: Vec::new(),
+            extra_exempt_dynamic_imports: Vec::new(),
         }
     }
 }
@@ -142,6 +150,7 @@ pub fn plan_python_tests(
         _ => PyrnConfig::from_tree(candidate_tree),
     };
     auth_project.extend_ignores(&opts.extra_ignore, &opts.extra_ignore_globs);
+    auth_project.extend_tia_exclusions(&opts.extra_tia_exclude, &opts.extra_exempt_dynamic_imports);
 
     let mut base_graph_cfg = GraphConfig::from_project(auth_project.clone());
     base_graph_cfg.platform_tag = opts.platform_tag.clone();
