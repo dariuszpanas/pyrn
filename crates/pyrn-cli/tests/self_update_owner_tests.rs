@@ -536,14 +536,19 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
 
     // When `uv` is unavailable on PATH, non-dry-run self update must fail clearly without fallback.
     let uv_venv_missing_out = Command::new(&uv_venv_pyrn)
-        .args(["self", "update"])
+        .args(["--plain", "self", "update"])
         .env("PATH", &restricted_path)
         .output()
         .expect("uv-venv self update without uv");
     assert!(!uv_venv_missing_out.status.success());
     let missing_err = String::from_utf8_lossy(&uv_venv_missing_out.stderr);
+    let missing_err_flat = missing_err
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        missing_err.contains("was not found on PATH"),
+        missing_err_flat.contains("was not found on PATH"),
         "expected missing-uv diagnostic, got: {missing_err}"
     );
 
@@ -755,17 +760,22 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
 
     // Non-dry-run with missing `uv` fails cleanly without mutating or falling back.
     let tool_missing_out = Command::new(&tool_pyrn)
-        .args(["self", "update"])
+        .args(["--plain", "self", "update"])
         .env("PATH", &restricted_path)
         .env("UV_TOOL_DIR", &decoy_tool_dir)
         .env("UV_TOOL_BIN_DIR", &decoy_tool_bin)
         .output()
         .expect("uv-tool self update without uv");
     assert!(!tool_missing_out.status.success());
+    let tool_missing_err = String::from_utf8_lossy(&tool_missing_out.stderr);
+    let tool_missing_flat = tool_missing_err
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        String::from_utf8_lossy(&tool_missing_out.stderr).contains("was not found on PATH"),
-        "expected missing-uv error: {}",
-        String::from_utf8_lossy(&tool_missing_out.stderr)
+        tool_missing_flat.contains("was not found on PATH"),
+        "expected missing-uv error: {tool_missing_err}"
     );
 
     // Non-dry-run with fake `uv` proves exact UV_TOOL_DIR / UV_TOOL_BIN_DIR forwarding.
