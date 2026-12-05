@@ -4470,4 +4470,122 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
         ConfidenceTier::FullVerified,
         "candidate-added Chart.yaml must not mark non-Helm deploy/values.yaml as safe"
     );
+
+    // 7. Subprocess Python execution: `[sys.executable, "-m", "cli"]` resolves to an exact static
+    //    module edge (no repo-wide fan-out on unrelated modules, while editing `cli.py` selects
+    //    BOTH static importers and the subprocess test), `[sys.executable, "scripts/runner.py"]`
+    //    resolves to a transitive script edge, and unresolved Python/dynamic subprocess calls still
+    //    fail closed with explicit `dynamic_import_sources`.
+    let mut sub_base = InMemoryTree::default();
+    sub_base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"sub-demo\"\n".to_vec(),
+    );
+    sub_base.insert("cli.py", b"def main():\n    return 'v1'\n".to_vec());
+    sub_base.insert("other.py", b"def helper():\n    return 1\n".to_vec());
+    sub_base.insert(
+        "scripts/runner.py",
+        b"from other import helper\nprint(helper())\n".to_vec(),
+    );
+    sub_base.insert(
+        "tests/test_cli_static.py",
+        b"import cli\ndef test_static():\n    assert cli.main() == 'v1'\n".to_vec(),
+    );
+    sub_base.insert(
+        "tests/test_cli_subproc.py",
+        b"import subprocess, sys\ndef test_subproc():\n    subprocess.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    sub_base.insert(
+        "tests/test_script_subproc.py",
+        b"import subprocess, sys\ndef test_script():\n    subprocess.run([sys.executable, 'scripts/runner.py'], check=True)\n".to_vec(),
+    );
+    sub_base.insert(
+        "tests/test_git_subproc.py",
+        b"import subprocess\ndef test_git():\n    subprocess.run(['git', 'status'], check=True)\n"
+            .to_vec(),
+    );
+
+    // Editing `cli.py` MUST select BOTH `test_cli_static.py` AND `test_cli_subproc.py`, without
+    // pulling in `test_git_subproc.py` or `test_script_subproc.py`.
+    let mut sub_edit_cli = sub_base.clone();
+    sub_edit_cli.insert("cli.py", b"def main():\n    return 'v2'\n".to_vec());
+    let sub_cli_plan = plan_python_tests(
+        Some(&sub_base),
+        &sub_edit_cli,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        sub_cli_plan.selected_files,
+        vec![
+            "tests/test_cli_static.py".to_owned(),
+            "tests/test_cli_subproc.py".to_owned(),
+        ],
+        "subprocess [sys.executable, '-m', 'cli'] must track cli.py without unrelated fan-out"
+    );
+    assert!(sub_cli_plan.impact.dynamic_import_sources.is_empty());
+
+    // Editing `other.py` (imported by `scripts/runner.py`) MUST transitively select `test_script_subproc.py`
+    // without pulling in `test_cli_subproc.py` or `test_git_subproc.py`.
+    let mut sub_edit_other = sub_base.clone();
+    sub_edit_other.insert("other.py", b"def helper():\n    return 2\n".to_vec());
+    let sub_other_plan = plan_python_tests(
+        Some(&sub_base),
+        &sub_edit_other,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        sub_other_plan.selected_files,
+        vec!["tests/test_script_subproc.py".to_owned()],
+        "subprocess [sys.executable, 'scripts/runner.py'] must track transitive imports of runner.py"
+    );
+
+    // Unresolved dynamic subprocess (`subprocess.run([sys.executable, '-m', target])`) MUST still
+    // fail closed onto `dynamic_import_suspect` and report the offending test module!
+    let mut sub_dyn_base = sub_base.clone();
+    sub_dyn_base.insert(
+        "tests/test_dyn_subproc.py",
+        b"import subprocess, sys\ndef test_dyn(mod):\n    subprocess.run([sys.executable, '-m', mod], check=True)\n".to_vec(),
+    );
+    let mut sub_dyn_edit = sub_dyn_base.clone();
+    sub_dyn_edit.insert("cli.py", b"def main():\n    return 'v3'\n".to_vec());
+    let sub_dyn_plan = plan_python_tests(
+        Some(&sub_dyn_base),
+        &sub_dyn_edit,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        sub_dyn_plan
+            .selected_files
+            .contains(&"tests/test_dyn_subproc.py".to_owned()),
+        "unresolved dynamic python -m subprocess must still fail closed: {:?}",
+        sub_dyn_plan.selected_files
+    );
+    assert!(
+        sub_dyn_plan
+            .impact
+            .dynamic_import_sources
+            .iter()
+            .any(|s| s.module == "tests/test_dyn_subproc.py"),
+        "unresolved dynamic subprocess must surface in dynamic_import_sources: {:?}",
+        sub_dyn_plan.impact.dynamic_import_sources
+    );
+
+    // 8. Code files sharing metadata stems (`app/security.py`, `app/changes.py`, `app/history.py`)
+    //    MUST NOT be classified as safe non-code metadata!
+    for code_path in ["app/security.py", "app/changes.py", "app/history.py"] {
+        let mut code_base = base.clone();
+        code_base.insert(code_path, b"TOKEN = 'a'\n".to_vec());
+        let mut code_edit = code_base.clone();
+        code_edit.insert(code_path, b"TOKEN = 'b'\n".to_vec());
+        let code_plan =
+            plan_python_tests(Some(&code_base), &code_edit, None, &PlanOptions::default());
+        assert_eq!(
+            code_plan.impact.effective_tier,
+            ConfidenceTier::FullVerified,
+            "unmapped Python module {code_path} must fail closed, not be treated as safe metadata"
+        );
+    }
 }

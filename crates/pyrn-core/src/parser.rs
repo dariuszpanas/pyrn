@@ -3328,12 +3328,30 @@ impl ExtractCtx<'_> {
                     if !taints.contains(&tag) {
                         taints.push(tag);
                     }
+                    classify_subprocess_python_exec(
+                        callee,
+                        call,
+                        false,
+                        &mut self.explicit_module_refs,
+                        &mut self.asset_path_refs,
+                        &mut self.uses_unresolvable_dynamic_import,
+                        &mut self.dynamic_import_reasons,
+                    );
                 }
                 if callee == "exec"
                     || callee == "eval"
                     || callee == "pytest.main"
                     || callee.ends_with(".runpytest_inprocess")
                     || callee.ends_with(".runpython")
+                    || callee == "os.system"
+                    || callee == "os.popen"
+                    || callee.starts_with("os.exec")
+                    || callee.starts_with("os.spawn")
+                    || callee == "pty.spawn"
+                    || callee.ends_with(".runpytest")
+                    || callee.ends_with(".runpytest_subprocess")
+                    || callee == "create_subprocess_shell"
+                    || callee.ends_with(".create_subprocess_shell")
                 {
                     self.uses_dynamic_file_exec = true;
                     self.uses_unresolvable_dynamic_import = true;
@@ -3342,12 +3360,23 @@ impl ExtractCtx<'_> {
                 if callee == "subprocess.call"
                     || callee == "Popen"
                     || callee.ends_with(".Popen")
-                    || callee == "os.system"
-                    || callee == "os.popen"
-                    || callee.starts_with("os.exec")
-                    || callee.starts_with("os.spawn")
-                    || callee == "pty.spawn"
-                    || callee == "run_path"
+                    || callee == "create_subprocess_exec"
+                    || callee.ends_with(".create_subprocess_exec")
+                {
+                    self.uses_dynamic_file_exec = true;
+                    let direct_argv = callee == "create_subprocess_exec"
+                        || callee.ends_with(".create_subprocess_exec");
+                    classify_subprocess_python_exec(
+                        callee,
+                        call,
+                        direct_argv,
+                        &mut self.explicit_module_refs,
+                        &mut self.asset_path_refs,
+                        &mut self.uses_unresolvable_dynamic_import,
+                        &mut self.dynamic_import_reasons,
+                    );
+                }
+                if callee == "run_path"
                     || callee.ends_with(".run_path")
                     || callee == "run_module"
                     || callee.ends_with(".run_module")
@@ -3355,13 +3384,7 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".spec_from_file_location")
                     || callee == "SourceFileLoader"
                     || callee.ends_with(".SourceFileLoader")
-                    || callee.ends_with(".runpytest")
-                    || callee.ends_with(".runpytest_subprocess")
                     || callee == "compile"
-                    || callee == "create_subprocess_exec"
-                    || callee.ends_with(".create_subprocess_exec")
-                    || callee == "create_subprocess_shell"
-                    || callee.ends_with(".create_subprocess_shell")
                 {
                     self.uses_dynamic_file_exec = true;
                 }
@@ -4537,6 +4560,337 @@ fn find_call_str_arg<'a>(
 /// (even inside `__init__.py` / `conftest.py` / `settings.py`).
 /// Returns `true` if positional argument 0 was a handled string literal that does not need
 /// re-scanning as a bare string literal.
+fn is_known_non_python_external_binary(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(
+        stem,
+        "git"
+            | "helm"
+            | "kubectl"
+            | "docker"
+            | "podman"
+            | "terraform"
+            | "tofu"
+            | "aws"
+            | "gcloud"
+            | "az"
+            | "gh"
+            | "curl"
+            | "wget"
+            | "jq"
+            | "yq"
+            | "rg"
+            | "grep"
+            | "sed"
+            | "awk"
+            | "cut"
+            | "sort"
+            | "uniq"
+            | "wc"
+            | "head"
+            | "tail"
+            | "cat"
+            | "ls"
+            | "find"
+            | "cp"
+            | "mv"
+            | "rm"
+            | "mkdir"
+            | "chmod"
+            | "chown"
+            | "touch"
+            | "tar"
+            | "gzip"
+            | "gunzip"
+            | "unzip"
+            | "zip"
+            | "xz"
+            | "bzip2"
+            | "rsync"
+            | "ssh"
+            | "scp"
+            | "openssl"
+            | "gpg"
+            | "base64"
+            | "sha256sum"
+            | "md5sum"
+            | "diff"
+            | "patch"
+            | "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | "sleep"
+            | "date"
+            | "uname"
+            | "whoami"
+            | "id"
+            | "pwd"
+            | "which"
+            | "where"
+            | "hostname"
+            | "ps"
+            | "kill"
+            | "lsof"
+            | "ss"
+            | "netstat"
+            | "ping"
+            | "dig"
+            | "nslookup"
+            | "nc"
+            | "socat"
+            | "sqlite3"
+            | "psql"
+            | "mysql"
+            | "redis-cli"
+            | "mongosh"
+            | "cargo"
+            | "rustc"
+            | "rustfmt"
+            | "go"
+            | "node"
+            | "npm"
+            | "npx"
+            | "yarn"
+            | "pnpm"
+            | "deno"
+            | "bun"
+            | "java"
+            | "javac"
+            | "mvn"
+            | "gradle"
+            | "dotnet"
+            | "gcc"
+            | "g++"
+            | "clang"
+            | "clang++"
+            | "cc"
+            | "ld"
+            | "ar"
+            | "nm"
+            | "objdump"
+            | "cmake"
+            | "ninja"
+            | "pkg-config"
+            | "ffmpeg"
+            | "ffprobe"
+            | "convert"
+            | "magick"
+            | "graphviz"
+            | "dot"
+            | "pandoc"
+            | "pdflatex"
+            | "xelatex"
+            | "nginx"
+            | "haproxy"
+            | "envoy"
+            | "redis-server"
+            | "postgres"
+            | "memcached"
+    )
+}
+
+fn is_python_interpreter_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Constant(c) => {
+            if let Constant::Str(ref s) = c.value {
+                let base = s
+                    .trim()
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(s.trim())
+                    .to_ascii_lowercase();
+                let stem = base.strip_suffix(".exe").unwrap_or(&base);
+                stem == "py"
+                    || stem == "python"
+                    || stem
+                        .strip_prefix("python")
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                    || stem.starts_with("pypy")
+            } else {
+                false
+            }
+        }
+        Expr::Attribute(_) => dotted_expr_name(expr).as_deref() == Some("sys.executable"),
+        Expr::Name(n) => n.id.as_str() == "executable",
+        _ => false,
+    }
+}
+
+fn is_valid_dotted_python_module(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed.split('.').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with(|c: char| c.is_ascii_digit())
+                && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// Classify a structured subprocess invocation (`subprocess.run`, `Popen`, `create_subprocess_exec`,
+/// etc.) to avoid repo-wide `dynamic_import_suspect` fan-out for provably non-Python external
+/// tools and statically resolvable Python invocations (`[sys.executable, "-m", "cli"]` or
+/// `[sys.executable, "scripts/cli.py"]`), while failing closed for unresolved targets,
+/// console-script entry points, `shell=True`, `-c` snippets, and dynamic commands.
+fn classify_subprocess_python_exec(
+    callee: &str,
+    call: &ast::ExprCall,
+    direct_argv: bool,
+    explicit_module_refs: &mut BTreeSet<(String, Option<String>)>,
+    asset_path_refs: &mut BTreeSet<String>,
+    uses_unresolvable_dynamic_import: &mut bool,
+    dynamic_import_reasons: &mut BTreeSet<String>,
+) {
+    // Reject `shell=True` (or dynamic `shell=`), `executable=...` (unless `None`), or `**kwargs`.
+    for kw in &call.keywords {
+        let Some(arg_name) = kw.arg.as_ref().map(|id| id.as_str()) else {
+            *uses_unresolvable_dynamic_import = true;
+            dynamic_import_reasons.insert(format!("{callee}(<kwargs>)"));
+            return;
+        };
+        if arg_name == "shell" {
+            let is_false = matches!(
+                &kw.value,
+                Expr::Constant(c) if matches!(c.value, Constant::Bool(false))
+            );
+            if !is_false {
+                *uses_unresolvable_dynamic_import = true;
+                dynamic_import_reasons.insert(format!("{callee}(shell=True)"));
+                return;
+            }
+        } else if arg_name == "executable" {
+            let is_none = matches!(
+                &kw.value,
+                Expr::Constant(c) if matches!(c.value, Constant::None)
+            );
+            if !is_none {
+                *uses_unresolvable_dynamic_import = true;
+                dynamic_import_reasons.insert(format!("{callee}(executable=<dynamic>)"));
+                return;
+            }
+        }
+    }
+
+    let argv: Vec<&Expr> = if direct_argv {
+        call.args.iter().collect()
+    } else {
+        let cmd_expr = call.args.first().or_else(|| {
+            call.keywords
+                .iter()
+                .find(|kw| kw.arg.as_ref().is_some_and(|a| a.as_str() == "args"))
+                .map(|kw| &kw.value)
+        });
+        match cmd_expr {
+            Some(Expr::List(l)) => l.elts.iter().collect(),
+            Some(Expr::Tuple(t)) => t.elts.iter().collect(),
+            _ => {
+                *uses_unresolvable_dynamic_import = true;
+                dynamic_import_reasons.insert(format!("{callee}(<dynamic>)"));
+                return;
+            }
+        }
+    };
+
+    if argv.is_empty() || argv.iter().any(|e| matches!(e, Expr::Starred(_))) {
+        *uses_unresolvable_dynamic_import = true;
+        dynamic_import_reasons.insert(format!("{callee}(<dynamic>)"));
+        return;
+    }
+
+    let first = argv[0];
+    // 1. Provably non-Python external CLI binary (e.g. `["git", "status"]`, `["helm", "lint"]`).
+    if let Expr::Constant(c) = first
+        && let Constant::Str(ref bin) = c.value
+        && is_known_non_python_external_binary(bin)
+    {
+        return;
+    }
+
+    // 2. Python interpreter invocation: resolve literal `-m <module>` or literal `<script.py>`
+    //    into exact static edges, and fail closed for `-c`, dynamic flags, or non-literal targets.
+    if is_python_interpreter_expr(first) {
+        let mut idx = 1usize;
+        while idx < argv.len() {
+            let Expr::Constant(c) = argv[idx] else {
+                *uses_unresolvable_dynamic_import = true;
+                dynamic_import_reasons.insert(format!("{callee}(<python:dynamic>)"));
+                return;
+            };
+            let Constant::Str(ref tok) = c.value else {
+                *uses_unresolvable_dynamic_import = true;
+                dynamic_import_reasons.insert(format!("{callee}(<python:dynamic>)"));
+                return;
+            };
+            if tok == "-m" {
+                if let Some(Expr::Constant(mc)) = argv.get(idx + 1)
+                    && let Constant::Str(ref mod_name) = mc.value
+                    && is_valid_dotted_python_module(mod_name)
+                {
+                    let trimmed = mod_name.trim();
+                    explicit_module_refs.insert((trimmed.to_owned(), None));
+                    explicit_module_refs.insert((format!("{trimmed}.__main__"), None));
+                    return;
+                }
+                *uses_unresolvable_dynamic_import = true;
+                dynamic_import_reasons.insert(format!("{callee}(-m <dynamic>)"));
+                return;
+            }
+            if tok == "-W" || tok == "-X" {
+                idx += 2;
+                continue;
+            }
+            if tok.starts_with("-W") || tok.starts_with("-X") {
+                idx += 1;
+                continue;
+            }
+            if let Some(short_flags) = tok.strip_prefix('-')
+                && !short_flags.is_empty()
+                && short_flags.chars().all(|ch| {
+                    matches!(
+                        ch,
+                        'B' | 'd' | 'E' | 'i' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u' | 'v' | 'x'
+                    )
+                })
+            {
+                idx += 1;
+                continue;
+            }
+            if !tok.starts_with('-') && tok.ends_with(".py") && is_valid_io_asset_path(tok) {
+                record_io_asset_path(tok, asset_path_refs);
+                return;
+            }
+            *uses_unresolvable_dynamic_import = true;
+            dynamic_import_reasons.insert(format!("{callee}(<python:{tok}>)"));
+            return;
+        }
+        *uses_unresolvable_dynamic_import = true;
+        dynamic_import_reasons.insert(format!("{callee}(<python:dynamic>)"));
+        return;
+    }
+
+    // 3. Any other command (custom console script, dynamic binary variable, shell wrapper) fails
+    //    closed onto `uses_unresolvable_dynamic_import` so repository Python entry points are never
+    //    silently dropped.
+    *uses_unresolvable_dynamic_import = true;
+    if let Expr::Constant(c) = first
+        && let Constant::Str(ref bin) = c.value
+        && !bin.trim().is_empty()
+    {
+        dynamic_import_reasons.insert(format!("{callee}({})", bin.trim()));
+    } else {
+        dynamic_import_reasons.insert(format!("{callee}(<dynamic>)"));
+    }
+}
+
 fn extract_explicit_module_call(
     callee: &str,
     call: &ast::ExprCall,

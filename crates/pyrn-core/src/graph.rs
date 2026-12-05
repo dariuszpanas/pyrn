@@ -4337,6 +4337,14 @@ fn is_helm_chart_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
 
 fn is_known_unreferenced_safe_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
     let lower = rel.to_ascii_lowercase();
+    // Never classify Python source/stub/extension files as safe non-code metadata.
+    if lower.ends_with(".py")
+        || lower.ends_with(".pyi")
+        || lower.ends_with(".pyx")
+        || lower.ends_with(".pxd")
+    {
+        return false;
+    }
     // Never treat files inside test/fixture directories as unconditionally safe doc/image noise.
     if lower.starts_with("tests/")
         || lower.contains("/tests/")
@@ -4386,20 +4394,48 @@ fn is_known_unreferenced_safe_file(rel: &str, helm_chart_roots: &BTreeSet<String
         return true;
     }
     let fname = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let in_root_or_docs =
+        !lower.contains('/') || lower.starts_with("docs/") || lower.starts_with(".github/");
+    if in_root_or_docs
+        && matches!(
+            fname,
+            "license"
+                | "copying"
+                | "notice"
+                | "authors"
+                | "contributors"
+                | "changelog"
+                | "changes"
+                | "contributing"
+                | "code_of_conduct"
+                | "security"
+                | "codeowners"
+        )
+    {
+        return true;
+    }
+    if !lower.contains('/')
+        && let Some((stem, ext)) = fname.split_once('.')
+        && matches!(stem, "license" | "copying" | "notice")
+        && matches!(
+            ext,
+            "mit"
+                | "apache"
+                | "apache2"
+                | "apache-2.0"
+                | "bsd"
+                | "gpl"
+                | "lgpl"
+                | "isc"
+                | "mpl"
+                | "unlicense"
+        )
+    {
+        return true;
+    }
     matches!(
         fname,
-        "license"
-            | "copying"
-            | "notice"
-            | "authors"
-            | "contributors"
-            | "changelog"
-            | "changes"
-            | "contributing"
-            | "code_of_conduct"
-            | "security"
-            | "codeowners"
-            | ".gitignore"
+        ".gitignore"
             | ".gitattributes"
             | ".gitmessage"
             | ".dockerignore"
@@ -4409,19 +4445,22 @@ fn is_known_unreferenced_safe_file(rel: &str, helm_chart_roots: &BTreeSet<String
             | ".browserslistrc"
             | ".prettierignore"
             | ".eslintignore"
-    ) || fname.starts_with("license.")
-        || fname.starts_with("copying.")
-        || fname.starts_with("notice.")
-        || fname.starts_with("changelog.")
-        || fname.starts_with("changes.")
-        || fname.starts_with("history.")
-        || fname.starts_with("contributing.")
-        || fname.starts_with("code_of_conduct.")
-        || fname.starts_with("security.")
-        || fname.starts_with(".markdownlint")
-        || fname.starts_with(".yamllint")
-        || fname.starts_with(".prettierrc")
-        || fname.starts_with(".eslintrc")
+            | ".markdownlintrc"
+            | ".markdownlint.json"
+            | ".markdownlint.yaml"
+            | ".markdownlint.yml"
+            | ".yamllint"
+            | ".yamllint.yml"
+            | ".yamllint.yaml"
+            | ".prettierrc"
+            | ".prettierrc.json"
+            | ".prettierrc.yml"
+            | ".prettierrc.yaml"
+            | ".eslintrc"
+            | ".eslintrc.json"
+            | ".eslintrc.yml"
+            | ".eslintrc.yaml"
+    )
 }
 
 fn is_jinja_template_file(rel: &str) -> bool {
