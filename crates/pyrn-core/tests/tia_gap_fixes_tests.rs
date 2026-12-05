@@ -4673,4 +4673,122 @@ fn subprocess_does_not_poison_dynamic_import_fanout_and_exemptions_and_exclusion
         "tia_exclude must also suppress raw_source_dependency propagation, got {:?}",
         raw_plan.selected_files
     );
+
+    // 11. Positional Popen/subprocess.run args (which can pass `executable`/`shell`/`cwd`/`env`
+    //     positionally) and `chdir` + `-m <module>` MUST fail closed onto `dynamic_import_suspect`!
+    let mut pos_base = sub_base.clone();
+    pos_base.insert("tools/__init__.py", b"".to_vec());
+    pos_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
+    pos_base.insert(
+        "tests/test_tools_static.py",
+        b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
+    );
+    pos_base.insert(
+        "tests/test_popen_positional.py",
+        b"import subprocess, sys\ndef test_pos():\n    subprocess.Popen(['git', 'status'], -1, sys.executable)\n".to_vec(),
+    );
+    pos_base.insert(
+        "tests/test_chdir_subproc.py",
+        b"import subprocess, sys\ndef test_cd(monkeypatch):\n    monkeypatch.chdir('tools')\n    subprocess.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    let mut pos_edit = pos_base.clone();
+    pos_edit.insert("tools/cli.py", b"def run():\n    return 2\n".to_vec());
+    let pos_plan = plan_python_tests(Some(&pos_base), &pos_edit, None, &PlanOptions::default());
+    assert!(
+        pos_plan
+            .selected_files
+            .contains(&"tests/test_popen_positional.py".to_owned())
+            && pos_plan
+                .selected_files
+                .contains(&"tests/test_chdir_subproc.py".to_owned()),
+        "positional Popen args and chdir + -m must fail closed: {:?}",
+        pos_plan.selected_files
+    );
+
+    // 12. Aliased subprocess imports (`from subprocess import run`, `import subprocess as sp`,
+    //     `runner = sp.run`) MUST preserve exact `-m cli` tracking (and non-Python `git` freedom
+    //     from fan-out), while transitive multi-hop `chdir` helpers (`test -> setup_dir -> switch_dir`)
+    //     MUST still fail closed when invoking `[sys.executable, '-m', 'cli']`.
+    let mut alias_base = sub_base.clone();
+    alias_base.insert("tools/__init__.py", b"".to_vec());
+    alias_base.insert("tools/cli.py", b"def run():\n    return 1\n".to_vec());
+    alias_base.insert(
+        "tests/test_tools_static.py",
+        b"from tools import cli\ndef test_static():\n    assert cli.run() == 1\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_from_run_alias.py",
+        b"from subprocess import run\nimport sys\ndef test_a():\n    run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_sp_alias.py",
+        b"import subprocess as sp, sys\ndef test_b():\n    sp.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_sp_git_alias.py",
+        b"import subprocess as sp\ndef test_g():\n    sp.run(['git', 'status'], check=True)\n"
+            .to_vec(),
+    );
+    alias_base.insert("helpers/__init__.py", b"".to_vec());
+    alias_base.insert(
+        "helpers/switch_dir.py",
+        b"from os import chdir as cd\ndef enter_tools():\n    cd('tools')\n".to_vec(),
+    );
+    alias_base.insert(
+        "helpers/setup_dir.py",
+        b"from helpers.switch_dir import enter_tools\ndef prepare():\n    enter_tools()\n".to_vec(),
+    );
+    alias_base.insert(
+        "tests/test_transitive_chdir_subproc.py",
+        b"import subprocess, sys\nfrom helpers.setup_dir import prepare\ndef test_t():\n    prepare()\n    subprocess.run([sys.executable, '-m', 'cli'], check=True)\n".to_vec(),
+    );
+
+    let mut alias_edit_cli = alias_base.clone();
+    alias_edit_cli.insert("cli.py", b"def main():\n    return 'v9'\n".to_vec());
+    let alias_cli_plan = plan_python_tests(
+        Some(&alias_base),
+        &alias_edit_cli,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        alias_cli_plan
+            .selected_files
+            .contains(&"tests/test_from_run_alias.py".to_owned())
+            && alias_cli_plan
+                .selected_files
+                .contains(&"tests/test_sp_alias.py".to_owned()),
+        "aliased subprocess calls must track cli.py: {:?}",
+        alias_cli_plan.selected_files
+    );
+    assert!(
+        !alias_cli_plan
+            .selected_files
+            .contains(&"tests/test_sp_git_alias.py".to_owned()),
+        "aliased non-Python git subprocess must not trigger fan-out: {:?}",
+        alias_cli_plan.selected_files
+    );
+
+    let mut alias_edit_tools = alias_base.clone();
+    alias_edit_tools.insert("tools/cli.py", b"def run():\n    return 2\n".to_vec());
+    let alias_tools_plan = plan_python_tests(
+        Some(&alias_base),
+        &alias_edit_tools,
+        None,
+        &PlanOptions::default(),
+    );
+    assert!(
+        alias_tools_plan
+            .selected_files
+            .contains(&"tests/test_transitive_chdir_subproc.py".to_owned()),
+        "transitive 2-hop chdir helper must fail closed and select subprocess test: {:?}",
+        alias_tools_plan.selected_files
+    );
+    assert!(
+        !alias_tools_plan
+            .selected_files
+            .contains(&"tests/test_from_run_alias.py".to_owned()),
+        "unrelated non-chdir subprocess test must stay unaffected by another test's chdir helper: {:?}",
+        alias_tools_plan.selected_files
+    );
 }

@@ -2942,9 +2942,11 @@ impl DependencyGraph {
     /// Analyze all unexempted Python files performing unresolvable dynamic imports or parse
     /// fallbacks, returning both per-test triggering importers and a sorted summary of sources.
     ///
-    /// External subprocess execution (`subprocess.run`, `Popen`, `os.system`, etc.) stays tracked
-    /// on `uses_dynamic_file_exec` for transitive `RepoAssetLiteral` edges and CAS tainting, but
-    /// does NOT cause speculative repo-wide `dynamic_import_suspect` fan-out.
+    /// Provably non-Python external binaries (`git`, `helm`, etc.) and statically resolved
+    /// repo-local Python `-m <module>` calls stay tracked on `uses_dynamic_file_exec` for
+    /// transitive `RepoAssetLiteral` edges and CAS tainting without causing speculative repo-wide
+    /// `dynamic_import_suspect` fan-out; unresolved/dynamic subprocesses, shell wrappers, and
+    /// `chdir`-affected `-m` calls fail closed.
     fn unresolved_dynamic_importer_analysis(&self) -> DynamicImporterAnalysis {
         let mut test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut sources: Vec<DynamicImportSource> = Vec::new();
@@ -2959,9 +2961,11 @@ impl DependencyGraph {
                 })
                 .cloned()
                 .collect();
+            let has_subproc_mods = !parsed.subprocess_python_modules.is_empty();
             if !(parsed.uses_unresolvable_dynamic_import
                 || parsed.parse_fallback
-                || !unresolved_subproc_mods.is_empty())
+                || !unresolved_subproc_mods.is_empty()
+                || has_subproc_mods)
             {
                 continue;
             }
@@ -2994,8 +2998,29 @@ impl DependencyGraph {
             if reached_tests.is_empty() {
                 continue;
             }
-            let affected_test_count = reached_tests.len();
-            for tf in reached_tests {
+            let unconditional_fallback = parsed.uses_unresolvable_dynamic_import
+                || parsed.parse_fallback
+                || !unresolved_subproc_mods.is_empty();
+            let (effective_tests, chdir_subproc_fallback): (BTreeSet<String>, bool) =
+                if unconditional_fallback {
+                    (reached_tests, false)
+                } else if has_subproc_mods {
+                    let chdir_tests: BTreeSet<String> = reached_tests
+                        .into_iter()
+                        .filter(|tf| {
+                            self.forward_closure_uses_chdir(&[tf.as_str(), importer.as_str()])
+                        })
+                        .collect();
+                    let triggered = !chdir_tests.is_empty();
+                    (chdir_tests, triggered)
+                } else {
+                    (BTreeSet::new(), false)
+                };
+            if effective_tests.is_empty() {
+                continue;
+            }
+            let affected_test_count = effective_tests.len();
+            for tf in effective_tests {
                 test_to_importers
                     .entry(tf)
                     .or_default()
@@ -3004,6 +3029,12 @@ impl DependencyGraph {
             let mut reasons = parsed.dynamic_import_reasons.clone();
             for m in unresolved_subproc_mods {
                 let tag = format!("subprocess(-m {m})");
+                if !reasons.contains(&tag) {
+                    reasons.push(tag);
+                }
+            }
+            if chdir_subproc_fallback {
+                let tag = "subprocess(-m <chdir>)".to_string();
                 if !reasons.contains(&tag) {
                     reasons.push(tag);
                 }
@@ -3032,6 +3063,34 @@ impl DependencyGraph {
             test_to_importers,
             sources,
         }
+    }
+
+    /// Return `true` iff any Python module in the transitive forward dependency closure seeded by
+    /// `seeds` invokes `chdir` (`os.chdir`, `monkeypatch.chdir`, or `contextlib.chdir`).
+    fn forward_closure_uses_chdir(&self, seeds: &[&str]) -> bool {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut q: VecDeque<&str> = VecDeque::new();
+        for &s in seeds {
+            if seen.insert(s) {
+                q.push_back(s);
+            }
+        }
+        while let Some(curr) = q.pop_front() {
+            if self.py_files.get(curr).is_some_and(|p| p.uses_chdir) {
+                return true;
+            }
+            if let Some(deps) = self.forward_deps.get(curr) {
+                for dep in deps.keys() {
+                    if self.py_files.contains_key(dep)
+                        && !self.is_non_transitive_asset_edge(curr, dep)
+                        && seen.insert(dep.as_str())
+                    {
+                        q.push_back(dep.as_str());
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Return `true` iff `start` is itself a test file or can reach at least one test file via
