@@ -630,6 +630,81 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
         "lockfile-managed uv project must decline automatic in-place self update"
     );
 
+    // 3b. Real externally located venv synced via `uv sync --active` (and `UV_PROJECT_ENVIRONMENT`)
+    let ext_active_venv = root_dir.join("external-active-venv");
+    let mk_ext_venv = Command::new(&uv)
+        .args([
+            "venv",
+            ext_active_venv.to_str().unwrap(),
+            "--python",
+            &python,
+            "--offline",
+        ])
+        .env("UV_CACHE_DIR", &uv_cache)
+        .output()
+        .expect("create external active uv venv");
+    assert_ok(&mk_ext_venv, "create external active uv venv");
+    let uv_sync_active = Command::new(&uv)
+        .current_dir(&uv_proj)
+        .args([
+            "sync",
+            "--active",
+            "--offline",
+            "--no-install-project",
+            "--python",
+            &python,
+        ])
+        .env("UV_CACHE_DIR", &uv_cache)
+        .env("VIRTUAL_ENV", &ext_active_venv)
+        .output()
+        .expect("uv sync --active into external venv");
+    assert_ok(&uv_sync_active, "uv sync --active into external venv");
+    let ext_active_pyrn = venv_pyrn(&ext_active_venv);
+
+    let ext_active_status_out = Command::new(&ext_active_pyrn)
+        .current_dir(&uv_proj)
+        .args(["self", "status", "--json"])
+        .env("PATH", &restricted_path)
+        .env("VIRTUAL_ENV", &ext_active_venv)
+        .output()
+        .expect("external active uv-project self status");
+    let ext_active_status =
+        parse_status_json(&ext_active_status_out, "external active uv-project status");
+    assert_eq!(ext_active_status["install_owner"], "uv-project");
+    assert!(
+        ext_active_status["update_hint"]
+            .as_str()
+            .unwrap()
+            .contains("uv sync --active"),
+        "expected --active sync hint, got: {}",
+        ext_active_status["update_hint"]
+    );
+    let ext_active_dry_out = Command::new(&ext_active_pyrn)
+        .current_dir(&uv_proj)
+        .args(["self", "update", "--dry-run"])
+        .env("PATH", &restricted_path)
+        .env("VIRTUAL_ENV", &ext_active_venv)
+        .output()
+        .expect("external active uv-project self update --dry-run");
+    assert!(
+        !ext_active_dry_out.status.success(),
+        "external active lockfile-managed venv must decline automatic in-place self update"
+    );
+
+    let ext_proj_env_status_out = Command::new(&ext_active_pyrn)
+        .current_dir(&uv_proj)
+        .args(["self", "status", "--json"])
+        .env("PATH", &restricted_path)
+        .env_remove("VIRTUAL_ENV")
+        .env("UV_PROJECT_ENVIRONMENT", &ext_active_venv)
+        .output()
+        .expect("UV_PROJECT_ENVIRONMENT self status");
+    let ext_proj_env_status = parse_status_json(
+        &ext_proj_env_status_out,
+        "UV_PROJECT_ENVIRONMENT self status",
+    );
+    assert_eq!(ext_proj_env_status["install_owner"], "uv-project");
+
     // -------------------------------------------------------------------------
     // 4. Real `uv tool install` with CUSTOM `UV_TOOL_DIR` + `UV_TOOL_BIN_DIR`
     // -------------------------------------------------------------------------
@@ -814,13 +889,13 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
         .output()
         .expect("standalone self update --dry-run");
     assert_ok(&standalone_dry_out, "standalone self update --dry-run");
-    let standalone_dry_norm =
-        normalize_text_paths(&String::from_utf8_lossy(&standalone_dry_out.stdout));
+    let standalone_dry_raw = String::from_utf8_lossy(&standalone_dry_out.stdout);
+    let standalone_dry_norm = normalize_text_paths(&standalone_dry_raw);
     let expected_standalone_dir_norm = normalize_path_for_assert(&standalone_dir);
     assert!(
-        standalone_dry_norm.contains("pyrn_install_dir=")
+        standalone_dry_raw.contains("PYRN_INSTALL_DIR=")
             && standalone_dry_norm.contains(&expected_standalone_dir_norm)
-            && standalone_dry_norm.contains("pyrn_version=0.4.1"),
-        "standalone dry-run must preserve install dir and version: {standalone_dry_norm}"
+            && standalone_dry_raw.contains("PYRN_VERSION=0.4.1"),
+        "standalone dry-run must preserve install dir and version: {standalone_dry_raw}"
     );
 }

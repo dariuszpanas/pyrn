@@ -66,11 +66,44 @@ pub enum InstallOwnerKind {
     CargoBuild,
     Standalone,
     UvTool(Option<UvToolInstall>),
-    UvVenv { python: PathBuf },
-    UvProject { project_root: PathBuf },
+    UvVenv {
+        python: PathBuf,
+    },
+    UvProject {
+        project_root: PathBuf,
+        active_env: bool,
+    },
     Uvx,
-    Pip { python: PathBuf },
-    PythonEnv { reason: String },
+    Pip {
+        python: PathBuf,
+    },
+    PythonEnv {
+        reason: String,
+    },
+}
+
+/// Process working-directory and virtual-environment hints used to detect externally located
+/// lockfile-managed `uv` projects (`uv sync --active`, `UV_PROJECT_ENVIRONMENT`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeContext {
+    pub cwd: Option<PathBuf>,
+    pub virtual_env: Option<PathBuf>,
+    pub uv_project_environment: Option<PathBuf>,
+}
+
+impl RuntimeContext {
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            cwd: env::current_dir().ok(),
+            virtual_env: env::var_os("VIRTUAL_ENV")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            uv_project_environment: env::var_os("UV_PROJECT_ENVIRONMENT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+        }
+    }
 }
 
 /// Result of inspecting the running `pyrn` executable and its surrounding environment.
@@ -855,10 +888,170 @@ fn uv_tool_update_hint(info: Option<&UvToolInstall>, is_windows: bool) -> String
     }
 }
 
+fn uv_lock_mentions_pyrn(lock_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let mut in_package = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[[package]]";
+            continue;
+        }
+        if in_package
+            && let Some(rhs) = trimmed.strip_prefix("name")
+            && let Some(rhs) = rhs.trim_start().strip_prefix('=')
+            && let Some((val, _)) = parse_toml_string(rhs)
+            && normalize_package_name(&val) == "pyrn"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn percent_decode_url_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_local_file_url(url: &str, is_windows: bool) -> Option<PathBuf> {
+    let rest = url
+        .strip_prefix("file://localhost")
+        .or_else(|| url.strip_prefix("file://"))?;
+    let decoded = percent_decode_url_path(rest)?;
+    if is_windows {
+        let stripped = decoded.strip_prefix('/').unwrap_or(&decoded);
+        if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
+            return Some(PathBuf::from(stripped.replace('/', "\\")));
+        }
+        return Some(PathBuf::from(decoded.replace('/', "\\")));
+    }
+    Some(PathBuf::from(decoded))
+}
+
+fn find_ancestor_uv_lock(start: &Path, require_pyrn: bool) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let lock = dir.join("uv.lock");
+        if lock.is_file() && (!require_pyrn || uv_lock_mentions_pyrn(&lock)) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+fn resolve_env_path_against_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Detect whether a `uv`-managed virtual environment belongs to a lockfile-managed project,
+/// covering the default `<project>/.venv`, explicit `UV_PROJECT_ENVIRONMENT`, active
+/// `VIRTUAL_ENV` (`uv sync --active`), and editable/local project installs (`direct_url.json`).
+fn find_associated_uv_project(
+    env_root: &Path,
+    site_packages: &Path,
+    ctx: &RuntimeContext,
+    is_windows: bool,
+) -> Option<(PathBuf, bool)> {
+    // 1. Venv located directly inside a lockfile-managed project (e.g. `<project>/.venv`).
+    if let Some(project_root) = env_root.parent()
+        && project_root.join("uv.lock").is_file()
+    {
+        return Some((clean_path_for_platform(project_root, is_windows), false));
+    }
+
+    // 2. External venv bound via `UV_PROJECT_ENVIRONMENT`.
+    if let Some(proj_env) = ctx.uv_project_environment.as_deref() {
+        let resolved_proj_env = resolve_env_path_against_cwd(proj_env, ctx.cwd.as_deref());
+        if same_executable_path(&resolved_proj_env, env_root, is_windows)
+            && let Some(cwd) = ctx.cwd.as_deref()
+            && let Some(project_root) = find_ancestor_uv_lock(cwd, false)
+        {
+            return Some((clean_path_for_platform(&project_root, is_windows), false));
+        }
+    }
+
+    // 3. External active venv synced via `uv sync --active` (`VIRTUAL_ENV` matches `env_root`)
+    //    when invoked from a project whose `uv.lock` manages `pyrn`.
+    if let Some(virt_env) = ctx.virtual_env.as_deref() {
+        let resolved_virt_env = resolve_env_path_against_cwd(virt_env, ctx.cwd.as_deref());
+        if same_executable_path(&resolved_virt_env, env_root, is_windows)
+            && let Some(cwd) = ctx.cwd.as_deref()
+            && let Some(project_root) = find_ancestor_uv_lock(cwd, true)
+        {
+            return Some((clean_path_for_platform(&project_root, is_windows), true));
+        }
+    }
+
+    // 4. Local/editable project installed into an external venv (`*.dist-info/direct_url.json`)
+    //    pointing to a directory whose `uv.lock` manages `pyrn`.
+    if let Ok(entries) = fs::read_dir(site_packages) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.to_ascii_lowercase().ends_with(".dist-info") {
+                continue;
+            }
+            let direct_url_path = entry.path().join("direct_url.json");
+            let Ok(raw) = fs::read_to_string(&direct_url_path) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if !parsed
+                .get("dir_info")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                continue;
+            }
+            let Some(url) = parsed.get("url").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(local_dir) = decode_local_file_url(url, is_windows) else {
+                continue;
+            };
+            if local_dir.is_dir()
+                && let Some(project_root) = find_ancestor_uv_lock(&local_dir, true)
+            {
+                return Some((clean_path_for_platform(&project_root, is_windows), true));
+            }
+        }
+    }
+
+    None
+}
+
 fn detect_wheel_install(
     exe: &Path,
     site_packages: &Path,
     launcher: Option<&LauncherMetadata>,
+    ctx: &RuntimeContext,
     is_windows: bool,
 ) -> DetectedInstall {
     let clean_exe = clean_path_for_platform(exe, is_windows);
@@ -948,16 +1141,21 @@ fn detect_wheel_install(
                     };
                 }
                 Some("uv") => {
-                    if let Some(project_root) = root.parent()
-                        && project_root.join("uv.lock").is_file()
+                    if let Some((project_root, active_env)) =
+                        find_associated_uv_project(&root, site_packages, ctx, is_windows)
                     {
-                        let clean_project = clean_path_for_platform(project_root, is_windows);
+                        let sync_cmd = if active_env {
+                            "uv lock --upgrade-package pyrn && uv sync --active"
+                        } else {
+                            "uv lock --upgrade-package pyrn && uv sync"
+                        };
                         return DetectedInstall {
                             exe: clean_exe,
                             kind: InstallOwnerKind::UvProject {
-                                project_root: clean_project,
+                                project_root,
+                                active_env,
                             },
-                            update_hint: "uv lock --upgrade-package pyrn && uv sync".to_owned(),
+                            update_hint: sync_cmd.to_owned(),
                         };
                     }
                     if let Some(py) = python {
@@ -1080,10 +1278,22 @@ fn detect_wheel_install(
 }
 
 /// Detect the detailed installation owner for `exe` on the given target platform.
+#[cfg(test)]
 #[must_use]
 pub fn detect_install_for_platform(
     exe: &Path,
     launcher: Option<&LauncherMetadata>,
+    is_windows: bool,
+) -> DetectedInstall {
+    detect_install_with_context(exe, launcher, &RuntimeContext::default(), is_windows)
+}
+
+/// Detect the detailed installation owner using explicit runtime environment context.
+#[must_use]
+pub fn detect_install_with_context(
+    exe: &Path,
+    launcher: Option<&LauncherMetadata>,
+    ctx: &RuntimeContext,
     is_windows: bool,
 ) -> DetectedInstall {
     let clean_exe = clean_path_for_platform(exe, is_windows);
@@ -1092,7 +1302,7 @@ pub fn detect_install_for_platform(
     // Wheel-bundled binaries (`.../site-packages/pyrn/_bin/pyrn(.exe)`) always classify by their
     // owning Python environment rather than inferring a global uv tool solely from `site-packages`.
     if let Some(site_packages) = extract_wheel_site_packages(exe) {
-        return detect_wheel_install(exe, &site_packages, verified_launcher, is_windows);
+        return detect_wheel_install(exe, &site_packages, verified_launcher, ctx, is_windows);
     }
 
     let norm = exe
@@ -1517,9 +1727,15 @@ pub fn build_update_plan_for_install(
                 display,
             })
         }
-        InstallOwnerKind::UvProject { project_root } => {
+        InstallOwnerKind::UvProject {
+            project_root,
+            active_env,
+        } => {
             let cmd = match clean_version {
                 Some(ver) => format!("uv add pyrn=={ver}"),
+                None if *active_env => {
+                    "uv lock --upgrade-package pyrn && uv sync --active".to_owned()
+                }
                 None => "uv lock --upgrade-package pyrn && uv sync".to_owned(),
             };
             bail!(
@@ -1606,7 +1822,8 @@ pub fn build_update_plan(
 pub fn inspect_self_status() -> Result<SelfStatus> {
     let exe = env::current_exe().context("resolve current pyrn executable path")?;
     let launcher = read_verified_launcher_metadata(&exe);
-    let detected = detect_install_for_platform(&exe, launcher.as_ref(), cfg!(windows));
+    let ctx = RuntimeContext::from_env();
+    let detected = detect_install_with_context(&exe, launcher.as_ref(), &ctx, cfg!(windows));
     let owner = detected.owner();
     if owner == "standalone"
         && let Some(parent) = exe.parent()
@@ -1627,7 +1844,8 @@ pub fn inspect_self_status() -> Result<SelfStatus> {
 pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
     let exe_path = env::current_exe().context("resolve current pyrn executable path")?;
     let launcher = read_verified_launcher_metadata(&exe_path);
-    let detected = detect_install_for_platform(&exe_path, launcher.as_ref(), cfg!(windows));
+    let ctx = RuntimeContext::from_env();
+    let detected = detect_install_with_context(&exe_path, launcher.as_ref(), &ctx, cfg!(windows));
     let owner = detected.owner();
     if owner == "standalone"
         && let Some(parent) = exe_path.parent()
@@ -2025,6 +2243,103 @@ mod tests {
         };
         let detected = detect_install_for_platform(&exe, Some(&stale), false);
         assert_eq!(detected.owner(), "standalone");
+    }
+
+    #[test]
+    fn external_lockfile_managed_uv_environments_are_classified_as_uv_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = clean_path_for_platform(
+            &fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf()),
+            cfg!(windows),
+        );
+
+        let proj = root.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("uv.lock"),
+            "version = 1\n\n[[package]]\nname = \"pyrn\"\nversion = \"0.4.0\"\n",
+        )
+        .unwrap();
+
+        let unrelated_proj = root.join("unrelated");
+        fs::create_dir_all(&unrelated_proj).unwrap();
+        fs::write(
+            unrelated_proj.join("uv.lock"),
+            "version = 1\n\n[[package]]\nname = \"pytest\"\nversion = \"9.0.0\"\n",
+        )
+        .unwrap();
+
+        let ext_venv = root.join("external-venv");
+        let sp = if cfg!(windows) {
+            ext_venv.join("Lib").join("site-packages")
+        } else {
+            ext_venv
+                .join("lib")
+                .join("python3.12")
+                .join("site-packages")
+        };
+        let exe_name = if cfg!(windows) { "pyrn.exe" } else { "pyrn" };
+        let py_path = if cfg!(windows) {
+            ext_venv.join("Scripts").join("python.exe")
+        } else {
+            ext_venv.join("bin").join("python3")
+        };
+        let exe = sp.join("pyrn").join("_bin").join(exe_name);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(sp.join("pyrn-0.4.0.dist-info")).unwrap();
+        fs::write(&exe, b"bin").unwrap();
+        fs::write(&py_path, b"py").unwrap();
+        fs::write(ext_venv.join("pyvenv.cfg"), "uv = 0.13.0\n").unwrap();
+        fs::write(sp.join("pyrn-0.4.0.dist-info").join("INSTALLER"), "uv\n").unwrap();
+
+        // 1. Active VIRTUAL_ENV inside project with pyrn in uv.lock -> uv-project (--active)
+        let active_ctx = RuntimeContext {
+            cwd: Some(proj.clone()),
+            virtual_env: Some(ext_venv.clone()),
+            uv_project_environment: None,
+        };
+        let det_active = detect_install_with_context(&exe, None, &active_ctx, cfg!(windows));
+        assert_eq!(det_active.owner(), "uv-project");
+        assert!(det_active.update_hint.contains("uv sync --active"));
+        assert!(build_update_plan_for_install(&det_active, None, cfg!(windows)).is_err());
+
+        // 2. Explicit UV_PROJECT_ENVIRONMENT inside project -> uv-project
+        let proj_env_ctx = RuntimeContext {
+            cwd: Some(proj.clone()),
+            virtual_env: None,
+            uv_project_environment: Some(ext_venv.clone()),
+        };
+        let det_proj_env = detect_install_with_context(&exe, None, &proj_env_ctx, cfg!(windows));
+        assert_eq!(det_proj_env.owner(), "uv-project");
+        assert!(build_update_plan_for_install(&det_proj_env, None, cfg!(windows)).is_err());
+
+        // 3. Unrelated uv.lock (does not lock pyrn) with VIRTUAL_ENV stays uv-venv
+        let unrelated_ctx = RuntimeContext {
+            cwd: Some(unrelated_proj),
+            virtual_env: Some(ext_venv.clone()),
+            uv_project_environment: None,
+        };
+        let det_unrelated = detect_install_with_context(&exe, None, &unrelated_ctx, cfg!(windows));
+        assert_eq!(det_unrelated.owner(), "uv-venv");
+
+        // 4. Local project direct_url.json in site-packages detects uv-project even without VIRTUAL_ENV/cwd
+        let proj_dist = sp.join("demo_proj-0.1.0.dist-info");
+        fs::create_dir_all(&proj_dist).unwrap();
+        let proj_url = if cfg!(windows) {
+            format!("file:///{}", proj.to_string_lossy().replace('\\', "/"))
+        } else {
+            format!("file://{}", proj.to_string_lossy())
+        };
+        fs::write(
+            proj_dist.join("direct_url.json"),
+            format!("{{\"dir_info\": {{\"editable\": true}}, \"url\": \"{proj_url}\"}}"),
+        )
+        .unwrap();
+        let det_direct =
+            detect_install_with_context(&exe, None, &RuntimeContext::default(), cfg!(windows));
+        assert_eq!(det_direct.owner(), "uv-project");
+        assert!(build_update_plan_for_install(&det_direct, None, cfg!(windows)).is_err());
     }
 
     #[test]
