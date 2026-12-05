@@ -353,7 +353,7 @@ class _ActiveTestCapture:
     executed_symbols: set[str] = field(default_factory=set)
     read_assets: set[str] = field(default_factory=set)
     listed_dirs: set[str] = field(default_factory=set)
-    env_vars_read: dict[str, str | None] = field(default_factory=dict)
+    env_vars_read: set[str] = field(default_factory=set)
     taint_reasons: set[str] = field(default_factory=set)
     fixtures: list[str] = field(default_factory=list)
     markers: list[str] = field(default_factory=list)
@@ -458,10 +458,10 @@ def _install_environ_read_proxy() -> None:
             val = orig(self, key)
         except KeyError:
             if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-                cap.env_vars_read.setdefault(norm_key, None)
+                cap.env_vars_read.add(norm_key)
             raise
         if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-            cap.env_vars_read[norm_key] = val if isinstance(val, str) else str(val)
+            cap.env_vars_read.add(norm_key)
         return val
 
     environ_cls.__getitem__ = _traced_getitem  # type: ignore[method-assign]
@@ -735,35 +735,95 @@ class _PyrnTracer:
             if self.granularity == "file"
             else sorted(cap.taint_reasons)
         )
-        self.records.append(
-            {
-                "nodeid": cap.nodeid,
-                "file_path": cap.file_path,
-                "outcome": cap.outcome,
-                "duration_ms": round(cap.duration_ms, 3),
-                "executed_py_files": exec_py,
-                "executed_symbols": exec_sym,
-                "read_assets": sorted(cap.read_assets),
-                "listed_dirs": sorted(cap.listed_dirs),
-                "env_vars_read": cap.env_vars_read,
-                "fixtures": cap.fixtures,
-                "markers": cap.markers,
-                "taint_reasons": taint_reasons,
-            }
-        )
+        rec: dict[str, Any] = {
+            "nodeid": cap.nodeid,
+            "file_path": cap.file_path,
+            "outcome": cap.outcome,
+            "duration_ms": round(cap.duration_ms, 3),
+        }
+        if exec_py:
+            rec["executed_py_files"] = exec_py
+        if exec_sym:
+            rec["executed_symbols"] = exec_sym
+        if cap.read_assets:
+            rec["read_assets"] = sorted(cap.read_assets)
+        if cap.listed_dirs:
+            rec["listed_dirs"] = sorted(cap.listed_dirs)
+        if cap.env_vars_read:
+            rec["env_vars_read"] = sorted(cap.env_vars_read)
+        if cap.fixtures:
+            rec["fixtures"] = cap.fixtures
+        if cap.markers:
+            rec["markers"] = cap.markers
+        if taint_reasons:
+            rec["taint_reasons"] = taint_reasons
+        self.records.append(rec)
 
     def flush(self) -> None:
         total_wall_ms = (time.perf_counter_ns() - self.session_start_ns) / 1_000_000.0
-        payload = {
-            "schema_version": 1,
+        shared_fields = (
+            "executed_py_files",
+            "executed_symbols",
+            "read_assets",
+            "listed_dirs",
+            "env_vars_read",
+            "fixtures",
+            "markers",
+            "taint_reasons",
+        )
+        records = [dict(r) for r in self.records]
+        by_file: dict[str, list[int]] = {}
+        for idx, rec in enumerate(records):
+            fp = rec.get("file_path") or ""
+            if fp:
+                by_file.setdefault(fp, []).append(idx)
+        file_shared: dict[str, dict[str, list[str]]] = {}
+        for fp, idxs in sorted(by_file.items()):
+            if len(idxs) < 2:
+                continue
+            shared: dict[str, list[str]] = {}
+            for fld in shared_fields:
+                first_vals = records[idxs[0]].get(fld)
+                if not first_vals:
+                    continue
+                common = set(first_vals)
+                for i in idxs[1:]:
+                    vals = records[i].get(fld)
+                    if not vals:
+                        common.clear()
+                        break
+                    common.intersection_update(vals)
+                    if not common:
+                        break
+                if common:
+                    shared[fld] = sorted(common)
+            if not shared:
+                continue
+            for i in idxs:
+                rec = records[i]
+                for fld, common_list in shared.items():
+                    common_set = set(common_list)
+                    rem = [v for v in rec.get(fld, ()) if v not in common_set]
+                    if rem:
+                        rec[fld] = rem
+                    else:
+                        rec.pop(fld, None)
+            file_shared[fp] = shared
+
+        payload: dict[str, Any] = {
+            "schema_version": 2,
             "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
             "monitoring_backend": self.backend,
             "restart_events_calls": self.restart_count,
             "total_wall_ms": round(total_wall_ms, 2),
-            "tests": self.records,
         }
+        if file_shared:
+            payload["file_shared"] = file_shared
+        payload["tests"] = records
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
-        self.out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        self.out_path.write_text(
+            json.dumps(payload, separators=(",", ":")), encoding="utf-8"
+        )
 
 
 _TRACER_KEY: pytest.StashKey[_PyrnTracer] = pytest.StashKey()

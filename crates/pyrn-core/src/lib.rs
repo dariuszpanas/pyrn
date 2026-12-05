@@ -31,7 +31,8 @@ pub mod git_replay;
 // Ergonomic top-level re-exports for downstream crates (`pyrn-runner`, `pyrn-cli`, and embedders)
 pub use config::{ConftestPolicy, PyrnConfig, UnknownPathPolicy};
 pub use dynamic::{
-    AggregatedDynamicDeps, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, base_nodeid,
+    AggregatedDynamicDeps, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, SharedFileTrace,
+    TRACE_SCHEMA_VERSION_V2, base_nodeid,
 };
 pub use graph::{
     BuildTimings, CacheSafety, ChangedFileSpec, DependencyGraph, EdgeDetail, EdgeKind, GraphConfig,

@@ -972,12 +972,9 @@ def test_reads_pycache_and_flag():
     );
 
     // Also include dynamically traced inherited `PYRN_ROLE` to verify `key.rs` preserves it.
-    let mut dyn_env = BTreeMap::new();
-    dyn_env.insert("PYRN_ROLE".to_owned(), Some("agent".to_owned()));
-    dyn_env.insert(
-        "PYTHONPYCACHEPREFIX".to_owned(),
-        Some("/tmp/dyn".to_owned()),
-    );
+    let mut dyn_env = std::collections::BTreeSet::new();
+    dyn_env.insert("PYRN_ROLE".to_owned());
+    dyn_env.insert("PYTHONPYCACHEPREFIX".to_owned());
     let dyn_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
         tests: vec![DynamicTestTrace {
             nodeid: "tests/test_pycache_env.py::test_reads_pycache_and_flag".to_owned(),
@@ -1587,5 +1584,146 @@ fn r2_20_indexed_egg_info_metadata_read_by_test_is_selected_by_git_tia() {
         impact_unreferenced.effective_tier,
         ConfidenceTier::FullVerified,
         "unreferenced repo-local .dist-info/METADATA must fail closed under unknown_path_policy=full"
+    );
+}
+
+#[test]
+fn dynamic_trace_v2_strips_raw_env_values_deduplicates_and_reads_legacy_v1() {
+    use pyrn_core::{
+        DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, TRACE_SCHEMA_VERSION_V2,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Legacy schema v1 JSON containing raw secret values in `env_vars_read` MUST still parse,
+    //    preserving only variable names and discarding all raw values.
+    let legacy_v1_json = r#"{
+        "schema_version": 1,
+        "python_version": "3.12.9",
+        "monitoring_backend": "pyrn-worker.sys.monitoring+audit+environ",
+        "total_wall_ms": 12.5,
+        "tests": [
+            {
+                "nodeid": "tests/test_auth.py::test_login",
+                "file_path": "tests/test_auth.py",
+                "outcome": "passed",
+                "duration_ms": 4.2,
+                "executed_py_files": ["src/auth.py", "tests/test_auth.py"],
+                "executed_symbols": [],
+                "read_assets": [],
+                "listed_dirs": [],
+                "env_vars_read": {
+                    "API_SECRET_TOKEN": "super-secret-do-not-store",
+                    "ABSENT_FLAG": null
+                },
+                "fixtures": [],
+                "markers": [],
+                "taint_reasons": []
+            }
+        ]
+    }"#;
+    let legacy_idx = DynamicTraceIndex::from_json_str(legacy_v1_json)
+        .expect("legacy v1 trace JSON must remain readable");
+    let legacy_tr = legacy_idx
+        .by_nodeid
+        .get("tests/test_auth.py::test_login")
+        .expect("legacy trace record");
+    assert_eq!(
+        legacy_tr.env_vars_read,
+        BTreeSet::from(["ABSENT_FLAG".to_owned(), "API_SECRET_TOKEN".to_owned()]),
+        "v1 reader must preserve all observed env var names"
+    );
+
+    // 2. Schema v2 compaction deduplicates shared file-level dependencies across parametrized
+    //    tests, omits empty fields, never stores raw env values, and round-trips losslessly.
+    let shared_py: Vec<String> = (0..25)
+        .map(|i| format!("src/service/module_{i:02}.py"))
+        .collect();
+    let shared_env: BTreeSet<String> = (0..12).map(|i| format!("APP_CONFIG_VAR_{i:02}")).collect();
+    let mut raw_traces = Vec::new();
+    for case in 0..20 {
+        let mut py = shared_py.clone();
+        py.push("tests/test_param.py".to_owned());
+        let mut assets = vec!["config/defaults.yaml".to_owned()];
+        if case == 7 {
+            assets.push("config/special_case_7.yaml".to_owned());
+        }
+        let mut env = shared_env.clone();
+        if case == 3 {
+            env.insert("CASE_3_ONLY_VAR".to_owned());
+        }
+        raw_traces.push(DynamicTestTrace {
+            nodeid: format!("tests/test_param.py::test_case[{case}]"),
+            file_path: "tests/test_param.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 1.5,
+            executed_py_files: py,
+            read_assets: assets,
+            env_vars_read: env,
+            fixtures: vec!["tmp_path".to_owned()],
+            markers: vec!["parametrize".to_owned()],
+            ..Default::default()
+        });
+    }
+
+    let uncompacted_v1_like = DynamicTraceFile {
+        schema_version: 1,
+        python_version: "3.12.9".to_owned(),
+        monitoring_backend: "pyrn-worker".to_owned(),
+        total_wall_ms: 30.0,
+        file_shared: BTreeMap::new(),
+        tests: raw_traces.clone(),
+    };
+    let compacted_v2 = DynamicTraceFile::compact_v2(
+        &raw_traces,
+        30.0,
+        "3.12.9".to_owned(),
+        "pyrn-worker".to_owned(),
+    );
+    assert_eq!(compacted_v2.schema_version, TRACE_SCHEMA_VERSION_V2);
+    assert!(
+        compacted_v2.file_shared.contains_key("tests/test_param.py"),
+        "multi-test file must factor shared dependencies into file_shared"
+    );
+
+    let uncompacted_bytes = serde_json::to_vec(&uncompacted_v1_like).unwrap();
+    let compacted_bytes = serde_json::to_vec(&compacted_v2).unwrap();
+    assert!(
+        compacted_bytes.len() * 3 < uncompacted_bytes.len(),
+        "schema v2 file_shared deduplication must shrink trace by >3x for 20-case file: v2={}B vs uncompacted={}B",
+        compacted_bytes.len(),
+        uncompacted_bytes.len()
+    );
+
+    let json_text = String::from_utf8(compacted_bytes).unwrap();
+    assert!(
+        !json_text.contains("\"executed_symbols\":[]")
+            && !json_text.contains("\"listed_dirs\":[]")
+            && !json_text.contains("\"taint_reasons\":[]"),
+        "empty collections must be omitted from serialized JSON: {json_text}"
+    );
+
+    // Round-trip through `DynamicTraceIndex::from_json_str` must restore 100% of every test's deps!
+    let expanded_idx = DynamicTraceIndex::from_json_str(&json_text).unwrap();
+    assert_eq!(expanded_idx.trace_count, 20);
+    let c3 = expanded_idx
+        .by_nodeid
+        .get("tests/test_param.py::test_case[3]")
+        .unwrap();
+    assert!(c3.env_vars_read.contains("CASE_3_ONLY_VAR"));
+    assert!(c3.env_vars_read.contains("APP_CONFIG_VAR_00"));
+    assert_eq!(c3.executed_py_files.len(), 26);
+    assert_eq!(c3.read_assets, vec!["config/defaults.yaml".to_owned()]);
+
+    let c7 = expanded_idx
+        .by_nodeid
+        .get("tests/test_param.py::test_case[7]")
+        .unwrap();
+    assert!(!c7.env_vars_read.contains("CASE_3_ONLY_VAR"));
+    assert_eq!(
+        c7.read_assets,
+        vec![
+            "config/defaults.yaml".to_owned(),
+            "config/special_case_7.yaml".to_owned()
+        ]
     );
 }

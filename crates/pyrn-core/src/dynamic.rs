@@ -2,12 +2,111 @@
 //! + PEP 578 `sys.addaudithook` + `os.environ` read-proxy tracer and consumed by `pyrn-core`.
 //!
 //! Pure in-memory JSON parsing in the default build; disk loading gated behind `feature = "fs"`.
+//!
+//! Schema v2 stores `env_vars_read` as a sorted set of variable **names** only (never raw
+//! environment values), omits empty per-test collections, and factors common file-level
+//! dependencies into `DynamicTraceFile::file_shared` while maintaining full backward-compatible
+//! deserialization for legacy schema v1 trace files (`{"KEY": "val" | null}`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::tree::normalize_rel_path;
+
+/// Current dynamic trace schema version (keys-only `env_vars_read`, `file_shared` deduplication).
+pub const TRACE_SCHEMA_VERSION_V2: u32 = 2;
+
+/// Accept BOTH schema v2 (`["FOO", "BAR"]`) and legacy schema v1 (`{"FOO": "val", "BAR": null}`)
+/// representations for `env_vars_read`, preserving only variable names and discarding any raw
+/// values from legacy files.
+fn deserialize_env_vars_read<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct EnvVarsVisitor;
+
+    impl<'de> Visitor<'de> for EnvVarsVisitor {
+        type Value = BTreeSet<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence of environment variable names or a legacy name->value map")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(BTreeSet::new())
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(BTreeSet::new())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut out = BTreeSet::new();
+            while let Some(key) = seq.next_element::<String>()? {
+                out.insert(key);
+            }
+            Ok(out)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut out = BTreeSet::new();
+            while let Some((key, _discarded_val)) = map.next_entry::<String, IgnoredAny>()? {
+                out.insert(key);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(EnvVarsVisitor)
+}
+
+/// Shared dependencies factored out across all tests in the same file (schema v2).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SharedFileTrace {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_py_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed_dirs: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "deserialize_env_vars_read"
+    )]
+    pub env_vars_read: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixtures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taint_reasons: Vec<String>,
+}
+
+impl SharedFileTrace {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.executed_py_files.is_empty()
+            && self.executed_symbols.is_empty()
+            && self.read_assets.is_empty()
+            && self.listed_dirs.is_empty()
+            && self.env_vars_read.is_empty()
+            && self.fixtures.is_empty()
+            && self.markers.is_empty()
+            && self.taint_reasons.is_empty()
+    }
+}
 
 /// One test node's dynamically observed runtime dependencies and execution metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -21,29 +120,33 @@ pub struct DynamicTestTrace {
     /// Wall-clock duration in milliseconds (setup + call + teardown).
     pub duration_ms: f64,
     /// Repository-relative `.py` files whose bytecode executed during this test (`PY_START`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub executed_py_files: Vec<String>,
     /// Executed `rel_path::qualname` symbols captured by `PY_START`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub executed_symbols: Vec<String>,
     /// Repository-relative non-Python assets opened/read during this test.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_assets: Vec<String>,
     /// Repository-relative directories listed/globbed during this test (`os.listdir`/`os.scandir`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listed_dirs: Vec<String>,
-    /// Environment variable names actually read during this test (captured via `os.environ` read proxy
-    /// and `os.getenv`), mapped to observed value presence (`Some(val)` or `None` if unset).
-    #[serde(default)]
-    pub env_vars_read: BTreeMap<String, Option<String>>,
+    /// Environment variable **names** actually read during this test (captured via `os.environ`
+    /// read proxy and `os.getenv`). Raw values are never persisted.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "deserialize_env_vars_read"
+    )]
+    pub env_vars_read: BTreeSet<String>,
     /// Pytest fixtures requested/activated for this test item.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixtures: Vec<String>,
     /// Pytest markers attached to this test item.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<String>,
     /// Dynamic taint reasons observed at runtime (`dynamic:subprocess.Popen`, `dynamic:socket.connect`, etc.).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taint_reasons: Vec<String>,
 }
 
@@ -54,7 +157,220 @@ pub struct DynamicTraceFile {
     pub python_version: String,
     pub monitoring_backend: String,
     pub total_wall_ms: f64,
+    /// Per-file shared dependencies factored out of `tests[*]` in schema v2.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_shared: BTreeMap<String, SharedFileTrace>,
     pub tests: Vec<DynamicTestTrace>,
+}
+
+fn intersect_vecs<'a>(lists: impl Iterator<Item = &'a [String]>) -> Vec<String> {
+    let mut iter = lists;
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
+    let mut acc: BTreeSet<String> = first.iter().cloned().collect();
+    if acc.is_empty() {
+        return Vec::new();
+    }
+    for next in iter {
+        let next_set: BTreeSet<&str> = next.iter().map(String::as_str).collect();
+        acc.retain(|item| next_set.contains(item.as_str()));
+        if acc.is_empty() {
+            return Vec::new();
+        }
+    }
+    acc.into_iter().collect()
+}
+
+fn intersect_sets<'a>(sets: impl Iterator<Item = &'a BTreeSet<String>>) -> BTreeSet<String> {
+    let mut iter = sets;
+    let Some(first) = iter.next() else {
+        return BTreeSet::new();
+    };
+    let mut acc = first.clone();
+    if acc.is_empty() {
+        return acc;
+    }
+    for next in iter {
+        acc.retain(|item| next.contains(item));
+        if acc.is_empty() {
+            return acc;
+        }
+    }
+    acc
+}
+
+fn subtract_vec(target: &mut Vec<String>, shared: &[String]) {
+    if shared.is_empty() || target.is_empty() {
+        return;
+    }
+    let shared_set: BTreeSet<&str> = shared.iter().map(String::as_str).collect();
+    target.retain(|item| !shared_set.contains(item.as_str()));
+}
+
+fn union_into_sorted_vec(target: &mut Vec<String>, shared: &[String]) {
+    if shared.is_empty() {
+        return;
+    }
+    let mut merged: BTreeSet<String> = target.drain(..).collect();
+    merged.extend(shared.iter().cloned());
+    *target = merged.into_iter().collect();
+}
+
+impl DynamicTraceFile {
+    /// Build a deduplicated schema v2 trace file, factoring dependencies common to all tests in a
+    /// multi-test file into `file_shared[file_path]` while remaining 100% lossless on expansion.
+    #[must_use]
+    pub fn compact_v2(
+        traces: &[DynamicTestTrace],
+        total_wall_ms: f64,
+        python_version: String,
+        monitoring_backend: String,
+    ) -> Self {
+        let mut tests: Vec<DynamicTestTrace> = traces
+            .iter()
+            .map(|t| {
+                let mut norm = t.clone();
+                norm.file_path = normalize_rel_path(&norm.file_path);
+                norm.executed_py_files = norm
+                    .executed_py_files
+                    .into_iter()
+                    .map(|p| normalize_rel_path(&p))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                norm.executed_symbols = norm
+                    .executed_symbols
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                norm.read_assets = norm
+                    .read_assets
+                    .into_iter()
+                    .map(|p| normalize_rel_path(&p))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                norm.listed_dirs = norm
+                    .listed_dirs
+                    .into_iter()
+                    .map(|p| {
+                        let n = normalize_rel_path(&p);
+                        if n == "." {
+                            n
+                        } else {
+                            n.trim_end_matches('/').to_owned()
+                        }
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                norm.fixtures = norm
+                    .fixtures
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                norm.markers = norm
+                    .markers
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                norm.taint_reasons = norm
+                    .taint_reasons
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                norm
+            })
+            .collect();
+
+        let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, t) in tests.iter().enumerate() {
+            if !t.file_path.is_empty() {
+                by_file.entry(t.file_path.clone()).or_default().push(idx);
+            }
+        }
+
+        let mut file_shared: BTreeMap<String, SharedFileTrace> = BTreeMap::new();
+        for (file_path, idxs) in by_file {
+            if idxs.len() < 2 {
+                continue;
+            }
+            let shared = SharedFileTrace {
+                executed_py_files: intersect_vecs(
+                    idxs.iter().map(|&i| tests[i].executed_py_files.as_slice()),
+                ),
+                executed_symbols: intersect_vecs(
+                    idxs.iter().map(|&i| tests[i].executed_symbols.as_slice()),
+                ),
+                read_assets: intersect_vecs(idxs.iter().map(|&i| tests[i].read_assets.as_slice())),
+                listed_dirs: intersect_vecs(idxs.iter().map(|&i| tests[i].listed_dirs.as_slice())),
+                env_vars_read: intersect_sets(idxs.iter().map(|&i| &tests[i].env_vars_read)),
+                fixtures: intersect_vecs(idxs.iter().map(|&i| tests[i].fixtures.as_slice())),
+                markers: intersect_vecs(idxs.iter().map(|&i| tests[i].markers.as_slice())),
+                taint_reasons: intersect_vecs(
+                    idxs.iter().map(|&i| tests[i].taint_reasons.as_slice()),
+                ),
+            };
+            if shared.is_empty() {
+                continue;
+            }
+            for &i in &idxs {
+                let t = &mut tests[i];
+                subtract_vec(&mut t.executed_py_files, &shared.executed_py_files);
+                subtract_vec(&mut t.executed_symbols, &shared.executed_symbols);
+                subtract_vec(&mut t.read_assets, &shared.read_assets);
+                subtract_vec(&mut t.listed_dirs, &shared.listed_dirs);
+                for k in &shared.env_vars_read {
+                    t.env_vars_read.remove(k);
+                }
+                subtract_vec(&mut t.fixtures, &shared.fixtures);
+                subtract_vec(&mut t.markers, &shared.markers);
+                subtract_vec(&mut t.taint_reasons, &shared.taint_reasons);
+            }
+            file_shared.insert(file_path, shared);
+        }
+
+        Self {
+            schema_version: TRACE_SCHEMA_VERSION_V2,
+            python_version,
+            monitoring_backend,
+            total_wall_ms,
+            file_shared,
+            tests,
+        }
+    }
+
+    /// Expand any `file_shared` entries back into each individual `DynamicTestTrace`.
+    #[must_use]
+    pub fn into_expanded(mut self) -> Self {
+        if self.file_shared.is_empty() {
+            return self;
+        }
+        let normalized_shared: BTreeMap<String, SharedFileTrace> =
+            std::mem::take(&mut self.file_shared)
+                .into_iter()
+                .map(|(k, v)| (normalize_rel_path(&k), v))
+                .collect();
+        for t in &mut self.tests {
+            let norm_file = normalize_rel_path(&t.file_path);
+            if let Some(shared) = normalized_shared.get(&norm_file) {
+                union_into_sorted_vec(&mut t.executed_py_files, &shared.executed_py_files);
+                union_into_sorted_vec(&mut t.executed_symbols, &shared.executed_symbols);
+                union_into_sorted_vec(&mut t.read_assets, &shared.read_assets);
+                union_into_sorted_vec(&mut t.listed_dirs, &shared.listed_dirs);
+                t.env_vars_read.extend(shared.env_vars_read.iter().cloned());
+                union_into_sorted_vec(&mut t.fixtures, &shared.fixtures);
+                union_into_sorted_vec(&mut t.markers, &shared.markers);
+                union_into_sorted_vec(&mut t.taint_reasons, &shared.taint_reasons);
+            }
+        }
+        self
+    }
 }
 
 /// Aggregated dynamic trace index keyed by exact nodeid, base nodeid, and test file path.
@@ -78,8 +394,8 @@ pub struct AggregatedDynamicDeps {
     pub executed_symbols: BTreeSet<String>,
     pub read_assets: BTreeSet<String>,
     pub listed_dirs: BTreeSet<String>,
-    /// Observed environment variable keys read dynamically (with last observed `Option<String>` value).
-    pub env_vars_read: BTreeMap<String, Option<String>>,
+    /// Observed environment variable names read dynamically (keys only; raw values are never stored).
+    pub env_vars_read: BTreeSet<String>,
     pub taint_reasons: BTreeSet<String>,
     pub total_duration_ms: f64,
     pub dynamic_test_count: usize,
@@ -125,6 +441,7 @@ impl DynamicTraceIndex {
     }
 
     pub fn merge(&mut self, trace_file: DynamicTraceFile) {
+        let trace_file = trace_file.into_expanded();
         for mut t in trace_file.tests {
             t.file_path = normalize_rel_path(&t.file_path);
             let base = base_nodeid(&t.nodeid);
@@ -147,13 +464,18 @@ impl DynamicTraceIndex {
                 base_agg.read_assets.insert(norm);
             }
             for dir in &t.listed_dirs {
-                let norm = normalize_rel_path(dir).trim_end_matches('/').to_string();
-                file_agg.listed_dirs.insert(norm.clone());
-                base_agg.listed_dirs.insert(norm);
+                let norm = normalize_rel_path(dir);
+                let clean = if norm == "." {
+                    norm
+                } else {
+                    norm.trim_end_matches('/').to_string()
+                };
+                file_agg.listed_dirs.insert(clean.clone());
+                base_agg.listed_dirs.insert(clean);
             }
-            for (env_k, env_v) in &t.env_vars_read {
-                file_agg.env_vars_read.insert(env_k.clone(), env_v.clone());
-                base_agg.env_vars_read.insert(env_k.clone(), env_v.clone());
+            for env_k in &t.env_vars_read {
+                file_agg.env_vars_read.insert(env_k.clone());
+                base_agg.env_vars_read.insert(env_k.clone());
             }
             for reason in &t.taint_reasons {
                 file_agg.taint_reasons.insert(reason.clone());

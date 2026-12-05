@@ -565,7 +565,7 @@ class _ActiveTestCapture:
         self.executed_symbols: set[str] = set()
         self.read_assets: set[str] = set()
         self.listed_dirs: set[str] = set()
-        self.env_vars_read: dict[str, str | None] = {}
+        self.env_vars_read: set[str] = set()
         self.taint_reasons = taint_reasons
         self.fixtures = fixtures
         self.markers = markers
@@ -578,7 +578,7 @@ class _CollectionCapture:
     def __init__(self) -> None:
         self.read_assets: set[str] = set()
         self.listed_dirs: set[str] = set()
-        self.env_vars_read: dict[str, str | None] = {}
+        self.env_vars_read: set[str] = set()
         self.taint_reasons: set[str] = set()
 
 
@@ -783,7 +783,7 @@ def _install_environ_read_proxy() -> None:
         except KeyError:
             if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
                 if cap is not None:
-                    cap.env_vars_read.setdefault(norm_key, None)
+                    cap.env_vars_read.add(norm_key)
                 elif col_cap is not None:
                     caller_rel = _repo_caller_rel(
                         tracer.root_str,
@@ -794,13 +794,12 @@ def _install_environ_read_proxy() -> None:
                         tracer.raw_root_lower,
                     )
                     if caller_rel is not None:
-                        col_cap.env_vars_read.setdefault(norm_key, None)
-                        tracer.record_import_env(caller_rel, norm_key, None)
+                        col_cap.env_vars_read.add(norm_key)
+                        tracer.record_import_env(caller_rel, norm_key)
             raise
         if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-            str_val = val if isinstance(val, str) else str(val)
             if cap is not None:
-                cap.env_vars_read[norm_key] = str_val
+                cap.env_vars_read.add(norm_key)
             elif col_cap is not None:
                 caller_rel = _repo_caller_rel(
                     tracer.root_str,
@@ -811,8 +810,8 @@ def _install_environ_read_proxy() -> None:
                     tracer.raw_root_lower,
                 )
                 if caller_rel is not None:
-                    col_cap.env_vars_read[norm_key] = str_val
-                    tracer.record_import_env(caller_rel, norm_key, str_val)
+                    col_cap.env_vars_read.add(norm_key)
+                    tracer.record_import_env(caller_rel, norm_key)
         return val
 
     environ_cls.__getitem__ = _traced_getitem  # type: ignore[method-assign]
@@ -861,7 +860,7 @@ class _WorkerTracer:
         self._boot_collect_cap = _CollectionCapture()
         # Persistent worker-level import-time captures keyed by repo-relative module path
         # so modules already cached in sys.modules from earlier units remain tracked.
-        self._import_env_by_file: dict[str, dict[str, str | None]] = {}
+        self._import_env_by_file: dict[str, set[str]] = {}
         self._import_assets_by_file: dict[str, set[str]] = {}
         self._import_dirs_by_file: dict[str, set[str]] = {}
         self._import_taints_by_file: dict[str, set[str]] = {}
@@ -895,12 +894,8 @@ class _WorkerTracer:
             self._non_benign_venv_src_prefixes = _build_non_benign_venv_src_prefixes(self.root)
         return self._non_benign_venv_src_prefixes
 
-    def record_import_env(self, caller_rel: str, key: str, val: str | None) -> None:
-        bucket = self._import_env_by_file.setdefault(caller_rel, {})
-        if val is None:
-            bucket.setdefault(key, None)
-        else:
-            bucket[key] = val
+    def record_import_env(self, caller_rel: str, key: str) -> None:
+        self._import_env_by_file.setdefault(caller_rel, set()).add(key)
 
     def record_import_asset(self, caller_rel: str, rel: str) -> None:
         self._import_assets_by_file.setdefault(caller_rel, set()).add(rel)
@@ -1169,17 +1164,13 @@ class _WorkerTracer:
             cap.read_assets.update(col.read_assets)
             cap.listed_dirs.update(col.listed_dirs)
             cap.taint_reasons.update(col.taint_reasons)
-            for k, v in col.env_vars_read.items():
-                if k not in cap.env_vars_read:
-                    cap.env_vars_read[k] = v
+            cap.env_vars_read.update(col.env_vars_read)
 
         # Merge prior-unit import-time env/asset reads from this test file itself and any
         # imported non-test repository modules (already cached in sys.modules).
-        for src_rel, env_map in self._import_env_by_file.items():
+        for src_rel, env_keys in self._import_env_by_file.items():
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
-                for k, v in env_map.items():
-                    if k not in cap.env_vars_read:
-                        cap.env_vars_read[k] = v
+                cap.env_vars_read.update(env_keys)
         for src_rel, assets in self._import_assets_by_file.items():
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
                 cap.read_assets.update(assets)
@@ -1259,20 +1250,29 @@ class _WorkerTracer:
             if self.granularity == "file"
             else sorted(cap.taint_reasons)
         )
-        return {
+        rec: dict[str, Any] = {
             "nodeid": cap.nodeid,
             "file_path": cap.file_path,
             "outcome": outcome,
             "duration_ms": round(duration_ms, 3),
-            "executed_py_files": exec_py,
-            "executed_symbols": exec_sym,
-            "read_assets": sorted(cap.read_assets),
-            "listed_dirs": sorted(cap.listed_dirs),
-            "env_vars_read": cap.env_vars_read,
-            "fixtures": cap.fixtures,
-            "markers": cap.markers,
-            "taint_reasons": taint_reasons,
         }
+        if exec_py:
+            rec["executed_py_files"] = exec_py
+        if exec_sym:
+            rec["executed_symbols"] = exec_sym
+        if cap.read_assets:
+            rec["read_assets"] = sorted(cap.read_assets)
+        if cap.listed_dirs:
+            rec["listed_dirs"] = sorted(cap.listed_dirs)
+        if cap.env_vars_read:
+            rec["env_vars_read"] = sorted(cap.env_vars_read)
+        if cap.fixtures:
+            rec["fixtures"] = cap.fixtures
+        if cap.markers:
+            rec["markers"] = cap.markers
+        if taint_reasons:
+            rec["taint_reasons"] = taint_reasons
+        return rec
 
 
 def _looks_like_test_rel(rel_path: str) -> bool:
