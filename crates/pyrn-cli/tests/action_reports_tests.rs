@@ -371,6 +371,20 @@ fn action_rejects_stale_reports_on_missing_target_malformed_config_startup_and_i
             && cov.is_file()
             && json_out.is_file()
     );
+    let pass_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_out).unwrap()).unwrap();
+    let pass_cov_field = pass_json["coverage_file"]
+        .as_str()
+        .expect("json-out coverage_file present");
+    assert!(
+        !pass_cov_field.contains("pyrn-stage-") && Path::new(pass_cov_field).is_file(),
+        "json-out coverage_file must point to the published coverage artifact, not the deleted staging dir: {pass_cov_field}"
+    );
+    assert_eq!(
+        fs::canonicalize(pass_cov_field).unwrap(),
+        fs::canonicalize(&cov).unwrap(),
+        "json-out coverage_file must resolve to the published cov-out file"
+    );
 
     // 1. Missing target reusing all explicit report paths must NOT publish stale pass evidence.
     seed_stale_reports(&out_dir);
@@ -701,9 +715,22 @@ fn action_preserves_current_reports_for_deterministic_test_failures_and_collecti
         junit_txt.contains("test_fails") && !junit_txt.contains("stale"),
         "JUnit XML must contain current failure: {junit_txt}"
     );
+    let fail_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_out).unwrap()).unwrap();
     assert!(
-        !fs::read_to_string(&json_out).unwrap().contains("\"stale\""),
-        "json-out must be freshly written"
+        fail_json.get("stale").is_none(),
+        "json-out must be freshly written: {fail_json}"
+    );
+    let fail_cov_field = fail_json["coverage_file"]
+        .as_str()
+        .expect("failing run json-out coverage_file present");
+    assert!(
+        !fail_cov_field.contains("pyrn-stage-") && Path::new(fail_cov_field).is_file(),
+        "failing run json-out coverage_file must point to published coverage file: {fail_cov_field}"
+    );
+    assert_eq!(
+        fs::canonicalize(fail_cov_field).unwrap(),
+        fs::canonicalize(&cov).unwrap(),
     );
 
     // 2. Collection error (exit 2) replaces stale pass reports with current config_error reports.

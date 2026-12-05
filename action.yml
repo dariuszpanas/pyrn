@@ -1086,6 +1086,27 @@ runs:
         printf 'coverage-path=%s\n' "$COV_PATH_OUT" >> "$GITHUB_OUTPUT"
 
         if [[ -n "$STAGE_JSON" && -f "$STAGE_JSON" ]]; then
+          if [[ -n "$STAGE_COV" && -n "$PY_EXE" ]]; then
+            "$PY_EXE" -c '
+        import json, os, sys
+        json_path, stage_dir, cov_dest = sys.argv[1], sys.argv[2], sys.argv[3]
+        try:
+            with open(json_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("coverage_file"), str):
+                cur = data["coverage_file"]
+                if cov_dest:
+                    data["coverage_file"] = os.path.abspath(cov_dest)
+                elif os.path.normcase(os.path.abspath(cur)).startswith(
+                    os.path.normcase(os.path.abspath(stage_dir))
+                ):
+                    data.pop("coverage_file", None)
+                with open(json_path, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, indent=2)
+        except Exception:
+            pass
+        ' "$(to_native_path "$STAGE_JSON")" "$(to_native_path "$INV_STAGE_DIR")" "$(if [[ -n "$COV_PATH_OUT" ]]; then to_native_path "$COV_PATH_OUT"; fi)"
+          fi
           publish_staged_file "$STAGE_JSON" "$PYRN_INPUT_JSON_OUT"
         fi
 
