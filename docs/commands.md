@@ -408,7 +408,7 @@ pyrn config init --repo . [--force] [--json]
 
 ## `pyrn self`
 
-Inspect the current `pyrn` installation or upgrade in place through the detected installation channel (`standalone`, `uv-tool`, or `cargo`).
+Inspect the current `pyrn` installation or upgrade in place through the detected installation channel (`standalone`, `uv-tool`, `uv-venv`, `pip`, or `cargo`). Environments that should not be mutated in place (`uv-project`, `uvx`, `python-env`, and local `cargo-build` binaries) report their detected owner in `pyrn self status` and decline automatic updates with an environment-specific instruction.
 
 ```sh
 pyrn self status [--json]
