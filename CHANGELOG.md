@@ -8,6 +8,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Changed
+
+- Pin all repository YAGA actions to the verified v0.7.1 release commit, replacing the
+  v0.7.0 pins and unreleased receipt compatibility fix.
+
 ### Fixed
 
 - Recognize clean Codex security receipts in repository review automation while retaining

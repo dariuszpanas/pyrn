@@ -43,7 +43,7 @@ jobs:
           echo "$RUNNER_TEMP/typos-bin" >> "$GITHUB_PATH"
       - name: Check pull-request branch name
         if: github.event_name == 'pull_request'
-        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        uses: dariuszpanas/yaga@6b937a5e8bb931c3e4eb03529c5f5f8bb71b2f43 # v0.7.1
         with:
           check: branch
           policy: .yaga/branch-policy.toml
@@ -53,23 +53,23 @@ jobs:
           github.event_name == 'push' &&
           github.ref_type == 'branch' &&
           github.event.deleted == false
-        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        uses: dariuszpanas/yaga@6b937a5e8bb931c3e4eb03529c5f5f8bb71b2f43 # v0.7.1
         with:
           check: branch
           policy: .yaga/branch-policy.toml
           branch: ${{ github.ref_name }}
       - name: Run changed-path policy
-        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        uses: dariuszpanas/yaga@6b937a5e8bb931c3e4eb03529c5f5f8bb71b2f43 # v0.7.1
         with:
           check: change
           policy: .yaga/change-policy.toml
           range: ${{ github.event_name == 'pull_request' && format('{0}...{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || format('{0}..{1}', github.event.before, github.sha) }}
       - name: Audit YAGA policy schemas
-        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        uses: dariuszpanas/yaga@6b937a5e8bb931c3e4eb03529c5f5f8bb71b2f43 # v0.7.1
         with:
           check: policy
       - name: Run aggregate repository checks
-        uses: dariuszpanas/yaga@3694dd200502b8a3bc766a73462e15eac47e4025 # v0.7.0
+        uses: dariuszpanas/yaga@6b937a5e8bb931c3e4eb03529c5f5f8bb71b2f43 # v0.7.1
         with:
           check: repo
           plan: .yaga/checks/ci.toml
