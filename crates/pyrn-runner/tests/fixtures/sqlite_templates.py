@@ -162,18 +162,18 @@ elif scenario == "trace":
     from types import SimpleNamespace
     sentinel_key = "PYRN_TEMPLATE_SENTINEL_SECRET"
     os.environ[sentinel_key] = "not-a-real-secret"
-    capture = SimpleNamespace(env_vars_read={})
+    capture = SimpleNamespace(env_vars_read=set())
     worker._install_environ_read_proxy()
     worker._ACTIVE_TRACER = SimpleNamespace(active=capture, collect_cap=None)
     initial = worker._qualified_sqlite_template(str(base), conn)
     assert initial is not None
-    assert sentinel_key not in capture.env_vars_read
+    assert capture.env_vars_read == set()
     os.environ[sentinel_key] = "changed-not-a-real-secret"
     assert worker._qualified_sqlite_template(str(base), conn) != initial
-    assert sentinel_key not in capture.env_vars_read
+    assert capture.env_vars_read == set()
     # Explicit application reads still reach the existing tracer unchanged.
     assert os.environ[sentinel_key] == "changed-not-a-real-secret"
-    assert sentinel_key in capture.env_vars_read
+    assert capture.env_vars_read == {sentinel_key}
     worker._ACTIVE_TRACER = None
 elif scenario == "migrate":
     from django.core.management import call_command
