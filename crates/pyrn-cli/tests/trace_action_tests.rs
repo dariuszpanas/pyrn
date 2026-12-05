@@ -992,12 +992,15 @@ fn cli_trace_out_never_persists_raw_env_values_and_deduplicates_file_shared() {
     .unwrap();
     fs::write(
         repo.path().join("tests/test_secret_env.py"),
-        "import os\nimport pytest\n\n\
-         @pytest.mark.parametrize('n', [1, 2, 3, 4])\n\
-         def test_reads_secret(n):\n\
-             assert os.environ.get('PYRN_TEST_SECRET_KEY') is not None\n\
-             assert os.environ.get('PYRN_TEST_UNSET_KEY') is None\n\
-             assert n > 0\n",
+        concat!(
+            "import os\n",
+            "import pytest\n\n",
+            "@pytest.mark.parametrize('n', [1, 2, 3, 4])\n",
+            "def test_reads_secret(n):\n",
+            "    assert os.environ.get('PYRN_TEST_SECRET_KEY') is not None\n",
+            "    assert os.environ.get('PYRN_TEST_UNSET_KEY') is None\n",
+            "    assert n > 0\n",
+        ),
     )
     .unwrap();
 

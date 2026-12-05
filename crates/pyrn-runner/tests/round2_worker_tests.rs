@@ -362,7 +362,8 @@ fn r2_02_daemon_untraced_imports_taints_subsequent_traced_run() {
         .expect("clean test_result");
     let taints_clean: Vec<&str> = tr_clean["trace"]["taint_reasons"]
         .as_array()
-        .expect("taint_reasons array")
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
         .iter()
         .filter_map(Value::as_str)
         .collect();
@@ -443,7 +444,8 @@ def test_reads_pyvenv_cfg():
         .expect("cfg_res");
     let cfg_taints: Vec<&str> = cfg_res["trace"]["taint_reasons"]
         .as_array()
-        .unwrap()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
         .iter()
         .filter_map(Value::as_str)
         .collect();
@@ -614,7 +616,8 @@ def test_real_user_loopback_connect():
         assert_eq!(r["outcome"], "passed", "{clean_name} failed: {r}");
         let taints: Vec<&str> = r["trace"]["taint_reasons"]
             .as_array()
-            .unwrap()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
             .iter()
             .filter_map(Value::as_str)
             .collect();
@@ -1938,80 +1941,67 @@ def test_out_of_repo_linked_pkg():
         "standalone pytest_pyrn_trace failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let trace_doc: Value =
-        serde_json::from_str(&fs::read_to_string(&trace_out).expect("read trace json"))
-            .expect("parse trace json");
-    let tests = trace_doc["tests"].as_array().expect("tests array");
-    let st_in = tests
-        .iter()
-        .find(|t| {
-            t["nodeid"]
-                .as_str()
-                .unwrap_or("")
-                .ends_with("test_in_repo_editable_symlink")
-        })
+    let trace_raw = fs::read_to_string(&trace_out).expect("read trace json");
+    let trace_idx = pyrn_core::DynamicTraceIndex::from_json_str(&trace_raw)
+        .expect("parse schema v2 standalone trace");
+    let st_in = trace_idx
+        .by_nodeid
+        .values()
+        .find(|t| t.nodeid.ends_with("test_in_repo_editable_symlink"))
         .expect("standalone in_res");
-    let st_in_files: Vec<&str> = st_in["executed_py_files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    let st_in_assets: Vec<&str> = st_in["read_assets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    let st_in_taints: Vec<&str> = st_in["taint_reasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
     assert!(
-        st_in_files.contains(&"build/__editable__.strict_app-0.1.0/strict_app/__init__.py"),
-        "standalone tracer must preserve lexical __editable__ symlink path: {st_in_files:?}"
+        st_in
+            .executed_py_files
+            .iter()
+            .any(|p| p == "build/__editable__.strict_app-0.1.0/strict_app/__init__.py"),
+        "standalone tracer must preserve lexical __editable__ symlink path: {:?}",
+        st_in.executed_py_files
     );
     assert!(
-        st_in_assets.contains(&"build/__editable__.strict_app-0.1.0/strict_app/data.json"),
-        "standalone tracer must preserve lexical __editable__ symlink asset: {st_in_assets:?}"
+        st_in
+            .read_assets
+            .iter()
+            .any(|p| p == "build/__editable__.strict_app-0.1.0/strict_app/data.json"),
+        "standalone tracer must preserve lexical __editable__ symlink asset: {:?}",
+        st_in.read_assets
     );
     assert!(
-        st_in_taints.contains(&"dynamic:symlink_code")
-            && st_in_taints.contains(&"dynamic:symlink_read"),
-        "standalone tracer must taint __editable__ symlink fail-closed: {st_in_taints:?}"
+        st_in
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:symlink_code")
+            && st_in
+                .taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:symlink_read"),
+        "standalone tracer must taint __editable__ symlink fail-closed: {:?}",
+        st_in.taint_reasons
     );
 
-    let st_out = tests
-        .iter()
-        .find(|t| {
-            t["nodeid"]
-                .as_str()
-                .unwrap_or("")
-                .ends_with("test_out_of_repo_linked_pkg")
-        })
+    let st_out = trace_idx
+        .by_nodeid
+        .values()
+        .find(|t| t.nodeid.ends_with("test_out_of_repo_linked_pkg"))
         .expect("standalone out_res");
-    let st_out_files: Vec<&str> = st_out["executed_py_files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    let st_out_taints: Vec<&str> = st_out["taint_reasons"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
     assert!(
-        st_out_files.contains(&"linked_pkg/helper.py"),
-        "standalone tracer must keep out-of-repo lexical path: {st_out_files:?}"
+        st_out
+            .executed_py_files
+            .iter()
+            .any(|p| p == "linked_pkg/helper.py"),
+        "standalone tracer must keep out-of-repo lexical path: {:?}",
+        st_out.executed_py_files
     );
     assert!(
-        st_out_taints.contains(&"dynamic:symlink_code")
-            && st_out_taints.contains(&"dynamic:symlink_read"),
-        "standalone tracer must taint out-of-repo symlink: {st_out_taints:?}"
+        st_out
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:symlink_code")
+            && st_out
+                .taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:symlink_read"),
+        "standalone tracer must taint out-of-repo symlink: {:?}",
+        st_out.taint_reasons
     );
 
     let _ = remove_dir_link(&in_repo_link);
