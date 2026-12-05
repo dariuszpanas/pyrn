@@ -4540,6 +4540,24 @@ fn dynamic_import_diagnostics_exemptions_exclusions_and_safe_deletions_work() {
         "candidate-added Chart.yaml must not mark non-Helm deploy/values.yaml as safe"
     );
 
+    // Security: `charts/templates/rules.yaml` in a repo with NO trusted Helm chart root
+    // (no `Chart.yaml`) MUST fail closed to `FullVerified` rather than relying on directory names!
+    let mut no_chart_base = base.clone();
+    no_chart_base.insert("charts/templates/rules.yaml", b"rule: 1\n".to_vec());
+    let mut no_chart_edit = no_chart_base.clone();
+    no_chart_edit.insert("charts/templates/rules.yaml", b"rule: 2\n".to_vec());
+    let no_chart_plan = plan_python_tests(
+        Some(&no_chart_base),
+        &no_chart_edit,
+        None,
+        &PlanOptions::default(),
+    );
+    assert_eq!(
+        no_chart_plan.impact.effective_tier,
+        ConfidenceTier::FullVerified,
+        "charts/templates/rules.yaml without a trusted Chart.yaml root must fail closed"
+    );
+
     // 7. Code files sharing metadata stems (`app/security.py`, `app/changes.py`, `app/history.py`)
     //    MUST NOT be classified as safe non-code metadata!
     for code_path in ["app/security.py", "app/changes.py", "app/history.py"] {
