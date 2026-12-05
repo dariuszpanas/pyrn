@@ -7021,3 +7021,145 @@ async fn explicit_changed_without_base_and_unreadable_head_fail_closed_for_djang
         ares.report.results
     );
 }
+
+#[tokio::test]
+async fn changed_git_submodule_removing_last_django_import_preserves_db_tests() {
+    use pyrn_core::git_replay::{
+        git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+    };
+    use pyrn_runner::{UnifiedRunOptions, execute_unified_run};
+    use std::path::Path;
+    use std::process::Command;
+
+    let py = test_python();
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let sub_origin = ws.path().join("dj_sub_origin");
+    let super_root = ws.path().join("super");
+    fs::create_dir_all(&sub_origin).unwrap();
+    fs::create_dir_all(super_root.join("tests")).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Create origin submodule repo containing the only Django import (`models.py`).
+    fs::write(sub_origin.join("__init__.py"), "").unwrap();
+    fs::write(
+        sub_origin.join("models.py"),
+        "from django.db import models\nclass Item(models.Model):\n    pass\n",
+    )
+    .unwrap();
+    run_git(&sub_origin, &["init"]);
+    run_git(&sub_origin, &["config", "user.email", "ci@example.com"]);
+    run_git(&sub_origin, &["config", "user.name", "CI"]);
+    run_git(&sub_origin, &["add", "."]);
+    run_git(&sub_origin, &["commit", "-m", "initial django submodule"]);
+
+    // Create superproject with `unknown_path_policy = "mapped_only"` and add submodule at `vendor/dj_sub`.
+    fs::write(
+        super_root.join(".pyrn.toml"),
+        "[tia]\nunknown_path_policy = \"mapped_only\"\n",
+    )
+    .unwrap();
+    fs::write(
+        super_root.join("tests/conftest.py"),
+        "import pytest\n@pytest.fixture\ndef db():\n    return 'sub-db'\n",
+    )
+    .unwrap();
+    fs::write(
+        super_root.join("tests/test_db_only.py"),
+        "def test_sub_db(db):\n    assert db == 'sub-db'\n",
+    )
+    .unwrap();
+    run_git(&super_root, &["init"]);
+    run_git(&super_root, &["config", "user.email", "ci@example.com"]);
+    run_git(&super_root, &["config", "user.name", "CI"]);
+    run_git(
+        &super_root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_origin.to_string_lossy(),
+            "vendor/dj_sub",
+        ],
+    );
+    run_git(&super_root, &["add", "."]);
+    run_git(&super_root, &["commit", "-m", "base with django submodule"]);
+    let base_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&super_root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    // Update submodule commit to remove `from django.db import models`, then commit gitlink update.
+    let sub_checkout = super_root.join("vendor/dj_sub");
+    fs::write(sub_checkout.join("models.py"), "ITEM = 2\n").unwrap();
+    run_git(&sub_checkout, &["config", "user.email", "ci@example.com"]);
+    run_git(&sub_checkout, &["config", "user.name", "CI"]);
+    run_git(&sub_checkout, &["add", "models.py"]);
+    run_git(&sub_checkout, &["commit", "-m", "drop django import"]);
+    run_git(&super_root, &["add", "vendor/dj_sub"]);
+    run_git(&super_root, &["commit", "-m", "bump submodule gitlink"]);
+
+    let cfg = PyrnConfig::load_from_dir(&super_root);
+    let diff = git_changed_specs_with_base_signals(&super_root, &base_sha, &cfg)
+        .expect("submodule diff with base signals");
+    assert!(
+        diff.base_indicated_django,
+        "base submodule blob must set base_indicated_django=true"
+    );
+    assert!(
+        git_paths_indicated_django_at_base(
+            &super_root,
+            &base_sha,
+            &["vendor/dj_sub/models.py".to_owned()],
+            &cfg,
+        )
+        .expect("explicit submodule path base check"),
+        "explicit --changed inside submodule must read base gitlink blob"
+    );
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: super_root.clone(),
+            python_exe: py,
+            targets: vec!["tests".to_owned()],
+            workers: Some(1),
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..RunConfig::default()
+        },
+        tia: true,
+        base_ref: Some(base_sha),
+        ..UnifiedRunOptions::default()
+    };
+    let res = execute_unified_run(&opts).await.expect("submodule run");
+    assert_eq!(res.report.exit_code, 0, "{res:?}");
+    assert!(
+        res.report
+            .results
+            .iter()
+            .any(|r| r.nodeid.starts_with("tests/test_db_only.py::")),
+        "submodule update removing last Django import must still select & run db test, got {:?}",
+        res.report.results
+    );
+}
