@@ -19,6 +19,16 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- Migrate `pyrn-core` Python AST parsing and canonical BLAKE3 AST encoding from legacy
+  `rustpython-parser 0.4` to `ruff_python_parser 0.0.23` (`#![forbid(unsafe_code)]` and zero-FFI
+  `--no-default-features` preserved) with native Python 3.12–3.14 syntax support (`PEP 695` generics
+  and `type` aliases, `PEP 696` type-parameter defaults, `PEP 701` f-strings, `PEP 750` `t"..."`
+  template strings preserving `Interpolation.expression`, and `PEP 758` unparenthesized
+  `except A, B:`), bump AST and CAS domains to `.v3`, share `CasTestCache` (`cas_cache.sqlite3` and
+  `dynamic_traces_<fp>.json`) across linked Git worktrees (`git_common_dir` / `git_shared_repo_identity`,
+  excluding `.git` gitlink files from `InMemoryTree`) and shared `--cache-dir` workspaces while
+  isolating per-worktree `daemon.json`, `last_failed.json`, and `timings.json`, and upgrade
+  `rusqlite` (`0.43`) and `getrandom` (`0.4`) (`#161`).
 - Upgrade dynamic traces to `DynamicTraceFile` schema v2 (`TRACE_SCHEMA_VERSION_V2`), factoring
   shared per-file trace entries into `file_shared` and storing only sorted `os.environ` variable
   names (`env_vars_read`) so raw secret values are never written to `--trace-out` or

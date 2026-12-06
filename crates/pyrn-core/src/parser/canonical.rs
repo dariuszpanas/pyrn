@@ -1,115 +1,207 @@
-//! Version 2 canonical Python AST encoding.
+//! Version 3 canonical Python AST encoding (`ruff_python_ast`).
 //!
 //! Every node has a length-prefixed type tag and a fixed ordered field schema.
 //! Strings and lists have u64 lengths; optional values have presence tags. Nested
 //! containers therefore cannot consume a sibling's encoding. Source locations,
-//! type comments and literal-prefix spelling (`ExprConstant.kind`) are deliberately
-//! excluded: they do not change execution and must preserve formatting invariance.
+//! node indices, parenthesization flags on tuples/generators, and literal quote or
+//! prefix spellings (`u"x"`, `r"x"`, implicit string/bytes/f-string/t-string
+//! concatenation, integer radix/underscore spelling) are deliberately normalized
+//! when they do not change Python runtime semantics, while runtime-observable
+//! source text (`f"{x = }"` debug text and PEP 750 `t"{x + 1}"`
+//! `Interpolation.expression` text) is preserved verbatim.
 //!
 //! Struct patterns and enum matches are exhaustive. A parser dependency adding a
 //! field or variant must cause a compile error here until its semantics are audited.
 
-use rustpython_parser::ast;
+use ruff_python_ast as ast;
+use ruff_text_size::Ranged;
 
-pub(super) fn hash_stmt(h: &mut blake3::Hasher, stmt: &ast::Stmt) {
-    stmt.encode(h);
+pub(super) struct CanonicalEncoder<'a> {
+    pub(super) h: &'a mut blake3::Hasher,
+    pub(super) source: &'a str,
 }
 
-pub(super) fn hash_stmts(h: &mut blake3::Hasher, stmts: &[ast::Stmt]) {
-    stmts.encode(h);
+pub(super) fn hash_stmt(h: &mut blake3::Hasher, stmt: &ast::Stmt, source: &str) {
+    let mut enc = CanonicalEncoder { h, source };
+    stmt.encode(&mut enc);
+}
+
+pub(super) fn hash_stmts(h: &mut blake3::Hasher, stmts: &[ast::Stmt], source: &str) {
+    let mut enc = CanonicalEncoder { h, source };
+    stmts.encode(&mut enc);
 }
 
 pub(super) fn hash_text(h: &mut blake3::Hasher, value: &str) {
-    value.encode(h);
-}
-
-trait CanonicalAst {
-    fn encode(&self, h: &mut blake3::Hasher);
+    hash_length(h, value.len());
+    h.update(value.as_bytes());
 }
 
 pub(super) fn hash_length(h: &mut blake3::Hasher, value: usize) {
     h.update(&(value as u64).to_le_bytes());
 }
 
+trait CanonicalAst {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>);
+}
+
 impl<T: CanonicalAst> CanonicalAst for [T] {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        hash_length(h, self.len());
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        hash_length(enc.h, self.len());
         for value in self {
-            value.encode(h);
+            value.encode(enc);
         }
     }
 }
 
 impl<T: CanonicalAst> CanonicalAst for Vec<T> {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        self.as_slice().encode(h);
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        self.as_slice().encode(enc);
+    }
+}
+
+impl<T: CanonicalAst + ?Sized> CanonicalAst for &T {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        (**self).encode(enc);
     }
 }
 
 impl<T: CanonicalAst> CanonicalAst for Option<T> {
-    fn encode(&self, h: &mut blake3::Hasher) {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
         match self {
             None => {
-                h.update(&[0]);
+                enc.h.update(&[0]);
             }
             Some(value) => {
-                h.update(&[1]);
-                value.encode(h);
+                enc.h.update(&[1]);
+                value.encode(enc);
             }
         }
     }
 }
 
-impl<T: CanonicalAst> CanonicalAst for Box<T> {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        self.as_ref().encode(h);
+impl<T: CanonicalAst + ?Sized> CanonicalAst for Box<T> {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        self.as_ref().encode(enc);
     }
 }
 
 impl CanonicalAst for str {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        hash_length(h, self.len());
-        h.update(self.as_bytes());
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        hash_text(enc.h, self);
     }
 }
 
 impl CanonicalAst for String {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        self.as_str().encode(h);
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        self.as_str().encode(enc);
+    }
+}
+
+impl CanonicalAst for ast::name::Name {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        self.as_str().encode(enc);
     }
 }
 
 impl CanonicalAst for ast::Identifier {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        self.as_str().encode(h);
-    }
-}
-
-impl CanonicalAst for ast::Int {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        h.update(&self.to_u32().to_le_bytes());
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        let ast::Identifier {
+            id,
+            range: _,
+            node_index: _,
+        } = self;
+        id.encode(enc);
     }
 }
 
 impl CanonicalAst for bool {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        h.update(&[u8::from(*self)]);
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        enc.h.update(&[u8::from(*self)]);
     }
 }
 
 impl CanonicalAst for u8 {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        h.update(&[*self]);
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        enc.h.update(&[*self]);
+    }
+}
+
+impl CanonicalAst for u32 {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        enc.h.update(&self.to_le_bytes());
+    }
+}
+
+/// Canonicalize an arbitrary-precision Python integer literal into minimal little-endian `u64`
+/// limbs so radix (`1000` vs `0x3e8`) and underscore (`1_000`) spellings hash identically at
+/// every bit width without pulling in `num-bigint`.
+fn encode_python_int(h: &mut blake3::Hasher, value: &ast::Int) {
+    if let Some(small) = value.as_u64() {
+        if small == 0 {
+            hash_length(h, 0);
+        } else {
+            hash_length(h, 1);
+            h.update(&small.to_le_bytes());
+        }
+        return;
+    }
+    let raw = value.to_string();
+    let trimmed = raw.trim();
+    let (radix, digits) = if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        (16u32, rest)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+    {
+        (8u32, rest)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
+        (2u32, rest)
+    } else {
+        (10u32, trimmed)
+    };
+    let mut limbs: Vec<u64> = Vec::new();
+    for ch in digits.chars() {
+        if ch == '_' {
+            continue;
+        }
+        let Some(d) = ch.to_digit(radix) else {
+            // Unreachable on valid Python integer tokens; fall back to raw token text if malformed.
+            hash_text(h, trimmed);
+            return;
+        };
+        let mut carry = u128::from(d);
+        let base = u128::from(radix);
+        for limb in &mut limbs {
+            let acc = u128::from(*limb) * base + carry;
+            *limb = acc as u64;
+            carry = acc >> 64;
+        }
+        if carry != 0 {
+            limbs.push(carry as u64);
+        }
+    }
+    while limbs.last() == Some(&0) {
+        limbs.pop();
+    }
+    hash_length(h, limbs.len());
+    for limb in &limbs {
+        h.update(&limb.to_le_bytes());
     }
 }
 
 macro_rules! canonical_struct {
     ($name:ident { $($field:ident),* ; ignore $($ignored:ident),* }) => {
         impl CanonicalAst for ast::$name {
-            fn encode(&self, h: &mut blake3::Hasher) {
+            fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
                 let ast::$name { $($field,)* $($ignored: _,)* } = self;
-                stringify!($name).encode(h);
-                $($field.encode(h);)*
+                stringify!($name).encode(enc);
+                $($field.encode(enc);)*
             }
         }
     };
@@ -118,9 +210,9 @@ macro_rules! canonical_struct {
 macro_rules! canonical_enum {
     ($name:ident { $($variant:ident),* }) => {
         impl CanonicalAst for ast::$name {
-            fn encode(&self, h: &mut blake3::Hasher) {
+            fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
                 match self {
-                    $(ast::$name::$variant(value) => value.encode(h),)*
+                    $(ast::$name::$variant(value) => value.encode(enc),)*
                 }
             }
         }
@@ -130,110 +222,380 @@ macro_rules! canonical_enum {
 macro_rules! canonical_unit_enum {
     ($name:ident { $($variant:ident),* }) => {
         impl CanonicalAst for ast::$name {
-            fn encode(&self, h: &mut blake3::Hasher) {
+            fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
                 match self {
-                    $(ast::$name::$variant => concat!(stringify!($name), "::", stringify!($variant)).encode(h),)*
+                    $(ast::$name::$variant => concat!(stringify!($name), "::", stringify!($variant)).encode(enc),)*
                 }
             }
         }
     };
 }
 
-canonical_struct!(StmtFunctionDef { name, args, body, decorator_list, returns, type_params; ignore range, type_comment });
-canonical_struct!(StmtAsyncFunctionDef { name, args, body, decorator_list, returns, type_params; ignore range, type_comment });
-canonical_struct!(StmtClassDef { name, bases, keywords, body, decorator_list, type_params; ignore range });
-canonical_struct!(StmtReturn { value; ignore range });
-canonical_struct!(StmtDelete { targets; ignore range });
-canonical_struct!(StmtAssign { targets, value; ignore range, type_comment });
-canonical_struct!(StmtTypeAlias { name, type_params, value; ignore range });
-canonical_struct!(StmtAugAssign { target, op, value; ignore range });
-canonical_struct!(StmtAnnAssign { target, annotation, value, simple; ignore range });
-canonical_struct!(StmtFor { target, iter, body, orelse; ignore range, type_comment });
-canonical_struct!(StmtAsyncFor { target, iter, body, orelse; ignore range, type_comment });
-canonical_struct!(StmtWhile { test, body, orelse; ignore range });
-canonical_struct!(StmtIf { test, body, orelse; ignore range });
-canonical_struct!(StmtWith { items, body; ignore range, type_comment });
-canonical_struct!(StmtAsyncWith { items, body; ignore range, type_comment });
-canonical_struct!(StmtMatch { subject, cases; ignore range });
-canonical_struct!(StmtRaise { exc, cause; ignore range });
-canonical_struct!(StmtTry { body, handlers, orelse, finalbody; ignore range });
-canonical_struct!(StmtTryStar { body, handlers, orelse, finalbody; ignore range });
-canonical_struct!(StmtAssert { test, msg; ignore range });
-canonical_struct!(StmtImport { names; ignore range });
-canonical_struct!(StmtImportFrom { module, names, level; ignore range });
-canonical_struct!(StmtGlobal { names; ignore range });
-canonical_struct!(StmtNonlocal { names; ignore range });
-canonical_struct!(StmtExpr { value; ignore range });
-canonical_struct!(StmtPass { ; ignore range });
-canonical_struct!(StmtBreak { ; ignore range });
-canonical_struct!(StmtContinue { ; ignore range });
-canonical_struct!(ExprBoolOp { op, values; ignore range });
-canonical_struct!(ExprNamedExpr { target, value; ignore range });
-canonical_struct!(ExprBinOp { left, op, right; ignore range });
-canonical_struct!(ExprUnaryOp { op, operand; ignore range });
-canonical_struct!(ExprLambda { args, body; ignore range });
-canonical_struct!(ExprIfExp { test, body, orelse; ignore range });
-canonical_struct!(ExprDict { keys, values; ignore range });
-canonical_struct!(ExprSet { elts; ignore range });
-canonical_struct!(ExprListComp { elt, generators; ignore range });
-canonical_struct!(ExprSetComp { elt, generators; ignore range });
-canonical_struct!(ExprDictComp { key, value, generators; ignore range });
-canonical_struct!(ExprGeneratorExp { elt, generators; ignore range });
-canonical_struct!(ExprAwait { value; ignore range });
-canonical_struct!(ExprYield { value; ignore range });
-canonical_struct!(ExprYieldFrom { value; ignore range });
-canonical_struct!(ExprCompare { left, ops, comparators; ignore range });
-canonical_struct!(ExprCall { func, args, keywords; ignore range });
-canonical_struct!(ExprFormattedValue { value, conversion, format_spec; ignore range });
-canonical_struct!(ExprJoinedStr { values; ignore range });
-canonical_struct!(ExprConstant { value; ignore range, kind });
-canonical_struct!(ExprAttribute { value, attr, ctx; ignore range });
-canonical_struct!(ExprSubscript { value, slice, ctx; ignore range });
-canonical_struct!(ExprStarred { value, ctx; ignore range });
-canonical_struct!(ExprName { id, ctx; ignore range });
-canonical_struct!(ExprList { elts, ctx; ignore range });
-canonical_struct!(ExprTuple { elts, ctx; ignore range });
-canonical_struct!(ExprSlice { lower, upper, step; ignore range });
-canonical_struct!(Comprehension { target, iter, ifs, is_async; ignore range });
-canonical_struct!(ExceptHandlerExceptHandler { type_, name, body; ignore range });
-canonical_struct!(Arg { arg, annotation; ignore range, type_comment });
-canonical_struct!(Keyword { arg, value; ignore range });
-canonical_struct!(Alias { name, asname; ignore range });
-canonical_struct!(WithItem { context_expr, optional_vars; ignore range });
-canonical_struct!(MatchCase { pattern, guard, body; ignore range });
-canonical_struct!(PatternMatchValue { value; ignore range });
-canonical_struct!(PatternMatchSingleton { value; ignore range });
-canonical_struct!(PatternMatchSequence { patterns; ignore range });
-canonical_struct!(PatternMatchMapping { keys, patterns, rest; ignore range });
-canonical_struct!(PatternMatchClass { cls, patterns, kwd_attrs, kwd_patterns; ignore range });
-canonical_struct!(PatternMatchStar { name; ignore range });
-canonical_struct!(PatternMatchAs { pattern, name; ignore range });
-canonical_struct!(PatternMatchOr { patterns; ignore range });
-canonical_struct!(TypeParamTypeVar { name, bound; ignore range });
-canonical_struct!(TypeParamParamSpec { name; ignore range });
-canonical_struct!(TypeParamTypeVarTuple { name; ignore range });
-canonical_struct!(Arguments { posonlyargs, args, vararg, kwonlyargs, kwarg; ignore range });
-canonical_struct!(ArgWithDefault { def, default; ignore range });
+canonical_struct!(StmtFunctionDef { is_async, decorator_list, name, type_params, parameters, returns, body; ignore range, node_index });
+canonical_struct!(StmtClassDef { decorator_list, name, type_params, arguments, body; ignore range, node_index });
+canonical_struct!(StmtReturn { value; ignore range, node_index });
+canonical_struct!(StmtDelete { targets; ignore range, node_index });
+canonical_struct!(StmtTypeAlias { name, type_params, value; ignore range, node_index });
+canonical_struct!(StmtAssign { targets, value; ignore range, node_index });
+canonical_struct!(StmtAugAssign { target, op, value; ignore range, node_index });
+canonical_struct!(StmtAnnAssign { target, annotation, value, simple; ignore range, node_index });
+canonical_struct!(StmtFor { is_async, target, iter, body, orelse; ignore range, node_index });
+canonical_struct!(StmtWhile { test, body, orelse; ignore range, node_index });
+canonical_struct!(StmtIf { test, body, elif_else_clauses; ignore range, node_index });
+canonical_struct!(StmtWith { is_async, items, body; ignore range, node_index });
+canonical_struct!(StmtMatch { subject, cases; ignore range, node_index });
+canonical_struct!(StmtRaise { exc, cause; ignore range, node_index });
+canonical_struct!(StmtTry { body, handlers, orelse, finalbody, is_star; ignore range, node_index });
+canonical_struct!(StmtAssert { test, msg; ignore range, node_index });
+canonical_struct!(StmtImport { names, is_lazy; ignore range, node_index });
+canonical_struct!(StmtImportFrom { module, names, level, is_lazy; ignore range, node_index });
+canonical_struct!(StmtGlobal { names; ignore range, node_index });
+canonical_struct!(StmtNonlocal { names; ignore range, node_index });
+canonical_struct!(StmtExpr { value; ignore range, node_index });
+canonical_struct!(StmtPass { ; ignore range, node_index });
+canonical_struct!(StmtBreak { ; ignore range, node_index });
+canonical_struct!(StmtContinue { ; ignore range, node_index });
+canonical_struct!(StmtIpyEscapeCommand { kind, value; ignore range, node_index });
+
+canonical_struct!(ElifElseClause { test, body; ignore range, node_index });
+canonical_struct!(Decorator { expression; ignore range, node_index });
+canonical_struct!(TypeParams { type_params; ignore range, node_index });
+canonical_struct!(TypeParamTypeVar { name, bound, default; ignore range, node_index });
+canonical_struct!(TypeParamTypeVarTuple { name, default; ignore range, node_index });
+canonical_struct!(TypeParamParamSpec { name, default; ignore range, node_index });
+canonical_struct!(Parameters { posonlyargs, args, vararg, kwonlyargs, kwarg; ignore range, node_index });
+canonical_struct!(ParameterWithDefault { parameter, default; ignore range, node_index });
+canonical_struct!(Parameter { name, annotation; ignore range, node_index });
+canonical_struct!(Arguments { args, keywords; ignore range, node_index });
+canonical_struct!(Keyword { arg, value; ignore range, node_index });
+canonical_struct!(Alias { name, asname; ignore range, node_index });
+canonical_struct!(WithItem { context_expr, optional_vars; ignore range, node_index });
+canonical_struct!(ExceptHandlerExceptHandler { type_, name, body; ignore range, node_index });
+canonical_struct!(Comprehension { target, iter, ifs, is_async; ignore range, node_index });
+canonical_struct!(DictItem { key, value; ignore });
+
+canonical_struct!(ExprBoolOp { op, values; ignore range, node_index });
+canonical_struct!(ExprNamed { target, value; ignore range, node_index });
+canonical_struct!(ExprBinOp { left, op, right; ignore range, node_index });
+canonical_struct!(ExprUnaryOp { op, operand; ignore range, node_index });
+canonical_struct!(ExprLambda { parameters, body; ignore range, node_index });
+canonical_struct!(ExprIf { test, body, orelse; ignore range, node_index });
+canonical_struct!(ExprDict { items; ignore range, node_index });
+canonical_struct!(ExprSet { elts; ignore range, node_index });
+canonical_struct!(ExprListComp { elt, generators; ignore range, node_index });
+canonical_struct!(ExprSetComp { elt, generators; ignore range, node_index });
+canonical_struct!(ExprDictComp { key, value, generators; ignore range, node_index });
+canonical_struct!(ExprGenerator { elt, generators; ignore parenthesized, range, node_index });
+canonical_struct!(ExprAwait { value; ignore range, node_index });
+canonical_struct!(ExprYield { value; ignore range, node_index });
+canonical_struct!(ExprYieldFrom { value; ignore range, node_index });
+canonical_struct!(ExprCompare { ops, operands; ignore range, node_index });
+canonical_struct!(ExprCall { func, arguments; ignore range_start, node_index });
+canonical_struct!(ExprBooleanLiteral { value; ignore range, node_index });
+canonical_struct!(ExprNoneLiteral { ; ignore range, node_index });
+canonical_struct!(ExprEllipsisLiteral { ; ignore range, node_index });
+canonical_struct!(ExprAttribute { value, attr, ctx; ignore range, node_index });
+canonical_struct!(ExprSubscript { value, slice, ctx; ignore range, node_index });
+canonical_struct!(ExprStarred { value, ctx; ignore range, node_index });
+canonical_struct!(ExprName { id, ctx; ignore range, node_index });
+canonical_struct!(ExprList { elts, ctx; ignore range, node_index });
+canonical_struct!(ExprTuple { elts, ctx; ignore parenthesized, range, node_index });
+canonical_struct!(ExprSlice { lower, upper, step; ignore range, node_index });
+canonical_struct!(ExprIpyEscapeCommand { kind, value; ignore range, node_index });
+
+canonical_struct!(MatchCase { pattern, guard, body; ignore range, node_index });
+canonical_struct!(PatternMatchValue { value; ignore range, node_index });
+canonical_struct!(PatternMatchSingleton { value; ignore range, node_index });
+canonical_struct!(PatternMatchSequence { patterns; ignore range, node_index });
+canonical_struct!(PatternMatchMapping { keys, patterns, rest; ignore range, node_index });
+canonical_struct!(PatternMatchClass { cls, arguments; ignore range, node_index });
+canonical_struct!(PatternArguments { patterns, keywords; ignore range, node_index });
+canonical_struct!(PatternKeyword { attr, pattern; ignore range, node_index });
+canonical_struct!(PatternMatchStar { name; ignore range, node_index });
+canonical_struct!(PatternMatchAs { pattern, name; ignore range, node_index });
+canonical_struct!(PatternMatchOr { patterns; ignore range, node_index });
+
+impl CanonicalAst for ast::ExprStringLiteral {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        let ast::ExprStringLiteral {
+            value,
+            range: _,
+            node_index: _,
+        } = self;
+        "ExprStringLiteral".encode(enc);
+        value.to_str().encode(enc);
+    }
+}
+
+impl CanonicalAst for ast::ExprBytesLiteral {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        let ast::ExprBytesLiteral {
+            value,
+            range: _,
+            node_index: _,
+        } = self;
+        "ExprBytesLiteral".encode(enc);
+        hash_length(enc.h, value.len());
+        for part in value {
+            enc.h.update(part.as_slice());
+        }
+    }
+}
+
+impl CanonicalAst for ast::ExprNumberLiteral {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        let ast::ExprNumberLiteral {
+            value,
+            range: _,
+            node_index: _,
+        } = self;
+        match value {
+            ast::Number::Int(int) => {
+                "Number::Int".encode(enc);
+                encode_python_int(enc.h, int);
+            }
+            ast::Number::Float(f) => {
+                "Number::Float".encode(enc);
+                enc.h.update(&f.to_bits().to_le_bytes());
+            }
+            ast::Number::Complex { real, imag } => {
+                "Number::Complex".encode(enc);
+                enc.h.update(&real.to_bits().to_le_bytes());
+                enc.h.update(&imag.to_bits().to_le_bytes());
+            }
+        }
+    }
+}
+
+enum MergedInterpItem<'a> {
+    Literal(String),
+    Interpolation(&'a ast::InterpolatedElement),
+}
+
+fn push_literal_chunk<'a>(out: &mut Vec<MergedInterpItem<'a>>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(MergedInterpItem::Literal(prev)) = out.last_mut() {
+        prev.push_str(text);
+    } else {
+        out.push(MergedInterpItem::Literal(text.to_owned()));
+    }
+}
+
+fn encode_interpolated_elements(
+    enc: &mut CanonicalEncoder<'_>,
+    elements: &[ast::InterpolatedStringElement],
+    preserve_tstring_expr_source: bool,
+) {
+    let mut merged: Vec<MergedInterpItem<'_>> = Vec::new();
+    for elem in elements {
+        match elem {
+            ast::InterpolatedStringElement::Literal(lit) => {
+                let ast::InterpolatedStringLiteralElement {
+                    value,
+                    range: _,
+                    node_index: _,
+                } = lit;
+                push_literal_chunk(&mut merged, value);
+            }
+            ast::InterpolatedStringElement::Interpolation(interp) => {
+                merged.push(MergedInterpItem::Interpolation(interp));
+            }
+        }
+    }
+    encode_merged_interp_items(enc, &merged, preserve_tstring_expr_source);
+}
+
+/// Extract the runtime-observable `Interpolation.expression` text for a PEP 750 t-string
+/// interpolation (`{ <expr> [=] [!conv] [:spec] }`, stripped of leading/trailing whitespace).
+fn extract_tstring_expression_source<'a>(
+    source: &'a str,
+    interp: &'a ast::InterpolatedElement,
+) -> &'a str {
+    if let Some(dt) = &interp.debug_text {
+        let min_eq_idx = dt.leading().len() + dt.expression().len();
+        let full = dt.as_str();
+        if let Some(rel_eq) = full.get(min_eq_idx..).and_then(|tail| tail.rfind('=')) {
+            return full[..min_eq_idx + rel_eq].trim();
+        }
+        return dt.expression().trim();
+    }
+    let start = interp.range.start().to_usize().saturating_add(1);
+    let expr_end = interp.expression.range().end().to_usize();
+    let mut end = match &interp.format_spec {
+        Some(fs) => {
+            let fs_start = fs.range.start().to_usize();
+            source
+                .get(..fs_start)
+                .and_then(|s| s.rfind(':'))
+                .unwrap_or(fs_start)
+        }
+        None => interp.range.end().to_usize().saturating_sub(1),
+    };
+    if interp.conversion != ast::ConversionFlag::None
+        && let Some(tail) = source.get(expr_end..end)
+        && let Some(rel_bang) = tail.rfind('!')
+    {
+        end = expr_end + rel_bang;
+    }
+    source
+        .get(start..end)
+        .or_else(|| source.get(interp.expression.range().start().to_usize()..expr_end))
+        .unwrap_or("")
+        .trim()
+}
+
+fn encode_merged_interp_items(
+    enc: &mut CanonicalEncoder<'_>,
+    items: &[MergedInterpItem<'_>],
+    preserve_tstring_expr_source: bool,
+) {
+    hash_length(enc.h, items.len());
+    for item in items {
+        match item {
+            MergedInterpItem::Literal(s) => {
+                "Interp::Literal".encode(enc);
+                s.encode(enc);
+            }
+            MergedInterpItem::Interpolation(interp) => {
+                let ast::InterpolatedElement {
+                    expression,
+                    debug_text,
+                    conversion,
+                    format_spec,
+                    range: _,
+                    node_index: _,
+                } = *interp;
+                "Interp::Value".encode(enc);
+                expression.encode(enc);
+                debug_text.as_ref().map(ast::DebugText::as_str).encode(enc);
+                if preserve_tstring_expr_source {
+                    extract_tstring_expression_source(enc.source, interp).encode(enc);
+                }
+                conversion.encode(enc);
+                match format_spec {
+                    None => {
+                        enc.h.update(&[0]);
+                    }
+                    Some(spec) => {
+                        let ast::InterpolatedStringFormatSpec {
+                            elements,
+                            range: _,
+                            node_index: _,
+                        } = spec.as_ref();
+                        enc.h.update(&[1]);
+                        // Format specs inside both f-strings and t-strings evaluate to a formatted
+                        // `str` in CPython (`Template` evaluates `:spec` as an f-string format spec).
+                        encode_interpolated_elements(enc, elements, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl CanonicalAst for ast::ExprFString {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        let ast::ExprFString {
+            value,
+            range: _,
+            node_index: _,
+        } = self;
+        "ExprFString".encode(enc);
+        let mut merged: Vec<MergedInterpItem<'_>> = Vec::new();
+        for part in value {
+            match part {
+                ast::FStringPartRef::Literal(lit) => {
+                    let ast::StringLiteral {
+                        value: s,
+                        flags: _,
+                        range: _,
+                        node_index: _,
+                    } = lit;
+                    push_literal_chunk(&mut merged, s);
+                }
+                ast::FStringPartRef::FString(fs) => {
+                    let ast::FString {
+                        elements,
+                        flags: _,
+                        range: _,
+                        node_index: _,
+                    } = fs;
+                    for elem in elements {
+                        match elem {
+                            ast::InterpolatedStringElement::Literal(lit) => {
+                                let ast::InterpolatedStringLiteralElement {
+                                    value: s,
+                                    range: _,
+                                    node_index: _,
+                                } = lit;
+                                push_literal_chunk(&mut merged, s);
+                            }
+                            ast::InterpolatedStringElement::Interpolation(interp) => {
+                                merged.push(MergedInterpItem::Interpolation(interp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        encode_merged_interp_items(enc, &merged, false);
+    }
+}
+
+impl CanonicalAst for ast::ExprTString {
+    fn encode(&self, enc: &mut CanonicalEncoder<'_>) {
+        let ast::ExprTString {
+            value,
+            range: _,
+            node_index: _,
+        } = self;
+        "ExprTString".encode(enc);
+        let mut merged: Vec<MergedInterpItem<'_>> = Vec::new();
+        for ts in value {
+            let ast::TString {
+                elements,
+                flags: _,
+                range: _,
+                node_index: _,
+            } = ts;
+            for elem in elements {
+                match elem {
+                    ast::InterpolatedStringElement::Literal(lit) => {
+                        let ast::InterpolatedStringLiteralElement {
+                            value: s,
+                            range: _,
+                            node_index: _,
+                        } = lit;
+                        push_literal_chunk(&mut merged, s);
+                    }
+                    ast::InterpolatedStringElement::Interpolation(interp) => {
+                        merged.push(MergedInterpItem::Interpolation(interp));
+                    }
+                }
+            }
+        }
+        encode_merged_interp_items(enc, &merged, true);
+    }
+}
+
 canonical_enum!(Stmt {
     FunctionDef,
-    AsyncFunctionDef,
     ClassDef,
     Return,
     Delete,
-    Assign,
     TypeAlias,
+    Assign,
     AugAssign,
     AnnAssign,
     For,
-    AsyncFor,
     While,
     If,
     With,
-    AsyncWith,
     Match,
     Raise,
     Try,
-    TryStar,
     Assert,
     Import,
     ImportFrom,
@@ -242,37 +604,46 @@ canonical_enum!(Stmt {
     Expr,
     Pass,
     Break,
-    Continue
+    Continue,
+    IpyEscapeCommand
 });
+
 canonical_enum!(Expr {
     BoolOp,
-    NamedExpr,
+    Named,
     BinOp,
     UnaryOp,
     Lambda,
-    IfExp,
+    If,
     Dict,
     Set,
     ListComp,
     SetComp,
     DictComp,
-    GeneratorExp,
+    Generator,
     Await,
     Yield,
     YieldFrom,
     Compare,
     Call,
-    FormattedValue,
-    JoinedStr,
-    Constant,
+    FString,
+    TString,
+    StringLiteral,
+    BytesLiteral,
+    NumberLiteral,
+    BooleanLiteral,
+    NoneLiteral,
+    EllipsisLiteral,
     Attribute,
     Subscript,
     Starred,
     Name,
     List,
     Tuple,
-    Slice
+    Slice,
+    IpyEscapeCommand
 });
+
 canonical_enum!(ExceptHandler { ExceptHandler });
 canonical_enum!(Pattern {
     MatchValue,
@@ -286,10 +657,17 @@ canonical_enum!(Pattern {
 });
 canonical_enum!(TypeParam {
     TypeVar,
-    ParamSpec,
-    TypeVarTuple
+    TypeVarTuple,
+    ParamSpec
 });
-canonical_unit_enum!(ExprContext { Load, Store, Del });
+
+canonical_unit_enum!(ExprContext {
+    Load,
+    Store,
+    Del,
+    Invalid
+});
+canonical_unit_enum!(Singleton { None, True, False });
 canonical_unit_enum!(BoolOp { And, Or });
 canonical_unit_enum!(Operator {
     Add,
@@ -330,145 +708,58 @@ canonical_unit_enum!(ConversionFlag {
     Ascii,
     Repr
 });
-
-impl CanonicalAst for ast::Constant {
-    fn encode(&self, h: &mut blake3::Hasher) {
-        match self {
-            Self::None => "Constant::None".encode(h),
-            Self::Bool(value) => {
-                "Constant::Bool".encode(h);
-                value.encode(h);
-            }
-            Self::Str(value) => {
-                "Constant::Str".encode(h);
-                value.encode(h);
-            }
-            Self::Bytes(value) => {
-                "Constant::Bytes".encode(h);
-                hash_length(h, value.len());
-                h.update(value);
-            }
-            Self::Int(value) => {
-                "Constant::Int".encode(h);
-                value.to_string().encode(h);
-            }
-            Self::Tuple(value) => {
-                "Constant::Tuple".encode(h);
-                value.encode(h);
-            }
-            Self::Float(value) => {
-                "Constant::Float".encode(h);
-                h.update(&value.to_bits().to_le_bytes());
-            }
-            Self::Complex { real, imag } => {
-                "Constant::Complex".encode(h);
-                h.update(&real.to_bits().to_le_bytes());
-                h.update(&imag.to_bits().to_le_bytes());
-            }
-            Self::Ellipsis => "Constant::Ellipsis".encode(h),
-        }
-    }
-}
-
-/// rustpython-parser 0.4 normalizes `(x): T` to the same `simple = true`
-/// node as `x: T`, although only the latter populates `__annotations__`.
-/// The statement range retains opening parentheses while the name range does
-/// not. Recover the semantic flag before hashing, symbol analysis and proving
-/// collection purity. No source spelling or offsets enter the canonical bytes.
-pub(super) fn restore_annotation_targets(stmts: &mut [ast::Stmt]) {
-    for stmt in stmts {
-        match stmt {
-            ast::Stmt::AnnAssign(a) => {
-                a.simple = matches!(a.target.as_ref(), ast::Expr::Name(n) if a.range.start() == n.range.start());
-            }
-            ast::Stmt::FunctionDef(f) => restore_annotation_targets(&mut f.body),
-            ast::Stmt::AsyncFunctionDef(f) => restore_annotation_targets(&mut f.body),
-            ast::Stmt::ClassDef(c) => restore_annotation_targets(&mut c.body),
-            ast::Stmt::For(f) => {
-                restore_annotation_targets(&mut f.body);
-                restore_annotation_targets(&mut f.orelse);
-            }
-            ast::Stmt::AsyncFor(f) => {
-                restore_annotation_targets(&mut f.body);
-                restore_annotation_targets(&mut f.orelse);
-            }
-            ast::Stmt::While(w) => {
-                restore_annotation_targets(&mut w.body);
-                restore_annotation_targets(&mut w.orelse);
-            }
-            ast::Stmt::If(i) => {
-                restore_annotation_targets(&mut i.body);
-                restore_annotation_targets(&mut i.orelse);
-            }
-            ast::Stmt::With(w) => restore_annotation_targets(&mut w.body),
-            ast::Stmt::AsyncWith(w) => restore_annotation_targets(&mut w.body),
-            ast::Stmt::Match(m) => {
-                for c in &mut m.cases {
-                    restore_annotation_targets(&mut c.body);
-                }
-            }
-            ast::Stmt::Try(t) => {
-                restore_annotation_targets(&mut t.body);
-                restore_annotation_targets(&mut t.orelse);
-                restore_annotation_targets(&mut t.finalbody);
-                for ast::ExceptHandler::ExceptHandler(e) in &mut t.handlers {
-                    restore_annotation_targets(&mut e.body);
-                }
-            }
-            ast::Stmt::TryStar(t) => {
-                restore_annotation_targets(&mut t.body);
-                restore_annotation_targets(&mut t.orelse);
-                restore_annotation_targets(&mut t.finalbody);
-                for ast::ExceptHandler::ExceptHandler(e) in &mut t.handlers {
-                    restore_annotation_targets(&mut e.body);
-                }
-            }
-            ast::Stmt::Return(_)
-            | ast::Stmt::Delete(_)
-            | ast::Stmt::Assign(_)
-            | ast::Stmt::TypeAlias(_)
-            | ast::Stmt::AugAssign(_)
-            | ast::Stmt::Raise(_)
-            | ast::Stmt::Assert(_)
-            | ast::Stmt::Import(_)
-            | ast::Stmt::ImportFrom(_)
-            | ast::Stmt::Global(_)
-            | ast::Stmt::Nonlocal(_)
-            | ast::Stmt::Expr(_)
-            | ast::Stmt::Pass(_)
-            | ast::Stmt::Break(_)
-            | ast::Stmt::Continue(_) => {}
-        }
-    }
-}
+canonical_unit_enum!(IpyEscapeKind {
+    Shell,
+    ShCap,
+    Help,
+    Help2,
+    Magic,
+    Magic2,
+    Quote,
+    Quote2,
+    Paren
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_parser::Parse;
 
-    fn digest(value: &impl CanonicalAst) -> blake3::Hash {
+    fn digest(value: &impl CanonicalAst, source: &str) -> blake3::Hash {
         let mut h = blake3::Hasher::new();
-        value.encode(&mut h);
+        let mut enc = CanonicalEncoder { h: &mut h, source };
+        value.encode(&mut enc);
         h.finalize()
     }
 
     #[test]
     fn all_expression_contexts_and_independent_vectors_are_encoded() {
-        let mut expressions = vec!["x", "x.y", "x[0]", "[x]", "(x,)"]
+        let mut expressions: Vec<(String, ast::Expr)> = ["x", "x.y", "x[0]", "[x]", "(x,)"]
             .into_iter()
-            .map(|s| ast::Expr::parse(s, "fixture").unwrap())
-            .collect::<Vec<_>>();
-        expressions.push(
+            .map(|s| {
+                (
+                    s.to_owned(),
+                    *ruff_python_parser::parse_expression(s)
+                        .unwrap()
+                        .into_syntax()
+                        .body,
+                )
+            })
+            .collect();
+        expressions.push((
+            "*x".to_owned(),
             ast::ExprStarred {
+                node_index: ast::AtomicNodeIndex::NONE,
                 range: Default::default(),
-                value: Box::new(ast::Expr::parse("x", "fixture").unwrap()),
+                value: ruff_python_parser::parse_expression("x")
+                    .unwrap()
+                    .into_syntax()
+                    .body,
                 ctx: ast::ExprContext::Load,
             }
             .into(),
-        );
-        for mut expr in expressions {
-            let load = digest(&expr);
+        ));
+        for (src, mut expr) in expressions {
+            let load = digest(&expr, &src);
             for next in [ast::ExprContext::Store, ast::ExprContext::Del] {
                 match &mut expr {
                     ast::Expr::Name(v) => v.ctx = next,
@@ -479,24 +770,56 @@ mod tests {
                     ast::Expr::Starred(v) => v.ctx = next,
                     _ => unreachable!(),
                 }
-                assert_ne!(load, digest(&expr));
+                assert_ne!(load, digest(&expr, &src));
             }
         }
-        // Even unequal vector lengths must not silently truncate via zip().
-        let mut dict = ast::Expr::parse("{'a': 1}", "fixture").unwrap();
-        let before = digest(&dict);
+        let mut dict = *ruff_python_parser::parse_expression("{'a': 1}")
+            .unwrap()
+            .into_syntax()
+            .body;
+        let before = digest(&dict, "{'a': 1}");
         if let ast::Expr::Dict(d) = &mut dict {
-            d.values.push(ast::Expr::parse("2", "fixture").unwrap());
+            d.items.push(ast::DictItem {
+                key: None,
+                value: *ruff_python_parser::parse_expression("x")
+                    .unwrap()
+                    .into_syntax()
+                    .body,
+            });
         }
-        assert_ne!(before, digest(&dict));
-        let a = ast::Constant::Tuple(vec![
-            ast::Constant::Tuple(vec![ast::Constant::Int(1.into())]),
-            ast::Constant::Int(2.into()),
-        ]);
-        let b = ast::Constant::Tuple(vec![ast::Constant::Tuple(vec![
-            ast::Constant::Int(1.into()),
-            ast::Constant::Int(2.into()),
-        ])]);
-        assert_ne!(digest(&a), digest(&b));
+        assert_ne!(before, digest(&dict, "{'a': 1}"));
+
+        let a = *ruff_python_parser::parse_expression("((1,), 2)")
+            .unwrap()
+            .into_syntax()
+            .body;
+        let b = *ruff_python_parser::parse_expression("((1, 2),)")
+            .unwrap()
+            .into_syntax()
+            .body;
+        assert_ne!(digest(&a, "((1,), 2)"), digest(&b, "((1, 2),)"));
+    }
+
+    #[test]
+    fn big_integer_radix_and_underscore_spellings_canonicalize_identically() {
+        let dec = *ruff_python_parser::parse_expression("18446744073709551616")
+            .unwrap()
+            .into_syntax()
+            .body;
+        let dec_sep = *ruff_python_parser::parse_expression("18_446_744_073_709_551_616")
+            .unwrap()
+            .into_syntax()
+            .body;
+        let hex = *ruff_python_parser::parse_expression("0x1_0000_0000_0000_0000")
+            .unwrap()
+            .into_syntax()
+            .body;
+        let next = *ruff_python_parser::parse_expression("18446744073709551617")
+            .unwrap()
+            .into_syntax()
+            .body;
+        assert_eq!(digest(&dec, ""), digest(&dec_sep, ""));
+        assert_eq!(digest(&dec, ""), digest(&hex, ""));
+        assert_ne!(digest(&dec, ""), digest(&next, ""));
     }
 }

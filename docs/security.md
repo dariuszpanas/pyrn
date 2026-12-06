@@ -33,11 +33,12 @@ CLI clients strictly over local loopback TCP (`127.0.0.1:0`, ephemeral port):
 `pyrn` separates interactive development and AI/PR agent runs (`--role agent`) from clean
 verification gates (`--role verify`) across both storage layout and database keys:
 
-- Separate on-disk directory trees (`<cache_base>/<role>/<project_fp>/...`) for `cas_cache.sqlite3`,
-  `daemon.json`, timing history, and SQLite DB templates.
+- Separate on-disk role directory trees (`<cache_base>/<role>/...`) isolating `cas_cache.sqlite3`
+  (shared across linked Git worktrees within the same role via `shared-cas/<16-hex>/` or explicit
+  `--cache-dir`), per-worktree `daemon.json`, timing history, and SQLite DB templates.
 - SQLite WAL cache rows use the composite primary key
   `(role, project_fp, env_fingerprint, cache_key)`, where `cache_key` is a domain-separated 64-hex
-  BLAKE3 closure digest (`pyrn.test-key.v2`).
+  BLAKE3 closure digest (`pyrn.test-key.v3`).
 - Cache lookups (`lookup_passing_hits`) strictly serve only `outcome == "passed"` non-tainted rows.
   Failed, errored, skipped, flaky, or tainted tests are never served as cache hits, and `agent`
   entries never satisfy `verify` queries.

@@ -12,10 +12,10 @@ All AST parsing, symbol-level diffing, dependency graph construction, BLAKE3 cac
 
 | Feature | Cargo definition | Extra dependencies | Unlocked APIs |
 | --- | --- | --- | --- |
-| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `rustpython-parser`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph` (`compute_all_cache_keys`, `compute_cache_keys_for_files`), `DynamicImportSource`, `PlanOptions`, `TestPlan`, `plan_python_tests`, `DynamicTraceFile`, `DynamicTraceIndex::from_json_str`, `SharedFileTrace`, `TRACE_SCHEMA_VERSION_V2`, `TestCacheKeyRecord`, `FileCollectionKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
+| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `ruff_python_ast`, `ruff_python_parser`, `ruff_text_size`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph` (`compute_all_cache_keys`, `compute_cache_keys_for_files`), `DynamicImportSource`, `PlanOptions`, `TestPlan`, `plan_python_tests`, `DynamicTraceFile`, `DynamicTraceIndex::from_json_str`, `SharedFileTrace`, `TRACE_SCHEMA_VERSION_V2`, `TestCacheKeyRecord`, `FileCollectionKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
 | `fs` | `["dep:ignore"]` | `ignore` | `InMemoryTree::load_from_fs` (queries `git ls-files --cached -z` read-only when `.git` exists to retain force-tracked files), `FsTreeSource` alias, `PyrnConfig::load_from_dir`, `PyrnConfig::try_load_from_dir`, `DynamicTraceIndex::load_json` |
 | `cache` | `["dep:rusqlite"]` | `rusqlite` (bundled SQLite) | `cache` module: `CasTestCache`, `CachedTestEntry`, `CachedEmptyCollectionEntry`, `CacheStats` |
-| `process` | `[]` | None (`std::process::Command`) | `git_replay` module: `git_changed_specs_against_base`, `replay_git_history`, `git_common_dir`, `CommitReplayRow`, `ReplaySummary` |
+| `process` | `[]` | None (`std::process::Command`) | `git_replay` module: `git_changed_specs_against_base`, `replay_git_history`, `git_common_dir`, `git_shared_repo_identity`, `CommitReplayRow`, `ReplaySummary` |
 | `full` | `["fs", "cache", "process"]` | All of the above | Full host feature set used by `pyrn-cli` |
 
 Add the pure in-memory core to your `Cargo.toml`:
@@ -108,7 +108,7 @@ For quick integration, testing, or small-to-medium snapshots, `pyrn-core` ships 
 | `insert_streamed_hash` | `(&mut self, impl Into<String>, String)` | Records a precomputed `DOMAIN_RAW_BLOB` digest for an oversized or binary non-Python asset without retaining its bytes in RAM. |
 | `remove` | `(&mut self, &str) -> Option<Vec<u8>>` | Removes a file blob or streamed hash and updates `paths`. |
 | `len` / `is_empty` | `(&self) -> usize` / `bool` | Number of indexed files. |
-| `InMemoryTree::load_from_fs` | `(&Path) -> anyhow::Result<Self>` (`fs` feature) | Parallel `.gitignore`-aware repository loader indexing Python, config, and non-ignored data files (querying `git ls-files --cached -z` read-only when `.git` exists to retain `git add -f` force-tracked files, keeping nested `target`/`build`/`dist` packages, and stream-hashing `> 4 MiB` and native/binary/archive assets via 64 KiB BLAKE3 without loading raw binary bytes into RAM) while skipping `.git`, `.venv`, `node_modules`, caches, `.pyc`/`.pyo`, and OS metadata. |
+| `InMemoryTree::load_from_fs` | `(&Path) -> anyhow::Result<Self>` (`fs` feature) | Parallel `.gitignore`-aware repository loader indexing Python, config, and non-ignored data files (querying `git ls-files --cached -z` read-only when `.git` exists to retain `git add -f` force-tracked files, keeping nested `target`/`build`/`dist` packages, and stream-hashing `> 4 MiB` and native/binary/archive assets via 64 KiB BLAKE3 without loading raw binary bytes into RAM) while skipping `.git` directories and linked-worktree `.git` gitlink files, `.venv`, `node_modules`, caches, `.pyc`/`.pyo`, and OS metadata. |
 
 ## Authoritative `base` vs `candidate` trees
 
@@ -147,7 +147,7 @@ Key soundness invariants:
 | `extra_exempt_dynamic_imports` | `Vec<String>` | Empty |
 | `include_cache_keys` | `bool` | `true` (`false` skips full-suite `cache_keys` hashing when only selection/receipts are needed) |
 
-For incremental execution harnesses that build `DependencyGraph` directly and only need `pyrn.test-key.v2` digests for selected files, call `graph.compute_cache_keys_for_files(&selected_files, &env_values, tier)` instead of `graph.compute_all_cache_keys(&env_values, tier)`.
+For incremental execution harnesses that build `DependencyGraph` directly and only need `pyrn.test-key.v3` digests for selected files, call `graph.compute_cache_keys_for_files(&selected_files, &env_values, tier)` instead of `graph.compute_all_cache_keys(&env_values, tier)`.
 
 ### `TestPlan` fields
 
@@ -158,7 +158,7 @@ For incremental execution harnesses that build `DependencyGraph` directly and on
 | `impact` | `ImpactResult` | Effective tier, fallback reasons, `symbol_pruned_edges`, `reduction_pct`, and per-file `impacted` reasons. |
 | `selected_files` | `Vec<String>` | Sorted repo-relative test file paths to execute. |
 | `selected_nodeids` | `Vec<String>` | Static test nodeids belonging to `selected_files`. |
-| `cache_keys` | `Vec<TestCacheKeyRecord>` | 64-hex `pyrn.test-key.v2` cache keys and `CacheSafety` per discovered test node (empty when `opts.include_cache_keys == false`). |
+| `cache_keys` | `Vec<TestCacheKeyRecord>` | 64-hex `pyrn.test-key.v3` cache keys and `CacheSafety` per discovered test node (empty when `opts.include_cache_keys == false`). |
 | `metrics` | `RunMetrics` | Ready for `.to_kv_line(prefix)` / `.to_kv_lines(prefix)`. |
 | `receipt` | `CompactReceipt` | Bounded `pyrn.receipt.v1` receipt (`receipt.to_bounded_json().len() <= MAX_RECEIPT_BYTES`). |
 | `parse_and_hash_ms` | `f64` | Parallel Rust AST parse + BLAKE3 time (ms). |
@@ -246,11 +246,11 @@ Embedders implementing custom cache stores or verification ledgers can reuse `py
 | Constant | Value | Used for |
 | --- | --- | --- |
 | `DOMAIN_RAW_BLOB` | `"pyrn.blob.raw.v1"` | Raw file content bytes |
-| `DOMAIN_AST_BLOB` | `"pyrn.blob.ast.v2"` | Canonical comment/whitespace-invariant module AST |
-| `DOMAIN_AST_SYMBOL` | `"pyrn.symbol.ast.v2"` | Canonical top-level symbol / test function AST |
-| `DOMAIN_AST_PREAMBLE` | `"pyrn.preamble.ast.v2"` | Executable module-level preamble statements |
-| `DOMAIN_TEST_KEY` | `"pyrn.test-key.v2"` | Per-test content-addressed cache key |
-| `DOMAIN_COLLECTION_KEY` | `"pyrn.collection-key.v2"` | Per-file empty-collection cache key |
+| `DOMAIN_AST_BLOB` | `"pyrn.blob.ast.v3"` | Canonical comment/whitespace-invariant module AST |
+| `DOMAIN_AST_SYMBOL` | `"pyrn.symbol.ast.v3"` | Canonical top-level symbol / test function AST |
+| `DOMAIN_AST_PREAMBLE` | `"pyrn.preamble.ast.v3"` | Executable module-level preamble statements |
+| `DOMAIN_TEST_KEY` | `"pyrn.test-key.v3"` | Per-test content-addressed cache key |
+| `DOMAIN_COLLECTION_KEY` | `"pyrn.collection-key.v3"` | Per-file empty-collection cache key |
 | `DOMAIN_ENV_FP` | `"pyrn.env-fp.v1"` | Environment fingerprint |
 | `DOMAIN_PROJECT_FP` | `"pyrn.project-fp.v1"` | Project identity fingerprint |
 

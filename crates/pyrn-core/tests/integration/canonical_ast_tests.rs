@@ -367,8 +367,8 @@ fn v2_migration_rekeys_results_and_empty_collections_including_raw_tiers() {
     }
     // Result domains invalidate all persisted entries, independently of the
     // particular AST/closure shape and even when their components use raw hashes.
-    assert_eq!(pyrn_core::DOMAIN_TEST_KEY, "pyrn.test-key.v2");
-    assert_eq!(pyrn_core::DOMAIN_COLLECTION_KEY, "pyrn.collection-key.v2");
+    assert_eq!(pyrn_core::DOMAIN_TEST_KEY, "pyrn.test-key.v3");
+    assert_eq!(pyrn_core::DOMAIN_COLLECTION_KEY, "pyrn.collection-key.v3");
 }
 
 #[cfg(feature = "cache")]

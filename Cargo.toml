@@ -24,12 +24,14 @@ categories = ["command-line-utilities", "development-tools::testing"]
 anyhow = "1.0"
 blake3 = "1.8"
 clap = { version = "4.6", features = ["derive", "env"] }
-getrandom = "0.3"
+getrandom = "0.4"
 ignore = "0.4"
 num_cpus = "1.16"
 rayon = "1.12"
-rusqlite = { version = "0.40", features = ["bundled"] }
-rustpython-parser = "0.4"
+ruff_python_ast = "0.0.23"
+ruff_python_parser = "0.0.23"
+ruff_text_size = "0.0.23"
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"

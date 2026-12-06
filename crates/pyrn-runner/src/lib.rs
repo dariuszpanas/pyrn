@@ -537,14 +537,62 @@ pub async fn execute_unified_run_with_env(
         .with_context(|| format!("load repo tree {}", project_root.display()))?;
 
     let persisted_trace_path = layout.project_dir.join("dynamic_traces.json");
+    let shared_trace_path = {
+        let mut th = blake3::Hasher::new();
+        th.update(b"pyrn.shared-traces.v1\0");
+        for cfg_name in [
+            "pyproject.toml",
+            "pytest.toml",
+            ".pytest.toml",
+            "pytest.ini",
+            ".pytest.ini",
+            "tox.ini",
+            "setup.cfg",
+            ".pyrn.toml",
+            "pyrn.toml",
+        ] {
+            if let Some(h) = tree.raw_blob_hash(cfg_name) {
+                th.update(cfg_name.as_bytes());
+                th.update(b"=");
+                th.update(h.as_bytes());
+                th.update(b";");
+            }
+        }
+        let hex = th.finalize().to_hex();
+        let fp = &hex.as_str()[..16];
+        layout
+            .cas_db_path
+            .with_file_name(format!("dynamic_traces_{fp}.json"))
+    };
     let mut dynamic_idx = if let Some(ref loaded) = loaded_trace_in {
         loaded.clone()
-    } else if persisted_trace_path.is_file()
-        && let Ok(loaded) = DynamicTraceIndex::load_json(&persisted_trace_path)
-    {
-        loaded
     } else {
-        DynamicTraceIndex::default()
+        let local_opt = persisted_trace_path
+            .is_file()
+            .then(|| DynamicTraceIndex::load_json(&persisted_trace_path).ok())
+            .flatten();
+        let shared_opt = (shared_trace_path != persisted_trace_path && shared_trace_path.is_file())
+            .then(|| DynamicTraceIndex::load_json(&shared_trace_path).ok())
+            .flatten();
+        match (local_opt, shared_opt) {
+            (Some(local), Some(shared)) => {
+                let mut combined = shared.by_nodeid;
+                for (nid, tr) in local.by_nodeid {
+                    combined.insert(nid, tr);
+                }
+                DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+                    schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
+                    python_version: String::new(),
+                    monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+                    total_wall_ms: 0.0,
+                    file_shared: BTreeMap::new(),
+                    tests: combined.into_values().collect(),
+                })
+            }
+            (Some(local), None) => local,
+            (None, Some(shared)) => shared,
+            (None, None) => DynamicTraceIndex::default(),
+        }
     };
 
     let mut combined_overrides = run_cfg.env_overrides.clone();
@@ -1509,6 +1557,25 @@ pub async fn execute_unified_run_with_env(
                 &persisted_py_ver,
                 true,
             );
+            if shared_trace_path != persisted_trace_path {
+                let existing_shared = shared_trace_path
+                    .is_file()
+                    .then(|| DynamicTraceIndex::load_json(&shared_trace_path).ok())
+                    .flatten();
+                let shared_merged = merge_traces_for_export(
+                    existing_shared.as_ref(),
+                    &report.traces,
+                    &project_root,
+                    &executed_full_files,
+                );
+                let _ = write_trace_file(
+                    &shared_trace_path,
+                    &shared_merged,
+                    report.wall_ms as f64,
+                    &persisted_py_ver,
+                    true,
+                );
+            }
 
             // Rebuild `dynamic_idx` from the exact persisted `by_nodeid` snapshot so the
             // in-memory aggregates used to compute seeded cache keys match what the next run

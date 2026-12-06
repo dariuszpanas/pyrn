@@ -1,38 +1,41 @@
 # Content-addressed caching
 
-`pyrn --cache` avoids re-executing unchanged passing tests using a multi-process SQLite WAL cache (`CasTestCache`) keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v2`). Cache keys contain **zero absolute paths**, so entries remain portable across commits, branches, and Git worktrees.
+`pyrn --cache` avoids re-executing unchanged passing tests using a multi-process SQLite WAL cache (`CasTestCache`) keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v3`). Cache keys contain **zero absolute paths**, so entries remain portable across commits, branches, CI runners, and Git worktrees.
 
 ## Canonical AST and cache encoding migration
 
-The v2 AST encoding includes f-string conversions, generic type parameters and bounds,
-annotation-target semantics, and all other supported executable AST fields. Node tags,
-list/string lengths and optional-value tags preserve nested structure. Source positions,
-comments and equivalent literal spelling remain excluded. The encoder explicitly accounts
-for every parser field and variant, so dependency schema changes require an audit.
+The v3 AST encoding (`ruff_python_parser`, Python 3.14 grammar) covers f-string and PEP 750
+t-string conversions, debug text (`f"{x=}"` vs `f"{x = }"`), PEP 750 `Interpolation.expression`
+source text (`t"{x + 1}"` vs `t"{x+1}"`), PEP 695/696 generic type parameters, bounds, and defaults,
+PEP 758 unparenthesized exception tuples, annotation-target semantics, limb-canonicalized
+arbitrary-precision integers, coalesced implicit literal concatenations, and all other supported
+executable AST fields. Node tags, list/string lengths and optional-value tags preserve nested
+structure. Source positions, comments and equivalent literal spelling remain excluded. The encoder
+explicitly accounts for every parser field and variant, so dependency schema changes require an audit.
 
-The `pyrn.test-key.v2` and `pyrn.collection-key.v2` domains invalidate v1 passing results and
+The `pyrn.test-key.v3` and `pyrn.collection-key.v3` domains invalidate v1/v2 passing results and
 empty-collection certificates at **every tier**, including tiers that hash source bytes.
 The first run after upgrading rebuilds those cache entries. Existing SQLite files remain
-readable; old entries can be pruned normally and are never reused as v2 evidence.
+readable; old entries can be pruned normally and are never reused as v3 evidence.
 
-## Cache key construction (`pyrn.test-key.v2`)
+## Cache key construction (`pyrn.test-key.v3`)
 
 `DependencyGraph::compute_all_cache_keys` computes a 64-hex BLAKE3 digest for each static test node by hashing these domain-separated components in deterministic order:
 
 | Component | Domain / Format | What invalidates it |
 | --- | --- | --- |
-| 1. Key domain | `pyrn.test-key.v2\0` | Cache key schema version bump. |
+| 1. Key domain | `pyrn.test-key.v3\0` | Cache key schema version bump. |
 | 2. Environment fingerprint | `pyrn.env-fp.v1` (64-hex BLAKE3 of `platform_tag`, `python_version`, `django_settings_module`, and raw hashes of `uv.lock`, `pyproject.toml`, `.python-version`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, `.pyrn.toml`, `pyrn.toml`, `tests/conftest.py`) | OS/arch change, Python version change, `DJANGO_SETTINGS_MODULE` change, lockfile/config/root conftest change. |
 | 3. Confidence tier | `strict_impacted` \| `transitive_impacted` \| `full_verified` | Switching `--tier`. |
 | 4. Test base nodeid | Repo-relative POSIX nodeid (without `[param]` suffix) | Renaming/moving test file, class, or function. |
-| 5. Test AST hash | `pyrn.symbol.ast.v2` of the test `def`/`async def` | Editing the test body, signature, or decorators. |
+| 5. Test AST hash | `pyrn.symbol.ast.v3` of the test `def`/`async def` | Editing the test body, signature, or decorators. |
 | 6. Transitive closure digest | `pyrn.closure.v1\0` + mode (`raw` \| `sym` \| `ast`) + sorted `<dep_rel_path>=<digest>\n` | Editing any transitive Python module, `conftest.py`, fixture, Django schema/template, or static/dynamic asset in the test's closure. |
 | 7. Allowlisted env vars | `ALLOW:<KEY>=<VALUE>\n` for every env var matching `env_allowlist_prefixes` (default `DJANGO_*`, matched and uppercased case-insensitively on Windows targets) | Adding, removing, or changing any allowlisted environment variable. |
 | 8. Test-read env vars | `READ:<KEY>=SET:<VALUE>\n` or `READ:<KEY>=UNSET\n` for every key in `CacheSafety::EnvDependentCacheable` (including POSIX `os.environb` / `os.getenvb` UTF-8 keys, canonicalized to uppercase on Windows targets) | Changing or unsetting an environment variable statically or dynamically read by the test. |
 
 ### What is and isn't in the cache key (`pyrn-core` vs `pyrn-runner`)
 
-- **Embedded `pyrn-core` (`TestPlan.env_fingerprint` -> `pyrn.env-fp.v1`)**: pure in-memory digest embedded inside component 2 of `cache_key` (`pyrn.test-key.v2`), covering `platform_tag`, `python_version`, `django_settings_module`, and raw repository config/lockfile blobs (`uv.lock`, `pyproject.toml`, `.python-version`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, `.pyrn.toml`, `pyrn.toml`, `tests/conftest.py`). Because `pyrn-core` is filesystem- and subprocess-free by default, `pyrn.env-fp.v1` does not walk installed `site-packages` or CLI `-m`/`-k` filters.
+- **Embedded `pyrn-core` (`TestPlan.env_fingerprint` -> `pyrn.env-fp.v1`)**: pure in-memory digest embedded inside component 2 of `cache_key` (`pyrn.test-key.v3`), covering `platform_tag`, `python_version`, `django_settings_module`, and raw repository config/lockfile blobs (`uv.lock`, `pyproject.toml`, `.python-version`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, `.pyrn.toml`, `pyrn.toml`, `tests/conftest.py`). Because `pyrn-core` is filesystem- and subprocess-free by default, `pyrn.env-fp.v1` does not walk installed `site-packages` or CLI `-m`/`-k` filters.
 - **CLI / runner storage partition (`test_cache.env_fingerprint` -> `pyrn.cas-env.v3`)**: computed by `pyrn-runner` when querying or seeding `CasTestCache`, combining `pyrn.env-fp.v1` with `pyrn.runtime-env.v2` (resolved Python binary, stdlib, `site-packages` modules/extensions/metadata/package data, `[pytest11]` entry points, `.pth`/editable targets, `PYTHONPATH`, runtime Python/pytest/coverage env vars, explicit pytest config files, sanitized `PYTEST_ADDOPTS`, and `--` extra pytest args) plus `-m <markers>` and `-k <keyword>`.
 - **Outside the cache key (rely on taint rules or explicit configuration)**: live external databases or network services (unless caught by static `network:*` calls, PEP 578 `socket.connect` / `subprocess.Popen` taints, or `[tia].tainted_markers` / `tainted_fixtures`), wall-clock time and unseeded randomness, OS shared libraries outside Python `site-packages` (unless tracked via `uv.lock`/container image), and native C-extension `getenv()` calls that bypass Python's `os.environ` mapping (declare custom prefixes in `[tia].env_allowlist_prefixes`).
 
@@ -107,9 +110,10 @@ registries without relying on receiver spelling. This also disables passing-resu
 application APIs such as a model's `.modules()` method; proving those receivers safe is outside the
 current analysis. This tradeoff keeps renamed or re-exported module registries from escaping detection.
 
-Generic function, class, and type-alias bounds and constraints participate in symbol references.
-Environment and repository asset reads inside those expressions also enter dependency analysis,
-including when a bound is evaluated later through a type parameter's `__bound__` attribute.
+Generic function, class, and type-alias bounds, constraints, and PEP 696 defaults (`default`)—as
+well as PEP 750 template string (`t"..."`) interpolations and format specs—participate in symbol
+references. Environment and repository asset reads inside those expressions also enter dependency
+analysis, including when a bound or default is evaluated later through `__bound__` or `__default__`.
 The input visitors also traverse class keyword values (including `metaclass`), function headers,
 match-pattern expressions, exception types, and assignment targets in loops and context managers.
 Namespace, environment, and asset observations in these positions receive the same treatment as
@@ -144,13 +148,16 @@ A verified passing cold run at a stronger confidence tier (`full` > `transitive`
 
 ### Fail-closed empty-collection caching (`collection_empty_cache`)
 
-Under selector-filtered runs (for example `-m "not slow and not postgresql"`), pure-static test files that cleanly collect zero items are cached in `collection_empty_cache` (`pyrn.collection-key.v2`, hashed over the file's static collection/import closure and `collection_env_fp`, which incorporates `cas_env_fp` and sanitized `PYTEST_ADDOPTS`) so repeat runs skip importing those modules while preserving exact `deselected` counts and `--fail-on-empty` exit-code parity. Empty-collection caching fails closed whenever a module or ancestor `conftest.py` has non-static import-time behavior, unallowlisted pytest startup or collection hooks are active (opt in verified repo hooks via `[runner].pure_collection_hooks`), dynamic non-conftest plugins are registered, `PYTHONHASHSEED` is non-numeric, or inherited/nested/explicit pytest config or collection-altering `addopts` / `PYTEST_ADDOPTS` overrides are present. Warm `--daemon` runs never seed `collection_empty_cache`.
+Under selector-filtered runs (for example `-m "not slow and not postgresql"`), pure-static test files that cleanly collect zero items are cached in `collection_empty_cache` (`pyrn.collection-key.v3`, hashed over the file's static collection/import closure and `collection_env_fp`, which incorporates `cas_env_fp` and sanitized `PYTEST_ADDOPTS`) so repeat runs skip importing those modules while preserving exact `deselected` counts and `--fail-on-empty` exit-code parity. Empty-collection caching fails closed whenever a module or ancestor `conftest.py` has non-static import-time behavior, unallowlisted pytest startup or collection hooks are active (opt in verified repo hooks via `[runner].pure_collection_hooks`), dynamic non-conftest plugins are registered, `PYTHONHASHSEED` is non-numeric, or inherited/nested/explicit pytest config or collection-altering `addopts` / `PYTEST_ADDOPTS` overrides are present. Warm `--daemon` runs never seed `collection_empty_cache`.
 
 ## SQLite WAL storage and concurrency
 
 `CasTestCache` stores rows in SQLite with multi-process ACID settings:
 
-- **Default path**: `<cache_dir>/<role>/<project_fp>/cas_cache.sqlite3` (where `<cache_dir>` defaults to `<OS temp>/pyrn-<uid>` on POSIX or `<OS temp>/pyrn-cache` on Windows, overridable via `--cache-dir` / `PYRN_CACHE_DIR`, and `<project_fp>` is the 16-hex BLAKE3 of the canonical repository root).
+- **Cross-worktree and shared `--cache-dir` CAS layout**:
+  - When `--cache-dir` / `PYRN_CACHE_DIR` is specified explicitly, `cas_cache.sqlite3` is stored at `<cache_dir>/<role>/cas_cache.sqlite3` so separate `git clone` checkouts, CI runner workspaces, and linked worktrees sharing `--cache-dir` hit the same content-addressed SQLite database (partitioned inside SQLite by `(role, pyrn.project-fp.v1, env_fingerprint, cache_key)`).
+  - Under the default OS-temp cache root (`<OS temp>/pyrn-<uid>` on POSIX, `<OS temp>/pyrn-cache` on Windows), Git repositories and linked `git worktree`s share `<cache_dir>/<role>/shared-cas/<16-hex-blake3(git_common_dir, repo_subdir_prefix)>/cas_cache.sqlite3` automatically (falling back to `<cache_dir>/<role>/<project_fp>/cas_cache.sqlite3` outside Git).
+  - Per-worktree mutable state (`daemon.json`, `last_failed.json`, `timings.json`, `sqlite_template_v3_*.sqlite3`, and local `dynamic_traces.json`) always stays isolated under `<cache_dir>/<role>/<project_fp>/`, while a non-destructive merged `dynamic_traces_<fp>.json` snapshot alongside `cas_cache.sqlite3` seeds dynamic trace closures into fresh worktrees and CI restores.
 - **SQLite pragmas, lock-free reads, and corrupt-DB auto-recovery**: `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` (5 seconds). `lookup_passing_hits` executes lock-free read-only chunked `IN (...)` queries without taking synchronous write locks, and `CasTestCache::open` automatically detects `SQLITE_NOTADB` / `SQLITE_CORRUPT`, quarantines the corrupt DB + `-wal`/`-shm` sidecars with a `stderr` warning, and recreates a clean cache database.
 - **Schema**:
 

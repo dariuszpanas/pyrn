@@ -2031,7 +2031,34 @@ impl CacheLayout {
         let timings_path = project_dir.join("timings.json");
         let last_failed_path = project_dir.join("last_failed.json");
         let daemon_state_path = runtime_dir.join("daemon.json");
-        let cas_db_path = project_dir.join("cas_cache.sqlite3");
+        let cas_db_path = if !is_default_base {
+            role_dir.join("cas_cache.sqlite3")
+        } else if let Some((common_dir, repo_prefix)) =
+            pyrn_core::git_shared_repo_identity(&project_canon)
+        {
+            let mut cas_h = blake3::Hasher::new();
+            cas_h.update(b"pyrn.shared-cas.v1\0");
+            cas_h.update(common_dir.to_string_lossy().as_bytes());
+            cas_h.update(b"\0");
+            cas_h.update(repo_prefix.as_bytes());
+            let shared_cas_fp = cas_h.finalize().to_hex().as_str()[..16].to_owned();
+            let shared_cas_root = role_dir.join("shared-cas");
+            let shared_cas_dir = shared_cas_root.join(&shared_cas_fp);
+            #[cfg(unix)]
+            {
+                ensure_private_user_dir(&shared_cas_root)?;
+                ensure_private_user_dir(&shared_cas_dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(&shared_cas_dir).with_context(|| {
+                    format!("create shared CAS cache dir {}", shared_cas_dir.display())
+                })?;
+            }
+            shared_cas_dir.join("cas_cache.sqlite3")
+        } else {
+            project_dir.join("cas_cache.sqlite3")
+        };
         let default_cov_out_path = runtime_dir.join("coverage").join(".coverage");
 
         Ok(Self {
