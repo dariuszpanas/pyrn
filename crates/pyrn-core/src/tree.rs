@@ -123,6 +123,9 @@ impl InMemoryTree {
             .git_global(false)
             .git_exclude(true)
             .filter_entry(|entry| {
+                if entry.depth() > 0 && entry.file_name() == ".git" {
+                    return false;
+                }
                 if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
                     return true;
                 }
@@ -432,11 +435,45 @@ impl TreeSource for InMemoryTree {
     }
 }
 
-/// Normalize path separators to POSIX `/` and strip leading `./`.
+/// Normalize path separators to POSIX `/`, collapse duplicate `/` separators, and strip `.`
+/// path segments (`./`, `/./`, trailing `/.`) while preserving `..` segments fail-closed.
 #[must_use]
 pub fn normalize_rel_path(path: &str) -> String {
+    if !path.contains('\\')
+        && !path.contains("//")
+        && path != "."
+        && !path.starts_with("./")
+        && !path.contains("/./")
+        && !path.ends_with("/.")
+    {
+        return path.to_string();
+    }
     let s = path.replace('\\', "/");
-    s.trim_start_matches("./").to_string()
+    let leading_slash = s.starts_with('/');
+    let trailing_slash = s.len() > 1 && s.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return if leading_slash {
+            "/".to_string()
+        } else {
+            String::new()
+        };
+    }
+    let mut out = String::with_capacity(s.len());
+    if leading_slash {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if trailing_slash {
+        out.push('/');
+    }
+    out
 }
 
 /// Maximum byte size for non-Python repository assets loaded verbatim into `InMemoryTree::blobs`.
@@ -487,7 +524,7 @@ pub fn should_index_file(rel: &str) -> bool {
     }
 
     let file_name = rel.rsplit('/').next().unwrap_or(rel);
-    if file_name.is_empty() {
+    if file_name.is_empty() || file_name == ".git" {
         return false;
     }
     if rel.ends_with(".py") || rel.ends_with(".pyi") {
@@ -573,6 +610,261 @@ pub fn blake3_domain_file_hex(domain: &str, path: &std::path::Path) -> std::io::
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(feature = "fs")]
+fn clean_fs_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+#[cfg(feature = "fs")]
+fn lexically_clean_fs_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+#[cfg(feature = "fs")]
+fn resolve_via_existing_fs_ancestor(path: &std::path::Path) -> std::path::PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while std::fs::symlink_metadata(cur).is_err() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let mut base = if cur.exists() {
+        clean_fs_path(std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf()))
+    } else {
+        clean_fs_path(cur.to_path_buf())
+    };
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    lexically_clean_fs_path(&base)
+}
+
+#[cfg(feature = "fs")]
+fn strip_repo_root_rel(
+    root_canon: &std::path::Path,
+    candidate: &std::path::Path,
+) -> Option<String> {
+    if let Ok(rel) = candidate.strip_prefix(root_canon) {
+        let clean = normalize_rel_path(&rel.to_string_lossy())
+            .trim_end_matches('/')
+            .to_string();
+        return (!clean.is_empty()).then_some(clean);
+    }
+    // Handle case-insensitive root prefixes on Windows/macOS/case-insensitive mounts when the
+    // candidate path resolves into the canonical repository root.
+    let root_str = root_canon
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let cand_str = candidate
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let root_low = root_str.to_lowercase();
+    let cand_low = cand_str.to_lowercase();
+    if cand_low.len() > root_low.len()
+        && cand_low.starts_with(&root_low)
+        && cand_str.is_char_boundary(root_str.len())
+        && cand_str.as_bytes().get(root_str.len()) == Some(&b'/')
+        && std::fs::symlink_metadata(&root_str).is_ok_and(|_| {
+            std::fs::canonicalize(&root_str)
+                .map(clean_fs_path)
+                .is_ok_and(|c| c == root_canon)
+        })
+    {
+        let tail = normalize_rel_path(&cand_str[root_str.len() + 1..])
+            .trim_end_matches('/')
+            .to_string();
+        if !tail.is_empty() {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "fs")]
+fn resolve_exact_on_disk_casing(root_canon: &std::path::Path, rel: &str) -> String {
+    let mut cur = root_canon.to_path_buf();
+    let mut resolved_segs: Vec<String> = Vec::new();
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    for (idx, &seg) in segs.iter().enumerate() {
+        let next_probe = cur.join(seg);
+        if std::fs::symlink_metadata(&next_probe).is_err() {
+            // Segment does not exist on disk (even case-insensitively on case-insensitive FS):
+            // preserve remaining segments verbatim so case-sensitive deletions stay untouched.
+            for &rem in &segs[idx..] {
+                resolved_segs.push(rem.to_string());
+            }
+            return resolved_segs.join("/");
+        }
+        let mut matched_exact: Option<String> = None;
+        let mut matched_ci: Option<String> = None;
+        let seg_low = seg.to_lowercase();
+        if let Ok(entries) = std::fs::read_dir(&cur) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(name_str) = fname.to_str() else {
+                    continue;
+                };
+                if name_str == seg {
+                    matched_exact = Some(name_str.to_string());
+                    break;
+                }
+                if matched_ci.is_none() && name_str.to_lowercase() == seg_low {
+                    matched_ci = Some(name_str.to_string());
+                }
+            }
+        }
+        let chosen = matched_exact
+            .or(matched_ci)
+            .unwrap_or_else(|| seg.to_string());
+        cur.push(&chosen);
+        resolved_segs.push(chosen);
+    }
+    resolved_segs.join("/")
+}
+
+/// Normalize an explicit `--changed` path relative to `project_root` (collapsing `\`, `//`, `/./`,
+/// stripping `project_root` or `cwd` prefixes, and resolving exact on-disk casing on
+/// case-insensitive filesystems).
+#[cfg(feature = "fs")]
+#[must_use]
+pub fn normalize_changed_path_for_repo(
+    project_root: &std::path::Path,
+    cwd: Option<&std::path::Path>,
+    raw: &str,
+    tree: &dyn TreeSource,
+) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let root_canon = clean_fs_path(
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let raw_path = std::path::Path::new(trimmed);
+    let mut norm = if raw_path.is_absolute() {
+        let cleaned = clean_fs_path(raw_path.to_path_buf());
+        let lexical = lexically_clean_fs_path(&cleaned);
+        strip_repo_root_rel(&root_canon, &lexical)
+            .or_else(|| {
+                let via_ancestor = resolve_via_existing_fs_ancestor(&cleaned);
+                strip_repo_root_rel(&root_canon, &via_ancestor)
+            })
+            .unwrap_or_else(|| {
+                normalize_rel_path(trimmed)
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+    } else {
+        let direct_lex =
+            lexically_clean_fs_path(std::path::Path::new(&normalize_rel_path(trimmed)));
+        let direct = normalize_rel_path(&direct_lex.to_string_lossy())
+            .trim_end_matches('/')
+            .to_string();
+        let starts_parent = direct == ".." || direct.starts_with("../");
+        if !starts_parent
+            && !direct.is_empty()
+            && (tree.raw_blob_hash(&direct).is_some()
+                || std::fs::symlink_metadata(root_canon.join(&direct)).is_ok())
+        {
+            direct
+        } else if let Some(cwd_dir) = cwd {
+            let cwd_clean = clean_fs_path(
+                std::fs::canonicalize(cwd_dir).unwrap_or_else(|_| cwd_dir.to_path_buf()),
+            );
+            if cwd_clean != root_canon {
+                let joined = lexically_clean_fs_path(&cwd_clean.join(trimmed));
+                if let Some(from_cwd) = strip_repo_root_rel(&root_canon, &joined).or_else(|| {
+                    let via_ancestor = resolve_via_existing_fs_ancestor(&cwd_clean.join(trimmed));
+                    strip_repo_root_rel(&root_canon, &via_ancestor)
+                }) {
+                    if starts_parent
+                        || root_canon.starts_with(&cwd_clean)
+                        || tree.raw_blob_hash(&from_cwd).is_some()
+                        || std::fs::symlink_metadata(root_canon.join(&from_cwd)).is_ok()
+                    {
+                        from_cwd
+                    } else {
+                        direct
+                    }
+                } else {
+                    direct
+                }
+            } else {
+                direct
+            }
+        } else {
+            direct
+        }
+    };
+
+    if !norm.is_empty() && tree.raw_blob_hash(&norm).is_none() {
+        norm = resolve_exact_on_disk_casing(&root_canon, &norm);
+    }
+    norm
+}
+
+/// Resolve an explicit `--changed` path to a [`crate::graph::ChangedFileSpec`], checking both the
+/// indexed [`TreeSource`] and on-disk `symlink_metadata` so existing gitignored or unindexed files
+/// are never misclassified as `ChangedSymbols::Deleted`.
+#[cfg(feature = "fs")]
+#[must_use]
+pub fn resolve_changed_file_spec_for_repo(
+    project_root: &std::path::Path,
+    cwd: Option<&std::path::Path>,
+    raw: &str,
+    tree: &dyn TreeSource,
+) -> crate::graph::ChangedFileSpec {
+    let norm = normalize_changed_path_for_repo(project_root, cwd, raw, tree);
+    if tree.raw_blob_hash(&norm).is_some() {
+        return crate::graph::ChangedFileSpec::all(&norm);
+    }
+    let root_canon = clean_fs_path(
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    if !norm.is_empty() && std::fs::symlink_metadata(root_canon.join(&norm)).is_ok() {
+        crate::graph::ChangedFileSpec::all(&norm)
+    } else {
+        crate::graph::ChangedFileSpec::deleted(&norm)
+    }
 }
 
 /// Domain prefix for raw file content blobs.

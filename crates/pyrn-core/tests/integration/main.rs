@@ -18,3 +18,4 @@ mod round2_core_tests;
 mod ruff_parser_py314_tests;
 mod symbol_import_time_tests;
 mod tia_gap_fixes_tests;
+mod tree_changed_gitlink_157_tests;

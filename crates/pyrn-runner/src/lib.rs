@@ -685,67 +685,71 @@ pub async fn execute_unified_run_with_env(
     // Resolve TIA diff specs and base-commit Django signals BEFORE building the dependency graph
     // so deleting or editing away the last Django marker or import in the candidate tree cannot
     // disable Django classification or deletion recovery under `unknown_path_policy = "mapped_only"`.
-    let precomputed_tia_diff: Option<std::result::Result<Vec<ChangedFileSpec>, String>> =
-        if opts.tia {
-            if !opts.changed_files.is_empty() {
-                let specs: Vec<ChangedFileSpec> = opts
-                    .changed_files
-                    .iter()
-                    .map(|p| {
-                        let norm = normalize_rel_path(p);
-                        if tree.raw_blob_hash(&norm).is_none() {
-                            ChangedFileSpec::deleted(&norm)
-                        } else {
-                            ChangedFileSpec::all(&norm)
-                        }
-                    })
-                    .collect();
-                let has_django_semantic_change = specs
-                    .iter()
-                    .any(|s| is_django_synthetic_path_for_tree(&s.path, tree.paths()));
-                if let Some(base) = opts.base_ref.as_deref() {
-                    match git_paths_indicated_django_at_base(
+    let precomputed_tia_diff: Option<std::result::Result<Vec<ChangedFileSpec>, String>> = if opts
+        .tia
+    {
+        if !opts.changed_files.is_empty() {
+            let caller_cwd = std::env::current_dir().ok();
+            let specs: Vec<ChangedFileSpec> = opts
+                .changed_files
+                .iter()
+                .map(|p| {
+                    pyrn_core::resolve_changed_file_spec_for_repo(
                         &project_root,
-                        base,
-                        &opts.changed_files,
-                        &pyrn_cfg,
-                    ) {
-                        Ok(true) => {
+                        caller_cwd.as_deref(),
+                        p,
+                        &tree,
+                    )
+                })
+                .filter(|s| !s.path.is_empty())
+                .collect();
+            let norm_changed_paths: Vec<String> = specs.iter().map(|s| s.path.clone()).collect();
+            let has_django_semantic_change = specs
+                .iter()
+                .any(|s| is_django_synthetic_path_for_tree(&s.path, tree.paths()));
+            if let Some(base) = opts.base_ref.as_deref() {
+                match git_paths_indicated_django_at_base(
+                    &project_root,
+                    base,
+                    &norm_changed_paths,
+                    &pyrn_cfg,
+                ) {
+                    Ok(true) => {
+                        base_graph_cfg.trusted_is_django_project = true;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        // Without a readable trusted base, fail closed whenever an explicit
+                        // changed path is a Django semantic file (edited or deleted).
+                        if has_django_semantic_change {
                             base_graph_cfg.trusted_is_django_project = true;
                         }
-                        Ok(false) => {}
-                        Err(_) => {
-                            // Without a readable trusted base, fail closed whenever an explicit
-                            // changed path is a Django semantic file (edited or deleted).
-                            if has_django_semantic_change {
-                                base_graph_cfg.trusted_is_django_project = true;
-                            }
-                        }
                     }
-                } else if has_django_semantic_change {
-                    // Explicit `--changed` without `--base` cannot trust `HEAD` (in a committed PR
-                    // `HEAD` IS the candidate), so fail closed when any changed path is a Django
-                    // semantic file.
-                    base_graph_cfg.trusted_is_django_project = true;
                 }
-                Some(Ok(specs))
-            } else {
-                let base = opts.base_ref.as_deref().unwrap_or("HEAD");
-                match git_changed_specs_with_base_signals(&project_root, base, &pyrn_cfg) {
-                    Ok(diff) => {
-                        if diff.base_indicated_django {
-                            base_graph_cfg.trusted_is_django_project = true;
-                        }
-                        Some(Ok(diff.specs))
-                    }
-                    Err(err) => Some(Err(format!(
-                        "git diff against {base} failed (fail-closed): {err}"
-                    ))),
-                }
+            } else if has_django_semantic_change {
+                // Explicit `--changed` without `--base` cannot trust `HEAD` (in a committed PR
+                // `HEAD` IS the candidate), so fail closed when any changed path is a Django
+                // semantic file.
+                base_graph_cfg.trusted_is_django_project = true;
             }
+            Some(Ok(specs))
         } else {
-            None
-        };
+            let base = opts.base_ref.as_deref().unwrap_or("HEAD");
+            match git_changed_specs_with_base_signals(&project_root, base, &pyrn_cfg) {
+                Ok(diff) => {
+                    if diff.base_indicated_django {
+                        base_graph_cfg.trusted_is_django_project = true;
+                    }
+                    Some(Ok(diff.specs))
+                }
+                Err(err) => Some(Err(format!(
+                    "git diff against {base} failed (fail-closed): {err}"
+                ))),
+            }
+        }
+    } else {
+        None
+    };
 
     let (eff_cfg, _) = base_graph_cfg.clone().effective_for_tier(run_cfg.tier);
     let project_fp_prefix = compute_project_fp_prefix(&tree, &eff_cfg.project);

@@ -6,6 +6,7 @@ mod daemon_lf_reruns_py311_tests;
 mod daemon_marker_cache_tests;
 mod daemon_pool_sharding_tests;
 mod default_discovery_tests;
+mod discovery_157_tests;
 mod dynamic_taint_env_cas_tests;
 mod env_fp_cache_tests;
 mod integration_runner;
