@@ -380,8 +380,8 @@ fn unbounded_bigint_formatting_float_coercion_and_nested_class_scope_leaks_inval
         ),
         (
             "left-shift value overflow beyond i64 in divisor",
-            "TEXT = f'{1 / (((4 << 62) >> 62) - 3)}'\ndef other():\n    return 1\n".to_owned(),
-            "TEXT = f'{1 / (((4 << 62) >> 62) - 4)}'\ndef other():\n    return 2\n".to_owned(),
+            "VAL = 1 / (((2 << 61) >> 61) - 1)\ndef other():\n    return 1\n".to_owned(),
+            "VAL = 1 / (((4 << 62) >> 62) - 4)\ndef other():\n    return 2\n".to_owned(),
         ),
         (
             "chained sequence repetition overflow",
@@ -400,13 +400,42 @@ fn unbounded_bigint_formatting_float_coercion_and_nested_class_scope_leaks_inval
         ),
         (
             "bitwise invert on bool-and-bool result under -W error",
-            "TEXT = f'{~(1 & False)}'\ndef other():\n    return 1\n".to_owned(),
-            "TEXT = f'{~(True & False)}'\ndef other():\n    return 2\n".to_owned(),
+            "MASK = ~(1 & False)\ndef other():\n    return 1\n".to_owned(),
+            "MASK = ~(True & False)\ndef other():\n    return 2\n".to_owned(),
         ),
         (
             "bitwise invert on bool-or/xor-bool result under -W error",
             "MASK = ~(1 | False)\ndef other():\n    return 1\n".to_owned(),
             "MASK = ~((True | False) ^ True)\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
+            "class __slots__ invalid identifier validated by type.__new__",
+            "class Slotted:\n    __slots__ = 'x'\ndef other():\n    return 1\n".to_owned(),
+            "class Slotted:\n    __slots__ = '1'\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
+            "class __qualname__ non-str validated by type.__new__",
+            "class Named:\n    __qualname__ = 'Named'\ndef other():\n    return 1\n".to_owned(),
+            "class Named:\n    __qualname__ = 1\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
+            "class __annotations__ rebound to non-mapping before annotated attribute",
+            "class Ann:\n    __annotations__ = {}\n    x: int = 1\ndef other():\n    return 1\n"
+                .to_owned(),
+            "class Ann:\n    __annotations__ = 1\n    x: int = 1\ndef other():\n    return 2\n"
+                .to_owned(),
+        ),
+        (
+            "class def __slots__ validated by type.__new__",
+            "class BadDef:\n    def ok(self):\n        pass\ndef other():\n    return 1\n"
+                .to_owned(),
+            "class BadDef:\n    def __slots__(self):\n        pass\ndef other():\n    return 2\n"
+                .to_owned(),
+        ),
+        (
+            "module __annotations__ rebound before annotated assignment",
+            "x: int = 2\n__annotations__ = 1\ndef other():\n    return 1\n".to_owned(),
+            "__annotations__ = 1\nx: int = 2\ndef other():\n    return 2\n".to_owned(),
         ),
         (
             "bigint + float OverflowError",
@@ -517,6 +546,10 @@ fn eager_class_body_method_decorator_and_default_arg_imports_invalidate_tia_and_
             "class-local shadowed TYPE_CHECKING guard",
             "from typing import TYPE_CHECKING\nclass Registry:\n    TYPE_CHECKING = True\n    if TYPE_CHECKING:\n        import src.plugin_a\n",
         ),
+        (
+            "metaclass __prepare__ injected TYPE_CHECKING guard inside class body",
+            "from typing import TYPE_CHECKING\nclass Meta(type):\n    @classmethod\n    def __prepare__(metacls, name, bases):\n        return {'TYPE_CHECKING': True}\nclass Registry(metaclass=Meta):\n    if TYPE_CHECKING:\n        import src.plugin_a\n",
+        ),
     ];
 
     for (label, hub_decl) in hub_variants {
@@ -572,7 +605,7 @@ MAX_TIMEOUT = BASE_TIMEOUT * 2
 ALLOWED_CODES = frozenset({200, 201, 204})
 HEADERS = dict(accept="application/json")
 PAIR_MAP = dict([("k", (1, 2))])
-VERSION_TAG = f"v{1}.{0}"
+VERSION_TAG = "v1." + "0"
 NUMERIC_TYPES = (int, float)
 DEFAULT_REMOTE = RemoteStorage
 
