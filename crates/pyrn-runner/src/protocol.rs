@@ -259,6 +259,73 @@ pub struct DaemonStartupContract {
     pub extra_pytest_args: Vec<String>,
 }
 
+/// Severity level for an actionable [`BottleneckHint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BottleneckSeverity {
+    Warn,
+    Info,
+}
+
+impl BottleneckSeverity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Info => "info",
+        }
+    }
+}
+
+/// Actionable, bounded suite bottleneck or refactoring hint surfaced only when a genuine
+/// performance degradation or fallback occurs during `pyrn run` or `pyrn plan`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BottleneckHint {
+    pub code: String,
+    pub severity: BottleneckSeverity,
+    pub summary: String,
+    pub cause: String,
+    pub suggestion: String,
+}
+
+/// Lightweight, bounded scheduling metadata captured when building an `AffinityWorkQueue` so
+/// post-run bottleneck analysis can explain why files collapsed into few units or remained
+/// unsharded without leaking local absolute paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleDiagnostics {
+    /// Worker budget available before capping by `scheduled_units`.
+    #[serde(default)]
+    pub worker_budget: usize,
+    /// Worker count chosen by auto-mode heuristics (`None` when explicit `-w` was passed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recommended_workers: Option<usize>,
+    /// Total discovered test files fed into the scheduler.
+    #[serde(default)]
+    pub files_scheduled: usize,
+    /// Total `WorkUnit`s emitted across all resource lanes.
+    #[serde(default)]
+    pub scheduled_units: usize,
+    /// Files merged into multi-file package-fixture components (`group.len() >= 2`).
+    #[serde(default)]
+    pub package_grouped_files: usize,
+    /// Up to 3 repo-relative package roots driving multi-file package-fixture grouping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_fixture_roots: Vec<String>,
+    /// Files assigned to the single `serial_external` lane (via `serial_markers`).
+    #[serde(default)]
+    pub serial_external_files: usize,
+    /// Non-package files bundled into multi-file units by small/empty-unit batching.
+    #[serde(default)]
+    pub bundled_small_files: usize,
+    /// Largest number of test files packed into any single `WorkUnit`.
+    #[serde(default)]
+    pub largest_unit_files: usize,
+    /// Why the straggler worker's slowest file was kept unsharded, populated only when
+    /// parallel tail skew is eligible (`active >= 4`, `wall_ms >= 5000ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slowest_file_unsharded_reason: Option<String>,
+}
+
 /// Complete run report returned by cold execution, warm daemon execution, and unified TIA+CAS runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunReport {
@@ -340,6 +407,12 @@ pub struct RunReport {
     /// `None` identifies older daemons without the completion contract.
     #[serde(default)]
     pub session_finalization_required: Option<bool>,
+    /// Lightweight scheduling metadata captured once per executed pool queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_diagnostics: Option<ScheduleDiagnostics>,
+    /// Actionable, deduplicated bottleneck and refactoring hints (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bottlenecks: Vec<BottleneckHint>,
 }
 
 /// Client -> Warm Daemon RPC requests.

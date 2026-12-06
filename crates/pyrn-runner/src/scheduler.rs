@@ -2,7 +2,7 @@
 //! safe deterministic sub-file sharding for heavy-tail files, and historical timing persistence.
 
 use crate::discovery::{DiscoveredFile, FileConftestScope};
-use crate::protocol::{ResourceLane, TestRecord};
+use crate::protocol::{ResourceLane, ScheduleDiagnostics, TestRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -466,6 +466,12 @@ pub struct AffinityWorkQueue {
     file_conftest_scopes: HashMap<String, FileConftestScope>,
     has_non_isolated_conftests: bool,
     active_worker_slots: BTreeMap<usize, (ResourceLane, BTreeSet<PathBuf>, bool)>,
+    schedule_diagnostics: ScheduleDiagnostics,
+    sharded_files: HashSet<String>,
+    package_fixture_files: HashSet<String>,
+    module_fixture_files: HashSet<String>,
+    serial_files: HashSet<String>,
+    allow_module_fixture_sharding: bool,
 }
 
 impl AffinityWorkQueue {
@@ -629,6 +635,24 @@ impl AffinityWorkQueue {
         };
         let worker_test_share = (total_tests as f64) / (planning_workers as f64);
 
+        let mut package_grouped_files = 0usize;
+        let mut package_root_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut sharded_files = HashSet::new();
+        let mut package_fixture_files = HashSet::new();
+        let mut module_fixture_files = HashSet::new();
+        let mut serial_files = HashSet::new();
+        for f in files {
+            if !f.package_fixture_roots.is_empty() {
+                package_fixture_files.insert(f.rel_path.clone());
+            }
+            if f.has_module_fixture {
+                module_fixture_files.insert(f.rel_path.clone());
+            }
+            if f.lane == ResourceLane::SerialExternal {
+                serial_files.insert(f.rel_path.clone());
+            }
+        }
+
         // Group files sharing any active pytest `Package` fixture scope into connected
         // lifecycle-aware WorkUnits so package fixtures set up once, stay alive across
         // all selected files/nodeids in the package (including nested packages and
@@ -656,6 +680,17 @@ impl AffinityWorkQueue {
                 components.entry(rep).or_default().push(&files[file_idx]);
             }
             for mut group in components.into_values() {
+                if group.len() >= 2 {
+                    package_grouped_files += group.len();
+                    for f in &group {
+                        let unique_roots: BTreeSet<&str> =
+                            f.package_fixture_roots.iter().map(String::as_str).collect();
+                        for root in unique_roots {
+                            let label = if root.is_empty() { "." } else { root };
+                            *package_root_counts.entry(label.to_owned()).or_insert(0) += 1;
+                        }
+                    }
+                }
                 let mut priority_prefixes = BTreeSet::new();
                 let mut group_priority = false;
                 for f in &group {
@@ -772,6 +807,9 @@ impl AffinityWorkQueue {
                 } else {
                     1
                 };
+                if shards > 1 {
+                    sharded_files.insert(f.rel_path.clone());
+                }
                 for shard_idx in 0..shards {
                     let subset: Vec<String> = if shards == 1 {
                         nids.clone()
@@ -855,6 +893,10 @@ impl AffinityWorkQueue {
                     1
                 };
 
+            if shards > 1 {
+                sharded_files.insert(f.rel_path.clone());
+            }
+
             for shard_idx in 0..shards {
                 let unit = WorkUnit {
                     unit_id: format!("u{next_id:04}"),
@@ -900,19 +942,50 @@ impl AffinityWorkQueue {
             &file_conftest_scopes,
             &mut next_id,
         );
+        let bundled_herm_empty =
+            batch_empty_candidate_units(empty_herm_units, &file_conftest_scopes, &mut next_id);
+        let bundled_sqlite_empty =
+            batch_empty_candidate_units(empty_sqlite_units, &file_conftest_scopes, &mut next_id);
+        let bundled_small_files: usize = hermetic_units
+            .iter()
+            .chain(sqlite_units.iter())
+            .chain(bundled_herm_empty.iter())
+            .chain(bundled_sqlite_empty.iter())
+            .filter(|u| u.paths.len() >= 2)
+            .map(|u| u.paths.len())
+            .sum();
         hermetic_units.extend(package_hermetic_units);
         sqlite_units.extend(package_sqlite_units);
         serial_units.extend(package_serial_units);
-        hermetic_units.extend(batch_empty_candidate_units(
-            empty_herm_units,
-            &file_conftest_scopes,
-            &mut next_id,
-        ));
-        sqlite_units.extend(batch_empty_candidate_units(
-            empty_sqlite_units,
-            &file_conftest_scopes,
-            &mut next_id,
-        ));
+        hermetic_units.extend(bundled_herm_empty);
+        sqlite_units.extend(bundled_sqlite_empty);
+
+        let mut pkg_roots_sorted: Vec<(String, usize)> = package_root_counts.into_iter().collect();
+        pkg_roots_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let package_fixture_roots: Vec<String> = pkg_roots_sorted
+            .into_iter()
+            .take(3)
+            .map(|(root, _)| root)
+            .collect();
+        let largest_unit_files = hermetic_units
+            .iter()
+            .chain(sqlite_units.iter())
+            .chain(serial_units.iter())
+            .map(|u| u.paths.len())
+            .max()
+            .unwrap_or(0);
+        let schedule_diagnostics = ScheduleDiagnostics {
+            worker_budget: workers.max(1),
+            auto_recommended_workers: is_auto.then_some(planning_workers),
+            files_scheduled: files.len(),
+            scheduled_units: hermetic_units.len() + sqlite_units.len() + serial_units.len(),
+            package_grouped_files,
+            package_fixture_roots,
+            serial_external_files: serial_files.len(),
+            bundled_small_files,
+            largest_unit_files,
+            slowest_file_unsharded_reason: None,
+        };
 
         // Priority-first then LPT ordering: `--ff` failed files start first, followed by longest
         // estimated duration first so heavy-tail items start at t=0.
@@ -944,8 +1017,60 @@ impl AffinityWorkQueue {
             file_conftest_scopes,
             has_non_isolated_conftests,
             active_worker_slots: BTreeMap::new(),
+            schedule_diagnostics,
+            sharded_files,
+            package_fixture_files,
+            module_fixture_files,
+            serial_files,
+            allow_module_fixture_sharding: env_shard_module_fixtures(),
         };
         (queue, total_hermetic, total_sqlite)
+    }
+
+    /// Snapshot the bounded scheduling diagnostics captured when this queue was constructed.
+    #[must_use]
+    pub fn schedule_diagnostics(&self) -> ScheduleDiagnostics {
+        self.schedule_diagnostics.clone()
+    }
+
+    /// Explain why `rel_path` was scheduled as a single unsharded unit, if applicable.
+    ///
+    /// Called only on the single slowest file of a skewed parallel run (`active >= 4`,
+    /// `wall_ms >= 5000ms`) so normal runs incur zero extra filesystem lookups.
+    #[must_use]
+    pub fn unsharded_reason_for_file(
+        &self,
+        rel_path: &str,
+        project_root: &Path,
+        shard_heavy: bool,
+    ) -> Option<&'static str> {
+        let norm = rel_path.replace('\\', "/");
+        if self.sharded_files.contains(&norm) {
+            return None;
+        }
+        if self.package_fixture_files.contains(&norm) {
+            return Some("package_fixture");
+        }
+        if self.serial_files.contains(&norm) {
+            return Some("serial_marker");
+        }
+        if !shard_heavy {
+            return Some("sharding_disabled");
+        }
+        let abs = project_root.join(&norm);
+        if crate::discovery::has_stateful_class(&abs) {
+            return Some("stateful_class");
+        }
+        if self.module_fixture_files.contains(&norm) {
+            if crate::discovery::has_strict_module_hook(&abs) {
+                return Some("strict_module_hook");
+            }
+            if self.allow_module_fixture_sharding {
+                return None;
+            }
+            return Some("module_fixture");
+        }
+        None
     }
 
     pub fn register_worker_slot(
@@ -2787,6 +2912,65 @@ mod tests {
             start_hook.elapsed() < std::time::Duration::from_secs(2),
             "10k non-isolated multi-conftest dispatches must avoid quadratic cloning, took {:?}",
             start_hook.elapsed()
+        );
+    }
+
+    #[test]
+    fn unsharded_reason_omits_module_fixture_when_opt_in_sharding_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mod_file = dir.path().join("test_mod.py");
+        fs::write(
+            &mod_file,
+            "import pytest\n@pytest.fixture(scope='module')\ndef fx():\n    return 1\ndef test_a(fx):\n    assert fx == 1\n",
+        )
+        .unwrap();
+        let hook_file = dir.path().join("test_hook.py");
+        fs::write(
+            &hook_file,
+            "def setup_module():\n    pass\ndef test_a():\n    assert True\n",
+        )
+        .unwrap();
+        let files = vec![
+            DiscoveredFile {
+                rel_path: "test_mod.py".to_owned(),
+                abs_path: mod_file,
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 1,
+                line_count: 6,
+                has_module_fixture: true,
+                package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
+            },
+            DiscoveredFile {
+                rel_path: "test_hook.py".to_owned(),
+                abs_path: hook_file,
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 1,
+                line_count: 4,
+                has_module_fixture: true,
+                package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
+            },
+        ];
+        let history = TimingHistory::default();
+        let (mut queue, _, _) = AffinityWorkQueue::build(&files, &history, 4, true, None, None);
+        queue.allow_module_fixture_sharding = false;
+        assert_eq!(
+            queue.unsharded_reason_for_file("test_mod.py", dir.path(), true),
+            Some("module_fixture")
+        );
+        assert_eq!(
+            queue.unsharded_reason_for_file("test_hook.py", dir.path(), true),
+            Some("strict_module_hook")
+        );
+        queue.allow_module_fixture_sharding = true;
+        assert_eq!(
+            queue.unsharded_reason_for_file("test_mod.py", dir.path(), true),
+            None
+        );
+        assert_eq!(
+            queue.unsharded_reason_for_file("test_hook.py", dir.path(), true),
+            Some("strict_module_hook")
         );
     }
 }

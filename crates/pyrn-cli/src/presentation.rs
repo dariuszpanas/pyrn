@@ -16,7 +16,10 @@ use fast_rich::{
     text::{Alignment, Overflow, Span},
 };
 use pyrn_core::{CacheStats, ExecVerdict, PyrnConfig, ReplaySummary, SlotRole, TestPlan};
-use pyrn_runner::{DoctorReport, RunReport, TestOutcome, TestRecord};
+use pyrn_runner::{
+    BottleneckHint, BottleneckSeverity, DoctorReport, RunReport, TestOutcome, TestRecord,
+    analyze_plan_bottlenecks,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::io::IsTerminal;
@@ -732,6 +735,58 @@ impl RichOutput {
         if top_slow > 0 && !report.results.is_empty() {
             self.render_slow_diagnostics(report, top_slow);
         }
+
+        // Actionable bottleneck & refactoring hints (suppressed when empty)
+        self.render_bottlenecks_panel(&report.bottlenecks);
+    }
+
+    /// Render a compact `Optimization Hints` panel when one or more genuine bottlenecks fired.
+    pub fn render_bottlenecks_panel(&mut self, hints: &[BottleneckHint]) {
+        if hints.is_empty() {
+            return;
+        }
+        let has_warn = hints.iter().any(|h| h.severity == BottleneckSeverity::Warn);
+        let border_style = if has_warn {
+            Style::new().foreground(Color::Yellow).bold()
+        } else {
+            Style::new().foreground(Color::Cyan).bold()
+        };
+
+        let mut table = Table::new()
+            .show_header(false)
+            .show_border(false)
+            .show_edge(false)
+            .show_row_lines(false)
+            .pad_edge(false)
+            .padding(1)
+            .expand(true);
+        table.add_column(Column::new("").width(ColumnWidth::Fixed(5)).no_wrap(true));
+        table.add_column(Column::new("").overflow(Overflow::Wrap));
+
+        for (idx, hint) in hints.iter().enumerate() {
+            let (badge_label, badge_style) = match hint.severity {
+                BottleneckSeverity::Warn => ("WARN", Style::new().foreground(Color::Yellow).bold()),
+                BottleneckSeverity::Info => ("INFO", Style::new().foreground(Color::Cyan).bold()),
+            };
+            let mut detail = Text::new();
+            detail.push_styled(hint.code.clone(), Style::new().bold());
+            detail.push_styled(" · ", Style::new().dim());
+            detail.push(hint.summary.clone());
+            detail.push("\n");
+            detail.push_styled(format!("Cause: {}\n", hint.cause), Style::new().dim());
+            detail.push_styled("Hint:  ", Style::new().foreground(Color::Cyan).bold());
+            detail.push(hint.suggestion.clone());
+            if idx + 1 < hints.len() {
+                detail.push("\n");
+            }
+            table.add_row_obj(Row::cells([
+                Cell::Text(Text::from_spans([Span::styled(badge_label, badge_style)])),
+                Cell::Text(detail),
+            ]));
+        }
+
+        let title = format!("Optimization Hints ({})", hints.len());
+        self.append(&self.panel(&title, table, border_style));
     }
 
     fn render_slow_diagnostics(&mut self, report: &RunReport, top_n: usize) {
@@ -1044,6 +1099,8 @@ impl RichOutput {
             Self::kv_table(rows),
             Style::new().foreground(Color::Yellow).bold(),
         ));
+        let bottlenecks = analyze_plan_bottlenecks(&plan.impact);
+        self.render_bottlenecks_panel(&bottlenecks);
     }
 
     /// Render `pyrn doctor` output.

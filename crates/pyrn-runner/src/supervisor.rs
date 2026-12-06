@@ -1754,6 +1754,18 @@ async fn execute_cold_run_inner(
     }
 
     report.wall_ms = t_start.elapsed().as_millis() as u64;
+    report.bottlenecks = crate::diagnostics::analyze_run_bottlenecks(
+        &report,
+        &crate::diagnostics::RunBottleneckContext {
+            impact: None,
+            cache_enabled: false,
+            collect_only: cfg.collect_only,
+            available_workers: Some(initial_budget.selected_workers),
+            static_tests_total: None,
+            top_taint_reasons: &[],
+            extra_pytest_args: &cfg.extra_pytest_args,
+        },
+    );
     if !cfg.collect_only {
         let real_results: Vec<TestRecord> = report
             .results
@@ -2705,6 +2717,26 @@ impl PoolExecState {
             std::mem::take(&mut *g).into_iter().collect()
         };
         let dynamic_plugin_registered = self.shared_dynamic_plugin.load(Ordering::Acquire);
+        let wall_ms = t_start.elapsed().as_millis() as u64;
+        let schedule_diagnostics = {
+            let g = self.shared_queue.lock().await;
+            let mut diag = g.schedule_diagnostics();
+            let active_worker_count = worker_stats
+                .iter()
+                .filter(|w| w.units_run > 0 || w.tests_run > 0)
+                .count();
+            if !cfg.collect_only
+                && active_worker_count >= 4
+                && wall_ms >= 5000
+                && let Some(slowest) =
+                    crate::diagnostics::find_straggler_slowest_file(&worker_stats, &all_results)
+            {
+                diag.slowest_file_unsharded_reason = g
+                    .unsharded_reason_for_file(&slowest, &cfg.project_root, cfg.shard_heavy)
+                    .map(str::to_owned);
+            }
+            diag
+        };
 
         let report = RunReport {
             mode: mode.to_owned(),
@@ -2712,7 +2744,7 @@ impl PoolExecState {
             tier: cfg.tier,
             workers_requested,
             worker_limit_reason: worker_limit_reason.to_owned(),
-            wall_ms: t_start.elapsed().as_millis() as u64,
+            wall_ms,
             discovery_ms,
             pool_ready_ms,
             tia_parse_ms: 0,
@@ -2763,6 +2795,8 @@ impl PoolExecState {
             session_finalization_required: Some(
                 self.shared_session_finalization.load(Ordering::Acquire),
             ),
+            schedule_diagnostics: Some(schedule_diagnostics),
+            bottlenecks: Vec::new(),
         };
 
         Ok((report, surviving_workers))
@@ -4663,6 +4697,8 @@ pub fn empty_report(
         empty_collection_cached: 0,
         dynamic_plugin_registered: false,
         session_finalization_required: Some(false),
+        schedule_diagnostics: None,
+        bottlenecks: Vec::new(),
     }
 }
 

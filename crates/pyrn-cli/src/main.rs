@@ -28,10 +28,11 @@ use pyrn_core::{
 };
 use pyrn_runner::{
     CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, TimingHistory,
-    UnifiedRunOptions, build_compact_receipt, clean_canonical_path, collect_doctor_report,
-    daemon_status, daemon_stop, detect_live_progress_enabled, emit_metrics_kv, execute_unified_run,
-    format_metrics_kv, normalize_ignore_entries, open_cas_cache_recovering, remove_cas_db_files,
-    resolve_python_exe_for_project, serve_daemon, write_junit_xml,
+    UnifiedRunOptions, analyze_plan_bottlenecks, build_compact_receipt, clean_canonical_path,
+    collect_doctor_report, daemon_status, daemon_stop, detect_live_progress_enabled,
+    emit_metrics_kv, execute_unified_run, format_metrics_kv, normalize_ignore_entries,
+    open_cas_cache_recovering, remove_cas_db_files, resolve_python_exe_for_project, serve_daemon,
+    write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -1419,6 +1420,9 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             if let Some(ref term_rep) = outcome.report.coverage_term_report {
                 obj.insert("coverage_term_report".to_owned(), json!(term_rep));
             }
+            if !outcome.report.bottlenecks.is_empty() {
+                obj.insert("bottlenecks".to_owned(), json!(outcome.report.bottlenecks));
+            }
         }
         println!("{}", serde_json::to_string_pretty(&envelope)?);
     } else if !args.ndjson {
@@ -1571,7 +1575,8 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
     }
 
     if args.json {
-        let out = json!({
+        let bottlenecks = analyze_plan_bottlenecks(&plan.impact);
+        let mut out = json!({
             "schema_version": "pyrn.v1",
             "command": "plan",
             "ok": true,
@@ -1591,6 +1596,11 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
             "receipt": plan.receipt,
             "receipt_bytes": receipt_bytes.len(),
         });
+        if !bottlenecks.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("bottlenecks".to_owned(), json!(bottlenecks));
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         let mut out = RichOutput::new(false, plain);

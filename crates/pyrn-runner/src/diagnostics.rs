@@ -6,16 +6,1066 @@ use crate::daemon::daemon_status;
 use crate::discovery::compute_migrations_hash;
 use crate::isolation::{CacheLayout, clean_canonical_path};
 use crate::protocol::{
-    CompactReceipt, CrashCapsule, DaemonResponse, RunMetrics, RunReport, SlotRole, StreamEvent,
-    TestOutcome, TestRecord,
+    BottleneckHint, BottleneckSeverity, CompactReceipt, ConfidenceTier, CrashCapsule,
+    DaemonResponse, ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome,
+    TestRecord, WorkerStats,
 };
 use crate::resources::{ResourceBudget, detect_worker_budget};
 use crate::supervisor::emit_stream;
 use anyhow::Result;
 use pyrn_core::config::PyrnConfig;
+use pyrn_core::graph::{CacheSafety, ImpactResult};
+use pyrn_core::key::TestCacheKeyRecord;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
+
+/// Maximum number of deduplicated [`BottleneckHint`] entries emitted for a run or plan.
+pub const MAX_BOTTLENECK_HINTS: usize = 6;
+
+const MAX_HINT_SUMMARY_CHARS: usize = 200;
+const MAX_HINT_DETAIL_CHARS: usize = 320;
+
+/// Optional run-level context supplementing [`RunReport`] during bottleneck analysis.
+#[derive(Clone, Debug, Default)]
+pub struct RunBottleneckContext<'a> {
+    pub impact: Option<&'a ImpactResult>,
+    pub cache_enabled: bool,
+    pub collect_only: bool,
+    /// Worker budget available before capping by `scheduled_units`.
+    pub available_workers: Option<usize>,
+    /// Exact count of static AST test nodes considered when computing CAS taint ratios.
+    pub static_tests_total: Option<usize>,
+    /// Top `(reason, test_count)` entries tallied from statically tainted cache keys.
+    pub top_taint_reasons: &'a [(String, usize)],
+    /// Passthrough pytest args used to detect explicit `pytest-timeout` configuration.
+    pub extra_pytest_args: &'a [String],
+}
+
+/// Tally the top `limit` static CAS taint reasons across `records` deterministically
+/// (descending affected-test count, then lexicographic order).
+#[must_use]
+pub fn collect_top_taint_reasons(
+    records: &[TestCacheKeyRecord],
+    limit: usize,
+) -> Vec<(String, usize)> {
+    if limit == 0 || records.is_empty() {
+        return Vec::new();
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for rec in records {
+        if let CacheSafety::TaintedAlwaysRun { reasons } = &rec.safety {
+            let unique: BTreeSet<&str> = reasons
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .collect();
+            for reason in unique {
+                *counts.entry(sanitize_reason(reason)).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(limit);
+    ranked
+}
+
+/// Return the repo-relative POSIX path of the slowest executed test file on the straggler worker
+/// (falling back to the globally slowest executed file if the straggler has no file records).
+#[must_use]
+pub fn find_straggler_slowest_file(
+    worker_stats: &[WorkerStats],
+    results: &[TestRecord],
+) -> Option<String> {
+    let straggler_id = worker_stats
+        .iter()
+        .filter(|w| w.units_run > 0 || w.tests_run > 0)
+        .max_by(|a, b| {
+            a.wall_active_ms
+                .total_cmp(&b.wall_active_ms)
+                .then_with(|| b.worker_id.cmp(&a.worker_id))
+        })
+        .map(|w| w.worker_id.as_str());
+
+    let pick_slowest = |worker_filter: Option<&str>| -> Option<String> {
+        let mut per_file: BTreeMap<String, f64> = BTreeMap::new();
+        for rec in results {
+            if rec.outcome == TestOutcome::Cached || rec.nodeid.starts_with('<') {
+                continue;
+            }
+            if let Some(wid) = worker_filter
+                && rec.worker_id != wid
+            {
+                continue;
+            }
+            let raw_file = rec.nodeid.split("::").next().unwrap_or(&rec.nodeid);
+            let file = sanitize_display_path(raw_file);
+            if file.is_empty() {
+                continue;
+            }
+            *per_file.entry(file).or_insert(0.0) += rec.total_ms.max(0.0);
+        }
+        per_file
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(file, _)| file)
+    };
+
+    straggler_id
+        .and_then(|wid| pick_slowest(Some(wid)))
+        .or_else(|| pick_slowest(None))
+}
+
+/// Detect actionable, bounded, deduplicated bottleneck hints for a `pyrn plan` impact result.
+///
+/// Returns an empty `Vec` when selection is healthy or when `FullVerified` was explicitly requested.
+#[must_use]
+pub fn analyze_plan_bottlenecks(impact: &ImpactResult) -> Vec<BottleneckHint> {
+    let mut hints = Vec::new();
+    if let Some(hint) = detect_high_tia_fanout(impact) {
+        hints.push(hint);
+    }
+    finalize_bottlenecks(hints)
+}
+
+/// Detect actionable, bounded, deduplicated bottleneck hints for a completed [`RunReport`].
+///
+/// Stays completely silent (returns an empty `Vec`) when a run is healthy and fast.
+#[must_use]
+pub fn analyze_run_bottlenecks(
+    report: &RunReport,
+    ctx: &RunBottleneckContext<'_>,
+) -> Vec<BottleneckHint> {
+    let mut hints = Vec::new();
+    if !ctx.collect_only {
+        if let Some(hint) = detect_serial_unit_collapse(report, ctx) {
+            hints.push(hint);
+        }
+        if let Some(hint) = detect_high_startup_overhead(report) {
+            hints.push(hint);
+        }
+        if let Some(hint) = detect_worker_tail_skew(report) {
+            hints.push(hint);
+        }
+    }
+    if let Some(hint) = detect_worker_restarts(report, ctx.extra_pytest_args) {
+        hints.push(hint);
+    }
+    if let Some(hint) = detect_high_cas_taint(report, ctx) {
+        hints.push(hint);
+    }
+    if let Some(impact) = ctx.impact
+        && let Some(hint) = detect_high_tia_fanout(impact)
+    {
+        hints.push(hint);
+    }
+    finalize_bottlenecks(hints)
+}
+
+fn hint_code_priority(code: &str) -> u8 {
+    match code {
+        "serial_unit_collapse" => 0,
+        "worker_restarts" => 1,
+        "high_cas_taint" => 2,
+        "high_tia_fanout" => 3,
+        "worker_tail_skew" => 4,
+        "high_startup_overhead" => 5,
+        _ => u8::MAX,
+    }
+}
+
+fn finalize_bottlenecks(raw: Vec<BottleneckHint>) -> Vec<BottleneckHint> {
+    let mut by_code: BTreeMap<String, BottleneckHint> = BTreeMap::new();
+    for mut hint in raw {
+        hint.summary = truncate_chars(hint.summary.trim(), MAX_HINT_SUMMARY_CHARS);
+        hint.cause = truncate_chars(hint.cause.trim(), MAX_HINT_DETAIL_CHARS);
+        hint.suggestion = truncate_chars(hint.suggestion.trim(), MAX_HINT_DETAIL_CHARS);
+        by_code
+            .entry(hint.code.clone())
+            .and_modify(|existing| {
+                if hint.severity < existing.severity {
+                    *existing = hint.clone();
+                }
+            })
+            .or_insert(hint);
+    }
+    let mut out: Vec<BottleneckHint> = by_code.into_values().collect();
+    out.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| hint_code_priority(&a.code).cmp(&hint_code_priority(&b.code)))
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    out.truncate(MAX_BOTTLENECK_HINTS);
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    out.push_str("...");
+    out
+}
+
+fn looks_like_abs_path(s: &str) -> bool {
+    if s.starts_with('/') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+}
+
+fn sanitize_display_path(raw: &str) -> String {
+    let mut norm = raw.trim().replace('\\', "/");
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_owned();
+    }
+    if looks_like_abs_path(&norm) {
+        let segs: Vec<&str> = norm
+            .split('/')
+            .filter(|seg| !seg.is_empty() && !(seg.len() == 2 && seg.ends_with(':')))
+            .collect();
+        return match segs.len() {
+            0 => String::new(),
+            1 => segs[0].to_owned(),
+            n => format!("{}/{}", segs[n - 2], segs[n - 1]),
+        };
+    }
+    norm
+}
+
+fn sanitize_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let trimmed_norm = trimmed.replace('\\', "/");
+    if looks_like_abs_path(&trimmed_norm) {
+        return sanitize_display_path(&trimmed_norm);
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(": ") {
+        let rest_norm = rest.trim().replace('\\', "/");
+        if looks_like_abs_path(&rest_norm) || rest.contains('\\') {
+            return format!("{prefix}: {}", sanitize_display_path(&rest_norm));
+        }
+        return trimmed.to_owned();
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let rest_norm = rest.trim().replace('\\', "/");
+        if looks_like_abs_path(&rest_norm) || rest.contains('\\') {
+            return format!("{prefix}:{}", sanitize_display_path(&rest_norm));
+        }
+        return trimmed.to_owned();
+    }
+    if trimmed.contains('\\') {
+        return sanitize_display_path(&trimmed_norm);
+    }
+    trimmed.to_owned()
+}
+
+fn extract_exemptable_module(reasons: &[(String, usize)]) -> Option<String> {
+    for (reason, _) in reasons {
+        let rest = reason
+            .strip_prefix("dynamic_import:")
+            .or_else(|| reason.strip_prefix("dynamic_import_suspect:"));
+        if let Some(candidate) = rest {
+            let clean = sanitize_display_path(candidate);
+            if clean.ends_with(".py") && !clean.contains(char::is_whitespace) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn detect_serial_unit_collapse(
+    report: &RunReport,
+    ctx: &RunBottleneckContext<'_>,
+) -> Option<BottleneckHint> {
+    if report.total_collected == 0
+        || matches!(
+            report.worker_limit_reason.as_str(),
+            "all_cached" | "last_failed_none"
+        )
+    {
+        return None;
+    }
+
+    let mut executed_files: BTreeSet<String> = BTreeSet::new();
+    let mut serial_result_files: BTreeSet<String> = BTreeSet::new();
+    for rec in &report.results {
+        if rec.outcome == TestOutcome::Cached || rec.nodeid.starts_with('<') {
+            continue;
+        }
+        let f = sanitize_display_path(rec.nodeid.split("::").next().unwrap_or(&rec.nodeid));
+        if !f.is_empty() {
+            if rec.lane == ResourceLane::SerialExternal {
+                serial_result_files.insert(f.clone());
+            }
+            executed_files.insert(f);
+        }
+    }
+
+    let sched = report.schedule_diagnostics.as_ref();
+    let files_count = sched
+        .map(|s| s.files_scheduled.max(executed_files.len()))
+        .unwrap_or_else(|| executed_files.len());
+    if files_count < 2 {
+        return None;
+    }
+
+    let available_workers = match (sched, ctx.available_workers) {
+        (Some(s), Some(avail)) => s.worker_budget.max(avail).max(report.workers_requested),
+        (Some(s), None) => s.worker_budget.max(report.workers_requested),
+        (None, Some(avail)) => avail.max(report.workers_requested),
+        (None, None) => report.workers_requested,
+    };
+    if available_workers <= 1 {
+        return None;
+    }
+
+    let active_workers = report
+        .worker_stats
+        .iter()
+        .filter(|w| w.units_run > 0 || w.tests_run > 0)
+        .count();
+    let scheduled_units = sched
+        .map(|s| s.scheduled_units)
+        .unwrap_or_else(|| report.worker_stats.iter().map(|w| w.units_run).sum());
+
+    let pkg_grouped = sched.map_or(0, |s| s.package_grouped_files);
+    let serial_files = sched
+        .map(|s| s.serial_external_files.max(serial_result_files.len()))
+        .unwrap_or_else(|| serial_result_files.len());
+    let bundled_files = sched.map_or(0, |s| s.bundled_small_files);
+    let largest_unit_files = sched.map_or(0, |s| s.largest_unit_files);
+    let auto_single_worker = sched.and_then(|s| s.auto_recommended_workers) == Some(1);
+
+    let structural_collapse = pkg_grouped >= 2 || serial_files >= 2;
+    let collapsed = if structural_collapse {
+        let single_unit_hit = scheduled_units == 1
+            && !(auto_single_worker && files_count < 4 && report.wall_ms < 2000);
+        let single_active_hit = files_count >= 4 && active_workers <= 1;
+        single_unit_hit || single_active_hit
+    } else if auto_single_worker && report.wall_ms < 2000 {
+        // Stay silent when auto-mode intentionally bundled tiny pure-CPU files on a fast (<2s) run.
+        false
+    } else {
+        let single_unit_hit = scheduled_units == 1;
+        let single_active_hit = files_count >= 4
+            && active_workers <= 1
+            && (scheduled_units <= 1
+                || largest_unit_files >= files_count.saturating_sub(1)
+                || report.wall_ms >= 2000);
+        single_unit_hit || single_active_hit
+    };
+    if !collapsed {
+        return None;
+    }
+
+    let severity = if files_count >= 4 || report.wall_ms >= 2000 {
+        BottleneckSeverity::Warn
+    } else {
+        BottleneckSeverity::Info
+    };
+
+    let summary = if scheduled_units == 1 {
+        format!(
+            "{files_count} test files collapsed into 1 unit ({active_workers}/{available_workers} workers active)"
+        )
+    } else {
+        format!(
+            "{files_count} test files ran on {active_workers}/{available_workers} workers ({scheduled_units} units)"
+        )
+    };
+
+    let (cause, suggestion) = if pkg_grouped >= 2 && pkg_grouped >= serial_files {
+        let roots = sched
+            .map(|s| {
+                s.package_fixture_roots
+                    .iter()
+                    .take(3)
+                    .map(|r| sanitize_display_path(r))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let roots_desc = if roots.is_empty() {
+            "shared package root".to_owned()
+        } else {
+            roots.join(", ")
+        };
+        (
+            format!(
+                "{pkg_grouped}/{files_count} files share active package-scoped fixture root(s) ({roots_desc}), merging them into a lifecycle-bound WorkUnit (scheduled_units={scheduled_units})."
+            ),
+            "Lower fixture scope from package to module/function where stateless, move unrelated suites out of the shared package root, or split package-scoped conftest fixtures to unlock parallel workers.".to_owned(),
+        )
+    } else if serial_files >= 2 {
+        (
+            format!(
+                "{serial_files}/{files_count} files were routed to the single serial_external lane via configured serial_markers."
+            ),
+            "Apply serial markers only to tests needing exclusive external resources and review [runner].serial_markers in .pyrn.toml so independent files run in parallel.".to_owned(),
+        )
+    } else if bundled_files >= 2 || largest_unit_files >= 2 {
+        let bundled_desc = largest_unit_files.max(bundled_files);
+        (
+            format!(
+                "Up to {bundled_desc}/{files_count} files were bundled into a single WorkUnit (scheduled_units={scheduled_units}, limit={}).",
+                report.worker_limit_reason
+            ),
+            "Pass an explicit worker count (e.g. -w 4) if bundled files are heavier than static estimates, or split large shared conftest/file groups.".to_owned(),
+        )
+    } else {
+        (
+            format!(
+                "{files_count} files executed on {active_workers} active worker(s) with {scheduled_units} scheduled unit(s) despite {available_workers} available workers (limit={}).",
+                report.worker_limit_reason
+            ),
+            "Check for shared scope=\"package\" fixtures, [runner].serial_markers in .pyrn.toml, or one slow file monopolizing execution; run with -w <N> or split shared fixtures.".to_owned(),
+        )
+    };
+
+    Some(BottleneckHint {
+        code: "serial_unit_collapse".to_owned(),
+        severity,
+        summary,
+        cause,
+        suggestion,
+    })
+}
+
+fn detect_high_cas_taint(
+    report: &RunReport,
+    ctx: &RunBottleneckContext<'_>,
+) -> Option<BottleneckHint> {
+    if !ctx.cache_enabled {
+        return None;
+    }
+    let tainted = report.tests_tainted;
+    if tainted < 5 {
+        return None;
+    }
+    let total = ctx
+        .static_tests_total
+        .unwrap_or(report.tests_selected)
+        .max(tainted);
+    if total == 0 || tainted.saturating_mul(2) < total {
+        return None;
+    }
+
+    let pct_val = (tainted as f64 / total as f64) * 100.0;
+    let severity = if tainted.saturating_mul(4) >= total.saturating_mul(3) {
+        BottleneckSeverity::Warn
+    } else {
+        BottleneckSeverity::Info
+    };
+
+    let summary = format!(
+        "{tainted}/{total} static tests ({pct_val:.0}%) are CAS-tainted and skip result caching"
+    );
+
+    let top: Vec<(String, usize)> = ctx
+        .top_taint_reasons
+        .iter()
+        .take(3)
+        .map(|(r, n)| (sanitize_reason(r), *n))
+        .collect();
+    let cause = if top.is_empty() {
+        format!(
+            "{tainted} of {total} static tests were marked TaintedAlwaysRun under --cache, preventing cache reads and seeding."
+        )
+    } else {
+        let formatted: Vec<String> = top
+            .iter()
+            .map(|(r, n)| {
+                let word = if *n == 1 { "test" } else { "tests" };
+                format!("{r} ({n} {word})")
+            })
+            .collect();
+        format!("Top taint reasons: {}.", formatted.join(", "))
+    };
+
+    let has_dynamic_import = top
+        .iter()
+        .any(|(r, _)| r.starts_with("dynamic_import:") || r.starts_with("dynamic_import_suspect"));
+    let suggestion = if let Some(sample_mod) = extract_exemptable_module(&top) {
+        format!(
+            "Pass --exempt-dynamic-import {sample_mod} or add it to [tia].exempt_dynamic_imports in .pyrn.toml when safe, or isolate dynamic imports out of shared helper modules."
+        )
+    } else if has_dynamic_import {
+        "Pass --exempt-dynamic-import <module> or add it to [tia].exempt_dynamic_imports in .pyrn.toml for verified dynamic imports, or replace them with static imports.".to_owned()
+    } else if let Some((primary, _)) = top.first() {
+        if primary == "parse_fallback" || primary.starts_with("parse_fallback:") {
+            "Fix Python syntax or parser fallback in the listed file(s) so pyrn can build an AST closure for caching.".to_owned()
+        } else if primary.starts_with("unresolved_namespace:") {
+            "Replace dynamic attribute reflection or wildcard imports in the listed module(s) with explicit static exports, or isolate dynamic helpers into leaf modules.".to_owned()
+        } else if primary.starts_with("call:")
+            || primary.starts_with("network:")
+            || primary.starts_with("subprocess")
+            || primary.starts_with("socket")
+        {
+            "Isolate or mock subprocess, network, or process-level side effects behind narrow helpers or fixtures instead of shared imports.".to_owned()
+        } else if primary.starts_with("marker:") || primary.starts_with("fixture:") {
+            "Review [tia].tainted_markers / [tia].tainted_fixtures in .pyrn.toml and apply those markers or fixtures only to tests with genuine external side effects.".to_owned()
+        } else if primary == "config_error" || primary.starts_with("config_error:") {
+            "Fix the configuration error reported above so pyrn can safely compute cache keys."
+                .to_owned()
+        } else {
+            "Isolate global side effects, dynamic reflection, or unindexed dependencies behind narrow helpers or test-local fixtures so unrelated tests remain cacheable.".to_owned()
+        }
+    } else {
+        "Isolate dynamic reflection, dynamic imports, or global side effects out of shared modules (for verified dynamic imports, use --exempt-dynamic-import or [tia].exempt_dynamic_imports in .pyrn.toml).".to_owned()
+    };
+
+    Some(BottleneckHint {
+        code: "high_cas_taint".to_owned(),
+        severity,
+        summary,
+        cause,
+        suggestion,
+    })
+}
+
+fn detect_high_tia_fanout(impact: &ImpactResult) -> Option<BottleneckHint> {
+    if impact.requested_tier == ConfidenceTier::FullVerified || impact.changed_files.is_empty() {
+        return None;
+    }
+    let total = impact.total_test_files;
+    let impacted = impact.impacted_test_files;
+    let changed_n = impact.changed_files.len();
+    let small_diff = changed_n <= 10 || changed_n.saturating_mul(4) <= total;
+    if !small_diff {
+        return None;
+    }
+
+    let hit_full_fallback = impact.effective_tier == ConfidenceTier::FullVerified
+        && !impact.full_fallback_reasons.is_empty();
+
+    if hit_full_fallback {
+        if total < 2 || impacted < 2 {
+            return None;
+        }
+    } else {
+        if total < 3 || impacted.saturating_mul(5) < total.saturating_mul(4) {
+            return None;
+        }
+        // Avoid flagging direct edits to test files themselves as fan-out.
+        let changed_set: HashSet<&str> = impact.changed_files.iter().map(String::as_str).collect();
+        let directly_changed_tests = impact
+            .impacted
+            .iter()
+            .filter(|f| changed_set.contains(f.test_file.as_str()))
+            .count();
+        if impacted <= directly_changed_tests || impacted < changed_n.saturating_add(2) {
+            return None;
+        }
+    }
+
+    let pct_val = if total > 0 {
+        (impacted as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
+    let severity = if hit_full_fallback || impacted.saturating_mul(10) >= total.saturating_mul(9) {
+        BottleneckSeverity::Warn
+    } else {
+        BottleneckSeverity::Info
+    };
+
+    let diff_word = if changed_n == 1 { "file" } else { "files" };
+    let summary = if hit_full_fallback {
+        format!(
+            "TIA fell back to full suite ({impacted}/{total} files) on {changed_n} changed {diff_word}"
+        )
+    } else {
+        format!(
+            "TIA selected {impacted}/{total} files ({pct_val:.0}%) on {changed_n} changed {diff_word}"
+        )
+    };
+
+    let global_reasons: Vec<String> = impact
+        .full_fallback_reasons
+        .iter()
+        .filter(|r| {
+            let low = r.to_ascii_lowercase();
+            low.contains("global trigger") || low.contains("conftest")
+        })
+        .take(2)
+        .map(|r| sanitize_reason(r))
+        .collect();
+    let unknown_path_reasons: Vec<String> = impact
+        .full_fallback_reasons
+        .iter()
+        .filter(|r| r.contains("unknown_path_policy=full"))
+        .take(2)
+        .map(|r| sanitize_reason(r))
+        .collect();
+
+    let mut dyn_sources = impact.dynamic_import_sources.clone();
+    dyn_sources.sort_by(|a, b| {
+        b.affected_test_count
+            .cmp(&a.affected_test_count)
+            .then_with(|| a.module.cmp(&b.module))
+    });
+    let dyn_reason_count = impact
+        .impacted
+        .iter()
+        .filter(|f| {
+            f.reasons
+                .iter()
+                .any(|r| r.contains("dynamic_import_suspect"))
+        })
+        .count();
+    let max_dyn_affected = dyn_sources
+        .first()
+        .map(|s| s.affected_test_count)
+        .unwrap_or(0)
+        .max(dyn_reason_count);
+
+    let mut unres_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for file in &impact.impacted {
+        let mut seen_mods: BTreeSet<String> = BTreeSet::new();
+        for reason in &file.reasons {
+            if let Some(mod_raw) = reason.strip_prefix("unresolved_namespace:") {
+                seen_mods.insert(sanitize_display_path(mod_raw));
+            }
+        }
+        for m in seen_mods {
+            *unres_counts.entry(m).or_insert(0) += 1;
+        }
+    }
+    let mut unres_ranked: Vec<(String, usize)> = unres_counts.into_iter().collect();
+    unres_ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let max_unres_affected = unres_ranked.first().map(|(_, c)| *c).unwrap_or(0);
+
+    let (cause, suggestion) = if hit_full_fallback && !global_reasons.is_empty() {
+        (
+            format!(
+                "FullVerified fallback triggered by {}.",
+                global_reasons.join("; ")
+            ),
+            "Global triggers intentionally bypass --tia-exclude for soundness; separate lockfile/config bumps from code changes, isolate non-behavioral linter-only config edits, or move fixtures out of root conftest.py into narrower subtree conftest.py files.".to_owned(),
+        )
+    } else if hit_full_fallback && !unknown_path_reasons.is_empty() {
+        let sample_path = unknown_path_reasons[0]
+            .split_once(": ")
+            .map(|(_, p)| sanitize_display_path(p))
+            .filter(|p| !p.is_empty() && !p.contains(char::is_whitespace));
+        let exclude_hint = match sample_path {
+            Some(p) => format!("--tia-exclude {p} or [tia].tia_exclude"),
+            None => "--tia-exclude or [tia].tia_exclude".to_owned(),
+        };
+        (
+            format!(
+                "FullVerified fallback triggered by unknown_path_policy=full ({}).",
+                unknown_path_reasons.join("; ")
+            ),
+            format!(
+                "Exclude non-test assets with {exclude_hint} in .pyrn.toml, or adjust [tia].unknown_path_policy when safe."
+            ),
+        )
+    } else if max_dyn_affected > 0 && max_dyn_affected >= max_unres_affected {
+        if !dyn_sources.is_empty() {
+            let desc: Vec<String> = dyn_sources
+                .iter()
+                .take(3)
+                .map(|s| {
+                    format!(
+                        "{} ({} files)",
+                        sanitize_display_path(&s.module),
+                        s.affected_test_count
+                    )
+                })
+                .collect();
+            let sample_mod = sanitize_display_path(&dyn_sources[0].module);
+            (
+                format!(
+                    "Speculative dynamic_import_suspect fan-out from {}.",
+                    desc.join(", ")
+                ),
+                format!(
+                    "Pass --exempt-dynamic-import {sample_mod} or add it to [tia].exempt_dynamic_imports in .pyrn.toml if safe, or replace dynamic imports with static imports."
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "Speculative dynamic_import_suspect fan-out matched {dyn_reason_count}/{total} test files."
+                ),
+                "Pass --exempt-dynamic-import <module> or configure [tia].exempt_dynamic_imports in .pyrn.toml for verified dynamic imports, or prefer static imports.".to_owned(),
+            )
+        }
+    } else if max_unres_affected > 0 {
+        let desc: Vec<String> = unres_ranked
+            .iter()
+            .take(3)
+            .map(|(m, c)| format!("{m} ({c} files)"))
+            .collect();
+        let sample_mod = &unres_ranked[0].0;
+        (
+            format!(
+                "Conservative unresolved_namespace fan-out from {}.",
+                desc.join(", ")
+            ),
+            format!(
+                "Replace dynamic attribute lookups or wildcard imports in {sample_mod} with explicit static exports, or isolate dynamic helpers in a leaf module."
+            ),
+        )
+    } else if hit_full_fallback {
+        let reasons: Vec<String> = impact
+            .full_fallback_reasons
+            .iter()
+            .take(2)
+            .map(|r| sanitize_reason(r))
+            .collect();
+        let is_config_err = impact
+            .full_fallback_reasons
+            .iter()
+            .any(|r| r.starts_with("config_error"));
+        let hint = if is_config_err {
+            "Fix the configuration error reported above so TIA can resume incremental selection."
+                .to_owned()
+        } else {
+            "Exclude non-behavioral files with --tia-exclude / [tia].tia_exclude in .pyrn.toml, or split hub configuration/helpers.".to_owned()
+        };
+        (
+            format!("FullVerified fallback: {}.", reasons.join("; ")),
+            hint,
+        )
+    } else {
+        let changed_preview: Vec<String> = if impact.semantic_changed_files.is_empty() {
+            &impact.changed_files
+        } else {
+            &impact.semantic_changed_files
+        }
+        .iter()
+        .take(3)
+        .map(|p| sanitize_display_path(p))
+        .collect();
+        (
+            format!(
+                "Wide static dependency fan-out from {} reached {impacted}/{total} test files.",
+                changed_preview.join(", ")
+            ),
+            "Split high-fanout hub helpers or shared fixtures into smaller focused modules, or exclude non-behavioral paths via --tia-exclude / [tia].tia_exclude in .pyrn.toml.".to_owned(),
+        )
+    };
+
+    Some(BottleneckHint {
+        code: "high_tia_fanout".to_owned(),
+        severity,
+        summary,
+        cause,
+        suggestion,
+    })
+}
+
+fn detect_high_startup_overhead(report: &RunReport) -> Option<BottleneckHint> {
+    if report.mode.starts_with("warm-daemon")
+        || report.wall_ms < 2000
+        || (report.total_collected == 0
+            && matches!(
+                report.worker_limit_reason.as_str(),
+                "all_cached" | "last_failed_none"
+            ))
+    {
+        return None;
+    }
+    let startup_ms = report.discovery_ms.saturating_add(report.pool_ready_ms);
+    if startup_ms.saturating_mul(2) <= report.wall_ms {
+        return None;
+    }
+
+    let share_pct = ((startup_ms as f64 / report.wall_ms as f64) * 100.0).min(100.0);
+    let slow_discovery = report.discovery_ms >= 500;
+    let severity = if startup_ms.saturating_mul(10) >= report.wall_ms.saturating_mul(7) {
+        BottleneckSeverity::Warn
+    } else {
+        BottleneckSeverity::Info
+    };
+
+    let summary = format!(
+        "Startup overhead used {:.2}s of {:.2}s wall time ({share_pct:.0}%)",
+        startup_ms as f64 / 1000.0,
+        report.wall_ms as f64 / 1000.0,
+    );
+    let cause = if slow_discovery {
+        format!(
+            "Cold run spent discovery={}ms (slow discovery >= 500ms) + pool_ready={}ms launching workers.",
+            report.discovery_ms, report.pool_ready_ms
+        )
+    } else {
+        format!(
+            "Cold run spent discovery={}ms + pool_ready={}ms launching workers.",
+            report.discovery_ms, report.pool_ready_ms
+        )
+    };
+    let suggestion = if slow_discovery {
+        "Keep workers warm with `pyrn daemon start --repo .` (foreground) + `pyrn run --daemon`, and narrow testpaths/norecursedirs/ignore rules or trim heavy pytest plugins to cut discovery time.".to_owned()
+    } else {
+        "Keep workers warm with `pyrn daemon start --repo .` (foreground) and run subsequent checks with `pyrn run --daemon` to amortize cold pool startup.".to_owned()
+    };
+
+    Some(BottleneckHint {
+        code: "high_startup_overhead".to_owned(),
+        severity,
+        summary,
+        cause,
+        suggestion,
+    })
+}
+
+fn detect_worker_tail_skew(report: &RunReport) -> Option<BottleneckHint> {
+    if report.wall_ms < 5000 {
+        return None;
+    }
+    let active: Vec<&WorkerStats> = report
+        .worker_stats
+        .iter()
+        .filter(|w| w.units_run > 0 || w.tests_run > 0)
+        .collect();
+    if active.len() < 4 {
+        return None;
+    }
+
+    let mut times: Vec<f64> = active.iter().map(|w| w.wall_active_ms.max(0.0)).collect();
+    times.sort_by(f64::total_cmp);
+    let median_ms = times[times.len() / 2];
+    let straggler = active.iter().copied().max_by(|a, b| {
+        a.wall_active_ms
+            .total_cmp(&b.wall_active_ms)
+            .then_with(|| b.worker_id.cmp(&a.worker_id))
+    })?;
+    let max_ms = straggler.wall_active_ms.max(0.0);
+    let tail_skew_ms = (max_ms - median_ms).max(0.0);
+    if !(max_ms > 2.5 * median_ms && tail_skew_ms >= 3000.0) {
+        return None;
+    }
+
+    let slowest_file = find_straggler_slowest_file(&report.worker_stats, &report.results);
+    let unsharded_reason = report
+        .schedule_diagnostics
+        .as_ref()
+        .and_then(|s| s.slowest_file_unsharded_reason.as_deref());
+
+    let (file_cpu_ms, file_tests, dominant_test) = if let Some(ref sf) = slowest_file {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        let mut max_test: Option<(&str, f64)> = None;
+        for rec in &report.results {
+            if rec.outcome == TestOutcome::Cached || rec.nodeid.starts_with('<') {
+                continue;
+            }
+            let f = sanitize_display_path(rec.nodeid.split("::").next().unwrap_or(&rec.nodeid));
+            if f == *sf {
+                let dur = rec.total_ms.max(0.0);
+                sum += dur;
+                count += 1;
+                if max_test.is_none_or(|(_, best)| dur > best) {
+                    let test_label = rec
+                        .nodeid
+                        .split_once("::")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(&rec.nodeid);
+                    max_test = Some((test_label, dur));
+                }
+            }
+        }
+        let dom = max_test.filter(|(_, dur)| sum > 0.0 && *dur >= sum * 0.6 && count >= 2);
+        (sum, count, dom)
+    } else {
+        (0.0, 0, None)
+    };
+
+    let severity = if tail_skew_ms >= 5000.0 || max_ms > 4.0 * median_ms {
+        BottleneckSeverity::Warn
+    } else {
+        BottleneckSeverity::Info
+    };
+
+    let target_label = slowest_file
+        .as_deref()
+        .unwrap_or(straggler.worker_id.as_str());
+    let summary = format!(
+        "Worker tail skew added {:.1}s waiting on {target_label}",
+        tail_skew_ms / 1000.0
+    );
+
+    let reason_clause = match unsharded_reason {
+        Some("module_fixture") => {
+            "; module-scoped fixture (`scope=\"module\"`) disables intra-file sharding by default"
+                .to_owned()
+        }
+        Some("strict_module_hook") => {
+            "; imperative module hook (`setup_module`/`teardown_module`) disables intra-file sharding"
+                .to_owned()
+        }
+        Some("stateful_class") => {
+            "; stateful class lifecycle (`TestCase`/`setUpClass` or `scope=\"class\"` fixture) disables intra-file sharding"
+                .to_owned()
+        }
+        Some("package_fixture") => {
+            "; package-scoped fixture pins sibling files together and disables intra-file sharding"
+                .to_owned()
+        }
+        Some("serial_marker") => {
+            "; configured `serial_markers` pins this file to the single `serial_external` lane"
+                .to_owned()
+        }
+        Some("sharding_disabled") => {
+            "; intra-file sharding was disabled (`--no-shard-heavy`)".to_owned()
+        }
+        _ => {
+            if let Some((tname, tms)) = dominant_test {
+                format!(
+                    "; single slow test `{tname}` ({:.1}s) dominates this file",
+                    tms / 1000.0
+                )
+            } else if file_tests >= 2 {
+                "; shared module-scoped fixture or TestCase class may be preventing intra-file sharding".to_owned()
+            } else {
+                String::new()
+            }
+        }
+    };
+
+    let cause = if let Some(ref sf) = slowest_file {
+        format!(
+            "Worker {} ran {:.1}s vs {:.1}s median across {} active workers; slowest file `{sf}` took {:.1}s across {file_tests} test(s){reason_clause}.",
+            straggler.worker_id,
+            max_ms / 1000.0,
+            median_ms / 1000.0,
+            active.len(),
+            file_cpu_ms / 1000.0,
+        )
+    } else {
+        format!(
+            "Worker {} ran {:.1}s vs {:.1}s median across {} active workers (tail_skew={:.1}s).",
+            straggler.worker_id,
+            max_ms / 1000.0,
+            median_ms / 1000.0,
+            active.len(),
+            tail_skew_ms / 1000.0,
+        )
+    };
+
+    let suggestion = match unsharded_reason {
+        Some("module_fixture") => format!(
+            "Split `{target_label}` into smaller test files or lower `scope=\"module\"` fixtures to function scope (set `PYRN_SHARD_MODULE_FIXTURES=1` only if module fixtures are strictly stateless)."
+        ),
+        Some("stateful_class") => format!(
+            "Split large `TestCase` / `scope=\"class\"` test classes in `{target_label}` across separate files so multiple workers can execute them concurrently."
+        ),
+        Some("strict_module_hook") => format!(
+            "Split `{target_label}` into smaller modules or replace `setup_module`/`teardown_module` with function-scoped fixtures to enable intra-file sharding."
+        ),
+        Some("package_fixture") => format!(
+            "Split `{target_label}` out of the shared `scope=\"package\"` fixture directory or lower fixture scope to module/function where safe."
+        ),
+        Some("serial_marker") => format!(
+            "Split only the exclusive tests out of `{target_label}` so the remaining tests leave the `serial_external` lane."
+        ),
+        Some("sharding_disabled") => format!(
+            "Re-enable intra-file sharding (omit `--no-shard-heavy`) or split `{target_label}` into smaller test files."
+        ),
+        _ => format!(
+            "Split `{target_label}` into smaller independent test files (and avoid wide module/class fixtures or oversized TestCase classes) so work balances across workers."
+        ),
+    };
+
+    Some(BottleneckHint {
+        code: "worker_tail_skew".to_owned(),
+        severity,
+        summary,
+        cause,
+        suggestion,
+    })
+}
+
+fn detect_worker_restarts(
+    report: &RunReport,
+    extra_pytest_args: &[String],
+) -> Option<BottleneckHint> {
+    if report.worker_restarts == 0 {
+        return None;
+    }
+
+    let mentions_pytest_timeout = extra_pytest_args.iter().any(|arg| {
+        let low = arg.to_ascii_lowercase();
+        low == "--timeout" || low.starts_with("--timeout=") || low.contains("timeout_method")
+    }) || report
+        .results
+        .iter()
+        .filter_map(|r| r.longrepr.as_deref())
+        .chain(report.collection_errors.iter().map(String::as_str))
+        .any(|text| {
+            let low = text.to_ascii_lowercase();
+            low.contains("pytest-timeout")
+                || low.contains("pytest_timeout")
+                || low.contains("failed: timeout >")
+        });
+
+    let mut detail_parts = Vec::new();
+    if report.timed_out > 0 {
+        detail_parts.push(format!("{} timed out", report.timed_out));
+    }
+    if report.crashed > 0 {
+        detail_parts.push(format!("{} crashed", report.crashed));
+    }
+    let detail = if detail_parts.is_empty() {
+        "fault recovery".to_owned()
+    } else {
+        detail_parts.join(", ")
+    };
+
+    let restart_word = if report.worker_restarts == 1 {
+        "restart"
+    } else {
+        "restarts"
+    };
+    let summary = format!(
+        "{} worker {restart_word} occurred during the run ({detail})",
+        report.worker_restarts
+    );
+
+    let cause = if mentions_pytest_timeout {
+        format!(
+            "{} worker process(es) were respawned after crashes or timeouts (timed_out={}, crashed={}), with pytest-timeout activity detected; respawning re-pays interpreter boot and collection.",
+            report.worker_restarts, report.timed_out, report.crashed
+        )
+    } else if report.timed_out > 0 {
+        format!(
+            "{} worker process(es) were respawned after timeout/crash faults (timed_out={}, crashed={}), adding interpreter reboot and re-collection overhead.",
+            report.worker_restarts, report.timed_out, report.crashed
+        )
+    } else {
+        format!(
+            "{} worker process(es) crashed unexpectedly and were respawned (crashed={}), adding interpreter reboot and re-collection overhead.",
+            report.worker_restarts, report.crashed
+        )
+    };
+
+    let suggestion = if mentions_pytest_timeout || report.timed_out > 0 {
+        "Inspect the timed-out test(s); if using pytest-timeout thread-kill mode, disable it (`-- -p no:timeout` or `timeout_method=signal`) and rely on pyrn's `--test-timeout` to avoid cross-test thread-kill contention.".to_owned()
+    } else {
+        "Inspect the crashed test(s) for native segfaults, os._exit, or memory exhaustion, and lower worker concurrency (`-w`) if workers are running out of memory.".to_owned()
+    };
+
+    Some(BottleneckHint {
+        code: "worker_restarts".to_owned(),
+        severity: BottleneckSeverity::Warn,
+        summary,
+        cause,
+        suggestion,
+    })
+}
 
 /// Build shared `pyrn_core::receipt::RunMetrics` from a `RunReport`.
 #[must_use]
@@ -311,6 +1361,22 @@ pub fn print_human_summary(report: &RunReport, top_slow: usize, show_failures: u
 
     if top_slow > 0 && !report.results.is_empty() {
         print_slow_diagnostics(report, top_slow);
+    }
+
+    if !report.bottlenecks.is_empty() {
+        println!(
+            "\n--- Optimization Hints ({}) ---",
+            report.bottlenecks.len()
+        );
+        for hint in &report.bottlenecks {
+            let level = match hint.severity {
+                BottleneckSeverity::Warn => "WARN",
+                BottleneckSeverity::Info => "INFO",
+            };
+            println!("  [{level}] {}: {}", hint.code, hint.summary);
+            println!("    cause: {}", hint.cause);
+            println!("    hint:  {}", hint.suggestion);
+        }
     }
 }
 
