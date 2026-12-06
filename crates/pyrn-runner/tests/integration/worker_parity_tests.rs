@@ -2183,6 +2183,69 @@ with tempfile.TemporaryDirectory() as _td1, tempfile.TemporaryDirectory() as _td
         f"post-undo chdir leaked: {os.getcwd()!r}"
     )
 
+# Case H: dependent orphan batch — older orphan A retains owner B holding newer patch B.
+class _DepOwner:
+    def __init__(self):
+        self.tag = "init"
+        self.mp = MonkeyPatch()
+
+dep_shared = SimpleNamespace(flag="orig")
+owner_b = _DepOwner()
+ref_owner_b = weakref.ref(owner_b)
+mp_dep_a = MonkeyPatch()
+mp_dep_a.setattr(dep_shared, "flag", "a")
+mp_dep_a.syspath_prepend("/tmp-dep-a")
+mp_dep_a.setattr(owner_b, "tag", "patched-by-a")
+owner_b.mp.setattr(dep_shared, "flag", "b")
+owner_b.mp.syspath_prepend("/tmp-dep-b")
+del mp_dep_a, owner_b
+tracker.undo_orphaned()
+assert dep_shared.flag == "orig", f"dependent newer orphan overwrote older restore: {dep_shared.flag!r}"
+assert sys.path == orig_path, f"dependent newer syspath orphan overwrote older restore: {sys.path[:3]!r}"
+assert ref_owner_b() is None, "dependent owner_b must be collected"
+
+# Case I: dependent orphan batch — newer orphan A retains owner C holding OLDER patch C.
+dep_shared2 = SimpleNamespace(flag="root")
+owner_c = _DepOwner()
+owner_c.mp.setattr(dep_shared2, "flag", "c")
+mp_dep_a2 = MonkeyPatch()
+mp_dep_a2.setattr(dep_shared2, "flag", "a")
+mp_dep_a2.setattr(owner_c, "tag", "patched-by-a2")
+del mp_dep_a2, owner_c
+tracker.undo_orphaned()
+assert dep_shared2.flag == "root", f"older dependent orphan must still unwind: {dep_shared2.flag!r}"
+
+# Case J: cross-call delayed orphan — A unwound in call 1, B dropped before call 2.
+dep_shared3 = SimpleNamespace(flag="orig")
+owner_b3 = _DepOwner()
+mp_dep_a3 = MonkeyPatch()
+mp_dep_a3.setattr(dep_shared3, "flag", "a")
+owner_b3.mp.setattr(dep_shared3, "flag", "b")
+del mp_dep_a3
+tracker.undo_orphaned()
+assert dep_shared3.flag == "orig"
+del owner_b3
+tracker.undo_orphaned()
+assert dep_shared3.flag == "orig", f"delayed newer orphan overwrote prior restore: {dep_shared3.flag!r}"
+
+# Case K: disjoint multi-pass intervals when a __del__ during Pass 1 gc spawns new dependent patches.
+dep_shared4 = SimpleNamespace(flag="orig")
+class _SpawningDel:
+    def __del__(self):
+        b = _DepOwner()
+        a = MonkeyPatch()
+        a.setattr(dep_shared4, "flag", "del_a")
+        a.setattr(b, "tag", "held")
+        b.mp.setattr(dep_shared4, "flag", "del_b")
+
+spawner = _SpawningDel()
+mp_k = MonkeyPatch()
+mp_k.setattr(dep_shared4, "flag", "k1")
+mp_k.setattr(spawner, "tag", "hold", raising=False)
+del spawner, mp_k
+tracker.undo_orphaned()
+assert dep_shared4.flag == "orig", f"disjoint multi-pass interval dropped: {dep_shared4.flag!r}"
+
 # Guard disarm returns bool and avoids double decrement if __del__ ran before mp.undo().
 raced = MonkeyPatch()
 raced.setattr(ext, "val", "raced")
@@ -2604,7 +2667,101 @@ print("DJ_PROBE_OK")
     let fm_repo = tmp.path().join("fm_repo");
     fs::create_dir_all(fm_repo.join("tests")).unwrap();
     fs::write(fm_repo.join("tests/__init__.py"), "").unwrap();
-    fs::write(fm_repo.join("shared_fm.py"), "MOD = 'orig'\nCLS = 'orig'\n").unwrap();
+    fs::write(
+        fm_repo.join("shared_fm.py"),
+        "MOD = 'orig'\nCLS = 'orig'\nSESS_SETUPS = 0\nCONFTEST_FX = 0\nOVERRIDE_FX = 0\nSHARED_FX = 0\nSEEN = {}\n",
+    )
+    .unwrap();
+    fs::write(
+        fm_repo.join("shared_fm_fx.py"),
+        r#"import pytest
+import shared_fm
+
+@pytest.fixture(scope="session")
+def shared_imported_fx():
+    shared_fm.SHARED_FX += 1
+    return shared_fm.SHARED_FX
+
+@pytest.fixture(scope="session")
+def shared_cls_fx(self):
+    shared_fm.SHARED_FX += 1
+    return shared_fm.SHARED_FX
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fm_repo.join("tests/conftest.py"),
+        r#"import pytest
+import shared_fm
+
+@pytest.fixture(scope="session")
+def override_fx():
+    shared_fm.CONFTEST_FX += 1
+    return "conftest"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fm_repo.join("tests/test_session_fx.py"),
+        r#"import pytest
+import shared_fm
+from shared_fm_fx import shared_cls_fx, shared_imported_fx  # noqa: F401
+
+@pytest.fixture(scope="session")
+def mod_sess_fx():
+    shared_fm.SESS_SETUPS += 1
+    yield "alive"
+
+@pytest.fixture(scope="session")
+def override_fx():
+    shared_fm.OVERRIDE_FX += 1
+    return "module-override"
+
+class TestA:
+    fx = shared_cls_fx
+    def test_a(self, fx):
+        shared_fm.SEEN.setdefault("cls_a", fx)
+        assert fx == shared_fm.SEEN["cls_a"]
+
+class TestB:
+    fx = shared_cls_fx
+    def test_b(self, fx):
+        shared_fm.SEEN.setdefault("cls_b", fx)
+        assert fx == shared_fm.SEEN["cls_b"]
+
+def test_uses_sess(mod_sess_fx, override_fx, shared_imported_fx):
+    assert mod_sess_fx == "alive"
+    assert override_fx == "module-override"
+    shared_fm.SEEN.setdefault("mod_a", shared_imported_fx)
+    assert shared_imported_fx == shared_fm.SEEN["mod_a"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fm_repo.join("tests/test_session_fx_sibling.py"),
+        r#"import shared_fm
+from shared_fm_fx import shared_imported_fx  # noqa: F401
+
+def test_sibling_gets_own_fixturedef(shared_imported_fx, override_fx):
+    assert override_fx == "conftest"
+    shared_fm.SEEN.setdefault("mod_b", shared_imported_fx)
+    assert shared_imported_fx == shared_fm.SEEN["mod_b"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fm_repo.join("tests/test_unused_sess_fx.py"),
+        r#"import pytest
+
+@pytest.fixture(scope="session")
+def unused_sess_fx():
+    return 1
+
+def test_plain():
+    assert True
+"#,
+    )
+    .unwrap();
     fs::write(
         fm_repo.join("tests/test_fm_holder.py"),
         r#"import unittest
@@ -2650,34 +2807,52 @@ tracker.install()
 assert tracker._installed is True
 
 test_file = os.path.join(repo_dir, "tests", "test_fm_holder.py")
-cfg = _pytest.config._prepareconfig(["-p", "no:django", "--rootdir", repo_dir, test_file])
+sess_file = os.path.join(repo_dir, "tests", "test_session_fx.py")
+sib_file = os.path.join(repo_dir, "tests", "test_session_fx_sibling.py")
+unused_file = os.path.join(repo_dir, "tests", "test_unused_sess_fx.py")
+cfg = _pytest.config._prepareconfig(["-p", "no:django", "--rootdir", repo_dir, test_file, sess_file, sib_file, unused_file])
 cfg._do_configure()
 sess = _pytest.main.Session.from_config(cfg)
 cfg.hook.pytest_sessionstart(session=sess)
-items = sess.perform_collect(args=[test_file], genitems=True)
-for it in items:
-    it.ihook.pytest_runtest_protocol(item=it, nextitem=None)
-del it
+saved_sfdefs = {}
+pw._install_session_fixture_preserver(sess, saved_sfdefs)
+sentinel = type("_Keep", (), {"listchain": lambda self: [sess]})()
+items = sess.perform_collect(args=[test_file, sess_file, sib_file, unused_file], genitems=True)
+for idx, it in enumerate(items):
+    nxt = items[idx + 1] if idx + 1 < len(items) else sentinel
+    it.ihook.pytest_runtest_protocol(item=it, nextitem=nxt)
+sess._setupstate.teardown_exact(sentinel)
+del it, nxt
 items.clear()
 sess.items.clear()
 mod = sys.modules["tests.test_fm_holder"]
 rmod = weakref.ref(mod)
 rcls = weakref.ref(mod.TestHolder)
 del mod
+assert shared_fm.SESS_SETUPS == 1
+assert shared_fm.OVERRIDE_FX == 1 and shared_fm.CONFTEST_FX == 1
+assert len(set(shared_fm.SEEN.values())) == 4, (
+    f"sibling modules/classes must get distinct FixtureDefs: {shared_fm.SEEN}"
+)
+shared_after_run1 = shared_fm.SHARED_FX
+assert shared_after_run1 == 4, f"expected 4 distinct FixtureDefs, got {shared_after_run1}"
 
 root_s = os.path.realpath(repo_dir)
 if not root_s.endswith(os.sep):
     root_s += os.sep
 evicted = pw._reset_django_runtime_state(
-    {"tests.test_fm_holder"},
+    {"tests.test_fm_holder", "tests.test_session_fx", "tests.test_session_fx_sibling", "tests.test_unused_sess_fx"},
     frozenset(),
     sess,
-    {},
+    saved_sfdefs,
     root_s,
     root_s.lower(),
     mp_tracker=tracker,
 )
 assert evicted is True, f"expected fm eviction for {test_file!r} under {root_s!r}"
+assert "tests.test_session_fx" in sys.modules, "module owning active session fixture must stay protected"
+assert "tests.test_session_fx_sibling" in sys.modules, "sibling owning active session fixture must stay protected"
+assert "tests.test_unused_sess_fx" not in sys.modules, "module with only unused session fixture should evict"
 holder_seen = getattr(sess._fixturemanager, "_holderobjseen", None)
 if isinstance(holder_seen, set):
     assert not any(
@@ -2687,10 +2862,36 @@ if isinstance(holder_seen, set):
     ), f"stale entries in _holderobjseen: {holder_seen}"
 assert rmod() is None and rcls() is None, "evicted test module/class stayed strongly referenced"
 assert shared_fm.MOD == "orig" and shared_fm.CLS == "orig"
+
+# Direct merge check: Dir("tests") saving same (dir_key, argname) must never wipe Module override.
+dir_key_shared = os.path.normcase(os.path.realpath(os.path.join(repo_dir, "tests")))
+fake_dir_fd = SimpleNamespace(baseid="tests", cached_result=None, _finalizers=[])
+fake_mod_fd = SimpleNamespace(baseid="tests/test_session_fx.py", cached_result=("ok", 0, None), _finalizers=[])
+merge_probe = {}
+pw._merge_saved_session_fdefs(merge_probe, dir_key_shared, "override_fx", "tests/test_session_fx.py", [fake_mod_fd], replace_inactive_same_node=False)
+pw._merge_saved_session_fdefs(merge_probe, dir_key_shared, "override_fx", "tests", [fake_dir_fd], replace_inactive_same_node=True)
+assert fake_mod_fd in merge_probe[(dir_key_shared, "override_fx")], "Dir save must not wipe Module override"
+assert fake_dir_fd in merge_probe[(dir_key_shared, "override_fx")]
+
+# Re-collecting sibling first, then test_session_fx, must preserve distinct FixtureDefs & override!
+pw._prepare_fixturemanager_for_unit(sess, cfg, saved_sfdefs)
+items2 = sess.perform_collect(args=[sib_file, sess_file], genitems=True)
+for idx, it in enumerate(items2):
+    nxt = items2[idx + 1] if idx + 1 < len(items2) else sentinel
+    it.ihook.pytest_runtest_protocol(item=it, nextitem=nxt)
+sess._setupstate.teardown_exact(sentinel)
+assert shared_fm.SESS_SETUPS == 1, f"session fixture ran {shared_fm.SESS_SETUPS} times across warm runs"
+assert shared_fm.OVERRIDE_FX == 1, f"module override fixture ran {shared_fm.OVERRIDE_FX} times"
+assert shared_fm.CONFTEST_FX == 1, f"conftest fixture ran {shared_fm.CONFTEST_FX} times"
+assert shared_fm.SHARED_FX == shared_after_run1, (
+    f"imported session fixtures re-ran or hijacked: {shared_fm.SHARED_FX} != {shared_after_run1}"
+)
+sess._setupstate.teardown_exact(None)
 cfg._ensure_unconfigure()
 print("FM_PROBE_OK")
 "#;
     let fm_out = Command::new(&python)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
         .args(["-c", fm_probe])
         .arg(&worker_script)
         .arg(&fm_repo)
@@ -2726,7 +2927,46 @@ print("FM_PROBE_OK")
     .unwrap();
     fs::write(
         dj_repo.join("shared_state.py"),
-        "VAL = 'orig'\nCLS_VAL = 'orig'\nMOD_VAL = 'orig'\nSIGNAL_HITS = 0\n",
+        "VAL = 'orig'\nCLS_VAL = 'orig'\nMOD_VAL = 'orig'\nSIGNAL_HITS = 0\nSESS_FX_RUNS = 0\nIMPORTED_SESS_FX_RUNS = 0\n",
+    )
+    .unwrap();
+    fs::write(
+        dj_repo.join("shared_fx.py"),
+        r#"import pytest
+import shared_state
+
+@pytest.fixture(scope="session")
+def imported_sess_fx():
+    shared_state.IMPORTED_SESS_FX_RUNS += 1
+    yield "imp"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dj_repo.join("tests/test_django_session_fx.py"),
+        r#"import functools
+import pytest
+import shared_state
+from shared_fx import imported_sess_fx  # noqa: F401
+
+def _wrap(fn):
+    @functools.wraps(fn)
+    def _inner():
+        return fn()
+    return _inner
+
+@pytest.fixture(scope="session")
+@_wrap
+def local_sess_fx():
+    shared_state.SESS_FX_RUNS += 1
+    return "loc"
+
+def test_module_session_fixtures_run_once(local_sess_fx, imported_sess_fx):
+    assert local_sess_fx == "loc"
+    assert imported_sess_fx == "imp"
+    assert shared_state.SESS_FX_RUNS == 1
+    assert shared_state.IMPORTED_SESS_FX_RUNS == 1
+"#,
     )
     .unwrap();
     fs::write(
@@ -2896,7 +3136,7 @@ class TestSetUpClassMonkeyPatchLeak(unittest.TestCase):
         let cmd = serde_json::json!({
             "cmd": "run_unit",
             "unit_id": format!("r{run_idx}"),
-            "paths": ["tests/test_repeat_state.py"],
+            "paths": ["tests/test_repeat_state.py", "tests/test_django_session_fx.py"],
         });
         writeln!(writer, "{cmd}").unwrap();
         writer.flush().unwrap();
@@ -2920,7 +3160,7 @@ class TestSetUpClassMonkeyPatchLeak(unittest.TestCase):
                 _ => {}
             }
         }
-        assert_eq!(passed, 2, "run {run_idx}");
+        assert_eq!(passed, 3, "run {run_idx}");
         writeln!(
             writer,
             "{}",

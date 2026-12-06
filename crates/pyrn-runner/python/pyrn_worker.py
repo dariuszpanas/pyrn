@@ -2755,6 +2755,17 @@ class _MonkeyPatchLeakTracker:
             return (kind,)
         return None
 
+    def _record_undo_interval(self, skey: tuple[Any, ...], min_seq: int, undo_seq: int) -> None:
+        # Because the target was strongly retained throughout [min_seq, undo_seq], no
+        # freed-and-reallocated object can share `id(target)` at any seq in (min_seq, undo_seq).
+        existing = self._undo_intervals.get(skey)
+        if existing is None:
+            self._undo_intervals[skey] = [(min_seq, undo_seq)]
+        else:
+            kept = [(a, b) for (a, b) in existing if not (min_seq <= a and b <= undo_seq)]
+            kept.append((min_seq, undo_seq))
+            self._undo_intervals[skey] = kept
+
     def _record_explicit_undo(self, ops: list[tuple[int, str, Any]]) -> None:
         # Fast path: if no other MonkeyPatch performed any mutation during this instance's
         # lifetime, no external op can fall inside (min_op_seq, undo_seq).
@@ -2774,15 +2785,7 @@ class _MonkeyPatchLeakTracker:
             if prev is None or op_seq < prev:
                 min_by_slot[skey] = op_seq
         for skey, min_seq in min_by_slot.items():
-            # Because `mp` held a strong ref to the target throughout [min_seq, undo_seq],
-            # no freed-and-reallocated object can share `id(target)` at any seq in (min_seq, undo_seq).
-            existing = self._undo_intervals.get(skey)
-            if existing is None:
-                self._undo_intervals[skey] = [(min_seq, undo_seq)]
-            else:
-                kept = [(a, b) for (a, b) in existing if not (min_seq <= a and b <= undo_seq)]
-                kept.append((min_seq, undo_seq))
-                self._undo_intervals[skey] = kept
+            self._record_undo_interval(skey, min_seq, undo_seq)
 
     def _is_superseded_by_undo(self, op_seq: int, kind: str, payload: Any) -> bool:
         if not self._undo_intervals:
@@ -2921,16 +2924,23 @@ class _MonkeyPatchLeakTracker:
         import gc
 
         notset = self._notset
-        for _ in range(4):
+        for _ in range(16):
             if self._unundone_count > 0:
                 gc.collect()
             if not self.orphaned_ops:
                 break
             pending = sorted(self.orphaned_ops, key=lambda entry: entry[0], reverse=True)
             self.orphaned_ops.clear()
+            pass_restored_min: dict[tuple[Any, ...], int] = {}
             for op_seq, kind, payload in pending:
                 if self._is_superseded_by_undo(op_seq, kind, payload):
                     continue
+                skey = self._slot_key(kind, payload)
+                if skey is not None:
+                    pass_prev = pass_restored_min.get(skey)
+                    if pass_prev is not None and op_seq > pass_prev:
+                        continue
+                restored = False
                 if kind == "sa":
                     obj, name, value = payload
                     with contextlib.suppress(Exception):
@@ -2938,6 +2948,7 @@ class _MonkeyPatchLeakTracker:
                             setattr(obj, name, value)
                         else:
                             delattr(obj, name)
+                        restored = True
                 elif kind == "si":
                     dictionary, key, value = payload
                     with contextlib.suppress(Exception):
@@ -2945,13 +2956,29 @@ class _MonkeyPatchLeakTracker:
                             del dictionary[key]
                         else:
                             dictionary[key] = value
+                        restored = True
                 elif kind == "sp":
                     with contextlib.suppress(Exception):
                         sys.path[:] = payload
+                        restored = True
                 elif kind == "cd":
                     with contextlib.suppress(OSError):
                         if os.path.isdir(payload):
                             os.chdir(payload)
+                            restored = True
+                if restored and skey is not None:
+                    pass_prev = pass_restored_min.get(skey)
+                    if pass_prev is None or op_seq < pass_prev:
+                        pass_restored_min[skey] = op_seq
+            # Snapshot `pass_unwind_seq` and record intervals BEFORE dropping `pending` and
+            # calling `gc.collect()` so every restored target remained strongly held across
+            # `[min_seq, pass_unwind_seq]`, handling disjoint multi-pass intervals without
+            # `id()` reuse aliasing even if a custom `__del__` mutates a new object.
+            if pass_restored_min:
+                self._next_seq += 1
+                pass_unwind_seq = self._next_seq
+                for skey, min_seq in pass_restored_min.items():
+                    self._record_undo_interval(skey, min_seq, pass_unwind_seq)
             # Release local refs to restored payloads (including self-referential targets
             # temporarily resurrected by `_MonkeyPatchLeakGuard.__del__`) and reclaim now-finalized
             # cycles immediately.
@@ -3128,6 +3155,7 @@ def _prune_evicted_fixturemanager_refs(
                 for fd in fdefs
                 if not (
                     _nodeid_matches_evicted(_safe_getattr(fd, "baseid"))
+                    or _node_matches_evicted(_safe_getattr(fd, "node"))
                     or _safe_getattr(_safe_getattr(fd, "func"), "__module__") in evict_mods
                 )
             ]
@@ -3180,18 +3208,92 @@ def _evict_django_test_modules(
     conftest_plugins = set(getattr(pm, "_conftest_plugins", ()) or ()) if pm is not None else set()
     all_plugins = list(pm.get_plugins()) if pm is not None else []
 
-    # Protect any module owning a live fixture on the session setup stack or saved session defs.
+    # Protect any module owning a live fixture on the session setup stack, saved session defs,
+    # or active session-scoped FixtureDefs registered on `session._fixturemanager`.
+    is_nt = os.name == "nt"
+    protected_rel_paths: set[str] = set()
+
+    def _protect_collector_module(node: Any) -> None:
+        cur = node
+        for _ in range(16):
+            if cur is None:
+                break
+            if type(cur).__name__ == "Module":
+                cached_mod = getattr(cur, "__dict__", {}).get("_obj")
+                cname = getattr(cached_mod, "__name__", None) if cached_mod is not None else None
+                if isinstance(cname, str) and cname:
+                    protected_mods.add(cname)
+                return
+            cur = _safe_getattr(cur, "parent")
+
+    def _protect_fdef(fd: Any, node: Any = None) -> None:
+        func = _safe_getattr(fd, "func")
+        seen_funcs: set[int] = set()
+        for _ in range(16):
+            if func is None or id(func) in seen_funcs:
+                break
+            seen_funcs.add(id(func))
+            fmod = _safe_getattr(func, "__module__")
+            if isinstance(fmod, str) and fmod:
+                protected_mods.add(fmod)
+            func = _safe_getattr(func, "__wrapped__")
+        baseid = _safe_getattr(fd, "baseid")
+        if isinstance(baseid, str) and baseid:
+            base_rel = baseid.replace("\\", "/").split("::", 1)[0]
+            if base_rel:
+                protected_rel_paths.add(base_rel.lower() if is_nt else base_rel)
+        fnode = node if node is not None else _safe_getattr(fd, "node")
+        if fnode is not None:
+            _protect_collector_module(fnode)
+
+    def _fdef_is_active(fd: Any) -> bool:
+        return _safe_getattr(fd, "cached_result") is not None or bool(
+            _safe_getattr(fd, "_finalizers")
+        )
+
     stack = getattr(getattr(session, "_setupstate", None), "stack", None)
     if isinstance(stack, dict):
-        for node in stack:
-            nmod = getattr(node, "module", None)
+        for node, stack_val in list(stack.items()):
+            nmod = _safe_getattr(node, "module")
             if nmod is not None and isinstance(getattr(nmod, "__name__", None), str):
                 protected_mods.add(nmod.__name__)
+            fins = stack_val[0] if isinstance(stack_val, tuple) and stack_val else ()
+            for fin in fins or ():
+                cur_fn: Any = fin
+                for _ in range(8):
+                    nxt_fn = _safe_getattr(cur_fn, "func")
+                    if nxt_fn is None or nxt_fn is cur_fn:
+                        break
+                    cur_fn = nxt_fn
+                owner = _safe_getattr(cur_fn, "__self__")
+                if (
+                    owner is not None
+                    and _safe_getattr(owner, "scope") is not None
+                    and _safe_getattr(owner, "func") is not None
+                ):
+                    _protect_fdef(owner)
+
     for fdefs in saved_session_fdefs.values():
         for fd in fdefs:
-            fmod = getattr(getattr(fd, "func", None), "__module__", None)
-            if isinstance(fmod, str):
-                protected_mods.add(fmod)
+            _protect_fdef(fd)
+
+    fm = getattr(session, "_fixturemanager", None)
+    if fm is not None:
+        arg2node2defs = getattr(fm, "_arg2node2fixturedefs", None)
+        if isinstance(arg2node2defs, dict):
+            for node_map in list(arg2node2defs.values()):
+                if not isinstance(node_map, dict):
+                    continue
+                for node, fdefs in list(node_map.items()):
+                    for fd in fdefs or ():
+                        if _safe_getattr(fd, "scope") == "session" and _fdef_is_active(fd):
+                            _protect_fdef(fd, node)
+        arg2defs = getattr(fm, "_arg2fixturedefs", None)
+        if isinstance(arg2defs, dict):
+            for fdefs in list(arg2defs.values()):
+                for fd in fdefs or ():
+                    if _safe_getattr(fd, "scope") == "session" and _fdef_is_active(fd):
+                        _protect_fdef(fd)
 
     cand_mods: dict[str, Any] = {}
     cand_rels: dict[str, str] = {}
@@ -3218,6 +3320,8 @@ def _evict_django_test_modules(
                 real_root_lower = rr.lower()
             rel = _normalize_repo_rel(os.path.realpath(mfile), real_root_str, real_root_lower)
         if rel is None:
+            continue
+        if (rel.lower() if is_nt else rel) in protected_rel_paths:
             continue
         cand_mods[mn] = mobj
         cand_rels[mn] = rel
@@ -4775,6 +4879,57 @@ def _is_session_lifetime_fdef(node: Any, fdef: Any) -> bool:
         return type(node).__name__ != "Package"
 
 
+def _same_fixture_func(old_func: Any, new_func: Any) -> bool:
+    if old_func is new_func:
+        return True
+    old_fn = getattr(old_func, "__func__", None)
+    new_fn = getattr(new_func, "__func__", None)
+    if old_fn is not None and old_fn is new_fn:
+        old_self = getattr(old_func, "__self__", None)
+        new_self = getattr(new_func, "__self__", None)
+        return old_self is new_self or (
+            old_self is not None and new_self is not None and type(old_self) is type(new_self)
+        )
+    return False
+
+
+def _fdef_owner_nodeid(fd: Any) -> str | None:
+    bid = _safe_getattr(fd, "baseid")
+    if isinstance(bid, str):
+        return bid
+    nid = _safe_getattr(_safe_getattr(fd, "node"), "nodeid")
+    return nid if isinstance(nid, str) else None
+
+
+def _merge_saved_session_fdefs(
+    saved_session_fdefs: dict[tuple[str, str], list[Any]],
+    dir_key: str,
+    argname: str,
+    node_nid: str | None,
+    new_defs: list[Any],
+    *,
+    replace_inactive_same_node: bool,
+) -> None:
+    key = (dir_key, argname)
+    bucket = saved_session_fdefs.get(key, [])
+    if replace_inactive_same_node and node_nid is not None:
+        kept = [
+            existing
+            for existing in bucket
+            if _fdef_owner_nodeid(existing) != node_nid
+            or _safe_getattr(existing, "cached_result") is not None
+            or bool(_safe_getattr(existing, "_finalizers"))
+        ]
+    else:
+        kept = list(bucket)
+    seen_ids = {id(existing) for existing in kept}
+    for fd in new_defs:
+        if id(fd) not in seen_ids:
+            kept.append(fd)
+            seen_ids.add(id(fd))
+    saved_session_fdefs[key] = kept
+
+
 def _install_session_fixture_preserver(
     session: Any,
     saved_session_fdefs: dict[tuple[str, str], list[Any]],
@@ -4787,7 +4942,103 @@ def _install_session_fixture_preserver(
     parameters finalizes the previous parameter instance before setting up the next.
     """
     fm = getattr(session, "_fixturemanager", None)
-    if fm is None or not hasattr(fm, "_arg2node2fixturedefs"):
+    if fm is None:
+        return
+    if not hasattr(fm, "_arg2node2fixturedefs"):
+        arg2defs = getattr(fm, "_arg2fixturedefs", None)
+        if not isinstance(arg2defs, dict):
+            return
+        if hasattr(fm, "_holderobjseen"):
+            # pytest 8.x / 9.0.x skips re-parsing cached modules via `_holderobjseen`, but a fresh
+            # `Class` instance per warm run misses `_holderobjseen` and appends a duplicate
+            # `scope="session"` bound-method `FixtureDef`. Drop duplicates shadowing an active one.
+            orig_pf_legacy = fm.parsefactories
+
+            def _reusing_parsefactories_legacy(*args: Any, **kwargs: Any) -> Any:
+                prev_lens = {
+                    k: len(v) for k, v in arg2defs.items() if isinstance(v, list)
+                }
+                res = orig_pf_legacy(*args, **kwargs)
+                for k, faclist in arg2defs.items():
+                    if not isinstance(faclist, list):
+                        continue
+                    prev_len = prev_lens.get(k, 0)
+                    if len(faclist) <= prev_len or prev_len == 0:
+                        continue
+                    prior = faclist[:prev_len]
+                    kept_new = []
+                    for new_fd in faclist[prev_len:]:
+                        dup = False
+                        if getattr(new_fd, "scope", None) == "session":
+                            new_bid = _safe_getattr(new_fd, "baseid")
+                            new_fn = _safe_getattr(new_fd, "func")
+                            new_params = _safe_getattr(new_fd, "params")
+                            for old_fd in prior:
+                                if (
+                                    getattr(old_fd, "scope", None) == "session"
+                                    and _safe_getattr(old_fd, "baseid") == new_bid
+                                    and _same_fixture_func(_safe_getattr(old_fd, "func"), new_fn)
+                                    and _fixture_params_equal(
+                                        _safe_getattr(old_fd, "params"), new_params
+                                    )
+                                    and (
+                                        getattr(old_fd, "cached_result", None) is not None
+                                        or bool(getattr(old_fd, "_finalizers", None))
+                                    )
+                                ):
+                                    dup = True
+                                    break
+                        if not dup:
+                            kept_new.append(new_fd)
+                    if len(kept_new) != len(faclist) - prev_len:
+                        faclist[prev_len:] = kept_new
+                return res
+
+            fm.parsefactories = _reusing_parsefactories_legacy
+            return
+        # pytest 9.1.x removed `_holderobjseen` before switching to `_arg2node2fixturedefs`,
+        # registering duplicate `FixtureDef`s on fresh collector nodes across warm runs.
+        orig_register = getattr(fm, "_register_fixture", None)
+        if not callable(orig_register):
+            return
+
+        def _reusing_register_fixture(*args: Any, **kwargs: Any) -> Any:
+            name = kwargs.get("name")
+            func = kwargs.get("func")
+            scope = kwargs.get("scope", "function")
+            params = kwargs.get("params")
+            node = kwargs.get("node")
+            if scope == "session" and isinstance(name, str) and node is not None and node is not session:
+                new_dir = _normalize_collector_dir_key(node)
+                new_nid = _safe_getattr(node, "nodeid")
+                faclist = arg2defs.get(name)
+                if new_dir is not None and isinstance(faclist, list):
+                    for old_fdef in faclist:
+                        old_node = _safe_getattr(old_fdef, "node")
+                        if (
+                            getattr(old_fdef, "scope", None) == "session"
+                            and _same_fixture_func(getattr(old_fdef, "func", None), func)
+                            and _fixture_params_equal(getattr(old_fdef, "params", None), params)
+                            and (
+                                getattr(old_fdef, "cached_result", None) is not None
+                                or bool(getattr(old_fdef, "_finalizers", None))
+                            )
+                            and _normalize_collector_dir_key(old_node) == new_dir
+                            and _safe_getattr(old_node, "nodeid") == new_nid
+                        ):
+                            old_fdef.node = node
+                            if isinstance(new_nid, str):
+                                old_fdef.baseid = new_nid
+                            if kwargs.get("autouse"):
+                                node_auto = getattr(fm, "_node_autousenames", None)
+                                if isinstance(node_auto, dict):
+                                    auto_list = node_auto.setdefault(node, [])
+                                    if name not in auto_list:
+                                        auto_list.append(name)
+                            return None
+            return orig_register(*args, **kwargs)
+
+        fm._register_fixture = _reusing_register_fixture
         return
 
     orig_parsefactories = fm.parsefactories
@@ -4814,6 +5065,7 @@ def _install_session_fixture_preserver(
             if not saved_list:
                 continue
             current_list = node_map[node]
+            new_nodeid = _safe_getattr(node, "nodeid")
             updated = False
             for idx, new_fdef in enumerate(current_list):
                 if not _is_session_lifetime_fdef(node, new_fdef):
@@ -4822,15 +5074,18 @@ def _install_session_fixture_preserver(
                 new_func = getattr(new_fdef, "func", None)
                 new_params = getattr(new_fdef, "params", None)
                 for old_fdef in saved_list:
+                    old_nodeid = _fdef_owner_nodeid(old_fdef)
                     if (
                         getattr(old_fdef, "scope", None) == new_scope
-                        and getattr(old_fdef, "func", None) is new_func
+                        and _same_fixture_func(getattr(old_fdef, "func", None), new_func)
+                        and old_nodeid == new_nodeid
                         and _fixture_params_equal(
                             getattr(old_fdef, "params", None), new_params
                         )
                     ):
                         old_fdef.node = node
-                        old_fdef.baseid = getattr(node, "nodeid", old_fdef.baseid)
+                        if isinstance(new_nodeid, str):
+                            old_fdef.baseid = new_nodeid
                         current_list[idx] = old_fdef
                         updated = True
                         break
@@ -4870,6 +5125,8 @@ def _prepare_fixturemanager_for_unit(
                 fdefs = node_map.pop(node, None)
                 if not fdefs:
                     continue
+                node_nid = _safe_getattr(node, "nodeid")
+                node_nid_str = node_nid if isinstance(node_nid, str) else None
                 if type(node).__name__ in ("Dir", "Package", "Directory"):
                     session_defs = [
                         fd for fd in fdefs if _is_session_lifetime_fdef(node, fd)
@@ -4877,7 +5134,35 @@ def _prepare_fixturemanager_for_unit(
                     if session_defs:
                         dir_key = _normalize_collector_dir_key(node)
                         if dir_key is not None:
-                            saved_session_fdefs[(dir_key, argname)] = session_defs
+                            _merge_saved_session_fdefs(
+                                saved_session_fdefs,
+                                dir_key,
+                                argname,
+                                node_nid_str,
+                                session_defs,
+                                replace_inactive_same_node=True,
+                            )
+                else:
+                    active_session_defs = [
+                        fd
+                        for fd in fdefs
+                        if getattr(fd, "scope", None) == "session"
+                        and (
+                            getattr(fd, "cached_result", None) is not None
+                            or bool(getattr(fd, "_finalizers", None))
+                        )
+                    ]
+                    if active_session_defs:
+                        dir_key = _normalize_collector_dir_key(node)
+                        if dir_key is not None:
+                            _merge_saved_session_fdefs(
+                                saved_session_fdefs,
+                                dir_key,
+                                argname,
+                                node_nid_str,
+                                active_session_defs,
+                                replace_inactive_same_node=False,
+                            )
 
     pending = getattr(fm, "_pending_conftests", None)
     pm = py_config.pluginmanager
