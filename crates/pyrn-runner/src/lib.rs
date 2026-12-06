@@ -544,6 +544,7 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
+    let raw_auth_base_cfg = preloaded_auth_pyrn_cfg.clone();
     let mut pyrn_cfg = preloaded_auth_pyrn_cfg.unwrap_or_else(|| cand_pyrn_cfg.clone());
     let norm_ignores = normalize_ignore_entries(&project_root, &run_cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &run_cfg.ignore_globs);
@@ -1235,56 +1236,6 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.markers = orig_client_markers.clone();
             exec_cfg.config_file = orig_client_config_file.clone();
             exec_cfg.extra_pytest_args = orig_client_extra_args.clone();
-        } else if ephemeral_base_dir.is_some() {
-            let mut base_overrides = Vec::new();
-            if !pyrn_cfg.python_files.is_empty() {
-                base_overrides.push("-o".to_owned());
-                base_overrides.push(format!("python_files={}", pyrn_cfg.python_files.join(" ")));
-            }
-            if !pyrn_cfg.python_classes.is_empty() {
-                base_overrides.push("-o".to_owned());
-                base_overrides.push(format!(
-                    "python_classes={}",
-                    pyrn_cfg.python_classes.join(" ")
-                ));
-            }
-            if !pyrn_cfg.python_functions.is_empty() {
-                base_overrides.push("-o".to_owned());
-                base_overrides.push(format!(
-                    "python_functions={}",
-                    pyrn_cfg.python_functions.join(" ")
-                ));
-            }
-            if !effective_discovery.extra_pythonpath.is_empty() {
-                let abs_pp: Vec<String> = effective_discovery
-                    .extra_pythonpath
-                    .iter()
-                    .map(|p| {
-                        let candidate = Path::new(p);
-                        let full = if candidate.is_absolute() {
-                            candidate.to_path_buf()
-                        } else {
-                            project_root.join(candidate)
-                        };
-                        let s = full.to_string_lossy().replace('\\', "/");
-                        if s.chars().any(char::is_whitespace) {
-                            format!("\"{s}\"")
-                        } else {
-                            s
-                        }
-                    })
-                    .collect();
-                base_overrides.push("-o".to_owned());
-                base_overrides.push(format!("pythonpath={}", abs_pp.join(" ")));
-            }
-            rebase_pythonpath_overrides_to_project_root(
-                &mut exec_cfg.extra_pytest_args,
-                &project_root,
-            );
-            if !base_overrides.is_empty() {
-                base_overrides.extend(exec_cfg.extra_pytest_args);
-                exec_cfg.extra_pytest_args = base_overrides;
-            }
         }
         // On cold runs, pass the exact resolved absolute interpreter path and environment
         // overrides that were fingerprinted so worker execution always matches the CAS key.
@@ -1377,7 +1328,7 @@ pub async fn execute_unified_run_with_env(
             let (r, streamed) = supervisor::execute_cold_run_with_exclusions_defer_finish(
                 &exec_cfg,
                 exclude_arg,
-                has_auth_base_cfg.then_some(&pyrn_cfg),
+                raw_auth_base_cfg.as_ref(),
                 auth_base_dir_arg,
             )
             .await?;
@@ -1387,7 +1338,7 @@ pub async fn execute_unified_run_with_env(
             supervisor::execute_cold_run_with_exclusions_and_auth_config(
                 &exec_cfg,
                 exclude_arg,
-                has_auth_base_cfg.then_some(&pyrn_cfg),
+                raw_auth_base_cfg.as_ref(),
                 auth_base_dir_arg,
             )
             .await?
@@ -1429,7 +1380,7 @@ pub async fn execute_unified_run_with_env(
                 supervisor::execute_cold_run_with_exclusions_and_auth_config(
                     &fallback_cfg,
                     None,
-                    has_auth_base_cfg.then_some(&pyrn_cfg),
+                    raw_auth_base_cfg.as_ref(),
                     auth_base_dir_arg,
                 )
                 .await?
@@ -2505,6 +2456,7 @@ fn hash_explicit_pytest_configs_with_auth_base(
         let Some(entries) = split_simple_ini_pythonpath(&raw_val) else {
             return (false, None);
         };
+        resolved_pythonpaths.clear();
         for entry in entries {
             let p = PathBuf::from(&entry);
             resolved_pythonpaths.push(if p.is_absolute() {

@@ -1874,7 +1874,10 @@ fn resolve_effective_discovery_config_with_env(
     }
 
     let apply_addopts_ini_overrides =
-        |tokens: &[String], extra_opts: &mut ExtraPytestDiscoveryOpts| {
+        |tokens: &[String],
+         source_roots: &mut Vec<String>,
+         extra_pythonpath: &mut Vec<String>,
+         extra_opts: &mut ExtraPytestDiscoveryOpts| {
             if tokens.is_empty() {
                 return;
             }
@@ -1889,6 +1892,15 @@ fn resolve_effective_discovery_config_with_env(
             );
             for (key, val) in addopts_overrides {
                 match key.as_str() {
+                    "pythonpath" => {
+                        let next_pp = split_ini_values(&val);
+                        replace_pytest_pythonpath_in_source_roots(
+                            source_roots,
+                            extra_pythonpath,
+                            &next_pp,
+                        );
+                        *extra_pythonpath = next_pp;
+                    }
                     "usefixtures" => {
                         extra_opts.usefixtures = split_ini_values(&val);
                     }
@@ -1910,7 +1922,12 @@ fn resolve_effective_discovery_config_with_env(
         };
 
     // Apply `-o` overrides embedded inside config `addopts` BEFORE explicit `PYTEST_ADDOPTS`/CLI `-o`.
-    apply_addopts_ini_overrides(&config_addopts_tokens, &mut extra_opts);
+    apply_addopts_ini_overrides(
+        &config_addopts_tokens,
+        &mut cfg.source_roots,
+        &mut extra_pythonpath,
+        &mut extra_opts,
+    );
 
     let mut addopts_doctest = config_addopts_tokens
         .iter()
@@ -1945,7 +1962,13 @@ fn resolve_effective_discovery_config_with_env(
                 cfg.norecursedirs = split_ini_values(&val);
             }
             "pythonpath" => {
-                extend_unique_strings(&mut extra_pythonpath, split_ini_values(&val));
+                let next_pp = split_ini_values(&val);
+                replace_pytest_pythonpath_in_source_roots(
+                    &mut cfg.source_roots,
+                    &extra_pythonpath,
+                    &next_pp,
+                );
+                extra_pythonpath = next_pp;
             }
             "usefixtures" => {
                 extra_opts.usefixtures = split_ini_values(&val);
@@ -1967,7 +1990,12 @@ fn resolve_effective_discovery_config_with_env(
                 addopts_doctest = config_addopts_tokens
                     .iter()
                     .any(|t| t == "--doctest-modules");
-                apply_addopts_ini_overrides(&config_addopts_tokens, &mut extra_opts);
+                apply_addopts_ini_overrides(
+                    &config_addopts_tokens,
+                    &mut cfg.source_roots,
+                    &mut extra_pythonpath,
+                    &mut extra_opts,
+                );
             }
             _ => {}
         }
@@ -2035,6 +2063,40 @@ pub(crate) fn resolve_effective_discovery_for_root(
         env_addopts,
         None,
     )
+}
+
+fn replace_pytest_pythonpath_in_source_roots(
+    source_roots: &mut Vec<String>,
+    prev_pytest_pythonpath: &[String],
+    new_pytest_pythonpath: &[String],
+) {
+    source_roots.retain(|sr| {
+        let norm_sr = pyrn_core::normalize_rel_path(sr);
+        let norm_sr = norm_sr.trim_end_matches('/');
+        !prev_pytest_pythonpath.iter().any(|old| {
+            let norm_old = pyrn_core::normalize_rel_path(old);
+            norm_old.trim_end_matches('/') == norm_sr
+        })
+    });
+    let mut updated = Vec::with_capacity(new_pytest_pythonpath.len() + source_roots.len());
+    for raw in new_pytest_pythonpath {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            continue;
+        }
+        let norm = pyrn_core::normalize_rel_path(raw)
+            .trim_end_matches('/')
+            .to_owned();
+        if !norm.is_empty() && norm != "." && !updated.contains(&norm) {
+            updated.push(norm);
+        }
+    }
+    for sr in source_roots.drain(..) {
+        if !updated.contains(&sr) {
+            updated.push(sr);
+        }
+    }
+    *source_roots = updated;
 }
 
 pub(crate) fn resolve_effective_discovery_targets(
@@ -9530,10 +9592,46 @@ pub(crate) fn collect_matching_test_paths(
             {
                 continue;
             }
+            let is_configured_testpath = effective.explicit_testpaths
+                && !dir_rel.is_empty()
+                && cfg.testpaths.iter().any(|tp| {
+                    let norm_tp = pyrn_core::normalize_rel_path(tp);
+                    let norm_tp = norm_tp.trim_end_matches('/');
+                    !norm_tp.is_empty()
+                        && norm_tp != "."
+                        && (dir_rel == norm_tp || dir_rel.starts_with(&format!("{norm_tp}/")))
+                });
+            let full_depth = dir_rel
+                .split('/')
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .count();
             for entry in WalkDir::new(&full)
                 .into_iter()
                 .filter_entry(|e| {
-                    if should_skip_walk_dir(root_canon, e) {
+                    if is_configured_testpath {
+                        if e.file_type().is_dir() {
+                            if e.depth() == 0 {
+                                if e.file_name().to_str() == Some(".git") {
+                                    return false;
+                                }
+                            } else if let Ok(sub_rel) = e.path().strip_prefix(&full) {
+                                let mut cur = full.clone();
+                                let mut depth = full_depth;
+                                for comp in sub_rel.components() {
+                                    if let std::path::Component::Normal(seg) = comp {
+                                        cur.push(seg);
+                                        depth += 1;
+                                        let seg_name = seg.to_str().unwrap_or("");
+                                        if pyrn_core::tree::should_skip_repo_dir(
+                                            &cur, seg_name, depth,
+                                        ) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if should_skip_walk_dir(root_canon, e) {
                         return false;
                     }
                     let name = e.file_name().to_str().unwrap_or("");

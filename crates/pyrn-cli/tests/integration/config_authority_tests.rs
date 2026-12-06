@@ -821,3 +821,234 @@ fn base_ref_authority_isolates_cas_across_different_base_configs_and_hits_same_b
         "expected test_src_override_import to pass: {pp_json}"
     );
 }
+
+#[test]
+fn run_tia_base_pytest_addopts_pythonpath_override_replaces_and_clears_base_pythonpath() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    git_ok(repo.path(), &["init"]);
+    git_ok(repo.path(), &["config", "user.email", "test@example.com"]);
+    git_ok(repo.path(), &["config", "user.name", "Test"]);
+
+    fs::create_dir_all(repo.path().join("old_pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("new_pkg")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\npythonpath = old_pkg\n",
+    )
+    .unwrap();
+    fs::write(repo.path().join("old_pkg/mod_x.py"), "WHO = 'old'\n").unwrap();
+    fs::write(repo.path().join("new_pkg/mod_x.py"), "WHO = 'new'\n").unwrap();
+    fs::write(
+        repo.path().join("tests/test_which_pkg.py"),
+        "from mod_x import WHO\n\ndef test_who():\n    assert WHO == 'new_v2'\n",
+    )
+    .unwrap();
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(
+        repo.path(),
+        &["commit", "-m", "base with old_pkg pythonpath"],
+    );
+    git_ok(repo.path(), &["branch", "base-pp"]);
+
+    // Candidate edits ONLY `WHO` in `new_pkg/mod_x.py`; under `PYTEST_ADDOPTS="-o pythonpath=new_pkg"`,
+    // TIA must resolve `mod_x` to `new_pkg/mod_x.py`, select `tests/test_which_pkg.py`, and
+    // workers must import `new_pkg/mod_x.py` (`WHO == 'new_v2'`) rather than `old_pkg/mod_x.py`.
+    fs::write(repo.path().join("new_pkg/mod_x.py"), "WHO = 'new_v2'\n").unwrap();
+
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache_dir.path().to_str().unwrap();
+
+    let replace_run = Command::new(pyrn_bin())
+        .env("PYTEST_ADDOPTS", "-o pythonpath=new_pkg")
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--base",
+            "base-pp",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        replace_run.status.code(),
+        Some(0),
+        "expected PYTEST_ADDOPTS='-o pythonpath=new_pkg' to replace base old_pkg and pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&replace_run.stdout),
+        String::from_utf8_lossy(&replace_run.stderr)
+    );
+    let replace_json: serde_json::Value = serde_json::from_slice(&replace_run.stdout).unwrap();
+    assert_eq!(
+        replace_json["receipt"]["tests_passed"].as_u64(),
+        Some(1),
+        "expected test_who to run and pass with WHO == 'new': {replace_json}"
+    );
+
+    // An empty `PYTEST_ADDOPTS="-o pythonpath="` must clear base `pythonpath = old_pkg` so
+    // `from mod_x import WHO` fails collection with `ModuleNotFoundError` instead of falling back
+    // to `old_pkg`.
+    fs::write(
+        repo.path().join("tests/test_which_pkg.py"),
+        "from mod_x import WHO\n\ndef test_who():\n    assert WHO in ('old', 'new')\n",
+    )
+    .unwrap();
+    let clear_run = Command::new(pyrn_bin())
+        .env("PYTEST_ADDOPTS", "-o pythonpath=")
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--base",
+            "base-pp",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(
+        clear_run.status.code(),
+        Some(0),
+        "expected PYTEST_ADDOPTS='-o pythonpath=' to clear base old_pkg and fail import: stdout={} stderr={}",
+        String::from_utf8_lossy(&clear_run.stdout),
+        String::from_utf8_lossy(&clear_run.stderr)
+    );
+}
+
+#[test]
+fn explicit_testpaths_build_tests_and_package_build_target_discover_and_run_on_disk() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+
+    // 1. On-disk `pytest.ini` configuring `testpaths = build/tests` WITHOUT `build/__init__.py`:
+    //    both `pyrn plan` (`InMemoryTree::load_from_fs`) and `pyrn run --cache` must discover
+    //    `build/tests/test_in_build.py` while still skipping `norecursedirs` (`venv`) strictly
+    //    below `build/tests`.
+    fs::create_dir_all(repo.path().join("build/tests/venv")).unwrap();
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\ntestpaths = build/tests\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("build/tests/test_in_build.py"),
+        "def test_build_suite():\n    assert 2 + 2 == 4\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("build/tests/venv/test_ignored_venv.py"),
+        "def test_should_not_run():\n    assert False\n",
+    )
+    .unwrap();
+
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache_dir.path().to_str().unwrap();
+
+    let plan_out = Command::new(pyrn_bin())
+        .args(["plan", "--repo", repo_s, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        plan_out.status.code(),
+        Some(0),
+        "plan failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&plan_out.stdout),
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan_json: serde_json::Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(
+        plan_json["selected_files"],
+        serde_json::json!(["build/tests/test_in_build.py"]),
+        "expected InMemoryTree::load_from_fs to index configured build/tests suite: {plan_json}"
+    );
+
+    let run_out = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--cache",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "expected testpaths = build/tests on disk to run and pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(
+        run_json["receipt"]["tests_passed"].as_u64(),
+        Some(1),
+        "expected build/tests/test_in_build.py to pass: {run_json}"
+    );
+
+    // 2. Explicit CLI directory target `pyrn run build` when `build/__init__.py` marks `build`
+    //    as an intentional Python package.
+    let pkg_repo = tempfile::tempdir().unwrap();
+    fs::create_dir_all(pkg_repo.path().join("build")).unwrap();
+    fs::write(pkg_repo.path().join("build/__init__.py"), "").unwrap();
+    fs::write(
+        pkg_repo.path().join("build/test_pkg_build.py"),
+        "def test_pkg_build_ok():\n    assert True\n",
+    )
+    .unwrap();
+    let pkg_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            pkg_repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--json",
+            "build",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pkg_run.status.code(),
+        Some(0),
+        "expected `pyrn run build` on Python package `build/` to pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&pkg_run.stdout),
+        String::from_utf8_lossy(&pkg_run.stderr)
+    );
+    let pkg_json: serde_json::Value = serde_json::from_slice(&pkg_run.stdout).unwrap();
+    assert_eq!(
+        pkg_json["receipt"]["tests_passed"].as_u64(),
+        Some(1),
+        "expected build/test_pkg_build.py to pass: {pkg_json}"
+    );
+}

@@ -1545,13 +1545,64 @@ async fn execute_cold_run_inner(
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: {
-            let mut worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
+            let mut worker_extra_args = Vec::new();
+            if spawn_config_is_trusted_base && let Some(base_dir) = auth_base_cfg_dir {
+                let quote_ini_items = |items: &[String]| -> String {
+                    items
+                        .iter()
+                        .map(|s| {
+                            if s.chars().any(char::is_whitespace) {
+                                format!("\"{s}\"")
+                            } else {
+                                s.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let base_only = crate::discovery::resolve_effective_discovery_for_root(
+                    base_dir,
+                    &pyrn_cfg,
+                    None,
+                    &[],
+                    None,
+                );
+                if !base_only.config.python_files.is_empty() {
+                    worker_extra_args.push("-o".to_owned());
+                    worker_extra_args.push(format!(
+                        "python_files={}",
+                        quote_ini_items(&base_only.config.python_files)
+                    ));
+                }
+                if !base_only.config.python_classes.is_empty() {
+                    worker_extra_args.push("-o".to_owned());
+                    worker_extra_args.push(format!(
+                        "python_classes={}",
+                        quote_ini_items(&base_only.config.python_classes)
+                    ));
+                }
+                if !base_only.config.python_functions.is_empty() {
+                    worker_extra_args.push("-o".to_owned());
+                    worker_extra_args.push(format!(
+                        "python_functions={}",
+                        quote_ini_items(&base_only.config.python_functions)
+                    ));
+                }
+                if !base_only.extra_pythonpath.is_empty() {
+                    worker_extra_args.push("-o".to_owned());
+                    worker_extra_args.push(format!(
+                        "pythonpath={}",
+                        quote_ini_items(&base_only.extra_pythonpath)
+                    ));
+                }
+            }
+            worker_extra_args.extend(crate::discovery::effective_worker_pytest_args_with_env(
                 auth_base_cfg_dir.unwrap_or(&cfg.project_root),
                 &pyrn_cfg,
                 cfg.config_file.as_deref(),
                 &cfg.extra_pytest_args,
                 env_addopts.as_deref(),
-            );
+            ));
             if spawn_config_is_trusted_base {
                 crate::rebase_pythonpath_overrides_to_project_root(
                     &mut worker_extra_args,

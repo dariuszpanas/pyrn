@@ -146,6 +146,7 @@ Key soundness invariants:
 | `extra_tia_exclude` | `Vec<String>` | Empty |
 | `extra_exempt_dynamic_imports` | `Vec<String>` | Empty |
 | `include_cache_keys` | `bool` | `true` (`false` skips full-suite `cache_keys` hashing when only selection/receipts are needed) |
+| `authoritative_config` | `Option<PyrnConfig>` | `None` (loads `PyrnConfig` from `base_tree`, or `candidate_tree` when `base_tree` is empty) |
 
 For incremental execution harnesses that build `DependencyGraph` directly and only need `pyrn.test-key.v2` digests for selected files, call `graph.compute_cache_keys_for_files(&selected_files, &env_values, tier)` instead of `graph.compute_all_cache_keys(&env_values, tier)`.
 
