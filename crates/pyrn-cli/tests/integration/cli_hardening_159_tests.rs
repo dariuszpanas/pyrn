@@ -1333,6 +1333,89 @@ fn resolve_python_exe_skips_sterile_pre_commit_virtualenv_without_pytest() {
     let parsed: Value = serde_json::from_str(&stdout).expect("parse run json");
     assert_eq!(parsed["receipt"]["verdict"], "pass");
     assert_eq!(parsed["receipt"]["tests_passed"], 2);
+
+    // Subtest 2: When an active pipx/tool virtualenv DOES have pytest reachable via an indirect
+    // `.pth` directory (whose path does NOT contain the substring "pytest") or inherited site
+    // packages, `resolve_python_exe` must KEEP that active tool virtualenv so dependencies
+    // installed only in that environment remain importable!
+    let pipx_venv = tmp.path().join("pipx").join("venvs").join("pyrn");
+    let pipx_ok = Command::new(&python)
+        .args(["-m", "venv", "--without-pip", pipx_venv.to_str().unwrap()])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !pipx_ok {
+        return;
+    }
+    fs::write(pipx_venv.join("pipx_metadata.json"), "{}\n").unwrap();
+    let pipx_py = if cfg!(windows) {
+        pipx_venv.join("Scripts").join("python.exe")
+    } else {
+        pipx_venv.join("bin").join("python")
+    };
+    let parent_sp_out = Command::new(&python)
+        .args([
+            "-c",
+            "import pathlib, pytest; print(pathlib.Path(pytest.__file__).resolve().parent.parent)",
+        ])
+        .output()
+        .expect("locate pytest site-packages");
+    assert!(parent_sp_out.status.success());
+    let parent_sp = PathBuf::from(String::from_utf8_lossy(&parent_sp_out.stdout).trim());
+
+    let pipx_sp_out = Command::new(&pipx_py)
+        .args(["-c", "import site; print(site.getsitepackages()[0])"])
+        .output()
+        .expect("locate pipx site-packages");
+    assert!(pipx_sp_out.status.success());
+    let pipx_sp = PathBuf::from(String::from_utf8_lossy(&pipx_sp_out.stdout).trim());
+
+    // Create a dynamic `import ...` `.pth` hook (no "pytest" substring in the `.pth` file or path!)
+    // plus a unique module `pipx_only_dep_159.py` present ONLY in `pipx_sp`.
+    let shared_link_file = tmp.path().join("shared_deps_pointer.txt");
+    fs::write(&shared_link_file, parent_sp.to_string_lossy().as_bytes()).unwrap();
+    fs::write(
+        pipx_sp.join("custom_shared.pth"),
+        format!(
+            "import pathlib, sys; sys.path.append(pathlib.Path(r'{}').read_text(encoding='utf-8').strip())\n",
+            shared_link_file.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pipx_sp.join("pipx_only_dep_159.py"),
+        "MARKER = 'FROM_ACTIVE_PIPX_VENV'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_pipx_only.py"),
+        "import pipx_only_dep_159\n\ndef test_pipx_only():\n    assert pipx_only_dep_159.MARKER == 'FROM_ACTIVE_PIPX_VENV'\n",
+    )
+    .unwrap();
+
+    let pipx_bin = pipx_py.parent().unwrap();
+    let pipx_path = std::env::join_paths([pipx_bin, real_py_parent.as_path()]).unwrap();
+    let pipx_run = Command::new(env!("CARGO_BIN_EXE_pyrn"))
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo.path_or_self_str(),
+            "-w",
+            "1",
+            "tests/test_pipx_only.py",
+            "--json",
+        ])
+        .env_remove("PYRN_PYTHON")
+        .env("VIRTUAL_ENV", &pipx_venv)
+        .env("PATH", &pipx_path)
+        .output()
+        .expect("run pyrn under active pipx venv with inherited pytest");
+    assert!(
+        pipx_run.status.success(),
+        "active pipx venv with inherited pytest must not be skipped:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&pipx_run.stdout),
+        String::from_utf8_lossy(&pipx_run.stderr)
+    );
 }
 
 trait PathStrExt {

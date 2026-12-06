@@ -713,8 +713,12 @@ fn path_is_inside_or_equal(candidate: &Path, ancestor: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn dir_contains_pytest_module(dir: &Path) -> bool {
+    dir.join("pytest").is_dir() || dir.join("_pytest").is_dir() || dir.join("pytest.py").is_file()
+}
+
 fn site_packages_dir_has_pytest(sp: &Path) -> bool {
-    if sp.join("pytest").is_dir() || sp.join("_pytest").is_dir() || sp.join("pytest.py").is_file() {
+    if dir_contains_pytest_module(sp) {
         return true;
     }
     let Ok(entries) = fs::read_dir(sp) else {
@@ -733,18 +737,34 @@ fn site_packages_dir_has_pytest(sp: &Path) -> bool {
         }
         if lower.ends_with(".pth")
             && let Ok(content) = fs::read_to_string(entry.path())
-            && content
-                .to_ascii_lowercase()
-                .lines()
-                .any(|l| l.contains("pytest"))
         {
-            return true;
+            for raw_line in content.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if trimmed.starts_with("import ") || trimmed.starts_with("import\t") {
+                    if trimmed.to_ascii_lowercase().contains("pytest") {
+                        return true;
+                    }
+                    continue;
+                }
+                let pth_path = Path::new(trimmed);
+                let resolved_pth = if pth_path.is_absolute() {
+                    pth_path.to_path_buf()
+                } else {
+                    sp.join(pth_path)
+                };
+                if dir_contains_pytest_module(&resolved_pth) {
+                    return true;
+                }
+            }
         }
     }
     false
 }
 
-fn venv_has_pytest(venv_root: &Path) -> bool {
+fn venv_has_pytest(venv_root: &Path, venv_python: Option<&Path>) -> bool {
     let win_sp = venv_root.join("Lib").join("site-packages");
     if win_sp.is_dir() && site_packages_dir_has_pytest(&win_sp) {
         return true;
@@ -768,6 +788,27 @@ fn venv_has_pytest(venv_root: &Path) -> bool {
                     }
                 }
             }
+        }
+    }
+    // Authoritative fallback for inherited `include-system-site-packages = true`, executable
+    // `import ...` `.pth` hooks, or custom site layouts before discarding an active tool venv.
+    if let Some(py_bin) = venv_python {
+        let probe_ok = std::process::Command::new(py_bin)
+            .args([
+                "-c",
+                "import importlib.util, os, sys; \
+                 cwd = os.path.abspath(os.getcwd()); \
+                 sys.path[:] = [p for p in sys.path if p and os.path.abspath(p) != cwd]; \
+                 sys.exit(0 if importlib.util.find_spec('pytest') is not None else 1)",
+            ])
+            .env("PYTHONSAFEPATH", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if probe_ok {
+            return true;
         }
     }
     false
@@ -906,11 +947,14 @@ fn resolve_python_exe(project_root: &Path, explicit: Option<&str>) -> String {
     }
     if let Some(venv) = std::env::var_os("VIRTUAL_ENV").filter(|v| !v.is_empty()) {
         let base = PathBuf::from(venv);
-        if venv_is_isolated_tool_or_hook(&base, project_root) && !venv_has_pytest(&base) {
+        let venv_py = find_venv_python_binary(&base);
+        if venv_is_isolated_tool_or_hook(&base, project_root)
+            && !venv_has_pytest(&base, venv_py.as_deref())
+        {
             if let Some(found) = find_python_on_path_skipping_venv(&base) {
                 return found.to_string_lossy().into_owned();
             }
-        } else if let Some(cand) = find_venv_python_binary(&base) {
+        } else if let Some(cand) = venv_py {
             return cand.to_string_lossy().into_owned();
         }
     }
