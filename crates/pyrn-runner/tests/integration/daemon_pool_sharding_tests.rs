@@ -1178,6 +1178,22 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
             "eager parameter default under from __future__ import annotations",
             "from __future__ import annotations\nimport pytest\ndef side_effect():\n    return 1\n@pytest.fixture\ndef sample(x: side_effect() = side_effect()):\n    return x\n",
         ),
+        (
+            "higher-order map callback invoking local function",
+            "import os\nimport pytest\ndef configure(x):\n    os.environ['LEAKED_MAP'] = '1'\n    return x\nRESULT = list(map(configure, [1]))\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "higher-order sorted(key=...) callback invoking local function",
+            "import os\nimport pytest\ndef configure(x):\n    os.environ['LEAKED_KEY'] = '1'\n    return x\nRESULT = sorted([2, 1], key=configure)\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "shadowed builtin len calling local side-effecting function",
+            "import os\nimport pytest\ndef len(x):\n    os.environ['LEAKED_SHADOW'] = '1'\n    return 0\nRESULT = len([1])\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "dynamic fixture scope or ids callback",
+            "import pytest\ndef dyn_id(v):\n    return str(v)\n@pytest.fixture(params=[1, 2], ids=dyn_id)\ndef sample(request):\n    return request.param\n",
+        ),
     ];
     for (label, src) in impure_conftest_cases {
         fs::write(&fstr_conftest, src).unwrap();
