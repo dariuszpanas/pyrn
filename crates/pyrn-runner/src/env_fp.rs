@@ -2249,12 +2249,8 @@ impl<'a> RepoIndexCache<'a> {
         }
         if self.loaded.is_none() {
             let tree = InMemoryTree::load_from_fs(self.project_canon).ok()?;
-            let set: BTreeSet<String> = tree
-                .paths()
-                .iter()
-                .filter(|p| p.ends_with(".py"))
-                .map(|p| normalize_rel_path(p))
-                .collect();
+            let set: BTreeSet<String> =
+                tree.paths().iter().map(|p| normalize_rel_path(p)).collect();
             self.loaded = Some(set);
         }
         self.loaded.as_ref()
@@ -2433,29 +2429,32 @@ fn hash_site_dir(
 }
 
 /// Returns `Some(normalize_text)` when a file inside `site-packages` should be content-hashed,
-/// or `None` when it is skipped (already hashed in Passes 1–2 or non-code asset).
-fn classify_site_file(rel_prefix: &str, name: &str, lower: &str) -> Option<bool> {
+/// or `None` when it is skipped (already hashed in Passes 1–2 or non-package metadata).
+fn classify_site_file(rel_prefix: &str, name: &str, lower: &str, file_size: u64) -> Option<bool> {
     let is_top_level = rel_prefix.is_empty();
     if is_top_level && (lower.ends_with(".pth") || lower.ends_with(".egg-link")) {
         return None;
     }
-    if lower == "direct_url.json"
-        && (rel_prefix.ends_with(".dist-info") || rel_prefix.ends_with(".egg-info"))
-    {
-        return None;
+    let in_dist_meta_dir = rel_prefix.ends_with(".dist-info")
+        || rel_prefix.contains(".dist-info/")
+        || rel_prefix.ends_with(".egg-info")
+        || rel_prefix.contains(".egg-info/");
+    if in_dist_meta_dir {
+        let is_dist_meta = (rel_prefix.ends_with(".dist-info")
+            || rel_prefix.ends_with(".egg-info"))
+            && matches!(
+                name,
+                "METADATA"
+                    | "PKG-INFO"
+                    | "entry_points.txt"
+                    | "top_level.txt"
+                    | "namespace_packages.txt"
+                    | "RECORD"
+            );
+        return is_dist_meta.then_some(name == "RECORD");
     }
-    let is_dist_meta = (rel_prefix.ends_with(".dist-info") || rel_prefix.ends_with(".egg-info"))
-        && matches!(
-            name,
-            "METADATA"
-                | "PKG-INFO"
-                | "entry_points.txt"
-                | "top_level.txt"
-                | "namespace_packages.txt"
-                | "RECORD"
-        );
     let is_top_egg_info_file = is_top_level && lower.ends_with(".egg-info");
-    let is_code_or_ext = lower.ends_with(".py")
+    let is_code_ext_or_data = lower.ends_with(".py")
         || lower.ends_with(".pyi")
         || lower.ends_with(".pyc")
         || lower.ends_with(".pyo")
@@ -2464,11 +2463,11 @@ fn classify_site_file(rel_prefix: &str, name: &str, lower: &str) -> Option<bool>
         || lower.ends_with(".whl")
         || lower.ends_with(".zip")
         || lower.ends_with(".pth")
-        || lower.ends_with(".egg-link");
+        || lower.ends_with(".egg-link")
+        || is_external_package_data_file(lower, file_size);
 
-    if is_dist_meta || is_top_egg_info_file || is_code_or_ext {
+    if is_top_egg_info_file || is_code_ext_or_data {
         let normalize_text = (is_top_level && (lower.ends_with(".py") || lower.ends_with(".pyi")))
-            || name == "RECORD"
             || lower.ends_with(".pth")
             || lower.ends_with(".egg-link");
         Some(normalize_text)
@@ -2511,7 +2510,7 @@ fn try_parallel_walk_site_dir(site_dir: &Path) -> ParallelWalkOutcome<SiteWalkOu
             }
             work_items.push((path, name, canon_root.join(entry.file_name())));
         } else if meta.is_file()
-            && let Some(normalize_text) = classify_site_file("", &name, &lower)
+            && let Some(normalize_text) = classify_site_file("", &name, &lower, meta.len())
         {
             if files.len() >= MAX_SITE_DIR_FILES {
                 return ParallelWalkOutcome::FailClosed;
@@ -2598,7 +2597,7 @@ fn try_parallel_walk_site_dir(site_dir: &Path) -> ParallelWalkOutcome<SiteWalkOu
                                 stack.push((path, rel, canon_dir.join(entry.file_name())));
                             } else if meta.is_file()
                                 && let Some(normalize_text) =
-                                    classify_site_file(&rel_prefix, &name, &lower)
+                                    classify_site_file(&rel_prefix, &name, &lower, meta.len())
                             {
                                 let prev = count_ref.fetch_add(1, Ordering::Relaxed);
                                 if prev >= MAX_SITE_DIR_FILES {
@@ -2699,7 +2698,8 @@ fn walk_site_dir_sequential(site_dir: &Path) -> Option<SiteWalkOutput> {
                 };
                 child_dirs.push((path, rel, next_canon));
             } else if meta.is_file()
-                && let Some(normalize_text) = classify_site_file(&rel_prefix, &name, &lower)
+                && let Some(normalize_text) =
+                    classify_site_file(&rel_prefix, &name, &lower, meta.len())
             {
                 if site_file_budget == 0 {
                     return None;
@@ -3340,6 +3340,7 @@ fn hash_uncovered_project_dir(
                 child_dirs.push((path, rel, next_canon));
             } else if meta.is_file() {
                 let lower = name.to_ascii_lowercase();
+                let is_pkg_data = is_external_package_data_file(&lower, meta.len());
                 let is_relevant = lower.ends_with(".py")
                     || lower.ends_with(".pyi")
                     || lower.ends_with(".pyc")
@@ -3349,14 +3350,15 @@ fn hash_uncovered_project_dir(
                     || is_native_shared_lib(&lower)
                     || lower == "entry_points.txt"
                     || lower == "metadata"
-                    || lower == "pkg-info";
+                    || lower == "pkg-info"
+                    || is_pkg_data;
                 if !is_relevant {
                     continue;
                 }
-                // Only skip tracked `.py` files when `root` itself is a known `DependencyGraph`
+                // Only skip tracked files when `root` itself is a known `DependencyGraph`
                 // source root; otherwise `DependencyGraph` does not map imports relative to `root`
                 // and skipping them would create a stale-cache soundness crack.
-                if root_is_known_source_root && lower.ends_with(".py") {
+                if root_is_known_source_root && (lower.ends_with(".py") || is_pkg_data) {
                     let canon_file = if is_symlink {
                         fs::canonicalize(&path).map(clean_canonical_path).ok()
                     } else {
@@ -5833,6 +5835,88 @@ mod tests {
         assert_ne!(
             fp1.fingerprint, fp2.fingerprint,
             "aged in-place same-size overwrite with restored mtime must invalidate env_fp"
+        );
+    }
+
+    #[test]
+    fn site_packages_and_uncovered_project_package_data_files_invalidate_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path().join("base-py312");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        write_file(&repo.join(".gitignore"), b"vendor_pkg/\n");
+        write_file(&repo.join("src/app.py"), b"APP = 1\n");
+        write_file(&repo.join("README.md"), b"# v1\n");
+        write_file(&repo.join("vendor_pkg/schema.json"), br#"{"version":1}"#);
+
+        let (exe, venv_site) =
+            create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
+        let site_pkg = venv_site.join("my_installed_pkg");
+        write_file(&site_pkg.join("__init__.py"), b"__version__ = '1.0'\n");
+        write_file(&site_pkg.join("schema.json"), br#"{"strict":false}"#);
+        write_file(&site_pkg.join("templates/base.html"), b"<h1>v1</h1>\n");
+        write_file(&site_pkg.join("certs/cacert.pem"), b"CERT-V1\n");
+        write_file(&site_pkg.join("locale/en.mo"), b"MO-V1");
+        write_file(&site_pkg.join("sql/init.sql"), b"SELECT 1;\n");
+
+        // Installer-specific `.dist-info/uv_cache.json` must NOT perturb portability.
+        let dist_info = venv_site.join("my_installed_pkg-1.0.dist-info");
+        write_file(
+            &dist_info.join("METADATA"),
+            b"Name: my-installed-pkg\nVersion: 1.0\n",
+        );
+        write_file(&dist_info.join("uv_cache.json"), br#"{"archive":"a"}"#);
+
+        // Editable `.pth` pointing at repo root + uncovered gitignored `vendor_pkg`.
+        write_file(
+            &venv_site.join("editable_and_vendor.pth"),
+            format!(
+                "{}\n{}\n",
+                repo.display(),
+                repo.join("vendor_pkg").display()
+            )
+            .as_bytes(),
+        );
+
+        let env = BTreeMap::new();
+        let fp0 = compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+
+        // 1. Installer cache metadata inside `.dist-info` AND tracked repo `README.md` keep `fp0` stable.
+        write_file(&dist_info.join("uv_cache.json"), br#"{"archive":"b"}"#);
+        write_file(&repo.join("README.md"), b"# v2 edited docs\n");
+        let fp_portable =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_eq!(
+            fp0.fingerprint, fp_portable.fingerprint,
+            "dist-info installer caches and indexed repo docs must not perturb runtime_env_fp"
+        );
+
+        // 2. Modifying package data files inside `site-packages` MUST invalidate `runtime_env_fp`!
+        let mut prev_fp = fp_portable.fingerprint;
+        for (rel_path, updated_bytes) in [
+            ("schema.json", br#"{"strict":true}"#.as_slice()),
+            ("templates/base.html", b"<h1>v2</h1>\n".as_slice()),
+            ("certs/cacert.pem", b"CERT-V2\n".as_slice()),
+            ("locale/en.mo", b"MO-V2".as_slice()),
+            ("sql/init.sql", b"SELECT 2;\n".as_slice()),
+        ] {
+            write_file(&site_pkg.join(rel_path), updated_bytes);
+            let next =
+                compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+            assert_ne!(
+                prev_fp, next.fingerprint,
+                "modifying site-packages/{rel_path} must invalidate runtime_env_fp"
+            );
+            prev_fp = next.fingerprint;
+        }
+
+        // 3. Modifying package data inside an uncovered in-project `.pth` dir (`vendor_pkg/schema.json`) MUST invalidate!
+        write_file(&repo.join("vendor_pkg/schema.json"), br#"{"version":2}"#);
+        let fp_vendor =
+            compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).unwrap();
+        assert_ne!(
+            prev_fp, fp_vendor.fingerprint,
+            "modifying uncovered in-project package data must invalidate runtime_env_fp"
         );
     }
 }

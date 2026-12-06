@@ -107,6 +107,20 @@ pub fn is_virtual_hub_node(path: &str) -> bool {
     path.starts_with(DJANGO_HUB_PREFIX)
 }
 
+pub(crate) fn is_windows_platform_tag(platform_tag: &str) -> bool {
+    platform_tag
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("windows")
+}
+
+pub(crate) fn is_sandbox_managed_env_key_for_platform(key: &str, is_windows: bool) -> bool {
+    if crate::parser::is_sandbox_managed_env_key(key) {
+        return true;
+    }
+    is_windows && crate::parser::is_sandbox_managed_env_key(&key.to_ascii_uppercase())
+}
+
 pub(crate) struct IndexedClosure {
     pub visited: Vec<Option<(bool, bool, SymbolFilter)>>,
     pub raw_source_flags: Vec<bool>,
@@ -513,6 +527,15 @@ impl DependencyGraph {
             }
             if config.project.tainted_fixtures == default_proj.tainted_fixtures {
                 config.project.tainted_fixtures = detected_proj.tainted_fixtures;
+            }
+            if config.project.env_allowlist_prefixes == default_proj.env_allowlist_prefixes {
+                config.project.env_allowlist_prefixes = detected_proj.env_allowlist_prefixes;
+            }
+            if config.project.exempt_dynamic_imports.is_empty() {
+                config.project.exempt_dynamic_imports = detected_proj.exempt_dynamic_imports;
+            }
+            if config.project.tia_exclude.is_empty() {
+                config.project.tia_exclude = detected_proj.tia_exclude;
             }
             if config.project.extra_full_triggers.is_empty() {
                 config.project.extra_full_triggers = detected_proj.extra_full_triggers;
@@ -1554,9 +1577,26 @@ impl DependencyGraph {
                             .or_default()
                             .insert(test_file.clone());
                     }
-                    if py_files.contains_key(&norm_py) {
+                    if let Some(target_parsed) = py_files.get(&norm_py) {
                         let filter = match syms_by_file.get(&norm_py) {
-                            Some(set) if !set.is_empty() => SymbolFilter::Named(set.clone()),
+                            Some(set) if !set.is_empty() && !target_parsed.parse_fallback => {
+                                // PEP 669 `PY_START` fires strictly on code-object entry (`def` /
+                                // `async def` and initial `<module>` / `class` body execution); it
+                                // never fires when reading a `SymbolKind::Constant`, reading class
+                                // attributes or synthesized `@dataclass` methods on an already
+                                // constructed `SymbolKind::Class`, or reading re-exported
+                                // `ImportedName` / `StdlibImport` bindings. Retain all non-`Function`
+                                // top-level symbols alongside observed `Function` symbols so uncalled
+                                // functions stay pruned while constant and class-attribute edits
+                                // invalidate TIA and CAS!
+                                let mut augmented = set.clone();
+                                for (sym_name, sym_def) in &target_parsed.symbols {
+                                    if sym_def.kind != SymbolKind::Function {
+                                        augmented.insert(sym_name.clone());
+                                    }
+                                }
+                                SymbolFilter::Named(augmented)
+                            }
                             _ => SymbolFilter::All,
                         };
                         add_edge(
@@ -1848,18 +1888,28 @@ impl DependencyGraph {
                     (keys, hit_test_ids)
                 })
                 .collect();
+            let is_windows = is_windows_platform_tag(&config.platform_tag);
             for (keys, hit_test_ids) in reached_per_source {
                 for tf_id in hit_test_ids {
                     let entry = file_transitive_env_keys
                         .entry(node_names[tf_id as usize].clone())
                         .or_default();
                     for k in keys {
-                        entry.insert(k.clone());
+                        if is_sandbox_managed_env_key_for_platform(k, is_windows) {
+                            continue;
+                        }
+                        let norm_k = if is_windows {
+                            k.to_ascii_uppercase()
+                        } else {
+                            k.clone()
+                        };
+                        entry.insert(norm_k);
                     }
                 }
             }
         }
 
+        let is_windows_env = is_windows_platform_tag(&config.platform_tag);
         for t in &tests {
             let mut taint_reasons: BTreeSet<String> = t.taint_reasons.iter().cloned().collect();
             let mut env_keys: BTreeSet<String> = file_transitive_env_keys
@@ -1874,7 +1924,15 @@ impl DependencyGraph {
                         taint_reasons.insert(r.clone());
                     }
                     for k in &d.env_vars_read {
-                        env_keys.insert(k.clone());
+                        if is_sandbox_managed_env_key_for_platform(k, is_windows_env) {
+                            continue;
+                        }
+                        let norm_k = if is_windows_env {
+                            k.to_ascii_uppercase()
+                        } else {
+                            k.clone()
+                        };
+                        env_keys.insert(norm_k);
                     }
                     for py_dep in &d.executed_py_files {
                         let norm_py = normalize_rel_path(py_dep);

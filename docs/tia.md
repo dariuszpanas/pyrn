@@ -40,7 +40,7 @@ Every edge in `forward_deps` carries one or more typed `EdgeKind` tags and a `Sy
 | `django_management_command` | `call_command("<cmd>")` -> `*/management/commands/<cmd>.py` | `All` |
 | `repo_asset_literal` | Literal repo-relative file path or `Path / "a" / "b"` chain | `All` |
 | `repo_asset_dir_prefix` | Watched non-code-root directory literal (also registers `dir_watchers` for newly added files) | `All` |
-| `dynamic_trace_py` | Runtime-executed `.py` file from PEP 669 `sys.monitoring` trace (`Named(top_syms)` when `--trace-symbols` captured qualnames, else `All`) | `Named(syms)` or `All` |
+| `dynamic_trace_py` | Runtime-executed `.py` file from PEP 669 `sys.monitoring` trace (`Named(top_syms + non_function_syms)` when `--trace-symbols` captured qualnames—retaining `Constant`, `Class`, and re-export bindings invisible to `PY_START`—else `All`) | `Named(syms)` or `All` |
 | `dynamic_trace_asset` | Runtime-opened asset (`open`) or listed directory (`os.listdir`/`os.scandir`) from PEP 578 audit hook | `All` |
 
 ## Symbol-level diffs and preamble fail-closed guards
@@ -149,14 +149,14 @@ Static AST analysis can be enriched with runtime execution traces (`--trace`, `-
    - Uses two-tool-id repo-scoped `PY_START` / local code-object events so only repository code objects re-arm between files or tests (eliminating global `sys.monitoring.restart_events()` overhead on stdlib and third-party libraries) while recording repo-relative `.py` files (keeping pure repo-root aliases where `raw_lex_rel == real_rel` untainted, while preserving lexical paths and emitting fail-closed `dynamic:symlink_code` taints for all repo-interior and out-of-repo symlinks including `__editable__.*` symlinks) and `rel_path::qualname` when `--trace-symbols` or `--trace-granularity symbol` is set.
    - Selects tool IDs from `(OPTIMIZER_ID=5, 4, 3, 2)`—explicitly avoiding `COVERAGE_ID=1` so `--trace` and `--cov-sysmon` never collide.
    - Re-arms repo code objects once per test file (`--trace-granularity file`, default) or once per test item (`--trace-granularity test` / `--trace-granularity symbol`).
-2. **PEP 578 `sys.addaudithook`**:
+2. **PEP 578 `sys.addaudithook`** (captured across test execution, boot/collection, and imported non-test modules cached in `sys.modules` in both `pyrn_worker.py` and `pytest_pyrn_trace.py`):
    - Observes `open` (read modes only, ignoring `.pyc`) -> `read_assets` (emitting `dynamic:symlink_read` for repo-interior and out-of-repo symlinks and `dynamic:external_file_read` for non-benign external paths including `<venv>/src/`).
    - Observes `os.listdir` and `os.scandir` -> `listed_dirs` (also subscribes `dir_watchers`, including `"."`, for newly created files).
    - Observes `subprocess.Popen` -> records `dynamic:subprocess.Popen` taint plus any repo-relative file arguments as `read_assets`.
    - Observes `socket.connect` -> records `dynamic:socket.connect` taint (exempting CPython stdlib `socketpair` / `_fallback_socketpair` / `_make_self_pipe` loopback setup used by Windows `asyncio`).
-3. **In-place `os.environ` read proxy**:
-   - Wraps `type(os.environ).__getitem__` in place without replacing the `os.environ` instance, preserving `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`.
-   - Captures `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`, and `k in os.environ` (recording missing `KeyError` lookups as `None`, including during boot/import/collection) while ignoring ephemeral worker sandbox variables (`TMP`, `TEMP`, `TMPDIR`, `PYTEST_CURRENT_TEST`, `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, `COVERAGE_*`, `COV_CORE_*`).
+3. **In-place `os.environ` / `os.environb` read proxy**:
+   - Wraps `type(os.environ).__getitem__`, `__iter__`, and `copy` in place without replacing `os.environ` or `os.environb`, preserving `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`.
+   - Captures `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`, `k in os.environ`, and POSIX `os.environb` / `os.getenvb` (recording missing `KeyError` lookups as `UNSET`, canonicalizing Windows keys and `env_allowlist_prefixes` case-insensitively, and emitting fail-closed `dynamic:environ_iter` / `dynamic:environ_bytes` taints on bulk iteration/copy or non-UTF-8 byte keys) while ignoring ephemeral worker sandbox variables (`TMP`, `TEMP`, `TMPDIR`, `PYTEST_CURRENT_TEST`, `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, `COVERAGE_*`, `COV_CORE_*`).
 
 Standalone pytest plugin flags (`crates/pyrn-runner/python/pytest_pyrn_trace.py`):
 

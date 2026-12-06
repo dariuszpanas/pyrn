@@ -11,15 +11,107 @@
 //! - Hashes both test-observed `os.environ` keys (static + dynamic proxy) AND allowlisted environment
 //!   prefixes (e.g. `DJANGO_*`) from `PyrnConfig::env_allowlist_prefixes`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::graph::{CacheSafety, DependencyGraph, SymbolFilter, is_virtual_hub_node};
-use crate::parser::is_sandbox_managed_env_key;
+use crate::graph::{
+    CacheSafety, DependencyGraph, SymbolFilter, is_sandbox_managed_env_key_for_platform,
+    is_virtual_hub_node, is_windows_platform_tag,
+};
 use crate::receipt::ConfidenceTier;
 use crate::tree::{DOMAIN_COLLECTION_KEY, DOMAIN_TEST_KEY};
+
+/// Platform-aware environment lookup view that preserves exact case sensitivity on POSIX while
+/// folding environment variable keys and allowlist prefixes case-insensitively on Windows.
+struct PlatformEnvView<'a> {
+    is_windows: bool,
+    raw: &'a BTreeMap<String, String>,
+    win_upper: BTreeMap<String, &'a str>,
+    allowlisted_bytes: Vec<u8>,
+    hashed_allowlist_keys: BTreeSet<String>,
+}
+
+impl<'a> PlatformEnvView<'a> {
+    fn new(
+        env_values: &'a BTreeMap<String, String>,
+        allowlist_prefixes: &[String],
+        platform_tag: &str,
+    ) -> Self {
+        let is_windows = is_windows_platform_tag(platform_tag);
+        let mut win_upper: BTreeMap<String, &'a str> = BTreeMap::new();
+        let mut allowlisted_bytes = Vec::new();
+        let mut hashed_allowlist_keys = BTreeSet::new();
+
+        if is_windows {
+            for (k, v) in env_values {
+                win_upper.insert(k.to_ascii_uppercase(), v.as_str());
+            }
+            let upper_prefixes: Vec<String> = allowlist_prefixes
+                .iter()
+                .map(|p| p.to_ascii_uppercase())
+                .collect();
+            for (upper_k, &v) in &win_upper {
+                if !is_sandbox_managed_env_key_for_platform(upper_k, true)
+                    && upper_prefixes
+                        .iter()
+                        .any(|pref| upper_k.starts_with(pref.as_str()))
+                {
+                    hashed_allowlist_keys.insert(upper_k.clone());
+                    allowlisted_bytes.extend_from_slice(b"ALLOW:");
+                    allowlisted_bytes.extend_from_slice(upper_k.as_bytes());
+                    allowlisted_bytes.extend_from_slice(b"=");
+                    allowlisted_bytes.extend_from_slice(v.as_bytes());
+                    allowlisted_bytes.extend_from_slice(b"\n");
+                }
+            }
+        } else {
+            for (k, v) in env_values {
+                if !is_sandbox_managed_env_key_for_platform(k, false)
+                    && allowlist_prefixes.iter().any(|pref| k.starts_with(pref))
+                {
+                    hashed_allowlist_keys.insert(k.clone());
+                    allowlisted_bytes.extend_from_slice(b"ALLOW:");
+                    allowlisted_bytes.extend_from_slice(k.as_bytes());
+                    allowlisted_bytes.extend_from_slice(b"=");
+                    allowlisted_bytes.extend_from_slice(v.as_bytes());
+                    allowlisted_bytes.extend_from_slice(b"\n");
+                }
+            }
+        }
+
+        Self {
+            is_windows,
+            raw: env_values,
+            win_upper,
+            allowlisted_bytes,
+            hashed_allowlist_keys,
+        }
+    }
+
+    fn normalize_key<'k>(&self, key: &'k str) -> Cow<'k, str> {
+        if self.is_windows {
+            Cow::Owned(key.to_ascii_uppercase())
+        } else {
+            Cow::Borrowed(key)
+        }
+    }
+
+    fn is_ignored_or_allowlisted(&self, norm_key: &str) -> bool {
+        self.hashed_allowlist_keys.contains(norm_key)
+            || is_sandbox_managed_env_key_for_platform(norm_key, self.is_windows)
+    }
+
+    fn get_normalized(&self, norm_key: &str) -> Option<&'a str> {
+        if self.is_windows {
+            self.win_upper.get(norm_key).copied()
+        } else {
+            self.raw.get(norm_key).map(String::as_str)
+        }
+    }
+}
 
 /// Per-test computed content-addressed cache key + safety + closure diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,26 +181,11 @@ impl DependencyGraph {
             return Vec::new();
         }
 
-        // Pre-encode allowlisted env var entries (`DJANGO_*`, etc.) once across all test nodes.
-        let mut allowlisted_env_bytes = Vec::new();
-        let mut hashed_env_keys: BTreeSet<&str> = BTreeSet::new();
-        for (k, v) in env_values {
-            if !is_sandbox_managed_env_key(k)
-                && self
-                    .config
-                    .project
-                    .env_allowlist_prefixes
-                    .iter()
-                    .any(|pref| k.starts_with(pref))
-            {
-                hashed_env_keys.insert(k.as_str());
-                allowlisted_env_bytes.extend_from_slice(b"ALLOW:");
-                allowlisted_env_bytes.extend_from_slice(k.as_bytes());
-                allowlisted_env_bytes.extend_from_slice(b"=");
-                allowlisted_env_bytes.extend_from_slice(v.as_bytes());
-                allowlisted_env_bytes.extend_from_slice(b"\n");
-            }
-        }
+        let env_view = PlatformEnvView::new(
+            env_values,
+            &self.config.project.env_allowlist_prefixes,
+            &self.config.platform_tag,
+        );
 
         // Compute transitive closure digests per selected test file once in parallel over
         // dense integer node indices (zero per-walk String clones or BTreeMap allocations).
@@ -276,20 +353,25 @@ impl DependencyGraph {
             key_hasher.update(b"\0");
 
             // Hash allowlisted environment prefixes (e.g., `DJANGO_*`) deterministically
-            if !allowlisted_env_bytes.is_empty() {
-                key_hasher.update(&allowlisted_env_bytes);
+            if !env_view.allowlisted_bytes.is_empty() {
+                key_hasher.update(&env_view.allowlisted_bytes);
             }
 
             // Hash explicitly read environment variables (static AST + dynamic `os.environ` proxy)
             if let CacheSafety::EnvDependentCacheable { ref env_keys } = safety {
+                let mut seen_read_keys: BTreeSet<Cow<'_, str>> = BTreeSet::new();
                 for k in env_keys {
-                    if hashed_env_keys.contains(k.as_str()) || is_sandbox_managed_env_key(k) {
+                    let norm_k = env_view.normalize_key(k);
+                    if env_view.is_ignored_or_allowlisted(norm_k.as_ref()) {
                         continue;
                     }
+                    seen_read_keys.insert(norm_k);
+                }
+                for norm_k in seen_read_keys {
                     key_hasher.update(b"READ:");
-                    key_hasher.update(k.as_bytes());
+                    key_hasher.update(norm_k.as_bytes());
                     key_hasher.update(b"=");
-                    if let Some(v) = env_values.get(k) {
+                    if let Some(v) = env_view.get_normalized(norm_k.as_ref()) {
                         key_hasher.update(b"SET:");
                         key_hasher.update(v.as_bytes());
                     } else {
@@ -336,26 +418,16 @@ impl DependencyGraph {
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
     ) -> Vec<FileCollectionKeyRecord> {
-        let allowlisted_env: Vec<(&str, &str)> = env_values
-            .iter()
-            .filter(|(k, _)| {
-                !is_sandbox_managed_env_key(k)
-                    && self
-                        .config
-                        .project
-                        .env_allowlist_prefixes
-                        .iter()
-                        .any(|pref| k.starts_with(pref))
-            })
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
+        let env_view = PlatformEnvView::new(
+            env_values,
+            &self.config.project.env_allowlist_prefixes,
+            &self.config.platform_tag,
+        );
 
         let test_files: Vec<String> = self.tests_by_file.keys().cloned().collect();
         test_files
             .par_iter()
-            .map(|tf| {
-                self.compute_file_collection_key_internal(tf, env_values, &allowlisted_env, tier)
-            })
+            .map(|tf| self.compute_file_collection_key_internal(tf, &env_view, tier))
             .collect()
     }
 
@@ -368,27 +440,18 @@ impl DependencyGraph {
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
     ) -> FileCollectionKeyRecord {
-        let allowlisted_env: Vec<(&str, &str)> = env_values
-            .iter()
-            .filter(|(k, _)| {
-                !is_sandbox_managed_env_key(k)
-                    && self
-                        .config
-                        .project
-                        .env_allowlist_prefixes
-                        .iter()
-                        .any(|pref| k.starts_with(pref))
-            })
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        self.compute_file_collection_key_internal(file_path, env_values, &allowlisted_env, tier)
+        let env_view = PlatformEnvView::new(
+            env_values,
+            &self.config.project.env_allowlist_prefixes,
+            &self.config.platform_tag,
+        );
+        self.compute_file_collection_key_internal(file_path, &env_view, tier)
     }
 
     fn compute_file_collection_key_internal(
         &self,
         tf: &str,
-        env_values: &BTreeMap<String, String>,
-        allowlisted_env: &[(&str, &str)],
+        env_view: &PlatformEnvView<'_>,
         tier: ConfidenceTier,
     ) -> FileCollectionKeyRecord {
         let (pure_static, closure) = self.collection_import_closure(tf);
@@ -402,7 +465,7 @@ impl DependencyGraph {
         key_hasher.update(tf.as_bytes());
         key_hasher.update(b"\0");
 
-        let mut closure_env_keys: BTreeSet<&str> = BTreeSet::new();
+        let mut closure_env_keys: BTreeSet<Cow<'_, str>> = BTreeSet::new();
         for dep in &closure {
             key_hasher.update(dep.as_bytes());
             key_hasher.update(b"=");
@@ -415,29 +478,23 @@ impl DependencyGraph {
             key_hasher.update(b"\n");
             if let Some(parsed) = self.py_files.get(dep) {
                 for k in &parsed.env_vars_read {
-                    closure_env_keys.insert(k.as_str());
+                    closure_env_keys.insert(env_view.normalize_key(k));
                 }
             }
         }
         key_hasher.update(b"\0");
 
-        let mut hashed_env_keys: BTreeSet<&str> = BTreeSet::new();
-        for &(k, v) in allowlisted_env {
-            hashed_env_keys.insert(k);
-            key_hasher.update(b"ALLOW:");
-            key_hasher.update(k.as_bytes());
-            key_hasher.update(b"=");
-            key_hasher.update(v.as_bytes());
-            key_hasher.update(b"\n");
+        if !env_view.allowlisted_bytes.is_empty() {
+            key_hasher.update(&env_view.allowlisted_bytes);
         }
-        for k in closure_env_keys {
-            if hashed_env_keys.contains(k) || is_sandbox_managed_env_key(k) {
+        for norm_k in closure_env_keys {
+            if env_view.is_ignored_or_allowlisted(norm_k.as_ref()) {
                 continue;
             }
             key_hasher.update(b"READ:");
-            key_hasher.update(k.as_bytes());
+            key_hasher.update(norm_k.as_bytes());
             key_hasher.update(b"=");
-            if let Some(v) = env_values.get(k) {
+            if let Some(v) = env_view.get_normalized(norm_k.as_ref()) {
                 key_hasher.update(b"SET:");
                 key_hasher.update(v.as_bytes());
             } else {

@@ -586,6 +586,8 @@ _ACTIVE_TRACER: _WorkerTracer | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
 _ORIG_ENVIRON_GETITEM: Any = None
+_ORIG_ENVIRON_ITER: Any = None
+_ORIG_ENVIRON_COPY: Any = None
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -703,20 +705,8 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         col_cap.taint_reasons.add("dynamic:symlink_read")
                         tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
     elif event == "subprocess.Popen":
-        target = cap if cap is not None else col_cap
-        if target is not None and (
-            cap is not None
-            or _repo_caller_rel(
-                tracer.root_str,
-                tracer.root_lower,
-                tracer.real_root_str,
-                tracer.real_root_lower,
-                tracer.raw_root_str,
-                tracer.raw_root_lower,
-            )
-            is not None
-        ):
-            target.taint_reasons.add("dynamic:subprocess.Popen")
+        if cap is not None:
+            cap.taint_reasons.add("dynamic:subprocess.Popen")
             argv = args[1] if len(args) > 1 else ()
             if isinstance(argv, (list, tuple)):
                 for part in argv:
@@ -730,14 +720,9 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         tracer.raw_root_lower,
                     )
                     if rel is not None:
-                        target.read_assets.add(rel)
-    elif event == "socket.connect":
-        if _is_stdlib_socketpair_connect(args):
-            return
-        target = cap if cap is not None else col_cap
-        if target is not None and (
-            cap is not None
-            or _repo_caller_rel(
+                        cap.read_assets.add(rel)
+        elif col_cap is not None:
+            caller_rel = _repo_caller_rel(
                 tracer.root_str,
                 tracer.root_lower,
                 tracer.real_root_str,
@@ -745,76 +730,208 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
             )
-            is not None
+            if caller_rel is not None:
+                col_cap.taint_reasons.add("dynamic:subprocess.Popen")
+                tracer.record_import_taint(caller_rel, "dynamic:subprocess.Popen")
+                argv = args[1] if len(args) > 1 else ()
+                if isinstance(argv, (list, tuple)):
+                    for part in argv:
+                        rel, _ = _normalize_trace_repo_rel(
+                            part,
+                            tracer.root_str,
+                            tracer.root_lower,
+                            tracer.real_root_str,
+                            tracer.real_root_lower,
+                            tracer.raw_root_str,
+                            tracer.raw_root_lower,
+                        )
+                        if rel is not None:
+                            col_cap.read_assets.add(rel)
+                            tracer.record_import_asset(caller_rel, rel)
+    elif event == "socket.connect":
+        if _is_stdlib_socketpair_connect(args):
+            return
+        if cap is not None:
+            cap.taint_reasons.add("dynamic:socket.connect")
+        elif col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                col_cap.taint_reasons.add("dynamic:socket.connect")
+                tracer.record_import_taint(caller_rel, "dynamic:socket.connect")
+
+
+def _is_internal_environ_snapshot_frame() -> bool:
+    """Return True when an `os.environ` read/iteration originates inside worker bookkeeping
+    or `unittest.mock.patch.dict` save/restore (`_patch_dict` / `_unpatch_dict`).
+    """
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        return False
+    depth = 0
+    while frame is not None and depth < 8:
+        fname = frame.f_code.co_filename
+        if fname and not fname.startswith("<"):
+            norm_f = os.path.normcase(os.path.normpath(fname))
+            if norm_f == _WORKER_SELF_FILE:
+                return True
+        if (
+            frame.f_code.co_name in ("_patch_dict", "_unpatch_dict")
+            and isinstance(frame.f_globals, dict)
+            and frame.f_globals.get("__name__") == "unittest.mock"
         ):
-            target.taint_reasons.add("dynamic:socket.connect")
+            return True
+        frame = frame.f_back
+        depth += 1
+    return False
+
+
+def _decode_environ_trace_key(key: Any) -> tuple[str | None, bool]:
+    """Normalize a `str` or `bytes` `os.environ` / `os.environb` lookup key.
+
+    Returns `(normalized_key, non_utf8_taint)`.
+    """
+    if isinstance(key, str):
+        cand = key.upper() if sys.platform == "win32" else key
+        try:
+            cand.encode("utf-8")
+            return cand, False
+        except UnicodeEncodeError:
+            return None, True
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            cand = bytes(key).decode("utf-8")
+            return (cand.upper() if sys.platform == "win32" else cand), False
+        except UnicodeDecodeError:
+            return None, True
+    return None, False
 
 
 def _install_environ_read_proxy() -> None:
-    """Wrap `os._Environ.__getitem__` in place without replacing `os.environ`.
+    """Wrap `os._Environ` (`__getitem__`, `__iter__`, `copy`) in place without replacing
+    `os.environ` or `os.environb`.
 
     Preserves `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`
     while transparently capturing `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`,
-    and `k in os.environ` (all of which delegate to `__getitem__` on `os._Environ`).
+    `k in os.environ`, POSIX `os.environb` / `os.getenvb`, and bulk iteration/copy reads
+    (`for k in os.environ`, `os.environ.keys()`, `os.environ.items()`, `dict(os.environ)`,
+    `os.environ.copy()`).
     """
-    global _ENVIRON_HOOK_INSTALLED, _ORIG_ENVIRON_GETITEM
+    global _ENVIRON_HOOK_INSTALLED, _ORIG_ENVIRON_GETITEM, _ORIG_ENVIRON_ITER, _ORIG_ENVIRON_COPY
     if _ENVIRON_HOOK_INSTALLED:
         return
     environ_cls = type(os.environ)
+    environ_b = getattr(os, "environb", None)
     orig = environ_cls.__getitem__
+    orig_iter = environ_cls.__iter__
+    orig_copy = environ_cls.copy
     _ORIG_ENVIRON_GETITEM = orig
+    _ORIG_ENVIRON_ITER = orig_iter
+    _ORIG_ENVIRON_COPY = orig_copy
+
+    def _is_target_env(obj: Any) -> bool:
+        return obj is os.environ or (environ_b is not None and obj is environ_b)
+
+    def _record_taint_for_active_or_collect(tracer: _WorkerTracer, reason: str) -> None:
+        cap = tracer.active
+        if cap is not None:
+            cap.taint_reasons.add(reason)
+            return
+        col_cap = tracer.collect_cap
+        if col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                col_cap.taint_reasons.add(reason)
+                tracer.record_import_taint(caller_rel, reason)
+
+    def _record_key_for_active_or_collect(tracer: _WorkerTracer, norm_key: str) -> None:
+        if norm_key in _IGNORED_TRACE_ENV_KEYS:
+            return
+        cap = tracer.active
+        if cap is not None:
+            cap.env_vars_read.add(norm_key)
+            return
+        col_cap = tracer.collect_cap
+        if col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                col_cap.env_vars_read.add(norm_key)
+                tracer.record_import_env(caller_rel, norm_key)
 
     def _traced_getitem(self: Any, key: Any) -> Any:
         tracer = _ACTIVE_TRACER
-        if tracer is None or self is not os.environ:
+        if tracer is None or not _is_target_env(self):
             return orig(self, key)
-        cap = tracer.active
-        col_cap = tracer.collect_cap if cap is None else None
-        if cap is None and col_cap is None:
+        if tracer.active is None and tracer.collect_cap is None:
+            return orig(self, key)
+        if _is_internal_environ_snapshot_frame():
             return orig(self, key)
 
-        if isinstance(key, str):
-            norm_key = key.upper() if sys.platform == "win32" else key
-        else:
-            norm_key = None
+        norm_key, non_utf8_taint = _decode_environ_trace_key(key)
 
         try:
             val = orig(self, key)
         except KeyError:
-            if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-                if cap is not None:
-                    cap.env_vars_read.add(norm_key)
-                elif col_cap is not None:
-                    caller_rel = _repo_caller_rel(
-                        tracer.root_str,
-                        tracer.root_lower,
-                        tracer.real_root_str,
-                        tracer.real_root_lower,
-                        tracer.raw_root_str,
-                        tracer.raw_root_lower,
-                    )
-                    if caller_rel is not None:
-                        col_cap.env_vars_read.add(norm_key)
-                        tracer.record_import_env(caller_rel, norm_key)
+            if non_utf8_taint:
+                _record_taint_for_active_or_collect(tracer, "dynamic:environ_bytes")
+            elif norm_key is not None:
+                _record_key_for_active_or_collect(tracer, norm_key)
             raise
-        if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-            if cap is not None:
-                cap.env_vars_read.add(norm_key)
-            elif col_cap is not None:
-                caller_rel = _repo_caller_rel(
-                    tracer.root_str,
-                    tracer.root_lower,
-                    tracer.real_root_str,
-                    tracer.real_root_lower,
-                    tracer.raw_root_str,
-                    tracer.raw_root_lower,
-                )
-                if caller_rel is not None:
-                    col_cap.env_vars_read.add(norm_key)
-                    tracer.record_import_env(caller_rel, norm_key)
+        if non_utf8_taint:
+            _record_taint_for_active_or_collect(tracer, "dynamic:environ_bytes")
+        elif norm_key is not None:
+            _record_key_for_active_or_collect(tracer, norm_key)
         return val
 
+    def _traced_iter(self: Any) -> Any:
+        tracer = _ACTIVE_TRACER
+        if (
+            tracer is not None
+            and _is_target_env(self)
+            and (tracer.active is not None or tracer.collect_cap is not None)
+            and not _is_internal_environ_snapshot_frame()
+        ):
+            _record_taint_for_active_or_collect(tracer, "dynamic:environ_iter")
+        return orig_iter(self)
+
+    def _traced_copy(self: Any) -> Any:
+        tracer = _ACTIVE_TRACER
+        if (
+            tracer is not None
+            and _is_target_env(self)
+            and (tracer.active is not None or tracer.collect_cap is not None)
+            and not _is_internal_environ_snapshot_frame()
+        ):
+            _record_taint_for_active_or_collect(tracer, "dynamic:environ_iter")
+            # Snapshot via saved `orig_iter`/`orig` so `copy()` does not spuriously populate
+            # `env_vars_read` with every ambient host variable alongside `dynamic:environ_iter`.
+            return {k: orig(self, k) for k in orig_iter(self)}
+        return orig_copy(self)
+
     environ_cls.__getitem__ = _traced_getitem  # type: ignore[method-assign]
+    environ_cls.__iter__ = _traced_iter  # type: ignore[method-assign]
+    environ_cls.copy = _traced_copy  # type: ignore[method-assign]
     _ENVIRON_HOOK_INSTALLED = True
 
 
@@ -923,8 +1040,13 @@ class _WorkerTracer:
         return res
 
     def begin_boot_capture(self) -> None:
-        """Capture repo-frame os.environ reads during worker boot (e.g. conftest import)."""
-        global _ACTIVE_TRACER
+        """Capture repo-frame os.environ reads and audit side effects during worker boot (e.g. conftest import)."""
+        global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
+        _ = self.benign_external_prefixes
+        _ = self.non_benign_venv_src_prefixes
+        if not _AUDIT_HOOK_INSTALLED:
+            sys.addaudithook(_audit_hook)
+            _AUDIT_HOOK_INSTALLED = True
         _install_environ_read_proxy()
         self.collect_cap = self._boot_collect_cap
         _ACTIVE_TRACER = self
@@ -1178,7 +1300,7 @@ class _WorkerTracer:
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
                 cap.listed_dirs.update(dirs)
         for src_rel, taints in self._import_taints_by_file.items():
-            if src_rel == cap.file_path:
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
                 cap.taint_reasons.update(taints)
 
     def begin_test(self, item: Any) -> None:
@@ -2084,11 +2206,12 @@ def _sqlite_template_key(
                 }
             settings_values["DATABASES"] = {"default": db_settings}
             # Internal cache fingerprinting is not a test environment read. Use the
-            # tracer's saved getter and exclude per-worker/per-test volatile env vars.
+            # tracer's saved getter/iterator and exclude per-worker/per-test volatile env vars.
             env_getitem = _ORIG_ENVIRON_GETITEM or type(os.environ).__getitem__
+            env_iter = _ORIG_ENVIRON_ITER or type(os.environ).__iter__
             environment = {
                 key: env_getitem(os.environ, key)
-                for key in os.environ
+                for key in env_iter(os.environ)
                 if key not in _SQLITE_TEMPLATE_IGNORED_ENV_KEYS
             }
             schema_digest = _compute_migrations_digest(settings)

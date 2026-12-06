@@ -28,6 +28,14 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Propagate import-time `_import_taints_by_file` and collection-time `subprocess.Popen` /
+  `socket.connect` taints for imported non-test modules across persistent worker units (and port
+  collection capture to standalone `pytest_pyrn_trace.py`), hook `os._Environ.__iter__` and `.copy`
+  (`dynamic:environ_iter`) plus POSIX `os.environb` while folding Windows environment keys and
+  `env_allowlist_prefixes` case-insensitively across `pyrn-core` and `pyrn-runner`, retain
+  `Constant`, `Class`, and re-export invalidation on `DynamicTracePy` edges under `--trace-symbols`,
+  and content-hash `site-packages` and uncovered project package data files in
+  `pyrn.runtime-env.v2` (`#154`).
 - Preserve import-time attribute/operator/unpacking/constructor expressions, PEP 487
   `__set_name__` class attributes, and top-level/class declaration order in `module_preamble_hash`
   and `preamble_referenced_names`, and keep `is_local = false` with `enclosing_symbol = None` on
