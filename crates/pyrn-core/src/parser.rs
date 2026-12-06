@@ -1442,9 +1442,19 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             _ => None,
         },
         Operator::BitOr => match (left, right) {
-            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
-                Some(PureValue::int(a.zip(b).map(|(x, y)| x | y)))
-            }
+            (
+                PureValue::Int {
+                    exact: a,
+                    is_bool: lhs_bool,
+                },
+                PureValue::Int {
+                    exact: b,
+                    is_bool: rhs_bool,
+                },
+            ) => Some(PureValue::Int {
+                exact: a.zip(b).map(|(x, y)| x | y),
+                is_bool: lhs_bool && rhs_bool,
+            }),
             (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
             (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
                 Some(PureValue::Frozenset)
@@ -1453,9 +1463,19 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             _ => None,
         },
         Operator::BitAnd => match (left, right) {
-            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
-                Some(PureValue::int(a.zip(b).map(|(x, y)| x & y)))
-            }
+            (
+                PureValue::Int {
+                    exact: a,
+                    is_bool: lhs_bool,
+                },
+                PureValue::Int {
+                    exact: b,
+                    is_bool: rhs_bool,
+                },
+            ) => Some(PureValue::Int {
+                exact: a.zip(b).map(|(x, y)| x & y),
+                is_bool: lhs_bool && rhs_bool,
+            }),
             (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
             (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
                 Some(PureValue::Frozenset)
@@ -1463,9 +1483,19 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             _ => None,
         },
         Operator::BitXor => match (left, right) {
-            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
-                Some(PureValue::int(a.zip(b).map(|(x, y)| x ^ y)))
-            }
+            (
+                PureValue::Int {
+                    exact: a,
+                    is_bool: lhs_bool,
+                },
+                PureValue::Int {
+                    exact: b,
+                    is_bool: rhs_bool,
+                },
+            ) => Some(PureValue::Int {
+                exact: a.zip(b).map(|(x, y)| x ^ y),
+                is_bool: lhs_bool && rhs_bool,
+            }),
             (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
             (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
                 Some(PureValue::Frozenset)
