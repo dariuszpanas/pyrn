@@ -152,7 +152,103 @@ elif scenario == "identity":
     path_identity = identity()
     settings.SCHEMA_KIND = {"path": str(root)}
     assert identity() != path_identity
+    # Extended immutable setting types: set, frozenset, timedelta, Decimal, Pattern, bytes, int-keyed dict.
+    import datetime
+    import decimal
+    import re
+    import warnings
+    settings.SCHEMA_KIND = {"b", "a"}
+    set_identity = identity()
+    assert set_identity is not None
+    settings.SCHEMA_KIND = {"a", "b"}
+    assert identity() == set_identity
+    settings.SCHEMA_KIND = frozenset({"a", "b"})
+    assert identity() != set_identity
+    settings.SCHEMA_KIND = datetime.timedelta(minutes=5, microseconds=250)
+    td_identity = identity()
+    assert td_identity is not None
+    settings.SCHEMA_KIND = datetime.timedelta(minutes=6)
+    assert identity() != td_identity
+    settings.SCHEMA_KIND = decimal.Decimal("10.50")
+    dec_identity = identity()
+    assert dec_identity is not None
+    settings.SCHEMA_KIND = decimal.Decimal("10.5")
+    assert identity() != dec_identity
+    settings.SCHEMA_KIND = re.compile(r"^/items/\d+$")
+    pat_identity = identity()
+    assert pat_identity is not None
+    settings.SCHEMA_KIND = re.compile(r"^/items/\d+$", re.IGNORECASE)
+    assert identity() != pat_identity
+    settings.SCHEMA_KIND = b"\x00\xffschema"
+    bytes_identity = identity()
+    assert bytes_identity is not None
+    settings.SCHEMA_KIND = {40: "danger", 20: "info"}
+    int_dict_identity = identity()
+    assert int_dict_identity is not None
+    settings.SCHEMA_KIND = {"40": "danger", "20": "info"}
+    assert identity() != int_dict_identity
     del settings.SCHEMA_KIND
+    # Under `-W error`, Django 6+ deprecated settings (`EMAIL_*`) must not disable templates.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert identity() == initial
+    # Volatile WorkerSandbox / pytest env keys and per-worker sandbox DB paths must share identity.
+    saved_env = {k: os.environ.get(k) for k in (
+        "PYRN_WORKER_ID", "TMPDIR", "TEMP", "TMP", "PYRN_PORT_START", "PYRN_PORT_END",
+        "DJANGO_LIVE_TEST_SERVER_ADDRESS", "PYTEST_CURRENT_TEST", "PYTHONPYCACHEPREFIX",
+    )}
+    try:
+        w0_tmp = str(root / "pr" / "w0-0123456789ab")
+        w1_tmp = str(root / "pr" / "w1-fedcba987654")
+        os.environ.update(
+            PYRN_WORKER_ID="w0-sqlite_django",
+            TMPDIR=w0_tmp,
+            TEMP=w0_tmp,
+            TMP=w0_tmp,
+            PYRN_PORT_START="20000",
+            PYRN_PORT_END="20099",
+            DJANGO_LIVE_TEST_SERVER_ADDRESS="127.0.0.1:20000-20099",
+            PYTEST_CURRENT_TEST="tests/test_a.py::test_one (call)",
+            PYTHONPYCACHEPREFIX=str(root / "pc"),
+        )
+        w0_mem = worker._qualified_sqlite_template(str(base), conn)
+        w0_file = worker._qualified_sqlite_template(
+            str(base), conn, test_database_name=f"{w0_tmp}/worker_db.sqlite3"
+        )
+        w0_named = worker._qualified_sqlite_template(
+            str(base), conn, test_database_name=str(root / "db_w0-sqlite_django.sqlite3")
+        )
+        os.environ.update(
+            PYRN_WORKER_ID="w1-hermetic",
+            TMPDIR=w1_tmp,
+            TEMP=w1_tmp,
+            TMP=w1_tmp,
+            PYRN_PORT_START="24100",
+            PYRN_PORT_END="24199",
+            DJANGO_LIVE_TEST_SERVER_ADDRESS="127.0.0.1:24100-24199",
+            PYTEST_CURRENT_TEST="tests/test_b.py::test_two (setup)",
+        )
+        w1_mem = worker._qualified_sqlite_template(str(base), conn)
+        w1_file = worker._qualified_sqlite_template(
+            str(base), conn, test_database_name=f"{w1_tmp}/worker_db.sqlite3"
+        )
+        w1_named = worker._qualified_sqlite_template(
+            str(base), conn, test_database_name=str(root / "db_w1-hermetic.sqlite3")
+        )
+        other_non_worker = worker._qualified_sqlite_template(
+            str(base), conn, test_database_name=str(root / "analytics_other.sqlite3")
+        )
+        assert w0_mem == w1_mem
+        assert w0_file == w1_file
+        assert w0_named == w1_named
+        assert other_non_worker != w1_file
+        assert other_non_worker != w1_named
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     settings.UNSUPPORTED_SCHEMA_OBJECT = object()
     assert identity() is None
     del settings.UNSUPPORTED_SCHEMA_OBJECT
