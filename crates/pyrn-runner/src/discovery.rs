@@ -903,7 +903,7 @@ fn read_text_lossy(path: &Path) -> Option<String> {
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn split_shell_tokens(input: &str) -> Vec<String> {
+pub(crate) fn split_shell_tokens(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -2066,7 +2066,7 @@ pub fn effective_worker_pytest_args(
     )
 }
 
-fn has_explicit_config_file_arg(args: &[String]) -> bool {
+pub(crate) fn has_explicit_config_file_arg(args: &[String]) -> bool {
     let mut i = 0usize;
     while i < args.len() {
         let tok = args[i].as_str();

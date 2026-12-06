@@ -14,6 +14,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Hash sanitized `PYTEST_ADDOPTS` tokens and config/`pythonpath` overrides into
+  `pyrn.runtime-env.v2` (`cas_env_fp` and `collection_env_fp`), guard `--maxfail` partial-family
+  seeding and `collection_empty_cache` against `PYTEST_ADDOPTS` / config `addopts`, and honor
+  `ENV_REMOVE_SENTINEL` across cold and warm-daemon runs (`#146`).
 - Update the repository's YAGA review actions to recognize authenticated clean Codex security
   receipts without treating them as code approval or clearing outstanding findings. Preserve
   the existing review policies, admission checks, and default-branch trust boundary.

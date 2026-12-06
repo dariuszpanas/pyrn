@@ -281,6 +281,10 @@ fn collect_client_env_for_daemon(overrides: &BTreeMap<String, String>) -> BTreeM
                 map.remove(&ek);
             }
         }
+        if v == ENV_REMOVE_SENTINEL {
+            map.remove(k);
+            continue;
+        }
         map.insert(k.clone(), v.clone());
     }
     map
@@ -304,6 +308,9 @@ fn canonicalize_env_for_compare(raw: &BTreeMap<String, String>) -> BTreeMap<Stri
 fn build_normalized_env_map(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (k, v) in raw {
+        if v == ENV_REMOVE_SENTINEL {
+            continue;
+        }
         #[cfg(windows)]
         {
             map.insert(k.to_ascii_uppercase(), v.clone());
