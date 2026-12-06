@@ -148,6 +148,33 @@ fn default_norecursedirs_matches_pytest_and_honors_explicit_empty_overrides() {
             "explicit empty norecursedirs in {fname} must allow discovering .ci/test_skipped.py"
         );
     }
+
+    // Explicitly configured `testpaths = ["build/tests"]` must collect `build/tests/test_b.py`
+    // while still applying default `norecursedirs` strictly below `build/tests` (e.g. `build/tests/.hidden/`).
+    let mut rooted = InMemoryTree::default();
+    rooted.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = build/tests\n".to_vec(),
+    );
+    rooted.insert(
+        "build/tests/test_b.py",
+        b"def test_b(): assert True\n".to_vec(),
+    );
+    rooted.insert(
+        "build/tests/.hidden/test_h.py",
+        b"def test_h(): assert False\n".to_vec(),
+    );
+    let g_rooted = DependencyGraph::build(&rooted, None, GraphConfig::default());
+    assert!(
+        g_rooted.tests_by_file.contains_key("build/tests/test_b.py"),
+        "explicit testpaths = [\"build/tests\"] must not be suppressed by default norecursedirs"
+    );
+    assert!(
+        !g_rooted
+            .tests_by_file
+            .contains_key("build/tests/.hidden/test_h.py"),
+        "default norecursedirs must still apply strictly below configured testpaths root"
+    );
 }
 
 #[test]

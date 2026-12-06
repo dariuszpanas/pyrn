@@ -477,6 +477,70 @@ fn explicit_config_empty_norecursedirs_override_allows_darcs_tests_in_runner() {
         let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(j["receipt"]["tests_passed"].as_u64(), Some(1));
     }
+
+    // Explicitly targeting `_darcs` (`pyrn run _darcs`) or configuring `-o testpaths=_darcs`
+    // with default `norecursedirs` must collect `_darcs/test_darcs.py` while still excluding
+    // `_darcs/.nested_hidden/test_ignored.py` strictly below `_darcs`.
+    fs::create_dir_all(repo.path().join("_darcs/.nested_hidden")).unwrap();
+    fs::write(
+        repo.path().join("_darcs/.nested_hidden/test_ignored.py"),
+        "def test_should_stay_excluded():\n    assert False\n",
+    )
+    .unwrap();
+
+    let explicit_dir_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--cache",
+            "-w",
+            "1",
+            "--json",
+            "_darcs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        explicit_dir_run.status.code(),
+        Some(0),
+        "explicit directory target _darcs must run _darcs/test_darcs.py under default norecursedirs: stdout={} stderr={}",
+        String::from_utf8_lossy(&explicit_dir_run.stdout),
+        String::from_utf8_lossy(&explicit_dir_run.stderr)
+    );
+    let explicit_dir_json: serde_json::Value =
+        serde_json::from_slice(&explicit_dir_run.stdout).unwrap();
+    assert_eq!(
+        explicit_dir_json["receipt"]["tests_passed"].as_u64(),
+        Some(1)
+    );
+
+    let testpaths_override_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--json",
+            "--",
+            "-o",
+            "testpaths=_darcs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(testpaths_override_run.status.code(), Some(0));
+    let tp_json: serde_json::Value =
+        serde_json::from_slice(&testpaths_override_run.stdout).unwrap();
+    assert_eq!(tp_json["receipt"]["tests_passed"].as_u64(), Some(1));
 }
 
 #[test]

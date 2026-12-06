@@ -626,6 +626,28 @@ pub async fn execute_unified_run_with_env(
     {
         graph_pyrn_cfg.testpaths[0] = "tests/".to_owned();
     }
+    if !resolved_targets.is_empty() && !graph_pyrn_cfg.testpaths.is_empty() {
+        let target_roots = discovery::resolve_effective_discovery_targets(
+            &project_root,
+            &resolved_targets,
+            &effective_discovery,
+        );
+        if target_roots.iter().any(|t| t == ".") {
+            graph_pyrn_cfg.testpaths.clear();
+        } else {
+            for tr in target_roots {
+                let p = Path::new(&tr);
+                let rel = if p.is_absolute() {
+                    env_fp::strip_prefix_portable(p, &project_root).unwrap_or_default()
+                } else {
+                    normalize_rel_path(&tr)
+                };
+                if !rel.is_empty() && !graph_pyrn_cfg.testpaths.contains(&rel) {
+                    graph_pyrn_cfg.testpaths.push(rel);
+                }
+            }
+        }
+    }
 
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
     if let Some(dsm) = env_map
@@ -2703,10 +2725,10 @@ fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
             let is_pythonpath = key.eq_ignore_ascii_case("pythonpath");
             let is_addopts = key.eq_ignore_ascii_case("addopts");
             if is_pythonpath || is_addopts {
-                let mut combined =
-                    discovery::strip_unquoted_ini_comment_runner(line[sep_idx + 1..].trim())
-                        .trim()
-                        .to_owned();
+                // Match pytest's `iniconfig` parser (which preserves inline `#` and `;` tokens on
+                // option values while skipping full-line comments) so CAS fingerprints hash every
+                // directory that pytest actually adds to `sys.path`.
+                let mut combined = line[sep_idx + 1..].trim().to_owned();
                 i += 1;
                 while i < lines.len() {
                     let cont = lines[i];
@@ -2717,13 +2739,10 @@ fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
                     if cont.starts_with(' ') || cont.starts_with('\t') {
                         let ct = cont.trim();
                         if !ct.starts_with('#') && !ct.starts_with(';') {
-                            let stripped = discovery::strip_unquoted_ini_comment_runner(ct).trim();
-                            if !stripped.is_empty() {
-                                if !combined.is_empty() {
-                                    combined.push(' ');
-                                }
-                                combined.push_str(stripped);
+                            if !combined.is_empty() {
+                                combined.push(' ');
                             }
+                            combined.push_str(ct);
                         }
                         i += 1;
                     } else {
@@ -3296,10 +3315,7 @@ fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
             && let Some(sep_idx) = line.find(['=', ':'])
             && line[..sep_idx].trim().eq_ignore_ascii_case("addopts")
         {
-            let mut combined =
-                discovery::strip_unquoted_ini_comment_runner(line[sep_idx + 1..].trim())
-                    .trim()
-                    .to_owned();
+            let mut combined = line[sep_idx + 1..].trim().to_owned();
             i += 1;
             while i < lines.len() {
                 let cont = lines[i];
@@ -3310,13 +3326,10 @@ fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
                 if cont.starts_with(' ') || cont.starts_with('\t') {
                     let ct = cont.trim();
                     if !ct.starts_with('#') && !ct.starts_with(';') {
-                        let stripped = discovery::strip_unquoted_ini_comment_runner(ct).trim();
-                        if !stripped.is_empty() {
-                            if !combined.is_empty() {
-                                combined.push(' ');
-                            }
-                            combined.push_str(stripped);
+                        if !combined.is_empty() {
+                            combined.push(' ');
                         }
+                        combined.push_str(ct);
                     }
                     i += 1;
                 } else {
@@ -4945,26 +4958,33 @@ mod cas_config_tests {
     }
 
     #[test]
-    fn ini_inline_comments_stripped_in_cas_config_pythonpath_and_addopts_helpers() {
+    fn ini_iniconfig_parity_hashes_trailing_pythonpath_tokens_after_hash_and_header_comments() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");
+        let ext_dep = tmp.path().join("ext_dep");
         fs::create_dir_all(proj.join("src")).unwrap();
+        fs::create_dir_all(&ext_dep).unwrap();
         fs::write(proj.join("src/mod_a.py"), "X = 1\n").unwrap();
+        fs::write(ext_dep.join("ext_mod.py"), "Y = 1\n").unwrap();
+        let ext_s = ext_dep.to_string_lossy().replace('\\', "/");
         fs::write(
             proj.join("tox.ini"),
-            "[pytest] # inline header comment\npythonpath = src ; inline path comment\naddopts = -W error # pythonpath comment must not trip fail-closed\n",
+            format!("[pytest] # inline header comment\npythonpath = src # {ext_s}\n"),
         )
         .unwrap();
 
-        let (ok, hash) = hash_explicit_pytest_configs(&proj, None, &[], &[], None);
-        assert!(
-            ok && hash.is_some(),
-            "inline comments in tox.ini [pytest] / pythonpath / addopts must fingerprint cleanly"
-        );
-        assert_eq!(
-            extract_config_addopts_tokens(&proj.join("tox.ini")),
-            vec!["-W".to_owned(), "error".to_owned()]
-        );
+        let (ok1, h1) = hash_explicit_pytest_configs(&proj, None, &[], &[], None);
+        assert!(ok1 && h1.is_some());
         assert!(dir_has_any_pytest_config(&proj));
+
+        // Modifying Python code inside `ext_dep` after `#` MUST invalidate the CAS config hash
+        // because pytest's `iniconfig` preserves `#` and `ext_dep` in `pythonpath`.
+        fs::write(ext_dep.join("ext_mod.py"), "Y = 2\n").unwrap();
+        let (ok2, h2) = hash_explicit_pytest_configs(&proj, None, &[], &[], None);
+        assert!(ok2 && h2.is_some());
+        assert_ne!(
+            h1, h2,
+            "editing external pythonpath directory after `#` in INI must invalidate CAS fingerprint"
+        );
     }
 }

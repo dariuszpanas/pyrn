@@ -1076,21 +1076,71 @@ impl PyrnConfig {
     /// Return `true` if any parent directory of `rel_path` matches configured `norecursedirs`.
     #[must_use]
     pub fn has_norecursedir_ancestor(&self, rel_path: &str) -> bool {
+        self.has_norecursedir_ancestor_below(rel_path, &[])
+    }
+
+    /// Return `true` if any parent directory of `rel_path` strictly below `collection_roots`
+    /// matches configured `norecursedirs`.
+    ///
+    /// When `collection_roots` is empty or contains `"."` / `""`, checks all parent directories
+    /// from the repository root. When explicit directory targets or `testpaths` are active (for
+    /// example `_darcs` or `build/tests`), ancestors belonging to the matching collection root
+    /// itself are allowed while subdirectories beneath that root remain subject to `norecursedirs`.
+    #[must_use]
+    pub fn has_norecursedir_ancestor_below(
+        &self,
+        rel_path: &str,
+        collection_roots: &[String],
+    ) -> bool {
         if self.norecursedirs.is_empty() {
             return false;
         }
         let norm = normalize_ignore_path(rel_path);
-        let segments: Vec<&str> = norm.split('/').collect();
+        let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
         if segments.len() <= 1 {
             return false;
         }
+        if collection_roots.is_empty() {
+            return self.has_norecursedir_ancestor_from_depth(&segments, 0);
+        }
+
+        let mut matched_any_root = false;
+        for raw_root in collection_roots {
+            let root_norm = normalize_ignore_path(raw_root);
+            if root_norm.is_empty() || root_norm == "." {
+                matched_any_root = true;
+                if !self.has_norecursedir_ancestor_from_depth(&segments, 0) {
+                    return false;
+                }
+                continue;
+            }
+            if norm == root_norm {
+                return false;
+            }
+            if let Some(rest) = norm.strip_prefix(&root_norm)
+                && rest.starts_with('/')
+            {
+                matched_any_root = true;
+                let root_depth = root_norm.split('/').filter(|s| !s.is_empty()).count();
+                if !self.has_norecursedir_ancestor_from_depth(&segments, root_depth) {
+                    return false;
+                }
+            }
+        }
+        if !matched_any_root {
+            return self.has_norecursedir_ancestor_from_depth(&segments, 0);
+        }
+        true
+    }
+
+    fn has_norecursedir_ancestor_from_depth(&self, segments: &[&str], start_depth: usize) -> bool {
         let mut prefix = String::new();
-        for seg in &segments[..segments.len() - 1] {
+        for (idx, seg) in segments[..segments.len() - 1].iter().enumerate() {
             if !prefix.is_empty() {
                 prefix.push('/');
             }
             prefix.push_str(seg);
-            if self.is_norecursedir(seg, Some(&prefix)) {
+            if idx >= start_depth && self.is_norecursedir(seg, Some(&prefix)) {
                 return true;
             }
         }

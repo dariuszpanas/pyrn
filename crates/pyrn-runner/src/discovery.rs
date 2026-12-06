@@ -9568,7 +9568,8 @@ pub(crate) fn collect_matching_test_paths(
                         && is_candidate_custom_collector_file(entry.path(), &rel);
                     if (matches_py || matches_custom)
                         && !cfg.is_ignored(&rel)
-                        && !cfg.has_norecursedir_ancestor(&rel)
+                        && !cfg
+                            .has_norecursedir_ancestor_below(&rel, std::slice::from_ref(&dir_rel))
                         && !gitignore
                             .as_ref()
                             .is_some_and(|gi| gi.is_ignored(entry.path(), false))
