@@ -1,7 +1,7 @@
 //! Multi-process ACID SQLite WAL Content-Addressed Test Result Cache (`feature = "cache"`).
 //!
 //! Design guarantees:
-//! - Keyed strictly by 64-hex domain-separated BLAKE3 `pyrn.test-key.v2` keys (zero absolute paths),
+//! - Keyed strictly by 64-hex domain-separated BLAKE3 `pyrn.test-key.v3` keys (zero absolute paths),
 //!   enabling verified cross-commit and cross-worktree cache hits across git worktrees and branches.
 //! - Segregated by `(SlotRole::{Agent, Verify}, project_fp, env_fingerprint)` so interactive
 //!   development runs never bleed into clean verification pools.
@@ -55,6 +55,9 @@ pub struct CachedEmptyCollectionEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStats {
     pub total_entries: i64,
+    /// Sum of stored `test_cache.hit_count` values. `lookup_passing_hits` intentionally performs
+    /// read-only lookups without updating `hit_count` to avoid serializing warm readers, so this
+    /// remains `0` unless rows were populated with a non-zero count.
     pub total_hits: i64,
     pub distinct_projects: i64,
     pub agent_entries: i64,

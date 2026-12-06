@@ -1154,7 +1154,7 @@ impl RichOutput {
             (
                 "Entries",
                 Text::from(format!(
-                    "{} total ({} agent, {} verify) · {} passed, {} failed, {} skipped",
+                    "{} total ({} agent, {} verify) · {} passed, {} failed, {} skipped\ncounted per static AST nodeid (parametrized = 1)",
                     stats.total_entries,
                     stats.agent_entries,
                     stats.verify_entries,
@@ -1164,11 +1164,19 @@ impl RichOutput {
                 )),
             ),
             (
+                "Projects",
+                Text::from(format!("{} distinct project(s)", stats.distinct_projects)),
+            ),
+            (
                 "Cache hits",
-                Text::from(format!(
-                    "{} cumulative hits across {} project(s)",
-                    stats.total_hits, stats.distinct_projects
-                )),
+                if stats.total_hits > 0 {
+                    Text::from(format!(
+                        "{} recorded (not incremented on read-only CAS lookups)",
+                        stats.total_hits
+                    ))
+                } else {
+                    Text::from("not tracked (read-only lock-free CAS lookups)")
+                },
             ),
             (
                 "Empty-collect",

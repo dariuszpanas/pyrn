@@ -45,7 +45,7 @@ pub struct PlanOptions {
     /// Extra module paths, dotted names, or globs exempted from `dynamic_import_suspect` fan-out
     /// (merged with `.pyrn.toml` `exempt_dynamic_imports`).
     pub extra_exempt_dynamic_imports: Vec<String>,
-    /// Whether `plan_python_tests` should compute full-suite `pyrn.test-key.v2` cache keys
+    /// Whether `plan_python_tests` should compute full-suite `pyrn.test-key.v3` cache keys
     /// (`true` by default; `cmd_plan` sets `false` when per-test cache key digests are unused).
     pub include_cache_keys: bool,
     /// Pre-loaded authoritative `PyrnConfig` (e.g. from a resolved Git `--base` commit).
