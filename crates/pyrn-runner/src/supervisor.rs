@@ -538,6 +538,10 @@ pub struct WorkerSpawnSpec {
     /// instructing `pyrn_worker.py` to suppress `os.environ["PYTEST_ADDOPTS"]` during pytest config
     /// parsing so repeatable options (`action="append"`, `-v`, `-W`, `-o`, etc.) are applied once.
     pub env_addopts_forwarded: bool,
+    /// True when the worker should install PEP 578 audit + `os.environ` capture during pytest
+    /// config/conftest boot (required for `--cache`, `--trace`, and warm `--daemon` workers;
+    /// disabled on non-tracing one-shot cold runs to eliminate per-import boot hook overhead).
+    pub capture_boot_trace: bool,
     pub env_overrides: BTreeMap<String, String>,
     pub passthrough_stdout: bool,
     pub host: String,
@@ -781,6 +785,7 @@ fn build_worker_boot_json(
         "cov_config": spec.cov_config.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "extra_pytest_args": spec.extra_pytest_args,
         "env_addopts_forwarded": spec.env_addopts_forwarded,
+        "capture_boot_trace": spec.capture_boot_trace,
     })
     .to_string()
 }
@@ -930,8 +935,9 @@ fn launch_worker_processes(
     let use_selective_pycache = pycache_prefix.is_some()
         && should_use_selective_pycache_bootstrap(&spec.python_exe, &spec.project_root);
 
-    let mut launched = Vec::with_capacity(expected_count);
-    for (slot_index, &lane) in lanes.iter().enumerate() {
+    let spawn_slot = |slot_index: usize,
+                      lane: ResourceLane|
+     -> Result<(usize, ResourceLane, String, u32, Child, WorkerSandbox)> {
         let worker_id = format!("w{slot_index}-{}", lane.as_str());
         let sandbox = WorkerSandbox::create_with_pycache(
             &spec.sandbox_parent,
@@ -943,12 +949,62 @@ fn launch_worker_processes(
         let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox);
         let mut cmd = build_worker_command(spec, &sandbox, &cfg_json, use_selective_pycache);
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawn Python worker {worker_id}"))?;
         let pid = child.id().unwrap_or(0);
-        let stderr = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
+        Ok((slot_index, lane, worker_id, pid, child, sandbox))
+    };
 
+    let raw_spawned = if expected_count >= 4
+        && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
+    {
+        let next_idx = AtomicUsize::new(0);
+        let thread_count = expected_count.min(8);
+        let slots: Vec<std::sync::Mutex<Option<Result<_>>>> = (0..expected_count)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..thread_count {
+                let handle = &rt_handle;
+                let cursor = &next_idx;
+                let out_slots = &slots;
+                let spawn_fn = &spawn_slot;
+                scope.spawn(move || {
+                    let _guard = handle.enter();
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        if idx >= expected_count {
+                            break;
+                        }
+                        let res = spawn_fn(idx, lanes[idx]);
+                        if let Ok(mut g) = out_slots[idx].lock() {
+                            *g = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+        let mut ordered = Vec::with_capacity(expected_count);
+        for (idx, cell) in slots.into_iter().enumerate() {
+            let item =
+                cell.into_inner().ok().flatten().unwrap_or_else(|| {
+                    anyhow::bail!("worker spawn thread did not finish slot {idx}")
+                });
+            ordered.push(item?);
+        }
+        ordered
+    } else {
+        let mut ordered = Vec::with_capacity(expected_count);
+        for (slot_index, &lane) in lanes.iter().enumerate() {
+            ordered.push(spawn_slot(slot_index, lane)?);
+        }
+        ordered
+    };
+
+    let mut launched = Vec::with_capacity(expected_count);
+    for (slot_index, lane, worker_id, pid, mut child, sandbox) in raw_spawned {
+        let stderr = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
         launched.push(LaunchedWorker {
             slot_index,
             lane,
@@ -1685,6 +1741,7 @@ async fn execute_cold_run_inner(
             worker_extra_args
         },
         env_addopts_forwarded: true,
+        capture_boot_trace: cfg.trace,
         env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,
         host: "127.0.0.1".to_owned(),
@@ -4925,6 +4982,7 @@ mod tests {
             tainted_fixtures: Vec::new(),
             extra_pytest_args: Vec::new(),
             env_addopts_forwarded: false,
+            capture_boot_trace: false,
             env_overrides: BTreeMap::new(),
             passthrough_stdout: false,
         };
