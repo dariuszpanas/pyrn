@@ -254,6 +254,7 @@ async fn untraced_boot_fails_closed_if_later_sent_traced_unit() {
         maxfail: None,
         collect_only: false,
         speculative_custom_paths: None,
+        explicit_init_paths: None,
     };
     let line = serde_json::to_string(&cmd).unwrap() + "\n";
     worker.writer.write_all(line.as_bytes()).await.unwrap();
