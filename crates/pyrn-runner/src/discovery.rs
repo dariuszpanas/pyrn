@@ -5392,6 +5392,21 @@ pub(crate) struct ConftestFixtureSummary {
     has_anyio_plugin: bool,
     known_non_fixture_symbols: BTreeSet<String>,
     known_non_fixture_values: BTreeSet<String>,
+    /// Top-level symbols (`def`/`async def`/`class`/aliases) defined in this module that can
+    /// transitively reach a dynamic namespace mutation (`globals()`, `setattr()`, `exec()`,
+    /// `eval()`, `.__dict__`, `sys.modules[...] =`, `import_module`, dynamic `builtins` import,
+    /// or `getattr` on `.modules`) or an imported mutating helper.
+    mutating_helper_symbols: BTreeSet<String>,
+    /// Whether `mutating_helper_symbols` has been computed completely without hitting an active
+    /// import cycle (done lazily when `depth > 0` so top-level `conftest.py` scans never traverse
+    /// local imports of unrelated fixtures unless another module actually imports from that
+    /// `conftest.py`).
+    mutating_helper_symbols_computed: bool,
+    /// `true` only on the synthetic placeholder returned when breaking an active import cycle.
+    is_cycle_placeholder: bool,
+    /// `true` when scanning this module observed an active import cycle (directly or transitively),
+    /// preventing cycle-truncated `mutating_helper_symbols` from being memoized as complete.
+    hit_import_cycle: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -6351,6 +6366,10 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         has_anyio_plugin: false,
         known_non_fixture_symbols: BTreeSet::new(),
         known_non_fixture_values: BTreeSet::new(),
+        mutating_helper_symbols: BTreeSet::new(),
+        mutating_helper_symbols_computed: false,
+        is_cycle_placeholder: false,
+        hit_import_cycle: false,
     }
 }
 
@@ -6611,6 +6630,8 @@ struct FixtureCacheKey {
     canon: PathBuf,
     parent_dir: Option<PathBuf>,
     site_plugin_mode: bool,
+    track_local_helpers: bool,
+    compute_mutating_helpers: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -8239,47 +8260,526 @@ fn extract_global_stmt_names(code: &str) -> Vec<&str> {
     names
 }
 
-fn record_conftest_startup_hook_stmt_mutation(
+#[derive(Clone, Debug, Default)]
+struct LocalSymbolBodyFacts {
+    has_namespace_mutation: bool,
+    has_global_stmt: bool,
+    has_hook_or_plugins_global: bool,
+    referenced_idents: HashSet<String>,
+    /// Local imports inside the symbol body: `(dots, mod_name, optional_orig_name)`.
+    local_imports: Vec<(usize, String, Option<String>)>,
+}
+
+fn is_python_keyword_or_bool(ident: &str) -> bool {
+    matches!(
+        ident,
+        "False"
+            | "None"
+            | "True"
+            | "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
+
+/// Collect Python identifiers from `code` outside plain string literals and `#` comments.
+/// Tracks f-string / t-string frames (including nested Python 3.12+ interpolations and format
+/// specs) so identifiers inside `{...}` expressions and code following a closing quote remain
+/// visible to helper reachability analysis while plain literal text and comments are ignored.
+fn extract_idents_outside_strings_and_comments(code: &str, out: &mut HashSet<String>) {
+    struct InterpFrame {
+        quote: u8,
+        triple: bool,
+        delim_depth: usize,
+        /// One entry per active `{` inside this f/t-string: `true` when inside its `:format_spec`.
+        brace_specs: Vec<bool>,
+    }
+
+    let bytes = code.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut interp_stack: Vec<InterpFrame> = Vec::new();
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(frame) = interp_stack.last_mut()
+            && (frame.brace_specs.is_empty() || frame.brace_specs.last() == Some(&true))
+        {
+            let at_string_body = frame.brace_specs.is_empty();
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if at_string_body {
+                if frame.triple {
+                    if i + 2 < bytes.len()
+                        && bytes[i] == frame.quote
+                        && bytes[i + 1] == frame.quote
+                        && bytes[i + 2] == frame.quote
+                    {
+                        interp_stack.pop();
+                        i += 3;
+                        continue;
+                    }
+                } else if b == frame.quote {
+                    interp_stack.pop();
+                    i += 1;
+                    continue;
+                }
+            }
+            if b == b'{' {
+                if at_string_body && bytes.get(i + 1) == Some(&b'{') {
+                    i += 2;
+                } else {
+                    frame.brace_specs.push(false);
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'}' {
+                if at_string_body && bytes.get(i + 1) == Some(&b'}') {
+                    i += 2;
+                } else {
+                    frame.brace_specs.pop();
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(frame) = interp_stack.last_mut() {
+            match b {
+                b'(' | b'[' => {
+                    frame.delim_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                b')' | b']' => {
+                    frame.delim_depth = frame.delim_depth.saturating_sub(1);
+                    i += 1;
+                    continue;
+                }
+                b'{' => {
+                    frame.brace_specs.push(false);
+                    i += 1;
+                    continue;
+                }
+                b'}' => {
+                    frame.brace_specs.pop();
+                    i += 1;
+                    continue;
+                }
+                // Per PEP 572, unparenthesized `:=` inside an f/t-string `{...}` is always a
+                // format spec starting with `=` (walrus expressions require parens where
+                // `delim_depth > 0`).
+                b':' if frame.delim_depth == 0
+                    && (frame.brace_specs.len() == 1
+                        || frame
+                            .brace_specs
+                            .get(frame.brace_specs.len().saturating_sub(2))
+                            == Some(&true)) =>
+                {
+                    if let Some(last) = frame.brace_specs.last_mut() {
+                        *last = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            let mut p = i;
+            while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+                p -= 1;
+            }
+            let prefix_boundary =
+                p == 0 || (!bytes[p - 1].is_ascii_alphanumeric() && bytes[p - 1] != b'_');
+            let is_interpolated = prefix_boundary
+                && (i - p) <= 2
+                && bytes[p..i]
+                    .iter()
+                    .any(|&ch| matches!(ch, b'f' | b'F' | b't' | b'T'));
+            if is_interpolated {
+                interp_stack.push(InterpFrame {
+                    quote: b,
+                    triple,
+                    delim_depth: 0,
+                    brace_specs: Vec::new(),
+                });
+            } else {
+                quote = Some((b, triple));
+            }
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        let ch = code[i..].chars().next().unwrap();
+        if (ch == '_' || ch.is_alphabetic()) && is_py_ident_char(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next_ch = code[i..].chars().next().unwrap();
+                if is_py_ident_char(next_ch) {
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let ident = &code[start..i];
+            if !is_python_keyword_or_bool(ident) {
+                out.insert(ident.to_owned());
+            }
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+}
+
+fn should_skip_helper_module_probe(dots: usize, mod_name: &str) -> bool {
+    if dots > 0 || mod_name.is_empty() {
+        return false;
+    }
+    let top_pkg = mod_name.split('.').next().unwrap_or("");
+    if matches!(top_pkg, "__future__" | "pytest" | "_pytest") {
+        return true;
+    }
+    if is_known_non_fixture_module_root(top_pkg) {
+        return !(mod_name == "sqlalchemy.testing" || mod_name.starts_with("sqlalchemy.testing."));
+    }
+    false
+}
+
+fn record_local_symbol_stmt_facts(
     code: &str,
     dynamic_import_aliases: &HashSet<String>,
     importlib_aliases: &HashSet<String>,
     dynamic_exec_aliases: &HashSet<String>,
-    is_extra_pre_collection_hook: bool,
-    summary: &mut ConftestFixtureSummary,
+    facts: &mut LocalSymbolBodyFacts,
 ) {
+    extract_idents_outside_strings_and_comments(code, &mut facts.referenced_idents);
     if contains_dynamic_namespace_mutation(
         code,
         dynamic_import_aliases,
         importlib_aliases,
         dynamic_exec_aliases,
-    ) {
-        summary.has_unresolved_package_fixture = true;
-        summary.has_conftest_plugin_registration = true;
-        if is_extra_pre_collection_hook {
-            summary.dynamic_module_scope = true;
-            summary.has_unresolved_wildcard_or_plugin = true;
-        }
+    ) || contains_token_outside_strings(code, ".import_module")
+        || contains_py_call_outside_strings(code, "import_module")
+        || contains_py_call_outside_strings(code, "_getframe")
+        || contains_token_outside_strings(code, ".f_globals")
+        || contains_token_outside_strings(code, ".f_locals")
+        || ((contains_token_outside_strings(code, ".modules[")
+            || contains_token_outside_strings(code, ".modules.get("))
+            && (contains_token_outside_strings(code, "__name__")
+                || code.to_ascii_lowercase().contains("conftest")))
+        || (contains_py_call_outside_strings(code, "getattr")
+            && contains_token_outside_strings(code, ".modules"))
+    {
+        facts.has_namespace_mutation = true;
     }
     let global_names = extract_global_stmt_names(code);
     if !global_names.is_empty() {
-        // `global <name>` binds into the defining module's own `__dict__`: inside a package
-        // `conftest.py` this can install a `scope="package", autouse=True` fixture (e.g.
-        // `global resource; from shared_fixtures import resource`), so fail closed via
-        // `has_unresolved_package_fixture`. Inside a `pytest_plugins` module ordinary globals stay
-        // `Session`-scoped unless they rebind `pytest_plugins` or a startup/pre-collection hook.
-        summary.has_unresolved_package_fixture = true;
-        if is_extra_pre_collection_hook {
-            summary.dynamic_module_scope = true;
-            summary.has_unresolved_wildcard_or_plugin = true;
-        }
+        facts.has_global_stmt = true;
         if global_names.iter().any(|&name| {
             name == "pytest_plugins"
                 || is_conftest_startup_hook_name(name)
                 || is_conftest_pre_collection_hook_name(name)
         }) {
-            summary.has_conftest_plugin_registration = true;
+            facts.has_hook_or_plugins_global = true;
         }
     }
+    let body = if is_control_flow_header(code)
+        || code.starts_with("def ")
+        || code.starts_with("async def ")
+        || code.starts_with("class ")
+    {
+        match extract_header_inline_suite(code) {
+            Some(suite) => suite,
+            None => return,
+        }
+    } else {
+        code
+    };
+    for raw in split_top_level_semicolons(body) {
+        let part = raw.trim();
+        if part.starts_with("import ") {
+            for (_alias, mod_name) in parse_import_stmt_aliases(part) {
+                let top_pkg = mod_name.split('.').next().unwrap_or("");
+                if matches!(top_pkg, "builtins" | "runpy" | "ctypes") {
+                    facts.has_namespace_mutation = true;
+                } else if !should_skip_helper_module_probe(0, &mod_name) {
+                    facts.local_imports.push((0, mod_name, None));
+                }
+            }
+        } else if let Some((dots, mod_name, items)) = parse_from_import_stmt(part) {
+            let top_pkg = mod_name.split('.').next().unwrap_or("");
+            if dots == 0 && top_pkg == "builtins" {
+                match items {
+                    ParsedFromImportItems::Wildcard => facts.has_namespace_mutation = true,
+                    ParsedFromImportItems::Named(ref pairs)
+                        if pairs.iter().any(|(orig, _)| {
+                            matches!(
+                                orig.as_str(),
+                                "exec"
+                                    | "eval"
+                                    | "__import__"
+                                    | "globals"
+                                    | "locals"
+                                    | "vars"
+                                    | "setattr"
+                                    | "getattr"
+                            )
+                        }) =>
+                    {
+                        facts.has_namespace_mutation = true;
+                    }
+                    ParsedFromImportItems::Named(_) => {}
+                }
+                continue;
+            }
+            if dots == 0 && top_pkg == "importlib" {
+                match items {
+                    ParsedFromImportItems::Wildcard => facts.has_namespace_mutation = true,
+                    ParsedFromImportItems::Named(ref pairs)
+                        if pairs.iter().any(|(orig, _)| orig == "import_module") =>
+                    {
+                        facts.has_namespace_mutation = true;
+                    }
+                    ParsedFromImportItems::Named(_) => {}
+                }
+                continue;
+            }
+            if dots == 0 && top_pkg == "sys" {
+                match items {
+                    ParsedFromImportItems::Wildcard => facts.has_namespace_mutation = true,
+                    ParsedFromImportItems::Named(ref pairs)
+                        if pairs
+                            .iter()
+                            .any(|(orig, _)| matches!(orig.as_str(), "modules" | "_getframe")) =>
+                    {
+                        facts.has_namespace_mutation = true;
+                    }
+                    ParsedFromImportItems::Named(_) => {}
+                }
+                continue;
+            }
+            if dots == 0 && top_pkg == "inspect" {
+                match items {
+                    ParsedFromImportItems::Wildcard => facts.has_namespace_mutation = true,
+                    ParsedFromImportItems::Named(ref pairs)
+                        if pairs
+                            .iter()
+                            .any(|(orig, _)| matches!(orig.as_str(), "currentframe" | "stack")) =>
+                    {
+                        facts.has_namespace_mutation = true;
+                    }
+                    ParsedFromImportItems::Named(_) => {}
+                }
+                continue;
+            }
+            if should_skip_helper_module_probe(dots, &mod_name)
+                && !is_sqlalchemy_testing_import(&mod_name, &items)
+            {
+                continue;
+            }
+            match items {
+                ParsedFromImportItems::Wildcard => {
+                    facts.local_imports.push((dots, mod_name, None));
+                }
+                ParsedFromImportItems::Named(pairs) => {
+                    for (orig, _alias) in pairs {
+                        facts
+                            .local_imports
+                            .push((dots, mod_name.clone(), Some(orig)));
+                    }
+                }
+            }
+        } else if extract_top_level_assignment_pairs(part)
+            .iter()
+            .any(|(_, rhs)| {
+                matches!(
+                    strip_balanced_outer_parens(rhs),
+                    "globals" | "locals" | "vars" | "setattr" | "exec" | "eval" | "__import__"
+                )
+            })
+        {
+            facts.has_namespace_mutation = true;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_import_has_dynamic_mutation(
+    root_canon: &Path,
+    file_path: &Path,
+    pythonpath: &[String],
+    active_stack: &mut HashSet<PathBuf>,
+    memo: &mut LocalFixtureMemo,
+    ctx: &mut FixtureScanCtx<'_>,
+    outcome: &mut FixtureScanOutcome,
+    depth: usize,
+    site_plugin_mode: bool,
+    dots: usize,
+    mod_name: &str,
+    orig_opt: Option<&str>,
+    probe_cache: &mut HashMap<(usize, String), Option<PathBuf>>,
+    saw_cycle: &mut bool,
+) -> bool {
+    let mut resolve_cached =
+        |d: usize, m: &str, ctx: &mut FixtureScanCtx<'_>| -> Option<PathBuf> {
+            let key = (d, m.to_owned());
+            if let Some(hit) = probe_cache.get(&key) {
+                return hit.clone();
+            }
+            let resolved = resolve_module_file_with_cache(
+                root_canon,
+                file_path,
+                d,
+                m,
+                pythonpath,
+                ctx.shared,
+                ctx.recorder.as_deref_mut(),
+            );
+            probe_cache.insert(key, resolved.clone());
+            resolved
+        };
+    if let Some(orig) = orig_opt {
+        let child_mod = if mod_name.is_empty() {
+            orig.to_owned()
+        } else {
+            format!("{mod_name}.{orig}")
+        };
+        if let Some(target) = resolve_cached(dots, &child_mod, ctx) {
+            // Importing a `conftest.py` module object directly (e.g. `from . import conftest`)
+            // allows plain attribute writes (`conftest.resource = fx`) that bypass `setattr`.
+            if target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("conftest.py"))
+            {
+                return true;
+            }
+            let (sub, child_out) = parse_module_fixtures_recursive_inner(
+                root_canon,
+                &target,
+                pythonpath,
+                active_stack,
+                memo,
+                ctx,
+                depth + 1,
+                site_plugin_mode,
+                true,
+            );
+            outcome.merge_child(child_out);
+            if sub.is_cycle_placeholder || sub.hit_import_cycle {
+                *saw_cycle = true;
+            }
+            return sub.is_cycle_placeholder
+                || sub.has_conftest_plugin_registration
+                || !sub.mutating_helper_symbols.is_empty();
+        }
+    }
+    if let Some(target) = resolve_cached(dots, mod_name, ctx) {
+        if orig_opt.is_none()
+            && target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("conftest.py"))
+        {
+            return true;
+        }
+        let (sub, child_out) = parse_module_fixtures_recursive_inner(
+            root_canon,
+            &target,
+            pythonpath,
+            active_stack,
+            memo,
+            ctx,
+            depth + 1,
+            site_plugin_mode,
+            true,
+        );
+        outcome.merge_child(child_out);
+        if sub.is_cycle_placeholder || sub.hit_import_cycle {
+            *saw_cycle = true;
+        }
+        if sub.is_cycle_placeholder || sub.has_conftest_plugin_registration {
+            return true;
+        }
+        return match orig_opt {
+            Some(orig) => sub.mutating_helper_symbols.contains(orig),
+            None => !sub.mutating_helper_symbols.is_empty(),
+        };
+    }
+    false
 }
 
 /// Extract `(obj_expr, attr_expr)` from a top-level `getattr(obj, attr[, default])` call.
@@ -8493,6 +8993,7 @@ fn resolve_single_module_attr_binding(
     outcome: &mut FixtureScanOutcome,
     depth: usize,
     site_plugin_mode: bool,
+    track_local_helpers: bool,
     lhs: &str,
     dots: usize,
     mod_name: &str,
@@ -8633,9 +9134,20 @@ fn resolve_single_module_attr_binding(
             ctx,
             depth + 1,
             site_plugin_mode,
+            track_local_helpers,
         );
         outcome.merge_child(child_out);
         summary.has_conftest_plugin_registration |= sub.has_conftest_plugin_registration;
+        if track_local_helpers {
+            if sub.is_cycle_placeholder || sub.hit_import_cycle {
+                summary.hit_import_cycle = true;
+            }
+            if !has_nested_obj
+                && (sub.is_cycle_placeholder || sub.mutating_helper_symbols.contains(leaf_attr))
+            {
+                summary.mutating_helper_symbols.insert(lhs.to_owned());
+            }
+        }
         if !has_nested_obj && import_named_fixture_binding(leaf_attr, lhs, &sub, &mut summary.defs)
         {
             return;
@@ -9689,6 +10201,7 @@ fn scan_module_level_fixture_bindings(
     depth: usize,
     strict_conftest_mode: bool,
     site_plugin_mode: bool,
+    track_helpers_requested: bool,
     summary: &mut ConftestFixtureSummary,
 ) {
     let (site_module_bound_names, site_module_binding_counts) = if site_plugin_mode {
@@ -9720,13 +10233,23 @@ fn scan_module_level_fixture_bindings(
     let mut importlib_aliases: HashSet<String> = HashSet::new();
     let mut dynamic_exec_aliases: HashSet<String> = HashSet::new();
     let mut in_pytest_configure: Option<(usize, String)> = None;
-    let mut in_conftest_startup_hook: Option<(usize, bool)> = None;
+    let mut active_local_symbol: Option<(usize, String)> = None;
+    let mut local_symbols: HashMap<String, LocalSymbolBodyFacts> = HashMap::new();
+    let mut startup_hook_seeds: Vec<(String, bool)> = Vec::new();
+    let mut imported_mutating_helpers: HashSet<String> = HashSet::new();
+    // Maps bound root identifier (e.g. `plugs` for `import plugs.mut_helper`, or `mh` for
+    // `import plugs.mut_helper as mh` / `from plugs import mut_helper as mh`) to every `(dots, mod)`
+    // imported under it so dotted `import pkg.sub` calls probe `pkg/sub.py`, not just `pkg/__init__.py`.
+    let mut helper_imported_modules: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    let mut saw_helper_cycle = false;
+    let mut has_cyclic_wildcard_import = false;
     let mut in_site_startup_hook: Option<ActiveSiteStartupHook> = None;
     let mut main_guard_skip_stack: Vec<usize> = Vec::new();
     let mut name_shadowed = false;
     let mut future_annotations = false;
     let mut pending_decorator_indent: Option<usize> = None;
     let mut pending_decorators: Vec<String> = Vec::new();
+    let track_local_helpers = strict_conftest_mode && !site_plugin_mode && track_helpers_requested;
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
@@ -9744,7 +10267,7 @@ fn scan_module_level_fixture_bindings(
         }
         if indent == 0 && !name_shadowed && is_main_guard_header(code) {
             in_pytest_configure = None;
-            in_conftest_startup_hook = None;
+            active_local_symbol = None;
             in_site_startup_hook = None;
             if extract_header_inline_suite(code).is_none() {
                 main_guard_skip_stack.push(indent);
@@ -9776,17 +10299,17 @@ fn scan_module_level_fixture_bindings(
             }
         }
 
-        if let Some((hook_indent, is_extra_pre_collection)) = in_conftest_startup_hook {
-            if indent <= hook_indent {
-                in_conftest_startup_hook = None;
-            } else {
-                record_conftest_startup_hook_stmt_mutation(
+        if let Some((sym_indent, ref sym_name)) = active_local_symbol {
+            if indent <= sym_indent {
+                active_local_symbol = None;
+            } else if track_local_helpers {
+                let facts = local_symbols.entry(sym_name.clone()).or_default();
+                record_local_symbol_stmt_facts(
                     code,
                     &dynamic_import_aliases,
                     &importlib_aliases,
                     &dynamic_exec_aliases,
-                    is_extra_pre_collection,
-                    summary,
+                    facts,
                 );
             }
         }
@@ -9978,35 +10501,13 @@ fn scan_module_level_fixture_bindings(
                         summary.has_unresolved_wildcard_or_plugin = true;
                         summary.has_dynamic_startup_hook = true;
                     }
-                    if let Some(suite) = inline_suite {
-                        record_conftest_startup_hook_stmt_mutation(
-                            suite,
-                            &dynamic_import_aliases,
-                            &importlib_aliases,
-                            &dynamic_exec_aliases,
-                            false,
-                            summary,
-                        );
-                    } else {
-                        in_conftest_startup_hook = Some((indent, false));
-                    }
+                    startup_hook_seeds.push((fn_name.to_owned(), false));
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode
                     && !site_plugin_mode
                     && is_conftest_pre_collection_hook_name(fn_name)
                 {
-                    if let Some(suite) = extract_def_inline_suite(code) {
-                        record_conftest_startup_hook_stmt_mutation(
-                            suite,
-                            &dynamic_import_aliases,
-                            &importlib_aliases,
-                            &dynamic_exec_aliases,
-                            true,
-                            summary,
-                        );
-                    } else {
-                        in_conftest_startup_hook = Some((indent, true));
-                    }
+                    startup_hook_seeds.push((fn_name.to_owned(), true));
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode && fn_name == "__getattr__" {
                     summary.dynamic_module_scope = true;
@@ -10022,6 +10523,42 @@ fn scan_module_level_fixture_bindings(
                     }
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 }
+                if track_local_helpers {
+                    let facts = local_symbols.entry(fn_name.to_owned()).or_default();
+                    for dec in &active_decorators {
+                        extract_idents_outside_strings_and_comments(
+                            dec,
+                            &mut facts.referenced_idents,
+                        );
+                    }
+                    if let Some((_, tp, params, ret)) = split_def_header_parts(code) {
+                        extract_idents_outside_strings_and_comments(
+                            tp,
+                            &mut facts.referenced_idents,
+                        );
+                        extract_idents_outside_strings_and_comments(
+                            params,
+                            &mut facts.referenced_idents,
+                        );
+                        if let Some(r) = ret {
+                            extract_idents_outside_strings_and_comments(
+                                r,
+                                &mut facts.referenced_idents,
+                            );
+                        }
+                    }
+                    if let Some(suite) = extract_def_inline_suite(code) {
+                        record_local_symbol_stmt_facts(
+                            suite,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            facts,
+                        );
+                    } else {
+                        active_local_symbol = Some((indent, fn_name.to_owned()));
+                    }
+                }
             }
             continue;
         }
@@ -10029,6 +10566,28 @@ fn scan_module_level_fixture_bindings(
             if let Some((cls_name, _)) = parse_class_header(code) {
                 if cls_name == "__name__" {
                     name_shadowed = true;
+                }
+                if track_local_helpers {
+                    let facts = local_symbols.entry(cls_name.clone()).or_default();
+                    for dec in &active_decorators {
+                        extract_idents_outside_strings_and_comments(
+                            dec,
+                            &mut facts.referenced_idents,
+                        );
+                    }
+                    let hdr = find_top_level_colon(code).map_or(code, |c| &code[..c]);
+                    extract_idents_outside_strings_and_comments(hdr, &mut facts.referenced_idents);
+                    if let Some(suite) = extract_header_inline_suite(code) {
+                        record_local_symbol_stmt_facts(
+                            suite,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            facts,
+                        );
+                    } else {
+                        active_local_symbol = Some((indent, cls_name.clone()));
+                    }
                 }
                 summary.known_non_fixture_symbols.insert(cls_name);
             }
@@ -10077,12 +10636,26 @@ fn scan_module_level_fixture_bindings(
                     let top_pkg = mod_name.split('.').next().unwrap_or("");
                     if top_pkg == "importlib" {
                         importlib_aliases.insert(alias.clone());
+                    } else if track_local_helpers
+                        && matches!(top_pkg, "builtins" | "runpy" | "ctypes")
+                    {
+                        imported_mutating_helpers.insert(alias.clone());
                     } else if top_pkg == "pytest" || top_pkg == "_pytest" {
                         pytest_modules.insert(alias.clone());
                     } else if is_known_non_fixture_module_root(top_pkg)
                         && !is_dynamic_stdlib_module(top_pkg)
                     {
                         stdlib_modules.insert(alias.clone());
+                    }
+                    if track_local_helpers && !should_skip_helper_module_probe(0, &mod_name) {
+                        let root_ident = alias.split('.').next().unwrap_or(&alias);
+                        let entry = helper_imported_modules
+                            .entry(root_ident.to_owned())
+                            .or_default();
+                        let pair = (0usize, mod_name.clone());
+                        if !entry.contains(&pair) {
+                            entry.push(pair);
+                        }
                     }
                     module_imports.insert(alias, (0, mod_name));
                 }
@@ -10122,32 +10695,56 @@ fn scan_module_level_fixture_bindings(
                         future_annotations = true;
                     }
                     if top_pkg == "importlib" {
-                        if let ParsedFromImportItems::Named(pairs) = items {
-                            for (orig, alias) in pairs {
-                                if orig == "import_module" {
-                                    dynamic_import_aliases.insert(alias);
+                        match items {
+                            ParsedFromImportItems::Wildcard if track_local_helpers => {
+                                summary.dynamic_module_scope = true;
+                                summary.has_unresolved_wildcard_or_plugin = true;
+                                summary.has_unresolved_package_fixture = true;
+                                summary.has_conftest_plugin_registration = true;
+                            }
+                            ParsedFromImportItems::Named(pairs) => {
+                                for (orig, alias) in pairs {
+                                    if orig == "import_module" {
+                                        if track_local_helpers {
+                                            imported_mutating_helpers.insert(alias.clone());
+                                        }
+                                        dynamic_import_aliases.insert(alias);
+                                    }
                                 }
                             }
+                            ParsedFromImportItems::Wildcard => {}
                         }
                         continue;
                     }
                     if top_pkg == "builtins" {
-                        if let ParsedFromImportItems::Named(pairs) = items {
-                            for (orig, alias) in pairs {
-                                if matches!(
-                                    orig.as_str(),
-                                    "exec"
-                                        | "eval"
-                                        | "__import__"
-                                        | "globals"
-                                        | "locals"
-                                        | "vars"
-                                        | "setattr"
-                                        | "getattr"
-                                ) {
-                                    dynamic_exec_aliases.insert(alias);
+                        match items {
+                            ParsedFromImportItems::Wildcard if track_local_helpers => {
+                                summary.dynamic_module_scope = true;
+                                summary.has_unresolved_wildcard_or_plugin = true;
+                                summary.has_unresolved_package_fixture = true;
+                                summary.has_conftest_plugin_registration = true;
+                            }
+                            ParsedFromImportItems::Named(pairs) => {
+                                for (orig, alias) in pairs {
+                                    if matches!(
+                                        orig.as_str(),
+                                        "exec"
+                                            | "eval"
+                                            | "__import__"
+                                            | "globals"
+                                            | "locals"
+                                            | "vars"
+                                            | "setattr"
+                                            | "getattr"
+                                    ) {
+                                        if track_local_helpers {
+                                            imported_mutating_helpers.insert(alias.clone());
+                                        }
+                                        dynamic_exec_aliases.insert(alias);
+                                    }
                                 }
                             }
+                            ParsedFromImportItems::Wildcard => {}
                         }
                         continue;
                     }
@@ -10161,6 +10758,40 @@ fn scan_module_level_fixture_bindings(
                             }
                         }
                         continue;
+                    }
+                    if top_pkg == "sys" && track_local_helpers {
+                        match items {
+                            ParsedFromImportItems::Wildcard => {
+                                summary.dynamic_module_scope = true;
+                                summary.has_unresolved_wildcard_or_plugin = true;
+                                summary.has_unresolved_package_fixture = true;
+                                summary.has_conftest_plugin_registration = true;
+                            }
+                            ParsedFromImportItems::Named(ref pairs) => {
+                                for (orig, alias) in pairs {
+                                    if matches!(orig.as_str(), "modules" | "_getframe") {
+                                        imported_mutating_helpers.insert(alias.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if top_pkg == "inspect" && track_local_helpers {
+                        match items {
+                            ParsedFromImportItems::Wildcard => {
+                                summary.dynamic_module_scope = true;
+                                summary.has_unresolved_wildcard_or_plugin = true;
+                                summary.has_unresolved_package_fixture = true;
+                                summary.has_conftest_plugin_registration = true;
+                            }
+                            ParsedFromImportItems::Named(ref pairs) => {
+                                for (orig, alias) in pairs {
+                                    if matches!(orig.as_str(), "currentframe" | "stack") {
+                                        imported_mutating_helpers.insert(alias.clone());
+                                    }
+                                }
+                            }
+                        }
                     }
                     if is_known_non_fixture_module_root(top_pkg)
                         && !is_sqlalchemy_testing_import(&mod_name, &items)
@@ -10208,6 +10839,7 @@ fn scan_module_level_fixture_bindings(
                         ctx,
                         depth + 1,
                         site_plugin_mode,
+                        track_local_helpers,
                     );
                     outcome.merge_child(child_out);
                     match items {
@@ -10237,6 +10869,16 @@ fn scan_module_level_fixture_bindings(
                             summary
                                 .known_non_fixture_values
                                 .extend(sub.known_non_fixture_values);
+                            if track_local_helpers {
+                                if sub.is_cycle_placeholder {
+                                    has_cyclic_wildcard_import = true;
+                                }
+                                if sub.is_cycle_placeholder || sub.hit_import_cycle {
+                                    saw_helper_cycle = true;
+                                }
+                                imported_mutating_helpers
+                                    .extend(sub.mutating_helper_symbols.iter().cloned());
+                            }
                             summary.defs.extend(sub.defs);
                         }
                         ParsedFromImportItems::Named(pairs) => {
@@ -10252,19 +10894,50 @@ fn scan_module_level_fixture_bindings(
                             );
                             summary.has_conftest_plugin_registration |=
                                 sub.has_conftest_plugin_registration;
+                            if track_local_helpers
+                                && (sub.is_cycle_placeholder || sub.hit_import_cycle)
+                            {
+                                saw_helper_cycle = true;
+                            }
                             for (orig, alias) in pairs {
-                                if strict_conftest_mode && is_conftest_startup_hook_name(&alias) {
+                                if track_local_helpers
+                                    && (sub.is_cycle_placeholder
+                                        || sub.mutating_helper_symbols.contains(&orig))
+                                {
+                                    imported_mutating_helpers.insert(alias.clone());
+                                }
+                                if strict_conftest_mode
+                                    && (is_conftest_startup_hook_name(&alias)
+                                        || (!site_plugin_mode
+                                            && is_conftest_pre_collection_hook_name(&alias)))
+                                {
                                     summary.has_unresolved_package_fixture |=
                                         sub.has_unresolved_package_fixture;
                                     summary.has_dynamic_startup_hook |=
                                         sub.has_dynamic_startup_hook;
-                                    // If the imported function wasn't recognized as a startup hook
-                                    // under its original name (e.g. `from helpers import init as
-                                    // pytest_configure`), we did not inspect its body for
-                                    // namespace/conftest-registration mutations; fail closed.
-                                    if !is_conftest_startup_hook_name(&orig) {
+                                    if !site_plugin_mode
+                                        && is_conftest_pre_collection_hook_name(&alias)
+                                    {
+                                        summary.dynamic_module_scope |= sub.dynamic_module_scope;
+                                        summary.has_unresolved_wildcard_or_plugin |=
+                                            sub.has_unresolved_wildcard_or_plugin;
+                                    }
+                                    // If the imported function wasn't recognized as a startup /
+                                    // pre-collection hook under its original name (e.g.
+                                    // `from helpers import init as pytest_configure`), we did not
+                                    // inspect it as a hook; fail closed.
+                                    if !(is_conftest_startup_hook_name(&orig)
+                                        || (!site_plugin_mode
+                                            && is_conftest_pre_collection_hook_name(&orig)))
+                                    {
                                         summary.has_unresolved_package_fixture = true;
                                         summary.has_conftest_plugin_registration = true;
+                                        if !site_plugin_mode
+                                            && is_conftest_pre_collection_hook_name(&alias)
+                                        {
+                                            summary.dynamic_module_scope = true;
+                                            summary.has_unresolved_wildcard_or_plugin = true;
+                                        }
                                     }
                                 }
                                 if import_named_fixture_binding(
@@ -10292,6 +10965,15 @@ fn scan_module_level_fixture_bindings(
                                     )
                                     .is_some()
                                     {
+                                        if track_local_helpers {
+                                            let entry = helper_imported_modules
+                                                .entry(alias.clone())
+                                                .or_default();
+                                            let pair = (dots, child_mod.clone());
+                                            if !entry.contains(&pair) {
+                                                entry.push(pair);
+                                            }
+                                        }
                                         module_imports.insert(alias, (dots, child_mod));
                                         continue;
                                     }
@@ -10333,9 +11015,19 @@ fn scan_module_level_fixture_bindings(
                         ParsedFromImportItems::Named(pairs) => {
                             let mut saw_unresolved_symbol = false;
                             for (orig, alias) in pairs {
-                                if strict_conftest_mode && is_conftest_startup_hook_name(&alias) {
+                                if strict_conftest_mode
+                                    && (is_conftest_startup_hook_name(&alias)
+                                        || (!site_plugin_mode
+                                            && is_conftest_pre_collection_hook_name(&alias)))
+                                {
                                     summary.has_unresolved_package_fixture = true;
                                     summary.has_conftest_plugin_registration = true;
+                                    if !site_plugin_mode
+                                        && is_conftest_pre_collection_hook_name(&alias)
+                                    {
+                                        summary.dynamic_module_scope = true;
+                                        summary.has_unresolved_wildcard_or_plugin = true;
+                                    }
                                 }
                                 let child_mod = if mod_name.is_empty() {
                                     orig.clone()
@@ -10353,6 +11045,15 @@ fn scan_module_level_fixture_bindings(
                                 )
                                 .is_some()
                                 {
+                                    if track_local_helpers {
+                                        let entry = helper_imported_modules
+                                            .entry(alias.clone())
+                                            .or_default();
+                                        let pair = (dots, child_mod.clone());
+                                        if !entry.contains(&pair) {
+                                            entry.push(pair);
+                                        }
+                                    }
                                     module_imports.insert(alias, (dots, child_mod));
                                 } else if !site_plugin_mode
                                     && dots == 0
@@ -10408,6 +11109,7 @@ fn scan_module_level_fixture_bindings(
                                 ctx,
                                 depth + 1,
                                 site_plugin_mode,
+                                track_local_helpers,
                             );
                             outcome.merge_child(child_out);
                             summary.dynamic_module_scope |= sub.dynamic_module_scope;
@@ -10461,13 +11163,36 @@ fn scan_module_level_fixture_bindings(
                     if lhs == "__name__" {
                         name_shadowed = true;
                     }
+                    if track_local_helpers {
+                        let facts = local_symbols.entry(lhs.clone()).or_default();
+                        extract_idents_outside_strings_and_comments(
+                            &rhs,
+                            &mut facts.referenced_idents,
+                        );
+                        if matches!(
+                            strip_balanced_outer_parens(&rhs),
+                            "globals"
+                                | "locals"
+                                | "vars"
+                                | "setattr"
+                                | "exec"
+                                | "eval"
+                                | "__import__"
+                        ) || contains_token_outside_strings(&rhs, ".import_module")
+                        {
+                            facts.has_namespace_mutation = true;
+                        }
+                    }
                     if is_module_hook_name(&lhs) {
                         summary.dynamic_module_scope = true;
                         summary.dynamic_package_scope = true;
                         summary.local_dynamic_package_scope = true;
                         continue;
                     }
-                    if strict_conftest_mode && is_conftest_startup_hook_name(&lhs) {
+                    if strict_conftest_mode
+                        && (is_conftest_startup_hook_name(&lhs)
+                            || (!site_plugin_mode && is_conftest_pre_collection_hook_name(&lhs)))
+                    {
                         summary.dynamic_module_scope = true;
                         summary.has_unresolved_wildcard_or_plugin = true;
                         summary.has_dynamic_startup_hook = true;
@@ -10499,6 +11224,7 @@ fn scan_module_level_fixture_bindings(
                                     outcome,
                                     depth,
                                     site_plugin_mode,
+                                    track_local_helpers,
                                     &lhs,
                                     dots,
                                     &mod_name,
@@ -10543,6 +11269,7 @@ fn scan_module_level_fixture_bindings(
                             outcome,
                             depth,
                             site_plugin_mode,
+                            track_local_helpers,
                             &lhs,
                             dots,
                             &mod_name,
@@ -10620,7 +11347,8 @@ fn scan_module_level_fixture_bindings(
                             memo,
                             ctx,
                             depth + 1,
-                            false,
+                            site_plugin_mode,
+                            track_local_helpers,
                         );
                         outcome.merge_child(child_out);
                         if sub.dynamic_module_scope
@@ -10665,6 +11393,269 @@ fn scan_module_level_fixture_bindings(
             }
         }
     }
+
+    if track_local_helpers {
+        let mut probe_cache: HashMap<(usize, String), Option<PathBuf>> = HashMap::new();
+        let mut direct_mutators: HashSet<String> = imported_mutating_helpers;
+        direct_mutators.extend(summary.mutating_helper_symbols.iter().cloned());
+        let mut mod_alias_mutates: HashMap<String, bool> = HashMap::new();
+
+        let check_mod_alias = |ident: &str,
+                               helper_imported_modules: &HashMap<String, Vec<(usize, String)>>,
+                               mod_alias_mutates: &mut HashMap<String, bool>,
+                               active_stack: &mut HashSet<PathBuf>,
+                               memo: &mut LocalFixtureMemo,
+                               ctx: &mut FixtureScanCtx<'_>,
+                               outcome: &mut FixtureScanOutcome,
+                               probe_cache: &mut HashMap<(usize, String), Option<PathBuf>>,
+                               saw_cycle: &mut bool|
+         -> bool {
+            let Some(targets) = helper_imported_modules.get(ident) else {
+                return false;
+            };
+            if let Some(&cached) = mod_alias_mutates.get(ident) {
+                return cached;
+            }
+            let mut mutates = false;
+            for (dots, mod_name) in targets {
+                if should_skip_helper_module_probe(*dots, mod_name) {
+                    continue;
+                }
+                if local_import_has_dynamic_mutation(
+                    root_canon,
+                    file_path,
+                    pythonpath,
+                    active_stack,
+                    memo,
+                    ctx,
+                    outcome,
+                    depth,
+                    site_plugin_mode,
+                    *dots,
+                    mod_name,
+                    None,
+                    probe_cache,
+                    saw_cycle,
+                ) {
+                    mutates = true;
+                    break;
+                }
+            }
+            mod_alias_mutates.insert(ident.to_owned(), mutates);
+            mutates
+        };
+
+        // 1. Propagate namespace mutations and `global` bindings transitively from every startup /
+        //    pre-collection hook through reachable same-file helpers, classes, module aliases, and
+        //    resolved in-repo imports (including order-independent helpers defined later).
+        for (seed_name, is_extra_pre_collection) in &startup_hook_seeds {
+            if has_cyclic_wildcard_import {
+                summary.has_unresolved_package_fixture = true;
+                summary.has_conftest_plugin_registration = true;
+                if *is_extra_pre_collection {
+                    summary.dynamic_module_scope = true;
+                    summary.has_unresolved_wildcard_or_plugin = true;
+                }
+            }
+            let mut visited: HashSet<String> = HashSet::new();
+            let mut stack: Vec<String> = vec![seed_name.clone()];
+            visited.insert(seed_name.clone());
+            while let Some(sym) = stack.pop() {
+                if direct_mutators.contains(&sym) {
+                    summary.has_unresolved_package_fixture = true;
+                    summary.has_conftest_plugin_registration = true;
+                    if *is_extra_pre_collection {
+                        summary.dynamic_module_scope = true;
+                        summary.has_unresolved_wildcard_or_plugin = true;
+                    }
+                }
+                let Some(facts) = local_symbols.get(&sym) else {
+                    continue;
+                };
+                if facts.has_namespace_mutation {
+                    summary.has_unresolved_package_fixture = true;
+                    summary.has_conftest_plugin_registration = true;
+                    if *is_extra_pre_collection {
+                        summary.dynamic_module_scope = true;
+                        summary.has_unresolved_wildcard_or_plugin = true;
+                    }
+                }
+                if facts.has_global_stmt {
+                    // `global <name>` binds into the defining module's own `__dict__`: inside a
+                    // package `conftest.py` it can install a `scope="package", autouse=True`
+                    // fixture (e.g. `global resource; from shared_fixtures import resource`),
+                    // while inside a `pytest_plugins` module ordinary globals stay `Session`-
+                    // scoped unless they declare `pytest_plugins` or a startup/pre-collection hook.
+                    summary.has_unresolved_package_fixture = true;
+                    if *is_extra_pre_collection {
+                        summary.dynamic_module_scope = true;
+                        summary.has_unresolved_wildcard_or_plugin = true;
+                    }
+                }
+                if facts.has_hook_or_plugins_global {
+                    summary.has_conftest_plugin_registration = true;
+                }
+                for (dots, mod_name, orig_opt) in &facts.local_imports {
+                    if local_import_has_dynamic_mutation(
+                        root_canon,
+                        file_path,
+                        pythonpath,
+                        active_stack,
+                        memo,
+                        ctx,
+                        outcome,
+                        depth,
+                        site_plugin_mode,
+                        *dots,
+                        mod_name,
+                        orig_opt.as_deref(),
+                        &mut probe_cache,
+                        &mut saw_helper_cycle,
+                    ) {
+                        summary.has_unresolved_package_fixture = true;
+                        summary.has_conftest_plugin_registration = true;
+                        if *is_extra_pre_collection {
+                            summary.dynamic_module_scope = true;
+                            summary.has_unresolved_wildcard_or_plugin = true;
+                        }
+                    }
+                }
+                for ident in &facts.referenced_idents {
+                    if direct_mutators.contains(ident)
+                        || check_mod_alias(
+                            ident,
+                            &helper_imported_modules,
+                            &mut mod_alias_mutates,
+                            active_stack,
+                            memo,
+                            ctx,
+                            outcome,
+                            &mut probe_cache,
+                            &mut saw_helper_cycle,
+                        )
+                    {
+                        summary.has_unresolved_package_fixture = true;
+                        summary.has_conftest_plugin_registration = true;
+                        if *is_extra_pre_collection {
+                            summary.dynamic_module_scope = true;
+                            summary.has_unresolved_wildcard_or_plugin = true;
+                        }
+                    }
+                    if local_symbols.contains_key(ident) && visited.insert(ident.clone()) {
+                        stack.push(ident.clone());
+                    }
+                }
+            }
+        }
+
+        // 2. When this module is being inspected as an import target (`depth > 0`), record all
+        //    top-level symbols (including re-exported imported helpers and module objects) that
+        //    can transitively reach a dynamic namespace mutation so importing callers
+        //    (`from helper import install` or `from reexport import mut_helper`) propagate them
+        //    across re-export chains. For `conftest.py` modules, `global` writes mutate that
+        //    `conftest.py`'s own fixture namespace even when invoked by a child `conftest.py`.
+        //    Skip at `depth == 0` so unrelated fixtures in top-level `conftest.py` files do not
+        //    trigger recursive scans of app source trees; if a child `conftest.py` imports from a
+        //    memoized `depth == 0` `conftest.py`, the memo upgrades via
+        //    `mutating_helper_symbols_computed`.
+        if depth > 0 {
+            let is_conftest_file = file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("conftest.py"));
+            let mut rev_refs: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut mut_worklist: Vec<String> = Vec::new();
+            for direct in &direct_mutators {
+                if summary.mutating_helper_symbols.insert(direct.clone()) {
+                    mut_worklist.push(direct.clone());
+                }
+            }
+            for alias in helper_imported_modules.keys() {
+                if check_mod_alias(
+                    alias,
+                    &helper_imported_modules,
+                    &mut mod_alias_mutates,
+                    active_stack,
+                    memo,
+                    ctx,
+                    outcome,
+                    &mut probe_cache,
+                    &mut saw_helper_cycle,
+                ) && summary.mutating_helper_symbols.insert(alias.clone())
+                {
+                    mut_worklist.push(alias.clone());
+                }
+            }
+            for (sym, facts) in &local_symbols {
+                let mut is_mut = has_cyclic_wildcard_import
+                    || facts.has_namespace_mutation
+                    || facts.has_hook_or_plugins_global
+                    || (is_conftest_file && facts.has_global_stmt)
+                    || direct_mutators.contains(sym)
+                    || facts.referenced_idents.iter().any(|id| {
+                        direct_mutators.contains(id)
+                            || check_mod_alias(
+                                id,
+                                &helper_imported_modules,
+                                &mut mod_alias_mutates,
+                                active_stack,
+                                memo,
+                                ctx,
+                                outcome,
+                                &mut probe_cache,
+                                &mut saw_helper_cycle,
+                            )
+                    });
+                if !is_mut {
+                    for (dots, mod_name, orig_opt) in &facts.local_imports {
+                        if local_import_has_dynamic_mutation(
+                            root_canon,
+                            file_path,
+                            pythonpath,
+                            active_stack,
+                            memo,
+                            ctx,
+                            outcome,
+                            depth,
+                            site_plugin_mode,
+                            *dots,
+                            mod_name,
+                            orig_opt.as_deref(),
+                            &mut probe_cache,
+                            &mut saw_helper_cycle,
+                        ) {
+                            is_mut = true;
+                            break;
+                        }
+                    }
+                }
+                if is_mut && summary.mutating_helper_symbols.insert(sym.clone()) {
+                    mut_worklist.push(sym.clone());
+                }
+                for ident in &facts.referenced_idents {
+                    if local_symbols.contains_key(ident) {
+                        rev_refs
+                            .entry(ident.as_str())
+                            .or_default()
+                            .push(sym.as_str());
+                    }
+                }
+            }
+            while let Some(callee) = mut_worklist.pop() {
+                if let Some(callers) = rev_refs.get(callee.as_str()) {
+                    for &caller in callers {
+                        if summary.mutating_helper_symbols.insert(caller.to_owned()) {
+                            mut_worklist.push(caller.to_owned());
+                        }
+                    }
+                }
+            }
+            summary.hit_import_cycle |= saw_helper_cycle;
+            summary.mutating_helper_symbols_computed = !summary.hit_import_cycle;
+        } else {
+            summary.hit_import_cycle |= saw_helper_cycle;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10677,6 +11668,7 @@ fn parse_module_fixtures_recursive_inner(
     ctx: &mut FixtureScanCtx<'_>,
     depth: usize,
     site_plugin_mode: bool,
+    track_local_helpers: bool,
 ) -> (ConftestFixtureSummary, FixtureScanOutcome) {
     if depth >= 8 {
         let canon = canonicalize_with_cache(file_path, ctx.shared);
@@ -10688,6 +11680,7 @@ fn parse_module_fixtures_recursive_inner(
                 has_unresolved_wildcard_or_plugin: true,
                 has_unresolved_package_fixture: true,
                 has_conftest_plugin_registration: true,
+                mutating_helper_symbols_computed: true,
                 ..ConftestFixtureSummary::default()
             },
             FixtureScanOutcome {
@@ -10706,23 +11699,35 @@ fn parse_module_fixtures_recursive_inner(
             ..FixtureScanOutcome::default()
         };
         out.open_cycle_ancestors.insert(canon);
-        return (ConftestFixtureSummary::default(), out);
+        return (
+            ConftestFixtureSummary {
+                is_cycle_placeholder: true,
+                hit_import_cycle: true,
+                ..ConftestFixtureSummary::default()
+            },
+            out,
+        );
     }
+    let compute_mutating_helpers = track_local_helpers && !site_plugin_mode && depth > 0;
     let cache_key = FixtureCacheKey {
         canon: canon.clone(),
         parent_dir: file_path.parent().map(Path::to_path_buf),
         site_plugin_mode,
+        track_local_helpers,
+        compute_mutating_helpers,
     };
     if let Some(entries) = memo.get(&cache_key)
-        && let Some((_, cached_sum, cached_out)) = entries
-            .iter()
-            .find(|(d, _, o)| o.reusable_for_local(*d, depth, active_stack))
+        && let Some((_, cached_sum, cached_out)) = entries.iter().find(|(d, s, o)| {
+            (!compute_mutating_helpers || s.mutating_helper_symbols_computed)
+                && o.reusable_for_local(*d, depth, active_stack)
+        })
     {
         return (cached_sum.clone(), cached_out.clone());
     }
     if ctx.recorder.is_none()
         && let Some(shared) = ctx.shared
         && let Some(hit) = shared.lookup_fixture(&cache_key, depth, active_stack)
+        && (!compute_mutating_helpers || hit.0.mutating_helper_symbols_computed)
     {
         return hit;
     }
@@ -10767,6 +11772,7 @@ fn parse_module_fixtures_recursive_inner(
         depth,
         true,
         site_plugin_mode,
+        track_local_helpers,
         &mut summary,
     );
 
@@ -11258,6 +12264,7 @@ fn resolve_test_file_direct_fixture_imports(
         &mut ctx,
         &mut outcome,
         0,
+        false,
         false,
         false,
         &mut summary,
@@ -12663,6 +13670,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                         &mut ctx,
                         0,
                         is_ext_plugin,
+                        !is_ext_plugin,
                     );
                     if let (Some(tp_str), Some(tc_str), Some(roots_str), Some(recorded)) = (
                         target.to_str(),
@@ -12706,6 +13714,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                     &mut ctx,
                     0,
                     is_ext_plugin,
+                    !is_ext_plugin,
                 )
                 .0
             };
@@ -15397,6 +16406,7 @@ fn resolve_effective_conftest_module_scope<'a>(
                         &mut ctx,
                         0,
                         false,
+                        true,
                     )
                     .0
                 } else {
