@@ -3629,6 +3629,30 @@ fn collect_verified_whole_module_aliases(
         return aliases;
     }
 
+    fn prune_attr_mutation_roots(expr: &Expr, aliases: &mut BTreeSet<String>) {
+        match expr {
+            Expr::Attribute(a) => {
+                let mut root = a.value.as_ref();
+                while let Expr::Attribute(parent) = root {
+                    root = parent.value.as_ref();
+                }
+                if let Expr::Name(n) = root {
+                    aliases.remove(n.id.as_str());
+                }
+            }
+            Expr::Tuple(t) => t
+                .elts
+                .iter()
+                .for_each(|e| prune_attr_mutation_roots(e, aliases)),
+            Expr::List(l) => l
+                .elts
+                .iter()
+                .for_each(|e| prune_attr_mutation_roots(e, aliases)),
+            Expr::Starred(s) => prune_attr_mutation_roots(&s.value, aliases),
+            _ => {}
+        }
+    }
+
     fn prune_params(params: &Parameters, aliases: &mut BTreeSet<String>) {
         for p in params
             .posonlyargs
@@ -3711,6 +3735,7 @@ fn collect_verified_whole_module_aliases(
                     collect_target_bound_names(&g.target, &mut |name| {
                         aliases.remove(name);
                     });
+                    prune_attr_mutation_roots(&g.target, aliases);
                     prune_expr(&g.iter, aliases);
                     for cond in &g.ifs {
                         prune_expr(cond, aliases);
@@ -3723,6 +3748,7 @@ fn collect_verified_whole_module_aliases(
                     collect_target_bound_names(&g.target, &mut |name| {
                         aliases.remove(name);
                     });
+                    prune_attr_mutation_roots(&g.target, aliases);
                     prune_expr(&g.iter, aliases);
                     for cond in &g.ifs {
                         prune_expr(cond, aliases);
@@ -3735,6 +3761,7 @@ fn collect_verified_whole_module_aliases(
                     collect_target_bound_names(&g.target, &mut |name| {
                         aliases.remove(name);
                     });
+                    prune_attr_mutation_roots(&g.target, aliases);
                     prune_expr(&g.iter, aliases);
                     for cond in &g.ifs {
                         prune_expr(cond, aliases);
@@ -3747,6 +3774,7 @@ fn collect_verified_whole_module_aliases(
                     collect_target_bound_names(&g.target, &mut |name| {
                         aliases.remove(name);
                     });
+                    prune_attr_mutation_roots(&g.target, aliases);
                     prune_expr(&g.iter, aliases);
                     for cond in &g.ifs {
                         prune_expr(cond, aliases);
@@ -3855,6 +3883,7 @@ fn collect_verified_whole_module_aliases(
                         collect_target_bound_names(t, &mut |name| {
                             aliases.remove(name);
                         });
+                        prune_attr_mutation_roots(t, aliases);
                         prune_expr(t, aliases);
                     }
                 }
@@ -3918,6 +3947,7 @@ fn collect_verified_whole_module_aliases(
                             collect_target_bound_names(var, &mut |name| {
                                 aliases.remove(name);
                             });
+                            prune_attr_mutation_roots(var, aliases);
                         }
                     }
                     prune_stmts(&w.body, true, aliases);
@@ -3926,6 +3956,7 @@ fn collect_verified_whole_module_aliases(
                     collect_target_bound_names(&f.target, &mut |name| {
                         aliases.remove(name);
                     });
+                    prune_attr_mutation_roots(&f.target, aliases);
                     prune_expr(&f.iter, aliases);
                     prune_stmts(&f.body, true, aliases);
                     prune_stmts(&f.orelse, true, aliases);
@@ -3956,10 +3987,14 @@ fn collect_verified_whole_module_aliases(
                     }
                 }
                 Stmt::Assign(a) => {
-                    a.targets.iter().for_each(|t| prune_expr(t, aliases));
+                    for t in &a.targets {
+                        prune_attr_mutation_roots(t, aliases);
+                        prune_expr(t, aliases);
+                    }
                     prune_expr(&a.value, aliases);
                 }
                 Stmt::AnnAssign(a) => {
+                    prune_attr_mutation_roots(&a.target, aliases);
                     prune_expr(&a.target, aliases);
                     prune_expr(&a.annotation, aliases);
                     if let Some(ref v) = a.value {
@@ -3967,6 +4002,7 @@ fn collect_verified_whole_module_aliases(
                     }
                 }
                 Stmt::AugAssign(a) => {
+                    prune_attr_mutation_roots(&a.target, aliases);
                     prune_expr(&a.target, aliases);
                     prune_expr(&a.value, aliases);
                 }
@@ -4055,22 +4091,27 @@ fn constant_namespace_lookup(expr: &Expr) -> Option<(&str, &str)> {
     Some((name.id.as_str(), key))
 }
 
-fn is_namespace_inspector(name: &str) -> bool {
+fn is_annotation_evaluator(name: &str) -> bool {
     matches!(
         name,
-        "__getattribute__"
-            | "__getattr__"
-            | "attrgetter"
-            | "methodcaller"
-            | "get_type_hints"
-            | "get_annotations"
-            | "getmembers"
-            | "getmembers_static"
-            | "getmodule"
-            | "getattr_static"
-            | "getclosurevars"
-            | "evaluate_forward_ref"
+        "get_type_hints" | "get_annotations" | "evaluate_forward_ref" | "call_evaluate_function"
     )
+}
+
+fn is_namespace_inspector(name: &str) -> bool {
+    is_annotation_evaluator(name)
+        || matches!(
+            name,
+            "__getattribute__"
+                | "__getattr__"
+                | "attrgetter"
+                | "methodcaller"
+                | "getmembers"
+                | "getmembers_static"
+                | "getmodule"
+                | "getattr_static"
+                | "getclosurevars"
+        )
 }
 
 fn is_namespace_container(name: &str) -> bool {
@@ -5201,11 +5242,16 @@ impl ExtractCtx<'_> {
         // A from-import reads an attribute just like `module.__dict__`. Inspect the
         // original name before aliasing or returning for a relative import: an escaped
         // namespace/inspector can dispatch through strings invisible to name references.
-        if imp.names.iter().any(|alias| {
-            is_namespace_container(alias.name.as_str())
-                || is_namespace_inspector(alias.name.as_str())
-        }) {
-            self.uses_unresolved_namespace = true;
+        for alias in &imp.names {
+            let orig = alias.name.as_str();
+            if is_namespace_container(orig) || is_namespace_inspector(orig) {
+                self.uses_unresolved_namespace = true;
+            }
+            if is_annotation_evaluator(orig) {
+                self.uses_unresolvable_dynamic_import = true;
+                self.dynamic_import_reasons
+                    .insert(format!("eval_annotations:{orig}"));
+            }
         }
         if imp.level > 0 {
             return;
@@ -5223,13 +5269,19 @@ impl ExtractCtx<'_> {
         {
             self.uses_source_introspection = true;
         }
-        if mod_name == "builtins"
-            && imp.names.iter().any(|alias| {
-                is_reflection_builtin(alias.name.as_str()) || alias.name.as_str() == "*"
-            })
-        {
-            // Aliased or escaped builtins cannot be proved by a local constant lookup.
-            self.uses_unresolved_namespace = true;
+        if mod_name == "builtins" {
+            for alias in &imp.names {
+                let orig = alias.name.as_str();
+                if is_reflection_builtin(orig) || orig == "*" {
+                    // Aliased or escaped builtins cannot be proved by a local constant lookup.
+                    self.uses_unresolved_namespace = true;
+                }
+                if matches!(orig, "eval" | "exec" | "*") {
+                    self.uses_dynamic_file_exec = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("builtins.{orig}"));
+                }
+            }
         }
         if matches!(
             mod_name,
@@ -5246,6 +5298,15 @@ impl ExtractCtx<'_> {
             .any(|alias| is_namespace_inspector(alias.name.as_str()) || alias.name.as_str() == "*")
         {
             self.uses_unresolved_namespace = true;
+        }
+        if matches!(
+            mod_name,
+            "inspect" | "typing" | "typing_extensions" | "annotationlib"
+        ) && imp.names.iter().any(|alias| alias.name.as_str() == "*")
+        {
+            self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert(format!("eval_annotations:{mod_name}.*"));
         }
         for alias in &imp.names {
             let orig = alias.name.as_str();
@@ -6852,6 +6913,16 @@ impl ExtractCtx<'_> {
                 {
                     self.uses_unresolved_namespace = true;
                 }
+                if is_annotation_evaluator(a.attr.as_str()) {
+                    self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("eval_annotations:{}", a.attr.as_str()));
+                }
+                if builtin_reflection && matches!(a.attr.as_str(), "eval" | "exec") {
+                    self.uses_dynamic_file_exec = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("builtins.{}", a.attr.as_str()));
+                }
                 // Attribute reads include aliased modules and readers passed as values,
                 // such as `reader = i.getsource`; a call-name check cannot see those.
                 if is_checkout_location_attr(a.attr.as_str()) {
@@ -7102,6 +7173,11 @@ impl ExtractCtx<'_> {
         {
             self.uses_unresolved_namespace = true;
         }
+        if is_annotation_evaluator(attr_name) {
+            self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert(format!("eval_annotations:{attr_name}"));
+        }
         if is_checkout_location_attr(attr_name) {
             push_checkout_loc_tag(taints);
         }
@@ -7257,6 +7333,9 @@ impl ExtractCtx<'_> {
                 "urlopen" => {
                     Self::push_taint_unique(taints, "network:urllib.request.urlopen".to_owned());
                 }
+                "get" | "post" | "put" | "delete" | "patch" | "request" => {
+                    Self::push_taint_unique(taints, format!("network:getattr.{attr_name}"));
+                }
                 _ => {}
             }
         }
@@ -7277,10 +7356,18 @@ impl ExtractCtx<'_> {
             self.dynamic_import_reasons
                 .insert(format!("getattr.{attr_name}"));
         }
-        if attr_name == "import_module" {
+        if matches!(
+            attr_name,
+            "import_module"
+                | "__import__"
+                | "import_string"
+                | "resolve_name"
+                | "iter_modules"
+                | "walk_packages"
+        ) {
             self.uses_unresolvable_dynamic_import = true;
             self.dynamic_import_reasons
-                .insert("getattr.import_module".to_owned());
+                .insert(format!("getattr.{attr_name}"));
         }
         if matches!(
             attr_name,
@@ -7317,6 +7404,18 @@ impl ExtractCtx<'_> {
             || n.id.as_str() == "__builtins__"
         {
             self.uses_unresolved_namespace = true;
+        }
+        if is_annotation_evaluator(n.id.as_str()) {
+            self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert(format!("eval_annotations:{}", n.id.as_str()));
+        }
+        if matches!(n.ctx, ast::ExprContext::Load)
+            && matches!(n.id.as_str(), "eval" | "exec")
+            && !self.namespace_bindings.contains(n.id.as_str())
+        {
+            self.uses_dynamic_file_exec = true;
+            self.dynamic_import_reasons.insert(n.id.to_string());
         }
         if let Some(canon) = self.resolve_dynamic_import_callee(n.id.as_str()) {
             self.uses_unresolvable_dynamic_import = true;

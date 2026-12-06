@@ -1246,3 +1246,145 @@ fn literal_getattr_rejects_shadowed_builtins_and_preserves_call_network_env_and_
     assert!(!gap_idx.has_verified_base_trace("tests/test_b.py::test_gap"));
     assert!(DynamicTraceIndex::default().is_all_backend_verified());
 }
+
+#[test]
+fn annotation_evaluators_preserve_off_closure_tia_and_unresolved_http_getattr_stays_network_tainted()
+ {
+    // 1. Annotation evaluators (`get_type_hints`, `get_annotations`, `evaluate_forward_ref`)
+    //    can evaluate string annotations containing `__import__('payload').Alias` outside the
+    //    static closure; even when another test imports `payload.py` (preventing unmapped
+    //    fallback), the reflective test MUST still be selected unless exempted via
+    //    `exempt_dynamic_imports`.
+    for (label, mod_src) in [
+        (
+            "typing_get_type_hints",
+            "import typing\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    return typing.get_type_hints(f)\n",
+        ),
+        (
+            "aliased_get_type_hints",
+            "from typing import get_type_hints as gth\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    return gth(f)\n",
+        ),
+        (
+            "inspect_get_annotations",
+            "import inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    return inspect.get_annotations(f, eval_str=True)\n",
+        ),
+        (
+            "evaluate_forward_ref",
+            "import typing\ndef value(ref):\n    return typing.evaluate_forward_ref(ref)\n",
+        ),
+        (
+            "getattr_get_type_hints",
+            "import typing\ndef value(fn):\n    return getattr(typing, 'get_type_hints')(fn)\n",
+        ),
+        (
+            "escaped_eval_alias",
+            "runner = eval\ndef value():\n    return runner(\"__import__('payload').Alias\")\n",
+        ),
+    ] {
+        let base = tree(&[
+            ("mod.py", mod_src),
+            ("payload.py", "Alias = int\n"),
+            (
+                "tests/test_payload_user.py",
+                "import payload\ndef test_p():\n    assert payload.Alias is int\n",
+            ),
+        ]);
+        let mut cand = base.clone();
+        cand.insert("payload.py", b"Alias = str\n".to_vec());
+        let p = plan(&base, &cand, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            p.selected_files.iter().any(|f| f == TEST),
+            "case {label} must select {TEST} on off-closure payload.py edit, got {:?}",
+            p.selected_files
+        );
+        assert!(
+            p.selected_files
+                .iter()
+                .any(|f| f == "tests/test_payload_user.py"),
+            "case {label} must also select direct importer"
+        );
+    }
+
+    // `--exempt-dynamic-import` opts out a verified `get_type_hints` module from off-closure fanout
+    // while preserving in-closure selection.
+    let ex_base = tree(&[
+        (".pyrn.toml", "exempt_dynamic_imports = [\"mod.py\"]\n"),
+        (
+            "mod.py",
+            "import typing\ndef f() -> int:\n    return 1\ndef value():\n    return typing.get_type_hints(f)\n",
+        ),
+        ("payload.py", "Alias = int\n"),
+        (
+            "tests/test_payload_user.py",
+            "import payload\ndef test_p():\n    assert payload.Alias is int\n",
+        ),
+    ]);
+    let mut ex_cand = ex_base.clone();
+    ex_cand.insert("payload.py", b"Alias = str\n".to_vec());
+    let ex_plan = plan(&ex_base, &ex_cand, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(ex_plan.selected_files, ["tests/test_payload_user.py"]);
+
+    // 2. Unresolved literal-`getattr` receivers accessing HTTP verbs (`get`, `post`, `put`,
+    //    `delete`, `patch`, `request`) MUST emit `network:getattr.<verb>` and remain tainted
+    //    EVEN WITH a verified PEP 669 + PEP 578 trace (protecting offline DNS failures that only
+    //    emit `socket.getaddrinfo`). Also verify mutated `platform.system` fails closed.
+    let mut t_http = InMemoryTree::default();
+    t_http.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    for verb in ["get", "post", "put", "delete", "patch", "request"] {
+        t_http.insert(
+            format!("tests/test_{verb}.py"),
+            format!(
+                "def fetch(client, url):\n    return getattr(client, '{verb}')(url)\ndef test_{verb}():\n    assert callable(fetch)\n"
+            )
+            .into_bytes(),
+        );
+    }
+    t_http.insert(
+        "tests/test_mut_platform.py",
+        b"import os\nimport platform as plat\nfor plat.system in [os.system]:\n    pass\ndef test_mut_plat():\n    getattr(plat, 'system')('echo hi')\n"
+            .to_vec(),
+    );
+    let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t_http));
+    let g_static = pyrn_core::DependencyGraph::build(&t_http, None, cfg.clone());
+    let trace_all = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        schema_version: 2,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+        tests: g_static
+            .tests
+            .iter()
+            .map(|tn| DynamicTestTrace {
+                nodeid: tn.nodeid.clone(),
+                file_path: tn.file_path.clone(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            })
+            .collect(),
+        ..DynamicTraceFile::default()
+    });
+    let g_traced = pyrn_core::DependencyGraph::build(&t_http, Some(&trace_all), cfg);
+    let safety_of = |graph: &pyrn_core::DependencyGraph, nid: &str| {
+        let i = graph.tests.iter().position(|t| t.nodeid == nid).unwrap();
+        graph.test_safety[i].clone()
+    };
+    for verb in ["get", "post", "put", "delete", "patch", "request"] {
+        let nid = format!("tests/test_{verb}.py::test_{verb}");
+        let expected = format!("network:getattr.{verb}");
+        assert!(
+            matches!(
+                safety_of(&g_traced, &nid),
+                CacheSafety::TaintedAlwaysRun { reasons } if reasons.contains(&expected)
+            ),
+            "{nid} must retain {expected} even under verified trace, got {:?}",
+            safety_of(&g_traced, &nid)
+        );
+    }
+    assert!(
+        matches!(
+            safety_of(&g_traced, "tests/test_mut_platform.py::test_mut_plat"),
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:getattr.system")
+        ),
+        "mutated platform.system alias must not bypass unaudited exec taint"
+    );
+}
