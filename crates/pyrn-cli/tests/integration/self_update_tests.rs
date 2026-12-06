@@ -9,6 +9,7 @@ fn standalone_self_update_dry_run_preserves_install_dir_and_strips_v_prefix() {
     let exe_name = if cfg!(windows) { "pyrn.exe" } else { "pyrn" };
     let copied_exe = dir.path().join(exe_name);
     fs::copy(env!("CARGO_BIN_EXE_pyrn"), &copied_exe).expect("copy pyrn binary");
+    crate::write_standalone_receipt(&copied_exe, env!("CARGO_PKG_VERSION"));
 
     // Seed a stale `.pyrn-install.<guid>\previous.exe` backup and verify `self status` prunes it.
     let stale_dir = dir

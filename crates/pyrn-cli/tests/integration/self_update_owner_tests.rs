@@ -885,6 +885,7 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
     fs::create_dir_all(&standalone_dir).expect("create standalone dir");
     let standalone_exe = standalone_dir.join(tool_exe_name);
     fs::copy(env!("CARGO_BIN_EXE_pyrn"), &standalone_exe).expect("copy standalone binary");
+    crate::write_standalone_receipt(&standalone_exe, env!("CARGO_PKG_VERSION"));
 
     // Direct run with spoofed PYRN_LAUNCHER_* vars pointing to another binary must stay standalone.
     let mut standalone_status_cmd = Command::new(&standalone_exe);

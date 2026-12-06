@@ -55,6 +55,20 @@ valid_version() {
     printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 }
 
+semver_lt() {
+    IFS=. read -r a1 a2 a3 <<EOF
+$1
+EOF
+    IFS=. read -r b1 b2 b3 <<EOF
+$2
+EOF
+    [ "$a1" -lt "$b1" ] && return 0
+    [ "$a1" -gt "$b1" ] && return 1
+    [ "$a2" -lt "$b2" ] && return 0
+    [ "$a2" -gt "$b2" ] && return 1
+    [ "$a3" -lt "$b3" ]
+}
+
 # Read one Location header from the last HTTP response. GNU Wget indents response headers
 # and separately echoes "Location: ... [following]" as a progress message.
 redirect_url() {
@@ -204,6 +218,8 @@ install_pyrn() (
         shift
     done
     if [ -n "$version" ]; then valid_version "$version" || die 'PYRN_VERSION must be a final X.Y.Z release'; fi
+    explicit_version=0
+    [ -z "$version" ] || explicit_version=1
     case "$method" in python) install_python; exit ;; native|auto) ;; *) die 'unknown PYRN_INSTALL_METHOD' ;; esac
     if [ -z "$dir" ]; then
         [ -n "${HOME:-}" ] || die 'set --install-dir or PYRN_INSTALL_DIR when HOME is unavailable'
@@ -252,6 +268,11 @@ install_pyrn() (
     release=$version
     if [ -z "$release" ]; then
         release=$(latest_tag) || die 'cannot identify the latest release; specify --version X.Y.Z or select --python'
+    fi
+    if [ "$explicit_version" = 0 ] && [ -n "${PYRN_CURRENT_VERSION:-}" ] && valid_version "$PYRN_CURRENT_VERSION"; then
+        if semver_lt "$release" "$PYRN_CURRENT_VERSION"; then
+            die "refusing to downgrade pyrn from $PYRN_CURRENT_VERSION to $release; specify --version $release to downgrade explicitly"
+        fi
     fi
     asset="pyrn-$release-$arch-$os.$ext"
     manifest_name="pyrn-v$release-sha256.txt"
@@ -302,6 +323,9 @@ install_pyrn() (
         oldsum=$(sha256 "$dest") || die 'cannot verify installed executable'
         printf 'pyrn-native-install-v1 %s\n%s  %s\n' "$previous" "$oldsum" "$exe" > "$tmp/old-receipt"
         cmp -s "$tmp/old-receipt" "$receipt" || die 'installed executable or receipt has changed'
+        if [ "$explicit_version" = 0 ] && semver_lt "$release" "$previous"; then
+            die "refusing to downgrade pyrn from $previous to $release; specify --version $release to downgrade explicitly"
+        fi
     fi
 
     printf 'pyrn-native-install-v1 %s\n%s  %s\n' "$release" "$actual_bin" "$exe" > "$tmp/receipt"

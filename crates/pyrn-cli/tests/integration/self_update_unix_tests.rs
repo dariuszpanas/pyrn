@@ -222,6 +222,7 @@ impl UnixStandaloneFixture {
 
         let standalone_exe = standalone_dir.join("pyrn");
         fs::copy(env!("CARGO_BIN_EXE_pyrn"), &standalone_exe).expect("copy pyrn binary");
+        crate::write_standalone_receipt(&standalone_exe, env!("CARGO_PKG_VERSION"));
         let original_bytes = fs::read(&standalone_exe).expect("read copied pyrn binary");
 
         let fake_curl = fake_bin.join("curl");

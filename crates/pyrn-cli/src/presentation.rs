@@ -726,16 +726,7 @@ impl RichOutput {
         }
 
         // Collection errors panel
-        if !report.collection_errors.is_empty() {
-            let mut body = Text::new();
-            for err in report.collection_errors.iter().take(5) {
-                for line in err.lines().take(8) {
-                    body.push(format!("{line}\n"));
-                }
-            }
-            let ctitle = format!("Collection Errors ({})", report.collection_errors.len());
-            self.append(&self.panel(&ctitle, body, Style::new().foreground(Color::Red).bold()));
-        }
+        self.render_collection_errors_panel(&report.collection_errors, show_failures, verbose, tb);
 
         // Slow diagnostics panel
         if top_slow > 0 && !report.results.is_empty() {
@@ -1194,8 +1185,101 @@ impl RichOutput {
         ));
     }
 
+    fn render_collection_errors_panel(
+        &mut self,
+        errors: &[String],
+        show_failures: usize,
+        verbose: u8,
+        tb_style: TracebackStyle,
+    ) {
+        if errors.is_empty() {
+            return;
+        }
+        let effective_tb =
+            if verbose >= 2 && matches!(tb_style, TracebackStyle::Auto | TracebackStyle::Short) {
+                TracebackStyle::Long
+            } else {
+                tb_style
+            };
+        let limit = if verbose >= 2 || matches!(effective_tb, TracebackStyle::Long) {
+            errors.len()
+        } else {
+            show_failures.max(1)
+        };
+
+        let mut body = Text::new();
+        for (idx, err) in errors.iter().take(limit).enumerate() {
+            if idx > 0 {
+                body.push("\n");
+            }
+            let Some(header) = err.lines().next() else {
+                continue;
+            };
+            body.push_styled(
+                format!("{header}\n"),
+                Style::new().foreground(Color::Red).bold(),
+            );
+            let after_header = &err[header.len()..];
+            let rest = after_header
+                .strip_prefix("\r\n")
+                .or_else(|| after_header.strip_prefix('\n'))
+                .unwrap_or(after_header);
+            if rest.trim().is_empty() {
+                continue;
+            }
+            let (tb_part, sections_part) = split_longrepr_sections(rest);
+            match effective_tb {
+                TracebackStyle::No => {}
+                TracebackStyle::Line => {
+                    if let Some(one_line) = extract_one_line_summary(tb_part) {
+                        body.push_styled(
+                            format!("  {one_line}\n"),
+                            Style::new().foreground(Color::Red),
+                        );
+                    }
+                }
+                TracebackStyle::Short => {
+                    push_traceback_lines(&mut body, tb_part, Some(8));
+                    if let Some(secs) = sections_part {
+                        push_captured_sections(&mut body, secs, Some(8));
+                    }
+                }
+                TracebackStyle::Auto => {
+                    push_traceback_lines(&mut body, tb_part, Some(14));
+                    if let Some(secs) = sections_part {
+                        push_captured_sections(&mut body, secs, Some(16));
+                    }
+                }
+                TracebackStyle::Long => {
+                    push_traceback_lines(&mut body, tb_part, None);
+                    if let Some(secs) = sections_part {
+                        push_captured_sections(&mut body, secs, None);
+                    }
+                }
+            }
+        }
+        if errors.len() > limit {
+            let omitted = errors.len() - limit;
+            body.push_styled(
+                format!(
+                    "... ({omitted} more collection errors omitted; use --show-failures or -vv to view all)\n"
+                ),
+                Style::new().dim(),
+            );
+        }
+        let ctitle = format!("Collection Errors ({})", errors.len());
+        self.append(&self.panel(&ctitle, body, Style::new().foreground(Color::Red).bold()));
+    }
+
     /// Render `--collect-only` / `--co` output listing exact collected pytest nodeids.
-    pub fn render_collect_only(&mut self, report: &RunReport, tia_zero_impact: bool) {
+    pub fn render_collect_only(
+        &mut self,
+        report: &RunReport,
+        tia_zero_impact: bool,
+        show_failures: usize,
+        verbose: u8,
+        tb_style: TracebackStyle,
+    ) {
         for nid in &report.collected_nodeids {
             self.buffer.push_str(nid);
             self.buffer.push('\n');
@@ -1251,16 +1335,12 @@ impl RichOutput {
             border_style,
         ));
 
-        if !report.collection_errors.is_empty() {
-            let mut body = Text::new();
-            for err in report.collection_errors.iter().take(5) {
-                for line in err.lines().take(8) {
-                    body.push(format!("{line}\n"));
-                }
-            }
-            let ctitle = format!("Collection Errors ({})", report.collection_errors.len());
-            self.append(&self.panel(&ctitle, body, Style::new().foreground(Color::Red).bold()));
-        }
+        self.render_collection_errors_panel(
+            &report.collection_errors,
+            show_failures,
+            verbose,
+            tb_style,
+        );
     }
 
     /// Render `pyrn config show` output.

@@ -29,6 +29,17 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Harden the wheel launcher (`pyrn.entrypoint`) to wait across `KeyboardInterrupt` via
+  `subprocess.Popen` so the Rust supervisor completes worker, daemon, and sandbox cleanup on
+  `Ctrl-C` and report binary-launch `OSError`s with exit code `2`; stage locked Windows `.exe`
+  replacements and verified `install.ps1` downloads in `pyrn self update` while enforcing
+  `.pyrn-native-receipt` `"standalone"` vs `"external"` classification, `PYRN_INSTALL_DIR` status
+  hints, and silent-downgrade guards; preserve `HKCU\Environment` `Path` `REG_EXPAND_SZ` entries in
+  `docs/install.ps1`; probe Python candidates (`-I -S -c pass`), add a pure-`awk` receipt fallback
+  for Python-free `plan` jobs, and expose `deselect`, `tia-exclude`, and `exempt-dynamic-import` in
+  `action.yml`; and skip pytest-less `pre-commit`/tool `VIRTUAL_ENV`s, reconcile `--fail-on-empty`
+  / `--lf --lfnf none` verdicts and NDJSON streams, and preserve trailing tracebacks in
+  `Collection Errors` (`#159`).
 - Propagate import-time `_import_taints_by_file` and collection-time `subprocess.Popen` /
   `socket.connect` taints for imported non-test modules across persistent worker units (and port
   collection capture to standalone `pytest_pyrn_trace.py`), hook `os._Environ.__iter__` and `.copy`

@@ -15,6 +15,9 @@ _LAUNCHER_ENV_KEYS = (
     "PYRN_LAUNCHER_INSTALLER",
 )
 
+_WIN_STATUS_CONTROL_C_EXIT = 0xC000013A
+_WIN_STATUS_CONTROL_C_EXIT_SIGNED = -1073741510
+
 
 def _bundled_candidates() -> list[Path]:
     import pyrn
@@ -89,13 +92,26 @@ def find_pyrn_bin() -> Path:
     candidates.extend(_bundled_candidates())
 
     seen: set[Path] = set()
+    first_os_error: OSError | None = None
     for candidate in candidates:
-        resolved = candidate.resolve()
+        try:
+            resolved = candidate.resolve()
+        except OSError as error:
+            if first_os_error is None:
+                first_os_error = error
+            resolved = Path(os.path.abspath(str(candidate)))
         if resolved in seen:
             continue
         seen.add(resolved)
-        if candidate.is_file():
-            return candidate
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError as error:
+            if first_os_error is None:
+                first_os_error = error
+            continue
+    if first_os_error is not None:
+        raise first_os_error
     raise FileNotFoundError(
         "pyrn installation is missing its native executable. Reinstall the pyrn platform wheel."
     )
@@ -118,16 +134,45 @@ def _launch(args: list[str], *, console: bool) -> int:
     except FileNotFoundError as error:
         print(str(error), file=sys.stderr)
         return 2
+    except OSError as error:
+        print(f"pyrn: failed to locate native executable: {error}", file=sys.stderr)
+        return 2
 
     environment = _launcher_environment(executable)
     if console and os.name == "posix":
-        os.execve(executable, [str(executable), *args], environment)
+        try:
+            os.execve(executable, [str(executable), *args], environment)
+        except OSError as error:
+            print(
+                f"pyrn: failed to execute native executable '{executable}': {error}",
+                file=sys.stderr,
+            )
+            return 2
     return _call(executable, args, environment)
 
 
 def _call(executable: Path, args: list[str], environment: dict[str, str]) -> int:
     try:
-        code = subprocess.call([str(executable), *args], env=environment)
-    except KeyboardInterrupt:
+        proc = subprocess.Popen([str(executable), *args], env=environment)
+    except OSError as error:
+        print(
+            f"pyrn: failed to launch native executable '{executable}': {error}",
+            file=sys.stderr,
+        )
+        return 2
+
+    while True:
+        try:
+            code = proc.wait()
+            break
+        except KeyboardInterrupt:
+            # Wait for the Rust supervisor to finish worker/daemon/sandbox cleanup on SIGINT/Ctrl-C
+            # instead of calling TerminateProcess / SIGKILL via subprocess.call's exception handler.
+            continue
+
+    if os.name == "nt" and code in (
+        _WIN_STATUS_CONTROL_C_EXIT,
+        _WIN_STATUS_CONTROL_C_EXIT_SIGNED,
+    ):
         return 130
     return 128 - code if code < 0 else code

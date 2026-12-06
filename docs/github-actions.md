@@ -117,6 +117,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `tier` | `strict` | TIA confidence tier (`strict`, `transitive`, or `full`). |
 | `markers` | `""` | Pytest marker expression (`-m`) for `run`. |
 | `keyword` | `""` | Pytest keyword expression (`-k`) for `run`. |
+| `deselect` | `""` | Newline-separated pytest nodeids to deselect (`--deselect`) for `run`. |
 | `config-file` | `""` | Explicit pytest configuration file (`-c`) for `run`. |
 | `ignore` | `""` | Newline-separated test paths or directories to ignore (`--ignore`) for `run` and `plan`. |
 | `ignore-glob` | `""` | Newline-separated glob patterns to ignore (`--ignore-glob`) for `run` and `plan`. |
@@ -135,10 +136,12 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `none`, `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
 | `cov-fail-under` | `""` | Minimum coverage percentage required to pass (`--cov-fail-under`; exits `1` when below threshold; implies `--cov-sysmon`). |
 | `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` or `tia: "true"` with coverage capture (`--allow-partial-cov`). |
-| `no-cov` | `"false"` | Disable coverage capture even when configured in `pyproject.toml` / `pytest.toml` / `pytest.ini` or enabled via `--cov-*` flags (`--no-cov`). |
+| `no-cov` | `"false"` | Disable coverage capture even when `cov-*` inputs are also specified (`--no-cov`). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |
 | `base` | `""` | Git base ref for TIA symbol diffing (e.g., `origin/main`). |
 | `changed` | `""` | Comma- or newline-separated explicit changed repository-relative paths. |
+| `tia-exclude` | `""` | Newline-separated paths or globs excluded from triggering TIA selection (`--tia-exclude`; supported by `run` and `plan`). |
+| `exempt-dynamic-import` | `""` | Newline-separated module paths, dotted names, or globs exempted from `dynamic_import_suspect` fan-out (`--exempt-dynamic-import`; supported by `run` and `plan`). |
 | `trace` | `"false"` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers (`--trace`). |
 | `trace-out` | `""` | Output path to write collected dynamic trace JSON (`--trace-out`; implies `--trace`). |
 | `trace-in` | `""` | Pre-existing dynamic trace JSON path to refine TIA edges and cache keys (`--trace-in`; supported by `run` and `plan`). |
@@ -191,7 +194,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `wall-ms` | End-to-end wall-clock runtime in milliseconds. |
 | `fast-path-pct` | Percentage of executed tests handled by the direct fast-path. |
 | `receipt-path` | Persisted `CompactReceipt` path when `receipt-out` is set and written by the current invocation. |
-| `coverage-path` | Merged coverage path when `command: run`, `cov-out` is set, and written by the current invocation. |
+| `coverage-path` | Merged coverage path when `command: run`, `cov-out` (or `COVERAGE_FILE` with coverage enabled) is set, and written by the current invocation. |
 | `junitxml-path` | Written JUnit XML report path when `command: run`, `junitxml` is set, and written by the current invocation. |
 | `trace-path` | Written dynamic trace JSON path when `command: run`, `trace-out` is set, and written by the current invocation. |
 
