@@ -399,6 +399,16 @@ fn unbounded_bigint_formatting_float_coercion_and_nested_class_scope_leaks_inval
             "MASK = ~True\ndef other():\n    return 2\n".to_owned(),
         ),
         (
+            "bitwise invert on bool-and-bool result under -W error",
+            "TEXT = f'{~(1 & False)}'\ndef other():\n    return 1\n".to_owned(),
+            "TEXT = f'{~(True & False)}'\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
+            "bitwise invert on bool-or/xor-bool result under -W error",
+            "MASK = ~(1 | False)\ndef other():\n    return 1\n".to_owned(),
+            "MASK = ~((True | False) ^ True)\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
             "bigint + float OverflowError",
             "VAL = 10 + 1.0\ndef other():\n    return 1\n".to_owned(),
             format!("VAL = {huge_int} + 1.0\ndef other():\n    return 2\n"),
