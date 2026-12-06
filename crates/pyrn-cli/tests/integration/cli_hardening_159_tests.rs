@@ -1627,10 +1627,22 @@ fn install_sh_blocks_silent_downgrade_when_version_is_implicit() {
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut buf = [0u8; 2048];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_bytes = Vec::with_capacity(512);
+                    let mut chunk = [0u8; 256];
+                    while req_bytes.len() < 8192 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_bytes.extend_from_slice(&chunk[..n]);
+                                if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_bytes);
                     let path = req
                         .lines()
                         .next()
@@ -1648,6 +1660,10 @@ fn install_sh_blocks_silent_downgrade_when_version_is_implicit() {
                             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         );
                     }
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    while matches!(stream.read(&mut chunk), Ok(n) if n > 0) {}
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
