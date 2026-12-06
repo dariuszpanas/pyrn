@@ -32,7 +32,7 @@ pub mod git_replay;
 pub use config::{ConftestPolicy, DEFAULT_NORECURSEDIRS, PyrnConfig, UnknownPathPolicy};
 pub use dynamic::{
     AggregatedDynamicDeps, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, SharedFileTrace,
-    TRACE_SCHEMA_VERSION_V2, base_nodeid,
+    TRACE_SCHEMA_VERSION_V2, base_nodeid, is_verified_pep669_audit_backend,
 };
 pub use graph::{
     BuildTimings, CacheSafety, ChangedFileSpec, DJANGO_HUB_PREFIX, DependencyGraph,

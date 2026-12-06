@@ -19,6 +19,18 @@ use crate::tree::normalize_rel_path;
 /// Current dynamic trace schema version (keys-only `env_vars_read`, `file_shared` deduplication).
 pub const TRACE_SCHEMA_VERSION_V2: u32 = 2;
 
+/// Return `true` when `monitoring_backend` attests active Python 3.12+ PEP 669 `sys.monitoring`
+/// bytecode tracing paired with PEP 578 `sys.addaudithook` and `os.environ` read-proxy capture.
+#[must_use]
+pub fn is_verified_pep669_audit_backend(backend: &str) -> bool {
+    let trimmed = backend.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with("no-")
+        && trimmed.contains("sys.monitoring")
+        && trimmed.contains("+audit")
+        && trimmed.contains("+environ")
+}
+
 /// Accept BOTH schema v2 (`["FOO", "BAR"]`) and legacy schema v1 (`{"FOO": "val", "BAR": null}`)
 /// representations for `env_vars_read`, preserving only variable names and discarding any raw
 /// values from legacy files.
@@ -407,9 +419,32 @@ pub struct AggregatedDynamicDeps {
     pub failed_count: usize,
     pub skipped_count: usize,
     pub other_outcome_count: usize,
+    /// True ONLY when at least one trace record was merged for this key and EVERY merged record
+    /// came from a verified PEP 669 `sys.monitoring` + PEP 578 audit + `os.environ` proxy backend
+    /// without `dynamic:sys_monitoring_unavailable` or `dynamic:daemon_untraced_imports`.
+    pub verified_pep669_audit: bool,
+    backend_verified: bool,
+    has_unverified_backend: bool,
+    has_gap_taint: bool,
 }
 
 impl AggregatedDynamicDeps {
+    fn record_verification(&mut self, backend_verified: bool, has_gap_taint: bool) {
+        if backend_verified {
+            if !self.has_unverified_backend {
+                self.backend_verified = true;
+            }
+        } else {
+            self.has_unverified_backend = true;
+            self.backend_verified = false;
+        }
+        if has_gap_taint {
+            self.has_gap_taint = true;
+        }
+        self.verified_pep669_audit =
+            self.backend_verified && !self.has_unverified_backend && !self.has_gap_taint;
+    }
+
     /// True ONLY when at least one variant executed and EVERY observed variant passed.
     /// Guarantees failed, errored, skipped, or partially-failing parametrized families are NEVER cached.
     #[must_use]
@@ -444,14 +479,49 @@ impl DynamicTraceIndex {
         idx
     }
 
+    /// True when `base_nid` has an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578
+    /// dynamic trace with zero monitoring-availability gaps.
+    #[must_use]
+    pub fn has_verified_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid
+            .get(base_nid)
+            .is_some_and(|a| a.verified_pep669_audit && a.dynamic_test_count > 0)
+    }
+
+    /// True when every merged record for `base_nid` came from a verified file-level
+    /// `monitoring_backend` header (independent of per-record `dynamic:*` gap taints, which stay
+    /// persisted in `DynamicTestTrace.taint_reasons` and re-apply on reload).
+    #[must_use]
+    pub fn has_verified_backend_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid.get(base_nid).is_some_and(|a| {
+            a.backend_verified && !a.has_unverified_backend && a.dynamic_test_count > 0
+        })
+    }
+
+    /// True when every indexed base test came from a verified file-level `monitoring_backend`
+    /// header (vacuously `true` for an empty index so merging an empty local trace with a verified
+    /// shared trace preserves verification). Per-record gap taints remain persisted per test.
+    #[must_use]
+    pub fn is_all_backend_verified(&self) -> bool {
+        self.by_base_nodeid
+            .values()
+            .all(|a| a.backend_verified && !a.has_unverified_backend && a.dynamic_test_count > 0)
+    }
+
     pub fn merge(&mut self, trace_file: DynamicTraceFile) {
+        let backend_verified = is_verified_pep669_audit_backend(&trace_file.monitoring_backend);
         let trace_file = trace_file.into_expanded();
         for mut t in trace_file.tests {
             t.file_path = normalize_rel_path(&t.file_path);
             let base = base_nodeid(&t.nodeid);
+            let has_gap_taint = t.taint_reasons.iter().any(|r| {
+                r == "dynamic:sys_monitoring_unavailable" || r == "dynamic:daemon_untraced_imports"
+            });
 
             let file_agg = self.by_test_file.entry(t.file_path.clone()).or_default();
             let base_agg = self.by_base_nodeid.entry(base).or_default();
+            file_agg.record_verification(backend_verified, has_gap_taint);
+            base_agg.record_verification(backend_verified, has_gap_taint);
 
             for py in &t.executed_py_files {
                 let norm = normalize_rel_path(py);

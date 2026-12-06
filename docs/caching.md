@@ -89,18 +89,39 @@ Python code retain semantic comment/format pruning under the strict tier.
 A constant lookup of a known binding, such as `globals()["helper"]()` or
 `globals().get("helper")()`, contributes an ordinary symbol reference. This tracks local and
 imported helpers while preserving precision for unrelated symbols. Constant `locals()` and
-zero-argument `vars()` lookups use the same rule when their binding is known.
+zero-argument `vars()` lookups use the same rule when their binding is known. Unshadowed literal
+`getattr(obj, "ATTR"[, default])` (and `builtins.getattr(...)` with 2–3 non-starred positional
+arguments and no keyword arguments) is treated identically to `obj.ATTR`: benign attributes preserve
+normal precision, while reflective/namespace names (`__dict__`, `__globals__`, `__builtins__`,
+`__subclasses__`, `__code__`, `__closure__`, `__import__`, `modules`, `get_type_hints`, etc.),
+source readers (`inspect.getsource`, `__doc__`), checkout-location attributes (`__file__`, etc.),
+and dynamic-import loader modules remain flagged identically to attribute access.
 
-Computed or escaped namespaces, foreign `__dict__`/`__globals__`/`__builtins__` access, and other
-unproven reflection fail closed. This includes builtin `getattr`, `eval`, and `exec`, indirect
-attribute access through `__getattribute__`, `operator.attrgetter` or `operator.methodcaller`,
-frame namespace access, and annotation inspectors such as `typing.get_type_hints`. Tests with such an
-execution-reachable dependency receive `unresolved_namespace:<path>` safety reasons, use full
-AST dependency closures, and run whenever Python or referenced repository content changes (while
-unreferenced non-Python safe-doc, ignored, and `ChangedSymbols::NonGlobalAssetOnly` linter-config
-edits do not trigger `unresolved_namespace` selection). They are never served
-from or seeded into the passing-result cache. Historical traces cannot remove this uncertainty.
-Namespace access inside a Python file read solely as data does not activate this policy.
+Computed or escaped namespaces, dynamic `getattr`, foreign `__dict__`/`__globals__`/`__builtins__`
+access, and other unproven reflection fail closed without a verified runtime trace. This includes
+non-literal or shadowed `getattr`, `eval`, and `exec`, indirect attribute access through
+`__getattribute__`, `operator.attrgetter` or `operator.methodcaller`, frame namespace access, and
+annotation inspectors such as `typing.get_type_hints`. Tests with such an execution-reachable
+dependency use full `SymbolFilter::All` AST dependency closures (`key.rs`) and disable symbol-level
+TIA pruning for any change inside their unpruned file-level executable closure (including imported
+and dynamically traced modules, and `sys.modules` lookups of imported modules), without triggering
+global fan-out on unrelated `.py` or documentation edits outside their closure. Without an exact
+per-test (`by_base_nodeid`) verified PEP 669 (`sys.monitoring`) + PEP 578 (`sys.addaudithook`) +
+`os.environ` proxy trace—or an explicit `--exempt-dynamic-import` / `[tia].exempt_dynamic_imports`
+exemption on the reflective module—those tests receive `unresolved_namespace:<path>` safety reasons
+and are neither served from nor seeded into the passing-result cache. Once `pyrn --cache` executes
+a test under verified PEP 669 + PEP 578 tracing with zero runtime taints (and no
+`dynamic:sys_monitoring_unavailable` / `dynamic:daemon_untraced_imports` gap), `unresolved_namespace:<path>`
+and PEP-578-audited static `call:*` taints (`subprocess.*`, `Popen`, `os.popen`,
+`create_subprocess_*`) are cleared before seeding so cold run #1 populates CAS and run #2 hits
+immediately while retaining full whole-module AST closure hashing. Unaudited process-spawning calls
+(`os.system`, `os.exec*`, `os.spawn*`, `pty.spawn`), static `network:*` calls (kept tainted because
+offline DNS failures emit `socket.getaddrinfo` without reaching `socket.connect`), configured
+`marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and all runtime `dynamic:*`
+taints always remain `tainted_always_run`.
+Namespace access inside a Python file read solely as data—or inside a verified unexecuted
+`if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
+import time)—does not activate this policy.
 Importing a namespace container or inspector under an alias has the same effect as reading its
 attribute, including relative imports and re-exports. Module lookup through `sys.modules` (with
 module or member aliases) and `inspect.getmodule` also uses this conservative policy. Ordinary
@@ -205,11 +226,10 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 
 - **Configured markers (`marker:<name>`)**: any marker listed in `tainted_markers` in `.pyrn.toml` or `[tool.pyrn]` (default `[]`), whether applied directly, via aliased `from pytest import mark`, inherited from a base `TestCase` class, attached to a transitive fixture, or observed in dynamic traces.
 - **Configured fixtures (`fixture:<name>`)**: any fixture listed in `tainted_fixtures` in `.pyrn.toml` or `[tool.pyrn]` (default `["live_server"]`), whether requested directly, transitively through intermediate fixtures, via `autouse=True`, or via dynamic `request.getfixturevalue(...)` traces.
-- **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.call`, `subprocess.check_output`, `subprocess.check_call`, `os.system`, `os.popen`, `os.exec*`, `os.spawn*`, `pty.spawn`, `create_subprocess_exec`, `create_subprocess_shell` (propagated across module-level preambles, fixture bodies, `TestCase` methods, and symbol-scoped helper closures).
-- **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`, `requests.put`, `requests.delete`, `requests.patch`, `requests.request`, `httpx.get`, `httpx.post` (propagated across module-level preambles, fixture bodies, and symbol-scoped helper closures).
-- **Parse fallback (`parse_fallback`)**: AST parsing failed for the test file.
-- **Unresolved namespace (`unresolved_namespace:<path>`)**: an execution-reachable dependency
-  performs reflective access whose runtime targets cannot be proved from a constant namespace lookup.
+- **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.call`, `subprocess.check_output`, `subprocess.check_call`, `os.system`, `os.popen`, `os.exec*`, `os.spawn*`, `pty.spawn`, `create_subprocess_exec`, `create_subprocess_shell` (propagated across module-level preambles, fixture bodies, `TestCase` methods, and symbol-scoped helper closures; bodies guarded by unshadowed `if ... and __name__ == "__main__":` are excluded while preceding guard expressions remain checked). Calls audited via PEP 578 `subprocess.Popen` (`subprocess.*`, `Popen`, `os.popen`, `create_subprocess_*`) may be cleared by an exact per-test verified PEP 669 + PEP 578 trace with zero runtime taints; `os.system`, `os.exec*`, `os.spawn*`, and `pty.spawn` always stay tainted.
+- **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`, `requests.put`, `requests.delete`, `requests.patch`, `requests.request`, `httpx.get`, `httpx.post` (propagated across module-level preambles, fixture bodies, and symbol-scoped helper closures; always stay tainted because offline DNS failures emit `socket.getaddrinfo` before `socket.connect`).
+- **Parse fallback (`parse_fallback`)**: AST parsing failed for the test file or a reachable dependency (never exempted by `--exempt-dynamic-import` or verified traces).
+- **Unresolved namespace (`unresolved_namespace:<path>`)**: an execution-reachable dependency performs non-constant reflective access (when not exempted via `--exempt-dynamic-import` and without an exact per-test verified PEP 669 + PEP 578 trace). Full whole-module AST closure hashing remains active regardless.
 - **Dynamic audit hooks**: `dynamic:subprocess.Popen`, `dynamic:socket.connect` (exempting CPython stdlib `socketpair` / `_fallback_socketpair` / `_make_self_pipe` loopback setup used by Windows `asyncio` while keeping user sockets tainted), and `dynamic:external_file_read` (reading a non-benign file outside the repository, including `<venv>/src/` editable VCS checkouts) captured by PEP 578 `sys.addaudithook` across test execution, boot/collection, and imported non-test modules cached in `sys.modules` across persistent worker units.
 - **Bulk or non-UTF-8 `os.environ` access (`dynamic:environ_iter`, `dynamic:environ_bytes`)**: iterating or snapshotting `os.environ` / `os.environb` (`for k in os.environ`, `os.environ.keys()`, `os.environ.items()`, `dict(os.environ)`, `os.environ.copy()`, while exempting `unittest.mock.patch.dict` save/restore bookkeeping) or looking up non-UTF-8 byte keys on `os.environb`.
 - **Repo-interior and out-of-repo symlinks (`dynamic:symlink_code`, `dynamic:symlink_read`)**: executing code or reading files through any repo-interior or out-of-repo symlink (including `__editable__.*` symlinks) preserves lexical paths and taints the test fail-closed so symlink retargeting never serves stale CAS hits; only pure repo-root aliases (`raw_lex_rel == real_rel`) stay untainted.

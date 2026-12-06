@@ -486,3 +486,195 @@ async fn symbol_trace_granularity_prunes_unused_functions_while_invalidating_con
         "editing SymbolKind::Constant on DynamicTracePy target must invalidate CAS and catch failure"
     );
 }
+
+#[tokio::test]
+async fn verified_pep669_audit_cold_run_seeds_immediately_and_hits_on_run2() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    // `sys.monitoring` (PEP 669) requires Python 3.12+; older interpreters emit
+    // `dynamic:sys_monitoring_unavailable` and stay fail-closed tainted.
+    let has_monitoring = Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(0 if hasattr(sys, 'monitoring') else 1)",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_monitoring {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    write_text(&repo.join("pkg/__init__.py"), "");
+    write_text(
+        &repo.join("pkg/helper.py"),
+        "import subprocess, sys\n\
+         SAFE = 7\n\
+         HIDDEN = 1\n\
+         def dyn_read(obj, key):\n    return getattr(obj, key)\n\
+         def lazy_git():\n    return subprocess.check_output([sys.executable, '-c', 'print(1)']).strip()\n",
+    );
+    write_text(
+        &repo.join("pkg/sys_mod.py"),
+        "import os\ndef run_sys(cmd):\n    return os.system(cmd)\n",
+    );
+    write_text(
+        &repo.join("tests/test_audited.py"),
+        "import subprocess\n\
+         from unittest.mock import patch\n\
+         import pkg.helper as h\n\
+         def test_uncalled_subproc_and_dyn_getattr():\n    assert h.dyn_read(h, 'SAFE') == 7\n\
+         def test_direct_mocked_subproc():\n    with patch.object(subprocess, 'check_output', return_value=b'mock'):\n        assert subprocess.check_output(['git', 'status']) == b'mock'\n\
+         def test_real_subproc_stays_tainted():\n    assert h.lazy_git() == b'1'\n",
+    );
+    write_text(
+        &repo.join("tests/test_unaudited.py"),
+        "from unittest.mock import patch\n\
+         import os\n\
+         import pkg.sys_mod as sm\n\
+         def test_os_system_stays_tainted():\n    with patch.object(os, 'system', return_value=0):\n        assert sm.run_sys('echo hi') == 0\n",
+    );
+
+    let make_opts = || UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.clone()),
+            trace: true,
+            trace_granularity: "test".to_owned(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // Run 1 (cold `cache1`): verifies trace-driven graph rebuild happens BEFORE seeding so
+    // `test_uncalled_subproc_and_dyn_getattr` and `test_direct_mocked_subproc` seed immediately
+    // without requiring a 3-run warmup, while `test_real_subproc_stays_tainted` (PEP 578
+    // `dynamic:subprocess.Popen`) and `test_os_system_stays_tainted` (unaudited `call:os.system`)
+    // remain uncached.
+    let out1 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("cold run 1");
+    assert_eq!(out1.report.exit_code, 0);
+    assert_eq!(
+        out1.cache_seeded, 2,
+        "expected exactly 2 seeded tests on cold run 1, got {}",
+        out1.cache_seeded
+    );
+
+    // Run 2 (warm `cache2`): immediate CAS hit on the 2 verified-clean tests; real subprocess and
+    // unaudited `os.system` must still execute fresh.
+    let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("warm run 2");
+    assert_eq!(out2.report.exit_code, 0);
+    let outcome_of = |res: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {
+        res.report
+            .results
+            .iter()
+            .find(|r| r.nodeid.ends_with(suffix))
+            .map(|r| r.outcome)
+            .unwrap_or_else(|| panic!("missing result for {suffix}"))
+    };
+    assert_eq!(
+        outcome_of(&out2, "::test_uncalled_subproc_and_dyn_getattr"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome_of(&out2, "::test_direct_mocked_subproc"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome_of(&out2, "::test_real_subproc_stays_tainted"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome_of(&out2, "::test_os_system_stays_tainted"),
+        TestOutcome::Passed
+    );
+
+    // Run 3: edit unimported `HIDDEN` constant in `pkg/helper.py` — because `pkg/helper.py` has
+    // `unresolved_namespace`, `key.rs` retains whole-module AST hashing (`SymbolFilter::All`) and
+    // MUST invalidate `test_uncalled_subproc_and_dyn_getattr`!
+    write_text(
+        &repo.join("pkg/helper.py"),
+        "import subprocess, sys\n\
+         SAFE = 7\n\
+         HIDDEN = 99\n\
+         def dyn_read(obj, key):\n    return getattr(obj, key)\n\
+         def lazy_git():\n    return subprocess.check_output([sys.executable, '-c', 'print(1)']).strip()\n",
+    );
+    let out3 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run 3 after HIDDEN edit");
+    assert_eq!(out3.report.exit_code, 0);
+    assert_eq!(
+        outcome_of(&out3, "::test_uncalled_subproc_and_dyn_getattr"),
+        TestOutcome::Passed,
+        "unresolved_namespace must retain whole-module AST hashing after trace clearing"
+    );
+
+    // Run 4: inject an unrelated untouched test with `dynamic:daemon_untraced_imports` into the
+    // persisted trace file (still under a verified `monitoring_backend` header), run only
+    // `tests/test_unaudited.py`, and verify `monitoring_backend` is NOT wiped to `""` so
+    // `test_uncalled_subproc_and_dyn_getattr` still hits CAS on Run 5 while the gap-tainted test
+    // remains unverified via its persisted `taint_reasons`!
+    let mut trace_files = Vec::new();
+    for entry in walkdir::WalkDir::new(&cache).into_iter().flatten() {
+        let name = entry.file_name().to_string_lossy();
+        if entry.file_type().is_file()
+            && name.starts_with("dynamic_traces")
+            && name.ends_with(".json")
+        {
+            trace_files.push(entry.into_path());
+        }
+    }
+    assert!(
+        !trace_files.is_empty(),
+        "expected persisted dynamic_traces json"
+    );
+    for tf_path in &trace_files {
+        let mut parsed = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+            &fs::read_to_string(tf_path).expect("read trace"),
+        )
+        .expect("parse trace")
+        .into_expanded();
+        parsed.tests.push(pyrn_core::DynamicTestTrace {
+            nodeid: "tests/test_other_gap.py::test_gap".to_owned(),
+            file_path: "tests/test_other_gap.py".to_owned(),
+            outcome: "passed".to_owned(),
+            taint_reasons: vec!["dynamic:daemon_untraced_imports".to_owned()],
+            ..pyrn_core::DynamicTestTrace::default()
+        });
+        fs::write(tf_path, serde_json::to_vec(&parsed).expect("ser trace")).expect("write trace");
+    }
+    let mut partial_opts = make_opts();
+    partial_opts.run.targets = vec!["tests/test_unaudited.py".to_owned()];
+    let out4 = execute_unified_run_with_env(&partial_opts, Some(&clean_env()))
+        .await
+        .expect("partial run 4");
+    assert_eq!(out4.report.exit_code, 0);
+
+    let out5 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("full run 5 after gap-tainted merge");
+    assert_eq!(out5.report.exit_code, 0);
+    assert_eq!(
+        outcome_of(&out5, "::test_uncalled_subproc_and_dyn_getattr"),
+        TestOutcome::Cached,
+        "single per-record gap taint must not poison monitoring_backend for sibling cached tests"
+    );
+}

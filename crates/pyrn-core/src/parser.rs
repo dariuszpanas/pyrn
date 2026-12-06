@@ -613,6 +613,20 @@ pub fn parse_python_file(
     ) = extract_symbol_table(&suite, source, &provenance, &nested_rebindings);
     let pure_surface = compute_pure_static_surface(&suite, config);
 
+    let verified_builtins_aliases = collect_verified_whole_module_aliases(
+        &suite,
+        &provenance,
+        &nested_rebindings,
+        &module_bound_names,
+        "builtins",
+    );
+    let verified_platform_aliases = collect_verified_whole_module_aliases(
+        &suite,
+        &provenance,
+        &nested_rebindings,
+        &module_bound_names,
+        "platform",
+    );
     let mut ctx = ExtractCtx {
         rel_path: rel_path.to_string(),
         source,
@@ -620,6 +634,8 @@ pub fn parse_python_file(
         provenance: &provenance,
         nested_rebindings: &nested_rebindings,
         namespace_bindings: &module_bound_names,
+        verified_builtins_aliases,
+        verified_platform_aliases,
         is_conftest: rel_path == "conftest.py" || rel_path.ends_with("/conftest.py"),
         imports: Vec::new(),
         type_checking_imports: Vec::new(),
@@ -657,6 +673,7 @@ pub fn parse_python_file(
         dynamic_import_reasons: BTreeSet::new(),
         loader_module_aliases: BTreeMap::new(),
         loader_fn_aliases: BTreeMap::new(),
+        module_import_aliases: BTreeMap::new(),
         imported_module_bindings: BTreeSet::new(),
         bare_value_names: BTreeSet::new(),
     };
@@ -3581,6 +3598,418 @@ fn is_namespace_builtin(name: &str) -> bool {
     matches!(name, "globals" | "locals" | "vars")
 }
 
+fn is_shadowable_constant_reflection_builtin(name: &str) -> bool {
+    is_namespace_builtin(name) || name == "getattr"
+}
+
+/// Collect top-level identifiers uniquely imported via `import <expected_mod> [as alias]` that
+/// are never rebound, mutated, deleted, wildcard-shadowed, or locally shadowed in any nested
+/// scope (function/lambda parameters, class bodies, comprehensions, `except`, `match`, type
+/// parameters, or walrus targets).
+fn collect_verified_whole_module_aliases(
+    suite: &[Stmt],
+    provenance: &TopLevelProvenance,
+    nested_rebindings: &BTreeSet<String>,
+    module_bound_names: &BTreeSet<String>,
+    expected_mod: &str,
+) -> BTreeSet<String> {
+    if module_bound_names.contains("*") || nested_rebindings.contains("*") {
+        return BTreeSet::new();
+    }
+    let mut aliases: BTreeSet<String> = provenance
+        .imports
+        .keys()
+        .filter(|ident| {
+            provenance.is_module_origin(ident.as_str(), expected_mod, None)
+                && !nested_rebindings.contains(ident.as_str())
+        })
+        .cloned()
+        .collect();
+    if aliases.is_empty() {
+        return aliases;
+    }
+
+    fn prune_params(params: &Parameters, aliases: &mut BTreeSet<String>) {
+        for p in params
+            .posonlyargs
+            .iter()
+            .chain(&params.args)
+            .chain(&params.kwonlyargs)
+        {
+            aliases.remove(p.parameter.name.as_str());
+            if let Some(ref ann) = p.parameter.annotation {
+                prune_expr(ann, aliases);
+            }
+            if let Some(ref def) = p.default {
+                prune_expr(def, aliases);
+            }
+        }
+        if let Some(ref va) = params.vararg {
+            aliases.remove(va.name.as_str());
+            if let Some(ref ann) = va.annotation {
+                prune_expr(ann, aliases);
+            }
+        }
+        if let Some(ref kw) = params.kwarg {
+            aliases.remove(kw.name.as_str());
+            if let Some(ref ann) = kw.annotation {
+                prune_expr(ann, aliases);
+            }
+        }
+    }
+
+    fn prune_type_params(tp: Option<&ast::TypeParams>, aliases: &mut BTreeSet<String>) {
+        let Some(tp) = tp else {
+            return;
+        };
+        for param in &tp.type_params {
+            match param {
+                ast::TypeParam::TypeVar(v) => {
+                    aliases.remove(v.name.as_str());
+                    if let Some(ref b) = v.bound {
+                        prune_expr(b, aliases);
+                    }
+                    if let Some(ref d) = v.default {
+                        prune_expr(d, aliases);
+                    }
+                }
+                ast::TypeParam::ParamSpec(v) => {
+                    aliases.remove(v.name.as_str());
+                    if let Some(ref d) = v.default {
+                        prune_expr(d, aliases);
+                    }
+                }
+                ast::TypeParam::TypeVarTuple(v) => {
+                    aliases.remove(v.name.as_str());
+                    if let Some(ref d) = v.default {
+                        prune_expr(d, aliases);
+                    }
+                }
+            }
+        }
+    }
+
+    fn prune_expr(expr: &Expr, aliases: &mut BTreeSet<String>) {
+        if aliases.is_empty() {
+            return;
+        }
+        match expr {
+            Expr::Named(n) => {
+                collect_target_bound_names(&n.target, &mut |name| {
+                    aliases.remove(name);
+                });
+                prune_expr(&n.value, aliases);
+            }
+            Expr::Lambda(l) => {
+                if let Some(ref params) = l.parameters {
+                    prune_params(params, aliases);
+                }
+                prune_expr(&l.body, aliases);
+            }
+            Expr::ListComp(c) => {
+                for g in &c.generators {
+                    collect_target_bound_names(&g.target, &mut |name| {
+                        aliases.remove(name);
+                    });
+                    prune_expr(&g.iter, aliases);
+                    for cond in &g.ifs {
+                        prune_expr(cond, aliases);
+                    }
+                }
+                prune_expr(&c.elt, aliases);
+            }
+            Expr::SetComp(c) => {
+                for g in &c.generators {
+                    collect_target_bound_names(&g.target, &mut |name| {
+                        aliases.remove(name);
+                    });
+                    prune_expr(&g.iter, aliases);
+                    for cond in &g.ifs {
+                        prune_expr(cond, aliases);
+                    }
+                }
+                prune_expr(&c.elt, aliases);
+            }
+            Expr::Generator(c) => {
+                for g in &c.generators {
+                    collect_target_bound_names(&g.target, &mut |name| {
+                        aliases.remove(name);
+                    });
+                    prune_expr(&g.iter, aliases);
+                    for cond in &g.ifs {
+                        prune_expr(cond, aliases);
+                    }
+                }
+                prune_expr(&c.elt, aliases);
+            }
+            Expr::DictComp(c) => {
+                for g in &c.generators {
+                    collect_target_bound_names(&g.target, &mut |name| {
+                        aliases.remove(name);
+                    });
+                    prune_expr(&g.iter, aliases);
+                    for cond in &g.ifs {
+                        prune_expr(cond, aliases);
+                    }
+                }
+                if let Some(ref k) = c.key {
+                    prune_expr(k, aliases);
+                }
+                prune_expr(&c.value, aliases);
+            }
+            Expr::Call(c) => {
+                prune_expr(&c.func, aliases);
+                for a in &c.arguments.args {
+                    prune_expr(a, aliases);
+                }
+                for kw in &c.arguments.keywords {
+                    prune_expr(&kw.value, aliases);
+                }
+            }
+            Expr::BoolOp(b) => b.values.iter().for_each(|v| prune_expr(v, aliases)),
+            Expr::BinOp(b) => {
+                prune_expr(&b.left, aliases);
+                prune_expr(&b.right, aliases);
+            }
+            Expr::UnaryOp(u) => prune_expr(&u.operand, aliases),
+            Expr::If(i) => {
+                prune_expr(&i.test, aliases);
+                prune_expr(&i.body, aliases);
+                prune_expr(&i.orelse, aliases);
+            }
+            Expr::Dict(d) => {
+                for item in &d.items {
+                    if let Some(ref k) = item.key {
+                        prune_expr(k, aliases);
+                    }
+                    prune_expr(&item.value, aliases);
+                }
+            }
+            Expr::Set(s) => s.elts.iter().for_each(|e| prune_expr(e, aliases)),
+            Expr::List(l) => l.elts.iter().for_each(|e| prune_expr(e, aliases)),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| prune_expr(e, aliases)),
+            Expr::Await(a) => prune_expr(&a.value, aliases),
+            Expr::Yield(y) => {
+                if let Some(ref v) = y.value {
+                    prune_expr(v, aliases);
+                }
+            }
+            Expr::YieldFrom(y) => prune_expr(&y.value, aliases),
+            Expr::Compare(c) => {
+                c.operands.iter().for_each(|e| prune_expr(e, aliases));
+            }
+            Expr::Subscript(s) => {
+                prune_expr(&s.value, aliases);
+                prune_expr(&s.slice, aliases);
+            }
+            Expr::Attribute(a) => prune_expr(&a.value, aliases),
+            Expr::Starred(s) => prune_expr(&s.value, aliases),
+            Expr::Slice(s) => {
+                if let Some(ref l) = s.lower {
+                    prune_expr(l, aliases);
+                }
+                if let Some(ref u) = s.upper {
+                    prune_expr(u, aliases);
+                }
+                if let Some(ref st) = s.step {
+                    prune_expr(st, aliases);
+                }
+            }
+            Expr::FString(fs) => {
+                for part in &fs.value {
+                    if let ast::FStringPartRef::FString(fp) = part {
+                        for el in &fp.elements {
+                            if let ast::InterpolatedStringElement::Interpolation(interp) = el {
+                                prune_expr(&interp.expression, aliases);
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::TString(ts) => {
+                for tp in &ts.value {
+                    for el in &tp.elements {
+                        if let ast::InterpolatedStringElement::Interpolation(interp) = el {
+                            prune_expr(&interp.expression, aliases);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn prune_stmts(stmts: &[Stmt], in_nested: bool, aliases: &mut BTreeSet<String>) {
+        for stmt in stmts {
+            if aliases.is_empty() {
+                return;
+            }
+            if in_nested {
+                for_each_stmt_bound_name_shallow(stmt, &mut |name| {
+                    aliases.remove(name);
+                });
+            }
+            match stmt {
+                Stmt::Delete(d) => {
+                    for t in &d.targets {
+                        collect_target_bound_names(t, &mut |name| {
+                            aliases.remove(name);
+                        });
+                        prune_expr(t, aliases);
+                    }
+                }
+                Stmt::ImportFrom(i) if i.names.iter().any(|a| a.name.as_str() == "*") => {
+                    aliases.clear();
+                    return;
+                }
+                Stmt::FunctionDef(f) => {
+                    for d in &f.decorator_list {
+                        prune_expr(&d.expression, aliases);
+                    }
+                    prune_type_params(f.type_params.as_deref(), aliases);
+                    prune_params(&f.parameters, aliases);
+                    if let Some(ref ret) = f.returns {
+                        prune_expr(ret, aliases);
+                    }
+                    prune_stmts(&f.body, true, aliases);
+                }
+                Stmt::ClassDef(c) => {
+                    for d in &c.decorator_list {
+                        prune_expr(&d.expression, aliases);
+                    }
+                    prune_type_params(c.type_params.as_deref(), aliases);
+                    if let Some(ref args) = c.arguments {
+                        args.args.iter().for_each(|a| prune_expr(a, aliases));
+                        args.keywords
+                            .iter()
+                            .for_each(|kw| prune_expr(&kw.value, aliases));
+                    }
+                    prune_stmts(&c.body, true, aliases);
+                }
+                Stmt::If(i) => {
+                    prune_expr(&i.test, aliases);
+                    prune_stmts(&i.body, true, aliases);
+                    for cl in &i.elif_else_clauses {
+                        if let Some(ref test) = cl.test {
+                            prune_expr(test, aliases);
+                        }
+                        prune_stmts(&cl.body, true, aliases);
+                    }
+                }
+                Stmt::Try(t) => {
+                    prune_stmts(&t.body, true, aliases);
+                    for h in &t.handlers {
+                        let ExceptHandler::ExceptHandler(eh) = h;
+                        if let Some(ref ty) = eh.type_ {
+                            prune_expr(ty, aliases);
+                        }
+                        if let Some(ref name) = eh.name {
+                            aliases.remove(name.as_str());
+                        }
+                        prune_stmts(&eh.body, true, aliases);
+                    }
+                    prune_stmts(&t.orelse, true, aliases);
+                    prune_stmts(&t.finalbody, true, aliases);
+                }
+                Stmt::With(w) => {
+                    for item in &w.items {
+                        prune_expr(&item.context_expr, aliases);
+                        if let Some(ref var) = item.optional_vars {
+                            collect_target_bound_names(var, &mut |name| {
+                                aliases.remove(name);
+                            });
+                        }
+                    }
+                    prune_stmts(&w.body, true, aliases);
+                }
+                Stmt::For(f) => {
+                    collect_target_bound_names(&f.target, &mut |name| {
+                        aliases.remove(name);
+                    });
+                    prune_expr(&f.iter, aliases);
+                    prune_stmts(&f.body, true, aliases);
+                    prune_stmts(&f.orelse, true, aliases);
+                }
+                Stmt::While(w) => {
+                    prune_expr(&w.test, aliases);
+                    prune_stmts(&w.body, true, aliases);
+                    prune_stmts(&w.orelse, true, aliases);
+                }
+                Stmt::Match(m) => {
+                    prune_expr(&m.subject, aliases);
+                    for case in &m.cases {
+                        let mut pat_names: Vec<String> = Vec::new();
+                        walk_pattern_parts(
+                            &case.pattern,
+                            &mut |e| prune_expr(e, aliases),
+                            &mut |name| {
+                                pat_names.push(name.to_owned());
+                            },
+                        );
+                        for name in pat_names {
+                            aliases.remove(name.as_str());
+                        }
+                        if let Some(ref g) = case.guard {
+                            prune_expr(g, aliases);
+                        }
+                        prune_stmts(&case.body, true, aliases);
+                    }
+                }
+                Stmt::Assign(a) => {
+                    a.targets.iter().for_each(|t| prune_expr(t, aliases));
+                    prune_expr(&a.value, aliases);
+                }
+                Stmt::AnnAssign(a) => {
+                    prune_expr(&a.target, aliases);
+                    prune_expr(&a.annotation, aliases);
+                    if let Some(ref v) = a.value {
+                        prune_expr(v, aliases);
+                    }
+                }
+                Stmt::AugAssign(a) => {
+                    prune_expr(&a.target, aliases);
+                    prune_expr(&a.value, aliases);
+                }
+                Stmt::Return(r) => {
+                    if let Some(ref v) = r.value {
+                        prune_expr(v, aliases);
+                    }
+                }
+                Stmt::Raise(r) => {
+                    if let Some(ref e) = r.exc {
+                        prune_expr(e, aliases);
+                    }
+                    if let Some(ref c) = r.cause {
+                        prune_expr(c, aliases);
+                    }
+                }
+                Stmt::Assert(a) => {
+                    prune_expr(&a.test, aliases);
+                    if let Some(ref m) = a.msg {
+                        prune_expr(m, aliases);
+                    }
+                }
+                Stmt::Expr(e) => prune_expr(&e.value, aliases),
+                Stmt::TypeAlias(ta) => {
+                    prune_type_params(ta.type_params.as_deref(), aliases);
+                    prune_expr(&ta.value, aliases);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    prune_stmts(suite, false, &mut aliases);
+    aliases
+}
+
+fn is_reflective_dunder_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "__subclasses__" | "__code__" | "__closure__" | "__import__"
+    )
+}
+
 fn is_reflection_builtin(name: &str) -> bool {
     is_namespace_builtin(name)
         || matches!(
@@ -4542,6 +4971,12 @@ struct ExtractCtx<'a> {
     provenance: &'a TopLevelProvenance,
     nested_rebindings: &'a BTreeSet<String>,
     namespace_bindings: &'a BTreeSet<String>,
+    /// Top-level `import builtins [as alias]` bindings proved never shadowed, mutated, deleted,
+    /// or rebound anywhere in the file (including nested functions, classes, comprehensions,
+    /// lambdas, `except`, `match`, type parameters, or walrus targets).
+    verified_builtins_aliases: BTreeSet<String>,
+    /// Top-level `import platform [as alias]` bindings proved never shadowed or rebound anywhere.
+    verified_platform_aliases: BTreeSet<String>,
     is_conftest: bool,
     imports: Vec<ImportRef>,
     type_checking_imports: Vec<ImportRef>,
@@ -4581,6 +5016,9 @@ struct ExtractCtx<'a> {
     loader_module_aliases: BTreeMap<String, String>,
     /// Local alias -> canonical dynamic loader callable (e.g. `"load" -> "importlib.import_module"`).
     loader_fn_aliases: BTreeMap<String, String>,
+    /// Conservative union of all non-relative module/submodule aliases observed anywhere in the
+    /// file (top-level or local, e.g. `"_os" -> {"os"}`, `"ur" -> {"urllib.request"}`).
+    module_import_aliases: BTreeMap<String, BTreeSet<String>>,
     /// Local names bound directly to module objects via `import pkg` / `import pkg.sub as s`.
     imported_module_bindings: BTreeSet<String>,
     /// Unqualified `Expr::Name` identifiers read in value position (excluding `call.func` and `attr.value`).
@@ -4737,6 +5175,11 @@ impl ExtractCtx<'_> {
             if bound.is_empty() {
                 continue;
             }
+            let target_mod = if alias.asname.is_some() { full } else { bound };
+            self.module_import_aliases
+                .entry(bound.to_owned())
+                .or_default()
+                .insert(target_mod.to_owned());
             self.loader_fn_aliases.remove(bound);
             if alias.asname.is_some() {
                 if is_tracked_loader_module(full) {
@@ -4815,6 +5258,10 @@ impl ExtractCtx<'_> {
                 continue;
             }
             let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
+            self.module_import_aliases
+                .entry(bound.to_owned())
+                .or_default()
+                .insert(format!("{mod_name}.{orig}"));
             self.loader_fn_aliases.remove(bound);
             self.loader_module_aliases.remove(bound);
             if let Some(canon_fn) = canonical_loader_callable(mod_name, orig) {
@@ -5500,7 +5947,10 @@ impl ExtractCtx<'_> {
     ) {
         let mut bound_names = BTreeSet::new();
         collect_stmt_bound_names_shallow(stmt, &mut bound_names);
-        if bound_names.iter().any(|name| is_namespace_builtin(name)) {
+        if bound_names
+            .iter()
+            .any(|name| is_shadowable_constant_reflection_builtin(name))
+        {
             self.uses_unresolved_namespace = true;
         }
         match stmt {
@@ -5794,12 +6244,23 @@ impl ExtractCtx<'_> {
                         });
                     let is_dunder_main = !is_local
                         && !self.in_class_body
-                        && test.is_some_and(|t| is_verified_dunder_main_guard(t, self.provenance))
-                        && !self.nested_rebindings.contains("__name__");
+                        && test.is_some_and(|t| {
+                            is_verified_dunder_main_body_guard(t, self.provenance)
+                        })
+                        && !self.nested_rebindings.contains("__name__")
+                        && !self.namespace_bindings.contains("*");
                     if is_type_checking {
                         collect_type_checking_imports(body, &mut self.type_checking_imports);
                     } else if is_dunder_main {
+                        // Condition `test` was already visited above with real `taints`; the body
+                        // never runs on module import, so suppress import-time taints, dynamic
+                        // exec/import flags, and reflective namespace flags inside it while still
+                        // recording static imports for script-graph completeness.
                         let mut ignored_main_taints = Vec::new();
+                        let saved_dyn_exec = self.uses_dynamic_file_exec;
+                        let saved_dyn_import = self.uses_unresolvable_dynamic_import;
+                        let saved_dyn_reasons = self.dynamic_import_reasons.clone();
+                        let saved_unresolved_ns = self.uses_unresolved_namespace;
                         for s in body {
                             self.visit_stmt_deep(
                                 s,
@@ -5811,6 +6272,10 @@ impl ExtractCtx<'_> {
                                 &mut ignored_main_taints,
                             );
                         }
+                        self.uses_dynamic_file_exec = saved_dyn_exec;
+                        self.uses_unresolvable_dynamic_import = saved_dyn_import;
+                        self.dynamic_import_reasons = saved_dyn_reasons;
+                        self.uses_unresolved_namespace = saved_unresolved_ns;
                     } else {
                         for s in body {
                             self.visit_stmt_deep(
@@ -5866,11 +6331,9 @@ impl ExtractCtx<'_> {
                     if let Some(exception) = &eh.type_ {
                         self.visit_expr(exception, taints);
                     }
-                    if eh
-                        .name
-                        .as_ref()
-                        .is_some_and(|name| is_namespace_builtin(name.as_str()))
-                    {
+                    if eh.name.as_ref().is_some_and(|name| {
+                        is_shadowable_constant_reflection_builtin(name.as_str())
+                    }) {
                         self.uses_unresolved_namespace = true;
                     }
                     for s in &eh.body {
@@ -5915,7 +6378,9 @@ impl ExtractCtx<'_> {
                     walk_pattern_parts(
                         &case.pattern,
                         &mut |expr| self.visit_expr(expr, taints),
-                        &mut |name| namespace_binding |= is_namespace_builtin(name),
+                        &mut |name| {
+                            namespace_binding |= is_shadowable_constant_reflection_builtin(name)
+                        },
                     );
                     self.uses_unresolved_namespace |= namespace_binding;
                     if let Some(g) = &case.guard {
@@ -5967,7 +6432,8 @@ impl ExtractCtx<'_> {
         for param in type_params_slice(params) {
             match param {
                 ast::TypeParam::TypeVar(var) => {
-                    self.uses_unresolved_namespace |= is_namespace_builtin(var.name.as_str());
+                    self.uses_unresolved_namespace |=
+                        is_shadowable_constant_reflection_builtin(var.name.as_str());
                     if let Some(bound) = &var.bound {
                         self.visit_expr(bound, taints);
                     }
@@ -5976,13 +6442,15 @@ impl ExtractCtx<'_> {
                     }
                 }
                 ast::TypeParam::ParamSpec(var) => {
-                    self.uses_unresolved_namespace |= is_namespace_builtin(var.name.as_str());
+                    self.uses_unresolved_namespace |=
+                        is_shadowable_constant_reflection_builtin(var.name.as_str());
                     if let Some(default) = &var.default {
                         self.visit_expr(default, taints);
                     }
                 }
                 ast::TypeParam::TypeVarTuple(var) => {
-                    self.uses_unresolved_namespace |= is_namespace_builtin(var.name.as_str());
+                    self.uses_unresolved_namespace |=
+                        is_shadowable_constant_reflection_builtin(var.name.as_str());
                     if let Some(default) = &var.default {
                         self.visit_expr(default, taints);
                     }
@@ -6000,7 +6468,7 @@ impl ExtractCtx<'_> {
     ) {
         if extract_param_names(args)
             .iter()
-            .any(|name| is_namespace_builtin(name))
+            .any(|name| is_shadowable_constant_reflection_builtin(name))
         {
             self.uses_unresolved_namespace = true;
         }
@@ -6018,7 +6486,8 @@ impl ExtractCtx<'_> {
             }
         }
         for arg in args.vararg.iter().chain(args.kwarg.iter()) {
-            self.uses_unresolved_namespace |= is_namespace_builtin(arg.name.as_str());
+            self.uses_unresolved_namespace |=
+                is_shadowable_constant_reflection_builtin(arg.name.as_str());
             if let Some(annotation) = &arg.annotation {
                 self.visit_expr(annotation, taints);
             }
@@ -6074,9 +6543,21 @@ impl ExtractCtx<'_> {
                     .as_deref()
                     .unwrap_or(raw_callee.as_str());
 
+                // Unshadowed `getattr(obj, "CONST"[, default])` (and strictly verified
+                // `builtins.getattr(...)` / aliased `import builtins as b; b.getattr(...)`)
+                // performs the exact same attribute lookup as `obj.CONST`; handle all namespace,
+                // reflective-dunder, source-introspection, checkout-location, dynamic-loader,
+                // static call/network/exec, env, pytest, and Django checks without setting
+                // `uses_unresolved_namespace` for benign literal attributes.
+                let literal_getattr_attr: Option<&str> =
+                    self.extract_unshadowed_literal_getattr(call);
+                if let Some(attr_name) = literal_getattr_attr {
+                    self.apply_literal_getattr_effects(&call_args[0], attr_name, taints);
+                }
+
                 if (raw_callee == "getattr" || raw_callee == "builtins.getattr")
                     && let Some(attr) = call_args.get(1).and_then(expr_as_str)
-                    && is_source_reader_name(attr)
+                    && (attr == "__doc__" || is_source_reader_name(attr))
                 {
                     self.uses_source_introspection = true;
                 }
@@ -6138,7 +6619,13 @@ impl ExtractCtx<'_> {
                 ) || callee.ends_with(".reverse_lazy")
                     || (has_args
                         && (callee.ends_with(".reverse")
-                            || self.django_reverse_aliases.contains(callee)))
+                            || self.django_reverse_aliases.contains(callee)
+                            || matches!(
+                                call.func.as_ref(),
+                                Expr::Call(inner)
+                                    if self.extract_unshadowed_literal_getattr(inner)
+                                        == Some("reverse")
+                            )))
                 {
                     self.uses_django_client_or_url = true;
                 }
@@ -6273,10 +6760,19 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".assertLogs")
                     || callee == "assertNoLogs"
                     || callee.ends_with(".assertNoLogs");
-                if canonical_loader_callee.is_none() {
+                if canonical_loader_callee.is_none() && literal_getattr_attr.is_none() {
                     self.visit_callee_or_attr_base(&call.func, taints);
                 }
                 for (idx, arg) in call_args.iter().enumerate() {
+                    if literal_getattr_attr.is_some() {
+                        if idx == 0 {
+                            self.visit_callee_or_attr_base(arg, taints);
+                            continue;
+                        }
+                        if idx == 1 {
+                            continue;
+                        }
+                    }
                     if ((is_logger_name_call && idx == 0)
                         || (handled_explicit_module_arg && idx == 0))
                         && expr_is_str_literal(arg)
@@ -6512,6 +7008,295 @@ impl ExtractCtx<'_> {
                     self.bare_value_names.insert(n.id.to_string());
                 }
             }
+        }
+    }
+
+    fn extract_unshadowed_literal_getattr<'b>(&self, call: &'b ast::ExprCall) -> Option<&'b str> {
+        let call_args = &call.arguments.args;
+        if !call.arguments.keywords.is_empty()
+            || !(2..=3).contains(&call_args.len())
+            || call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
+        {
+            return None;
+        }
+        let attr_name = expr_as_str(&call_args[1])?;
+        let is_unshadowed = match call.func.as_ref() {
+            Expr::Name(n) => {
+                n.id.as_str() == "getattr"
+                    && !self.namespace_bindings.contains("getattr")
+                    && !self.namespace_bindings.contains("*")
+            }
+            Expr::Attribute(a) if a.attr.as_str() == "getattr" => {
+                matches!(
+                    a.value.as_ref(),
+                    Expr::Name(n) if self.verified_builtins_aliases.contains(n.id.as_str())
+                )
+            }
+            _ => false,
+        };
+        is_unshadowed.then_some(attr_name)
+    }
+
+    fn expand_literal_getattr_bases(&self, raw_base: &str) -> BTreeSet<String> {
+        let mut bases = BTreeSet::new();
+        bases.insert(raw_base.to_owned());
+        if let Some(canon) = self.resolve_loader_module(raw_base) {
+            bases.insert(canon);
+        }
+        let (head, tail) = match raw_base.split_once('.') {
+            Some((h, t)) => (h, Some(t)),
+            None => (raw_base, None),
+        };
+        let push_expanded = |target: &str, out: &mut BTreeSet<String>| {
+            if let Some(t) = tail {
+                out.insert(format!("{target}.{t}"));
+            } else {
+                out.insert(target.to_owned());
+            }
+        };
+        if let Some(origin) = self.provenance.imports.get(head) {
+            match origin {
+                ImportOrigin::WholeModule(m) => push_expanded(m, &mut bases),
+                ImportOrigin::From { module, orig_name } => {
+                    push_expanded(&format!("{module}.{orig_name}"), &mut bases);
+                }
+            }
+        }
+        if let Some(targets) = self.module_import_aliases.get(head) {
+            for target in targets {
+                push_expanded(target, &mut bases);
+            }
+        }
+        bases
+    }
+
+    fn push_taint_unique(taints: &mut Vec<String>, tag: String) {
+        if !taints.contains(&tag) {
+            taints.push(tag);
+        }
+    }
+
+    fn apply_literal_getattr_effects(
+        &mut self,
+        base_expr: &Expr,
+        attr_name: &str,
+        taints: &mut Vec<String>,
+    ) {
+        let target_dotted = dotted_expr_name(base_expr);
+        let cand_bases = target_dotted
+            .as_deref()
+            .map(|raw| self.expand_literal_getattr_bases(raw))
+            .unwrap_or_default();
+
+        let builtin_reflection =
+            is_reflection_builtin(attr_name) && cand_bases.iter().any(|b| b == "builtins");
+        if is_namespace_builtin(attr_name)
+            || is_namespace_inspector(attr_name)
+            || builtin_reflection
+            || is_namespace_container(attr_name)
+            || is_reflective_dunder_attr(attr_name)
+            || matches!(
+                attr_name,
+                "getattr" | "setattr" | "delattr" | "eval" | "exec"
+            )
+        {
+            self.uses_unresolved_namespace = true;
+        }
+        if is_checkout_location_attr(attr_name) {
+            push_checkout_loc_tag(taints);
+        }
+        if attr_name == "__doc__" || is_source_reader_name(attr_name) {
+            self.uses_source_introspection = true;
+        }
+
+        let mut emitted_call_taint = false;
+        let mut emitted_network_taint = false;
+        for base in &cand_bases {
+            if is_dynamic_import_loader_module(base) {
+                self.uses_unresolvable_dynamic_import = true;
+                self.dynamic_import_reasons
+                    .insert(format!("getattr:{base}"));
+            }
+            let synthetic = format!("{base}.{attr_name}");
+            if let Some(canon) = self.resolve_dynamic_import_callee(&synthetic) {
+                self.uses_unresolvable_dynamic_import = true;
+                self.dynamic_import_reasons
+                    .insert(format!("getattr:{canon}"));
+            }
+            let is_subprocess_or_exec_call = matches!(
+                synthetic.as_str(),
+                "subprocess.run"
+                    | "subprocess.Popen"
+                    | "subprocess.call"
+                    | "subprocess.check_output"
+                    | "subprocess.check_call"
+                    | "os.system"
+                    | "os.popen"
+                    | "pty.spawn"
+            ) || synthetic.starts_with("os.exec")
+                || synthetic.starts_with("os.spawn")
+                || synthetic.ends_with(".Popen")
+                || synthetic.ends_with(".create_subprocess_exec")
+                || synthetic.ends_with(".create_subprocess_shell");
+            if is_subprocess_or_exec_call {
+                Self::push_taint_unique(taints, format!("call:{synthetic}"));
+                self.uses_dynamic_file_exec = true;
+                self.dynamic_import_reasons.insert(synthetic.clone());
+                emitted_call_taint = true;
+            }
+            let is_extra_file_exec = matches!(
+                synthetic.as_str(),
+                "pytest.main" | "builtins.exec" | "builtins.eval" | "builtins.compile"
+            ) || synthetic.ends_with(".run_path")
+                || synthetic.ends_with(".run_module")
+                || synthetic.ends_with(".spec_from_file_location")
+                || synthetic.ends_with(".SourceFileLoader")
+                || synthetic.ends_with(".runpytest")
+                || synthetic.ends_with(".runpytest_subprocess")
+                || synthetic.ends_with(".runpytest_inprocess")
+                || synthetic.ends_with(".runpython");
+            if is_extra_file_exec {
+                self.uses_dynamic_file_exec = true;
+                self.dynamic_import_reasons.insert(synthetic.clone());
+            }
+            let is_network_call = matches!(
+                synthetic.as_str(),
+                "socket.create_connection"
+                    | "urllib.request.urlopen"
+                    | "requests.get"
+                    | "requests.post"
+                    | "requests.put"
+                    | "requests.delete"
+                    | "requests.patch"
+                    | "requests.request"
+                    | "httpx.get"
+                    | "httpx.post"
+            );
+            if is_network_call {
+                Self::push_taint_unique(taints, format!("network:{synthetic}"));
+                emitted_network_taint = true;
+            }
+            if matches!(synthetic.as_str(), "ast.parse" | "tokenize.generate_tokens") {
+                self.uses_source_introspection = true;
+            }
+            if matches!(
+                synthetic.as_str(),
+                "os.environ"
+                    | "os.environb"
+                    | "os.getenv"
+                    | "os.getenvb"
+                    | "environ.get"
+                    | "environb.get"
+                    | "os.listdir"
+                    | "os.scandir"
+                    | "builtins.open"
+                    | "io.open"
+                    | "unittest.mock.patch"
+            ) {
+                self.uses_unresolved_namespace = true;
+            }
+            if matches!(synthetic.as_str(), "django.urls.reverse" | "urls.reverse") {
+                self.uses_django_client_or_url = true;
+            }
+        }
+
+        // Receiver-agnostic fallbacks so indirect module variables (`m = os; getattr(m, "system")`)
+        // cannot bypass static call/network/exec/env/Django tracking either.
+        let is_verified_platform = matches!(
+            base_expr,
+            Expr::Name(n) if self.verified_platform_aliases.contains(n.id.as_str())
+        );
+        let is_unaudited_exec_attr = (attr_name == "system" && !is_verified_platform)
+            || matches!(
+                attr_name,
+                "spawn"
+                    | "execl"
+                    | "execle"
+                    | "execlp"
+                    | "execlpe"
+                    | "execv"
+                    | "execve"
+                    | "execvp"
+                    | "execvpe"
+            )
+            || attr_name.strip_prefix("spawn").is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "l" | "le" | "lp" | "lpe" | "v" | "ve" | "vp" | "vpe"
+                )
+            });
+        if is_unaudited_exec_attr {
+            if !emitted_call_taint {
+                Self::push_taint_unique(taints, format!("call:getattr.{attr_name}"));
+            }
+            self.uses_dynamic_file_exec = true;
+            self.dynamic_import_reasons
+                .insert(format!("getattr.{attr_name}"));
+            self.uses_unresolved_namespace = true;
+        } else if !emitted_call_taint {
+            let audited_fallback = match attr_name {
+                "Popen" => Some("subprocess.Popen"),
+                "popen" => Some("os.popen"),
+                "check_output" => Some("subprocess.check_output"),
+                "check_call" => Some("subprocess.check_call"),
+                "create_subprocess_exec" => Some("asyncio.create_subprocess_exec"),
+                "create_subprocess_shell" => Some("asyncio.create_subprocess_shell"),
+                _ => None,
+            };
+            if let Some(callee) = audited_fallback {
+                Self::push_taint_unique(taints, format!("call:{callee}"));
+                self.uses_dynamic_file_exec = true;
+                self.dynamic_import_reasons.insert(callee.to_owned());
+            }
+        }
+        if !emitted_network_taint {
+            match attr_name {
+                "create_connection" => {
+                    Self::push_taint_unique(taints, "network:socket.create_connection".to_owned());
+                }
+                "urlopen" => {
+                    Self::push_taint_unique(taints, "network:urllib.request.urlopen".to_owned());
+                }
+                _ => {}
+            }
+        }
+        if matches!(
+            attr_name,
+            "run_path"
+                | "run_module"
+                | "spec_from_file_location"
+                | "SourceFileLoader"
+                | "runpytest"
+                | "runpytest_subprocess"
+                | "runpytest_inprocess"
+                | "runpython"
+                | "exec"
+                | "eval"
+        ) {
+            self.uses_dynamic_file_exec = true;
+            self.dynamic_import_reasons
+                .insert(format!("getattr.{attr_name}"));
+        }
+        if attr_name == "import_module" {
+            self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert("getattr.import_module".to_owned());
+        }
+        if matches!(
+            attr_name,
+            "environ" | "environb" | "getenv" | "getenvb" | "call_command"
+        ) {
+            self.uses_unresolved_namespace = true;
+        }
+        if attr_name == "MigrationExecutor" {
+            self.uses_migration_executor = true;
+            self.uses_django_db_module = true;
+        }
+        if matches!(attr_name, "override_settings" | "modify_settings") {
+            self.uses_django_settings = true;
+        }
+        if attr_name == "reverse_lazy" {
+            self.uses_django_client_or_url = true;
         }
     }
 
@@ -8995,10 +9780,7 @@ fn is_verified_type_checking_guard(test: &Expr, prov: &TopLevelProvenance) -> bo
     }
 }
 
-fn is_verified_dunder_main_guard(test: &Expr, prov: &TopLevelProvenance) -> bool {
-    if !prov.is_unshadowed_builtin("__name__", None) {
-        return false;
-    }
+fn is_direct_dunder_main_compare(test: &Expr) -> bool {
     let Expr::Compare(cmp) = test else {
         return false;
     };
@@ -9009,6 +9791,102 @@ fn is_verified_dunder_main_guard(test: &Expr, prov: &TopLevelProvenance) -> bool
     let is_main_lit = |e: &Expr| expr_as_str(e) == Some("__main__");
     (is_name_dunder(&cmp.operands[0]) && is_main_lit(&cmp.operands[1]))
         || (is_main_lit(&cmp.operands[0]) && is_name_dunder(&cmp.operands[1]))
+}
+
+fn is_pure_platform_probe_atom(expr: &Expr, prov: &TopLevelProvenance) -> bool {
+    if is_pure_const_expr(expr, prov, None, false) {
+        return true;
+    }
+    if let Expr::Attribute(a) = expr
+        && let Expr::Name(n) = a.value.as_ref()
+    {
+        return (matches!(a.attr.as_str(), "platform" | "version_info")
+            && prov.is_module_origin(n.id.as_str(), "sys", None))
+            || (a.attr.as_str() == "name" && prov.is_module_origin(n.id.as_str(), "os", None));
+    }
+    false
+}
+
+fn is_pure_dunder_main_prefix_operand(expr: &Expr, prov: &TopLevelProvenance) -> bool {
+    match expr {
+        Expr::UnaryOp(u) if matches!(u.op, ast::UnaryOp::Not) => {
+            is_pure_dunder_main_prefix_operand(&u.operand, prov)
+        }
+        Expr::BoolOp(b) => b
+            .values
+            .iter()
+            .all(|v| is_pure_dunder_main_prefix_operand(v, prov)),
+        Expr::Compare(cmp) => {
+            !cmp.ops.is_empty()
+                && cmp.ops.iter().all(|op| {
+                    matches!(
+                        op,
+                        ast::CmpOp::Eq
+                            | ast::CmpOp::NotEq
+                            | ast::CmpOp::Lt
+                            | ast::CmpOp::LtE
+                            | ast::CmpOp::Gt
+                            | ast::CmpOp::GtE
+                            | ast::CmpOp::In
+                            | ast::CmpOp::NotIn
+                            | ast::CmpOp::Is
+                            | ast::CmpOp::IsNot
+                    )
+                })
+                && cmp
+                    .operands
+                    .iter()
+                    .all(|o| is_pure_platform_probe_atom(o, prov))
+        }
+        _ => is_pure_platform_probe_atom(expr, prov),
+    }
+}
+
+/// True when `test` is an unshadowed `__name__ == "__main__"` guard or an `and` conjunction whose
+/// preceding operands are strictly pure (so neither the guard nor the body produces import-time
+/// side effects). Used for preamble classification and pure static collection proofs.
+fn is_verified_dunder_main_guard(test: &Expr, prov: &TopLevelProvenance) -> bool {
+    if !prov.is_unshadowed_builtin("__name__", None) {
+        return false;
+    }
+    if is_direct_dunder_main_compare(test) {
+        return true;
+    }
+    if let Expr::BoolOp(b) = test
+        && matches!(b.op, ast::BoolOp::And)
+    {
+        for val in &b.values {
+            if is_verified_dunder_main_guard(val, prov) {
+                return true;
+            }
+            if !is_pure_dunder_main_prefix_operand(val, prov) {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// True when the *body* of `if <test>:` can never execute on module import because `<test>` is
+/// an unshadowed `__name__ == "__main__"` comparison or an `and` conjunction containing one.
+/// Callers MUST still visit `<test>` itself with real `taints` because operands preceding
+/// `__name__ == "__main__"` execute at import time.
+fn is_verified_dunder_main_body_guard(test: &Expr, prov: &TopLevelProvenance) -> bool {
+    if !prov.is_unshadowed_builtin("__name__", None) {
+        return false;
+    }
+    if is_direct_dunder_main_compare(test) {
+        return true;
+    }
+    if let Expr::BoolOp(b) = test
+        && matches!(b.op, ast::BoolOp::And)
+    {
+        return b
+            .values
+            .iter()
+            .any(|v| is_verified_dunder_main_body_guard(v, prov));
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]

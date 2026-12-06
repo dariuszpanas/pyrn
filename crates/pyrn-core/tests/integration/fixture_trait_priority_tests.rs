@@ -946,8 +946,8 @@ def test_hub_pure_untainted():
         ruff_plan.impact
     );
 
-    // Meanwhile, `.py` comment-only edits (`ChangedSymbols::None`) still conservatively select
-    // `tests/test_reflect.py` (Option A)!
+    // Unrelated `.py` comment-only edits outside `tests/test_reflect.py`'s executable closure
+    // do NOT globally fan out to `tests/test_reflect.py` (#188 closure-scoped reflection).
     let cfg = GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&base));
     let graph = DependencyGraph::build(&base, None, cfg);
     let py_comment_impact = graph.compute_impact_with_symbols(
@@ -958,11 +958,11 @@ def test_hub_pure_untainted():
         ConfidenceTier::StrictImpacted,
     );
     assert!(
-        py_comment_impact
+        !py_comment_impact
             .impacted
             .iter()
             .any(|i| i.test_file == "tests/test_reflect.py"),
-        ".py ChangedSymbols::None must keep selecting unresolved_namespace tests conservatively"
+        "unrelated .py ChangedSymbols::None must not globally fan out to tests/test_reflect.py"
     );
 }
 

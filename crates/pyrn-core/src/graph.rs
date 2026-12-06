@@ -2727,11 +2727,13 @@ impl DependencyGraph {
             .collect();
 
         let is_windows_env = is_windows_platform_tag(&config.platform_tag);
-        let test_safety: Vec<CacheSafety> = tests
+        let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<bool>) = tests
             .par_iter()
             .map(|t| {
+                let base = base_nodeid(&t.nodeid);
+                let has_verified_trace =
+                    dynamic.is_some_and(|dyn_idx| dyn_idx.has_verified_base_trace(&base));
                 let dyn_entry = dynamic.and_then(|dyn_idx| {
-                    let base = base_nodeid(&t.nodeid);
                     dyn_idx
                         .by_base_nodeid
                         .get(&base)
@@ -2739,19 +2741,30 @@ impl DependencyGraph {
                 });
                 let Some(d) = dyn_entry else {
                     if !t.taint_reasons.is_empty() {
-                        return CacheSafety::TaintedAlwaysRun {
-                            reasons: t.taint_reasons.clone(),
-                        };
+                        return (
+                            CacheSafety::TaintedAlwaysRun {
+                                reasons: t.taint_reasons.clone(),
+                            },
+                            false,
+                        );
                     }
                     if let Some(env_vec) = file_transitive_env_vecs.get(&t.file_path) {
-                        return CacheSafety::EnvDependentCacheable {
-                            env_keys: env_vec.clone(),
-                        };
+                        return (
+                            CacheSafety::EnvDependentCacheable {
+                                env_keys: env_vec.clone(),
+                            },
+                            false,
+                        );
                     }
-                    return CacheSafety::DeterministicCacheable;
+                    return (CacheSafety::DeterministicCacheable, false);
                 };
 
-                let mut taint_reasons: BTreeSet<String> = t.taint_reasons.iter().cloned().collect();
+                let mut taint_reasons: BTreeSet<String> = t
+                    .taint_reasons
+                    .iter()
+                    .filter(|r| !(has_verified_trace && is_pep578_audited_static_taint(r)))
+                    .cloned()
+                    .collect();
                 for r in &d.taint_reasons {
                     taint_reasons.insert(r.clone());
                 }
@@ -2771,9 +2784,12 @@ impl DependencyGraph {
                     }
                 }
                 if !taint_reasons.is_empty() {
-                    return CacheSafety::TaintedAlwaysRun {
-                        reasons: taint_reasons.into_iter().collect(),
-                    };
+                    return (
+                        CacheSafety::TaintedAlwaysRun {
+                            reasons: taint_reasons.into_iter().collect(),
+                        },
+                        has_verified_trace,
+                    );
                 }
 
                 let mut env_keys: BTreeSet<String> = file_transitive_env_vecs
@@ -2791,15 +2807,16 @@ impl DependencyGraph {
                     };
                     env_keys.insert(norm_k);
                 }
-                if !env_keys.is_empty() {
+                let safety = if !env_keys.is_empty() {
                     CacheSafety::EnvDependentCacheable {
                         env_keys: env_keys.into_iter().collect(),
                     }
                 } else {
                     CacheSafety::DeterministicCacheable
-                }
+                };
+                (safety, has_verified_trace)
             })
-            .collect();
+            .unzip();
 
         // Modules referenced strictly inside `if TYPE_CHECKING:` with zero runtime dependents.
         let type_checking_only_files: BTreeSet<String> = type_checking_targets
@@ -3034,6 +3051,62 @@ impl DependencyGraph {
         graph.dynamic_asset_exec_analysis = exec_analysis;
         graph.unresolved_namespace_test_files = ns_test_files;
 
+        let any_verified_trace = verified_trace_flags.iter().any(|&v| v);
+        // When an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578 trace exists,
+        // `unresolved_namespace:*` static taint is cleared (while `key.rs` still hashes full
+        // `SymbolFilter::All` module ASTs across the static + dynamic closure). Without a
+        // verified trace, honor `--exempt-dynamic-import` strictly for `unresolved_namespace:*`
+        // (never for `parse_fallback`). `graph.unresolved_namespace_test_files` keeps full
+        // unpruned entries regardless so TIA symbol pruning stays disabled in-closure.
+        let file_traced_fb_reasons: Vec<Option<Vec<String>>> = if any_verified_trace {
+            file_base_reasons
+                .iter()
+                .map(|opt| {
+                    let kept: Vec<String> = opt
+                        .as_ref()?
+                        .iter()
+                        .filter(|r| !r.starts_with("unresolved_namespace:"))
+                        .cloned()
+                        .collect();
+                    (!kept.is_empty()).then_some(kept)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let file_untraced_reasons: Vec<Option<Vec<String>>> =
+            if graph.config.project.exempt_dynamic_imports.is_empty() {
+                file_base_reasons
+            } else {
+                file_base_reasons
+                    .into_iter()
+                    .map(|opt| {
+                        let kept: Vec<String> = opt?
+                            .into_iter()
+                            .filter(|r| {
+                                let Some(file) = r.strip_prefix("unresolved_namespace:") else {
+                                    return true;
+                                };
+                                let mod_name = graph.path_to_module.get(file).map(String::as_str);
+                                !graph
+                                    .config
+                                    .project
+                                    .is_dynamic_import_exempt(file, mod_name)
+                            })
+                            .collect();
+                        (!kept.is_empty()).then_some(kept)
+                    })
+                    .collect()
+            };
+        let taint_vocab_audited: Vec<bool> = if any_verified_trace {
+            taint_vocab
+                .iter()
+                .map(|r| is_pep578_audited_static_taint(r))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let has_any_dep_taints = !per_test_dep_taints.is_empty();
         let node_index_ref = &graph.node_index;
         let tests_ref = &graph.tests;
@@ -3043,9 +3116,14 @@ impl DependencyGraph {
             .enumerate()
             .for_each(|(idx, slot)| {
                 let test = &tests_ref[idx];
-                let tf_base = node_index_ref
-                    .get(&test.file_path)
-                    .and_then(|&nid| file_base_reasons[nid as usize].as_ref());
+                let has_verified_trace = verified_trace_flags[idx];
+                let tf_base = node_index_ref.get(&test.file_path).and_then(|&nid| {
+                    if has_verified_trace {
+                        file_traced_fb_reasons[nid as usize].as_ref()
+                    } else {
+                        file_untraced_reasons[nid as usize].as_ref()
+                    }
+                });
                 let dep_bits = has_any_dep_taints
                     .then(|| per_test_dep_taints[idx].as_ref())
                     .flatten();
@@ -3069,8 +3147,13 @@ impl DependencyGraph {
                 }
                 if let Some(bits) = dep_bits {
                     for bit in bits.iter_ones() {
-                        reasons.push(taint_vocab[bit].clone());
+                        if !(has_verified_trace && taint_vocab_audited[bit]) {
+                            reasons.push(taint_vocab[bit].clone());
+                        }
                     }
+                }
+                if reasons.is_empty() {
+                    return;
                 }
                 if let CacheSafety::TaintedAlwaysRun { reasons: previous } = slot {
                     reasons.extend(previous.iter().cloned());
@@ -4928,36 +5011,6 @@ impl DependencyGraph {
             }
         }
 
-        // An escaped/computed namespace can dispatch outside the modeled import set (including
-        // reflected `inspect.getsource` or `.__doc__` on Python modules, so `.py` `ChangedSymbols::None`
-        // stays conservative). Suppress `unresolved_namespace_test_files` strictly when every
-        // non-excluded change is an unreferenced non-Python safe-doc / ignored /
-        // `ChangedSymbols::NonGlobalAssetOnly` edit!
-        let has_namespace_relevant_change =
-            comment_or_format_only.iter().any(|p| {
-                self.py_files.contains_key(p)
-                    || p.ends_with(".py")
-                    || p.ends_with(".pyi")
-                    || self.has_asset_incoming.contains(p)
-                    || self.dynamic_file_refs.contains_key(p)
-                    || self.has_dir_watcher_for_path(p)
-            }) || semantic_specs.iter().any(|(changed, changed_syms)| {
-                !self.is_pure_non_python_safe_or_linter_change(
-                    changed,
-                    changed_syms,
-                    &effective_helm_roots,
-                )
-            });
-        if has_namespace_relevant_change {
-            for (tf, files) in &self.unresolved_namespace_test_files {
-                impacted_map.entry(tf.clone()).or_default().extend(
-                    files
-                        .iter()
-                        .map(|file| format!("unresolved_namespace:{file}")),
-                );
-            }
-        }
-
         for (changed, changed_syms) in &semantic_specs {
             if !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
                 && self.is_global_trigger(changed)
@@ -5567,6 +5620,19 @@ impl DependencyGraph {
                 }
             }
 
+            // Reflective in-closure namespace consumers (`getattr` with dynamic names, `__dict__`,
+            // `globals()`, `sys.modules`, `get_type_hints`, etc.) cannot import new modules off
+            // disk (`importlib`/`eval`/`exec` are handled separately above), so scope selection to
+            // tests whose *unpruned* file-level executable closure contains `changed` (disabling
+            // symbol pruning without globally fanning out onto unrelated `.py` or doc edits).
+            if use_symbol_tia
+                && !self.unresolved_namespace_test_files.is_empty()
+                && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
+                && self.add_closure_scoped_unresolved_namespace_tests(changed, &mut impacted_map)
+            {
+                matched_any = true;
+            }
+
             // Fail closed on unmapped files (unless a known non-impacting/Helm file, an
             // unreferenced ignored file, a non-global linter config edit, a `TYPE_CHECKING`-only
             // module with no test-reachable unresolved dynamic importers, or THIS file itself
@@ -5689,6 +5755,11 @@ impl DependencyGraph {
                     for (tf, reasons) in hits {
                         impacted_map.entry(tf).or_default().extend(reasons);
                     }
+                }
+            }
+            for changed in &comment_or_format_only {
+                if !self.unresolved_namespace_test_files.is_empty() {
+                    self.add_closure_scoped_unresolved_namespace_tests(changed, &mut impacted_map);
                 }
             }
         }
@@ -5967,30 +6038,6 @@ impl DependencyGraph {
         self.collection_import_closure(file_path).0
     }
 
-    fn has_dir_watcher_for_path(&self, path: &str) -> bool {
-        if !path.contains('/') && self.dir_watchers.contains_key(".") {
-            return true;
-        }
-        ancestor_dirs(path)
-            .into_iter()
-            .any(|dir| self.dir_watchers.contains_key(&dir))
-    }
-
-    fn has_static_asset_ref_for_missing_path(&self, path: &str) -> bool {
-        if self.raw_hashes.contains_key(path) {
-            return false;
-        }
-        for (importer, parsed) in &self.py_files {
-            for asset in &parsed.asset_path_refs {
-                let norm = normalize_rel_path(asset).trim_matches('/').to_string();
-                if !norm.is_empty() && asset_literal_matches_path(importer, &norm, path) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     /// True when `norm` is a global fail-closed TIA trigger (either registered in
     /// `global_trigger_files` or matching a root-level Python dependency manifest/lockfile
     /// pattern, including newly added or deleted files absent from `raw_hashes`).
@@ -5998,43 +6045,127 @@ impl DependencyGraph {
         self.global_trigger_files.contains(norm) || is_root_dependency_manifest_trigger(norm)
     }
 
-    /// True ONLY when `changed` is a non-Python unreferenced safe documentation/metadata/Helm file,
-    /// an unreferenced ignored file, or an unreferenced `ChangedSymbols::NonGlobalAssetOnly`
-    /// linter-only config edit that cannot alter any Python module namespace at runtime.
-    fn is_pure_non_python_safe_or_linter_change(
+    /// Select any test file in `unresolved_namespace_test_files` whose unpruned file-level
+    /// executable closure contains `changed` (mirroring `walk_dependency_closure_indexed(_, false)`
+    /// — ignoring symbol filters and `caller_symbols` while keeping non-transitive `.py` asset
+    /// edges and symmetric `DjangoSettings` static-only restrictions intact).
+    fn add_closure_scoped_unresolved_namespace_tests(
         &self,
         changed: &str,
-        changed_syms: &ChangedSymbols,
-        effective_helm_roots: &BTreeSet<String>,
+        impacted_map: &mut BTreeMap<String, BTreeSet<String>>,
     ) -> bool {
-        if self.py_files.contains_key(changed)
-            || changed.ends_with(".py")
-            || changed.ends_with(".pyi")
-            || is_conftest_path(changed)
-        {
-            return false;
+        let mut matched = false;
+        if let Some(ns_files) = self.unresolved_namespace_test_files.get(changed) {
+            matched = true;
+            let entry = impacted_map.entry(changed.to_owned()).or_default();
+            if entry.is_empty() {
+                entry.extend(
+                    ns_files
+                        .iter()
+                        .map(|file| format!("unresolved_namespace:{file}")),
+                );
+            }
         }
-        if self.has_asset_incoming.contains(changed)
-            || self.dynamic_file_refs.contains_key(changed)
-            || self.has_dir_watcher_for_path(changed)
-            || self.has_static_asset_ref_for_missing_path(changed)
-        {
-            return false;
+        let mut visited: HashMap<String, bool> = HashMap::new();
+        let mut queue: VecDeque<(String, usize, bool)> = VecDeque::new();
+        visited.insert(changed.to_owned(), true);
+        queue.push_back((changed.to_owned(), 0, true));
+
+        if !self.raw_hashes.contains_key(changed) && !self.py_files.contains_key(changed) {
+            let dir_prefix = format!("{changed}/");
+            for (sub_path, _) in self
+                .raw_hashes
+                .range(dir_prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&dir_prefix))
+            {
+                if let Some(ns_files) = self.unresolved_namespace_test_files.get(sub_path) {
+                    matched = true;
+                    let entry = impacted_map.entry(sub_path.clone()).or_default();
+                    if entry.is_empty() {
+                        entry.extend(
+                            ns_files
+                                .iter()
+                                .map(|file| format!("unresolved_namespace:{file}")),
+                        );
+                    }
+                }
+                if visited.insert(sub_path.clone(), true).is_none() {
+                    queue.push_back((sub_path.clone(), 0, true));
+                }
+            }
         }
-        if matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly) {
-            return true;
+
+        while let Some((curr, depth, only_static_or_init)) = queue.pop_front() {
+            let Some(dependents) = self.reverse_deps.get(&curr) else {
+                continue;
+            };
+            let curr_is_hub = is_virtual_hub_node(&curr);
+            let curr_is_py = !curr_is_hub && self.py_files.contains_key(&curr);
+            for dep in dependents {
+                if curr_is_hub && dep == changed {
+                    continue;
+                }
+                let Some(detail) = self.forward_deps.get(dep).and_then(|m| m.get(&curr)) else {
+                    continue;
+                };
+                if depth > 0 && curr_is_py && edge_is_only_repo_asset(detail) {
+                    let dep_can_exec_assets = self
+                        .py_files
+                        .get(dep)
+                        .map(|p| p.parse_fallback || p.uses_dynamic_file_exec)
+                        .unwrap_or(true);
+                    if !dep_can_exec_assets {
+                        continue;
+                    }
+                }
+                let only_synthetic_settings =
+                    detail.kinds.len() == 1 && detail.kinds.contains(&EdgeKind::DjangoSettings);
+                if !curr_is_hub && only_synthetic_settings && !only_static_or_init {
+                    continue;
+                }
+                let next_only_static = if curr_is_hub {
+                    only_static_or_init
+                } else {
+                    only_static_or_init
+                        && (detail.kinds.contains(&EdgeKind::StaticImport)
+                            || detail.kinds.contains(&EdgeKind::PackageInit))
+                };
+                let should_push = match visited.get_mut(dep) {
+                    None => {
+                        visited.insert(dep.clone(), next_only_static);
+                        true
+                    }
+                    Some(prev) => {
+                        if !*prev && next_only_static {
+                            *prev = true;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if should_push {
+                    let dep_is_hub = is_virtual_hub_node(dep);
+                    if !dep_is_hub
+                        && let Some(ns_files) = self.unresolved_namespace_test_files.get(dep)
+                    {
+                        matched = true;
+                        let entry = impacted_map.entry(dep.clone()).or_default();
+                        if entry.is_empty() {
+                            entry.extend(
+                                ns_files
+                                    .iter()
+                                    .map(|file| format!("unresolved_namespace:{file}")),
+                            );
+                        }
+                    }
+                    let next_depth = if dep_is_hub { depth } else { depth + 1 };
+                    let merged_static = visited[dep];
+                    queue.push_back((dep.clone(), next_depth, merged_static));
+                }
+            }
         }
-        if self.is_global_trigger(changed) {
-            return false;
-        }
-        if self.is_django_project
-            && is_helm_chart_marker_path(changed)
-            && self.config.trusted_helm_chart_roots.is_none()
-        {
-            return false;
-        }
-        self.config.project.is_ignored(changed)
-            || is_known_unreferenced_safe_file(changed, effective_helm_roots)
+        matched
     }
 
     /// Return `true` iff `dep -> target` is strictly a non-executing repo-asset edge to a Python
@@ -8182,6 +8313,38 @@ fn is_helm_chart_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
         "chart.yaml" | "chart.yml" | "chart.lock" | "values.yaml" | "values.yml" | ".helmignore"
     ) || ((fname.starts_with("values.") || fname.starts_with("values-"))
         && (fname.ends_with(".yaml") || fname.ends_with(".yml")))
+}
+
+/// Return `true` ONLY for static `call:*` / `network:*` taint tags whose runtime execution is
+/// audited by `pyrn`'s PEP 578 `sys.addaudithook` (`subprocess.Popen` and `socket.connect`) on
+/// both Windows and POSIX. Unaudited process-spawning calls (`os.system`, `os.exec*`, `os.spawn*`,
+/// `pty.spawn`), explicit config taints (`marker:*`, `fixture:*`), `parse_fallback*`,
+/// `unindexed_*`, and all runtime `dynamic:*` tags return `false` and ALWAYS stay tainted.
+/// True iff `reason` is a static process-spawning taint unconditionally observed by the active
+/// PEP 578 `subprocess.Popen` audit hook before any external side effect can occur.
+///
+/// Unaudited process calls (`os.system`, `os.exec*`, `os.spawn*`, `pty.spawn`, `getattr.*`) and
+/// static `network:*` calls stay fail-closed tainted: offline DNS failures only emit
+/// `socket.getaddrinfo` without reaching `socket.connect`, so clearing `network:*` without
+/// auditing DNS lookups would risk caching tests that catch `gaierror`/`URLError`/`ConnectionError`.
+fn is_pep578_audited_static_taint(reason: &str) -> bool {
+    let Some(callee) = reason.strip_prefix("call:") else {
+        return false;
+    };
+    matches!(
+        callee,
+        "subprocess.run"
+            | "subprocess.Popen"
+            | "subprocess.call"
+            | "subprocess.check_output"
+            | "subprocess.check_call"
+            | "Popen"
+            | "os.popen"
+            | "create_subprocess_exec"
+            | "create_subprocess_shell"
+    ) || callee.ends_with(".Popen")
+        || callee.ends_with(".create_subprocess_exec")
+        || callee.ends_with(".create_subprocess_shell")
 }
 
 fn is_requirements_filename_lower(fname: &str) -> bool {
