@@ -54,6 +54,8 @@ pub struct DaemonRunOverrides {
     pub report_outputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative_custom_files: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_init_paths: Option<BTreeSet<String>>,
 }
 
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.
@@ -117,6 +119,8 @@ pub enum WorkerCommand {
         collect_only: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         speculative_custom_paths: Option<Box<Vec<String>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explicit_init_paths: Option<Box<Vec<String>>>,
     },
     Invalidate {
         changed_paths: Vec<String>,
