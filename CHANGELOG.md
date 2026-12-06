@@ -21,6 +21,13 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Resolve `DJANGO_SETTINGS_MODULE` (from `GraphConfig`, `PlanOptions`, environment values, and
+  pytest configuration files) with its package `__init__.py` ancestors and settings-package
+  submodules into `django_conf_files`, hash the effective settings module in
+  `compute_env_fingerprint`, and include standard Django settings layouts (`settings.py`,
+  `*/settings.py`, `*_settings.py`, `settings/*.py`, `*/settings/*.py`, `conf/*.py`, `*/conf/*.py`)
+  across `DjangoSettings` TIA edges, `pyrn.test-key.v2` CAS closures, and deleted-settings
+  recovery (`#150`).
 - Fail closed on modified and deleted non-Python repository assets for tests reaching
   `uses_dynamic_file_exec` (`subprocess`, `runpy`, `exec`, etc.) or `parse_fallback` modules,
   prevent `exempt_dynamic_imports` from suppressing `parse_fallback` safety, propagate transitive

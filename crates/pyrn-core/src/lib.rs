@@ -37,6 +37,7 @@ pub use dynamic::{
 pub use graph::{
     BuildTimings, CacheSafety, ChangedFileSpec, DependencyGraph, DynamicImportSource, EdgeDetail,
     EdgeKind, GraphConfig, ImpactResult, ImpactedTestFile, SymbolFilter,
+    is_django_synthetic_deleted_path, is_django_synthetic_path_for_tree,
 };
 pub use key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 pub use parser::{
