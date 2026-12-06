@@ -11552,6 +11552,32 @@ fn is_monkeypatching_module_root(top_pkg: &str) -> bool {
     )
 }
 
+#[inline(never)]
+fn check_conftest_ast_preconditions(raw_bytes: &[u8]) -> bool {
+    let parsed = pyrn_core::parse_python_file("conftest.py", raw_bytes, "", &PyrnConfig::default());
+    if parsed.parse_fallback || !parsed.pytest_plugins.is_empty() || parsed.defines_module_getattr {
+        return false;
+    }
+    if parsed
+        .top_level_runtime_bound_names
+        .iter()
+        .chain(parsed.module_bound_names.iter())
+        .any(|n| {
+            n.starts_with("pytest_")
+                || matches!(
+                    n.as_str(),
+                    "__getattr__" | "__dir__" | "__path__" | "load_tests"
+                )
+        })
+    {
+        return false;
+    }
+    !parsed
+        .top_level_runtime_imports
+        .iter()
+        .any(|imp| imp.is_wildcard)
+}
+
 fn is_pure_conftest_or_helper_recursive(
     root_canon: &Path,
     file_path: &Path,
@@ -11580,33 +11606,7 @@ fn is_pure_conftest_or_helper_recursive(
         let Ok(content) = std::str::from_utf8(&raw_bytes) else {
             return false;
         };
-        let parsed =
-            pyrn_core::parse_python_file("conftest.py", &raw_bytes, "", &PyrnConfig::default());
-        if parsed.parse_fallback
-            || !parsed.pytest_plugins.is_empty()
-            || parsed.defines_module_getattr
-        {
-            return false;
-        }
-        if parsed
-            .top_level_runtime_bound_names
-            .iter()
-            .chain(parsed.module_bound_names.iter())
-            .any(|n| {
-                n.starts_with("pytest_")
-                    || matches!(
-                        n.as_str(),
-                        "__getattr__" | "__dir__" | "__path__" | "load_tests"
-                    )
-            })
-        {
-            return false;
-        }
-        if parsed
-            .top_level_runtime_imports
-            .iter()
-            .any(|imp| imp.is_wildcard)
-        {
+        if !check_conftest_ast_preconditions(&raw_bytes) {
             return false;
         }
         if contains_pluginmanager_register(content)

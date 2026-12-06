@@ -494,6 +494,10 @@ async fn recycle_incompatible_pool_workers(
 
 /// Start the warm persistent daemon server (runs until `daemon stop` or Ctrl-C).
 pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
+    Box::pin(serve_daemon_inner(cfg)).await
+}
+
+async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
     let canon_root = clean_canonical_path(
         fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
     );
@@ -1040,7 +1044,7 @@ async fn handle_daemon_connection(
                 report_outputs,
             };
 
-            match execute_daemon_run_locked(&mut rt, run_params).await {
+            match Box::pin(execute_daemon_run_locked(&mut rt, run_params)).await {
                 Ok((mut resp, post_reset_pool)) => {
                     if let DaemonResponse::RunResult { report } = &mut resp {
                         report.daemon_marker_selection = Some(marker_selection);
@@ -1689,7 +1693,7 @@ async fn execute_daemon_run_locked(
         w.restarts = 0;
     }
     let taken_pool: Vec<LiveWorker> = std::mem::take(&mut rt.pool);
-    let (mut report, mut surviving) = execute_on_pool(
+    let (mut report, mut surviving) = Box::pin(execute_on_pool(
         taken_pool,
         queue,
         &rt.spawn_spec,
@@ -1702,7 +1706,7 @@ async fn execute_daemon_run_locked(
         pool_ready_ms,
         t_run,
         cov_shard_dir.as_deref(),
-    )
+    ))
     .await?;
 
     rt.pool_has_executed_runs = true;
@@ -2103,6 +2107,13 @@ pub async fn execute_via_daemon(cfg: &RunConfig) -> Result<RunReport> {
 
 /// Run a test request against a warm daemon with an optional per-file negative CAS skip-list.
 pub async fn execute_via_daemon_with_exclusions(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<RunReport> {
+    Box::pin(execute_via_daemon_inner(cfg, exclude_nodeids_by_file)).await
+}
+
+async fn execute_via_daemon_inner(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {

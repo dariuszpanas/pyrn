@@ -1217,7 +1217,13 @@ pub async fn execute_cold_run_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
-    execute_cold_run_inner(cfg, exclude_nodeids_by_file, true, None).await
+    Box::pin(execute_cold_run_inner(
+        cfg,
+        exclude_nodeids_by_file,
+        true,
+        None,
+    ))
+    .await
 }
 
 /// Execute a cold one-shot test run while preserving incremental live NDJSON emission
@@ -1228,12 +1234,12 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<(RunReport, bool)> {
     let mut streamed_live = false;
-    let report = execute_cold_run_inner(
+    let report = Box::pin(execute_cold_run_inner(
         cfg,
         exclude_nodeids_by_file,
         false,
         Some(&mut streamed_live),
-    )
+    ))
     .await?;
     Ok((report, streamed_live))
 }
@@ -1570,7 +1576,7 @@ async fn execute_cold_run_inner(
     spawn_stale_sandbox_sweep(short_sandbox_root());
 
     let t_pool = Instant::now();
-    let (mut report, surviving_workers) = spawn_and_execute_cold_streaming(
+    let (mut report, surviving_workers) = Box::pin(spawn_and_execute_cold_streaming(
         &spawn_spec,
         &lanes,
         queue,
@@ -1581,7 +1587,7 @@ async fn execute_cold_run_inner(
         t_pool,
         t_start,
         cov_shard_dir.as_deref(),
-    )
+    ))
     .await?;
 
     finalize_worker_sessions(surviving_workers, &mut report, cfg).await;
@@ -2999,21 +3005,20 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     handshakes.abort_all();
 
     let pool_ready_ms = t_pool.elapsed().as_millis() as u64;
-    state
-        .finalize_with_cancel(
-            handles,
-            &respawn_spec,
-            &respawn_listener,
-            cfg,
-            "cold",
-            expected_count,
-            worker_limit_reason,
-            discovery_ms,
-            pool_ready_ms,
-            t_start,
-            Some(&mut interrupt),
-        )
-        .await
+    Box::pin(state.finalize_with_cancel(
+        handles,
+        &respawn_spec,
+        &respawn_listener,
+        cfg,
+        "cold",
+        expected_count,
+        worker_limit_reason,
+        discovery_ms,
+        pool_ready_ms,
+        t_start,
+        Some(&mut interrupt),
+    ))
+    .await
 }
 
 /// Core shared pool execution engine used by BOTH cold one-shot runs AND warm persistent daemon.
@@ -3075,20 +3080,19 @@ pub async fn execute_on_pool(
         ));
     }
 
-    state
-        .finalize(
-            handles,
-            spawn_spec,
-            listener,
-            cfg,
-            mode,
-            workers_requested,
-            worker_limit_reason,
-            discovery_ms,
-            pool_ready_ms,
-            t_start,
-        )
-        .await
+    Box::pin(state.finalize(
+        handles,
+        spawn_spec,
+        listener,
+        cfg,
+        mode,
+        workers_requested,
+        worker_limit_reason,
+        discovery_ms,
+        pool_ready_ms,
+        t_start,
+    ))
+    .await
 }
 
 /// Determine `ExecVerdict` from failure/timeout/flake counts.
