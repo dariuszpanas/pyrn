@@ -1471,3 +1471,390 @@ def test_f4():
     assert!(matches!(stop, DaemonResponse::Stopped));
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn xdist_group_marker_registered_under_strict_markers_only_when_xdist_suppressed() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let has_real_xdist = Command::new(&python)
+        .args([
+            "-c",
+            "import importlib.metadata as im, importlib.util as iu, sys; \
+             ok = iu.find_spec('xdist') is not None and any(ep.name == 'xdist' for ep in im.entry_points(group='pytest11')); \
+             sys.exit(0 if ok else 1)",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("xdist_markers_repo");
+    fs::create_dir_all(repo.join("tests")).expect("create tests dir");
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = \"-n auto --strict-markers -W error\"\n",
+    )
+    .expect("write pyproject.toml");
+    fs::write(
+        repo.join("tests/test_xdist_group.py"),
+        concat!(
+            "import sys\n",
+            "import pytest\n",
+            "\n",
+            "@pytest.mark.xdist_group('g1')\n",
+            "def test_positional_group():\n",
+            "    assert 'xdist' not in sys.modules\n",
+            "\n",
+            "@pytest.mark.xdist_group(name='g2')\n",
+            "def test_keyword_group():\n",
+            "    assert 'xdist' not in sys.modules\n",
+            "\n",
+            "@pytest.mark.xdist_group\n",
+            "def test_bare_group(request):\n",
+            "    markers = request.config.getini('markers')\n",
+            "    xdist_lines = [\n",
+            "        m for m in markers\n",
+            "        if m.split(':', 1)[0].split('(', 1)[0].strip() == 'xdist_group'\n",
+            "    ]\n",
+            "    assert len(xdist_lines) == 1\n",
+        ),
+    )
+    .expect("write test_xdist_group.py");
+    fs::write(
+        repo.join("tests/test_unknown_marker.py"),
+        concat!(
+            "import pytest\n",
+            "\n",
+            "@pytest.mark.unregistered_custom_marker\n",
+            "def test_unknown():\n",
+            "    assert True\n",
+        ),
+    )
+    .expect("write test_unknown_marker.py");
+
+    let mut active_env = std::collections::BTreeMap::new();
+    if !has_real_xdist {
+        // Without pytest-xdist installed, `--strict-markers` must still reject `xdist_group`.
+        let cache_absent = tmp.path().join("cache_absent");
+        let rep_absent = execute_cold_run(&RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_xdist_group.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_absent),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("run without xdist");
+        assert_ne!(
+            rep_absent.exit_code, 0,
+            "xdist_group must fail --strict-markers when pytest-xdist is absent"
+        );
+        assert!(
+            !rep_absent.collection_errors.is_empty(),
+            "expected collection error when pytest-xdist is absent: {:?}",
+            rep_absent
+        );
+
+        // An unrelated bare `xdist` package with no `pytest11` entry point must NOT register it.
+        let bare_site = tmp.path().join("bare_xdist_site");
+        fs::create_dir_all(bare_site.join("xdist")).expect("create bare xdist dir");
+        fs::write(
+            bare_site.join("xdist/__init__.py"),
+            "raise AssertionError('bare xdist must not be imported')\n",
+        )
+        .expect("write bare xdist __init__");
+        let mut bare_env = std::collections::BTreeMap::new();
+        bare_env.insert(
+            "PYTHONPATH".to_owned(),
+            bare_site.to_string_lossy().into_owned(),
+        );
+        let cache_bare = tmp.path().join("cache_bare");
+        let rep_bare = execute_cold_run(&RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_xdist_group.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_bare),
+            test_timeout_secs: 20,
+            env_overrides: bare_env,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("run with bare xdist package");
+        assert_ne!(
+            rep_bare.exit_code, 0,
+            "unrelated xdist package without pytest11 entry point must not register xdist_group"
+        );
+        assert!(!rep_bare.collection_errors.is_empty());
+
+        // Install a synthetic `pytest-xdist` distribution on PYTHONPATH whose module raises if
+        // imported, verifying discovery via `pytest11` metadata with zero plugin import.
+        let fake_site = tmp.path().join("fake_xdist_site");
+        fs::create_dir_all(fake_site.join("xdist")).expect("create fake xdist pkg");
+        fs::create_dir_all(fake_site.join("pytest_xdist-3.8.0.dist-info"))
+            .expect("create fake dist-info");
+        fs::write(
+            fake_site.join("xdist/__init__.py"),
+            "raise AssertionError('xdist must stay disabled and not be imported')\n",
+        )
+        .expect("write fake xdist __init__");
+        fs::write(
+            fake_site.join("xdist/plugin.py"),
+            "raise AssertionError('xdist.plugin must stay disabled')\n",
+        )
+        .expect("write fake xdist plugin");
+        fs::write(
+            fake_site.join("pytest_xdist-3.8.0.dist-info/METADATA"),
+            "Metadata-Version: 2.1\nName: pytest-xdist\nVersion: 3.8.0\n",
+        )
+        .expect("write fake METADATA");
+        fs::write(
+            fake_site.join("pytest_xdist-3.8.0.dist-info/entry_points.txt"),
+            "[pytest11]\nxdist = xdist.plugin\n",
+        )
+        .expect("write fake entry_points.txt");
+        active_env.insert(
+            "PYTHONPATH".to_owned(),
+            fake_site.to_string_lossy().into_owned(),
+        );
+    }
+
+    // 1. With pytest-xdist installed and suppressed by pyrn, `xdist_group` passes `--strict-markers`
+    //    and `-W error` with zero collection errors or warnings.
+    let rep_ok = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_xdist_group.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache_ok")),
+        test_timeout_secs: 20,
+        env_overrides: active_env.clone(),
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run with suppressed xdist");
+    assert_eq!(
+        rep_ok.exit_code, 0,
+        "xdist_group must pass --strict-markers when pyrn disables installed pytest-xdist: results={:?}, errors={:?}",
+        rep_ok.results, rep_ok.collection_errors
+    );
+    assert_eq!(rep_ok.passed, 3);
+    assert!(rep_ok.collection_errors.is_empty());
+
+    // 2. Unrelated unknown markers must STILL fail `--strict-markers`.
+    let rep_unknown = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_unknown_marker.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache_unknown")),
+        test_timeout_secs: 20,
+        env_overrides: active_env.clone(),
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run with unknown marker");
+    assert_ne!(
+        rep_unknown.exit_code, 0,
+        "unrelated unknown marker must still fail --strict-markers"
+    );
+    assert!(!rep_unknown.collection_errors.is_empty());
+
+    // 3. Explicit user `-p no:xdist` must NOT auto-register `xdist_group`.
+    let rep_user_disabled = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_xdist_group.py".to_owned()],
+        extra_pytest_args: vec!["-p".to_owned(), "no:xdist".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache_user_disabled")),
+        test_timeout_secs: 20,
+        env_overrides: active_env.clone(),
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run with explicit user -p no:xdist");
+    assert_ne!(
+        rep_user_disabled.exit_code, 0,
+        "explicit user -p no:xdist must fail --strict-markers on xdist_group"
+    );
+    assert!(!rep_user_disabled.collection_errors.is_empty());
+
+    // 4. `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` without explicit `PYTEST_PLUGINS=xdist` matches pytest
+    //    by leaving `xdist_group` unregistered.
+    let mut no_autoload_env = active_env.clone();
+    no_autoload_env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    let rep_no_autoload = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_xdist_group.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache_no_autoload")),
+        test_timeout_secs: 20,
+        env_overrides: no_autoload_env.clone(),
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run with PYTEST_DISABLE_PLUGIN_AUTOLOAD=1");
+    assert_ne!(
+        rep_no_autoload.exit_code, 0,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 must not auto-register xdist_group"
+    );
+    assert!(!rep_no_autoload.collection_errors.is_empty());
+
+    // 5. `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` WITH explicit `PYTEST_PLUGINS=xdist` or CLI `-p xdist`
+    //    registers it.
+    let mut explicit_plugin_env = no_autoload_env.clone();
+    explicit_plugin_env.insert("PYTEST_PLUGINS".to_owned(), "xdist".to_owned());
+    let rep_explicit = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_xdist_group.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache_explicit_plugin")),
+        test_timeout_secs: 20,
+        env_overrides: explicit_plugin_env,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run with PYTEST_PLUGINS=xdist");
+    assert_eq!(
+        rep_explicit.exit_code, 0,
+        "PYTEST_PLUGINS=xdist under disabled autoload must register xdist_group: results={:?}, errors={:?}",
+        rep_explicit.results, rep_explicit.collection_errors
+    );
+    assert_eq!(rep_explicit.passed, 3);
+
+    let mut explicit_addopts_env = no_autoload_env.clone();
+    explicit_addopts_env.insert("PYTEST_ADDOPTS".to_owned(), "-p xdist".to_owned());
+    let rep_explicit_addopts = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_xdist_group.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache_explicit_addopts_plugin")),
+        test_timeout_secs: 20,
+        env_overrides: explicit_addopts_env,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run with PYTEST_ADDOPTS=-p xdist under disabled autoload");
+    assert_eq!(
+        rep_explicit_addopts.exit_code, 0,
+        "PYTEST_ADDOPTS=-p xdist under disabled autoload must register xdist_group without importing xdist: results={:?}, errors={:?}",
+        rep_explicit_addopts.results, rep_explicit_addopts.collection_errors
+    );
+    assert_eq!(rep_explicit_addopts.passed, 3);
+
+    if has_real_xdist {
+        // Explicit CLI `-p xdist` appears after `-p no:xdist`, so pytest unblocks and loads xdist
+        // directly; verify `xdist_group` passes `--strict-markers` without duplicate registration.
+        let rep_explicit_cli = execute_cold_run(&RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_xdist_group.py::test_bare_group".to_owned()],
+            extra_pytest_args: vec!["-p".to_owned(), "xdist".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(tmp.path().join("cache_explicit_cli_plugin")),
+            test_timeout_secs: 20,
+            env_overrides: no_autoload_env,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("run with CLI -p xdist under disabled autoload");
+        assert_eq!(
+            rep_explicit_cli.exit_code, 0,
+            "CLI -p xdist under disabled autoload must register xdist_group once: results={:?}, errors={:?}",
+            rep_explicit_cli.results, rep_explicit_cli.collection_errors
+        );
+        assert_eq!(rep_explicit_cli.passed, 1);
+
+        // Explicit `-p xdist.plugin` loads the module directly (only `xdist` is blocked); verify
+        // we skip our stub so `xdist_group` is not registered twice.
+        let rep_direct_plugin = execute_cold_run(&RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_xdist_group.py::test_bare_group".to_owned()],
+            extra_pytest_args: vec!["-p".to_owned(), "xdist.plugin".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(tmp.path().join("cache_direct_xdist_plugin")),
+            test_timeout_secs: 20,
+            env_overrides: active_env.clone(),
+            ..RunConfig::default()
+        })
+        .await
+        .expect("run with explicit -p xdist.plugin");
+        assert_eq!(
+            rep_direct_plugin.exit_code, 0,
+            "explicit -p xdist.plugin must not duplicate xdist_group: results={:?}, errors={:?}",
+            rep_direct_plugin.results, rep_direct_plugin.collection_errors
+        );
+        assert_eq!(rep_direct_plugin.passed, 1);
+    }
+
+    // 6. `conftest.py::pytest_configure` sees auto-registered `xdist_group` before collection starts.
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "import pytest\ndef pytest_configure(config):\n    _ = pytest.mark.xdist_group('cfg')\n",
+    )
+    .expect("write conftest.py");
+    let rep_conftest = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_xdist_group.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache_conftest")),
+        test_timeout_secs: 20,
+        env_overrides: active_env.clone(),
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run with conftest pytest_configure using xdist_group");
+    assert_eq!(
+        rep_conftest.exit_code, 0,
+        "conftest pytest_configure using auto-registered xdist_group failed: results={:?}, errors={:?}",
+        rep_conftest.results, rep_conftest.collection_errors
+    );
+    assert_eq!(rep_conftest.passed, 3);
+
+    // 7. Existing project-defined `xdist_group` marker is preserved without duplication.
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\naddopts = \"--strict-markers -W error\"\nmarkers = [\"xdist_group(name): custom project marker\"]\n",
+    )
+    .expect("update pyproject.toml");
+    let rep_dedup = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        targets: vec!["tests/test_xdist_group.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache_dedup")),
+        test_timeout_secs: 20,
+        env_overrides: active_env,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run with custom xdist_group marker");
+    assert_eq!(
+        rep_dedup.exit_code, 0,
+        "custom xdist_group marker failed: results={:?}, errors={:?}",
+        rep_dedup.results, rep_dedup.collection_errors
+    );
+    assert_eq!(rep_dedup.passed, 3);
+}
