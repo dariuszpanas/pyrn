@@ -29,9 +29,11 @@ pub use daemon::{
     execute_via_daemon_with_exclusions, send_daemon_request, serve_daemon,
 };
 pub use diagnostics::{
-    DoctorReport, build_compact_receipt, build_run_metrics, collect_doctor_report, emit_metrics_kv,
-    emit_ndjson_from_report, emit_ndjson_run_finished, format_junit_xml, format_metrics_kv,
-    print_human_summary, write_junit_xml,
+    DoctorReport, MAX_BOTTLENECK_HINTS, RunBottleneckContext, analyze_plan_bottlenecks,
+    analyze_run_bottlenecks, build_compact_receipt, build_run_metrics, collect_doctor_report,
+    collect_top_taint_reasons, emit_metrics_kv, emit_ndjson_from_report, emit_ndjson_run_finished,
+    find_straggler_slowest_file, format_junit_xml, format_metrics_kv, print_human_summary,
+    write_junit_xml,
 };
 pub use discovery::{
     DiscoveredFile, FileContentSig, RepoFingerprint, ResolvedTargets,
@@ -56,11 +58,12 @@ pub use progress::{
     detect_live_progress_enabled, format_progress_line, should_enable_live_progress,
 };
 pub use protocol::{
-    CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
-    DaemonMarkerSelection, DaemonRequest, DaemonResponse, DaemonStartupContract, DynamicTestTrace,
-    DynamicTraceFile, EmptyCollectedFile, ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures,
-    MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, SlotRole,
-    StreamEvent, TestOutcome, TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    BottleneckHint, BottleneckSeverity, CompactReceipt, ConfidenceTier, CoverageFilterOptions,
+    CrashCapsule, DEFAULT_METRICS_PREFIX, DaemonMarkerSelection, DaemonRequest, DaemonResponse,
+    DaemonStartupContract, DynamicTestTrace, DynamicTraceFile, EmptyCollectedFile, ExecVerdict,
+    IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES,
+    ResourceLane, RunMetrics, RunReport, ScheduleDiagnostics, SlotRole, StreamEvent, TestOutcome,
+    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
@@ -478,6 +481,22 @@ pub async fn execute_unified_run_with_env(
         };
 
         normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, false);
+        report.bottlenecks = analyze_run_bottlenecks(
+            &report,
+            &RunBottleneckContext {
+                impact: None,
+                cache_enabled: false,
+                collect_only: run_cfg.collect_only,
+                available_workers: if opts.daemon {
+                    None
+                } else {
+                    Some(resource_budget.selected_workers)
+                },
+                static_tests_total: None,
+                top_taint_reasons: &[],
+                extra_pytest_args: &run_cfg.extra_pytest_args,
+            },
+        );
         if emit_ndjson {
             if streamed_live {
                 emit_ndjson_run_finished(&report);
@@ -972,6 +991,11 @@ pub async fn execute_unified_run_with_env(
         .iter()
         .filter(|r| r.safety.is_tainted())
         .count();
+    let top_taint_reasons = if opts.cache && tests_tainted > 0 {
+        collect_top_taint_reasons(&selected_key_records, 3)
+    } else {
+        Vec::new()
+    };
 
     // Include portable interpreter + site-packages + user-site metadata, marker/keyword
     // filters, explicit pytest config file contents, and extra pytest args in the CAS env
@@ -2107,6 +2131,22 @@ pub async fn execute_unified_run_with_env(
     }
 
     report.wall_ms = t_total.elapsed().as_millis() as u64;
+    report.bottlenecks = analyze_run_bottlenecks(
+        &report,
+        &RunBottleneckContext {
+            impact: impact_opt.as_ref(),
+            cache_enabled: opts.cache,
+            collect_only: run_cfg.collect_only,
+            available_workers: if use_daemon {
+                None
+            } else {
+                Some(resource_budget.selected_workers)
+            },
+            static_tests_total: Some(tests_selected),
+            top_taint_reasons: &top_taint_reasons,
+            extra_pytest_args: &run_cfg.extra_pytest_args,
+        },
+    );
 
     if let Some(ref trace_out) = opts.trace_out {
         let export_base = if loaded_trace_in.is_some() {
@@ -4980,6 +5020,8 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
             (Some(a), Some(b)) => Some(a || b),
             _ => None,
         },
+        schedule_diagnostics: pass2.schedule_diagnostics.or(pass1.schedule_diagnostics),
+        bottlenecks: Vec::new(),
     }
 }
 

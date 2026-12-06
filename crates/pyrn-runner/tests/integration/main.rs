@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod background_exception_tests;
+mod bottleneck_diagnostics_tests;
 mod coverage_teardown_tests;
 mod daemon_lf_reruns_py311_tests;
 mod daemon_marker_cache_tests;
