@@ -4811,7 +4811,8 @@ impl ExtractCtx<'_> {
                 .any(|g| g == name.as_str() || g == fixture_registered_name);
         let is_db_conditional = self.is_conftest
             && fixture_meta.as_ref().map(|(_, a, _)| *a).unwrap_or(false)
-            && (is_db_conditional_fixture_body(body) || is_explicit_pure_guard);
+            && (is_db_conditional_fixture_body(body, args, self.provenance)
+                || is_explicit_pure_guard);
 
         let filter_conftest_local_imports = self.is_conftest
             && fixture_meta
@@ -7513,67 +7514,226 @@ fn is_cache_reset_fixture_body(body: &[Stmt]) -> bool {
     saw_try
 }
 
-fn expr_contains_db_guard_literal(expr: &Expr) -> bool {
-    let mut literals = Vec::new();
-    collect_db_guard_literals_deep(expr, &mut literals);
-    literals
-        .iter()
-        .any(|s| s == "django_db" || s == "transactional_db")
+fn is_strict_db_guard_name(s: &str) -> bool {
+    matches!(s, "django_db" | "transactional_db") || DB_FIXTURES.contains(&s)
 }
 
-fn collect_db_guard_literals_deep(expr: &Expr, out: &mut Vec<String>) {
+fn is_db_guard_literal_or_collection(expr: &Expr) -> bool {
     match expr {
         Expr::Constant(c) => {
-            if let Constant::Str(ref s) = c.value {
-                out.push(s.clone());
-            }
-        }
-        Expr::Tuple(t) => {
-            for e in &t.elts {
-                collect_db_guard_literals_deep(e, out);
-            }
-        }
-        Expr::List(l) => {
-            for e in &l.elts {
-                collect_db_guard_literals_deep(e, out);
-            }
+            matches!(&c.value, Constant::Str(s) if matches!(s.as_str(), "django_db" | "transactional_db" | "db"))
         }
         Expr::Set(s) => {
-            for e in &s.elts {
-                collect_db_guard_literals_deep(e, out);
-            }
+            !s.elts.is_empty()
+                && s.elts.iter().all(|e| {
+                    matches!(e, Expr::Constant(c) if matches!(&c.value, Constant::Str(lit) if is_strict_db_guard_name(lit)))
+                })
         }
-        Expr::UnaryOp(u) => collect_db_guard_literals_deep(&u.operand, out),
-        Expr::BoolOp(b) => {
-            for v in &b.values {
-                collect_db_guard_literals_deep(v, out);
-            }
+        Expr::Tuple(t) => {
+            !t.elts.is_empty()
+                && t.elts.iter().all(|e| {
+                    matches!(e, Expr::Constant(c) if matches!(&c.value, Constant::Str(lit) if is_strict_db_guard_name(lit)))
+                })
         }
-        Expr::Compare(c) => {
-            collect_db_guard_literals_deep(&c.left, out);
-            for comp in &c.comparators {
-                collect_db_guard_literals_deep(comp, out);
-            }
+        Expr::List(l) => {
+            !l.elts.is_empty()
+                && l.elts.iter().all(|e| {
+                    matches!(e, Expr::Constant(c) if matches!(&c.value, Constant::Str(lit) if is_strict_db_guard_name(lit)))
+                })
         }
-        Expr::Call(c) => {
-            collect_db_guard_literals_deep(&c.func, out);
-            for a in &c.args {
-                collect_db_guard_literals_deep(a, out);
-            }
-            for kw in &c.keywords {
-                collect_db_guard_literals_deep(&kw.value, out);
-            }
+        Expr::Call(c)
+            if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "frozenset")
+                && c.keywords.is_empty()
+                && c.args.len() == 1 =>
+        {
+            is_db_guard_literal_or_collection(&c.args[0])
         }
-        Expr::GeneratorExp(g) => {
-            collect_db_guard_literals_deep(&g.elt, out);
-            for comp in &g.generators {
-                collect_db_guard_literals_deep(&comp.iter, out);
-                for if_expr in &comp.ifs {
-                    collect_db_guard_literals_deep(if_expr, out);
+        _ => false,
+    }
+}
+
+fn is_request_keywords_or_fixturenames(expr: &Expr) -> bool {
+    matches!(
+        dotted_expr_name(expr).as_deref(),
+        Some("request.keywords" | "request.fixturenames")
+    )
+}
+
+fn is_get_closest_db_marker_call(expr: &Expr, allowed_var: Option<&str>) -> bool {
+    let Expr::Call(c) = expr else {
+        return false;
+    };
+    if !c.keywords.is_empty() || c.args.len() != 1 {
+        return false;
+    }
+    if dotted_expr_name(&c.func).as_deref() != Some("request.node.get_closest_marker") {
+        return false;
+    }
+    match &c.args[0] {
+        Expr::Constant(k) => {
+            matches!(&k.value, Constant::Str(s) if matches!(s.as_str(), "django_db" | "transactional_db"))
+        }
+        Expr::Name(n) => allowed_var == Some(n.id.as_str()),
+        _ => false,
+    }
+}
+
+fn is_loop_var_db_presence_expr(expr: &Expr, loop_var: &str) -> bool {
+    match expr {
+        Expr::Call(c)
+            if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "bool")
+                && c.keywords.is_empty()
+                && c.args.len() == 1 =>
+        {
+            is_loop_var_db_presence_expr(&c.args[0], loop_var)
+        }
+        Expr::Call(_) => is_get_closest_db_marker_call(expr, Some(loop_var)),
+        Expr::Compare(cmp) if cmp.ops.len() == 1 && cmp.comparators.len() == 1 => {
+            match cmp.ops[0] {
+                ast::CmpOp::In => {
+                    matches!(cmp.left.as_ref(), Expr::Name(n) if n.id.as_str() == loop_var)
+                        && is_request_keywords_or_fixturenames(&cmp.comparators[0])
                 }
+                ast::CmpOp::IsNot => {
+                    is_get_closest_db_marker_call(&cmp.left, Some(loop_var))
+                        && matches!(&cmp.comparators[0], Expr::Constant(k) if matches!(k.value, Constant::None))
+                }
+                _ => false,
             }
         }
-        _ => {}
+        _ => false,
+    }
+}
+
+/// True ONLY when `expr` evaluates to Falsy for every non-DB test (i.e. checks DB presence).
+fn is_verified_db_presence_check(
+    expr: &Expr,
+    db_marker_vars: &BTreeSet<String>,
+    bool_presence_vars: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Name(n) => bool_presence_vars.contains(n.id.as_str()),
+        Expr::Call(c) => {
+            if is_get_closest_db_marker_call(expr, None) {
+                return true;
+            }
+            if !c.keywords.is_empty() || c.args.len() != 1 {
+                return false;
+            }
+            let Expr::Name(fn_name) = c.func.as_ref() else {
+                return false;
+            };
+            match fn_name.id.as_str() {
+                "bool" => {
+                    is_verified_db_presence_check(&c.args[0], db_marker_vars, bool_presence_vars)
+                }
+                "any" => {
+                    let (elt, generators): (&Expr, &[Comprehension]) = match &c.args[0] {
+                        Expr::GeneratorExp(g) => (&g.elt, &g.generators),
+                        Expr::ListComp(lc) => (&lc.elt, &lc.generators),
+                        _ => return false,
+                    };
+                    if generators.len() != 1 {
+                        return false;
+                    }
+                    let comp = &generators[0];
+                    if comp.is_async || !comp.ifs.is_empty() {
+                        return false;
+                    }
+                    let Expr::Name(target_var) = &comp.target else {
+                        return false;
+                    };
+                    let iter_is_db_set = match &comp.iter {
+                        Expr::Name(n) => db_marker_vars.contains(n.id.as_str()),
+                        other => is_db_guard_literal_or_collection(other),
+                    };
+                    iter_is_db_set && is_loop_var_db_presence_expr(elt, target_var.id.as_str())
+                }
+                _ => false,
+            }
+        }
+        Expr::Compare(cmp) if cmp.ops.len() == 1 && cmp.comparators.len() == 1 => {
+            match cmp.ops[0] {
+                ast::CmpOp::In => {
+                    matches!(
+                        cmp.left.as_ref(),
+                        Expr::Constant(k)
+                            if matches!(&k.value, Constant::Str(s) if is_strict_db_guard_name(s))
+                    ) && is_request_keywords_or_fixturenames(&cmp.comparators[0])
+                }
+                ast::CmpOp::IsNot => {
+                    is_get_closest_db_marker_call(&cmp.left, None)
+                        && matches!(&cmp.comparators[0], Expr::Constant(k) if matches!(k.value, Constant::None))
+                }
+                _ => false,
+            }
+        }
+        Expr::BoolOp(b) if matches!(b.op, ast::BoolOp::Or) => b
+            .values
+            .iter()
+            .all(|v| is_verified_db_presence_check(v, db_marker_vars, bool_presence_vars)),
+        _ => false,
+    }
+}
+
+/// True ONLY when `expr` evaluates to Truthy for every non-DB test (i.e. proves DB absence for an
+/// early-return `if <expr>: return` guard). Positive checks such as
+/// `if request.node.get_closest_marker("django_db"): return` return `false`.
+fn is_verified_db_absence_check(
+    expr: &Expr,
+    db_marker_vars: &BTreeSet<String>,
+    bool_presence_vars: &BTreeSet<String>,
+    bool_absence_vars: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Name(n) => bool_absence_vars.contains(n.id.as_str()),
+        Expr::UnaryOp(u) if matches!(u.op, ast::UnaryOp::Not) => {
+            is_verified_db_presence_check(&u.operand, db_marker_vars, bool_presence_vars)
+        }
+        Expr::Compare(cmp) if cmp.ops.len() == 1 && cmp.comparators.len() == 1 => {
+            match cmp.ops[0] {
+                ast::CmpOp::NotIn => {
+                    matches!(
+                        cmp.left.as_ref(),
+                        Expr::Constant(k)
+                            if matches!(&k.value, Constant::Str(s) if is_strict_db_guard_name(s))
+                    ) && is_request_keywords_or_fixturenames(&cmp.comparators[0])
+                }
+                ast::CmpOp::Is => {
+                    is_get_closest_db_marker_call(&cmp.left, None)
+                        && matches!(&cmp.comparators[0], Expr::Constant(k) if matches!(k.value, Constant::None))
+                }
+                _ => false,
+            }
+        }
+        Expr::Call(c) if c.keywords.is_empty() && c.args.len() == 1 => {
+            let Expr::Attribute(attr) = c.func.as_ref() else {
+                return false;
+            };
+            if attr.attr.as_str() != "isdisjoint" {
+                return false;
+            }
+            let is_db_coll = |e: &Expr| match e {
+                Expr::Name(n) => db_marker_vars.contains(n.id.as_str()),
+                other => is_db_guard_literal_or_collection(other),
+            };
+            let is_req_coll = |e: &Expr| match e {
+                Expr::Call(sc)
+                    if matches!(sc.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "set" | "frozenset"))
+                        && sc.keywords.is_empty()
+                        && sc.args.len() == 1 =>
+                {
+                    is_request_keywords_or_fixturenames(&sc.args[0])
+                }
+                other => is_request_keywords_or_fixturenames(other),
+            };
+            (is_db_coll(&attr.value) && is_req_coll(&c.args[0]))
+                || (is_req_coll(&attr.value) && is_db_coll(&c.args[0]))
+        }
+        Expr::BoolOp(b) if matches!(b.op, ast::BoolOp::And) => b.values.iter().all(|v| {
+            is_verified_db_absence_check(v, db_marker_vars, bool_presence_vars, bool_absence_vars)
+        }),
+        _ => false,
     }
 }
 
@@ -7635,55 +7795,155 @@ fn expr_contains_dynamic_loader_call(expr: &Expr) -> bool {
     }
 }
 
-/// True ONLY when a fixture checks for `django_db` / `transactional_db` and executes an early
-/// `return` BEFORE any `import` / `from ... import` or dynamic module loader can run.
-fn is_db_conditional_fixture_body(body: &[Stmt]) -> bool {
-    let mut has_db_guard = false;
+fn is_reserved_db_guard_ident(name: &str) -> bool {
+    matches!(name, "request" | "any" | "bool" | "set" | "frozenset")
+}
+
+/// True ONLY when a fixture accepts an unshadowed `request` parameter (without default), verifies
+/// DB absence on `request` (negative polarity such as `if not request.node.get_closest_marker("django_db"): return`
+/// or `if not any(m in request.keywords for m in db_markers): return`), and executes a pure early
+/// `return` BEFORE any `import` / `from ... import`, attribute/subscript mutation, or call can run.
+fn is_db_conditional_fixture_body(
+    body: &[Stmt],
+    args: &Arguments,
+    provenance: &TopLevelProvenance,
+) -> bool {
+    let has_direct_request_param = args
+        .posonlyargs
+        .iter()
+        .chain(&args.args)
+        .chain(&args.kwonlyargs)
+        .any(|a| a.def.arg.as_str() == "request" && a.default.is_none());
+    if !has_direct_request_param {
+        return false;
+    }
+    let shadows_guard_builtin = extract_param_names(args)
+        .iter()
+        .any(|p| matches!(p.as_str(), "any" | "bool" | "set" | "frozenset"))
+        || ["any", "bool", "set", "frozenset"]
+            .iter()
+            .any(|b| provenance.binding_counts.contains_key(*b));
+    if shadows_guard_builtin {
+        return false;
+    }
+
+    let mut db_marker_vars: BTreeSet<String> = BTreeSet::new();
+    let mut bool_presence_vars: BTreeSet<String> = BTreeSet::new();
+    let mut bool_absence_vars: BTreeSet<String> = BTreeSet::new();
+
     for stmt in body {
         match stmt {
             Stmt::Pass(_) => {}
             Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::Constant(_)) => {}
             Stmt::Assign(a) => {
-                if expr_contains_dynamic_loader_call(&a.value) {
+                if a.targets.len() != 1 || expr_contains_dynamic_loader_call(&a.value) {
                     return false;
                 }
-                if expr_contains_db_guard_literal(&a.value) {
-                    has_db_guard = true;
+                let Some(Expr::Name(n)) = a.targets.first() else {
+                    return false;
+                };
+                let mut walrus = false;
+                collect_expr_named_expr_targets(&a.value, &mut |_| {
+                    walrus = true;
+                });
+                if walrus || is_reserved_db_guard_ident(n.id.as_str()) {
+                    return false;
+                }
+                let id = n.id.as_str();
+                db_marker_vars.remove(id);
+                bool_presence_vars.remove(id);
+                bool_absence_vars.remove(id);
+                if is_db_guard_literal_or_collection(&a.value) {
+                    db_marker_vars.insert(id.to_owned());
+                } else if is_verified_db_presence_check(
+                    &a.value,
+                    &db_marker_vars,
+                    &bool_presence_vars,
+                ) {
+                    bool_presence_vars.insert(id.to_owned());
+                } else if is_verified_db_absence_check(
+                    &a.value,
+                    &db_marker_vars,
+                    &bool_presence_vars,
+                    &bool_absence_vars,
+                ) {
+                    bool_absence_vars.insert(id.to_owned());
+                } else if !is_pure_const_expr(&a.value, provenance, None, true) {
+                    return false;
                 }
             }
             Stmt::AnnAssign(a) => {
-                if expr_contains_dynamic_loader_call(&a.annotation)
+                if !a.simple
+                    || !is_pure_const_expr(&a.annotation, provenance, None, true)
                     || a.value
                         .as_deref()
                         .is_some_and(expr_contains_dynamic_loader_call)
                 {
                     return false;
                 }
-                if a.value
-                    .as_deref()
-                    .is_some_and(expr_contains_db_guard_literal)
-                {
-                    has_db_guard = true;
+                let Expr::Name(n) = a.target.as_ref() else {
+                    return false;
+                };
+                let mut walrus = false;
+                collect_stmt_named_expr_targets_shallow(stmt, &mut |_| {
+                    walrus = true;
+                });
+                if walrus || is_reserved_db_guard_ident(n.id.as_str()) {
+                    return false;
+                }
+                let id = n.id.as_str();
+                db_marker_vars.remove(id);
+                bool_presence_vars.remove(id);
+                bool_absence_vars.remove(id);
+                if let Some(val) = a.value.as_deref() {
+                    if is_db_guard_literal_or_collection(val) {
+                        db_marker_vars.insert(id.to_owned());
+                    } else if is_verified_db_presence_check(
+                        val,
+                        &db_marker_vars,
+                        &bool_presence_vars,
+                    ) {
+                        bool_presence_vars.insert(id.to_owned());
+                    } else if is_verified_db_absence_check(
+                        val,
+                        &db_marker_vars,
+                        &bool_presence_vars,
+                        &bool_absence_vars,
+                    ) {
+                        bool_absence_vars.insert(id.to_owned());
+                    } else if !is_pure_const_expr(val, provenance, None, true) {
+                        return false;
+                    }
                 }
             }
             Stmt::If(i) => {
                 if !i.orelse.is_empty() || expr_contains_dynamic_loader_call(&i.test) {
                     return false;
                 }
-                if expr_contains_db_guard_literal(&i.test) {
-                    has_db_guard = true;
+                let mut walrus = false;
+                collect_expr_named_expr_targets(&i.test, &mut |_| {
+                    walrus = true;
+                });
+                if walrus {
+                    return false;
+                }
+                let verified_absence = is_verified_db_absence_check(
+                    &i.test,
+                    &db_marker_vars,
+                    &bool_presence_vars,
+                    &bool_absence_vars,
+                );
+                if !verified_absence {
+                    return false;
                 }
                 for branch_stmt in &i.body {
                     match branch_stmt {
                         Stmt::Pass(_) => {}
                         Stmt::Return(r) => {
-                            if r.value
+                            return r
+                                .value
                                 .as_deref()
-                                .is_some_and(expr_contains_dynamic_loader_call)
-                            {
-                                return false;
-                            }
-                            return has_db_guard;
+                                .is_none_or(|v| is_pure_const_expr(v, provenance, None, true));
                         }
                         _ => return false,
                     }

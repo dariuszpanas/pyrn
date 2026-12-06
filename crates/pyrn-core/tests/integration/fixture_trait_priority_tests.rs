@@ -395,8 +395,18 @@ fn smart_fixture_scoped_fails_closed_on_dynamic_autouse_async_fixtures_and_pre_g
             "tests/sub/test_api.py",
             b"def test_ok():\n    assert True\n".to_vec(),
         );
+        base.insert(
+            "tests/sub/test_explicit.py",
+            b"def test_exp(_auto_tenant):\n    assert _auto_tenant is not None\n".to_vec(),
+        );
         let mut after = base.clone();
         after.insert("src/tenancy.py", b"TENANT = 'v2'\n".to_vec());
+        let plan = plan_python_tests(Some(&base), &after, None, &PlanOptions::default());
+        assert_eq!(
+            plan.impact.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "{dec_line}: expected StrictImpacted without FullVerified fallback"
+        );
         assert_selects_and_invalidates(
             dec_line,
             &base,
@@ -456,38 +466,141 @@ fn smart_fixture_scoped_fails_closed_on_dynamic_autouse_async_fixtures_and_pre_g
         assert_eq!(plan.selected_files, vec!["tests/sub/test_async.py"]);
     }
 
-    // 3. `is_db_conditional_fixture_body`: an unconditional `import` BEFORE the early-return DB
-    //    guard MUST NOT be treated as DB-conditional, so non-DB tests still observe edits to it!
-    let mut base = InMemoryTree::default();
-    base.insert("src/__init__.py", Vec::new());
-    base.insert("src/eager_hook.py", b"HOOK = 1\n".to_vec());
-    base.insert(
-        "tests/sub/conftest.py",
-        br#"import pytest
+    // 3. `is_db_conditional_fixture_body`: pre-guard imports, positive/inverted DB polarity
+    //    (`if request.node.get_closest_marker("django_db"): return`), double negation, and
+    //    unused `markers` bindings with unrelated `if` conditions MUST all fail closed (`false`)
+    //    so non-DB tests still observe edits to their local imports!
+    for (label, fixture_body) in [
+        (
+            "import preceding DB early-return guard",
+            "    import src.eager_hook\n    markers = {'django_db', 'transactional_db'}\n    if not any(m in request.keywords for m in markers):\n        return\n",
+        ),
+        (
+            "positive DB marker polarity skips DB tests and runs import on non-DB tests",
+            "    if request.node.get_closest_marker('django_db'):\n        return\n    import src.eager_hook\n",
+        ),
+        (
+            "double-negated DB marker polarity runs import on non-DB tests",
+            "    if not not request.node.get_closest_marker('django_db'):\n        return\n    import src.eager_hook\n",
+        ),
+        (
+            "unused db markers variable with unrelated early-return condition",
+            "    markers = {'django_db', 'transactional_db'}\n    if False:\n        return\n    import src.eager_hook\n",
+        ),
+        (
+            "mixed non-DB marker in markers set can fail early-return on non-DB test",
+            "    markers = {'django_db', 'custom_non_db_mark'}\n    if not any(m in request.keywords for m in markers):\n        return\n    import src.eager_hook\n",
+        ),
+        (
+            "attribute mutation preceding DB early-return guard",
+            "    request.flag = True\n    if not request.node.get_closest_marker('django_db'):\n        return\n    import src.eager_hook\n",
+        ),
+        (
+            "impure call assignment preceding DB early-return guard",
+            "    _x = id(request)\n    if not request.node.get_closest_marker('django_db'):\n        return\n    import src.eager_hook\n",
+        ),
+    ] {
+        let mut base = InMemoryTree::default();
+        base.insert("src/__init__.py", Vec::new());
+        base.insert("src/eager_hook.py", b"HOOK = 1\n".to_vec());
+        base.insert(
+            "tests/sub/conftest.py",
+            format!(
+                "import pytest\n\n@pytest.fixture(autouse=True)\ndef _leaky_db_guard(request):\n{fixture_body}"
+            )
+            .into_bytes(),
+        );
+        base.insert(
+            "tests/sub/test_plain.py",
+            b"def test_plain():\n    assert True\n".to_vec(),
+        );
+        base.insert(
+            "tests/sub/test_db.py",
+            b"import pytest\n\n@pytest.mark.django_db\ndef test_with_db(db):\n    assert db is not None\n".to_vec(),
+        );
+        let mut after = base.clone();
+        after.insert("src/eager_hook.py", b"HOOK = 2\n".to_vec());
+        let plan = plan_python_tests(Some(&base), &after, None, &PlanOptions::default());
+        assert_eq!(
+            plan.impact.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "{label}: expected StrictImpacted without FullVerified fallback"
+        );
+        assert_selects_and_invalidates(
+            label,
+            &base,
+            &after,
+            None,
+            "tests/sub/test_plain.py",
+            "tests/sub/test_plain.py::test_plain",
+        );
+    }
 
-@pytest.fixture(autouse=True)
-def _leaky_db_guard(request):
-    import src.eager_hook
-    markers = {"django_db", "transactional_db"}
-    if not any(m in request.keywords for m in markers):
-        return
-"#
-        .to_vec(),
-    );
-    base.insert(
-        "tests/sub/test_plain.py",
-        b"def test_plain():\n    assert True\n".to_vec(),
-    );
-    let mut after = base.clone();
-    after.insert("src/eager_hook.py", b"HOOK = 2\n".to_vec());
-    assert_selects_and_invalidates(
-        "import preceding DB early-return guard",
-        &base,
-        &after,
-        None,
-        "tests/sub/test_plain.py",
-        "tests/sub/test_plain.py::test_plain",
-    );
+    // Conversely, verified negative/absence DB guards (`is None`, `not in`, `.isdisjoint`)
+    // cleanly prune local imports for non-DB tests while still selecting DB tests!
+    for valid_guard in [
+        "    if request.node.get_closest_marker('django_db') is None:\n        return\n    import src.db_only\n",
+        "    if 'django_db' not in request.keywords and 'db' not in request.fixturenames:\n        return\n    import src.db_only\n",
+        "    markers = {'django_db', 'transactional_db'}\n    if markers.isdisjoint(request.keywords):\n        return\n    import src.db_only\n",
+    ] {
+        let mut base = InMemoryTree::default();
+        base.insert("src/__init__.py", Vec::new());
+        base.insert("src/db_only.py", b"VAL = 1\n".to_vec());
+        base.insert(
+            "tests/sub/conftest.py",
+            format!(
+                "import pytest\n\n@pytest.fixture(autouse=True)\ndef _valid_db_guard(request):\n{valid_guard}"
+            )
+            .into_bytes(),
+        );
+        base.insert(
+            "tests/sub/test_plain.py",
+            b"def test_plain():\n    assert True\n".to_vec(),
+        );
+        base.insert(
+            "tests/sub/test_db.py",
+            b"import pytest\n\n@pytest.mark.django_db\ndef test_with_db(db):\n    assert db is not None\n".to_vec(),
+        );
+        let mut after = base.clone();
+        after.insert("src/db_only.py", b"VAL = 2\n".to_vec());
+        let plan = plan_python_tests(Some(&base), &after, None, &PlanOptions::default());
+        assert_eq!(
+            plan.impact.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "expected StrictImpacted for valid guard:\n{valid_guard}"
+        );
+        assert_eq!(
+            plan.selected_files,
+            vec!["tests/sub/test_db.py"],
+            "verified negative DB guard should prune non-DB test while selecting DB test for:\n{valid_guard}",
+        );
+        let plain_before = cache_key_record(
+            &base,
+            None,
+            "tests/sub/test_plain.py::test_plain",
+            ConfidenceTier::StrictImpacted,
+        )
+        .cache_key;
+        let plain_after = cache_key_record(
+            &after,
+            None,
+            "tests/sub/test_plain.py::test_plain",
+            ConfidenceTier::StrictImpacted,
+        )
+        .cache_key;
+        assert_eq!(
+            plain_before, plain_after,
+            "verified negative DB guard should preserve CAS cache key for non-DB test"
+        );
+        assert_selects_and_invalidates(
+            "valid DB guard still selects DB test",
+            &base,
+            &after,
+            None,
+            "tests/sub/test_db.py",
+            "tests/sub/test_db.py::test_with_db",
+        );
+    }
 }
 
 #[test]
