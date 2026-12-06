@@ -61,6 +61,10 @@ pub struct SymbolDef {
     pub ast_hash: String,
     /// All unqualified identifier (`Expr::Name`) references inside this symbol's definition.
     pub referenced_names: BTreeSet<String>,
+    /// Intra-module identifier references excluding class-owned `@pytest.fixture` method bodies
+    /// (whose taint closures are tracked per `FixtureDef` rather than class-wide).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub taint_referenced_names: BTreeSet<String>,
     /// Static impurity / taint reasons observed inside this symbol's lazy body (`call:...`, `network:...`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taint_reasons: Vec<String>,
@@ -90,6 +94,8 @@ pub struct FixtureDef {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub def_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
     pub scope: String,
     pub autouse: bool,
     pub params: Vec<String>,
@@ -97,6 +103,8 @@ pub struct FixtureDef {
     pub markers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taint_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub referenced_names: BTreeSet<String>,
     pub is_db_conditional: bool,
     pub is_cache_reset_only: bool,
     pub local_import_targets: Vec<String>,
@@ -266,6 +274,30 @@ impl ParsedPyFile {
         while let Some(curr) = queue.pop_front() {
             if let Some(def) = self.symbols.get(&curr) {
                 for r in &def.referenced_names {
+                    if self.symbols.contains_key(r) && visited.insert(r.clone()) {
+                        queue.push_back(r.clone());
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    #[must_use]
+    pub fn intra_taint_symbol_deps(&self, seed_names: &BTreeSet<String>) -> BTreeSet<String> {
+        if self.uses_unresolved_namespace {
+            return self.symbols.keys().cloned().collect();
+        }
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for name in seed_names {
+            if self.symbols.contains_key(name) && visited.insert(name.clone()) {
+                queue.push_back(name.clone());
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if let Some(def) = self.symbols.get(&curr) {
+                for r in &def.taint_referenced_names {
                     if self.symbols.contains_key(r) && visited.insert(r.clone()) {
                         queue.push_back(r.clone());
                     }
@@ -671,7 +703,7 @@ pub fn parse_python_file(
                         t.taint_reasons.push(r.clone());
                     }
                 }
-                for next in &sdef.referenced_names {
+                for next in &sdef.taint_referenced_names {
                     if symbols.contains_key(next) && seen_syms.insert(next.clone()) {
                         sym_queue.push_back(next.clone());
                     }
@@ -690,9 +722,19 @@ pub fn parse_python_file(
         }
     }
     for fx in &mut ctx.fixtures {
-        let root_sym = fx.def_symbol_name().to_owned();
-        let mut seen_syms = BTreeSet::from([root_sym.clone()]);
-        let mut sym_queue = VecDeque::from([root_sym]);
+        let mut seen_syms = BTreeSet::new();
+        let mut sym_queue = VecDeque::new();
+        if fx.class_name.is_none() {
+            let root_sym = fx.def_symbol_name().to_owned();
+            if symbols.contains_key(&root_sym) && seen_syms.insert(root_sym.clone()) {
+                sym_queue.push_back(root_sym);
+            }
+        }
+        for rname in &fx.referenced_names {
+            if symbols.contains_key(rname) && seen_syms.insert(rname.clone()) {
+                sym_queue.push_back(rname.clone());
+            }
+        }
         while let Some(curr) = sym_queue.pop_front() {
             if let Some(sdef) = symbols.get(&curr) {
                 for r in &sdef.taint_reasons {
@@ -700,7 +742,7 @@ pub fn parse_python_file(
                         fx.taint_reasons.push(r.clone());
                     }
                 }
-                for next in &sdef.referenced_names {
+                for next in &sdef.taint_referenced_names {
                     if symbols.contains_key(next) && seen_syms.insert(next.clone()) {
                         sym_queue.push_back(next.clone());
                     }
@@ -935,6 +977,175 @@ fn collect_func_header_eager_refs(
     }
 }
 
+fn is_verified_fixture_only_decorator(
+    expr: &Expr,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    if rebindings.contains("*") {
+        return false;
+    }
+    let target = match expr {
+        Expr::Call(c) => c.func.as_ref(),
+        other => other,
+    };
+    provenance.is_import_available_at(target)
+        && matches!(
+            provenance.resolve_verified_qualname(target, Some(rebindings)),
+            Some((ref m, ref n)) if matches!((m.as_str(), n.as_str()), ("pytest" | "pytest_asyncio", "fixture"))
+        )
+}
+
+fn collect_class_taint_and_eager_refs(
+    c: &ast::StmtClassDef,
+    provenance: &TopLevelProvenance,
+    nested_rebindings: &BTreeSet<String>,
+    has_future_annotations: bool,
+    same_file_plain_classes: &mut BTreeSet<String>,
+    cls_taint_refs: &mut BTreeSet<String>,
+    eager_taint_refs: &mut BTreeSet<String>,
+) {
+    let decs_lazy = c
+        .decorator_list
+        .iter()
+        .all(|d| is_verified_lazy_wrapper_decorator(d, provenance, nested_rebindings));
+    for d in &c.decorator_list {
+        collect_expr_name_refs(d, cls_taint_refs);
+        collect_expr_name_refs(d, eager_taint_refs);
+    }
+    for tp in &c.type_params {
+        if let ast::TypeParam::TypeVar(tv) = tp
+            && let Some(ref b) = tv.bound
+        {
+            collect_expr_name_refs(b, cls_taint_refs);
+            collect_expr_name_refs(b, eager_taint_refs);
+        }
+    }
+    for base in &c.bases {
+        collect_expr_name_refs(base, cls_taint_refs);
+        if !matches!(base, Expr::Name(n) if same_file_plain_classes.contains(n.id.as_str())) {
+            collect_expr_name_refs(base, eager_taint_refs);
+        }
+    }
+    for kw in &c.keywords {
+        collect_expr_name_refs(&kw.value, cls_taint_refs);
+        collect_expr_name_refs(&kw.value, eager_taint_refs);
+    }
+
+    let can_narrow_methods = decs_lazy && c.keywords.is_empty();
+    let mut defines_hook = false;
+    for bs in &c.body {
+        match bs {
+            Stmt::FunctionDef(m) => {
+                if matches!(
+                    m.name.as_str(),
+                    "__init_subclass__" | "__mro_entries__" | "__new__" | "__set_name__"
+                ) {
+                    defines_hook = true;
+                }
+                let is_fixture_method =
+                    m.decorator_list.iter().any(|d| {
+                        is_verified_fixture_only_decorator(d, provenance, nested_rebindings)
+                    }) && m.decorator_list.iter().all(|d| {
+                        is_verified_lazy_wrapper_decorator(d, provenance, nested_rebindings)
+                    });
+                if is_fixture_method {
+                    collect_func_header_eager_refs(
+                        &m.decorator_list,
+                        &m.args,
+                        m.returns.as_deref(),
+                        &m.type_params,
+                        has_future_annotations,
+                        cls_taint_refs,
+                    );
+                } else {
+                    collect_stmt_name_refs(bs, cls_taint_refs);
+                }
+                if can_narrow_methods
+                    && !matches!(m.name.as_str(), "__init_subclass__" | "__set_name__")
+                    && m.decorator_list.iter().all(|d| {
+                        is_verified_lazy_wrapper_decorator(d, provenance, nested_rebindings)
+                    })
+                {
+                    collect_func_header_eager_refs(
+                        &m.decorator_list,
+                        &m.args,
+                        m.returns.as_deref(),
+                        &m.type_params,
+                        has_future_annotations,
+                        eager_taint_refs,
+                    );
+                } else {
+                    collect_stmt_name_refs(bs, eager_taint_refs);
+                }
+            }
+            Stmt::AsyncFunctionDef(m) => {
+                if matches!(
+                    m.name.as_str(),
+                    "__init_subclass__" | "__mro_entries__" | "__new__" | "__set_name__"
+                ) {
+                    defines_hook = true;
+                }
+                let is_fixture_method =
+                    m.decorator_list.iter().any(|d| {
+                        is_verified_fixture_only_decorator(d, provenance, nested_rebindings)
+                    }) && m.decorator_list.iter().all(|d| {
+                        is_verified_lazy_wrapper_decorator(d, provenance, nested_rebindings)
+                    });
+                if is_fixture_method {
+                    collect_func_header_eager_refs(
+                        &m.decorator_list,
+                        &m.args,
+                        m.returns.as_deref(),
+                        &m.type_params,
+                        has_future_annotations,
+                        cls_taint_refs,
+                    );
+                } else {
+                    collect_stmt_name_refs(bs, cls_taint_refs);
+                }
+                if can_narrow_methods
+                    && !matches!(m.name.as_str(), "__init_subclass__" | "__set_name__")
+                    && m.decorator_list.iter().all(|d| {
+                        is_verified_lazy_wrapper_decorator(d, provenance, nested_rebindings)
+                    })
+                {
+                    collect_func_header_eager_refs(
+                        &m.decorator_list,
+                        &m.args,
+                        m.returns.as_deref(),
+                        &m.type_params,
+                        has_future_annotations,
+                        eager_taint_refs,
+                    );
+                } else {
+                    collect_stmt_name_refs(bs, eager_taint_refs);
+                }
+            }
+            _ => {
+                collect_stmt_name_refs(bs, cls_taint_refs);
+                collect_stmt_name_refs(bs, eager_taint_refs);
+            }
+        }
+    }
+    cls_taint_refs.remove(c.name.as_str());
+    eager_taint_refs.remove(c.name.as_str());
+
+    if can_narrow_methods
+        && !defines_hook
+        && !nested_rebindings.contains(c.name.as_str())
+        && provenance.binding_counts.get(c.name.as_str()) == Some(&1)
+        && c.bases.iter().all(|b| {
+            is_pure_class_base(b, provenance, nested_rebindings)
+                || matches!(b, Expr::Name(n) if same_file_plain_classes.contains(n.id.as_str()))
+        })
+    {
+        same_file_plain_classes.insert(c.name.to_string());
+    } else {
+        same_file_plain_classes.remove(c.name.as_str());
+    }
+}
+
 fn extract_symbol_table(
     suite: &[Stmt],
     provenance: &TopLevelProvenance,
@@ -949,6 +1160,7 @@ fn extract_symbol_table(
     let mut preamble_indices = BTreeSet::new();
     let mut preamble_refs = BTreeSet::new();
     let mut eager_taint_refs = BTreeSet::new();
+    let mut same_file_plain_classes = BTreeSet::new();
     let mut preceding_bindings: BTreeMap<String, BoundSymbolValue> = BTreeMap::new();
     let record_preceding = |preceding: &mut BTreeMap<String, BoundSymbolValue>,
                             name: &str,
@@ -1082,6 +1294,16 @@ fn extract_symbol_table(
                 let mut refs = BTreeSet::new();
                 collect_stmt_name_refs(stmt, &mut refs);
                 refs.remove(c.name.as_str());
+                let mut cls_taint_refs = BTreeSet::new();
+                collect_class_taint_and_eager_refs(
+                    c,
+                    provenance,
+                    nested_rebindings,
+                    has_future_annotations,
+                    &mut same_file_plain_classes,
+                    &mut cls_taint_refs,
+                    &mut eager_taint_refs,
+                );
                 // Decorated classes, subclasses of non-builtin bases (potential `__init_subclass__`
                 // or custom metaclass), classes with keywords (`metaclass=...`, `name=...`), and
                 // classes with executable body statements execute at import time -> hash in preamble!
@@ -1094,7 +1316,6 @@ fn extract_symbol_table(
                     has_future_annotations,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
-                    eager_taint_refs.extend(refs.iter().cloned());
                     preamble_indices.insert(idx);
                 } else {
                     record_preceding(
@@ -1103,12 +1324,13 @@ fn extract_symbol_table(
                         BoundSymbolValue::Opaque,
                     );
                 }
-                insert_or_merge_symbol(
+                insert_or_merge_symbol_with_taint_refs(
                     &mut symbols,
                     c.name.to_string(),
                     SymbolKind::Class,
                     compute_stmt_ast_hash(stmt),
                     refs,
+                    cls_taint_refs,
                 );
             }
             Stmt::Assign(a)
@@ -1345,6 +1567,18 @@ fn insert_or_merge_symbol(
     ast_hash: String,
     refs: BTreeSet<String>,
 ) {
+    let taint_refs = refs.clone();
+    insert_or_merge_symbol_with_taint_refs(symbols, name, kind, ast_hash, refs, taint_refs);
+}
+
+fn insert_or_merge_symbol_with_taint_refs(
+    symbols: &mut BTreeMap<String, SymbolDef>,
+    name: String,
+    kind: SymbolKind,
+    ast_hash: String,
+    refs: BTreeSet<String>,
+    taint_refs: BTreeSet<String>,
+) {
     if let Some(existing) = symbols.get_mut(&name) {
         // Combine hashes deterministically when a symbol is redefined/overloaded
         let mut h = blake3::Hasher::new();
@@ -1353,6 +1587,7 @@ fn insert_or_merge_symbol(
         h.update(ast_hash.as_bytes());
         existing.ast_hash = h.finalize().to_hex().to_string();
         existing.referenced_names.extend(refs);
+        existing.taint_referenced_names.extend(taint_refs);
     } else {
         symbols.insert(
             name.clone(),
@@ -1361,6 +1596,7 @@ fn insert_or_merge_symbol(
                 kind,
                 ast_hash,
                 referenced_names: refs,
+                taint_referenced_names: taint_refs,
                 taint_reasons: Vec::new(),
             },
         );
@@ -5027,6 +5263,10 @@ impl ExtractCtx<'_> {
         let mut fn_taints = header_taints;
         let mut body_taints = Vec::new();
         let enclosing_sym = class_name.unwrap_or(name.as_str());
+        let body_taint_sym = match (class_name, fixture_meta.is_some()) {
+            (Some(cls), true) => format!("{cls}::__fixture__::{name}"),
+            _ => enclosing_sym.to_owned(),
+        };
         let prev_enclosing = self
             .current_enclosing_symbol
             .replace(enclosing_sym.to_owned());
@@ -5045,7 +5285,7 @@ impl ExtractCtx<'_> {
                 is_cache_reset_only,
                 filter_conftest_local_imports,
                 Some(enclosing_sym),
-                Some(enclosing_sym),
+                Some(body_taint_sym.as_str()),
                 &mut body_taints,
             );
         }
@@ -5088,14 +5328,19 @@ impl ExtractCtx<'_> {
             markers.dedup();
             fn_taints.sort();
             fn_taints.dedup();
+            let mut fx_refs = BTreeSet::new();
+            collect_stmt_name_refs(full_stmt, &mut fx_refs);
+            fx_refs.remove(name.as_str());
             self.fixtures.push(FixtureDef {
                 name: explicit_name.unwrap_or_else(|| name.to_string()),
                 def_name: enclosing_sym.to_owned(),
+                class_name: class_name.map(ToOwned::to_owned),
                 scope,
                 autouse,
                 params,
                 markers,
                 taint_reasons: fn_taints,
+                referenced_names: fx_refs,
                 is_db_conditional,
                 is_cache_reset_only,
                 local_import_targets,

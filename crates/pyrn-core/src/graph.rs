@@ -481,6 +481,31 @@ pub struct DependencyGraph {
     fwd_adj: Vec<Vec<CompiledEdge>>,
     /// Precomputed multi-source reachability from `tests_by_file` (`O(1)` `has_reachable_test`).
     test_reachable: Vec<bool>,
+    /// Transitive `(file_path, class_name)` ancestor closure per class for class-owned fixture scoping.
+    class_ancestors: ClassAncestorMap,
+}
+
+type ClassAncestorMap = BTreeMap<(String, String), BTreeSet<(String, String)>>;
+
+fn fixture_applies_to_test(
+    fx_file: &str,
+    fx_owner_class: Option<&str>,
+    test_file: &str,
+    test_class: Option<&str>,
+    class_ancestors: &ClassAncestorMap,
+) -> bool {
+    let Some(owner_cls) = fx_owner_class else {
+        return true;
+    };
+    let Some(t_cls) = test_class else {
+        return false;
+    };
+    (fx_file == test_file && owner_cls == t_cls)
+        || class_ancestors
+            .get(&(test_file.to_owned(), t_cls.to_owned()))
+            .is_some_and(|ancestors| {
+                ancestors.contains(&(fx_file.to_owned(), owner_cls.to_owned()))
+            })
 }
 
 /// One impacted test file with explainable dependency reasons.
@@ -702,7 +727,7 @@ impl DependencyGraph {
 
         // 3b. Propagate indirect `TestCase` / Django `TestCase` / class marker & `usefixtures`
         //     traits across repository base classes (same-file and cross-file) to a fixed point.
-        propagate_indirect_testcase_traits(
+        let class_ancestors = propagate_indirect_testcase_traits(
             &mut py_files,
             &path_to_module,
             &module_to_all_paths,
@@ -881,6 +906,7 @@ impl DependencyGraph {
 
         struct FixtureProvider {
             cf_path: String,
+            owner_class: Option<String>,
             params: Vec<String>,
             markers: Vec<String>,
             taint_reasons: Vec<String>,
@@ -897,6 +923,7 @@ impl DependencyGraph {
                     .or_default()
                     .push(FixtureProvider {
                         cf_path: path.clone(),
+                        owner_class: f.class_name.clone(),
                         params: f.params.clone(),
                         markers: f.markers.clone(),
                         taint_reasons: f.taint_reasons.clone(),
@@ -1703,6 +1730,15 @@ impl DependencyGraph {
                                 if !fx.autouse || fx.is_cache_reset_only {
                                     continue;
                                 }
+                                if !fixture_applies_to_test(
+                                    cf_path,
+                                    fx.class_name.as_deref(),
+                                    rel,
+                                    t_node.class_name.as_deref(),
+                                    &class_ancestors,
+                                ) {
+                                    continue;
+                                }
                                 if fx.is_db_conditional && !t_uses_db {
                                     continue;
                                 }
@@ -1714,6 +1750,15 @@ impl DependencyGraph {
                     }
                     for fx in &parsed.fixtures {
                         if !fx.autouse || fx.is_cache_reset_only {
+                            continue;
+                        }
+                        if !fixture_applies_to_test(
+                            rel,
+                            fx.class_name.as_deref(),
+                            rel,
+                            t_node.class_name.as_deref(),
+                            &class_ancestors,
+                        ) {
                             continue;
                         }
                         if fx.is_db_conditional && !t_uses_db {
@@ -1750,7 +1795,15 @@ impl DependencyGraph {
                         }
 
                         for local_fx in &parsed.fixtures {
-                            if local_fx.name == fx_n {
+                            if local_fx.name == fx_n
+                                && fixture_applies_to_test(
+                                    rel,
+                                    local_fx.class_name.as_deref(),
+                                    rel,
+                                    t_node.class_name.as_deref(),
+                                    &class_ancestors,
+                                )
+                            {
                                 if local_fx.markers.iter().any(|m| m == "django_db") {
                                     t_uses_db = true;
                                 }
@@ -1797,7 +1850,15 @@ impl DependencyGraph {
 
                         if let Some(providers) = fixture_providers.get(&fx_n) {
                             for provider in providers {
-                                if !in_scope_fixture_providers.contains(&provider.cf_path) {
+                                if !in_scope_fixture_providers.contains(&provider.cf_path)
+                                    || !fixture_applies_to_test(
+                                        &provider.cf_path,
+                                        provider.owner_class.as_deref(),
+                                        rel,
+                                        t_node.class_name.as_deref(),
+                                        &class_ancestors,
+                                    )
+                                {
                                     continue;
                                 }
                                 if provider.markers.iter().any(|m| m == "django_db") {
@@ -2540,6 +2601,7 @@ impl DependencyGraph {
             node_meta,
             fwd_adj,
             test_reachable,
+            class_ancestors,
         };
         graph.dynamic_importer_analysis = graph.compute_unresolved_dynamic_importer_analysis(true);
         graph.dynamic_asset_exec_analysis =
@@ -2867,8 +2929,11 @@ impl DependencyGraph {
     }
 
     fn plugin_active_symbol_filter(
+        &self,
         parsed: &ParsedPyFile,
+        target_file: &str,
         active_fx: &BTreeSet<String>,
+        test: &TestNode,
     ) -> SymbolFilter {
         if parsed.parse_fallback || parsed.defines_module_getattr {
             return SymbolFilter::All;
@@ -2880,10 +2945,26 @@ impl DependencyGraph {
             }
         }
         for fx in &parsed.fixtures {
-            if !fx.is_cache_reset_only && active_fx.contains(&fx.name) {
-                let def_sym = fx.def_symbol_name();
-                if parsed.symbols.contains_key(def_sym) {
-                    seeds.insert(def_sym.to_owned());
+            if !fx.is_cache_reset_only
+                && active_fx.contains(&fx.name)
+                && fixture_applies_to_test(
+                    target_file,
+                    fx.class_name.as_deref(),
+                    &test.file_path,
+                    test.class_name.as_deref(),
+                    &self.class_ancestors,
+                )
+            {
+                if fx.class_name.is_none() {
+                    let def_sym = fx.def_symbol_name();
+                    if parsed.symbols.contains_key(def_sym) {
+                        seeds.insert(def_sym.to_owned());
+                    }
+                }
+                for rname in &fx.referenced_names {
+                    if parsed.symbols.contains_key(rname) {
+                        seeds.insert(rname.clone());
+                    }
                 }
             }
         }
@@ -2944,7 +3025,12 @@ impl DependencyGraph {
 
         let start_filter = match self.py_files.get(&test.file_path) {
             Some(tf_parsed) if !tf_parsed.parse_fallback && !tf_parsed.defines_module_getattr => {
-                let mut seeds = match Self::plugin_active_symbol_filter(tf_parsed, active_fx) {
+                let mut seeds = match self.plugin_active_symbol_filter(
+                    tf_parsed,
+                    &test.file_path,
+                    active_fx,
+                    test,
+                ) {
                     SymbolFilter::Named(s) => s,
                     other => return self.collect_taints_from_filter(start_id, other),
                 };
@@ -2968,7 +3054,9 @@ impl DependencyGraph {
         for prov_path in prov_files {
             if let Some(&pid) = self.node_index.get(prov_path) {
                 let filt = match self.py_files.get(prov_path) {
-                    Some(prov_p) => Self::plugin_active_symbol_filter(prov_p, active_fx),
+                    Some(prov_p) => {
+                        self.plugin_active_symbol_filter(prov_p, prov_path, active_fx, test)
+                    }
                     None => SymbolFilter::All,
                 };
                 enqueue(&mut visited, &mut queue, pid, false, true, filt);
@@ -3009,7 +3097,7 @@ impl DependencyGraph {
                                 seeds.insert(pref.clone());
                             }
                         }
-                        Some(p.intra_symbol_deps(&seeds))
+                        Some(p.intra_taint_symbol_deps(&seeds))
                     } else {
                         None
                     }
@@ -3023,7 +3111,7 @@ impl DependencyGraph {
                         .filter(|pref| p.symbols.contains_key(*pref))
                         .cloned()
                         .collect();
-                    Some(p.intra_symbol_deps(&seeds))
+                    Some(p.intra_taint_symbol_deps(&seeds))
                 }
                 _ => None,
             };
@@ -3039,8 +3127,11 @@ impl DependencyGraph {
                 let next_restricted = restricted || (!meta.is_hub && edge.only_settings);
 
                 if edge.has_conftest_or_plugin_kind && !next_restricted {
-                    let cf_filter = match self.py_files.get(&self.node_names[nid]) {
-                        Some(next_p) => Self::plugin_active_symbol_filter(next_p, active_fx),
+                    let next_name = &self.node_names[nid];
+                    let cf_filter = match self.py_files.get(next_name) {
+                        Some(next_p) => {
+                            self.plugin_active_symbol_filter(next_p, next_name, active_fx, test)
+                        }
                         None => SymbolFilter::All,
                     };
                     enqueue(
@@ -3161,7 +3252,7 @@ impl DependencyGraph {
                             seeds.insert(pref.clone());
                         }
                     }
-                    for sym in p.intra_symbol_deps(&seeds) {
+                    for sym in p.intra_taint_symbol_deps(&seeds) {
                         if let Some(s) = p.symbols.get(&sym) {
                             for r in &s.taint_reasons {
                                 out.insert(r.clone());
@@ -3184,7 +3275,7 @@ impl DependencyGraph {
                         .filter(|pref| p.symbols.contains_key(*pref))
                         .cloned()
                         .collect();
-                    for sym in p.intra_symbol_deps(&seeds) {
+                    for sym in p.intra_taint_symbol_deps(&seeds) {
                         if let Some(s) = p.symbols.get(&sym) {
                             for r in &s.taint_reasons {
                                 out.insert(r.clone());
@@ -5223,7 +5314,7 @@ fn propagate_indirect_testcase_traits(
     path_to_module: &BTreeMap<String, String>,
     module_to_all_paths: &BTreeMap<String, Vec<String>>,
     project: &PyrnConfig,
-) {
+) -> ClassAncestorMap {
     #[derive(Clone, PartialEq, Eq)]
     struct ResolvedClassTraits {
         is_unittest: bool,
@@ -5232,13 +5323,15 @@ fn propagate_indirect_testcase_traits(
         is_bare_simple_testcase: bool,
         markers: BTreeSet<String>,
         usefixtures: BTreeSet<String>,
+        ancestors: BTreeSet<(String, String)>,
     }
 
     let mut state: BTreeMap<(String, String), ResolvedClassTraits> = BTreeMap::new();
     for (rel, parsed) in py_files.iter() {
         for cls in &parsed.classes {
+            let self_key = (rel.clone(), cls.name.clone());
             state.insert(
-                (rel.clone(), cls.name.clone()),
+                self_key.clone(),
                 ResolvedClassTraits {
                     is_unittest: cls.direct_is_unittest,
                     is_django_testcase: cls.direct_is_django_testcase,
@@ -5246,12 +5339,13 @@ fn propagate_indirect_testcase_traits(
                     is_bare_simple_testcase: cls.is_bare_simple_testcase,
                     markers: cls.markers.iter().cloned().collect(),
                     usefixtures: cls.usefixtures.iter().cloned().collect(),
+                    ancestors: BTreeSet::from([self_key]),
                 },
             );
         }
     }
     if state.is_empty() {
-        return;
+        return ClassAncestorMap::new();
     }
 
     // Precompute resolved base `(target_file, target_class_name)` edges for every class with bases.
@@ -5411,7 +5505,7 @@ fn propagate_indirect_testcase_traits(
     }
 
     if base_edges.is_empty() {
-        return;
+        return state.into_iter().map(|(k, v)| (k, v.ancestors)).collect();
     }
 
     loop {
@@ -5436,6 +5530,9 @@ fn propagate_indirect_testcase_traits(
                 updated
                     .usefixtures
                     .extend(parent_traits.usefixtures.iter().cloned());
+                updated
+                    .ancestors
+                    .extend(parent_traits.ancestors.iter().cloned());
             }
             if updated != state[&key] {
                 state.insert(key, updated);
@@ -5529,6 +5626,8 @@ fn propagate_indirect_testcase_traits(
             t.taint_reasons.sort();
         }
     }
+
+    state.into_iter().map(|(k, v)| (k, v.ancestors)).collect()
 }
 
 /// Fallback resolver for bare sibling/ancestor imports inside non-package directories
