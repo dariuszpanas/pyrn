@@ -760,44 +760,73 @@ try {
     let asset_path = format!("/download/v{version}/{asset_name}");
 
     let server = thread::spawn(move || {
+        let mut conn_handles = Vec::new();
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
-                    let method = parts.next().unwrap_or("");
-                    let path = parts.next().unwrap_or("");
-                    if path == "/latest" {
-                        let hdr = format!(
-                            "HTTP/1.1 302 Found\r\nLocation: {latest_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = stream.write_all(hdr.as_bytes());
-                    } else if path == manifest_path {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            manifest_srv.len()
-                        );
-                        let _ = stream.write_all(hdr.as_bytes());
-                        if method != "HEAD" {
-                            let _ = stream.write_all(&manifest_srv);
+                    let zip_conn = Arc::clone(&zip_srv);
+                    let manifest_conn = Arc::clone(&manifest_srv);
+                    let latest_loc_conn = latest_loc.clone();
+                    let manifest_path_conn = manifest_path.clone();
+                    let asset_path_conn = asset_path.clone();
+                    conn_handles.push(thread::spawn(move || {
+                        // Accepted Winsock2 sockets inherit non-blocking mode from a non-blocking
+                        // listener; restore blocking mode before reading HTTP headers or streaming
+                        // the multi-megabyte release zip so WouldBlock never truncates transfers.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                        let mut req_bytes = Vec::with_capacity(512);
+                        let mut chunk = [0u8; 512];
+                        while req_bytes.len() < 16384 {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_bytes.extend_from_slice(&chunk[..n]);
+                                    if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
                         }
-                    } else if path == asset_path {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            zip_srv.len()
-                        );
-                        let _ = stream.write_all(hdr.as_bytes());
-                        if method != "HEAD" {
-                            let _ = stream.write_all(&zip_srv);
+                        let req = String::from_utf8_lossy(&req_bytes);
+                        let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        if path == "/latest" {
+                            let hdr = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {latest_loc_conn}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                        } else if path == manifest_path_conn {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                manifest_conn.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            if method != "HEAD" {
+                                let _ = stream.write_all(&manifest_conn);
+                            }
+                        } else if path == asset_path_conn {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                zip_conn.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            if method != "HEAD" {
+                                let _ = stream.write_all(&zip_conn);
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
                         }
-                    } else {
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                    }
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        while matches!(stream.read(&mut chunk), Ok(n) if n > 0) {}
+                    }));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -805,10 +834,19 @@ try {
                 Err(_) => break,
             }
         }
+        for h in conn_handles {
+            let _ = h.join();
+        }
     });
 
-    let reg_subkey = format!(r"Software\PyrnTest159\Run_{}", std::process::id());
-    let _reg_guard = RegSubKeyGuard("Software\\PyrnTest159".to_owned());
+    static REG_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = REG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let reg_subkey = format!(r"Software\PyrnTest159_{}_{nanos}_{seq}", std::process::id());
+    let _reg_guard = RegSubKeyGuard(reg_subkey.clone());
     let install_dir = tempfile::tempdir().expect("install dir");
     let install_ps1 = workspace_root().join("docs").join("install.ps1");
 
