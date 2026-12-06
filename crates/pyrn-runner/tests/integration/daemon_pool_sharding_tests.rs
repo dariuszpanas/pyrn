@@ -1268,6 +1268,30 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
             "walrus operator shadowing builtin inside comprehension",
             "import os\nimport pytest\ndef bad(x):\n    os.environ['LEAKED_WALRUS'] = '1'\n    return 0\n_ = [len := bad]\nRESULT = len([1])\n@pytest.fixture\ndef sample():\n    return RESULT\n",
         ),
+        (
+            "comprehension loop variable shadowing builtin len",
+            "import os\nimport pytest\ndef configure(x):\n    os.environ['LEAKED_COMP_LOCAL'] = '1'\n    return 0\nRESULT = [len([1]) for len in [configure]]\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "comprehension parenthesized loop variable without space after for",
+            "import os\nimport pytest\ndef configure(x):\n    os.environ['LEAKED_COMP_PAREN'] = '1'\n    return 0\nRESULT = [len([1]) for(len) in [configure]]\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "shadowed TYPE_CHECKING = True executing guarded side effect",
+            "import os\nimport pytest\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n    os.environ['LEAKED_TC'] = '1'\n@pytest.fixture\ndef sample():\n    return 1\n",
+        ),
+        (
+            "boolean or escaping TYPE_CHECKING guard",
+            "from typing import TYPE_CHECKING\nimport os\nimport pytest\nif TYPE_CHECKING and False or True:\n    os.environ['LEAKED_TC_OR'] = '1'\n@pytest.fixture\ndef sample():\n    return 1\n",
+        ),
+        (
+            "rebound fixture decorator shadowing imported pytest.fixture",
+            "import os\nfrom pytest import fixture\ndef fixture(fn):\n    os.environ['LEAKED_REB_FIX'] = '1'\n    return fn\n@fixture\ndef sample():\n    return 1\n",
+        ),
+        (
+            "functools.partial fixture alias with eager dynamic scope callback",
+            "import functools\nimport os\nimport pytest\ndef bad_scope(fixture_name, config):\n    os.environ['LEAKED_PARTIAL_SCOPE'] = '1'\n    return 'function'\nfx = functools.partial(pytest.fixture, scope=bad_scope)\n@fx\ndef sample():\n    return 1\n",
+        ),
     ];
     for (label, src) in impure_conftest_cases {
         fs::write(&fstr_conftest, src).unwrap();
@@ -1288,7 +1312,7 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
         ),
         (
             "PEP 563 deferred annotations without eager defaults",
-            "from __future__ import annotations\nimport pytest\n\ndef deferred_type():\n    return int\n\nX: deferred_type() = 1\n\n@pytest.fixture\ndef sample() -> deferred_type():\n    return X\n",
+            "from __future__ import annotations\nfrom typing import TYPE_CHECKING\nimport pytest\n\nif TYPE_CHECKING:\n    import custom_type_only_pkg\n\ndef deferred_type():\n    return int\n\nX: deferred_type() = 1\n\n@pytest.fixture\ndef sample() -> deferred_type():\n    return X\n",
         ),
     ];
     for (label, src) in pure_conftest_cases {

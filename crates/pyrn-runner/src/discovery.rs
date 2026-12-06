@@ -10057,13 +10057,13 @@ fn is_safe_unresolved_conftest_import_root(top_pkg: &str) -> bool {
         )
 }
 
-#[derive(Default)]
 struct PureConftestEnv {
     pure_module_aliases: HashMap<String, String>,
     pure_callable_symbols: HashSet<String>,
     pure_base_symbols: HashSet<String>,
     enum_base_symbols: HashSet<String>,
     abc_meta_symbols: HashSet<String>,
+    type_checking_symbols: HashSet<String>,
     pure_local_classes: HashSet<String>,
     pure_enum_classes: HashSet<String>,
     local_classes_with_methods_or_dunders: HashSet<String>,
@@ -10074,6 +10074,32 @@ struct PureConftestEnv {
     future_annotations: bool,
 }
 
+impl Default for PureConftestEnv {
+    fn default() -> Self {
+        Self {
+            pure_module_aliases: HashMap::new(),
+            pure_callable_symbols: HashSet::new(),
+            pure_base_symbols: HashSet::new(),
+            enum_base_symbols: HashSet::new(),
+            abc_meta_symbols: HashSet::new(),
+            type_checking_symbols: HashSet::new(),
+            pure_local_classes: HashSet::new(),
+            pure_enum_classes: HashSet::new(),
+            local_classes_with_methods_or_dunders: HashSet::new(),
+            pytest_modules: HashSet::new(),
+            pure_local_values: BTreeSet::new(),
+            shadowed_names: HashSet::new(),
+            fixture_bindings: FixtureDecoratorBindings {
+                fixture_modules: HashSet::new(),
+                direct_aliases: HashMap::new(),
+                functools_modules: HashSet::new(),
+                partial_aliases: HashSet::new(),
+            },
+            future_annotations: false,
+        }
+    }
+}
+
 impl PureConftestEnv {
     fn clear_symbol_provenance(&mut self, name: &str) {
         self.pure_module_aliases.remove(name);
@@ -10081,17 +10107,58 @@ impl PureConftestEnv {
         self.pure_base_symbols.remove(name);
         self.enum_base_symbols.remove(name);
         self.abc_meta_symbols.remove(name);
+        self.type_checking_symbols.remove(name);
         self.pure_local_classes.remove(name);
         self.pure_enum_classes.remove(name);
         self.local_classes_with_methods_or_dunders.remove(name);
         self.pytest_modules.remove(name);
         self.pure_local_values.remove(name);
+        self.fixture_bindings.fixture_modules.remove(name);
+        self.fixture_bindings.direct_aliases.remove(name);
+        self.fixture_bindings.functools_modules.remove(name);
+        self.fixture_bindings.partial_aliases.remove(name);
         self.shadowed_names.insert(name.to_owned());
     }
 
     fn is_shadowed(&self, name: &str, extra_shadowed: Option<&HashSet<String>>) -> bool {
         self.shadowed_names.contains(name) || extra_shadowed.is_some_and(|s| s.contains(name))
     }
+}
+
+fn is_provenanced_conftest_fixture_callee(
+    callee: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    let clean = callee.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if is_valid_py_ident(clean) {
+        return !extra_shadowed.is_some_and(|s| s.contains(clean))
+            && env.fixture_bindings.direct_aliases.contains_key(clean);
+    }
+    if let Some((mod_part, rest)) = clean.split_once('.') {
+        let mod_alias = mod_part.trim();
+        let attr = rest.trim();
+        if !is_valid_py_ident(mod_alias) || extra_shadowed.is_some_and(|s| s.contains(mod_alias)) {
+            return false;
+        }
+        if env.fixture_bindings.fixture_modules.contains(mod_alias)
+            && matches!(attr, "fixture" | "yield_fixture" | "async_fixture")
+        {
+            return true;
+        }
+        if env
+            .pure_module_aliases
+            .get(mod_alias)
+            .is_some_and(|m| m == "_pytest")
+            && matches!(attr, "fixtures.fixture" | "fixtures.yield_fixture")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_pure_conftest_builtin_call(callee: &str, call_args_inner: &str) -> bool {
@@ -10175,13 +10242,14 @@ fn is_safe_conftest_fixture_call_args(
     true
 }
 
-fn expr_has_impure_comprehension_or_walrus(expr: &str) -> bool {
+fn collect_expr_local_bound_idents_or_reject(expr: &str) -> Option<HashSet<String>> {
     if contains_token_outside_strings(expr, ":=") {
-        return true;
+        return None;
     }
     let bytes = expr.as_bytes();
     let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut locals = HashSet::new();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -10217,20 +10285,37 @@ fn expr_has_impure_comprehension_or_walrus(expr: &str) -> bool {
             i += if triple { 3 } else { 1 };
             continue;
         }
-        if bytes[i..].starts_with(b"for") {
+        if bytes[i..].starts_with(b"lambda") {
             let before_ok =
                 i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_lam = i + 6;
+            let after_ok = after_lam >= bytes.len()
+                || (!bytes[after_lam].is_ascii_alphanumeric() && bytes[after_lam] != b'_');
+            if before_ok && after_ok && expr.contains('(') {
+                return None;
+            }
+        }
+        if bytes[i..].starts_with(b"for") {
+            let before_ok = i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'_'
+                    && bytes[i - 1] < 0x80);
             let after_for = i + 3;
-            let after_ok = after_for < bytes.len() && bytes[after_for].is_ascii_whitespace();
+            let after_ok = after_for < bytes.len()
+                && !bytes[after_for].is_ascii_alphanumeric()
+                && bytes[after_for] != b'_'
+                && bytes[after_for] < 0x80;
             if before_ok && after_ok {
                 // Scan forward to matching standalone `in` and ensure the loop target consists
                 // solely of plain identifiers, whitespace, commas, and grouping parens (rejecting
-                // attribute/subscript targets such as `[1 for os.environ['K'] in ['1']]`).
+                // attribute/subscript targets such as `[1 for os.environ['K'] in ['1']]`), while
+                // recording all comprehension-bound identifiers so `[len([1]) for len in [bad]]`
+                // cannot invoke a shadowed callable!
                 let mut j = after_for;
                 let mut found_in = None;
                 while j < bytes.len() {
                     if bytes[j] == b'"' || bytes[j] == b'\'' || bytes[j] == b'#' {
-                        return true;
+                        return None;
                     }
                     if bytes[j..].starts_with(b"in") {
                         let in_before_ok =
@@ -10246,9 +10331,7 @@ fn expr_has_impure_comprehension_or_walrus(expr: &str) -> bool {
                     }
                     j += 1;
                 }
-                let Some(in_idx) = found_in else {
-                    return true;
-                };
+                let in_idx = found_in?;
                 let target_slice = expr[after_for..in_idx].trim();
                 if target_slice.is_empty()
                     || !target_slice.chars().all(|c| {
@@ -10257,13 +10340,60 @@ fn expr_has_impure_comprehension_or_walrus(expr: &str) -> bool {
                             || matches!(c, ',' | '(' | ')')
                     })
                 {
-                    return true;
+                    return None;
+                }
+                for tok in target_slice.split(|c: char| !is_py_ident_char(c)) {
+                    if !tok.is_empty() {
+                        if !is_valid_py_ident(tok) {
+                            return None;
+                        }
+                        locals.insert(tok.to_owned());
+                    }
                 }
                 i = in_idx + 2;
                 continue;
             }
         }
         i += 1;
+    }
+    Some(locals)
+}
+
+fn is_provenanced_type_checking_guard(
+    code: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    let after_if = if let Some(rest) = code.strip_prefix("if ") {
+        rest
+    } else if code.starts_with("if(") {
+        &code[2..]
+    } else {
+        return false;
+    };
+    let Some(colon_pos) = find_top_level_colon(after_if) else {
+        return false;
+    };
+    let cond = strip_balanced_outer_parens(after_if[..colon_pos].trim());
+    if is_valid_py_ident(cond)
+        && env.type_checking_symbols.contains(cond)
+        && !extra_shadowed.is_some_and(|s| s.contains(cond))
+    {
+        return true;
+    }
+    if let Some((raw_alias, raw_attr)) = cond.split_once('.') {
+        let m_alias = raw_alias.trim();
+        let attr = raw_attr.trim();
+        if is_valid_py_ident(m_alias)
+            && attr == "TYPE_CHECKING"
+            && !extra_shadowed.is_some_and(|s| s.contains(m_alias))
+            && env
+                .pure_module_aliases
+                .get(m_alias)
+                .is_some_and(|m| matches!(m.as_str(), "typing" | "typing_extensions"))
+        {
+            return true;
+        }
     }
     false
 }
@@ -10273,11 +10403,12 @@ fn conftest_expr_has_side_effect_call(
     env: &PureConftestEnv,
     extra_shadowed: Option<&HashSet<String>>,
 ) -> bool {
-    if expr_has_formatted_string_outside_quotes(expr)
-        || expr_has_impure_comprehension_or_walrus(expr)
-    {
+    if expr_has_formatted_string_outside_quotes(expr) {
         return true;
     }
+    let Some(expr_locals) = collect_expr_local_bound_idents_or_reject(expr) else {
+        return true;
+    };
     if !expr.contains('(') {
         return false;
     }
@@ -10346,24 +10477,33 @@ fn conftest_expr_has_side_effect_call(
             }
             return true;
         }
-        if resolve_strict_fixture_decorator_expr(callee, &env.fixture_bindings).is_some() {
-            if is_safe_conftest_fixture_call_args(call_inner, env, extra_shadowed) {
+        let callee_root = callee.split('.').next().unwrap_or(callee);
+        if expr_locals.contains(callee_root) {
+            return true;
+        }
+        let mut combined_shadowed;
+        let effective_shadowed = if expr_locals.is_empty() {
+            extra_shadowed
+        } else {
+            combined_shadowed = expr_locals.clone();
+            if let Some(ext) = extra_shadowed {
+                combined_shadowed.extend(ext.iter().cloned());
+            }
+            Some(&combined_shadowed)
+        };
+        if is_provenanced_conftest_fixture_callee(callee, env, effective_shadowed) {
+            if is_safe_conftest_fixture_call_args(call_inner, env, effective_shadowed) {
                 continue;
             }
             return true;
         }
         if let Some((root, rest)) = callee.split_once('.') {
-            if env.pytest_modules.contains(root) {
-                if rest == "fixture" {
-                    if is_safe_conftest_fixture_call_args(call_inner, env, extra_shadowed) {
-                        continue;
-                    }
-                    return true;
-                }
-                if rest == "mark" || rest.starts_with("mark.") || matches!(rest, "param" | "approx")
-                {
-                    continue;
-                }
+            if env.pytest_modules.contains(root)
+                && (rest == "mark"
+                    || rest.starts_with("mark.")
+                    || matches!(rest, "param" | "approx"))
+            {
+                continue;
             }
             if let Some(orig_mod) = env.pure_module_aliases.get(root)
                 && is_pure_stdlib_module_call(orig_mod, rest)
@@ -10382,13 +10522,7 @@ fn conftest_expr_has_side_effect_call(
             }
             return true;
         } else {
-            if callee == "fixture" && env.pure_callable_symbols.contains("fixture") {
-                if is_safe_conftest_fixture_call_args(call_inner, env, extra_shadowed) {
-                    continue;
-                }
-                return true;
-            }
-            if (!env.is_shadowed(callee, extra_shadowed)
+            if (!env.is_shadowed(callee, effective_shadowed)
                 && is_pure_conftest_builtin_call(callee, call_inner))
                 || (callee != "fixture" && env.pure_callable_symbols.contains(callee))
             {
@@ -10662,22 +10796,20 @@ fn is_pure_conftest_func_decorator(dec: &str, env: &PureConftestEnv) -> bool {
         return false;
     }
     let (callee, args_inner) = if let Some(open) = body.find('(') {
-        let Some(close) = body.rfind(')') else {
+        let Some(inner) = extract_balanced_paren_inner(body, open) else {
             return false;
         };
-        if close < open || !body[close + 1..].trim().is_empty() {
+        if !body[open + 1 + inner.len() + 1..].trim().is_empty() {
             return false;
         }
-        (body[..open].trim(), Some(&body[open + 1..close]))
+        (body[..open].trim(), Some(inner))
     } else {
         (body, None)
     };
-    let is_fixture_dec = resolve_strict_fixture_decorator_expr(callee, &env.fixture_bindings)
-        .is_some()
-        || (callee == "fixture" && env.pure_callable_symbols.contains("fixture"))
-        || callee.split_once('.').is_some_and(|(m_alias, attr)| {
-            attr == "fixture" && env.pytest_modules.contains(m_alias)
-        });
+    if !is_simple_dotted_ident(callee) {
+        return false;
+    }
+    let is_fixture_dec = is_provenanced_conftest_fixture_callee(callee, env, None);
     let is_stdlib_dec = callee.split_once('.').is_some_and(|(m_alias, attr)| {
         env.pure_module_aliases
             .get(m_alias)
@@ -10706,17 +10838,23 @@ fn is_pure_conftest_func_decorator(dec: &str, env: &PureConftestEnv) -> bool {
 
 fn is_pure_conftest_class_decorator(dec: &str, env: &PureConftestEnv) -> bool {
     let body = dec.trim().strip_prefix('@').unwrap_or("").trim();
+    if body.is_empty() {
+        return false;
+    }
     let (callee, args_inner) = if let Some(open) = body.find('(') {
-        let Some(close) = body.rfind(')') else {
+        let Some(inner) = extract_balanced_paren_inner(body, open) else {
             return false;
         };
-        if close < open || !body[close + 1..].trim().is_empty() {
+        if !body[open + 1 + inner.len() + 1..].trim().is_empty() {
             return false;
         }
-        (body[..open].trim(), Some(&body[open + 1..close]))
+        (body[..open].trim(), Some(inner))
     } else {
         (body, None)
     };
+    if !is_simple_dotted_ident(callee) {
+        return false;
+    }
     let allowed = callee.split_once('.').is_some_and(|(m_alias, attr)| {
         attr == "dataclass"
             && env
@@ -10727,10 +10865,35 @@ fn is_pure_conftest_class_decorator(dec: &str, env: &PureConftestEnv) -> bool {
     if !allowed {
         return false;
     }
-    if let Some(inner) = args_inner
-        && conftest_expr_has_side_effect_call(inner, env, None)
-    {
-        return false;
+    if let Some(inner) = args_inner {
+        if conftest_expr_has_side_effect_call(inner, env, None) {
+            return false;
+        }
+        for raw_arg in split_top_level_args(inner) {
+            let arg = raw_arg.trim();
+            if arg.is_empty() {
+                continue;
+            }
+            let Some((kw, val)) = find_top_level_assign(arg) else {
+                return false;
+            };
+            if !matches!(
+                kw.trim(),
+                "init"
+                    | "repr"
+                    | "eq"
+                    | "order"
+                    | "unsafe_hash"
+                    | "frozen"
+                    | "match_args"
+                    | "kw_only"
+                    | "slots"
+                    | "weakref_slot"
+            ) || !matches!(strip_balanced_outer_parens(val.trim()), "True" | "False")
+            {
+                return false;
+            }
+        }
     }
     true
 }
@@ -10947,8 +11110,8 @@ fn is_pure_conftest_or_helper_recursive(
         }
 
         let logical_lines = split_python_logical_lines(content);
-        let mut tc_tracker = TypeCheckingTracker::default();
-        let mut scope_tracker = ModuleScopeTracker::default();
+        let mut tc_skip_stack: Vec<usize> = Vec::new();
+        let mut def_skip_indent: Option<usize> = None;
         let mut env = PureConftestEnv::default();
         let mut pending_decorator_indent: Option<usize> = None;
         let mut pending_decorators: Vec<String> = Vec::new();
@@ -10957,7 +11120,16 @@ fn is_pure_conftest_or_helper_recursive(
 
         for (indent, stmt) in logical_lines {
             let code = stmt.trim();
-            if code.is_empty() || tc_tracker.should_skip(indent, code) {
+            if code.is_empty() {
+                continue;
+            }
+            while tc_skip_stack
+                .last()
+                .is_some_and(|&blk_indent| blk_indent >= indent)
+            {
+                tc_skip_stack.pop();
+            }
+            if !tc_skip_stack.is_empty() {
                 continue;
             }
 
@@ -11043,8 +11215,17 @@ fn is_pure_conftest_or_helper_recursive(
                     if *has_pending_method_dec {
                         return false;
                     }
+                    if is_provenanced_type_checking_guard(code, &env, Some(class_shadowed)) {
+                        if extract_header_inline_suite(code).is_none() {
+                            tc_skip_stack.push(indent);
+                        }
+                        continue;
+                    }
                     if code.starts_with("class ")
                         || code.starts_with("if ")
+                        || code.starts_with("elif ")
+                        || code.starts_with("else:")
+                        || code.starts_with("else ")
                         || code.starts_with("for ")
                         || code.starts_with("async for ")
                         || code.starts_with("while ")
@@ -11071,7 +11252,20 @@ fn is_pure_conftest_or_helper_recursive(
                 }
             }
 
-            if !scope_tracker.step(indent, code) {
+            if let Some(d_indent) = def_skip_indent {
+                if indent > d_indent {
+                    continue;
+                }
+                def_skip_indent = None;
+            }
+
+            if is_provenanced_type_checking_guard(code, &env, None) {
+                if pending_decorator_indent.is_some() {
+                    return false;
+                }
+                if extract_header_inline_suite(code).is_none() {
+                    tc_skip_stack.push(indent);
+                }
                 continue;
             }
 
@@ -11092,13 +11286,19 @@ fn is_pure_conftest_or_helper_recursive(
             };
 
             if code.starts_with("if ") {
-                let cond = code
-                    .strip_prefix("if ")
-                    .and_then(|s| s.strip_suffix(':'))
-                    .map(str::trim)
-                    .unwrap_or("");
-                if matches!(cond, "__name__ == '__main__'" | "__name__ == \"__main__\"") {
-                    continue;
+                if active_decorators.is_empty() {
+                    let cond = code
+                        .strip_prefix("if ")
+                        .and_then(|s| s.strip_suffix(':'))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !env.is_shadowed("__name__", None)
+                        && matches!(cond, "__name__ == '__main__'" | "__name__ == \"__main__\"")
+                        && extract_header_inline_suite(code).is_none()
+                    {
+                        tc_skip_stack.push(indent);
+                        continue;
+                    }
                 }
                 return false;
             }
@@ -11142,6 +11342,9 @@ fn is_pure_conftest_or_helper_recursive(
                     return false;
                 }
                 env.clear_symbol_provenance(fn_name);
+                if extract_def_inline_suite(code).is_none() {
+                    def_skip_indent = Some(indent);
+                }
                 continue;
             }
 
@@ -11204,17 +11407,12 @@ fn is_pure_conftest_or_helper_recursive(
                     continue;
                 }
                 if p.starts_with("import ") {
-                    let _ = update_fixture_bindings_from_stmt(p, &mut env.fixture_bindings);
                     for (alias, mod_name) in parse_import_stmt_aliases(p) {
                         let top_pkg = mod_name.split('.').next().unwrap_or("");
                         if is_monkeypatching_module_root(top_pkg) {
                             return false;
                         }
                         env.clear_symbol_provenance(&alias);
-                        if matches!(top_pkg, "pytest" | "_pytest" | "pytest_asyncio") {
-                            env.pytest_modules.insert(alias.clone());
-                        }
-                        env.pure_module_aliases.insert(alias, mod_name.clone());
                         if let Some(targets) = resolve_module_and_package_inits_in_repo(
                             root_canon,
                             file_path,
@@ -11234,7 +11432,18 @@ fn is_pure_conftest_or_helper_recursive(
                                     return false;
                                 }
                             }
-                        } else if !is_safe_unresolved_conftest_import_root(top_pkg) {
+                        } else if is_safe_unresolved_conftest_import_root(top_pkg) {
+                            if matches!(mod_name.as_str(), "pytest" | "_pytest" | "pytest_asyncio")
+                            {
+                                env.pytest_modules.insert(alias.clone());
+                            }
+                            if matches!(mod_name.as_str(), "pytest" | "pytest_asyncio" | "anyio") {
+                                env.fixture_bindings.fixture_modules.insert(alias.clone());
+                            } else if mod_name == "functools" {
+                                env.fixture_bindings.functools_modules.insert(alias.clone());
+                            }
+                            env.pure_module_aliases.insert(alias, mod_name.clone());
+                        } else {
                             return false;
                         }
                     }
@@ -11244,7 +11453,6 @@ fn is_pure_conftest_or_helper_recursive(
                     let ParsedFromImportItems::Named(pairs) = items else {
                         return false;
                     };
-                    let _ = update_fixture_bindings_from_stmt(p, &mut env.fixture_bindings);
                     let top_pkg = mod_name.split('.').next().unwrap_or("");
                     if dots == 0 && is_monkeypatching_module_root(top_pkg) {
                         return false;
@@ -11258,6 +11466,14 @@ fn is_pure_conftest_or_helper_recursive(
                         }
                         continue;
                     }
+                    let resolved_targets = resolve_module_and_package_inits_in_repo(
+                        root_canon,
+                        file_path,
+                        dots,
+                        &mod_name,
+                        search_pythonpath,
+                    );
+                    let is_external_stdlib_or_safe = resolved_targets.is_none() && dots == 0;
                     for (orig, alias) in &pairs {
                         if orig.starts_with("pytest_")
                             || alias.starts_with("pytest_")
@@ -11270,25 +11486,53 @@ fn is_pure_conftest_or_helper_recursive(
                             return false;
                         }
                         env.clear_symbol_provenance(alias);
-                        if dots == 0 && is_pure_stdlib_conftest_base(&mod_name, orig) {
+                        if is_external_stdlib_or_safe {
+                            match mod_name.as_str() {
+                                "pytest" | "pytest_asyncio" | "anyio" | "_pytest.fixtures" => {
+                                    if matches!(
+                                        orig.as_str(),
+                                        "fixture" | "yield_fixture" | "async_fixture"
+                                    ) {
+                                        env.fixture_bindings.direct_aliases.insert(
+                                            alias.clone(),
+                                            ParsedFixtureDecoratorArgs::default(),
+                                        );
+                                        env.pure_callable_symbols.insert(alias.clone());
+                                    }
+                                }
+                                "_pytest" if orig == "fixtures" => {
+                                    env.fixture_bindings.fixture_modules.insert(alias.clone());
+                                }
+                                "functools" if orig == "partial" => {
+                                    env.fixture_bindings.partial_aliases.insert(alias.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if is_external_stdlib_or_safe
+                            && matches!(mod_name.as_str(), "typing" | "typing_extensions")
+                            && orig == "TYPE_CHECKING"
+                        {
+                            env.type_checking_symbols.insert(alias.clone());
+                        }
+                        if is_external_stdlib_or_safe
+                            && is_pure_stdlib_conftest_base(&mod_name, orig)
+                        {
                             env.pure_base_symbols.insert(alias.clone());
                             if mod_name == "enum" {
                                 env.enum_base_symbols.insert(alias.clone());
                             }
                         }
-                        if dots == 0 && mod_name == "abc" && orig == "ABCMeta" {
+                        if is_external_stdlib_or_safe && mod_name == "abc" && orig == "ABCMeta" {
                             env.abc_meta_symbols.insert(alias.clone());
                         }
-                        if dots == 0 && is_pure_stdlib_module_call(&mod_name, orig) {
+                        if is_external_stdlib_or_safe && is_pure_stdlib_module_call(&mod_name, orig)
+                        {
                             env.pure_callable_symbols.insert(alias.clone());
                         }
-                        if dots == 0
-                            && ((matches!(
-                                mod_name.as_str(),
-                                "pytest" | "_pytest" | "pytest_asyncio"
-                            ) && orig == "fixture")
-                                || (mod_name == "functools"
-                                    && matches!(orig.as_str(), "lru_cache" | "cache" | "partial"))
+                        if is_external_stdlib_or_safe
+                            && ((mod_name == "functools"
+                                && matches!(orig.as_str(), "lru_cache" | "cache" | "partial"))
                                 || (mod_name == "contextlib"
                                     && matches!(
                                         orig.as_str(),
@@ -11298,18 +11542,12 @@ fn is_pure_conftest_or_helper_recursive(
                         {
                             env.pure_callable_symbols.insert(alias.clone());
                         }
-                        if dots == 0 && mod_name == "os" && orig == "path" {
+                        if is_external_stdlib_or_safe && mod_name == "os" && orig == "path" {
                             env.pure_module_aliases
                                 .insert(alias.clone(), "os.path".to_owned());
                         }
                     }
-                    if let Some(targets) = resolve_module_and_package_inits_in_repo(
-                        root_canon,
-                        file_path,
-                        dots,
-                        &mod_name,
-                        search_pythonpath,
-                    ) {
+                    if let Some(targets) = resolved_targets {
                         for target in targets {
                             if !is_pure_conftest_or_helper_recursive(
                                 root_canon,
@@ -11387,13 +11625,38 @@ fn is_pure_conftest_or_helper_recursive(
                     }
                     bound_names.extend(names);
                 }
-                let _ = update_fixture_bindings_from_stmt(p, &mut env.fixture_bindings);
                 let rhs = chain[chain.len() - 1].trim();
                 if conftest_expr_has_side_effect_call(rhs, &env, None) {
                     return false;
                 }
+                let rhs_clean = strip_balanced_outer_parens(rhs);
+                let is_derived_fixture_alias =
+                    is_provenanced_conftest_fixture_callee(rhs_clean, &env, None)
+                        || split_trailing_call(rhs_clean).is_some_and(|(callee, args_str)| {
+                            if is_provenanced_conftest_fixture_callee(callee, &env, None) {
+                                return is_safe_conftest_fixture_call_args(args_str, &env, None);
+                            }
+                            if is_partial_callee(callee, &env.fixture_bindings) {
+                                let args = split_top_level_args(args_str);
+                                if let Some(first_raw) = args.first() {
+                                    let target = strip_balanced_outer_parens(first_raw.trim());
+                                    let rest_args = args[1..].join(", ");
+                                    return is_provenanced_conftest_fixture_callee(
+                                        target, &env, None,
+                                    ) && is_safe_conftest_fixture_call_args(
+                                        &rest_args, &env, None,
+                                    );
+                                }
+                            }
+                            false
+                        });
                 for n in bound_names {
                     env.clear_symbol_provenance(&n);
+                    if is_derived_fixture_alias {
+                        env.fixture_bindings
+                            .direct_aliases
+                            .insert(n.clone(), ParsedFixtureDecoratorArgs::default());
+                    }
                     env.pure_local_values.insert(n);
                 }
             }
