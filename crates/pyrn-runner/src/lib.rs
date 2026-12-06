@@ -516,7 +516,15 @@ pub async fn execute_unified_run_with_env(
                 &executed_full,
             );
             let py_ver = resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
-            write_trace_file(trace_out, &merged, report.wall_ms as f64, &py_ver, false)?;
+            let backend = merged_traces_backend(loaded_trace_in.as_ref(), &merged, &report.traces);
+            write_trace_file(
+                trace_out,
+                &merged,
+                report.wall_ms as f64,
+                &py_ver,
+                backend,
+                false,
+            )?;
         }
 
         return Ok(UnifiedRunOutcome {
@@ -568,7 +576,8 @@ pub async fn execute_unified_run_with_env(
                     );
                     let py_ver =
                         resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
-                    write_trace_file(trace_out, &merged, wall_ms as f64, &py_ver, false)?;
+                    let backend = merged_traces_backend(loaded_trace_in.as_ref(), &merged, &[]);
+                    write_trace_file(trace_out, &merged, wall_ms as f64, &py_ver, backend, false)?;
                 }
                 return Ok(UnifiedRunOutcome {
                     report: rep,
@@ -794,6 +803,9 @@ pub async fn execute_unified_run_with_env(
             .flatten();
         match (local_opt, shared_opt) {
             (Some(local), Some(shared)) => {
+                let both_verified = local.is_all_backend_verified()
+                    && shared.is_all_backend_verified()
+                    && (!local.by_base_nodeid.is_empty() || !shared.by_base_nodeid.is_empty());
                 let mut combined = shared.by_nodeid;
                 for (nid, tr) in local.by_nodeid {
                     combined.insert(nid, tr);
@@ -801,7 +813,11 @@ pub async fn execute_unified_run_with_env(
                 DynamicTraceIndex::from_trace_file(DynamicTraceFile {
                     schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
                     python_version: String::new(),
-                    monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+                    monitoring_backend: if both_verified {
+                        "pyrn-worker.sys.monitoring+audit+environ".to_owned()
+                    } else {
+                        String::new()
+                    },
                     total_wall_ms: 0.0,
                     file_shared: BTreeMap::new(),
                     tests: combined.into_values().collect(),
@@ -1756,11 +1772,14 @@ pub async fn execute_unified_run_with_env(
                 &project_root,
                 &executed_full_files,
             );
+            let local_backend =
+                merged_traces_backend(Some(&dynamic_idx), &merged_list, &report.traces);
             let _ = write_trace_file(
                 &persisted_trace_path,
                 &merged_list,
                 report.wall_ms as f64,
                 &persisted_py_ver,
+                local_backend,
                 true,
             );
             if shared_trace_path != persisted_trace_path {
@@ -1770,11 +1789,14 @@ pub async fn execute_unified_run_with_env(
                     .flatten();
                 let shared_merged =
                     merge_traces_union_non_destructive(existing_shared.as_ref(), &report.traces);
+                let shared_backend =
+                    merged_traces_backend(existing_shared.as_ref(), &shared_merged, &report.traces);
                 let _ = write_trace_file(
                     &shared_trace_path,
                     &shared_merged,
                     report.wall_ms as f64,
                     &persisted_py_ver,
+                    shared_backend,
                     true,
                 );
             }
@@ -1785,7 +1807,7 @@ pub async fn execute_unified_run_with_env(
             dynamic_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
                 schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
                 python_version: persisted_py_ver,
-                monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+                monitoring_backend: local_backend.to_owned(),
                 total_wall_ms: report.wall_ms as f64,
                 file_shared: BTreeMap::new(),
                 tests: merged_list,
@@ -2182,7 +2204,15 @@ pub async fn execute_unified_run_with_env(
                 runtime_fp_opt.as_ref(),
             )
         });
-        write_trace_file(trace_out, &merged, report.wall_ms as f64, &py_ver, false)?;
+        let backend = merged_traces_backend(export_base, &merged, &report.traces);
+        write_trace_file(
+            trace_out,
+            &merged,
+            report.wall_ms as f64,
+            &py_ver,
+            backend,
+            false,
+        )?;
     }
 
     Ok(UnifiedRunOutcome {
@@ -3238,6 +3268,9 @@ fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, incoming: &[DynamicT
         let Some(prev) = existing.by_nodeid.get(&tr.nodeid) else {
             return true;
         };
+        if !existing.has_verified_backend_base_trace(&base_nodeid(&tr.nodeid)) {
+            return true;
+        }
         if normalize_rel_path(&prev.file_path) != normalize_rel_path(&tr.file_path)
             || prev.executed_py_files != tr.executed_py_files
             || prev.executed_symbols != tr.executed_symbols
@@ -4314,11 +4347,36 @@ fn resolve_python_version_for_trace(
     env_fp::resolve_python_version_fast(project_root, python_exe, runtime_fp_opt.map(|(fp, _)| fp))
 }
 
+fn merged_traces_backend(
+    existing: Option<&DynamicTraceIndex>,
+    merged: &[DynamicTestTrace],
+    incoming: &[DynamicTestTrace],
+) -> &'static str {
+    let all_verified = match existing {
+        None => true,
+        Some(prev) if prev.is_all_backend_verified() => true,
+        Some(prev) => {
+            let incoming_nodeids: BTreeSet<&str> =
+                incoming.iter().map(|t| t.nodeid.as_str()).collect();
+            merged.iter().all(|tr| {
+                incoming_nodeids.contains(tr.nodeid.as_str())
+                    || prev.has_verified_backend_base_trace(&base_nodeid(&tr.nodeid))
+            })
+        }
+    };
+    if all_verified {
+        "pyrn-worker.sys.monitoring+audit+environ"
+    } else {
+        ""
+    }
+}
+
 fn write_trace_file(
     path: &Path,
     traces: &[DynamicTestTrace],
     total_wall_ms: f64,
     python_version: &str,
+    monitoring_backend: &str,
     compact: bool,
 ) -> Result<()> {
     if let Some(parent) = path.parent()
@@ -4330,7 +4388,7 @@ fn write_trace_file(
         traces,
         total_wall_ms,
         python_version.to_owned(),
-        "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+        monitoring_backend.to_owned(),
     );
     let bytes = if compact {
         serde_json::to_vec(&payload)?

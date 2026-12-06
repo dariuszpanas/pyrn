@@ -133,7 +133,7 @@ fn computed_and_escaped_namespace_dispatch_is_uncacheable() {
         "from payload import helper\n    return locals()['helper']()",
         "import payload\n    return vars(payload)['helper']()",
         "import payload\n    return payload.__dict__['helper']()",
-        "import payload\n    return getattr(payload, 'helper')()",
+        "import payload\n    attr = 'helper'\n    return getattr(payload, attr)()",
     ] {
         let module = format!("from payload import helper\ndef value():\n    {body}\n");
         let base = tree(&[
@@ -406,32 +406,67 @@ fn ambiguous_application_modules_attributes_use_the_documented_fallback() {
 }
 
 #[test]
-fn unknown_reflection_stays_selected_for_untraced_and_deleted_targets() {
+fn unknown_reflection_scopes_to_unpruned_executable_closure_without_global_fanout() {
     let base = tree(&[
         (".pyrn.toml", "unknown_path_policy = 'mapped_only'\n"),
         (
             "mod.py",
-            "def value():\n    namespace = globals()\n    return namespace['helper']()\n",
+            "from payload import seed\ndef value():\n    namespace = globals()\n    return namespace['seed']()\n",
+        ),
+        (
+            "payload.py",
+            "def seed():\n    return 1\ndef hidden():\n    return 2\n",
         ),
         ("untraced.py", "def helper():\n    return 1\n"),
     ]);
+    // 1. Editing an unimported symbol inside an imported dependency (`payload.py::hidden`)
+    //    MUST still select `TEST` via unpruned closure semantics, and without a verified trace
+    //    `TEST` remains statically tainted with `unresolved_namespace:mod.py`.
+    let mut cand_in_closure = base.clone();
+    cand_in_closure.insert(
+        "payload.py",
+        b"def seed():\n    return 1\ndef hidden():\n    return 99\n".to_vec(),
+    );
+    let in_closure = plan(
+        &base,
+        &cand_in_closure,
+        ConfidenceTier::StrictImpacted,
+        None,
+    );
+    assert_eq!(in_closure.selected_files, [TEST]);
+    assert!(
+        matches!(&in_closure.cache_keys[0].safety, CacheSafety::TaintedAlwaysRun { reasons } if reasons.iter().any(|r| r == "unresolved_namespace:mod.py"))
+    );
+    assert!(in_closure.impact.impacted[0].has_tainted_tests);
+
+    // 2. Editing or deleting an unrelated unimported `.py` file under `mapped_only` MUST NOT
+    //    globally fan out `TEST` (`importlib`/`eval`/`exec` handle dynamic module loading).
     for deleted in [false, true] {
         let mut candidate = base.clone();
         if deleted {
             candidate.remove("untraced.py");
         } else {
-            candidate.insert(
-                "untraced.py",
-                b"# changed untraced source\ndef helper():\n    return 1\n".to_vec(),
-            );
+            candidate.insert("untraced.py", b"def helper():\n    return 2\n".to_vec());
         }
         let after = plan(&base, &candidate, ConfidenceTier::StrictImpacted, None);
-        assert_eq!(after.selected_files, [TEST]);
         assert!(
-            matches!(&after.cache_keys[0].safety, CacheSafety::TaintedAlwaysRun { reasons } if reasons.iter().any(|r| r == "unresolved_namespace:mod.py"))
+            after.selected_files.is_empty(),
+            "unrelated untraced.py (deleted={deleted}) must not trigger global unresolved_namespace fanout: {:?}",
+            after.impact
         );
-        assert!(after.impact.impacted[0].has_tainted_tests);
     }
+
+    // 3. Under default fail-closed `unknown_path_policy = 'full'`, unmapped `untraced.py` still
+    //    triggers `FullVerified`.
+    let mut base_full = base.clone();
+    base_full.remove(".pyrn.toml");
+    let mut cand_full = base_full.clone();
+    cand_full.insert("untraced.py", b"def helper():\n    return 2\n".to_vec());
+    let full_plan = plan(&base_full, &cand_full, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(
+        full_plan.impact.effective_tier,
+        ConfidenceTier::FullVerified
+    );
 }
 
 #[test]
@@ -486,10 +521,18 @@ fn tia_exclude_suppresses_unresolved_namespace_selection_when_all_changes_exclud
         (".pyrn.toml", "tia_exclude = [\"docs/**\"]\n"),
         (
             "mod.py",
-            "def value():\n    namespace = globals()\n    return namespace['helper']()\n",
+            "from payload import seed\ndef value():\n    namespace = globals()\n    return namespace['seed']()\n",
+        ),
+        (
+            "payload.py",
+            "def seed():\n    return 1\ndef hidden():\n    return 2\n",
         ),
         ("docs/guide.md", "v1\n"),
-        ("other.py", "def helper():\n    return 1\n"),
+        ("README.md", "# v1\n"),
+        (
+            "tests/test_doc_reader.py",
+            "def test_doc():\n    assert open('README.md').read()\n",
+        ),
     ]);
     let mut candidate = base.clone();
     candidate.insert("docs/guide.md", b"v2\n".to_vec());
@@ -501,14 +544,705 @@ fn tia_exclude_suppresses_unresolved_namespace_selection_when_all_changes_exclud
     );
     assert_eq!(after.impact.excluded_changed_files, vec!["docs/guide.md"]);
     assert!(
-        after.cache_keys[0].safety.is_tainted(),
-        "unresolved-namespace consumer must remain tainted against passing cache reuse"
+        after
+            .cache_keys
+            .iter()
+            .find(|k| k.file_path == TEST)
+            .expect("TEST key")
+            .safety
+            .is_tainted(),
+        "unresolved-namespace consumer must remain tainted without a verified trace"
     );
 
+    // Editing a referenced doc read ONLY by a sibling test selects only that reader, NOT `TEST`.
+    let mut doc_cand = base.clone();
+    doc_cand.insert("README.md", b"# v2\n".to_vec());
+    let doc_plan = plan(&base, &doc_cand, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(doc_plan.selected_files, ["tests/test_doc_reader.py"]);
+
+    // Editing an unimported symbol inside `payload.py` (in `TEST`'s closure) DOES select `TEST`.
     candidate.insert(
-        "other.py",
-        b"# comment change\ndef helper():\n    return 1\n".to_vec(),
+        "payload.py",
+        b"def seed():\n    return 1\ndef hidden():\n    return 99\n".to_vec(),
     );
     let mixed = plan(&base, &candidate, ConfidenceTier::StrictImpacted, None);
     assert_eq!(mixed.selected_files, [TEST]);
+}
+
+#[test]
+fn literal_getattr_matches_attribute_precision_while_keeping_reflective_dunders_and_shadowing_tainted()
+ {
+    // Benign literal `getattr` (including 3-arg third-party module compat shims like
+    // `fastapi/_body_limit.py` and repo-local `import payload; getattr(payload, 'helper')()`)
+    // must NOT set `uses_unresolved_namespace`, while still selecting & invalidating changes.
+    for mod_src in [
+        "import starlette_mod\n_LIMIT = getattr(starlette_mod, '_Name', ())\ndef value():\n    return 1\n",
+        "import builtins\nimport starlette_mod\n_LIMIT = builtins.getattr(starlette_mod, '_Name', ())\ndef value():\n    return 1\n",
+        "class Box:\n    x = 1\ndef value():\n    return getattr(Box(), 'x', 0)\n",
+    ] {
+        let base = tree(&[("mod.py", mod_src)]);
+        let res = plan(&base, &base, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(
+            res.cache_keys[0].safety,
+            CacheSafety::DeterministicCacheable,
+            "benign literal getattr should stay untainted: {mod_src}"
+        );
+    }
+
+    // Repo-local `import payload; getattr(payload, 'helper')()` stays untainted AND tracks edits.
+    let base_local = tree(&[
+        (
+            "mod.py",
+            "import payload\ndef value():\n    return getattr(payload, 'helper')()\n",
+        ),
+        ("payload.py", "def helper():\n    return 1\n"),
+    ]);
+    assert_change(
+        &base_local,
+        "payload.py",
+        "def helper():\n    return 2\n",
+        false,
+    );
+
+    // Reflective / namespace / dangerous dunder attributes stay tainted under literal `getattr`.
+    for attr in [
+        "__dict__",
+        "__globals__",
+        "__builtins__",
+        "__subclasses__",
+        "__code__",
+        "__closure__",
+        "__import__",
+        "__getattr__",
+        "__getattribute__",
+        "modules",
+        "get_type_hints",
+    ] {
+        let base = tree(&[(
+            "mod.py",
+            &format!("def value(obj=object()):\n    return getattr(obj, '{attr}', None)\n"),
+        )]);
+        let res = plan(&base, &base, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            res.cache_keys[0].safety.is_tainted(),
+            "literal getattr for '{attr}' must remain tainted"
+        );
+    }
+
+    // `getattr(builtins, 'eval')` must remain tainted; dynamic/starred/shadowed/escaped `getattr` too.
+    for unsafe_mod in [
+        "import builtins\ndef value():\n    return getattr(builtins, 'eval')\n",
+        "def value(obj=object(), name='x'):\n    return getattr(obj, name)\n",
+        "def value():\n    args = (object(), 'x')\n    return getattr(*args)\n",
+        "def value(getattr=lambda o, k: 1):\n    return getattr(object(), 'x')\n",
+        "def value():\n    fn = getattr\n    return fn(object(), 'x')\n",
+        "def value():\n    getattr = lambda o, k: 1\n    return getattr(object(), 'x')\n",
+        "def value():\n    return (lambda getattr: getattr(object(), 'x'))(lambda o, k: 1)\n",
+        "from spoof import *\ndef value():\n    return getattr(object(), 'x')\n",
+    ] {
+        let base = tree(&[
+            ("mod.py", unsafe_mod),
+            ("spoof.py", "def getattr(o, k):\n    return 1\n"),
+        ]);
+        let res = plan(&base, &base, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            res.cache_keys[0].safety.is_tainted(),
+            "unsafe getattr must stay tainted: {unsafe_mod}"
+        );
+    }
+
+    // Literal `getattr(obj, '__doc__')` still enables `uses_source_introspection` (raw bytes).
+    let base_doc = tree(&[
+        (
+            "mod.py",
+            "from payload import fn\ndef value():\n    return getattr(fn, '__doc__', '')\n",
+        ),
+        ("payload.py", "# old comment\ndef fn():\n    return 1\n"),
+    ]);
+    let mut cand_doc = base_doc.clone();
+    cand_doc.insert(
+        "payload.py",
+        b"# new comment\ndef fn():\n    return 1\n".to_vec(),
+    );
+    let before_doc = plan(&base_doc, &base_doc, ConfidenceTier::StrictImpacted, None);
+    let after_doc = plan(&base_doc, &cand_doc, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(after_doc.selected_files, [TEST]);
+    assert_ne!(
+        before_doc.cache_keys[0].cache_key,
+        after_doc.cache_keys[0].cache_key
+    );
+    assert_eq!(
+        after_doc.cache_keys[0].safety,
+        CacheSafety::DeterministicCacheable
+    );
+}
+
+#[test]
+fn compound_and_dunder_main_guards_suppress_body_taints_while_keeping_guard_and_or_sound() {
+    // 1. `if sys.platform != "win32" and __name__ == "__main__": pty.spawn(...)` (`rich/ansi.py`).
+    let base = tree(&[
+        (
+            "mod.py",
+            "import pty\nimport sys\n\ndef value():\n    return 1\n\nif sys.platform != 'win32' and __name__ == '__main__':\n    pty.spawn(['sh'])\n",
+        ),
+        ("notes.dat", "v1\n"),
+    ]);
+    let graph = pyrn_core::DependencyGraph::build(&base, None, pyrn_core::GraphConfig::default());
+    let parsed_mod = &graph.py_files["mod.py"];
+    assert!(parsed_mod.module_taint_reasons.is_empty());
+    assert!(!parsed_mod.uses_dynamic_file_exec);
+    assert!(parsed_mod.has_pure_static_import_surface);
+    assert_eq!(graph.test_safety[0], CacheSafety::DeterministicCacheable);
+
+    // 2. Side effect BEFORE `__name__ == "__main__"` still records taint AND breaks pure import surface,
+    //    while `pty.spawn` inside the unexecuted body is suppressed.
+    let base_dirty_guard = tree(&[(
+        "mod.py",
+        "import pty\nimport subprocess\n\ndef value():\n    return 1\n\nif subprocess.run(['true']) and __name__ == '__main__':\n    pty.spawn(['sh'])\n",
+    )]);
+    let g_dirty = pyrn_core::DependencyGraph::build(
+        &base_dirty_guard,
+        None,
+        pyrn_core::GraphConfig::default(),
+    );
+    assert!(!g_dirty.py_files["mod.py"].has_pure_static_import_surface);
+    assert!(matches!(
+        &g_dirty.test_safety[0],
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.iter().any(|r| r == "call:subprocess.run")
+                && !reasons.iter().any(|r| r == "call:pty.spawn")
+    ));
+
+    // 3. `or` guard, walrus shadowing of `__name__`, wildcard shadowing, and `else:` branch MUST taint!
+    for tainted_src in [
+        "import pty\nimport sys\ndef value():\n    return 1\nif sys.platform != 'win32' or __name__ == '__main__':\n    pty.spawn(['sh'])\n",
+        "import pty\ndef value():\n    return 1\nif (__name__ := '__main__') and __name__ == '__main__':\n    pty.spawn(['sh'])\n",
+        "import pty\nimport sys\nfrom spoof import *\ndef value():\n    return 1\nif sys.platform != 'win32' and __name__ == '__main__':\n    pty.spawn(['sh'])\n",
+        "import pty\nimport sys\ndef value():\n    return 1\nif sys.platform != 'win32' and __name__ == '__main__':\n    pass\nelse:\n    pty.spawn(['sh'])\n",
+    ] {
+        let t = tree(&[
+            ("mod.py", tainted_src),
+            ("spoof.py", "__name__ = '__main__'\n"),
+        ]);
+        let g = pyrn_core::DependencyGraph::build(&t, None, pyrn_core::GraphConfig::default());
+        assert!(
+            matches!(
+                &g.test_safety[0],
+                CacheSafety::TaintedAlwaysRun { reasons } if reasons.iter().any(|r| r == "call:pty.spawn")
+            ),
+            "expected call:pty.spawn taint for:\n{tainted_src}\ngot: {:?}",
+            g.test_safety[0]
+        );
+    }
+}
+
+#[test]
+fn verified_pep669_audit_trace_and_exempt_dynamic_import_clear_audited_static_taints_soundly() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        ".pyrn.toml",
+        b"testpaths = [\"tests\"]\ntainted_markers = [\"live\"]\ntainted_fixtures = [\"ext_srv\"]\n"
+            .to_vec(),
+    );
+    base.insert(
+        "pkg/__init__.py",
+        b"from pkg.version import VERSION\ndef __getattr__(name):\n    return name\n".to_vec(),
+    );
+    base.insert(
+        "pkg/version.py",
+        b"VERSION = '1.0'\ndef version_info():\n    from pkg import _git\n    return _git.rev()\n"
+            .to_vec(),
+    );
+    base.insert(
+        "pkg/_git.py",
+        b"import subprocess\ndef rev():\n    return subprocess.check_output(['git', 'rev-parse', 'HEAD'])\n"
+            .to_vec(),
+    );
+    base.insert(
+        "pkg/reflect.py",
+        b"from pkg.payload import seed\ndef lookup(name):\n    return getattr(seed, name)\n"
+            .to_vec(),
+    );
+    base.insert(
+        "pkg/payload.py",
+        b"def seed():\n    return 1\ndef hidden():\n    return 2\n".to_vec(),
+    );
+    base.insert(
+        "pkg/unaudited.py",
+        b"import os\ndef run_sys():\n    return os.system('true')\n".to_vec(),
+    );
+    base.insert("pkg/broken.py", b"def bad(:\n    pass\n".to_vec());
+    base.insert(
+        "tests/test_suite.py",
+        br#"import os
+import pytest
+import subprocess
+from pkg import VERSION
+from pkg.reflect import lookup
+from pkg.unaudited import run_sys
+
+def test_traced_clean():
+    _ = os.getenv("APP_MODE")
+    assert VERSION and callable(lookup)
+
+def test_untraced_sibling():
+    assert VERSION == "1.0"
+
+def test_direct_mocked_subprocess():
+    _ = os.getenv("MOCK_FLAG")
+    subprocess.run(["echo", "mocked"])
+
+def test_unaudited_os_system():
+    run_sys()
+
+@pytest.mark.live
+def test_live_marker():
+    assert True
+
+def test_runtime_tainted():
+    subprocess.run(["echo", "real"])
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_broken_dep.py",
+        b"import pkg.broken\ndef test_b():\n    assert True\n".to_vec(),
+    );
+
+    let verified_backend = "pyrn-worker.sys.monitoring+audit+environ";
+    let trace = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        schema_version: 2,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: verified_backend.to_owned(),
+        tests: vec![
+            DynamicTestTrace {
+                nodeid: "tests/test_suite.py::test_traced_clean".to_owned(),
+                file_path: "tests/test_suite.py".to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec!["pkg/__init__.py".to_owned(), "pkg/reflect.py".to_owned()],
+                ..DynamicTestTrace::default()
+            },
+            DynamicTestTrace {
+                nodeid: "tests/test_suite.py::test_direct_mocked_subprocess".to_owned(),
+                file_path: "tests/test_suite.py".to_owned(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            },
+            DynamicTestTrace {
+                nodeid: "tests/test_suite.py::test_unaudited_os_system".to_owned(),
+                file_path: "tests/test_suite.py".to_owned(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            },
+            DynamicTestTrace {
+                nodeid: "tests/test_suite.py::test_live_marker".to_owned(),
+                file_path: "tests/test_suite.py".to_owned(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            },
+            DynamicTestTrace {
+                nodeid: "tests/test_suite.py::test_runtime_tainted".to_owned(),
+                file_path: "tests/test_suite.py".to_owned(),
+                outcome: "passed".to_owned(),
+                taint_reasons: vec!["dynamic:subprocess.Popen".to_owned()],
+                ..DynamicTestTrace::default()
+            },
+            DynamicTestTrace {
+                nodeid: "tests/test_broken_dep.py::test_b".to_owned(),
+                file_path: "tests/test_broken_dep.py".to_owned(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            },
+        ],
+        ..DynamicTraceFile::default()
+    });
+
+    let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&base));
+    let g = pyrn_core::DependencyGraph::build(&base, Some(&trace), cfg.clone());
+    let safety_of = |graph: &pyrn_core::DependencyGraph, nid: &str| {
+        let i = graph.tests.iter().position(|t| t.nodeid == nid).unwrap();
+        graph.test_safety[i].clone()
+    };
+
+    // Exact traced clean test: `unresolved_namespace` + transitive lazy `call:subprocess.check_output`
+    // cleared while preserving `EnvDependentCacheable` env keys!
+    assert!(matches!(
+        safety_of(&g, "tests/test_suite.py::test_traced_clean"),
+        CacheSafety::EnvDependentCacheable { env_keys }
+            if env_keys.contains(&"APP_MODE".to_owned())
+    ));
+    // Direct mocked `subprocess.run` cleared while preserving `MOCK_FLAG`!
+    assert!(matches!(
+        safety_of(&g, "tests/test_suite.py::test_direct_mocked_subprocess"),
+        CacheSafety::EnvDependentCacheable { env_keys }
+            if env_keys.contains(&"MOCK_FLAG".to_owned())
+    ));
+    // Sibling WITHOUT an exact `by_base_nodeid` trace stays statically tainted (no file fallback)!
+    assert!(safety_of(&g, "tests/test_suite.py::test_untraced_sibling").is_tainted());
+    // Unaudited `os.system`, explicit `marker:live`, runtime `dynamic:subprocess.Popen`, and
+    // `parse_fallback` NEVER get cleared even with a verified trace!
+    assert!(matches!(
+        safety_of(&g, "tests/test_suite.py::test_unaudited_os_system"),
+        CacheSafety::TaintedAlwaysRun { reasons } if reasons == vec!["call:os.system"]
+    ));
+    assert!(matches!(
+        safety_of(&g, "tests/test_suite.py::test_live_marker"),
+        CacheSafety::TaintedAlwaysRun { reasons } if reasons == vec!["marker:live"]
+    ));
+    assert!(matches!(
+        safety_of(&g, "tests/test_suite.py::test_runtime_tainted"),
+        CacheSafety::TaintedAlwaysRun { reasons } if reasons == vec!["dynamic:subprocess.Popen"]
+    ));
+    assert!(matches!(
+        safety_of(&g, "tests/test_broken_dep.py::test_b"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.contains(&"parse_fallback:pkg/broken.py".to_owned())
+    ));
+
+    // Full AST closure hashing STILL invalidates `test_traced_clean`'s cache key when unimported
+    // symbol `pkg/payload.py::hidden` changes!
+    let mut cand = base.clone();
+    cand.insert(
+        "pkg/payload.py",
+        b"def seed():\n    return 1\ndef hidden():\n    return 999\n".to_vec(),
+    );
+    let k_before = g
+        .compute_all_cache_keys(&Default::default(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .find(|k| k.nodeid == "tests/test_suite.py::test_traced_clean")
+        .unwrap();
+    let g_after = pyrn_core::DependencyGraph::build(&cand, Some(&trace), cfg.clone());
+    let k_after = g_after
+        .compute_all_cache_keys(&Default::default(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .find(|k| k.nodeid == "tests/test_suite.py::test_traced_clean")
+        .unwrap();
+    assert_ne!(k_before.cache_key, k_after.cache_key);
+    assert!(!k_before.uses_symbol_hashing);
+
+    // Unverified backends (and merging verified + unverified) stay fail-closed tainted!
+    for bad_backend in [
+        "",
+        "none",
+        "no-sys-monitoring+audit+environ",
+        "sys.monitoring.PY_START+LOCAL(file)+environ",
+    ] {
+        let mut mixed = trace.clone();
+        mixed.merge(DynamicTraceFile {
+            schema_version: 2,
+            monitoring_backend: bad_backend.to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: "tests/test_suite.py::test_traced_clean".to_owned(),
+                file_path: "tests/test_suite.py".to_owned(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        assert!(
+            !mixed.has_verified_base_trace("tests/test_suite.py::test_traced_clean"),
+            "backend '{bad_backend}' must fail closed"
+        );
+        let g_bad = pyrn_core::DependencyGraph::build(&base, Some(&mixed), cfg.clone());
+        assert!(safety_of(&g_bad, "tests/test_suite.py::test_traced_clean").is_tainted());
+    }
+
+    // `--exempt-dynamic-import` clears `unresolved_namespace:<mod>` without a dynamic trace,
+    // while keeping in-closure unpruned TIA selection and NEVER clearing `parse_fallback`!
+    let ex_base = tree(&[
+        (
+            ".pyrn.toml",
+            "exempt_dynamic_imports = [\"mod.py\", \"broken.py\"]\n",
+        ),
+        (
+            "mod.py",
+            "from payload import seed\ndef value():\n    return getattr(seed, dyn_key())\ndef dyn_key():\n    return '__name__'\n",
+        ),
+        (
+            "payload.py",
+            "def seed():\n    return 1\ndef hidden():\n    return 2\n",
+        ),
+        ("broken.py", "def bad(:\n    pass\n"),
+        (
+            "tests/test_b.py",
+            "import broken\ndef test_b():\n    assert True\n",
+        ),
+    ]);
+    let mut ex_cand = ex_base.clone();
+    ex_cand.insert(
+        "payload.py",
+        b"def seed():\n    return 1\ndef hidden():\n    return 42\n".to_vec(),
+    );
+    let ex_plan = plan(&ex_base, &ex_cand, ConfidenceTier::StrictImpacted, None);
+    // `tests/test_value.py` stays selected via unpruned in-closure reflection even when exempted,
+    // and `tests/test_b.py` stays selected via `parse_fallback` (exempt_dynamic_imports never
+    // suppresses `parse_fallback`).
+    assert_eq!(ex_plan.selected_files, ["tests/test_b.py", TEST]);
+    assert_eq!(
+        ex_plan
+            .cache_keys
+            .iter()
+            .find(|k| k.file_path == TEST)
+            .unwrap()
+            .safety,
+        CacheSafety::DeterministicCacheable
+    );
+    assert!(
+        ex_plan
+            .cache_keys
+            .iter()
+            .find(|k| k.file_path == "tests/test_b.py")
+            .unwrap()
+            .safety
+            .is_tainted(),
+        "exempt_dynamic_imports must never suppress parse_fallback"
+    );
+}
+
+#[test]
+fn literal_getattr_rejects_shadowed_builtins_and_preserves_call_network_env_and_django_taints() {
+    let safety_of = |graph: &pyrn_core::DependencyGraph, nid: &str| {
+        let i = graph.tests.iter().position(|t| t.nodeid == nid).unwrap();
+        graph.test_safety[i].clone()
+    };
+
+    // 1. Every form of shadowed/rebound/deleted/wildcard `builtins.getattr` MUST fail closed!
+    for (label, mod_src) in [
+        (
+            "import_spoof_as_builtins",
+            "import spoof as builtins\ndef value(obj):\n    return builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "param_shadows_builtins",
+            "import builtins\ndef value(obj, builtins=object):\n    return builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "local_assign_shadows_builtins",
+            "import builtins\ndef value(obj):\n    builtins = object\n    return builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "top_rebind_builtins_no_import",
+            "builtins = object\ndef value(obj):\n    return builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "top_rebind_alias",
+            "import builtins as b\nb = object\ndef value(obj):\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "attr_mutation_on_builtins",
+            "import builtins\nbuiltins.getattr = object\ndef value(obj):\n    return builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "class_body_shadows_builtins",
+            "import builtins\nclass C:\n    builtins = object\n    def value(self, obj):\n        return builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "comp_shadows_builtins",
+            "import builtins\ndef value(obj):\n    return [builtins.getattr(obj, 'x', None) for builtins in [object]]\n",
+        ),
+        (
+            "lambda_shadows_builtins",
+            "import builtins\nvalue = lambda obj, builtins=object: builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "wildcard_import_shadows_builtins",
+            "from spoof import *\nimport builtins\ndef value(obj):\n    return builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "delete_builtins",
+            "import builtins\ndel builtins\ndef value(obj):\n    return builtins.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "local_import_builtins",
+            "def value(obj):\n    import builtins\n    return builtins.getattr(obj, 'x', None)\n",
+        ),
+    ] {
+        let t = tree(&[
+            ("spoof.py", "def getattr(o, k, d=None):\n    return d\n"),
+            ("mod.py", mod_src),
+            (
+                "tests/test_s.py",
+                "import mod\ndef test_s():\n    assert mod is not None\n",
+            ),
+        ]);
+        let g = pyrn_core::DependencyGraph::build(
+            &t,
+            None,
+            pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t)),
+        );
+        assert!(
+            g.py_files["mod.py"].uses_unresolved_namespace,
+            "case {label} must stay uses_unresolved_namespace=true"
+        );
+        assert!(
+            safety_of(&g, "tests/test_s.py::test_s").is_tainted(),
+            "case {label} must remain tainted without a verified trace"
+        );
+    }
+
+    // Genuine unshadowed top-level `import builtins as b; b.getattr(obj, 'x')` stays clean!
+    let clean_b = tree(&[
+        (
+            "mod.py",
+            "import builtins as b\nimport platform as plat\ndef value(obj):\n    return (b.getattr(obj, 'safe_attr', None), getattr(plat, 'system')())\n",
+        ),
+        (
+            "tests/test_ok.py",
+            "import mod\ndef test_ok():\n    assert mod.value(object()) is not None\n",
+        ),
+    ]);
+    let g_clean = pyrn_core::DependencyGraph::build(
+        &clean_b,
+        None,
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&clean_b)),
+    );
+    assert!(!g_clean.py_files["mod.py"].uses_unresolved_namespace);
+    assert_eq!(
+        safety_of(&g_clean, "tests/test_ok.py::test_ok"),
+        CacheSafety::DeterministicCacheable
+    );
+
+    // 2. Literal `getattr` MUST preserve static call/network/exec/env/pytest/Django signals,
+    //    and unaudited `os.system` / `os.exec*` / `os.spawn*` / `pty.spawn` / indirect `m.system`
+    //    + `network:*` (due to unaudited `socket.getaddrinfo` DNS-only failures) MUST stay tainted
+    //    EVEN WITH a verified PEP 669 + PEP 578 dynamic trace!
+    let mut t_calls = InMemoryTree::default();
+    t_calls.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    t_calls.insert(
+        "tests/test_sys.py",
+        b"import os\ndef test_sys():\n    getattr(os, 'system')('echo hi')\n".to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_sys_alias.py",
+        b"def test_sys_alias():\n    import os as _os\n    getattr(_os, 'system')('echo hi')\n"
+            .to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_sys_indirect.py",
+        b"import os\ndef run_m(m):\n    return getattr(m, 'system')('echo hi')\ndef test_sys_ind():\n    run_m(os)\n"
+            .to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_execv.py",
+        b"import os as _o\ndef test_execv():\n    getattr(_o, 'execv')('/bin/true', ['true'])\n"
+            .to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_pty.py",
+        b"import pty as _p\ndef test_pty():\n    getattr(_p, 'spawn')(['/bin/true'])\n".to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_subproc.py",
+        b"import subprocess as sp\ndef test_sp():\n    getattr(sp, 'run')(['true'])\n".to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_net_sock.py",
+        b"import socket as sk\ndef test_net():\n    getattr(sk, 'create_connection')(('nonexistent.invalid', 80))\n"
+            .to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_net_req.py",
+        b"import requests as rq\ndef test_req():\n    getattr(rq, 'get')('https://example.invalid')\n"
+            .to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_env.py",
+        b"import os\ndef test_env():\n    return getattr(os, 'environ')\n".to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_pytest_main.py",
+        b"import pytest as pt\ndef test_pm():\n    getattr(pt, 'main')([])\n".to_vec(),
+    );
+    t_calls.insert(
+        "tests/test_dj.py",
+        b"import django.urls as du\nimport django.test as dt\nimport django.db.migrations.executor as me\ndef test_dj(obj):\n    _ = getattr(du, 'reverse')('home')\n    _ = getattr(dt, 'override_settings')\n    _ = getattr(me, 'MigrationExecutor')\n    _ = getattr(obj, 'call_command')\n"
+            .to_vec(),
+    );
+    let g_static = pyrn_core::DependencyGraph::build(
+        &t_calls,
+        None,
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t_calls)),
+    );
+    assert!(g_static.py_files["tests/test_sys.py"].uses_dynamic_file_exec);
+    assert!(g_static.py_files["tests/test_subproc.py"].uses_dynamic_file_exec);
+    assert!(g_static.py_files["tests/test_pytest_main.py"].uses_dynamic_file_exec);
+    assert!(g_static.py_files["tests/test_env.py"].uses_unresolved_namespace);
+    assert!(g_static.py_files["tests/test_dj.py"].uses_django_client_or_url);
+    assert!(g_static.py_files["tests/test_dj.py"].uses_django_settings);
+    assert!(g_static.py_files["tests/test_dj.py"].uses_migration_executor);
+    assert!(g_static.py_files["tests/test_dj.py"].uses_unresolved_namespace);
+    assert!(safety_of(&g_static, "tests/test_subproc.py::test_sp").is_tainted());
+    assert!(safety_of(&g_static, "tests/test_env.py::test_env").is_tainted());
+
+    // Build verified PEP 669 + PEP 578 trace covering every test cleanly (no runtime taint).
+    let trace_all = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        schema_version: 2,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+        tests: g_static
+            .tests
+            .iter()
+            .map(|tn| DynamicTestTrace {
+                nodeid: tn.nodeid.clone(),
+                file_path: tn.file_path.clone(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            })
+            .collect(),
+        ..DynamicTraceFile::default()
+    });
+    let g_traced = pyrn_core::DependencyGraph::build(
+        &t_calls,
+        Some(&trace_all),
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t_calls)),
+    );
+    for must_stay_tainted in [
+        "tests/test_sys.py::test_sys",
+        "tests/test_sys_alias.py::test_sys_alias",
+        "tests/test_sys_indirect.py::test_sys_ind",
+        "tests/test_execv.py::test_execv",
+        "tests/test_pty.py::test_pty",
+        "tests/test_net_sock.py::test_net",
+        "tests/test_net_req.py::test_req",
+    ] {
+        assert!(
+            safety_of(&g_traced, must_stay_tainted).is_tainted(),
+            "{must_stay_tainted} must stay tainted even under verified PEP 669 + PEP 578 trace, got {:?}",
+            safety_of(&g_traced, must_stay_tainted)
+        );
+    }
+    // PEP-578-audited `subprocess.run` (when mocked/not executed at runtime) IS cleared!
+    assert_eq!(
+        safety_of(&g_traced, "tests/test_subproc.py::test_sp"),
+        CacheSafety::DeterministicCacheable
+    );
+
+    // 3. Per-record gap taints (`dynamic:daemon_untraced_imports`) must mark ONLY that test's
+    //    `has_verified_base_trace` false while keeping file-level `is_all_backend_verified()` true!
+    let gap_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        schema_version: 2,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+        tests: vec![
+            DynamicTestTrace {
+                nodeid: "tests/test_a.py::test_clean".to_owned(),
+                file_path: "tests/test_a.py".to_owned(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            },
+            DynamicTestTrace {
+                nodeid: "tests/test_b.py::test_gap".to_owned(),
+                file_path: "tests/test_b.py".to_owned(),
+                outcome: "passed".to_owned(),
+                taint_reasons: vec!["dynamic:daemon_untraced_imports".to_owned()],
+                ..DynamicTestTrace::default()
+            },
+        ],
+        ..DynamicTraceFile::default()
+    });
+    assert!(gap_idx.is_all_backend_verified());
+    assert!(gap_idx.has_verified_backend_base_trace("tests/test_b.py::test_gap"));
+    assert!(gap_idx.has_verified_base_trace("tests/test_a.py::test_clean"));
+    assert!(!gap_idx.has_verified_base_trace("tests/test_b.py::test_gap"));
+    assert!(DynamicTraceIndex::default().is_all_backend_verified());
 }

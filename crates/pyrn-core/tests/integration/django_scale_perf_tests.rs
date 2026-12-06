@@ -225,8 +225,9 @@ fn django_virtual_hubs_preserve_exact_tia_and_cas_closure_semantics() {
     assert!(!lazy_files.contains("tests/test_db.py"));
     assert!(!lazy_files.contains("tests/test_admin.py"));
     assert!(!lazy_files.contains("tests/test_urls.py"));
-    // Unresolved namespace + dynamic importer tests still run conservatively.
-    assert!(lazy_files.contains("tests/test_reflect.py"));
+    // Dynamic importer tests still run globally; unresolved-namespace tests are scoped to their
+    // unpruned executable closure (`myproj/storage_lazy.py` is blocked by symmetric DjangoSettings).
+    assert!(!lazy_files.contains("tests/test_reflect.py"));
     assert!(lazy_files.contains("tests/test_dyn.py"));
 
     // 3. Migrations emit `django_migration:<path>` for DB tests (`test_db.py`, `test_admin.py`).
@@ -1088,7 +1089,7 @@ fn cyclic_reflective_and_tainted_hub_scale_build_avoids_quadratic_blowup() {
             ""
         };
         let src = format!(
-            "from corelib.m{next:02} import f{next:02}\ndef f{i:02}(x=None):\n    return getattr(x, 'v', {i})\n{extra}"
+            "from corelib.m{next:02} import f{next:02}\ndef f{i:02}(x=None, key='v'):\n    return getattr(x, key, {i})\n{extra}"
         );
         tree.insert(format!("corelib/m{i:02}.py"), src.into_bytes());
     }
@@ -1427,7 +1428,21 @@ fn ns_fb_closure_preserves_restricted_settings_latent_asset_merge_without_execut
             "tier {tier:?}: restricted settings + unrestricted asset read must unlock lazy ns/fb, got {merged:?}"
         );
         if tier == ConfidenceTier::StrictImpacted {
-            let imp = g.compute_impact_with_symbols(
+            let imp_in_closure = g.compute_impact_with_symbols(
+                &[ChangedFileSpec::with_symbols(
+                    "pkg/settings_reader.py",
+                    ChangedSymbols::None,
+                )],
+                ConfidenceTier::StrictImpacted,
+            );
+            assert!(
+                imp_in_closure
+                    .impacted
+                    .iter()
+                    .any(|i| i.test_file == "tests/test_merged_asset.py"),
+                "unlocked unresolved_namespace must register tests/test_merged_asset.py in unresolved_namespace_test_files"
+            );
+            let imp_unrelated = g.compute_impact_with_symbols(
                 &[ChangedFileSpec::with_symbols(
                     "pkg/other.py",
                     ChangedSymbols::None,
@@ -1435,10 +1450,11 @@ fn ns_fb_closure_preserves_restricted_settings_latent_asset_merge_without_execut
                 ConfidenceTier::StrictImpacted,
             );
             assert!(
-                imp.impacted
+                !imp_unrelated
+                    .impacted
                     .iter()
                     .any(|i| i.test_file == "tests/test_merged_asset.py"),
-                "unlocked unresolved_namespace must register tests/test_merged_asset.py in unresolved_namespace_test_files"
+                "unrelated comment edit outside executable closure must not fan out to tests/test_merged_asset.py"
             );
         }
     }

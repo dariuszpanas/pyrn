@@ -194,9 +194,9 @@ fn aliased_source_readers_observe_comments_through_helper_closures() {
                 ("helper.py", &helper),
                 ("payload.py", before),
             ]);
-            // Literal source-reader lookup still observes raw bytes, while the generic
-            // getattr operation independently invokes the conservative namespace policy.
-            let unresolved_helper = helper.contains("getattr(");
+            // Unshadowed literal `getattr(i, '<reader>')` matches `i.<reader>`: raw bytes are
+            // still observed via `uses_source_introspection`, without spurious namespace taint.
+            let unresolved_helper = false;
             assert_observed_with_namespace_policy(
                 &base,
                 "payload.py",
