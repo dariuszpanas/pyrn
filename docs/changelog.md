@@ -55,6 +55,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Make Windows `docs/install.ps1` loopback HTTP test servers restore blocking mode, read complete
+  HTTP headers, and perform clean half-close drains on accepted Winsock2 sockets while scoping
+  `RegSubKeyGuard` to unique per-invocation `HKCU` test subkeys (`#183`).
 - Preserve warm daemon worker pools across multi-`conftest.py` suites on pytest 9.2+ when
   subdirectory `conftest.py` files define only isolated fixtures, track hook-bearing or stateful
   subdirectory `conftest.py` scopes per worker rather than globally, add verified `[pytest11]`

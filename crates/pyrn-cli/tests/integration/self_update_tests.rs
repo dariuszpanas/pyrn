@@ -161,42 +161,76 @@ try {
     let asset_path = format!("/download/v{version}/{asset_name}");
 
     let server = thread::spawn(move || {
+        let mut conn_handles = Vec::new();
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let mut parts = first_line.split_whitespace();
-                    let _method = parts.next().unwrap_or("");
-                    let path = parts.next().unwrap_or("");
-                    if path == manifest_path {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            manifest_srv.len()
-                        );
-                        let _ = stream.write_all(hdr.as_bytes());
-                        let _ = stream.write_all(&manifest_srv);
-                    } else if path == asset_path {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            zip_srv.len()
-                        );
-                        let _ = stream.write_all(hdr.as_bytes());
-                        let _ = stream.write_all(&zip_srv);
-                    } else {
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                    }
+                    let zip_conn = Arc::clone(&zip_srv);
+                    let manifest_conn = Arc::clone(&manifest_srv);
+                    let manifest_path_conn = manifest_path.clone();
+                    let asset_path_conn = asset_path.clone();
+                    conn_handles.push(thread::spawn(move || {
+                        // Restore blocking mode on accepted Winsock2 sockets so multi-megabyte
+                        // zip transfers and request reads never fail with WouldBlock under load.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                        let mut req_bytes = Vec::with_capacity(512);
+                        let mut chunk = [0u8; 512];
+                        while req_bytes.len() < 16384 {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_bytes.extend_from_slice(&chunk[..n]);
+                                    if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&req_bytes);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        if path == manifest_path_conn {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                manifest_conn.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            if method != "HEAD" {
+                                let _ = stream.write_all(&manifest_conn);
+                            }
+                        } else if path == asset_path_conn {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                zip_conn.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            if method != "HEAD" {
+                                let _ = stream.write_all(&zip_conn);
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        while matches!(stream.read(&mut chunk), Ok(n) if n > 0) {}
+                    }));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => break,
             }
+        }
+        for h in conn_handles {
+            let _ = h.join();
         }
     });
 

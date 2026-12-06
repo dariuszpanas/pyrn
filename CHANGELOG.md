@@ -56,6 +56,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Make Windows `docs/install.ps1` loopback HTTP test servers restore blocking mode, read complete
+  HTTP headers, and perform clean half-close drains on accepted Winsock2 sockets while scoping
+  `RegSubKeyGuard` to unique per-invocation `HKCU` test subkeys (`#183`).
 - Preserve warm daemon worker pools across multi-`conftest.py` suites on pytest 9.2+ when
   subdirectory `conftest.py` files define only isolated fixtures, track hook-bearing or stateful
   subdirectory `conftest.py` scopes per worker rather than globally, add verified `[pytest11]`
