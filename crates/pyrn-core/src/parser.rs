@@ -2156,36 +2156,33 @@ fn fallback_split_from_import(rest: &str) -> Option<(&str, &str)> {
 }
 
 fn fallback_split_top_level_semicolons(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
-    let mut in_quote: Option<u8> = None;
+    let mut in_quote: Option<char> = None;
     let mut paren_depth: usize = 0;
+    let mut chars = s.char_indices();
 
-    while i < bytes.len() {
+    while let Some((idx, ch)) = chars.next() {
         if let Some(q) = in_quote {
-            if bytes[i] == b'\\' {
-                i = (i + 2).min(bytes.len());
+            if ch == '\\' {
+                let _ = chars.next();
                 continue;
             }
-            if bytes[i] == q {
+            if ch == q {
                 in_quote = None;
             }
-            i += 1;
             continue;
         }
-        match bytes[i] {
-            b'"' | b'\'' => in_quote = Some(bytes[i]),
-            b'(' | b'[' | b'{' => paren_depth += 1,
-            b')' | b']' | b'}' => paren_depth = paren_depth.saturating_sub(1),
-            b';' if paren_depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' | '[' | '{' => paren_depth += 1,
+            ')' | ']' | '}' => paren_depth = paren_depth.saturating_sub(1),
+            ';' if paren_depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
             }
             _ => {}
         }
-        i += 1;
     }
     parts.push(&s[start..]);
     parts
@@ -2202,6 +2199,7 @@ fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
     let mut cur_indent: Option<usize> = None;
     let mut paren_depth: usize = 0;
     let mut in_triple: Option<&'static str> = None;
+    let mut carried_quote: Option<char> = None;
 
     let flush =
         |out: &mut Vec<(usize, String)>, cur: &mut String, cur_indent: &mut Option<usize>| {
@@ -2227,6 +2225,7 @@ fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
             .sum();
 
         if in_triple.is_none()
+            && carried_quote.is_none()
             && paren_depth > 0
             && !cur.trim().is_empty()
             && fallback_starts_statement_keyword(trimmed_start)
@@ -2235,69 +2234,78 @@ fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
             paren_depth = 0;
         }
 
-        let bytes = raw_line.as_bytes();
-        let mut i = 0usize;
-        let mut in_quote: Option<u8> = None;
+        let mut in_quote: Option<char> = carried_quote.take();
+        let mut quote_continued = false;
         let mut line_buf = String::new();
+        let mut chars = raw_line.char_indices();
 
-        while i < bytes.len() {
+        while let Some((idx, ch)) = chars.next() {
             if let Some(delim) = in_triple {
-                if raw_line[i..].starts_with(delim) {
+                if ch == '\\' {
+                    let _ = chars.next();
+                    continue;
+                }
+                if raw_line[idx..].starts_with(delim) {
                     in_triple = None;
-                    i += 3;
-                } else {
-                    let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                    i += ch.len_utf8();
+                    let _ = chars.next();
+                    let _ = chars.next();
                 }
                 continue;
             }
 
             if let Some(q) = in_quote {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
+                if ch == '\\' {
+                    if chars.next().is_none() {
+                        quote_continued = true;
+                    }
                     continue;
                 }
-                if bytes[i] == q {
+                if ch == q {
                     in_quote = None;
+                    line_buf.push(q);
                 }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                line_buf.push(ch);
-                i += ch.len_utf8();
                 continue;
             }
 
-            if raw_line[i..].starts_with("\"\"\"") {
+            if raw_line[idx..].starts_with("\"\"\"") {
                 in_triple = Some("\"\"\"");
-                i += 3;
+                let _ = chars.next();
+                let _ = chars.next();
                 continue;
             }
-            if raw_line[i..].starts_with("'''") {
+            if raw_line[idx..].starts_with("'''") {
                 in_triple = Some("'''");
-                i += 3;
+                let _ = chars.next();
+                let _ = chars.next();
                 continue;
             }
-            if bytes[i] == b'#' {
+            if ch == '#' {
                 break;
             }
-            if bytes[i] == b'"' || bytes[i] == b'\'' {
-                in_quote = Some(bytes[i]);
-                line_buf.push(bytes[i] as char);
-                i += 1;
+            if ch == '"' || ch == '\'' {
+                in_quote = Some(ch);
+                line_buf.push(ch);
                 continue;
             }
-            match bytes[i] {
-                b'(' | b'[' | b'{' => paren_depth += 1,
-                b')' | b']' | b'}' => paren_depth = paren_depth.saturating_sub(1),
+            match ch {
+                '(' | '[' | '{' => paren_depth += 1,
+                ')' | ']' | '}' => paren_depth = paren_depth.saturating_sub(1),
                 _ => {}
             }
-            let ch = raw_line[i..].chars().next().unwrap_or(' ');
             line_buf.push(ch);
-            i += ch.len_utf8();
+        }
+
+        if quote_continued {
+            carried_quote = in_quote;
         }
 
         let code_trimmed_end = line_buf.trim_end();
         if code_trimmed_end.trim().is_empty() {
-            if in_triple.is_none() && paren_depth == 0 && !cur.trim().is_empty() {
+            if in_triple.is_none()
+                && carried_quote.is_none()
+                && paren_depth == 0
+                && !cur.trim().is_empty()
+            {
                 flush(&mut out, &mut cur, &mut cur_indent);
             }
             continue;
@@ -2307,8 +2315,8 @@ fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
             cur_indent = Some(line_indent);
         }
 
-        let continued = code_trimmed_end.ends_with('\\');
-        let piece = if continued {
+        let continued = carried_quote.is_some() || code_trimmed_end.ends_with('\\');
+        let piece = if code_trimmed_end.ends_with('\\') && carried_quote.is_none() {
             code_trimmed_end[..code_trimmed_end.len() - 1].trim()
         } else {
             code_trimmed_end.trim()
