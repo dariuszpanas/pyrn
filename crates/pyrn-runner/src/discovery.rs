@@ -976,7 +976,7 @@ fn split_ini_values(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn strip_unquoted_ini_comment_runner(line: &str) -> &str {
+pub(crate) fn strip_unquoted_ini_comment_runner(line: &str) -> &str {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut prev_ws = true;

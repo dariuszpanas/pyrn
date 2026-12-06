@@ -478,3 +478,176 @@ fn explicit_config_empty_norecursedirs_override_allows_darcs_tests_in_runner() {
         assert_eq!(j["receipt"]["tests_passed"].as_u64(), Some(1));
     }
 }
+
+#[test]
+fn base_ref_authority_isolates_cas_across_different_base_configs_and_hits_same_base() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(repo.path().join("app.py"), "VAL = 1\n").unwrap();
+    fs::write(
+        repo.path().join("tests/test_warn.py"),
+        "import warnings\nfrom app import VAL\n\ndef test_emits_warning():\n    warnings.warn('dep', UserWarning)\n    assert VAL >= 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\nfilterwarnings = ignore\n",
+    )
+    .unwrap();
+
+    git_ok(repo.path(), &["init", "-q", "-b", "base-ignore"]);
+    git_ok(repo.path(), &["config", "user.email", "ci@example.com"]);
+    git_ok(repo.path(), &["config", "user.name", "CI"]);
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-qm", "base-ignore"]);
+
+    // Create `base-error` where `filterwarnings = error` turns `UserWarning` into a test failure.
+    git_ok(repo.path(), &["checkout", "-qb", "base-error"]);
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\nfilterwarnings = error\n",
+    )
+    .unwrap();
+    git_ok(repo.path(), &["add", "pytest.ini"]);
+    git_ok(repo.path(), &["commit", "-qm", "base-error"]);
+
+    // Candidate checkout branched from `base-error` modifying only `app.py` (so `pytest.ini`
+    // in the candidate working tree equals `base-error` and `StrictImpacted` does NOT trigger
+    // `FullVerified` fallback when diffed against `base-error`).
+    git_ok(repo.path(), &["checkout", "-qb", "candidate"]);
+    fs::write(repo.path().join("app.py"), "VAL = 2\n").unwrap();
+    git_ok(repo.path(), &["add", "app.py"]);
+    git_ok(repo.path(), &["commit", "-qm", "touch app"]);
+
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+
+    // 1. Run `candidate` against `--base base-ignore` with `--cache`: authoritative `base-ignore`
+    //    `filterwarnings = ignore` passes and seeds CAS (including cross-tier `StrictImpacted`).
+    let run_ignore = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--cache",
+            "--base",
+            "base-ignore",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_ignore.status.code(),
+        Some(0),
+        "expected --base base-ignore to pass under filterwarnings=ignore: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_ignore.stdout),
+        String::from_utf8_lossy(&run_ignore.stderr)
+    );
+    let ignore_json: serde_json::Value = serde_json::from_slice(&run_ignore.stdout).unwrap();
+    assert_eq!(ignore_json["receipt"]["tests_passed"].as_u64(), Some(1));
+    assert_eq!(ignore_json["cache_seeded"].as_u64(), Some(1));
+
+    // 2. Run the EXACT SAME `candidate` checkout against `--base base-error` with `--cache`:
+    //    must NOT collide with `base-ignore`'s CAS entry; must execute under `filterwarnings = error`
+    //    and fail with exit code 1!
+    let run_error = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--cache",
+            "--base",
+            "base-error",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_error.status.code(),
+        Some(1),
+        "expected --base base-error to miss base-ignore CAS and fail under filterwarnings=error: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_error.stdout),
+        String::from_utf8_lossy(&run_error.stderr)
+    );
+    let error_json: serde_json::Value = serde_json::from_slice(&run_error.stdout).unwrap();
+    assert_eq!(error_json["receipt"]["tests_cached"].as_u64(), Some(0));
+    assert_eq!(error_json["receipt"]["tests_failed"].as_u64(), Some(1));
+
+    // 3. Branch `candidate-ignore` from `base-ignore` touching only `app.py` and run `--tia --cache --base base-ignore`
+    //    twice: ephemeral base-config directory names must NOT perturb `cas_env_fp`, so the second
+    //    run hits CAS cleanly (`tests_cached == 1`).
+    git_ok(
+        repo.path(),
+        &["checkout", "-qb", "candidate-ignore", "base-ignore"],
+    );
+    fs::write(repo.path().join("app.py"), "VAL = 3\n").unwrap();
+    git_ok(repo.path(), &["add", "app.py"]);
+    git_ok(repo.path(), &["commit", "-qm", "touch app on ignore base"]);
+
+    let seed_same_base = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--cache",
+            "--base",
+            "base-ignore",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(seed_same_base.status.code(), Some(0));
+
+    let hit_same_base = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--cache",
+            "--base",
+            "base-ignore",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(hit_same_base.status.code(), Some(0));
+    let hit_json: serde_json::Value = serde_json::from_slice(&hit_same_base.stdout).unwrap();
+    assert_eq!(
+        hit_json["receipt"]["tests_cached"].as_u64(),
+        Some(1),
+        "expected repeated --tia --cache --base base-ignore run to hit CAS deterministically: {hit_json}"
+    );
+}

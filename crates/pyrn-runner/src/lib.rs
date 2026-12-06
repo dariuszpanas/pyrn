@@ -831,14 +831,18 @@ pub async fn execute_unified_run_with_env(
     // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
     // CAS reads and seeding) when the interpreter environment or explicit config cannot be
     // fingerprinted soundly.
+    let auth_cfg_digest =
+        compute_authoritative_config_digest(base_config_tree_opt.as_ref().unwrap_or(&tree));
+    let auth_base_dir_for_fp = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
     let runtime_fp_opt = if opts.cache
         && !run_cfg.collect_only
         && (!use_daemon || daemon_startup_contract.is_some())
     {
         let indexed_repo_files: BTreeSet<String> =
             tree.paths().iter().map(|p| normalize_rel_path(p)).collect();
-        let computed = compute_runtime_env_fingerprint(
+        let computed = compute_runtime_env_fingerprint_with_auth_base(
             &project_root,
+            auth_base_dir_for_fp,
             &run_cfg.python_exe,
             run_cfg.config_file.as_deref(),
             &run_cfg.extra_pytest_args,
@@ -885,6 +889,7 @@ pub async fn execute_unified_run_with_env(
         compute_cas_env_fingerprint(
             &graph.env_fingerprint,
             runtime_fp,
+            &auth_cfg_digest,
             run_cfg.markers.as_deref(),
             run_cfg.keyword.as_deref(),
         )
@@ -895,6 +900,8 @@ pub async fn execute_unified_run_with_env(
         }
         compute_collection_env_fingerprint(
             &project_root,
+            auth_base_dir_for_fp,
+            base_config_tree_opt.as_ref(),
             &tree,
             &graph,
             &pyrn_cfg,
@@ -1468,6 +1475,12 @@ pub async fn execute_unified_run_with_env(
 
     let mut effective_opt_cfg = run_cfg.clone();
     effective_opt_cfg.env_overrides = combined_overrides.clone();
+    if let Some(ref eph) = ephemeral_base_dir {
+        effective_opt_cfg.config_file = Some(
+            PyrnConfig::detect_pytest_config_in_dir(eph.path())
+                .unwrap_or_else(|| eph.path().join("pytest.ini")),
+        );
+    }
     normalize_report_exit_code_and_errors(
         &mut report,
         &resolved_targets,
@@ -1771,6 +1784,7 @@ pub async fn execute_unified_run_with_env(
                     let tier_cas_env_fp = compute_cas_env_fingerprint(
                         &tier_graph.env_fingerprint,
                         client_rt_fp,
+                        &auth_cfg_digest,
                         run_cfg.markers.as_deref(),
                         run_cfg.keyword.as_deref(),
                     );
@@ -1895,11 +1909,14 @@ pub async fn execute_unified_run_with_env(
                     let tier_cas_env_fp = compute_cas_env_fingerprint(
                         &tier_graph.env_fingerprint,
                         client_rt_fp,
+                        &auth_cfg_digest,
                         run_cfg.markers.as_deref(),
                         run_cfg.keyword.as_deref(),
                     );
                     let Some(tier_coll_env_fp) = compute_collection_env_fingerprint(
                         &project_root,
+                        auth_base_dir_for_fp,
+                        base_config_tree_opt.as_ref(),
                         &tree,
                         tier_graph,
                         &pyrn_cfg,
@@ -2022,19 +2039,11 @@ fn has_explicit_pytest_config_arg(
     extra_pytest_args: &[String],
     env_addopts: Option<&str>,
 ) -> bool {
-    if config_file.is_some() {
+    if config_file.is_some() || discovery::has_explicit_config_file_arg(extra_pytest_args) {
         return true;
     }
-    let token_is_cfg = |tok: &str| {
-        tok == "-c"
-            || tok == "--config-file"
-            || tok.starts_with("--config-file=")
-            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
-    };
-    if extra_pytest_args.iter().any(|t| token_is_cfg(t)) {
-        return true;
-    }
-    env_addopts.is_some_and(|s| s.split_whitespace().any(token_is_cfg))
+    env_addopts
+        .is_some_and(|s| discovery::has_explicit_config_file_arg(&discovery::split_shell_tokens(s)))
 }
 
 fn lower_tiers_to_dual_seed(effective_tier: ConfidenceTier) -> &'static [ConfidenceTier] {
@@ -2237,8 +2246,27 @@ fn scan_pytest_arg_slice_for_configs(
 /// or `-o pythonpath=...` overrides.
 /// Returns `(false, None)` (fail closed) if a referenced config file cannot be read, if `--rootdir`
 /// or `addopts` alter config/`pythonpath` resolution, or if `pythonpath` syntax cannot be parsed.
+#[cfg(test)]
 fn hash_explicit_pytest_configs(
     project_root: &Path,
+    config_file: Option<&Path>,
+    env_addopts_tokens: &[String],
+    extra_pytest_args: &[String],
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+) -> (bool, Option<String>) {
+    hash_explicit_pytest_configs_with_auth_base(
+        project_root,
+        None,
+        config_file,
+        env_addopts_tokens,
+        extra_pytest_args,
+        indexed_repo_py_files,
+    )
+}
+
+fn hash_explicit_pytest_configs_with_auth_base(
+    project_root: &Path,
+    auth_base_cfg_dir: Option<&Path>,
     config_file: Option<&Path>,
     env_addopts_tokens: &[String],
     extra_pytest_args: &[String],
@@ -2314,8 +2342,17 @@ fn hash_explicit_pytest_configs(
     // Even without an explicit `-c`, an auto-detected pytest config (`pytest.toml`, `.pytest.toml`,
     // `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`) may declare
     // `pythonpath = .venv/src/dep` or a gitignored/excluded directory outside `InMemoryTree`.
+    // When `--tia --base` materializes an authoritative base-config snapshot (`auth_base_cfg_dir`),
+    // inspect that snapshot while stripping `auto_detect_canon` and resolving relative `pythonpath`
+    // entries against `project_canon` so random temp-dir names never perturb CAS keys.
     if explicit_cfg_paths.is_empty() {
-        let Some(auto_cfg_opt) = detect_effective_pytest_config(&project_canon) else {
+        let auto_detect_canon = match auth_base_cfg_dir {
+            Some(base_dir) => clean_canonical_path(
+                fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf()),
+            ),
+            None => project_canon.clone(),
+        };
+        let Some(auto_cfg_opt) = detect_effective_pytest_config(&auto_detect_canon) else {
             return (false, None);
         };
         if let Some(auto_cfg) = auto_cfg_opt {
@@ -2323,7 +2360,11 @@ fn hash_explicit_pytest_configs(
             let Ok(bytes) = fs::read(&auto_cfg) else {
                 return (false, None);
             };
-            let cfg_dir = auto_cfg.parent().unwrap_or(&project_canon).to_path_buf();
+            let cfg_dir = if auth_base_cfg_dir.is_some() {
+                project_canon.clone()
+            } else {
+                auto_cfg.parent().unwrap_or(&project_canon).to_path_buf()
+            };
             effective_cfg_dir = Some(cfg_dir.clone());
             let text = String::from_utf8_lossy(&bytes);
             let Some(entries) = parse_pytest_config_pythonpath(&auto_cfg, &text) else {
@@ -2333,7 +2374,7 @@ fn hash_explicit_pytest_configs(
                 let p = PathBuf::from(&entry);
                 resolved_pythonpaths.push(if p.is_absolute() { p } else { cfg_dir.join(p) });
             }
-            if let Some(rel) = env_fp::strip_prefix_portable(&auto_cfg, &project_canon) {
+            if let Some(rel) = env_fp::strip_prefix_portable(&auto_cfg, &auto_detect_canon) {
                 hasher.update(b"loc:auto\0");
                 hasher.update(&(rel.len() as u64).to_le_bytes());
                 hasher.update(rel.as_bytes());
@@ -2459,14 +2500,23 @@ fn detect_effective_pytest_config(project_canon: &Path) -> Option<Option<PathBuf
     Some(fallback_pyproject)
 }
 
+fn ini_section_header_name(line: &str) -> Option<&str> {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let header = discovery::strip_unquoted_ini_comment_runner(trimmed).trim_end();
+    header
+        .ends_with(']')
+        .then(|| header[1..header.len() - 1].trim())
+}
+
 fn ini_has_section(text: &str, target_lower: &str) -> bool {
     text.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with('[')
-            && trimmed.ends_with(']')
-            && trimmed[1..trimmed.len() - 1]
-                .trim()
-                .eq_ignore_ascii_case(target_lower)
+        ini_section_header_name(line).is_some_and(|sec| sec.eq_ignore_ascii_case(target_lower))
     })
 }
 
@@ -2549,8 +2599,8 @@ fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
             i += 1;
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+        if let Some(sec_raw) = ini_section_header_name(line) {
+            let sec = sec_raw.to_ascii_lowercase();
             in_pytest_section = sec == "pytest" || sec == "tool:pytest";
             i += 1;
             continue;
@@ -2564,7 +2614,10 @@ fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
             let is_pythonpath = key.eq_ignore_ascii_case("pythonpath");
             let is_addopts = key.eq_ignore_ascii_case("addopts");
             if is_pythonpath || is_addopts {
-                let mut combined = line[sep_idx + 1..].trim().to_owned();
+                let mut combined =
+                    discovery::strip_unquoted_ini_comment_runner(line[sep_idx + 1..].trim())
+                        .trim()
+                        .to_owned();
                 i += 1;
                 while i < lines.len() {
                     let cont = lines[i];
@@ -2575,8 +2628,13 @@ fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
                     if cont.starts_with(' ') || cont.starts_with('\t') {
                         let ct = cont.trim();
                         if !ct.starts_with('#') && !ct.starts_with(';') {
-                            combined.push(' ');
-                            combined.push_str(ct);
+                            let stripped = discovery::strip_unquoted_ini_comment_runner(ct).trim();
+                            if !stripped.is_empty() {
+                                if !combined.is_empty() {
+                                    combined.push(' ');
+                                }
+                                combined.push_str(stripped);
+                            }
                         }
                         i += 1;
                     } else {
@@ -2673,9 +2731,30 @@ pub(crate) fn compute_runtime_env_fingerprint(
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
 ) -> Option<(InterpreterEnvFingerprint, String)> {
-    let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
-    let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs(
+    compute_runtime_env_fingerprint_with_auth_base(
         project_root,
+        None,
+        python_exe,
+        config_file,
+        extra_pytest_args,
+        env_map,
+        indexed_repo_py_files,
+    )
+}
+
+fn compute_runtime_env_fingerprint_with_auth_base(
+    project_root: &Path,
+    auth_base_cfg_dir: Option<&Path>,
+    python_exe: &str,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_map: &BTreeMap<String, String>,
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+) -> Option<(InterpreterEnvFingerprint, String)> {
+    let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
+    let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs_with_auth_base(
+        project_root,
+        auth_base_cfg_dir,
         config_file,
         &env_addopts_tokens,
         extra_pytest_args,
@@ -2717,9 +2796,30 @@ pub(crate) fn compute_runtime_env_fingerprint(
     Some((interp_fp, rt_fp))
 }
 
+fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"pyrn.auth-root-cfg.v1\0");
+    for rel in pyrn_core::AUTHORITATIVE_CONFIG_PATHS {
+        h.update(&(rel.len() as u64).to_le_bytes());
+        h.update(rel.as_bytes());
+        match cfg_tree.get(rel) {
+            Some(bytes) => {
+                h.update(&[1u8]);
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
 fn compute_cas_env_fingerprint(
     base_env_fp: &str,
     runtime_env_fp: &str,
+    auth_cfg_digest: &str,
     markers: Option<&str>,
     keyword: Option<&str>,
 ) -> String {
@@ -2728,12 +2828,14 @@ fn compute_cas_env_fingerprint(
         hasher.update(&(data.len() as u64).to_le_bytes());
         hasher.update(data);
     };
-    write_lp(&mut h, b"pyrn.cas-env.v3");
+    write_lp(&mut h, b"pyrn.cas-env.v4");
     // Invalidate passes/empty-collection records created before completion hooks
     // were finalized and excluded from caching, before attempting any lookup.
     write_lp(&mut h, b"pyrn.session-completion.v1");
     write_lp(&mut h, base_env_fp.as_bytes());
     write_lp(&mut h, runtime_env_fp.as_bytes());
+    write_lp(&mut h, b"auth_cfg");
+    write_lp(&mut h, auth_cfg_digest.as_bytes());
     match markers {
         Some(m) => {
             write_lp(&mut h, b"m:set");
@@ -3093,8 +3195,8 @@ fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
             i += 1;
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+        if let Some(sec_raw) = ini_section_header_name(line) {
+            let sec = sec_raw.to_ascii_lowercase();
             in_pytest_section = sec == "pytest" || sec == "tool:pytest";
             i += 1;
             continue;
@@ -3105,7 +3207,10 @@ fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
             && let Some(sep_idx) = line.find(['=', ':'])
             && line[..sep_idx].trim().eq_ignore_ascii_case("addopts")
         {
-            let mut combined = line[sep_idx + 1..].trim().to_owned();
+            let mut combined =
+                discovery::strip_unquoted_ini_comment_runner(line[sep_idx + 1..].trim())
+                    .trim()
+                    .to_owned();
             i += 1;
             while i < lines.len() {
                 let cont = lines[i];
@@ -3116,8 +3221,13 @@ fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
                 if cont.starts_with(' ') || cont.starts_with('\t') {
                     let ct = cont.trim();
                     if !ct.starts_with('#') && !ct.starts_with(';') {
-                        combined.push(' ');
-                        combined.push_str(ct);
+                        let stripped = discovery::strip_unquoted_ini_comment_runner(ct).trim();
+                        if !stripped.is_empty() {
+                            if !combined.is_empty() {
+                                combined.push(' ');
+                            }
+                            combined.push_str(stripped);
+                        }
                     }
                     i += 1;
                 } else {
@@ -3536,10 +3646,7 @@ fn dir_has_any_pytest_config(dir: &Path) -> bool {
         let Ok(text) = fs::read_to_string(&tox) else {
             return true;
         };
-        if text
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("[pytest]"))
-        {
+        if ini_has_section(&text, "pytest") {
             return true;
         }
     }
@@ -3548,10 +3655,7 @@ fn dir_has_any_pytest_config(dir: &Path) -> bool {
         let Ok(text) = fs::read_to_string(&setup) else {
             return true;
         };
-        if text
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("[tool:pytest]"))
-        {
+        if ini_has_section(&text, "tool:pytest") {
             return true;
         }
     }
@@ -3582,6 +3686,8 @@ fn pyproject_has_native_pytest9_table(project_canon: &Path) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn compute_collection_env_fingerprint(
     project_root: &Path,
+    auth_base_cfg_dir: Option<&Path>,
+    auth_base_cfg_tree: Option<&InMemoryTree>,
     tree: &InMemoryTree,
     graph: &DependencyGraph,
     pyrn_cfg: &PyrnConfig,
@@ -3599,21 +3705,26 @@ fn compute_collection_env_fingerprint(
         return None;
     }
     let project_canon = clean_canonical_path(fs::canonicalize(project_root).ok()?);
+    let cfg_root_canon = match auth_base_cfg_dir {
+        Some(d) => clean_canonical_path(fs::canonicalize(d).ok()?),
+        None => project_canon.clone(),
+    };
+    let cfg_tree = auth_base_cfg_tree.unwrap_or(tree);
     // Fail closed when pytest 9 native TOML config tables/files are active until PyrnConfig
     // parses their `python_files`/`python_classes`/`python_functions` options directly, or when
     // the active root pytest config is unindexed (e.g. gitignored), or when no root config is
     // present and an ancestor directory above `project_canon` supplies an inherited pytest config.
-    if project_canon.join("pytest.toml").is_file()
-        || project_canon.join(".pytest.toml").is_file()
-        || pyproject_has_native_pytest9_table(&project_canon)
+    if cfg_root_canon.join("pytest.toml").is_file()
+        || cfg_root_canon.join(".pytest.toml").is_file()
+        || pyproject_has_native_pytest9_table(&cfg_root_canon)
     {
         return None;
     }
     match pyrn_cfg.pytest_config_source.as_deref() {
         Some(cfg_rel) => {
-            tree.get(cfg_rel)?;
+            cfg_tree.get(cfg_rel)?;
             let cfg_addopts = discovery::sanitize_pytest_addopts_tokens(
-                &extract_config_addopts_tokens(&project_canon.join(cfg_rel)),
+                &extract_config_addopts_tokens(&cfg_root_canon.join(cfg_rel)),
                 false,
             );
             if extra_args_disallow_collection_empty_cache(&cfg_addopts) {
@@ -3621,10 +3732,11 @@ fn compute_collection_env_fingerprint(
             }
         }
         None => {
-            if project_canon
-                .ancestors()
-                .skip(1)
-                .any(dir_has_any_pytest_config)
+            if auth_base_cfg_dir.is_none()
+                && project_canon
+                    .ancestors()
+                    .skip(1)
+                    .any(dir_has_any_pytest_config)
             {
                 return None;
             }
@@ -4741,5 +4853,29 @@ mod cas_config_tests {
         ];
         let full = collect_executed_full_files(&complete, &resolved, &run_cfg, None, None);
         assert!(full.contains("tests/test_early_exit.py"));
+    }
+
+    #[test]
+    fn ini_inline_comments_stripped_in_cas_config_pythonpath_and_addopts_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(proj.join("src/mod_a.py"), "X = 1\n").unwrap();
+        fs::write(
+            proj.join("tox.ini"),
+            "[pytest] # inline header comment\npythonpath = src ; inline path comment\naddopts = -W error # pythonpath comment must not trip fail-closed\n",
+        )
+        .unwrap();
+
+        let (ok, hash) = hash_explicit_pytest_configs(&proj, None, &[], &[], None);
+        assert!(
+            ok && hash.is_some(),
+            "inline comments in tox.ini [pytest] / pythonpath / addopts must fingerprint cleanly"
+        );
+        assert_eq!(
+            extract_config_addopts_tokens(&proj.join("tox.ini")),
+            vec!["-W".to_owned(), "error".to_owned()]
+        );
+        assert!(dir_has_any_pytest_config(&proj));
     }
 }
