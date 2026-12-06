@@ -618,7 +618,7 @@ impl DependencyGraph {
             if config.project.testpaths == default_proj.testpaths {
                 config.project.testpaths = detected_proj.testpaths;
             }
-            if config.project.norecursedirs.is_empty() {
+            if config.project.norecursedirs == default_proj.norecursedirs {
                 config.project.norecursedirs = detected_proj.norecursedirs;
             }
             if config.project.pytest_config_source.is_none() {
@@ -1394,7 +1394,9 @@ impl DependencyGraph {
                 });
             let is_test_file = in_testpaths
                 && !config.project.is_ignored(rel)
-                && !config.project.has_norecursedir_ancestor(rel)
+                && !config
+                    .project
+                    .has_norecursedir_ancestor_below(rel, &config.project.testpaths)
                 && config.project.matches_test_filename(rel);
             if !is_test_file {
                 continue;
@@ -3515,7 +3517,10 @@ impl DependencyGraph {
                     && !is_conftest_path(changed)
                     && fname != "__init__.py"
                     && !self.config.project.is_ignored(changed)
-                    && !self.config.project.has_norecursedir_ancestor(changed)
+                    && !self
+                        .config
+                        .project
+                        .has_norecursedir_ancestor_below(changed, &self.config.project.testpaths)
                     && self.config.project.matches_test_filename(changed);
                 let is_deleted_py = changed.ends_with(".py") || changed.ends_with(".pyi");
 

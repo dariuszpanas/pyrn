@@ -992,21 +992,30 @@ fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMa
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = trimmed[1..trimmed.len() - 1].trim();
-            in_section = sec == target_section;
-            if in_section {
-                found = true;
+        if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') && trimmed.starts_with('[') {
+            let header = trimmed
+                .split(['#', ';'])
+                .next()
+                .unwrap_or(trimmed)
+                .trim_end();
+            if header.ends_with(']') {
+                let sec = header[1..header.len() - 1].trim();
+                in_section = sec == target_section;
+                if in_section {
+                    found = true;
+                }
+                current_key = None;
+                continue;
             }
-            current_key = None;
-            continue;
         }
         if !in_section {
             continue;
         }
         let is_continuation = raw_line.starts_with(' ') || raw_line.starts_with('\t');
         if is_continuation && let Some(ref key) = current_key {
-            if let Some(existing) = entries.get_mut(key) {
+            if !trimmed.is_empty()
+                && let Some(existing) = entries.get_mut(key)
+            {
                 if !existing.is_empty() {
                     existing.push(' ');
                 }
@@ -1026,6 +1035,23 @@ fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMa
     }
 
     found.then_some(entries)
+}
+
+fn extract_toml_str_list_allow_empty(val: Option<&toml::Value>) -> Option<Vec<String>> {
+    match val? {
+        toml::Value::Array(arr) => {
+            let mut items = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str()?.trim();
+                if !s.is_empty() {
+                    items.push(s.to_owned());
+                }
+            }
+            Some(items)
+        }
+        toml::Value::String(s) => Some(split_ini_values(s)),
+        _ => None,
+    }
 }
 
 fn extract_toml_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {
@@ -1088,9 +1114,11 @@ impl PyrnDiscoveryOverrides {
         if extract_toml_str_list(table.get("python_functions")).is_some() {
             self.python_functions = true;
         }
-        if extract_toml_str_list(table.get("norecursedirs")).is_some()
-            || extract_toml_str_list(table.get("runner").and_then(|r| r.get("norecursedirs")))
-                .is_some()
+        if extract_toml_str_list_allow_empty(table.get("norecursedirs")).is_some()
+            || extract_toml_str_list_allow_empty(
+                table.get("runner").and_then(|r| r.get("norecursedirs")),
+            )
+            .is_some()
         {
             self.norecursedirs = true;
         }
@@ -1208,22 +1236,22 @@ fn apply_toml_pytest_table(
         *explicit_testpaths = true;
     }
     if !pyrn_overrides.python_files
-        && let Some(v) = extract_toml_str_list(table.get("python_files"))
+        && let Some(v) = extract_toml_str_list_allow_empty(table.get("python_files"))
     {
         cfg.python_files = v;
     }
     if !pyrn_overrides.python_classes
-        && let Some(v) = extract_toml_str_list(table.get("python_classes"))
+        && let Some(v) = extract_toml_str_list_allow_empty(table.get("python_classes"))
     {
         cfg.python_classes = v;
     }
     if !pyrn_overrides.python_functions
-        && let Some(v) = extract_toml_str_list(table.get("python_functions"))
+        && let Some(v) = extract_toml_str_list_allow_empty(table.get("python_functions"))
     {
         cfg.python_functions = v;
     }
     if !pyrn_overrides.norecursedirs
-        && let Some(v) = extract_toml_str_list(table.get("norecursedirs"))
+        && let Some(v) = extract_toml_str_list_allow_empty(table.get("norecursedirs"))
     {
         cfg.norecursedirs = v;
     }
@@ -1258,34 +1286,22 @@ fn apply_ini_pytest_entries(
     if !pyrn_overrides.python_files
         && let Some(raw) = entries.get("python_files")
     {
-        let v = split_ini_values(raw);
-        if !v.is_empty() {
-            cfg.python_files = v;
-        }
+        cfg.python_files = split_ini_values(raw);
     }
     if !pyrn_overrides.python_classes
         && let Some(raw) = entries.get("python_classes")
     {
-        let v = split_ini_values(raw);
-        if !v.is_empty() {
-            cfg.python_classes = v;
-        }
+        cfg.python_classes = split_ini_values(raw);
     }
     if !pyrn_overrides.python_functions
         && let Some(raw) = entries.get("python_functions")
     {
-        let v = split_ini_values(raw);
-        if !v.is_empty() {
-            cfg.python_functions = v;
-        }
+        cfg.python_functions = split_ini_values(raw);
     }
     if !pyrn_overrides.norecursedirs
         && let Some(raw) = entries.get("norecursedirs")
     {
-        let v = split_ini_values(raw);
-        if !v.is_empty() {
-            cfg.norecursedirs = v;
-        }
+        cfg.norecursedirs = split_ini_values(raw);
     }
     if let Some(raw) = entries.get("pythonpath") {
         extend_unique_strings(extra_pythonpath, split_ini_values(raw));
@@ -1822,7 +1838,10 @@ fn resolve_effective_discovery_config_with_env(
     }
 
     let apply_addopts_ini_overrides =
-        |tokens: &[String], extra_opts: &mut ExtraPytestDiscoveryOpts| {
+        |tokens: &[String],
+         source_roots: &mut Vec<String>,
+         extra_pythonpath: &mut Vec<String>,
+         extra_opts: &mut ExtraPytestDiscoveryOpts| {
             if tokens.is_empty() {
                 return;
             }
@@ -1837,6 +1856,15 @@ fn resolve_effective_discovery_config_with_env(
             );
             for (key, val) in addopts_overrides {
                 match key.as_str() {
+                    "pythonpath" => {
+                        let next_pp = split_ini_values(&val);
+                        replace_pytest_pythonpath_in_source_roots(
+                            source_roots,
+                            extra_pythonpath,
+                            &next_pp,
+                        );
+                        *extra_pythonpath = next_pp;
+                    }
                     "usefixtures" => {
                         extra_opts.usefixtures = split_ini_values(&val);
                     }
@@ -1857,10 +1885,22 @@ fn resolve_effective_discovery_config_with_env(
             }
         };
 
-    // Apply `-o` overrides embedded inside config `addopts` BEFORE explicit `PYTEST_ADDOPTS`/CLI `-o`.
-    apply_addopts_ini_overrides(&config_addopts_tokens, &mut extra_opts);
+    // Resolve the FINAL effective `addopts` before applying any `addopts`-embedded `-o` overrides:
+    // pytest's `getini("addopts")` honors the last CLI / `PYTEST_ADDOPTS` `-o addopts=...`, so a
+    // config `addopts = -o pythonpath=new` must not leak into discovery once `addopts` is
+    // overridden. The effective `addopts` `-o`s apply once onto the config baseline, BEFORE the
+    // remaining explicit `-o` overrides (which pytest appends later, so they win).
+    if let Some((_, last_addopts)) = cli_overrides.iter().rev().find(|(k, _)| k == "addopts") {
+        config_addopts_tokens = split_shell_tokens(last_addopts);
+    }
+    apply_addopts_ini_overrides(
+        &config_addopts_tokens,
+        &mut cfg.source_roots,
+        &mut extra_pythonpath,
+        &mut extra_opts,
+    );
 
-    let mut addopts_doctest = config_addopts_tokens
+    let addopts_doctest = config_addopts_tokens
         .iter()
         .any(|t| t == "--doctest-modules");
 
@@ -1872,28 +1912,25 @@ fn resolve_effective_discovery_config_with_env(
                 explicit_testpaths = !cfg.testpaths.is_empty();
             }
             "python_files" => {
-                let v = split_ini_values(&val);
-                if !v.is_empty() {
-                    cfg.python_files = v;
-                }
+                cfg.python_files = split_ini_values(&val);
             }
             "python_classes" => {
-                let v = split_ini_values(&val);
-                if !v.is_empty() {
-                    cfg.python_classes = v;
-                }
+                cfg.python_classes = split_ini_values(&val);
             }
             "python_functions" => {
-                let v = split_ini_values(&val);
-                if !v.is_empty() {
-                    cfg.python_functions = v;
-                }
+                cfg.python_functions = split_ini_values(&val);
             }
             "norecursedirs" => {
                 cfg.norecursedirs = split_ini_values(&val);
             }
             "pythonpath" => {
-                extend_unique_strings(&mut extra_pythonpath, split_ini_values(&val));
+                let next_pp = split_ini_values(&val);
+                replace_pytest_pythonpath_in_source_roots(
+                    &mut cfg.source_roots,
+                    &extra_pythonpath,
+                    &next_pp,
+                );
+                extra_pythonpath = next_pp;
             }
             "usefixtures" => {
                 extra_opts.usefixtures = split_ini_values(&val);
@@ -1910,13 +1947,8 @@ fn resolve_effective_discovery_config_with_env(
             "cache_dir" => {
                 extra_opts.cache_dir = parse_optional_config_output_path(&val);
             }
-            "addopts" => {
-                config_addopts_tokens = split_shell_tokens(&val);
-                addopts_doctest = config_addopts_tokens
-                    .iter()
-                    .any(|t| t == "--doctest-modules");
-                apply_addopts_ini_overrides(&config_addopts_tokens, &mut extra_opts);
-            }
+            // Already resolved above (last `-o addopts=` wins and is applied onto the baseline).
+            "addopts" => {}
             _ => {}
         }
     }
@@ -1983,6 +2015,40 @@ pub(crate) fn resolve_effective_discovery_for_root(
         env_addopts,
         None,
     )
+}
+
+fn replace_pytest_pythonpath_in_source_roots(
+    source_roots: &mut Vec<String>,
+    prev_pytest_pythonpath: &[String],
+    new_pytest_pythonpath: &[String],
+) {
+    source_roots.retain(|sr| {
+        let norm_sr = pyrn_core::normalize_rel_path(sr);
+        let norm_sr = norm_sr.trim_end_matches('/');
+        !prev_pytest_pythonpath.iter().any(|old| {
+            let norm_old = pyrn_core::normalize_rel_path(old);
+            norm_old.trim_end_matches('/') == norm_sr
+        })
+    });
+    let mut updated = Vec::with_capacity(new_pytest_pythonpath.len() + source_roots.len());
+    for raw in new_pytest_pythonpath {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            continue;
+        }
+        let norm = pyrn_core::normalize_rel_path(raw)
+            .trim_end_matches('/')
+            .to_owned();
+        if !norm.is_empty() && norm != "." && !updated.contains(&norm) {
+            updated.push(norm);
+        }
+    }
+    for sr in source_roots.drain(..) {
+        if !updated.contains(&sr) {
+            updated.push(sr);
+        }
+    }
+    *source_roots = updated;
 }
 
 pub(crate) fn resolve_effective_discovery_targets(
@@ -13462,10 +13528,46 @@ pub(crate) fn collect_matching_test_paths(
             {
                 continue;
             }
+            let is_configured_testpath = effective.explicit_testpaths
+                && !dir_rel.is_empty()
+                && cfg.testpaths.iter().any(|tp| {
+                    let norm_tp = pyrn_core::normalize_rel_path(tp);
+                    let norm_tp = norm_tp.trim_end_matches('/');
+                    !norm_tp.is_empty()
+                        && norm_tp != "."
+                        && (dir_rel == norm_tp || dir_rel.starts_with(&format!("{norm_tp}/")))
+                });
+            let full_depth = dir_rel
+                .split('/')
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .count();
             for entry in WalkDir::new(&full)
                 .into_iter()
                 .filter_entry(|e| {
-                    if should_skip_walk_dir(root_canon, e) {
+                    if is_configured_testpath {
+                        if e.file_type().is_dir() {
+                            if e.depth() == 0 {
+                                if e.file_name().to_str() == Some(".git") {
+                                    return false;
+                                }
+                            } else if let Ok(sub_rel) = e.path().strip_prefix(&full) {
+                                let mut cur = full.clone();
+                                let mut depth = full_depth;
+                                for comp in sub_rel.components() {
+                                    if let std::path::Component::Normal(seg) = comp {
+                                        cur.push(seg);
+                                        depth += 1;
+                                        let seg_name = seg.to_str().unwrap_or("");
+                                        if pyrn_core::tree::should_skip_repo_dir(
+                                            &cur, seg_name, depth,
+                                        ) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if should_skip_walk_dir(root_canon, e) {
                         return false;
                     }
                     let name = e.file_name().to_str().unwrap_or("");
@@ -13500,7 +13602,8 @@ pub(crate) fn collect_matching_test_paths(
                         && is_candidate_custom_collector_file(entry.path(), &rel);
                     if (matches_py || matches_custom)
                         && !cfg.is_ignored(&rel)
-                        && !cfg.has_norecursedir_ancestor(&rel)
+                        && !cfg
+                            .has_norecursedir_ancestor_below(&rel, std::slice::from_ref(&dir_rel))
                         && !gitignore
                             .as_ref()
                             .is_some_and(|gi| gi.is_ignored(entry.path(), false))
@@ -13608,12 +13711,38 @@ pub(crate) fn discover_test_files_with_options_and_env(
     options: &DiscoveryOptions<'_>,
     env: &DiscoveryEnv<'_>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
+    discover_test_files_with_config_root_and_env(
+        project_root,
+        None,
+        targets,
+        exclude_markers,
+        config,
+        options,
+        env,
+    )
+}
+
+pub(crate) fn discover_test_files_with_config_root_and_env(
+    project_root: &Path,
+    config_root_override: Option<&Path>,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    env: &DiscoveryEnv<'_>,
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
+    let cfg_root_canon = match config_root_override {
+        Some(override_dir) => clean_canonical_path(
+            fs::canonicalize(override_dir).unwrap_or_else(|_| override_dir.to_path_buf()),
+        ),
+        None => root_canon.clone(),
+    };
     let resolved = resolve_targets(&root_canon, targets)?;
     let effective = resolve_effective_discovery_config_with_env(
-        &root_canon,
+        &cfg_root_canon,
         config,
         options,
         env.addopts,

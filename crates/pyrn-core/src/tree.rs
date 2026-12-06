@@ -157,6 +157,76 @@ impl InMemoryTree {
             }
         }
 
+        // Supplement explicitly configured `testpaths` directories whose ancestor was skipped by
+        // `should_skip_repo_dir` (for example `testpaths = ["build/tests"]` without `build/__init__.py`)
+        // while keeping zero extra walks for normal `testpaths` (`"."`, `"tests"`, etc.).
+        if let Ok(repo_cfg) = crate::config::PyrnConfig::try_load_from_dir(&canonical_root) {
+            for raw_tp in &repo_cfg.testpaths {
+                let norm_tp = normalize_rel_path(raw_tp);
+                let norm_tp = norm_tp.trim_end_matches('/');
+                if norm_tp.is_empty()
+                    || norm_tp == "."
+                    || norm_tp.split('/').any(|s| s == ".." || s == ".git")
+                {
+                    continue;
+                }
+                let mut cur = canonical_root.clone();
+                let mut depth = 0usize;
+                let mut skipped_by_default_walk = false;
+                for seg in norm_tp.split('/').filter(|s| !s.is_empty() && *s != ".") {
+                    cur.push(seg);
+                    depth += 1;
+                    if should_skip_repo_dir(&cur, seg, depth) {
+                        skipped_by_default_walk = true;
+                    }
+                }
+                if !skipped_by_default_walk || !cur.is_dir() {
+                    continue;
+                }
+                let tp_base_depth = depth;
+                let tp_walker = WalkBuilder::new(&cur)
+                    .hidden(false)
+                    .git_ignore(true)
+                    .git_global(false)
+                    .git_exclude(true)
+                    .filter_entry(move |entry| {
+                        if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                            return true;
+                        }
+                        if entry.depth() == 0 {
+                            return true;
+                        }
+                        let name = entry.file_name().to_string_lossy();
+                        !should_skip_repo_dir(
+                            entry.path(),
+                            name.as_ref(),
+                            tp_base_depth + entry.depth(),
+                        )
+                    })
+                    .build();
+                for entry in tp_walker.flatten() {
+                    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let rel = match path.strip_prefix(&canonical_root) {
+                        Ok(r) => normalize_rel_path(&r.to_string_lossy()),
+                        Err(_) => continue,
+                    };
+                    if should_index_file(&rel) && seen_rel.insert(rel.clone()) {
+                        let is_python = rel.ends_with(".py") || rel.ends_with(".pyi");
+                        let stream_only = !is_python
+                            && (is_stream_only_asset(&rel)
+                                || entry
+                                    .metadata()
+                                    .map(|m| m.len() > MAX_INDEXED_ASSET_BYTES)
+                                    .unwrap_or(false));
+                        candidate_paths.push((rel, path.to_path_buf(), stream_only));
+                    }
+                }
+            }
+        }
+
         // Preserve parity with Git and discovery (`GitIgnoreMatcher`): tracked files matched by
         // `.gitignore` (e.g. `git add -f generated/gen_mod.py` or `git add -f tests/gen/test_x.py`)
         // MUST still be indexed so TIA and CAS never miss edits to tracked files.

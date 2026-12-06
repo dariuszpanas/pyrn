@@ -4695,6 +4695,15 @@ def main() -> int:
             config_file = str(p_cfg.resolve()) if p_cfg.exists() else raw_config_file
         except OSError:
             config_file = raw_config_file
+    raw_trusted_config_root: str | None = cfg.get("trusted_config_root")
+    trusted_config_root: Path | None = None
+    if raw_trusted_config_root:
+        try:
+            p_tcr = Path(raw_trusted_config_root)
+            if p_tcr.is_dir():
+                trusted_config_root = p_tcr.resolve()
+        except OSError:
+            trusted_config_root = None
     raw_conftest_seed_dir: str | None = cfg.get("conftest_seed_dir")
     conftest_seed_dir: str | None = None
     if raw_conftest_seed_dir:
@@ -5280,11 +5289,29 @@ def main() -> int:
                         if sys.platform == "win32"
                         else ini_parent == real_root
                     )
-                    inipath_ok = (
+                    in_project_root = (
                         same_root
                         and _normalize_repo_rel(inipath, root_str, root_lower) is not None
                         and _normalize_repo_rel(real_ini, root_str, root_lower) is not None
                     )
+                    in_trusted_snapshot = False
+                    if not in_project_root and trusted_config_root is not None:
+                        real_trusted = os.path.realpath(str(trusted_config_root))
+                        trusted_str = os.path.normpath(real_trusted)
+                        trusted_lower = trusted_str.lower()
+                        same_trusted = (
+                            ini_parent.lower() == real_trusted.lower()
+                            if sys.platform == "win32"
+                            else ini_parent == real_trusted
+                        )
+                        in_trusted_snapshot = (
+                            same_trusted
+                            and _normalize_repo_rel(inipath, trusted_str, trusted_lower)
+                            is not None
+                            and _normalize_repo_rel(real_ini, trusted_str, trusted_lower)
+                            is not None
+                        )
+                    inipath_ok = in_project_root or in_trusted_snapshot
                 except Exception:
                     inipath_ok = False
             all_unit_pure_static = (

@@ -29,7 +29,7 @@ pub mod cache;
 pub mod git_replay;
 
 // Ergonomic top-level re-exports for downstream crates (`pyrn-runner`, `pyrn-cli`, and embedders)
-pub use config::{ConftestPolicy, PyrnConfig, UnknownPathPolicy};
+pub use config::{ConftestPolicy, DEFAULT_NORECURSEDIRS, PyrnConfig, UnknownPathPolicy};
 pub use dynamic::{
     AggregatedDynamicDeps, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, SharedFileTrace,
     TRACE_SCHEMA_VERSION_V2, base_nodeid,
@@ -65,6 +65,7 @@ pub use cache::{CacheStats, CachedEmptyCollectionEntry, CachedTestEntry, CasTest
 
 #[cfg(feature = "process")]
 pub use git_replay::{
-    CommitReplayRow, ReplaySummary, git_changed_specs_against_base, git_common_dir,
-    git_shared_repo_identity, replay_git_history,
+    AUTHORITATIVE_CONFIG_PATHS, CommitReplayRow, GitBaseConfigSnapshot, ReplaySummary,
+    git_changed_specs_against_base, git_common_dir, git_shared_repo_identity,
+    load_git_base_config_snapshot, replay_git_history,
 };

@@ -116,6 +116,19 @@ pub struct PyrnConfig {
     pub symbol_level_tia: bool,
 }
 
+/// Standard `pytest` default `norecursedirs` patterns.
+pub const DEFAULT_NORECURSEDIRS: &[&str] = &[
+    "*.egg",
+    ".*",
+    "_darcs",
+    "build",
+    "CVS",
+    "dist",
+    "node_modules",
+    "venv",
+    "{arch}",
+];
+
 impl Default for PyrnConfig {
     fn default() -> Self {
         Self {
@@ -123,7 +136,10 @@ impl Default for PyrnConfig {
             python_files: vec!["test_*.py".to_string(), "*_test.py".to_string()],
             python_classes: vec!["Test*".to_string()],
             python_functions: vec!["test_*".to_string()],
-            norecursedirs: Vec::new(),
+            norecursedirs: DEFAULT_NORECURSEDIRS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             pytest_config_source: None,
             django_settings_module: None,
             source_roots: Vec::new(),
@@ -473,28 +489,16 @@ impl PyrnConfig {
             }
         }
         if let Some(raw) = entries.get("python_files") {
-            let v = split_ini_list(raw);
-            if !v.is_empty() {
-                self.python_files = v;
-            }
+            self.python_files = split_ini_list(raw);
         }
         if let Some(raw) = entries.get("python_classes") {
-            let v = split_ini_list(raw);
-            if !v.is_empty() {
-                self.python_classes = v;
-            }
+            self.python_classes = split_ini_list(raw);
         }
         if let Some(raw) = entries.get("python_functions") {
-            let v = split_ini_list(raw);
-            if !v.is_empty() {
-                self.python_functions = v;
-            }
+            self.python_functions = split_ini_list(raw);
         }
         if let Some(raw) = entries.get("norecursedirs") {
-            let v = split_ini_list(raw);
-            if !v.is_empty() {
-                self.norecursedirs = v;
-            }
+            self.norecursedirs = split_ini_list(raw);
         }
         if let Some(raw) = entries.get("pythonpath") {
             for p in split_ini_list(raw) {
@@ -527,16 +531,16 @@ impl PyrnConfig {
             self.testpaths = v;
             set_testpaths = true;
         }
-        if let Some(v) = extract_str_list(tbl.get("python_files")) {
+        if let Some(v) = extract_str_list_allow_empty(tbl.get("python_files")) {
             self.python_files = v;
         }
-        if let Some(v) = extract_str_list(tbl.get("python_classes")) {
+        if let Some(v) = extract_str_list_allow_empty(tbl.get("python_classes")) {
             self.python_classes = v;
         }
-        if let Some(v) = extract_str_list(tbl.get("python_functions")) {
+        if let Some(v) = extract_str_list_allow_empty(tbl.get("python_functions")) {
             self.python_functions = v;
         }
-        if let Some(v) = extract_str_list(tbl.get("norecursedirs")) {
+        if let Some(v) = extract_str_list_allow_empty(tbl.get("norecursedirs")) {
             self.norecursedirs = v;
         }
         if let Some(v) = extract_str_list(tbl.get("pythonpath")) {
@@ -625,8 +629,16 @@ impl PyrnConfig {
     }
 
     fn apply_pyproject_non_pytest_tracking(&mut self, text: &str) -> bool {
-        let Ok(val) = toml::from_str::<toml::Value>(text) else {
-            return false;
+        let val = match toml::from_str::<toml::Value>(text) {
+            Ok(v) => v,
+            Err(err) => {
+                if text.contains("tool.pyrn") {
+                    let msg = format!("pyproject.toml: {err}");
+                    eprintln!("pyrn warning: failed to parse {msg}");
+                    self.config_errors.push(msg);
+                }
+                return false;
+            }
         };
         // Hatch `[tool.hatch.build.targets.wheel].packages`
         if let Some(pkgs) = val
@@ -1055,21 +1067,71 @@ impl PyrnConfig {
     /// Return `true` if any parent directory of `rel_path` matches configured `norecursedirs`.
     #[must_use]
     pub fn has_norecursedir_ancestor(&self, rel_path: &str) -> bool {
+        self.has_norecursedir_ancestor_below(rel_path, &[])
+    }
+
+    /// Return `true` if any parent directory of `rel_path` strictly below `collection_roots`
+    /// matches configured `norecursedirs`.
+    ///
+    /// When `collection_roots` is empty or contains `"."` / `""`, checks all parent directories
+    /// from the repository root. When explicit directory targets or `testpaths` are active (for
+    /// example `_darcs` or `build/tests`), ancestors belonging to the matching collection root
+    /// itself are allowed while subdirectories beneath that root remain subject to `norecursedirs`.
+    #[must_use]
+    pub fn has_norecursedir_ancestor_below(
+        &self,
+        rel_path: &str,
+        collection_roots: &[String],
+    ) -> bool {
         if self.norecursedirs.is_empty() {
             return false;
         }
         let norm = normalize_ignore_path(rel_path);
-        let segments: Vec<&str> = norm.split('/').collect();
+        let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
         if segments.len() <= 1 {
             return false;
         }
+        if collection_roots.is_empty() {
+            return self.has_norecursedir_ancestor_from_depth(&segments, 0);
+        }
+
+        let mut matched_any_root = false;
+        for raw_root in collection_roots {
+            let root_norm = normalize_ignore_path(raw_root);
+            if root_norm.is_empty() || root_norm == "." {
+                matched_any_root = true;
+                if !self.has_norecursedir_ancestor_from_depth(&segments, 0) {
+                    return false;
+                }
+                continue;
+            }
+            if norm == root_norm {
+                return false;
+            }
+            if let Some(rest) = norm.strip_prefix(&root_norm)
+                && rest.starts_with('/')
+            {
+                matched_any_root = true;
+                let root_depth = root_norm.split('/').filter(|s| !s.is_empty()).count();
+                if !self.has_norecursedir_ancestor_from_depth(&segments, root_depth) {
+                    return false;
+                }
+            }
+        }
+        if !matched_any_root {
+            return self.has_norecursedir_ancestor_from_depth(&segments, 0);
+        }
+        true
+    }
+
+    fn has_norecursedir_ancestor_from_depth(&self, segments: &[&str], start_depth: usize) -> bool {
         let mut prefix = String::new();
-        for seg in &segments[..segments.len() - 1] {
+        for (idx, seg) in segments[..segments.len() - 1].iter().enumerate() {
             if !prefix.is_empty() {
                 prefix.push('/');
             }
             prefix.push_str(seg);
-            if self.is_norecursedir(seg, Some(&prefix)) {
+            if idx >= start_depth && self.is_norecursedir(seg, Some(&prefix)) {
                 return true;
             }
         }
@@ -1267,14 +1329,21 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             .take_while(|&b| b == b' ' || b == b'\t')
             .count();
         let line_ws = &line[..ws_len];
-        if ws_len == 0 && trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let name = trimmed[1..trimmed.len() - 1].trim();
-            in_target = name == target_section;
-            if in_target {
-                found_section = true;
+        if ws_len == 0 && trimmed.starts_with('[') {
+            let header_line = trimmed
+                .split(['#', ';'])
+                .next()
+                .unwrap_or(trimmed)
+                .trim_end();
+            if header_line.ends_with(']') {
+                let name = header_line[1..header_line.len() - 1].trim();
+                in_target = name == target_section;
+                if in_target {
+                    found_section = true;
+                }
+                active_key = None;
+                continue;
             }
-            active_key = None;
-            continue;
         }
 
         if !in_target {
@@ -1286,10 +1355,12 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             && line_ws.starts_with(opt_ws)
             && let Some(val) = entries.get_mut(key)
         {
-            if !val.is_empty() {
-                val.push('\n');
+            if !trimmed.is_empty() {
+                if !val.is_empty() {
+                    val.push('\n');
+                }
+                val.push_str(trimmed);
             }
-            val.push_str(trimmed);
             continue;
         }
 
@@ -1338,11 +1409,19 @@ fn split_ini_list(raw: &str) -> Vec<String> {
 
 fn strip_unquoted_ini_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut prev_ws = true;
     for (idx, ch) in line.char_indices() {
         match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {}
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            }
             None if ch == '"' || ch == '\'' => {
                 quote = Some(ch);
                 prev_ws = false;
@@ -1382,12 +1461,12 @@ fn clean_ini_scalar(raw: &str) -> Option<String> {
 }
 
 fn split_ini_addopts(raw: &str) -> Vec<String> {
-    let stripped: Vec<&str> = raw
+    let lines: Vec<&str> = raw
         .lines()
-        .map(strip_unquoted_ini_comment)
-        .filter(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
         .collect();
-    split_ini_list(&stripped.join(" "))
+    split_ini_list(&lines.join(" "))
 }
 
 fn extract_django_settings_from_env_lines<'a, I>(lines: I) -> Option<String>
@@ -1555,6 +1634,23 @@ fn normalize_ignore_path(raw: &str) -> String {
         s.pop();
     }
     if s == "." { String::new() } else { s }
+}
+
+fn extract_str_list_allow_empty(val: Option<&toml::Value>) -> Option<Vec<String>> {
+    match val? {
+        toml::Value::Array(arr) => {
+            let mut items = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str()?.trim();
+                if !s.is_empty() {
+                    items.push(s.to_owned());
+                }
+            }
+            Some(items)
+        }
+        toml::Value::String(s) => Some(split_ini_list(s)),
+        _ => None,
+    }
 }
 
 fn extract_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {

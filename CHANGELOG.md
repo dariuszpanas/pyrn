@@ -56,6 +56,18 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Fail closed with exit code `2` (`ConfigError`) on malformed `.pyrn.toml`, `pyrn.toml`, or
+  `pyproject.toml` `[tool.pyrn]` across CLI and runner entrypoints (`run`, `plan`, `config show`,
+  `config init`, `doctor`, `daemon start`, and `replay-git`) while escalating pure in-memory
+  `plan_python_tests` to `ConfidenceTier::FullVerified` (`ExecVerdict::ConfigError` +
+  `TaintedAlwaysRun`) when `config_errors` is non-empty; load authoritative configuration blobs from
+  the resolved Git merge-base under `--base` (`plan`, `run --tia`, worker initialization, and CAS
+  environment fingerprints) while preserving `--fail-on-empty` when `total_test_files == 0` or
+  `FullVerified` triggers; match pytest `iniconfig` comment handling across INI parsers (stripping
+  inline `#` and `;` comments on `[section]` headers and full-line/indented comment lines while
+  preserving inline value tokens); and default `PyrnConfig.norecursedirs` to pytest's standard
+  defaults (`["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]`)
+  while honoring explicit empty overrides and configured `testpaths` roots (`#156`).
 - Make Windows `docs/install.ps1` loopback HTTP test servers restore blocking mode, read complete
   HTTP headers, and perform clean half-close drains on accepted Winsock2 sockets while scoping
   `RegSubKeyGuard` to unique per-invocation `HKCU` test subkeys (`#183`).

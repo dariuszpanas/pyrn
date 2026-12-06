@@ -454,7 +454,7 @@ pub async fn collect_doctor_report(
     let root = clean_canonical_path(
         std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
-    let cfg = PyrnConfig::load_from_dir(&root);
+    let cfg = PyrnConfig::try_load_from_dir(&root)?;
     let budget = detect_worker_budget(Some(&root), None, None);
     let mig_hash = compute_migrations_hash(&root, python_exe);
     let cache = CacheLayout::prepare(cache_dir, role, &root, python_exe, &mig_hash)?;

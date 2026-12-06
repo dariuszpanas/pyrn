@@ -43,16 +43,23 @@ verification gates (`--role verify`) across both storage layout and database key
   Failed, errored, skipped, flaky, or tainted tests are never served as cache hits, and `agent`
   entries never satisfy `verify` queries.
 
-## Authoritative `base_tree` policy in `pyrn-core`
+## Authoritative `--base` and `base_tree` policy
 
-When embedding `pyrn-core` via `plan_python_tests(Some(base_tree), candidate_tree, ...)`, project
-configuration (active pytest config files such as `pytest.toml`, `pytest.ini`, `pyproject.toml`,
-`tox.ini`, `setup.cfg`, plus `.pyrn.toml` and `pyrn.toml`) is loaded strictly from `base_tree`
-whenever `base_tree` is non-empty (falling back to `candidate_tree` only on an empty-repo seed).
+Both CLI merge-base invocations (`pyrn plan --base <ref>` and `pyrn run --tia --base <ref>`, via
+`load_git_base_config_snapshot` over `git merge-base <ref> HEAD`) and embedded `pyrn-core` calls
+(`plan_python_tests(Some(base_tree), candidate_tree, ...)`) load authoritative project configuration
+(`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`,
+`setup.cfg`, `pyrn.toml`, and `.pyrn.toml`) strictly from the non-empty base revision (falling back
+to the candidate tree only on an empty-repo seed).
 
-This prevents an untrusted candidate branch or pull request from editing `.pyrn.toml` to disable
-`symbol_level_tia`, switch `unknown_path_policy` from `full` to `mapped_only`, or remove
-`extra_full_triggers` in order to suppress required tests.
+This prevents an untrusted candidate branch or pull request from editing `.pyrn.toml` or pytest
+configuration to add `ignore` rules, narrow `testpaths` / `python_files`, disable
+`symbol_level_tia`, switch `unknown_path_policy` from `full` to `mapped_only`, drop
+`tainted_markers`, or remove `extra_full_triggers` in order to suppress required tests. In addition,
+malformed `.pyrn.toml`, `pyrn.toml`, or `pyproject.toml` `[tool.pyrn]` tables fail closed with exit
+code `2` (`ConfigError`) across all CLI and runner entrypoints (`FullVerified` + `TaintedAlwaysRun`
+in pure in-memory `plan_python_tests`), and `--fail-on-empty` is preserved whenever
+`total_test_files == 0` or `effective_tier == FullVerified`.
 
 ## Worker environment sanitization and isolation
 
