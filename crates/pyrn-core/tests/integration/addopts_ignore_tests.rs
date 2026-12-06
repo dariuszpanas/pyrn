@@ -328,7 +328,7 @@ addopts = "--ignore=from_ini_options"
         ),
         (
             "pytest.ini",
-            "[pytest]\naddopts =\n    --ignore=./docs_b/\n    --ignore extra_b\n    --ignore-glob=sub\\*.py\n",
+            "[pytest]\naddopts =\n    --ignore=./docs_b/\n    --ignore extra_b\n    --ignore-glob=sub\\\\*.py\n",
             vec!["docs_b", "extra_b"],
             vec!["sub/*.py"],
         ),
@@ -400,8 +400,9 @@ addopts = "--ignore=from_ini_options"
 #[test]
 fn extract_ignores_from_args_handles_edge_cases() {
     // Empty quoted token does not swallow following `--ignore=docs_src`; `--cov` takes optional arg;
-    // `-k` / `-m` values are skipped; `--` stops parsing; duplicates and Windows paths normalize.
-    let raw = "--cov --ignore '' --ignore=\"./docs_src/\" --ignore=docs_src\\ -k --ignore=fake -m --ignore-glob=*.py --ignore --strict-markers --ignore-glob=./gen/*.py -- --ignore=after_sep";
+    // `-k` / `-m` values are skipped; `--` stops parsing; duplicates and Windows paths normalize
+    // (using POSIX `shlex.split` escaping: `\\` inside unquoted token yields literal `\`).
+    let raw = "--cov --ignore '' --ignore=\"./docs_src/\" --ignore=docs_src\\\\ -k --ignore=fake -m --ignore-glob=*.py --ignore --strict-markers --ignore-glob=./gen/*.py -- --ignore=after_sep";
     let tokens = split_addopts_args(raw);
     let (ign, globs) = extract_ignores_from_args(&tokens);
     assert_eq!(ign, vec!["docs_src"]);
@@ -414,12 +415,38 @@ fn extract_ignores_from_args_handles_edge_cases() {
         .collect();
     assert_eq!(extract_ignores_from_args(&stop_tokens), (vec![], vec![]));
 
-    // Empty and dot-only ignores are skipped; `extract_toml_addopts_args` ignores non-string/array.
-    let empty_tokens: Vec<String> = ["--ignore=", "--ignore=.", "--ignore-glob=", "--ignore"]
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect();
+    // Empty, dot-only, parent-escaping, and absolute ignores are skipped (fail-closed);
+    // lexical `..` segments inside the repo resolve like `os.path.abspath`.
+    let empty_tokens: Vec<String> = [
+        "--ignore=",
+        "--ignore=.",
+        "--ignore=foo/..",
+        "--ignore=../outside",
+        "--ignore=/abs/dir",
+        "--ignore=C:\\abs\\dir",
+        "--ignore-glob=",
+        "--ignore-glob=.",
+        "--ignore-glob=../outside/*.py",
+        "--ignore",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
     assert_eq!(extract_ignores_from_args(&empty_tokens), (vec![], vec![]));
+    let norm_tokens: Vec<String> = [
+        "--ignore=tests/../tests/sub/",
+        "--ignore-glob=tests//./sub/../gen/*.py",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    assert_eq!(
+        extract_ignores_from_args(&norm_tokens),
+        (
+            vec!["tests/sub".to_owned()],
+            vec!["tests/gen/*.py".to_owned()]
+        )
+    );
     assert!(extract_toml_addopts_args(&toml::Value::Integer(42)).is_empty());
 
     // `is_pytest_ignored_below` skips `--ignore` entries equal to or ancestors of an explicit dir
@@ -432,9 +459,316 @@ fn extract_ignores_from_args_handles_edge_cases() {
     assert!(cfg.is_pytest_ignored_below("docs_src/test_top.py", None));
     assert!(cfg.is_pytest_ignored_below("docs_src/test_top.py", Some("")));
     assert!(cfg.is_pytest_ignored_below("docs_src/test_top.py", Some(".")));
+    assert!(!cfg.is_pytest_ignored_below("docs_src", Some("docs_src")));
     assert!(!cfg.is_pytest_ignored_below("docs_src/test_top.py", Some("docs_src")));
     assert!(cfg.is_pytest_ignored_below("docs_src/sub", Some("docs_src")));
     assert!(cfg.is_pytest_ignored_below("docs_src/sub/test_sub.py", Some("docs_src")));
     assert!(cfg.is_pytest_ignored_below("docs_src/test_man.py", Some("docs_src")));
     assert!(!cfg.is_pytest_ignored_below("docs_src/sub/test_sub.py", Some("docs_src/sub")));
+    // Passing an unrelated root does not exempt paths outside that root.
+    assert!(cfg.is_pytest_ignored_below("docs_src/test_top.py", Some("other")));
+}
+
+#[test]
+fn pytest_ignore_glob_uses_root_relative_fnmatch_semantics() {
+    // `PRRT_kwDOV9gUg87AY6KR`: `--ignore-glob=test_*.py` matches root-level paths only, NOT
+    // nested `tests/test_ok.py` via basename fallback (matching pytest's `absolutepath` + `fnmatch`).
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pytest.ini",
+        b"[pytest]\naddopts = --ignore-glob=test_*.py --ignore-glob=**/test_nested_only.py\n"
+            .to_vec(),
+    );
+    tree.insert("test_root.py", b"def test_r(): pass\n".to_vec());
+    tree.insert("test_nested_only.py", b"def test_nr(): pass\n".to_vec());
+    tree.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+    tree.insert(
+        "tests/test_nested_only.py",
+        b"def test_no(): pass\n".to_vec(),
+    );
+    tree.insert("tests/sub/test_sub.py", b"def test_s(): pass\n".to_vec());
+    tree.insert(
+        "tests/sub/test_nested_only.py",
+        b"def test_nso(): pass\n".to_vec(),
+    );
+
+    let cfg = PyrnConfig::from_tree(&tree);
+    assert!(cfg.is_collection_ignored("test_root.py"));
+    assert!(!cfg.is_collection_ignored("tests/test_ok.py"));
+    assert!(!cfg.is_collection_ignored("tests/sub/test_sub.py"));
+    assert!(cfg.is_collection_ignored("tests/test_nested_only.py"));
+    assert!(cfg.is_collection_ignored("tests/sub/test_nested_only.py"));
+
+    // Notice `**/test_nested_only.py` does NOT match root-level `test_nested_only.py` when checked
+    // without `test_*.py` (verified against pytest `fnmatch("/repo/test_x.py", "/repo/**/test_x.py")`).
+    let deep_only = PyrnConfig {
+        pytest_ignore_globs: vec!["**/test_nested_only.py".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(!deep_only.is_collection_ignored("test_nested_only.py"));
+    assert!(deep_only.is_collection_ignored("tests/test_nested_only.py"));
+    assert!(deep_only.is_collection_ignored("tests/sub/test_nested_only.py"));
+
+    let plan = plan_python_tests(None, &tree, None, &PlanOptions::default());
+    assert_eq!(
+        plan.selected_files,
+        vec![
+            "tests/sub/test_sub.py".to_owned(),
+            "tests/test_ok.py".to_owned(),
+        ]
+    );
+
+    // `*` matches `/` (Python `fnmatch`), intermediate directories matching a glob are pruned,
+    // and `[seq]` / `[!seq]` follow `fnmatch.fnmatchcase` (`^` literal, leading `]` literal,
+    // empty descending range, unclosed `[` literal).
+    let glob_cfg = PyrnConfig {
+        pytest_ignore_globs: vec![
+            "*_man.py".to_owned(),
+            "*s".to_owned(),
+            "dir/test_[om]*.py".to_owned(),
+            "neg/test_[!o]*.py".to_owned(),
+            "lit/test_[^o]*.py".to_owned(),
+            "brk/test_[]a].py".to_owned(),
+            "nbrk/test_[!]].py".to_owned(),
+            "rng/test_[c-a].py".to_owned(),
+            "dash/test_[--0].py".to_owned(),
+            "open/test_[abc.py".to_owned(),
+            "sub/*.py".to_owned(),
+        ],
+        ..PyrnConfig::default()
+    };
+    assert!(glob_cfg.is_collection_ignored("test_man.py"));
+    assert!(glob_cfg.is_collection_ignored("pkg/test_api_man.py"));
+    assert!(glob_cfg.is_collection_ignored("tests/test_ok.py")); // ancestor `tests` matches `*s`
+    assert!(!glob_cfg.is_collection_ignored("other/test_ok.py"));
+    assert!(glob_cfg.is_collection_ignored("dir/test_one.py"));
+    assert!(glob_cfg.is_collection_ignored("dir/test_mid.py"));
+    assert!(!glob_cfg.is_collection_ignored("dir/test_two.py"));
+    assert!(!glob_cfg.is_collection_ignored("neg/test_ok.py"));
+    assert!(glob_cfg.is_collection_ignored("neg/test_skip.py"));
+    assert!(glob_cfg.is_collection_ignored("lit/test_^x.py"));
+    assert!(glob_cfg.is_collection_ignored("lit/test_ok.py"));
+    assert!(!glob_cfg.is_collection_ignored("lit/test_two.py"));
+    assert!(glob_cfg.is_collection_ignored("brk/test_].py"));
+    assert!(glob_cfg.is_collection_ignored("brk/test_a.py"));
+    assert!(!glob_cfg.is_collection_ignored("brk/test_b.py"));
+    assert!(!glob_cfg.is_collection_ignored("nbrk/test_].py"));
+    assert!(glob_cfg.is_collection_ignored("nbrk/test_a.py"));
+    assert!(!glob_cfg.is_collection_ignored("rng/test_b.py"));
+    assert!(glob_cfg.is_collection_ignored("dash/test_..py"));
+    assert!(!glob_cfg.is_collection_ignored("dash/test_a.py"));
+    assert!(glob_cfg.is_collection_ignored("open/test_[abc.py"));
+    assert!(!glob_cfg.is_collection_ignored("open/test_a.py"));
+    assert!(glob_cfg.is_collection_ignored("sub/deep/test_d.py"));
+
+    // Explicit `.pyrn.toml` `ignore_globs` preserves its broader basename-matching semantics.
+    let pyrn_cfg = PyrnConfig {
+        ignore_globs: vec!["test_*.py".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(pyrn_cfg.is_ignored("tests/test_ok.py"));
+    assert!(pyrn_cfg.is_collection_ignored("tests/test_ok.py"));
+}
+
+#[test]
+fn configured_testpaths_initial_roots_are_exempt_from_pytest_ignores() {
+    // `PRRT_kwDOV9gUg87AY6KW`: `testpaths = tests` with `addopts = --ignore=tests` still collects
+    // `tests/test_ok.py`, while enforcing stricter descendant `--ignore=tests/sub`.
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = tests\naddopts = --ignore=tests --ignore=tests/sub\n".to_vec(),
+    );
+    base.insert("test_root.py", b"def test_r(): pass\n".to_vec());
+    base.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+    base.insert("tests/test_del.py", b"def test_d(): pass\n".to_vec());
+    base.insert("tests/sub/test_sub.py", b"def test_s(): pass\n".to_vec());
+
+    let cfg = PyrnConfig::from_tree(&base);
+    assert!(!cfg.is_collection_ignored("tests/test_ok.py"));
+    assert!(cfg.is_collection_ignored("tests/sub/test_sub.py"));
+    assert!(cfg.is_collection_ignored_below("tests/test_ok.py", &[".".to_owned()]));
+
+    let full_plan = plan_python_tests(None, &base, None, &PlanOptions::default());
+    assert_eq!(
+        full_plan.selected_files,
+        vec![
+            "tests/test_del.py".to_owned(),
+            "tests/test_ok.py".to_owned(),
+        ]
+    );
+    let default_graph = DependencyGraph::build(&base, None, GraphConfig::default());
+    assert_eq!(
+        default_graph.tests_by_file.keys().collect::<Vec<_>>(),
+        vec!["tests/test_del.py", "tests/test_ok.py"]
+    );
+
+    // Deleting an unreferenced test file inside the exempt `testpaths` root is treated as deleting
+    // a collected test file (does not trigger `FullVerified`).
+    let mut del_cand = base.clone();
+    del_cand.remove("tests/test_del.py");
+    let del_plan = plan_python_tests(Some(&base), &del_cand, None, &PlanOptions::default());
+    assert_eq!(
+        del_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(del_plan.selected_files.is_empty());
+
+    // Ancestor `--ignore=tests` with nested `testpaths = tests/sub` collects `tests/sub/test_sub.py`.
+    let mut nested = InMemoryTree::default();
+    nested.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = tests/sub\naddopts = --ignore=tests\n".to_vec(),
+    );
+    nested.insert("tests/sub/test_sub.py", b"def test_s(): pass\n".to_vec());
+    assert_eq!(
+        plan_python_tests(None, &nested, None, &PlanOptions::default()).selected_files,
+        vec!["tests/sub/test_sub.py".to_owned()]
+    );
+
+    // Leading `./` and trailing `/` in `testpaths = ./tests/` still exempt `tests`.
+    let mut dotted = InMemoryTree::default();
+    dotted.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = ./tests/\naddopts = --ignore=tests\n".to_vec(),
+    );
+    dotted.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+    assert_eq!(
+        plan_python_tests(None, &dotted, None, &PlanOptions::default()).selected_files,
+        vec!["tests/test_ok.py".to_owned()]
+    );
+
+    // Root-matching `--ignore-glob=tests` and `--ignore-glob=*s` do NOT block children under
+    // `testpaths = tests`, whereas `--ignore-glob=tests*` matches `tests/test_ok.py` directly.
+    for (glob, expect_collected) in [
+        ("tests", true),
+        ("*s", true),
+        ("tests*", false),
+        ("test_*.py", true),
+    ] {
+        let mut t = InMemoryTree::default();
+        t.insert(
+            "pytest.ini",
+            format!("[pytest]\ntestpaths = tests\naddopts = --ignore-glob={glob}\n").into_bytes(),
+        );
+        t.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+        let expected = if expect_collected {
+            vec!["tests/test_ok.py".to_owned()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            plan_python_tests(None, &t, None, &PlanOptions::default()).selected_files,
+            expected,
+            "glob={glob}"
+        );
+    }
+
+    // File-level `testpaths` is exempt even from `--ignore-glob=*`.
+    let mut file_tp = InMemoryTree::default();
+    file_tp.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = tests/test_ok.py\naddopts = --ignore-glob=*\n".to_vec(),
+    );
+    file_tp.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+    assert_eq!(
+        plan_python_tests(None, &file_tp, None, &PlanOptions::default()).selected_files,
+        vec!["tests/test_ok.py".to_owned()]
+    );
+
+    // Explicit `testpaths = .` does NOT exempt `tests`, and `.pyrn.toml` `ignore` is never exempt.
+    let mut dot_tp = base.clone();
+    dot_tp.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = .\naddopts = --ignore=tests\n".to_vec(),
+    );
+    assert_eq!(
+        plan_python_tests(None, &dot_tp, None, &PlanOptions::default()).selected_files,
+        vec!["test_root.py".to_owned()]
+    );
+
+    let mut pyrn_ign = base.clone();
+    pyrn_ign.insert(".pyrn.toml", b"ignore = [\"tests\"]\n".to_vec());
+    assert!(
+        plan_python_tests(None, &pyrn_ign, None, &PlanOptions::default())
+            .selected_files
+            .is_empty()
+    );
+}
+
+#[test]
+fn split_addopts_args_matches_python_posix_shlex_semantics() {
+    // `PRRT_kwDOV9gUg87AY6KZ`: unquoted `\` escapes the next char (including spaces), double
+    // quotes escape only `"` and `\`, single quotes are completely literal, and `#` is ordinary.
+    assert_eq!(
+        split_addopts_args(r"--ignore tests\ docs"),
+        vec!["--ignore", "tests docs"]
+    );
+    assert_eq!(
+        split_addopts_args(r"--ignore=tests\ docs"),
+        vec!["--ignore=tests docs"]
+    );
+    assert_eq!(
+        split_addopts_args(r"--ignore 'tests\ docs'"),
+        vec!["--ignore", r"tests\ docs"]
+    );
+    assert_eq!(
+        split_addopts_args(r#"--ignore "tests\ docs""#),
+        vec!["--ignore", r"tests\ docs"]
+    );
+    assert_eq!(
+        split_addopts_args(r#"--ignore "a\"b\\c\nd""#),
+        vec!["--ignore", r#"a"b\c\nd"#]
+    );
+    assert_eq!(
+        split_addopts_args(r#"--ignore a\'b\"c"#),
+        vec!["--ignore", r#"a'b"c"#]
+    );
+    assert_eq!(
+        split_addopts_args(r"--ignore=sub\*.py --ignore='sub\*.py' --ignore=sub\\*.py"),
+        vec![
+            "--ignore=sub*.py",
+            r"--ignore=sub\*.py",
+            r"--ignore=sub\*.py"
+        ]
+    );
+    assert_eq!(
+        split_addopts_args("--ignore foo\\\nbar # keep"),
+        vec!["--ignore", "foo\nbar", "#", "keep"]
+    );
+    assert_eq!(split_addopts_args("  ''  \"\"  "), vec!["", ""]);
+    // Malformed unclosed quotes or dangling trailing escape fail closed (`shlex.split` ValueError).
+    assert!(split_addopts_args("--ignore 'unclosed").is_empty());
+    assert!(split_addopts_args("--ignore \"unclosed").is_empty());
+    assert!(split_addopts_args("--ignore \"unclosed\\").is_empty());
+    assert!(split_addopts_args("--ignore tests\\").is_empty());
+
+    // Escaped trailing space stays significant and never collapses to `tests`.
+    let trailing_space = split_addopts_args(r"--ignore tests\ ");
+    assert_eq!(trailing_space, vec!["--ignore", "tests "]);
+    let (ign_sp, _) = extract_ignores_from_args(&trailing_space);
+    assert_eq!(ign_sp, vec!["tests "]);
+
+    // End-to-end INI `addopts = --ignore tests\ docs` excludes `tests docs` while keeping `tests`.
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pytest.ini",
+        b"[pytest]\naddopts = --ignore tests\\ docs\n".to_vec(),
+    );
+    tree.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+    tree.insert("tests docs/test_sp.py", b"def test_s(): pass\n".to_vec());
+    let cfg = PyrnConfig::from_tree(&tree);
+    assert_eq!(cfg.pytest_ignore, vec!["tests docs"]);
+    let plan = plan_python_tests(None, &tree, None, &PlanOptions::default());
+    assert_eq!(plan.selected_files, vec!["tests/test_ok.py".to_owned()]);
+
+    // Native TOML array elements remain verbatim (no shell unescaping).
+    let arr = toml::Value::Array(vec![
+        toml::Value::String("--ignore".to_owned()),
+        toml::Value::String(r"tests\ docs".to_owned()),
+    ]);
+    assert_eq!(
+        extract_toml_addopts_args(&arr),
+        vec!["--ignore", r"tests\ docs"]
+    );
 }

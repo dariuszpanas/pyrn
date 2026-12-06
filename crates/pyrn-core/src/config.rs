@@ -1018,53 +1018,142 @@ impl PyrnConfig {
 
     /// Return `true` if `rel_path` is excluded from test discovery/collection by either explicit
     /// `pyrn` ignore rules (`ignore` / `ignore_globs`) or pytest config `addopts`
-    /// (`pytest_ignore` / `pytest_ignore_globs`).
+    /// (`pytest_ignore` / `pytest_ignore_globs`) relative to configured `self.testpaths` roots.
     ///
     /// Unlike [`Self::is_ignored`], pytest `addopts` `--ignore` / `--ignore-glob` entries only
-    /// exclude files/directories from test collection and do not exempt modified or deleted
-    /// modules from TIA dynamic-import fan-out, fail-closed `unknown_path_policy = "full"` checks,
-    /// or Django project detection.
+    /// exclude files/directories from test collection, match root-relative paths using Python
+    /// `fnmatch` semantics (no recursive basename fallback), exempt initial collection roots
+    /// configured via `testpaths`, and do not exempt modified or deleted modules from TIA
+    /// dynamic-import fan-out, fail-closed `unknown_path_policy = "full"` checks, or Django
+    /// project detection.
     #[must_use]
     pub fn is_collection_ignored(&self, rel_path: &str) -> bool {
-        self.is_ignored(rel_path)
-            || matches_ignore_lists(rel_path, &self.pytest_ignore, &self.pytest_ignore_globs)
+        self.is_collection_ignored_below(rel_path, &self.testpaths)
+    }
+
+    /// Return `true` if `rel_path` is excluded from test discovery/collection by either explicit
+    /// `pyrn` ignore rules (`ignore` / `ignore_globs`, never exempted by roots) or pytest config
+    /// `addopts` (`pytest_ignore` / `pytest_ignore_globs`) strictly below `collection_roots`.
+    ///
+    /// Mirrors pytest's `Dir.collect` + `pytest_ignore_collect`: initial collection roots (both
+    /// explicit CLI targets and configured `testpaths` entries) and their ancestor directories
+    /// bypass `--ignore` / `--ignore-glob`, while every descendant subdirectory and file strictly
+    /// below a matching root is tested against root-relative `--ignore` paths and `fnmatch`
+    /// `--ignore-glob` patterns. When multiple roots cover `rel_path`, it stays collected if at
+    /// least one root reaches it without hitting an ignored prefix (fail-closed superset).
+    #[must_use]
+    pub fn is_collection_ignored_below(&self, rel_path: &str, collection_roots: &[String]) -> bool {
+        self.is_ignored(rel_path) || self.is_pytest_ignored_below_roots(rel_path, collection_roots)
     }
 
     /// Return `true` if `rel_path` matches pytest config `addopts` (`pytest_ignore` /
-    /// `pytest_ignore_globs`) while traversing strictly below an optional explicit CLI directory
-    /// root `explicit_root`.
+    /// `pytest_ignore_globs`) while traversing strictly below an optional initial collection root
+    /// `explicit_root` (an explicit CLI target or configured `testpaths` entry).
     ///
-    /// Matches pytest 9 semantics: when descending beneath an explicit CLI directory target
-    /// `explicit_root`, any `--ignore` entry equal to or an ancestor of `explicit_root` is
-    /// skipped while stricter descendant `--ignore` entries and `--ignore-glob` patterns still
-    /// exclude matching children.
+    /// Matches pytest 9 semantics: `explicit_root` itself and its ancestors bypass `--ignore` and
+    /// `--ignore-glob` checks, while every descendant directory and file strictly below
+    /// `explicit_root` is matched against root-relative `--ignore` paths and Python `fnmatch`
+    /// `--ignore-glob` patterns (where `*` matches `/` and there is no basename fallback).
     #[must_use]
     pub fn is_pytest_ignored_below(&self, rel_path: &str, explicit_root: Option<&str>) -> bool {
         if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
             return false;
         }
-        let norm = normalize_ignore_path(rel_path);
-        if norm.is_empty() {
+        let NormalizedPytestPath::Relative(norm) = classify_pytest_rel_path(rel_path) else {
+            return false;
+        };
+        let segments: Vec<&str> = norm.split('/').collect();
+        match explicit_root {
+            Some(root) => self
+                .is_pytest_ignored_for_root(&norm, &segments, root)
+                .unwrap_or_else(|| self.is_pytest_ignored_from_depth(&segments, 0)),
+            None => self.is_pytest_ignored_from_depth(&segments, 0),
+        }
+    }
+
+    fn is_pytest_ignored_below_roots(&self, rel_path: &str, collection_roots: &[String]) -> bool {
+        if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
             return false;
         }
-        let root_norm = explicit_root
-            .map(normalize_ignore_path)
-            .filter(|r| !r.is_empty());
-        for raw in &self.pytest_ignore {
-            let ign = normalize_ignore_path(raw);
-            if ign.is_empty() {
-                continue;
-            }
-            if let Some(ref root) = root_norm
-                && (root == &ign || root.starts_with(&format!("{ign}/")))
-            {
-                continue;
-            }
-            if norm == ign || norm.starts_with(&format!("{ign}/")) {
-                return true;
+        let NormalizedPytestPath::Relative(norm) = classify_pytest_rel_path(rel_path) else {
+            return false;
+        };
+        let segments: Vec<&str> = norm.split('/').collect();
+        if collection_roots.is_empty() {
+            return self.is_pytest_ignored_from_depth(&segments, 0);
+        }
+        let mut matched_any_root = false;
+        for raw_root in collection_roots {
+            if let Some(ignored) = self.is_pytest_ignored_for_root(&norm, &segments, raw_root) {
+                matched_any_root = true;
+                if !ignored {
+                    return false;
+                }
             }
         }
-        matches_ignore_lists(&norm, &[], &self.pytest_ignore_globs)
+        if !matched_any_root {
+            return self.is_pytest_ignored_from_depth(&segments, 0);
+        }
+        true
+    }
+
+    fn is_pytest_ignored_for_root(
+        &self,
+        norm: &str,
+        segments: &[&str],
+        raw_root: &str,
+    ) -> Option<bool> {
+        if raw_root.is_empty() {
+            return Some(self.is_pytest_ignored_from_depth(segments, 0));
+        }
+        match classify_pytest_rel_path(raw_root) {
+            NormalizedPytestPath::RepoRoot => Some(self.is_pytest_ignored_from_depth(segments, 0)),
+            NormalizedPytestPath::OutsideOrInvalid => None,
+            NormalizedPytestPath::Relative(root_norm) => {
+                if norm == root_norm {
+                    Some(false)
+                } else if norm
+                    .strip_prefix(&root_norm)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    let root_depth = root_norm.split('/').count();
+                    Some(self.is_pytest_ignored_from_depth(segments, root_depth))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn is_pytest_ignored_from_depth(&self, segments: &[&str], start_depth: usize) -> bool {
+        if start_depth >= segments.len() {
+            return false;
+        }
+        let mut prefix = String::new();
+        for (idx, seg) in segments.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if idx < start_depth {
+                continue;
+            }
+            for raw in &self.pytest_ignore {
+                if let NormalizedPytestPath::Relative(ign) = classify_pytest_rel_path(raw)
+                    && prefix == ign
+                {
+                    return true;
+                }
+            }
+            for raw in &self.pytest_ignore_globs {
+                if let NormalizedPytestPath::Relative(glob) = classify_pytest_rel_path(raw)
+                    && pytest_fnmatch(&glob, &prefix)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Return `true` if a directory name or relative directory path matches configured `norecursedirs`.
@@ -1488,28 +1577,61 @@ fn clean_ini_scalar(raw: &str) -> Option<String> {
     clean_settings_module_value(first_line)
 }
 
-/// Split a pytest `addopts` string (from INI, `pyproject.toml`, or `-o addopts=...`) into tokens,
-/// honoring single and double quotes, preserving empty quoted tokens (`""` / `''`), and keeping
-/// backslashes intact for Windows relative paths.
+/// Split a pytest `addopts` string (from INI, `pyproject.toml`, or `-o addopts=...`) into tokens
+/// using Python `shlex.split(raw, comments=False, posix=True)` semantics (which pytest applies to
+/// all string `type="args"` options on every platform):
+/// - single quotes preserve every character literally (including backslashes),
+/// - double quotes interpret `\"` and `\\` escapes while keeping all other backslashes literal,
+/// - unquoted backslashes escape the following character (e.g. `tests\ docs` -> `tests docs`),
+/// - empty quoted tokens (`""` / `''`) are preserved,
+/// - splits on ASCII `' '`, `'\t'`, `'\r'`, `'\n'` without stripping `#` comments,
+/// - returns an empty `Vec` (fail-closed) on malformed unclosed quotes or a dangling trailing `\`.
 #[must_use]
 pub fn split_addopts_args(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
     let mut has_token = false;
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         match quote {
-            Some(q) if ch == q => {
-                quote = None;
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
             }
-            Some(_) => {
-                cur.push(ch);
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    match chars.peek().copied() {
+                        Some('"' | '\\') => {
+                            if let Some(escaped) = chars.next() {
+                                cur.push(escaped);
+                            }
+                        }
+                        Some(_) => cur.push('\\'),
+                        None => return Vec::new(),
+                    }
+                } else {
+                    cur.push(ch);
+                }
             }
+            Some(_) => unreachable!(),
             None if ch == '"' || ch == '\'' => {
                 quote = Some(ch);
                 has_token = true;
             }
-            None if ch.is_whitespace() => {
+            None if ch == '\\' => match chars.next() {
+                Some(escaped) => {
+                    cur.push(escaped);
+                    has_token = true;
+                }
+                None => return Vec::new(),
+            },
+            None if matches!(ch, ' ' | '\t' | '\r' | '\n') => {
                 if has_token {
                     out.push(std::mem::take(&mut cur));
                     has_token = false;
@@ -1521,6 +1643,9 @@ pub fn split_addopts_args(raw: &str) -> Vec<String> {
             }
         }
     }
+    if quote.is_some() {
+        return Vec::new();
+    }
     if has_token {
         out.push(cur);
     }
@@ -1529,10 +1654,9 @@ pub fn split_addopts_args(raw: &str) -> Vec<String> {
 
 /// Parse a TOML `addopts` value (`String` or `Array` of `String`) into argument tokens.
 ///
-/// String values are split respecting single and double quotes (matching pytest `ini_options`
-/// `shlex`-style splitting while preserving Windows backslashes). Array values preserve each
-/// string element verbatim (matching pytest 9 native TOML `type="args"` semantics, including
-/// paths containing spaces).
+/// String values are split with Python `shlex.split(..., posix=True)` semantics (matching pytest's
+/// `type="args"` string parsing). Array values preserve each string element verbatim (matching
+/// pytest 9 native TOML `type="args"` semantics, including paths containing spaces or backslashes).
 #[must_use]
 pub fn extract_toml_addopts_args(val: &toml::Value) -> Vec<String> {
     match val {
@@ -1576,9 +1700,151 @@ fn addopts_option_takes_separate_value(arg: &str) -> bool {
     )
 }
 
+enum NormalizedPytestPath {
+    RepoRoot,
+    Relative(String),
+    OutsideOrInvalid,
+}
+
+/// Lexically normalize a pytest `--ignore`, `--ignore-glob`, or collection root path relative to
+/// the repository root, mirroring pytest's `absolutepath(x)` (`os.path.abspath`) without stripping
+/// significant escaped/quoted whitespace. Absolute paths and paths escaping above the repository
+/// root via `..` yield `OutsideOrInvalid` (fail-closed: never drops repo-relative tests).
+fn classify_pytest_rel_path(raw: &str) -> NormalizedPytestPath {
+    if raw.is_empty() {
+        return NormalizedPytestPath::OutsideOrInvalid;
+    }
+    let s = raw.replace('\\', "/");
+    let bytes = s.as_bytes();
+    if s.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return NormalizedPytestPath::OutsideOrInvalid;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if parts.pop().is_none() {
+                return NormalizedPytestPath::OutsideOrInvalid;
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        NormalizedPytestPath::RepoRoot
+    } else {
+        NormalizedPytestPath::Relative(parts.join("/"))
+    }
+}
+
+fn parse_fnmatch_char_class(pat: &[char], open_idx: usize) -> Option<(usize, bool, usize)> {
+    let len = pat.len();
+    let mut start = open_idx + 1;
+    if start >= len {
+        return None;
+    }
+    let negate = pat[start] == '!';
+    if negate {
+        start += 1;
+    }
+    let mut scan = start;
+    if scan < len && pat[scan] == ']' {
+        scan += 1;
+    }
+    while scan < len && pat[scan] != ']' {
+        scan += 1;
+    }
+    if scan >= len {
+        return None;
+    }
+    Some((start, negate, scan))
+}
+
+fn char_class_matches(
+    pat: &[char],
+    start: usize,
+    close_idx: usize,
+    negate: bool,
+    ch: char,
+) -> bool {
+    let mut matched = false;
+    let mut i = start;
+    while i < close_idx {
+        if i + 2 < close_idx && pat[i + 1] == '-' {
+            let lo = pat[i];
+            let hi = pat[i + 2];
+            if lo <= ch && ch <= hi {
+                matched = true;
+                break;
+            }
+            i += 3;
+        } else {
+            if pat[i] == ch {
+                matched = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if negate { !matched } else { matched }
+}
+
+/// Exact Python `fnmatch.fnmatchcase` matcher used for root-relative pytest `--ignore-glob`
+/// patterns (`*` and `?` match `/`; `[seq]` / `[!seq]` support ranges, leading literal `]`,
+/// literal `^`, literal `\`, and treat unclosed `[` as literal).
+fn pytest_fnmatch(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if pi < p.len() && p[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len()
+            && p[pi] == '['
+            && let Some((start, negate, close_idx)) = parse_fnmatch_char_class(&p, pi)
+        {
+            if char_class_matches(&p, start, close_idx, negate, t[ti]) {
+                pi = close_idx + 1;
+                ti += 1;
+            } else if let Some(sp) = star_p {
+                pi = sp + 1;
+                star_t += 1;
+                ti = star_t;
+            } else {
+                return false;
+            }
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 fn push_normalized_ignore(dst: &mut Vec<String>, raw: &str) {
-    let norm = normalize_ignore_path(raw);
-    if !norm.is_empty() && !dst.iter().any(|existing| existing == &norm) {
+    if let NormalizedPytestPath::Relative(norm) = classify_pytest_rel_path(raw)
+        && !dst.iter().any(|existing| existing == &norm)
+    {
         dst.push(norm);
     }
 }
@@ -1587,29 +1853,30 @@ fn push_normalized_ignore(dst: &mut Vec<String>, raw: &str) {
 /// arguments (`--ignore=<path>`, `--ignore <path>`, `--ignore-glob=<glob>`, `--ignore-glob <glob>`).
 ///
 /// Stops scanning at `--` (end of options) and skips argument values belonging to known pytest
-/// options that require a separate parameter.
+/// options that require a separate parameter. Preserves significant leading/trailing whitespace
+/// in already-tokenized arguments (for example `tests\ ` or native TOML array entries).
 #[must_use]
 pub fn extract_ignores_from_args(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut ignores = Vec::new();
     let mut ignore_globs = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
-        let arg = args[i].trim();
+        let arg = args[i].as_str();
         if arg == "--" {
             break;
         }
         if (arg == "--ignore" || arg == "--ignore-glob")
             && let Some(raw) = args.get(i + 1)
         {
-            let next = raw.trim();
+            let next = raw.as_str();
             if next == "--" {
                 break;
             }
             if !next.starts_with('-') {
                 if arg == "--ignore" {
-                    push_normalized_ignore(&mut ignores, raw);
+                    push_normalized_ignore(&mut ignores, next);
                 } else {
-                    push_normalized_ignore(&mut ignore_globs, raw);
+                    push_normalized_ignore(&mut ignore_globs, next);
                 }
                 i += 2;
                 continue;
@@ -1621,7 +1888,7 @@ pub fn extract_ignores_from_args(args: &[String]) -> (Vec<String>, Vec<String>) 
         } else if addopts_option_takes_separate_value(arg)
             && let Some(next) = args.get(i + 1)
         {
-            if next.trim() == "--" {
+            if next == "--" {
                 break;
             }
             i += 2;
