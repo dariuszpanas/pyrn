@@ -351,3 +351,383 @@ async fn unfinished_session_completion_times_out_to_an_error() {
             .is_some_and(|message| message.contains("session shutdown timed out"))
     }));
 }
+
+#[tokio::test]
+async fn warm_finalized_daemon_refills_pool_after_response_without_extra_sessionfinish() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    let log = temp.path().join("completion_log.txt");
+    let pid_file = temp.path().join("worker_pid.txt");
+    fixture(
+        &repo,
+        &format!(
+            "from pathlib import Path\ndef pytest_sessionfinish(session, exitstatus):\n    with open({}, 'a', encoding='utf-8') as stream:\n        stream.write('finished\\n')\n",
+            serde_json::to_string(&log.to_string_lossy()).unwrap(),
+        ),
+        &format!(
+            "import os\nfrom pathlib import Path\ndef test_pass():\n    Path({}).write_text(str(os.getpid()), encoding='utf-8')\n    assert True\n",
+            serde_json::to_string(&pid_file.to_string_lossy()).unwrap(),
+        ),
+    );
+    let cfg = DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.to_owned(),
+        config_file: None,
+        markers: None,
+        workers: Some(2),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let handle = tokio::spawn(async move {
+        serve_daemon(cfg).await.unwrap();
+    });
+    let wait_workers = |expected: usize| {
+        let repo = repo.clone();
+        let python = python.clone();
+        let cache = cache.clone();
+        async move {
+            for _ in 0..120 {
+                if let Ok(DaemonResponse::Status { workers_total, .. }) =
+                    daemon_status(&repo, &python, SlotRole::Verify, Some(&cache)).await
+                    && workers_total == expected
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        }
+    };
+    assert!(wait_workers(2).await, "daemon did not reach 2 warm workers");
+
+    let mut opts = options(&repo, &cache, &python, true);
+    opts.run.workers = Some(2);
+
+    // Run 1: 1 test file on 2 workers -> only the active worker finalizes `pytest_sessionfinish`.
+    let out1 = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(out1.report.exit_code, 0, "{out1:?}");
+    assert_eq!(out1.report.session_finalization_required, Some(true));
+    assert_eq!(out1.cache_seeded, 0, "{out1:?}");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().lines().count(),
+        1,
+        "idle sibling worker must not emit a duplicate pytest_sessionfinish"
+    );
+    let pid1 = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+
+    // Background post-response refill restores both warm workers without a new client request.
+    assert!(
+        wait_workers(2).await,
+        "daemon did not refill warm workers in the background after finalization"
+    );
+
+    // Run 2 executes immediately on the pre-warmed replacement pool (`pool_ready_ms == 0`).
+    let out2 = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(out2.report.exit_code, 0, "{out2:?}");
+    assert_eq!(out2.report.session_finalization_required, Some(true));
+    assert_eq!(
+        out2.report.pool_ready_ms, 0,
+        "expected pre-warmed replacement pool on run 2: {out2:?}"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+    let pid2 = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+    assert_ne!(pid1, pid2, "run 1 worker must have exited on finalization");
+
+    // Wait for standby refill again, then stop daemon; unused standby workers must not finalize.
+    assert!(
+        wait_workers(2).await,
+        "daemon did not refill warm workers after run 2"
+    );
+    daemon_stop(&repo, &python, SlotRole::Verify, Some(&cache))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().lines().count(),
+        2,
+        "unused standby workers discarded on daemon stop must not fire pytest_sessionfinish"
+    );
+}
+
+#[tokio::test]
+async fn benign_inactive_site_plugins_skip_finalization_while_active_and_spoofed_finalize() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let site_dir = temp.path().join("fake_site");
+    let repo_dir = temp.path().join("fake_repo");
+    fs::create_dir_all(site_dir.join("pytest_codspeed")).unwrap();
+    fs::create_dir_all(site_dir.join("pytest_run_parallel")).unwrap();
+    fs::create_dir_all(site_dir.join("pytest_benchmark")).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    fs::write(
+        site_dir.join("pytest_pretty.py"),
+        "end_time = 0\ndef pytest_sessionfinish(session, exitstatus):\n    global end_time\n    end_time = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        site_dir.join("pytest_examples.py"),
+        "summary = None\ndef pytest_terminal_summary():\n    if summary:\n        print(summary)\n",
+    )
+    .unwrap();
+    fs::write(site_dir.join("pytest_codspeed/__init__.py"), "").unwrap();
+    fs::write(
+        site_dir.join("pytest_codspeed/plugin.py"),
+        "class _State:\n    is_codspeed_enabled = False\n_state = _State()\ndef get_plugin(config):\n    return _state\ndef pytest_sessionfinish(session, exitstatus):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(site_dir.join("pytest_run_parallel/__init__.py"), "").unwrap();
+    fs::write(
+        site_dir.join("pytest_run_parallel/plugin.py"),
+        "workers = 1\ndef get_configured_num_workers(config):\n    return workers\ndef pytest_terminal_summary(terminalreporter, exitstatus, config):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(site_dir.join("pytest_benchmark/__init__.py"), "").unwrap();
+    fs::write(
+        site_dir.join("pytest_benchmark/session.py"),
+        "class BenchmarkSession:\n    def __init__(self):\n        self.benchmarks = []\n        self.groups = None\n        self.performance_regressions = []\n        self.disabled = True\n        self.save = None\n        self.autosave = None\n        self.json = None\n",
+    )
+    .unwrap();
+    fs::write(
+        site_dir.join("pytest_benchmark/plugin.py"),
+        "def pytest_sessionfinish(session, exitstatus):\n    pass\ndef pytest_terminal_summary(terminalreporter):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        site_dir.join("unknown_plug.py"),
+        "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("pytest_pretty.py"),
+        "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 1\n",
+    )
+    .unwrap();
+
+    let worker_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("python/pyrn_worker.py");
+    let probe = r#"
+import functools, importlib, importlib.util, os, sys, types
+from types import SimpleNamespace
+
+worker_path, site_dir, repo_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("pyrn_worker_probe", worker_path)
+pw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pw)
+
+t_site = (os.path.realpath(site_dir),)
+root_s = os.path.realpath(repo_dir) + os.sep
+root_l = root_s.lower()
+import _pytest
+t_pytest = os.path.realpath(os.path.dirname(_pytest.__file__))
+
+def make_cfg(sf_fns=(), ts_fns=(), bs=None):
+    class _Hook:
+        def __init__(self, fns):
+            self._impls = [SimpleNamespace(function=f) for f in fns]
+        def get_hookimpls(self):
+            return self._impls
+    cfg = SimpleNamespace(
+        hook=SimpleNamespace(
+            pytest_sessionfinish=_Hook(sf_fns),
+            pytest_terminal_summary=_Hook(ts_fns),
+        )
+    )
+    if bs is not None:
+        cfg._benchmarksession = bs
+    return cfg
+
+sys.path.insert(0, site_dir)
+import pytest_pretty, pytest_examples
+import pytest_codspeed.plugin as cs
+import pytest_run_parallel.plugin as rp
+import pytest_benchmark.plugin as bm
+from pytest_benchmark.session import BenchmarkSession
+import unknown_plug
+
+bs = BenchmarkSession()
+all_benign = make_cfg(
+    sf_fns=(pytest_pretty.pytest_sessionfinish, cs.pytest_sessionfinish, bm.pytest_sessionfinish),
+    ts_fns=(pytest_examples.pytest_terminal_summary, rp.pytest_terminal_summary, bm.pytest_terminal_summary),
+    bs=bs,
+)
+assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is False
+
+# Active pytest-examples summary -> must finalize
+pytest_examples.summary = "updated 1 example"
+assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+pytest_examples.summary = None
+
+# Active pytest-codspeed -> must finalize
+cs._state.is_codspeed_enabled = True
+assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+cs._state.is_codspeed_enabled = False
+
+# Active pytest-run-parallel (>1 worker) -> must finalize
+rp.workers = 4
+assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+rp.workers = 1
+
+# pytest-benchmark enabled without save/benchmarks -> benign
+bs.disabled = False
+assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is False
+# pytest-benchmark enabled with save option -> must finalize
+bs.save = "baseline"
+assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+bs.save = None
+# pytest-benchmark with executed benchmark -> must finalize
+bs.benchmarks.append(object())
+assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+bs.benchmarks.clear()
+# pytest-benchmark subclass spoof -> must finalize
+class CustomBS(BenchmarkSession):
+    pass
+spoof_bs = make_cfg(sf_fns=(bm.pytest_sessionfinish,), bs=CustomBS())
+assert pw._requires_session_finalization(spoof_bs, t_pytest, t_site, root_s, root_l) is True
+
+# Wrapped hook -> must finalize
+@functools.wraps(pytest_pretty.pytest_sessionfinish)
+def wrapped(session, exitstatus):
+    return pytest_pretty.pytest_sessionfinish(session, exitstatus)
+wrapped.__module__ = "pytest_pretty"
+assert pw._requires_session_finalization(make_cfg(sf_fns=(wrapped,)), t_pytest, t_site, root_s, root_l) is True
+
+# Unknown site-packages plugin -> must finalize
+assert pw._requires_session_finalization(make_cfg(sf_fns=(unknown_plug.pytest_sessionfinish,)), t_pytest, t_site, root_s, root_l) is True
+
+# Repo-local spoof with matching module name -> must finalize (even if site_dir == repo_dir)
+spoof_spec = importlib.util.spec_from_file_location("pytest_pretty", os.path.join(repo_dir, "pytest_pretty.py"))
+spoof_mod = importlib.util.module_from_spec(spoof_spec)
+spoof_spec.loader.exec_module(spoof_mod)
+assert pw._requires_session_finalization(make_cfg(sf_fns=(spoof_mod.pytest_sessionfinish,)), t_pytest, t_site, root_s, root_l) is True
+assert pw._requires_session_finalization(make_cfg(sf_fns=(spoof_mod.pytest_sessionfinish,)), t_pytest, (os.path.realpath(repo_dir),), root_s, root_l) is True
+print("PROBE_OK")
+"#;
+    let out = Command::new(&python)
+        .args(["-c", probe])
+        .arg(&worker_script)
+        .arg(&site_dir)
+        .arg(&repo_dir)
+        .output()
+        .expect("run benign plugin probe");
+    assert!(
+        out.status.success(),
+        "probe failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("PROBE_OK"));
+
+    // End-to-end warm daemon + CAS seeding with `pytest_pretty` installed in `PYTHONUSERBASE`
+    // (`site.getusersitepackages()`): stays warm on run 2 AND seeds CAS on run 1.
+    let user_base = temp.path().join("userbase");
+    let user_site_out = Command::new(&python)
+        .env("PYTHONUSERBASE", &user_base)
+        .args(["-c", "import site; print(site.getusersitepackages())"])
+        .output()
+        .expect("query user site-packages");
+    assert!(user_site_out.status.success());
+    let user_site =
+        Path::new(std::str::from_utf8(&user_site_out.stdout).unwrap().trim()).to_path_buf();
+    fs::create_dir_all(&user_site).unwrap();
+    fs::write(
+        user_site.join("pytest_pretty.py"),
+        "end_time = 0\ndef pytest_sessionfinish(session, exitstatus):\n    global end_time\n    end_time = 1\n",
+    )
+    .unwrap();
+
+    let live_repo = temp.path().join("live_repo");
+    let live_cache = temp.path().join("live_cache");
+    fs::create_dir_all(live_repo.join("tests")).unwrap();
+    fs::write(
+        live_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\n",
+    )
+    .unwrap();
+    fs::write(
+        live_repo.join("tests/test_pure.py"),
+        "def test_pure():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+
+    let mut env_overrides = std::collections::BTreeMap::new();
+    env_overrides.insert(
+        "PYTHONUSERBASE".to_owned(),
+        user_base.to_string_lossy().into_owned(),
+    );
+    env_overrides.insert(
+        "PYTHONPATH".to_owned(),
+        user_site.to_string_lossy().into_owned(),
+    );
+    env_overrides.insert("PYTEST_PLUGINS".to_owned(), "pytest_pretty".to_owned());
+
+    let dcfg = DaemonServeConfig {
+        project_root: live_repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(live_cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let handle = tokio::spawn(async move {
+        serve_daemon(dcfg).await.unwrap();
+    });
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) =
+            daemon_status(&live_repo, &python, SlotRole::Verify, Some(&live_cache)).await
+            && workers_total > 0
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "live daemon did not become ready");
+
+    let mut run_opts = options(&live_repo, &live_cache, &python, true);
+    run_opts.run.env_overrides = env_overrides;
+
+    let run1 = execute_unified_run(&run_opts).await.unwrap();
+    assert_eq!(run1.report.exit_code, 0, "{run1:?}");
+    assert_eq!(
+        run1.report.session_finalization_required,
+        Some(false),
+        "benign pytest_pretty must not force session finalization: {run1:?}"
+    );
+    assert_eq!(
+        run1.cache_seeded, 1,
+        "benign pytest_pretty must not block CAS seeding: {run1:?}"
+    );
+
+    let mut nocache_opts = run_opts.clone();
+    nocache_opts.cache = false;
+    let run2 = execute_unified_run(&nocache_opts).await.unwrap();
+    assert_eq!(run2.report.exit_code, 0, "{run2:?}");
+    assert_eq!(run2.report.session_finalization_required, Some(false));
+    assert_eq!(
+        run2.report.pool_ready_ms, 0,
+        "expected warm pool reuse on run 2 with pytest_pretty: {run2:?}"
+    );
+
+    daemon_stop(&live_repo, &python, SlotRole::Verify, Some(&live_cache))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
