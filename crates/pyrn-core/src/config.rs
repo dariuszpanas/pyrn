@@ -116,6 +116,19 @@ pub struct PyrnConfig {
     pub symbol_level_tia: bool,
 }
 
+/// Standard `pytest` default `norecursedirs` patterns.
+pub const DEFAULT_NORECURSEDIRS: &[&str] = &[
+    "*.egg",
+    ".*",
+    "_darcs",
+    "build",
+    "CVS",
+    "dist",
+    "node_modules",
+    "venv",
+    "{arch}",
+];
+
 impl Default for PyrnConfig {
     fn default() -> Self {
         Self {
@@ -123,7 +136,10 @@ impl Default for PyrnConfig {
             python_files: vec!["test_*.py".to_string(), "*_test.py".to_string()],
             python_classes: vec!["Test*".to_string()],
             python_functions: vec!["test_*".to_string()],
-            norecursedirs: Vec::new(),
+            norecursedirs: DEFAULT_NORECURSEDIRS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             pytest_config_source: None,
             django_settings_module: None,
             source_roots: Vec::new(),
@@ -491,10 +507,7 @@ impl PyrnConfig {
             }
         }
         if let Some(raw) = entries.get("norecursedirs") {
-            let v = split_ini_list(raw);
-            if !v.is_empty() {
-                self.norecursedirs = v;
-            }
+            self.norecursedirs = split_ini_list(raw);
         }
         if let Some(raw) = entries.get("pythonpath") {
             for p in split_ini_list(raw) {
@@ -536,7 +549,7 @@ impl PyrnConfig {
         if let Some(v) = extract_str_list(tbl.get("python_functions")) {
             self.python_functions = v;
         }
-        if let Some(v) = extract_str_list(tbl.get("norecursedirs")) {
+        if let Some(v) = extract_str_list_allow_empty(tbl.get("norecursedirs")) {
             self.norecursedirs = v;
         }
         if let Some(v) = extract_str_list(tbl.get("pythonpath")) {
@@ -625,8 +638,16 @@ impl PyrnConfig {
     }
 
     fn apply_pyproject_non_pytest_tracking(&mut self, text: &str) -> bool {
-        let Ok(val) = toml::from_str::<toml::Value>(text) else {
-            return false;
+        let val = match toml::from_str::<toml::Value>(text) {
+            Ok(v) => v,
+            Err(err) => {
+                if text.contains("tool.pyrn") {
+                    let msg = format!("pyproject.toml: {err}");
+                    eprintln!("pyrn warning: failed to parse {msg}");
+                    self.config_errors.push(msg);
+                }
+                return false;
+            }
         };
         // Hatch `[tool.hatch.build.targets.wheel].packages`
         if let Some(pkgs) = val
@@ -1267,14 +1288,21 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             .take_while(|&b| b == b' ' || b == b'\t')
             .count();
         let line_ws = &line[..ws_len];
-        if ws_len == 0 && trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let name = trimmed[1..trimmed.len() - 1].trim();
-            in_target = name == target_section;
-            if in_target {
-                found_section = true;
+        if ws_len == 0 && trimmed.starts_with('[') {
+            let header_line = trimmed
+                .split(['#', ';'])
+                .next()
+                .unwrap_or(trimmed)
+                .trim_end();
+            if header_line.ends_with(']') {
+                let name = header_line[1..header_line.len() - 1].trim();
+                in_target = name == target_section;
+                if in_target {
+                    found_section = true;
+                }
+                active_key = None;
+                continue;
             }
-            active_key = None;
-            continue;
         }
 
         if !in_target {
@@ -1286,10 +1314,13 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             && line_ws.starts_with(opt_ws)
             && let Some(val) = entries.get_mut(key)
         {
-            if !val.is_empty() {
-                val.push('\n');
+            let cont = strip_unquoted_ini_comment(trimmed).trim();
+            if !cont.is_empty() {
+                if !val.is_empty() {
+                    val.push('\n');
+                }
+                val.push_str(cont);
             }
-            val.push_str(trimmed);
             continue;
         }
 
@@ -1298,7 +1329,8 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             .filter(|&i| !trimmed[..i].trim().is_empty());
         if let Some(idx) = split_idx {
             let key = trimmed[..idx].trim().to_ascii_lowercase();
-            let val = trimmed[idx + 1..].trim().to_owned();
+            let raw_val = trimmed[idx + 1..].trim();
+            let val = strip_unquoted_ini_comment(raw_val).trim().to_owned();
             entries.insert(key.clone(), val);
             active_key = Some((key, line_ws));
         } else {
@@ -1338,11 +1370,19 @@ fn split_ini_list(raw: &str) -> Vec<String> {
 
 fn strip_unquoted_ini_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut prev_ws = true;
     for (idx, ch) in line.char_indices() {
         match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {}
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            }
             None if ch == '"' || ch == '\'' => {
                 quote = Some(ch);
                 prev_ws = false;
@@ -1555,6 +1595,23 @@ fn normalize_ignore_path(raw: &str) -> String {
         s.pop();
     }
     if s == "." { String::new() } else { s }
+}
+
+fn extract_str_list_allow_empty(val: Option<&toml::Value>) -> Option<Vec<String>> {
+    match val? {
+        toml::Value::Array(arr) => {
+            let mut items = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str()?.trim();
+                if !s.is_empty() {
+                    items.push(s.to_owned());
+                }
+            }
+            Some(items)
+        }
+        toml::Value::String(s) => Some(split_ini_list(s)),
+        _ => None,
+    }
 }
 
 fn extract_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {

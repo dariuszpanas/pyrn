@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod canonical_ast_tests;
+mod config_fail_closed_ini_tests;
 mod core_tests;
 mod decorator_provenance_tests;
 mod default_discovery_tests;

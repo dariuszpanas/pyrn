@@ -20,7 +20,7 @@ use crate::graph::{
 };
 use crate::parser::{ChangedSymbols, diff_python_symbols, parse_python_file};
 use crate::receipt::ConfidenceTier;
-use crate::tree::{DOMAIN_RAW_BLOB, blake3_domain_hex, normalize_rel_path};
+use crate::tree::{DOMAIN_RAW_BLOB, InMemoryTree, blake3_domain_hex, normalize_rel_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitReplayRow {
@@ -200,6 +200,73 @@ fn any_path_was_gitlink_at_base(
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .any(|line| line.starts_with("160000 commit "))
+}
+
+/// Root configuration files consulted by [`PyrnConfig`] and test discovery.
+pub const AUTHORITATIVE_CONFIG_PATHS: &[&str] = &[
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+    "pyrn.toml",
+    ".pyrn.toml",
+];
+
+/// Snapshot of root configuration blobs read from a resolved Git base revision.
+#[derive(Debug, Clone)]
+pub enum GitBaseConfigSnapshot {
+    /// Non-empty base commit; holds whichever of [`AUTHORITATIVE_CONFIG_PATHS`] existed at base.
+    Commit(InMemoryTree),
+    /// Resolved base commit (or monorepo subdirectory) had an empty tree at base.
+    EmptyTree,
+}
+
+/// Read authoritative root configuration blobs at `base_ref` (via `git merge-base <base_ref> HEAD`
+/// when `base_ref != "HEAD"`) in a single read-only `git cat-file --batch` call.
+pub fn load_git_base_config_snapshot(
+    repo_root: &Path,
+    base_ref: &str,
+) -> Result<GitBaseConfigSnapshot> {
+    let resolved_base = resolve_git_base_ref(repo_root, base_ref)?;
+    let git_prefix = git_repo_prefix(repo_root);
+    let tree_spec = if git_prefix.is_empty() {
+        format!("{resolved_base}^{{tree}}")
+    } else {
+        let trimmed = git_prefix.trim_end_matches('/');
+        format!("{resolved_base}:{trimmed}")
+    };
+    let tree_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", &tree_spec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .with_context(|| format!("failed to inspect base tree {tree_spec}"))?;
+    if !tree_out.status.success() {
+        return Ok(GitBaseConfigSnapshot::EmptyTree);
+    }
+    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+    if tree_sha == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        || tree_sha == "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+    {
+        return Ok(GitBaseConfigSnapshot::EmptyTree);
+    }
+    let batch_specs: Vec<String> = AUTHORITATIVE_CONFIG_PATHS
+        .iter()
+        .map(|p| format!("{resolved_base}:{git_prefix}{p}"))
+        .collect();
+    let blobs = git_cat_file_batch_strict(repo_root, &batch_specs)?;
+    let mut tree = InMemoryTree::default();
+    for (path, blob_opt) in AUTHORITATIVE_CONFIG_PATHS.iter().zip(blobs) {
+        if let Some(bytes) = blob_opt {
+            tree.insert(*path, bytes);
+        }
+    }
+    Ok(GitBaseConfigSnapshot::Commit(tree))
 }
 
 /// Inspect whether any of `paths` indicated Django at `base_ref` (via `merge-base` when

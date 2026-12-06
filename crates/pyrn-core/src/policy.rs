@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{PyrnConfig, is_non_test_config_edit};
 use crate::dynamic::DynamicTraceIndex;
-use crate::graph::{ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
+use crate::graph::{CacheSafety, ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
 pub use crate::graph::{is_django_synthetic_deleted_path, is_django_synthetic_path_for_tree};
 use crate::key::TestCacheKeyRecord;
 use crate::parser::{ParsedPyFile, diff_python_symbols, parse_python_file};
@@ -48,6 +48,9 @@ pub struct PlanOptions {
     /// Whether `plan_python_tests` should compute full-suite `pyrn.test-key.v2` cache keys
     /// (`true` by default; `cmd_plan` sets `false` when per-test cache key digests are unused).
     pub include_cache_keys: bool,
+    /// Pre-loaded authoritative `PyrnConfig` (e.g. from a resolved Git `--base` commit).
+    /// When `Some`, overrides `base_tree` / `candidate_tree` config loading.
+    pub authoritative_config: Option<PyrnConfig>,
 }
 
 impl Default for PlanOptions {
@@ -66,6 +69,7 @@ impl Default for PlanOptions {
             extra_tia_exclude: Vec::new(),
             extra_exempt_dynamic_imports: Vec::new(),
             include_cache_keys: true,
+            authoritative_config: None,
         }
     }
 }
@@ -163,11 +167,22 @@ pub fn plan_python_tests(
     dynamic: Option<&DynamicTraceIndex>,
     opts: &PlanOptions,
 ) -> TestPlan {
-    // Authoritative config from `base_tree` (fallback `candidate_tree` if base is absent/empty)
-    let mut auth_project = match base_tree {
-        Some(bt) if !bt.paths().is_empty() => PyrnConfig::from_tree(bt),
-        _ => PyrnConfig::from_tree(candidate_tree),
+    // Authoritative config from explicit `opts.authoritative_config` or `base_tree`
+    // (fallback `candidate_tree` only if base is absent/empty).
+    let mut auth_project = match &opts.authoritative_config {
+        Some(cfg) => cfg.clone(),
+        None => match base_tree {
+            Some(bt) if !bt.paths().is_empty() => PyrnConfig::from_tree(bt),
+            _ => PyrnConfig::from_tree(candidate_tree),
+        },
     };
+    let mut all_config_errors: Vec<String> = auth_project.config_errors.clone();
+    for err in PyrnConfig::from_tree(candidate_tree).config_errors {
+        if !all_config_errors.contains(&err) {
+            all_config_errors.push(err);
+        }
+    }
+    let has_config_errors = !all_config_errors.is_empty();
     auth_project.extend_ignores(&opts.extra_ignore, &opts.extra_ignore_globs);
     auth_project.extend_tia_exclusions(&opts.extra_tia_exclude, &opts.extra_exempt_dynamic_imports);
 
@@ -191,7 +206,23 @@ pub fn plan_python_tests(
     }
     let (eff_cfg, _force_raw) = base_graph_cfg.effective_for_tier(opts.tier);
 
-    let graph = DependencyGraph::build(candidate_tree, dynamic, eff_cfg);
+    let mut graph = DependencyGraph::build(candidate_tree, dynamic, eff_cfg);
+    if has_config_errors {
+        for safety in &mut graph.test_safety {
+            match safety {
+                CacheSafety::DeterministicCacheable | CacheSafety::EnvDependentCacheable { .. } => {
+                    *safety = CacheSafety::TaintedAlwaysRun {
+                        reasons: vec!["config_error".to_string()],
+                    };
+                }
+                CacheSafety::TaintedAlwaysRun { reasons } => {
+                    if !reasons.iter().any(|r| r == "config_error") {
+                        reasons.push("config_error".to_string());
+                    }
+                }
+            }
+        }
+    }
 
     let changed_specs = match &opts.explicit_changed {
         Some(explicit) => explicit.clone(),
@@ -206,12 +237,28 @@ pub fn plan_python_tests(
         },
     };
 
-    // If neither explicit changes nor a base tree was given, select full suite conservatively
-    let impact = if opts.explicit_changed.is_none() && base_tree.is_none() {
-        graph.compute_impact_with_symbols(&[], ConfidenceTier::FullVerified)
-    } else {
-        graph.compute_impact_with_symbols(&changed_specs, opts.tier)
-    };
+    // Fail closed (`FullVerified` + `config_errors`) whenever `config_errors` is non-empty,
+    // or if neither explicit changes nor a base tree was given.
+    let mut impact =
+        if has_config_errors || (opts.explicit_changed.is_none() && base_tree.is_none()) {
+            graph.compute_impact_with_symbols(&[], ConfidenceTier::FullVerified)
+        } else {
+            graph.compute_impact_with_symbols(&changed_specs, opts.tier)
+        };
+    if has_config_errors {
+        for err in &all_config_errors {
+            let reason = format!("config_error: {err}");
+            if !impact.full_fallback_reasons.contains(&reason) {
+                impact.full_fallback_reasons.push(reason);
+            }
+        }
+        impact.tainted_test_nodes = impact.total_test_nodes;
+        for item in &mut impact.impacted {
+            if item.test_count > 0 {
+                item.has_tainted_tests = true;
+            }
+        }
+    }
 
     let selected_files: Vec<String> = impact
         .impacted
@@ -257,7 +304,11 @@ pub fn plan_python_tests(
 
     let receipt = CompactReceipt {
         schema: CompactReceipt::SCHEMA_V1.to_string(),
-        verdict: ExecVerdict::Pass,
+        verdict: if has_config_errors {
+            ExecVerdict::ConfigError
+        } else {
+            ExecVerdict::Pass
+        },
         tier: impact.effective_tier,
         role: opts.role,
         env_fingerprint: graph.env_fingerprint[..16.min(graph.env_fingerprint.len())].to_string(),

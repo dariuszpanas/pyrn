@@ -618,7 +618,7 @@ impl DependencyGraph {
             if config.project.testpaths == default_proj.testpaths {
                 config.project.testpaths = detected_proj.testpaths;
             }
-            if config.project.norecursedirs.is_empty() {
+            if config.project.norecursedirs == default_proj.norecursedirs {
                 config.project.norecursedirs = detected_proj.norecursedirs;
             }
             if config.project.pytest_config_source.is_none() {

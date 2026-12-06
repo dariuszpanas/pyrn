@@ -83,7 +83,8 @@ use pyrn_core::cache::{CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
 use pyrn_core::git_replay::{
-    git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+    GitBaseConfigSnapshot, git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+    load_git_base_config_snapshot,
 };
 use pyrn_core::graph::{
     ChangedFileSpec, DependencyGraph, EdgeKind, GraphConfig, ImpactResult,
@@ -410,6 +411,7 @@ pub async fn execute_unified_run_with_env(
         ),
         None => None,
     };
+    let cand_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
     let resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
@@ -434,7 +436,7 @@ pub async fn execute_unified_run_with_env(
             }
             (rep, false)
         } else {
-            supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, None).await?
+            supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, None, None).await?
         };
 
         normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, false);
@@ -527,7 +529,22 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
-    let mut pyrn_cfg = PyrnConfig::load_from_dir(&project_root);
+    let mut base_config_tree_opt: Option<InMemoryTree> = None;
+    let mut pyrn_cfg = if opts.tia
+        && let Some(base) = opts.base_ref.as_deref()
+    {
+        match load_git_base_config_snapshot(&project_root, base) {
+            Ok(GitBaseConfigSnapshot::Commit(bt)) => {
+                let auth_cfg = PyrnConfig::try_from_tree(&bt)?;
+                base_config_tree_opt = Some(bt);
+                auth_cfg
+            }
+            Ok(GitBaseConfigSnapshot::EmptyTree) | Err(_) => cand_pyrn_cfg.clone(),
+        }
+    } else {
+        cand_pyrn_cfg.clone()
+    };
+    let has_auth_base_cfg = base_config_tree_opt.is_some();
     let norm_ignores = normalize_ignore_entries(&project_root, &run_cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &run_cfg.ignore_globs);
     let norm_tia_exclude = normalize_ignore_entries(&project_root, &opts.tia_exclude);
@@ -564,12 +581,27 @@ pub async fn execute_unified_run_with_env(
     };
     let effective_interp_env = env_map.clone();
 
+    let env_addopts = env_fp::env_get(&env_map, "PYTEST_ADDOPTS");
+    let ephemeral_base_dir = if let Some(ref bt) = base_config_tree_opt
+        && !has_explicit_pytest_config_arg(
+            run_cfg.config_file.as_deref(),
+            &run_cfg.extra_pytest_args,
+            env_addopts,
+        ) {
+        Some(EphemeralConfigDir::from_tree(&layout.runtime_dir, bt)?)
+    } else {
+        None
+    };
+    let discovery_cfg_root = ephemeral_base_dir
+        .as_ref()
+        .map_or(project_root.as_path(), EphemeralConfigDir::path);
+
     let effective_discovery = discovery::resolve_effective_discovery_for_root(
-        &project_root,
+        discovery_cfg_root,
         &pyrn_cfg,
         run_cfg.config_file.as_deref(),
         &run_cfg.extra_pytest_args,
-        env_fp::env_get(&env_map, "PYTEST_ADDOPTS"),
+        env_addopts,
     );
     pyrn_cfg = effective_discovery.config.clone();
 
@@ -1262,13 +1294,21 @@ pub async fn execute_unified_run_with_env(
             }
             r
         } else if can_stream_cold_live {
-            let (r, streamed) =
-                supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, exclude_arg)
-                    .await?;
+            let (r, streamed) = supervisor::execute_cold_run_with_exclusions_defer_finish(
+                &exec_cfg,
+                exclude_arg,
+                has_auth_base_cfg.then_some(&pyrn_cfg),
+            )
+            .await?;
             streamed_live_ndjson = streamed;
             r
         } else {
-            execute_cold_run_with_exclusions(&exec_cfg, exclude_arg).await?
+            supervisor::execute_cold_run_with_exclusions_and_auth_config(
+                &exec_cfg,
+                exclude_arg,
+                has_auth_base_cfg.then_some(&pyrn_cfg),
+            )
+            .await?
         };
 
         // Fail-closed dynamic-plugin or daemon-runtime-fingerprint mismatch fallback: if any
@@ -1304,7 +1344,12 @@ pub async fn execute_unified_run_with_env(
                 verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
                 r
             } else {
-                execute_cold_run_with_exclusions(&fallback_cfg, None).await?
+                supervisor::execute_cold_run_with_exclusions_and_auth_config(
+                    &fallback_cfg,
+                    None,
+                    has_auth_base_cfg.then_some(&pyrn_cfg),
+                )
+                .await?
             };
             let had_dyn_plugin = rep.dynamic_plugin_registered || pass2.dynamic_plugin_registered;
             rep = merge_fallback_run_reports(rep, pass2, run_cfg.reruns);
@@ -1882,6 +1927,64 @@ pub async fn execute_unified_run_with_env(
         resource_budget,
         cas_reads_bypassed,
     })
+}
+
+struct EphemeralConfigDir(PathBuf);
+
+impl EphemeralConfigDir {
+    fn from_tree(parent: &Path, tree: &InMemoryTree) -> Result<Self> {
+        let mut entropy = [0u8; 8];
+        let _ = getrandom::fill(&mut entropy);
+        let mut hex = String::with_capacity(16);
+        for b in entropy {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let dir = parent.join(format!("base-cfg-{hex}"));
+        fs::create_dir_all(&dir)?;
+        for rel in tree.paths() {
+            if let Some(bytes) = tree.get(rel) {
+                if let Some(sub) = Path::new(rel)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(dir.join(sub))?;
+                }
+                fs::write(dir.join(rel), bytes)?;
+            }
+        }
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for EphemeralConfigDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn has_explicit_pytest_config_arg(
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+) -> bool {
+    if config_file.is_some() {
+        return true;
+    }
+    let token_is_cfg = |tok: &str| {
+        tok == "-c"
+            || tok == "--config-file"
+            || tok.starts_with("--config-file=")
+            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+    };
+    if extra_pytest_args.iter().any(|t| token_is_cfg(t)) {
+        return true;
+    }
+    env_addopts.is_some_and(|s| s.split_whitespace().any(token_is_cfg))
 }
 
 fn lower_tiers_to_dual_seed(effective_tier: ConfidenceTier) -> &'static [ConfidenceTier] {

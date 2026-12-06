@@ -1187,7 +1187,16 @@ pub async fn execute_cold_run_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
-    execute_cold_run_inner(cfg, exclude_nodeids_by_file, true, None).await
+    execute_cold_run_inner(cfg, exclude_nodeids_by_file, None, true, None).await
+}
+
+/// Execute a cold one-shot test run using an explicit authoritative `PyrnConfig` (e.g. from `--base`).
+pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
+) -> Result<RunReport> {
+    execute_cold_run_inner(cfg, exclude_nodeids_by_file, auth_pyrn_cfg, true, None).await
 }
 
 /// Execute a cold one-shot test run while preserving incremental live NDJSON emission
@@ -1196,11 +1205,13 @@ pub async fn execute_cold_run_with_exclusions(
 pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
 ) -> Result<(RunReport, bool)> {
     let mut streamed_live = false;
     let report = execute_cold_run_inner(
         cfg,
         exclude_nodeids_by_file,
+        auth_pyrn_cfg,
         false,
         Some(&mut streamed_live),
     )
@@ -1211,6 +1222,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
 async fn execute_cold_run_inner(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
@@ -1222,7 +1234,10 @@ async fn execute_cold_run_inner(
     let effective_cov_sysmon = cfg.coverage_enabled();
 
     let t_disc = Instant::now();
-    let mut pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
+    let mut pyrn_cfg = match auth_pyrn_cfg {
+        Some(auth) => auth.clone(),
+        None => PyrnConfig::try_load_from_dir(&cfg.project_root)?,
+    };
     let norm_ignores = normalize_ignore_entries(&cfg.project_root, &cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &cfg.ignore_globs);
     let merged_env = build_merged_normalized_env(&cfg.env_overrides);
