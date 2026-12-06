@@ -1883,3 +1883,134 @@ async fn retargeted_directory_symlink_with_identical_old_timestamps_invalidates_
         r2.results
     );
 }
+
+#[tokio::test]
+async fn selective_pycache_bootstrap_supports_py315_and_legacy_cache_from_source() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("py315_cfs_repo");
+    let cache_shim = tmp.path().join("cache_shim");
+    let cache_native = tmp.path().join("cache_native");
+    let shim_site = tmp.path().join("py315_site");
+    fs::create_dir_all(&shim_site).expect("create shim site dir");
+
+    // Simulate Python 3.15's removal of the deprecated positional `debug_override` parameter from
+    // `importlib._bootstrap_external.cache_from_source` during `site.py` startup, before pyrn's
+    // selective pycache bootstrap wraps it.
+    fs::write(
+        shim_site.join("sitecustomize.py"),
+        concat!(
+            "import importlib._bootstrap_external as _ibe\n",
+            "_real_cfs = _ibe.cache_from_source\n",
+            "def _py315_cfs(path, *, optimization=None):\n",
+            "    return _real_cfs(path, optimization=optimization)\n",
+            "_ibe.cache_from_source = _py315_cfs\n",
+        ),
+    )
+    .expect("write sitecustomize.py");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_file(&repo, "helper_mod.py", "ANSWER = 42\n");
+    write_file(
+        &repo,
+        "tests/test_cache_from_source.py",
+        concat!(
+            "import importlib._bootstrap_external as ibe\n",
+            "import inspect\n",
+            "import os\n",
+            "import pathlib\n",
+            "import sys\n",
+            "import warnings\n",
+            "import pytest\n",
+            "import helper_mod\n",
+            "\n",
+            "def test_selective_cache_from_source_signature_compat():\n",
+            "    assert helper_mod.ANSWER == 42\n",
+            "    assert ibe.cache_from_source.__name__ == '_cfs'\n",
+            "    prefix = os.path.normcase(os.path.abspath(os.environ['PYTHONPYCACHEPREFIX']))\n",
+            "    helper_path = str(pathlib.Path(helper_mod.__file__).resolve())\n",
+            "    out = ibe.cache_from_source(helper_path)\n",
+            "    assert os.path.normcase(os.path.abspath(out)).startswith(prefix)\n",
+            "    out_opt = ibe.cache_from_source(helper_path, optimization=1)\n",
+            "    assert os.path.normcase(os.path.abspath(out_opt)).startswith(prefix)\n",
+            "    assert '.opt-1.' in os.path.basename(out_opt)\n",
+            "    assert ibe.cache_from_source(os.__file__).endswith('.pyc')\n",
+            "    assert '.opt-1.' in os.path.basename(ibe.cache_from_source(os.__file__, optimization=1))\n",
+            "    params = list(inspect.signature(ibe.cache_from_source).parameters.values())\n",
+            "    expect_py315 = os.environ.get('EXPECT_PY315_SIG') == '1' or sys.version_info >= (3, 15)\n",
+            "    if expect_py315:\n",
+            "        assert [p.name for p in params] == ['path', 'optimization']\n",
+            "        assert params[1].kind is inspect.Parameter.KEYWORD_ONLY\n",
+            "        with pytest.raises(TypeError):\n",
+            "            ibe.cache_from_source(helper_path, True)\n",
+            "        with pytest.raises(TypeError):\n",
+            "            ibe.cache_from_source(helper_path, None)\n",
+            "        with pytest.raises(TypeError):\n",
+            "            ibe.cache_from_source(helper_path, debug_override=None)\n",
+            "    else:\n",
+            "        assert [p.name for p in params] == ['path', 'debug_override', 'optimization']\n",
+            "        with warnings.catch_warnings():\n",
+            "            warnings.simplefilter('ignore', DeprecationWarning)\n",
+            "            assert ibe.cache_from_source(helper_path, True) == out\n",
+            "            assert ibe.cache_from_source(helper_path, False) == out_opt\n",
+            "            assert ibe.cache_from_source(helper_path, None) == out\n",
+            "            assert ibe.cache_from_source(helper_path, debug_override=True) == out\n",
+        ),
+    );
+
+    let mut shim_env = BTreeMap::new();
+    shim_env.insert(
+        "PYTHONPATH".to_owned(),
+        shim_site.to_string_lossy().into_owned(),
+    );
+    shim_env.insert("EXPECT_PY315_SIG".to_owned(), "1".to_owned());
+    let shim_run = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_shim),
+        test_timeout_secs: 20,
+        env_overrides: shim_env,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with Python 3.15 cache_from_source shim");
+    assert_eq!(
+        shim_run.exit_code, 0,
+        "worker failed under Python 3.15 cache_from_source signature: results={:?}, collection_errors={:?}",
+        shim_run.results, shim_run.collection_errors
+    );
+    assert_eq!(shim_run.results.len(), 1);
+    assert_eq!(shim_run.results[0].outcome, TestOutcome::Passed);
+
+    let native_run = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_native),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with native cache_from_source signature");
+    assert_eq!(
+        native_run.exit_code, 0,
+        "worker failed under native cache_from_source signature: results={:?}, collection_errors={:?}",
+        native_run.results, native_run.collection_errors
+    );
+    assert_eq!(native_run.results.len(), 1);
+    assert_eq!(native_run.results[0].outcome, TestOutcome::Passed);
+
+    let pycache_dirs = count_dir_entries_matching(&repo, &|p| {
+        p.is_dir() && p.file_name().is_some_and(|n| n == "__pycache__")
+    });
+    assert_eq!(pycache_dirs, 0, "repo must stay free of __pycache__ dirs");
+}

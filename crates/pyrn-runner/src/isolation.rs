@@ -369,11 +369,11 @@ def _pyrn_boot():
     _src_t = tuple(_src_excl)
     os.environ["PYTHONPYCACHEPREFIX"] = _prefix
     sys.pycache_prefix = _prefix
-    def _classic_path(path, debug_override, optimization):
+    def _classic_path(path, args, kwargs):
         prev = sys.pycache_prefix
         sys.pycache_prefix = None
         try:
-            return _orig(path, debug_override, optimization=optimization)
+            return _orig(path, *args, **kwargs)
         finally:
             sys.pycache_prefix = prev
     def _in_repo_pyc_fresh_readonly(src_path, pyc_path):
@@ -403,21 +403,22 @@ def _pyrn_boot():
         if src_size != (st_src.st_size & 0xFFFFFFFF):
             return False
         return (int(st_pyc.st_mtime) - int(st_src.st_mtime)) > 2
-    def _cfs(path, debug_override=None, *, optimization=None):
+    def _cfs(path, *args, **kwargs):
         ap = os.path.normcase(os.path.abspath(path))
         if _in_repo_bases_t and any(ap.startswith(_b) for _b in _in_repo_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
-            classic = _classic_path(path, debug_override, optimization)
+            classic = _classic_path(path, args, kwargs)
             if _in_repo_pyc_fresh_readonly(path, classic):
                 return classic
-            return _orig(path, debug_override, optimization=optimization)
+            return _orig(path, *args, **kwargs)
         for _rn, _rs in _roots_t:
             if ap == _rn or ap.startswith(_rs):
-                return _orig(path, debug_override, optimization=optimization)
+                return _orig(path, *args, **kwargs)
         if any(ap.startswith(_b) for _b in _ext_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
-            classic = _classic_path(path, debug_override, optimization)
+            classic = _classic_path(path, args, kwargs)
             if os.path.isfile(classic):
                 return classic
-        return _orig(path, debug_override, optimization=optimization)
+        return _orig(path, *args, **kwargs)
+    _cfs.__wrapped__ = _orig
     _ibe.cache_from_source = _cfs
     with open(_script, "rb") as _f:
         _src = _f.read()
@@ -2514,11 +2515,11 @@ def _install_selective_pycache(prefix, root_raw):
     _src_t = tuple(_src_excl)
     os.environ["PYTHONPYCACHEPREFIX"] = prefix
     sys.pycache_prefix = prefix
-    def _classic_path(path, debug_override, optimization):
+    def _classic_path(path, args, kwargs):
         prev = sys.pycache_prefix
         sys.pycache_prefix = None
         try:
-            return _orig(path, debug_override, optimization=optimization)
+            return _orig(path, *args, **kwargs)
         finally:
             sys.pycache_prefix = prev
     def _in_repo_pyc_fresh_readonly(src_path, pyc_path):
@@ -2548,21 +2549,22 @@ def _install_selective_pycache(prefix, root_raw):
         if src_size != (st_src.st_size & 0xFFFFFFFF):
             return False
         return (int(st_pyc.st_mtime) - int(st_src.st_mtime)) > 2
-    def _cfs(path, debug_override=None, *, optimization=None):
+    def _cfs(path, *args, **kwargs):
         ap = os.path.normcase(os.path.abspath(path))
         if _in_repo_bases_t and any(ap.startswith(_b) for _b in _in_repo_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
-            classic = _classic_path(path, debug_override, optimization)
+            classic = _classic_path(path, args, kwargs)
             if _in_repo_pyc_fresh_readonly(path, classic):
                 return classic
-            return _orig(path, debug_override, optimization=optimization)
+            return _orig(path, *args, **kwargs)
         for _rn, _rs in _roots_t:
             if ap == _rn or ap.startswith(_rs):
-                return _orig(path, debug_override, optimization=optimization)
+                return _orig(path, *args, **kwargs)
         if any(ap.startswith(_b) for _b in _ext_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
-            classic = _classic_path(path, debug_override, optimization)
+            classic = _classic_path(path, args, kwargs)
             if os.path.isfile(classic):
                 return classic
-        return _orig(path, debug_override, optimization=optimization)
+        return _orig(path, *args, **kwargs)
+    _cfs.__wrapped__ = _orig
     _ibe.cache_from_source = _cfs
 
 def _check_fail_under(total, fail_under, precision):
@@ -3761,6 +3763,225 @@ mod tests {
         assert!(
             ensure_private_user_dir(&sym_dir).is_err(),
             "symlinked pycache dir must be rejected"
+        );
+    }
+
+    #[test]
+    fn selective_pycache_helpers_preserve_py315_and_legacy_cache_from_source_signatures() {
+        let python = std::env::var("PYRN_TEST_PYTHON")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .into_iter()
+            .chain(["python".to_owned(), "python3".to_owned()])
+            .find(|cand| {
+                std::process::Command::new(cand)
+                    .args(["-c", "import sys; assert sys.version_info >= (3, 9)"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+        let Some(python) = python else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let boot_file = tmp.path().join("boot.py");
+        let cov_file = tmp.path().join("cov_batch.py");
+        let harness = tmp.path().join("harness.py");
+        fs::write(&boot_file, SELECTIVE_PYCACHE_BOOTSTRAP_PY).expect("write boot snippet");
+        fs::write(&cov_file, COVERAGE_BATCH_PY).expect("write coverage snippet");
+
+        let harness_src = r#"
+import importlib._bootstrap_external as ibe
+import inspect
+import os
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+boot_src = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+cov_src = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
+
+cov_head, cov_sep, _ = cov_src.partition("raise SystemExit(_main())")
+assert cov_sep, "COVERAGE_BATCH_PY must end with raise SystemExit(_main())"
+
+repo = root / "repo"
+venv = repo / ".venv"
+ext = root / "ext_prefix"
+outside = root / "outside"
+prefix = root / "pycache_prefix"
+target = root / "worker_stub.py"
+
+for d in (
+    repo,
+    venv / "lib" / "site-packages" / "__pycache__",
+    ext / "lib" / "__pycache__",
+    outside,
+    prefix,
+):
+    d.mkdir(parents=True, exist_ok=True)
+
+repo_mod = repo / "mod.py"
+fresh_mod = venv / "lib" / "site-packages" / "fresh.py"
+stale_mod = venv / "lib" / "site-packages" / "stale.py"
+cached_mod = ext / "lib" / "cached.py"
+uncached_mod = ext / "lib" / "uncached.py"
+outside_mod = outside / "other.py"
+
+for p in (repo_mod, fresh_mod, stale_mod, cached_mod, uncached_mod, outside_mod):
+    p.write_text("VALUE = 1\n", encoding="utf-8")
+
+target.write_text("RAN_STUB = True\n", encoding="utf-8")
+
+def _make_pyc_path(src_path, opt_label):
+    sp = pathlib.Path(src_path)
+    suffix = f".opt-{opt_label}" if opt_label else ""
+    name = f"{sp.stem}.testtag{suffix}.pyc"
+    if sys.pycache_prefix is None:
+        return str(sp.parent / "__pycache__" / name)
+    return str(pathlib.Path(sys.pycache_prefix) / sp.parent.name / name)
+
+fresh_st = os.stat(fresh_mod)
+fresh_pyc = fresh_mod.parent / "__pycache__" / "fresh.testtag.pyc"
+fresh_pyc.write_bytes(
+    ibe.MAGIC_NUMBER
+    + (0).to_bytes(4, "little")
+    + (int(fresh_st.st_mtime) & 0xFFFFFFFF).to_bytes(4, "little")
+    + (fresh_st.st_size & 0xFFFFFFFF).to_bytes(4, "little")
+)
+os.utime(fresh_pyc, (fresh_st.st_mtime + 10, fresh_st.st_mtime + 10))
+
+cached_pyc = cached_mod.parent / "__pycache__" / "cached.testtag.pyc"
+cached_pyc.write_bytes(b"pyc")
+
+def _assert_type_error(fn, *a, **kw):
+    try:
+        fn(*a, **kw)
+    except TypeError:
+        return
+    raise AssertionError(f"expected TypeError for args={a!r} kwargs={kw!r}")
+
+def _install_boot():
+    ns = {"__name__": "__main__"}
+    sys.argv = ["<boot>", str(prefix), str(repo), str(target)]
+    exec(boot_src, ns)
+    assert ns.get("RAN_STUB") is True
+
+def _install_cov():
+    ns = {"__name__": "cov_batch_test"}
+    exec(cov_head, ns)
+    ns["_install_selective_pycache"](str(prefix), str(repo))
+
+orig_cfs = ibe.cache_from_source
+orig_prefix = sys.prefix
+orig_base_prefix = sys.base_prefix
+orig_pycache = sys.pycache_prefix
+orig_argv = list(sys.argv)
+orig_sys_path = list(sys.path)
+orig_env = os.environ.get("PYTHONPYCACHEPREFIX")
+
+try:
+    for helper_name, installer in (("bootstrap", _install_boot), ("coverage_batch", _install_cov)):
+        for mode in ("py315", "legacy"):
+            calls = []
+            if mode == "py315":
+                def _stub_orig(path, *, optimization=None):
+                    calls.append((path, sys.pycache_prefix, optimization))
+                    opt = "" if optimization in (None, "", 0) else str(optimization)
+                    return _make_pyc_path(path, opt)
+            else:
+                def _stub_orig(path, debug_override=None, *, optimization=None):
+                    if debug_override is not None and optimization is not None:
+                        raise TypeError("Cannot set both debug_override and optimization")
+                    calls.append((path, sys.pycache_prefix, debug_override, optimization))
+                    if debug_override is not None:
+                        opt = "" if debug_override else "1"
+                    elif optimization in (None, "", 0):
+                        opt = ""
+                    else:
+                        opt = str(optimization)
+                    return _make_pyc_path(path, opt)
+
+            ibe.cache_from_source = _stub_orig
+            sys.prefix = str(venv)
+            sys.base_prefix = str(ext)
+            sys.pycache_prefix = None
+            sys.path[:] = list(orig_sys_path)
+            installer()
+            cfs = ibe.cache_from_source
+            assert cfs is not _stub_orig, f"{helper_name}/{mode}: redirector not installed"
+            assert inspect.signature(cfs) == inspect.signature(_stub_orig), (
+                f"{helper_name}/{mode}: signature mismatch: {inspect.signature(cfs)} != {inspect.signature(_stub_orig)}"
+            )
+
+            prefix_norm = os.path.normcase(os.path.abspath(str(prefix)))
+            is_prefixed = lambda p: os.path.normcase(os.path.abspath(p)).startswith(prefix_norm)
+
+            assert is_prefixed(cfs(str(repo_mod))), f"{helper_name}/{mode}: repo_mod not prefixed"
+            opt_out = cfs(str(repo_mod), optimization=1)
+            assert is_prefixed(opt_out) and ".opt-1.pyc" in opt_out
+            assert is_prefixed(cfs(path=str(repo_mod))), f"{helper_name}/{mode}: keyword path failed"
+            assert cfs(str(fresh_mod)) == str(fresh_pyc), f"{helper_name}/{mode}: fresh venv pyc not reused"
+            assert is_prefixed(cfs(str(stale_mod))), f"{helper_name}/{mode}: stale venv pyc not prefixed"
+            assert cfs(str(cached_mod)) == str(cached_pyc), f"{helper_name}/{mode}: ext cached pyc not reused"
+            assert is_prefixed(cfs(str(uncached_mod))), f"{helper_name}/{mode}: ext uncached pyc not prefixed"
+            assert is_prefixed(cfs(str(outside_mod))), f"{helper_name}/{mode}: outside mod not prefixed"
+
+            if mode == "py315":
+                _assert_type_error(cfs, str(repo_mod), True)
+                _assert_type_error(cfs, str(repo_mod), None)
+                _assert_type_error(cfs, str(repo_mod), debug_override=None)
+                _assert_type_error(cfs, str(fresh_mod), True)
+            else:
+                calls.clear()
+                assert is_prefixed(cfs(str(repo_mod), True))
+                assert calls[-1][2] is True and calls[-1][3] is None
+                false_out = cfs(str(repo_mod), False)
+                assert is_prefixed(false_out) and ".opt-1.pyc" in false_out
+                assert calls[-1][2] is False
+                assert is_prefixed(cfs(str(repo_mod), None))
+                assert calls[-1][2] is None
+                assert is_prefixed(cfs(str(repo_mod), debug_override=True))
+                assert calls[-1][2] is True
+                opt2_out = cfs(str(repo_mod), optimization=2)
+                assert is_prefixed(opt2_out) and ".opt-2.pyc" in opt2_out
+                assert cfs(str(fresh_mod), True) == str(fresh_pyc)
+                assert calls[-1][1] is None and calls[-1][2] is True
+                calls.clear()
+                assert is_prefixed(cfs(str(stale_mod), False))
+                assert len(calls) == 2 and all(c[2] is False for c in calls)
+                assert cfs(str(cached_mod), True) == str(cached_pyc)
+                _assert_type_error(cfs, str(repo_mod), True, optimization=1)
+finally:
+    ibe.cache_from_source = orig_cfs
+    sys.prefix = orig_prefix
+    sys.base_prefix = orig_base_prefix
+    sys.pycache_prefix = orig_pycache
+    sys.argv = orig_argv
+    sys.path[:] = orig_sys_path
+    if orig_env is None:
+        os.environ.pop("PYTHONPYCACHEPREFIX", None)
+    else:
+        os.environ["PYTHONPYCACHEPREFIX"] = orig_env
+"#;
+        fs::write(&harness, harness_src).expect("write harness");
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let out = std::process::Command::new(&python)
+            .arg(&harness)
+            .arg(&work_dir)
+            .arg(&boot_file)
+            .arg(&cov_file)
+            .output()
+            .expect("run selective pycache signature harness");
+        assert!(
+            out.status.success(),
+            "harness failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
