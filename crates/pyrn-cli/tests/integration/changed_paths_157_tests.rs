@@ -127,4 +127,61 @@ fn cli_plan_and_run_tia_normalize_changed_paths_and_catch_failing_test_edits() {
         assert_eq!(run_json["receipt"]["tests_failed"], 1);
         assert_eq!(run_json["receipt"]["tests_passed"], 0);
     }
+
+    // Verify `pyrn plan --changed` preserves OS symlink parent-segment semantics on both relative
+    // (`link/../test_x.py`) and absolute (`<repo>/link/../test_x.py`) paths when both `test_x.py`
+    // and `other/test_x.py` exist.
+    fs::create_dir_all(root.join("other/nested")).unwrap();
+    fs::write(
+        root.join("other/test_x.py"),
+        "def test_x():\n    assert False\n",
+    )
+    .unwrap();
+    fs::write(root.join("test_x.py"), "def test_x():\n    assert True\n").unwrap();
+    let link_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("other/nested"), root.join("link")).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(root.join("other/nested"), root.join("link")).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    };
+    if link_created {
+        let root_canon = fs::canonicalize(root).unwrap();
+        let os_target = fs::canonicalize(root.join("link").join("..").join("test_x.py")).unwrap();
+        let expected = os_target
+            .strip_prefix(&root_canon)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        for sym_raw in [
+            "link/../test_x.py".to_owned(),
+            format!("{}/link/../test_x.py", root.to_string_lossy()),
+        ] {
+            let out = Command::new(bin)
+                .args([
+                    "plan",
+                    "--repo",
+                    &root.to_string_lossy(),
+                    "--json",
+                    "--changed",
+                    &sym_raw,
+                ])
+                .output()
+                .expect("pyrn plan --changed via symlink parent segment");
+            assert!(
+                out.status.success(),
+                "{:?}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(payload["selected_files"], serde_json::json!([expected]));
+        }
+    }
 }

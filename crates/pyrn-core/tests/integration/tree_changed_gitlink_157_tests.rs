@@ -197,4 +197,73 @@ fn resolve_changed_file_spec_normalizes_paths_casing_and_disk_existence() {
     let deleted_spec =
         resolve_changed_file_spec_for_repo(&root, None, "tests/truly_deleted_test.py", &tree);
     assert_eq!(deleted_spec.symbols, ChangedSymbols::Deleted);
+
+    // `..` segments following a directory symlink (`link -> other/nested`, `link/../test_x.py`,
+    // `/repo/link/../test_x.py`, or CWD-relative `../link/../test_x.py`) must resolve to the same
+    // filesystem target the OS opens (`other/test_x.py` on POSIX) rather than lexically collapsing
+    // to an unrelated root-level `test_x.py`.
+    fs::create_dir_all(root.join("other/nested")).unwrap();
+    fs::write(root.join("other/test_x.py"), "def test_x(): assert False\n").unwrap();
+    fs::write(root.join("test_x.py"), "def test_x(): assert True\n").unwrap();
+    let link_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("other/nested"), root.join("link")).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(root.join("other/nested"), root.join("link")).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    };
+    if link_created {
+        let tree_with_links = InMemoryTree::load_from_fs(&root).expect("reload tree with link");
+        let root_canon = fs::canonicalize(&root).unwrap();
+        let os_target = fs::canonicalize(root.join("link").join("..").join("test_x.py"))
+            .expect("canonicalize link/../test_x.py");
+        let expected_rel = os_target
+            .strip_prefix(&root_canon)
+            .expect("os target inside root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        #[cfg(unix)]
+        assert_eq!(expected_rel, "other/test_x.py");
+
+        let abs_via_link = format!("{}/link/../test_x.py", root.to_string_lossy());
+        for (cwd_opt, raw_spec) in [
+            (None, "link/../test_x.py".to_owned()),
+            (None, abs_via_link),
+            (Some(src_cwd.as_path()), "../link/../test_x.py".to_owned()),
+        ] {
+            assert_eq!(
+                normalize_changed_path_for_repo(&root, cwd_opt, &raw_spec, &tree_with_links),
+                expected_rel,
+                "symlink parent-segment normalization mismatch for {raw_spec:?}"
+            );
+            let spec =
+                resolve_changed_file_spec_for_repo(&root, cwd_opt, &raw_spec, &tree_with_links);
+            assert_eq!(spec.path, expected_rel);
+            assert_eq!(spec.symbols, ChangedSymbols::All);
+        }
+
+        #[cfg(unix)]
+        {
+            // Even when the target in `other/` was deleted while an unrelated root `deleted_y.py`
+            // exists, `link/../deleted_y.py` and `/repo/link/../deleted_y.py` must resolve to
+            // `other/deleted_y.py` (`Deleted`), never `deleted_y.py` (`All`).
+            fs::write(root.join("deleted_y.py"), "def test_y(): assert True\n").unwrap();
+            let tree_del = InMemoryTree::load_from_fs(&root).expect("reload tree");
+            for raw_del in [
+                "link/../deleted_y.py".to_owned(),
+                format!("{}/link/../deleted_y.py", root.to_string_lossy()),
+            ] {
+                let del_spec = resolve_changed_file_spec_for_repo(&root, None, &raw_del, &tree_del);
+                assert_eq!(del_spec.path, "other/deleted_y.py");
+                assert_eq!(del_spec.symbols, ChangedSymbols::Deleted);
+            }
+        }
+    }
 }
