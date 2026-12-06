@@ -6,7 +6,8 @@ use std::fs;
 
 use pyrn_core::config::PyrnConfig;
 use pyrn_runner::discovery::{
-    DiscoveryOptions, discover_test_files, discover_test_files_with_options,
+    DiscoveryOptions, apply_pytest_cli_overrides_with_env_addopts, discover_test_files,
+    discover_test_files_with_options, discover_test_files_with_options_and_env_addopts,
 };
 
 fn rels(files: &[pyrn_runner::discovery::DiscoveredFile]) -> Vec<String> {
@@ -682,5 +683,181 @@ addopts = '--ignore=tests tests'
     assert_eq!(
         rels(&discover_test_files(pos_root, &[], None, &PyrnConfig::default()).unwrap()),
         vec!["-dash/test_d.py"]
+    );
+}
+
+#[test]
+fn runner_discovery_preserves_pytest_addopts_env_roots_and_ignores() {
+    // `PRRT_kwDOV9gUg87AZ__R`: `PYTEST_ADDOPTS` positional targets act as initial collection
+    // roots bypassing config `addopts` `--ignore` / `--ignore-glob` and survive `-o addopts=`.
+    let tmp = tempfile::tempdir().expect("tempdir env addopts");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("tests/sub")).unwrap();
+    fs::create_dir_all(root.join("tests docs")).unwrap();
+    fs::create_dir_all(root.join("other")).unwrap();
+    fs::write(root.join("test_top.py"), "def test_top(): assert True\n").unwrap();
+    fs::write(
+        root.join("tests/test_ok.py"),
+        "def test_ok(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/sub/test_sub.py"),
+        "def test_sub(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests docs/test_sp.py"),
+        "def test_sp(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("other/test_other.py"),
+        "def test_other(): assert True\n",
+    )
+    .unwrap();
+
+    let discover_env = |base: &PyrnConfig, extra: &[String], env_addopts: Option<&str>| {
+        let (files, _) = discover_test_files_with_options_and_env_addopts(
+            root,
+            &[],
+            None,
+            base,
+            &DiscoveryOptions {
+                config_file: None,
+                extra_pytest_args: extra,
+                doctest_modules: false,
+            },
+            env_addopts,
+        )
+        .expect("discover with env addopts");
+        rels(&files)
+    };
+
+    // 1. `addopts = --ignore=tests` + `PYTEST_ADDOPTS=tests` keeps `tests/` eligible.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=tests\n",
+    )
+    .unwrap();
+    let loaded = PyrnConfig::load_from_dir(root);
+    for base in [&loaded, &PyrnConfig::default()] {
+        let found = discover_env(base, &[], Some("tests"));
+        assert!(found.contains(&"tests/test_ok.py".to_owned()), "{found:?}");
+        assert!(
+            found.contains(&"tests/sub/test_sub.py".to_owned()),
+            "{found:?}"
+        );
+    }
+
+    // Also verify `apply_pytest_cli_overrides_with_env_addopts` (shared with runner TIA graph).
+    let (eff_cfg, _) =
+        apply_pytest_cli_overrides_with_env_addopts(root, &loaded, None, &[], Some("tests"));
+    assert_eq!(eff_cfg.pytest_addopts_roots, vec!["tests"]);
+    assert!(!eff_cfg.is_collection_ignored("tests/test_ok.py"));
+
+    // 2. `PYTEST_ADDOPTS="--ignore=tests/sub tests"` enters `tests/` while pruning `tests/sub/`.
+    let found_sub = discover_env(&loaded, &[], Some("--ignore=tests/sub tests"));
+    assert!(found_sub.contains(&"tests/test_ok.py".to_owned()));
+    assert!(!found_sub.contains(&"tests/sub/test_sub.py".to_owned()));
+
+    // 3. Nested file target `PYTEST_ADDOPTS=tests/sub/test_sub.py` traverses `tests/` & `tests/sub/`
+    //    while leaving sibling `tests/test_ok.py` ignored.
+    let found_nested = discover_env(&loaded, &[], Some("tests/sub/test_sub.py"));
+    assert!(found_nested.contains(&"tests/sub/test_sub.py".to_owned()));
+    assert!(!found_nested.contains(&"tests/test_ok.py".to_owned()));
+
+    // 4. `-o addopts=` overrides config `addopts` ONLY — `PYTEST_ADDOPTS` roots & ignores remain.
+    let cli_reignore = vec!["-o".to_owned(), "addopts=--ignore=tests".to_owned()];
+    let found_survive = discover_env(&loaded, &cli_reignore, Some("tests"));
+    assert!(found_survive.contains(&"tests/test_ok.py".to_owned()));
+
+    let cli_clear = vec!["-o".to_owned(), "addopts=".to_owned()];
+    let found_env_ign = discover_env(&loaded, &cli_clear, Some("--ignore=other"));
+    assert!(found_env_ign.contains(&"tests/test_ok.py".to_owned()));
+    assert!(!found_env_ign.contains(&"other/test_other.py".to_owned()));
+
+    // `-o addopts=...` embedded inside `PYTEST_ADDOPTS` alongside a positional root.
+    let found_env_o = discover_env(&loaded, &[], Some("-o addopts=--ignore=tests/sub tests"));
+    assert!(found_env_o.contains(&"tests/test_ok.py".to_owned()));
+    assert!(!found_env_o.contains(&"tests/sub/test_sub.py".to_owned()));
+
+    // 5. `PYTEST_ADDOPTS` uses POSIX `shlex.split` escapes (even on Windows) for spaced paths.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=tests\\ docs\n",
+    )
+    .unwrap();
+    let loaded_sp = PyrnConfig::load_from_dir(root);
+    assert!(
+        discover_env(&loaded_sp, &[], Some(r"tests\ docs"))
+            .contains(&"tests docs/test_sp.py".to_owned())
+    );
+
+    // 6. `-k tests` and `.` in `PYTEST_ADDOPTS` do NOT exempt `--ignore=tests`.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=tests\n",
+    )
+    .unwrap();
+    let loaded_ign = PyrnConfig::load_from_dir(root);
+    assert!(
+        !discover_env(&loaded_ign, &[], Some("-k tests")).contains(&"tests/test_ok.py".to_owned())
+    );
+    assert!(!discover_env(&loaded_ign, &[], Some(".")).contains(&"tests/test_ok.py".to_owned()));
+
+    // 7. `testpaths = tests` stays exempt from `PYTEST_ADDOPTS=--ignore=tests`.
+    fs::write(root.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    assert_eq!(
+        discover_env(
+            &PyrnConfig::load_from_dir(root),
+            &[],
+            Some("--ignore=tests")
+        ),
+        vec!["tests/sub/test_sub.py", "tests/test_ok.py"]
+    );
+
+    // 8. Single-source and cross-source `--pyargs` across config `addopts`, `PYTEST_ADDOPTS`, and
+    //    passthrough `extra_pytest_args`.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=test_top.py\n",
+    )
+    .unwrap();
+    assert!(
+        discover_env(
+            &PyrnConfig::load_from_dir(root),
+            &[],
+            Some("--pyargs test_top")
+        )
+        .contains(&"test_top.py".to_owned())
+    );
+    assert!(
+        discover_env(
+            &PyrnConfig::load_from_dir(root),
+            &["test_top".to_owned()],
+            Some("--pyargs")
+        )
+        .contains(&"test_top.py".to_owned())
+    );
+
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --pyargs --ignore=test_top.py\n",
+    )
+    .unwrap();
+    assert!(
+        discover_env(&PyrnConfig::load_from_dir(root), &[], Some("test_top"))
+            .contains(&"test_top.py".to_owned())
+    );
+
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=test_top.py test_top\n",
+    )
+    .unwrap();
+    assert!(
+        discover_env(&PyrnConfig::load_from_dir(root), &[], Some("--pyargs"))
+            .contains(&"test_top.py".to_owned())
     );
 }

@@ -2177,6 +2177,57 @@ pub fn extract_addopts_ignore_rules_for_platform(
     (ignores, ignore_globs, roots)
 }
 
+/// Return `true` if `args` contains a standalone `--pyargs` option before `--` (skipping values
+/// belonging to known core pytest single-argument options).
+#[must_use]
+pub fn args_enable_pyargs(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--pyargs" {
+            return true;
+        }
+        if (arg == "--ignore" || arg == "--ignore-glob")
+            && let Some(next) = args.get(i + 1)
+        {
+            if next == "--" {
+                return false;
+            }
+            if !next.starts_with('-') {
+                i += 2;
+                continue;
+            }
+        } else if addopts_option_takes_separate_value(arg)
+            && let Some(next) = args.get(i + 1)
+        {
+            if next == "--" {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Expand already-extracted positional `roots` with `--pyargs` module/package candidate paths
+/// (`mod` -> `mod.py`, `pkg.mod` -> `pkg/mod` + `pkg/mod.py`) using host-platform path rules.
+pub fn expand_pyargs_roots(roots: &mut Vec<String>) {
+    expand_pyargs_roots_for_platform(roots, cfg!(windows));
+}
+
+/// Deterministic platform-parameterized variant of [`expand_pyargs_roots`].
+pub fn expand_pyargs_roots_for_platform(roots: &mut Vec<String>, windows_paths: bool) {
+    let snapshot = roots.clone();
+    for raw in snapshot {
+        push_normalized_addopts_root(roots, &raw, true, windows_paths);
+    }
+}
+
 fn matches_ignore_lists(rel_path: &str, ignore: &[String], ignore_globs: &[String]) -> bool {
     if ignore.is_empty() && ignore_globs.is_empty() {
         return false;

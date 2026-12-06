@@ -1945,6 +1945,20 @@ fn collect_active_plugins_from_env(
     }
 }
 
+fn extend_pytest_ignore_entries(dst: &mut Vec<String>, src: Vec<String>) {
+    for item in src {
+        let dup = if cfg!(windows) {
+            let lc = item.to_lowercase();
+            dst.iter().any(|existing| existing.to_lowercase() == lc)
+        } else {
+            dst.iter().any(|existing| existing == &item)
+        };
+        if !dup {
+            dst.push(item);
+        }
+    }
+}
+
 fn resolve_effective_discovery_config_with_env(
     root_canon: &Path,
     base: &PyrnConfig,
@@ -2085,6 +2099,31 @@ fn resolve_effective_discovery_config_with_env(
         cfg.pytest_ignore = ign;
         cfg.pytest_ignore_globs = ign_globs;
         cfg.pytest_addopts_roots = addopts_roots;
+    }
+    // `PYTEST_ADDOPTS` is parsed via Python `shlex.split` and stays active even when
+    // `-o addopts=...` replaces the config file's `addopts` (matching pytest `Config.parse`).
+    let env_shlex_tokens: Vec<String> = env_addopts
+        .map(pyrn_core::config::split_addopts_args)
+        .unwrap_or_default();
+    if !env_shlex_tokens.is_empty() {
+        let (env_ign, env_globs, env_roots) =
+            pyrn_core::config::extract_addopts_ignore_rules(&env_shlex_tokens);
+        extend_pytest_ignore_entries(&mut cfg.pytest_ignore, env_ign);
+        extend_pytest_ignore_entries(&mut cfg.pytest_ignore_globs, env_globs);
+        extend_pytest_ignore_entries(&mut cfg.pytest_addopts_roots, env_roots);
+    }
+    // Preserve any positional collection targets supplied via passthrough `extra_pytest_args` as
+    // fail-safe ignore exemptions (leaving passthrough `--ignore*` filtering to pytest hooks).
+    if !options.extra_pytest_args.is_empty() {
+        let (_, _, cli_roots) =
+            pyrn_core::config::extract_addopts_ignore_rules(options.extra_pytest_args);
+        extend_pytest_ignore_entries(&mut cfg.pytest_addopts_roots, cli_roots);
+    }
+    if pyrn_core::config::args_enable_pyargs(&config_addopts_tokens)
+        || pyrn_core::config::args_enable_pyargs(&env_shlex_tokens)
+        || pyrn_core::config::args_enable_pyargs(options.extra_pytest_args)
+    {
+        pyrn_core::config::expand_pyargs_roots(&mut cfg.pytest_addopts_roots);
     }
     let mut addopts_doctest_globs = Vec::new();
     apply_addopts_ini_overrides(
@@ -3350,6 +3389,26 @@ pub fn discover_test_files_with_options(
     options: &DiscoveryOptions<'_>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    discover_test_files_with_options_and_env_addopts(
+        project_root,
+        targets,
+        exclude_markers,
+        config,
+        options,
+        env_addopts.as_deref(),
+    )
+}
+
+/// Deterministic variant of [`discover_test_files_with_options`] accepting an explicit
+/// `PYTEST_ADDOPTS` value instead of reading the process environment.
+pub fn discover_test_files_with_options_and_env_addopts(
+    project_root: &Path,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    env_addopts: Option<&str>,
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let env_plugins = std::env::var("PYTEST_PLUGINS").ok();
     let disable_plugin_autoload = std::env::var("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
         .ok()
@@ -3362,7 +3421,7 @@ pub fn discover_test_files_with_options(
         config,
         options,
         &DiscoveryEnv {
-            addopts: env_addopts.as_deref(),
+            addopts: env_addopts,
             plugins: env_plugins.as_deref(),
             disable_plugin_autoload,
             pythonpath: env_pythonpath.as_deref(),
