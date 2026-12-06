@@ -1057,6 +1057,8 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
     let runtime = Arc::new(Mutex::new(runtime));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_notify = Arc::new(Notify::new());
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let refill_cancel = Arc::new(Notify::new());
 
     loop {
         if shutdown_flag.load(Ordering::Acquire) {
@@ -1073,6 +1075,8 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
                 }
             },
             _ = tokio::signal::ctrl_c() => {
+                stop_requested.store(true, Ordering::Release);
+                refill_cancel.notify_waiters();
                 break;
             }
             () = notified => {
@@ -1087,6 +1091,8 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         let guard = Arc::clone(&state_guard);
         let shut_flag = Arc::clone(&shutdown_flag);
         let shut_notify = Arc::clone(&shutdown_notify);
+        let stop_req = Arc::clone(&stop_requested);
+        let ref_cancel = Arc::clone(&refill_cancel);
 
         tokio::spawn(async move {
             handle_daemon_connection(
@@ -1099,6 +1105,8 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
                 guard,
                 shut_flag,
                 shut_notify,
+                stop_req,
+                ref_cancel,
             )
             .await;
         });
@@ -1123,6 +1131,8 @@ async fn handle_daemon_connection(
     state_guard: Arc<Mutex<DaemonStateFileGuard>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    stop_requested: Arc<AtomicBool>,
+    refill_cancel: Arc<Notify>,
 ) {
     let _ = stream.set_nodelay(true);
     let (r_half, mut w_half) = stream.split();
@@ -1266,6 +1276,8 @@ async fn handle_daemon_connection(
                 .await;
                 return;
             }
+            stop_requested.store(true, Ordering::Release);
+            refill_cancel.notify_waiters();
             {
                 let mut rt = runtime.lock().await;
                 shutdown_pool_parallel(&mut rt.pool).await;
@@ -1380,38 +1392,91 @@ async fn handle_daemon_connection(
             };
 
             match Box::pin(execute_daemon_run_locked(&mut rt, run_params)).await {
-                Ok((mut resp, post_reset_pool)) => {
+                Ok((mut resp, post_action)) => {
                     if let DaemonResponse::RunResult { report } = &mut resp {
                         report.daemon_marker_selection = Some(marker_selection);
                         report.daemon_startup_contract = Some(startup_contract);
                     }
                     update_snapshot(&status_snapshot, &rt);
-                    // Flush the response to the client BEFORE running the post-run empty-reset
-                    // invalidation broadcast so client latency excludes post-run housekeeping
-                    // while still holding the runtime lock before the next request runs.
+                    // Flush the response to the client BEFORE running post-run pool reset or
+                    // worker-pool refill so client latency excludes post-run housekeeping while
+                    // still holding the runtime lock before the next request runs.
                     let _ = write_daemon_resp(&mut w_half, &resp).await;
-                    if let Some(surviving) = post_reset_pool {
-                        match broadcast_invalidate_all(
-                            surviving,
-                            &[],
-                            &rt.spawn_spec,
-                            &rt.worker_listener,
-                        )
-                        .await
-                        {
-                            Ok(refreshed) => {
-                                rt.pool = refreshed;
+                    let _ = w_half.shutdown().await;
+                    match post_action {
+                        Some(PostRunPoolAction::Reset(surviving)) => {
+                            match broadcast_invalidate_all(
+                                surviving,
+                                &[],
+                                &rt.spawn_spec,
+                                &rt.worker_listener,
+                            )
+                            .await
+                            {
+                                Ok(refreshed) => {
+                                    rt.pool = refreshed;
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[pyrn daemon] post-run worker reset failed (will respawn on next run): {err}"
+                                    );
+                                    rt.pool.clear();
+                                    rt.pool_has_executed_runs = false;
+                                    rt.active_initial_conftests.clear();
+                                }
                             }
-                            Err(err) => {
-                                eprintln!(
-                                    "[pyrn daemon] post-run worker reset failed (will respawn on next run): {err}"
-                                );
+                            update_snapshot(&status_snapshot, &rt);
+                        }
+                        Some(PostRunPoolAction::RefillAfterFinalization) => {
+                            let cancelled = refill_cancel.notified();
+                            tokio::pin!(cancelled);
+                            cancelled.as_mut().enable();
+                            if !stop_requested.load(Ordering::Acquire) {
+                                let refill_res = tokio::select! {
+                                    biased;
+                                    () = &mut cancelled => None,
+                                    res = spawn_worker_pool(
+                                        &rt.spawn_spec,
+                                        &rt.worker_listener,
+                                        &rt.base_lanes,
+                                    ) => Some(res),
+                                };
+                                match refill_res {
+                                    Some(Ok(fresh_pool)) => {
+                                        if stop_requested.load(Ordering::Acquire) {
+                                            let mut to_close = fresh_pool;
+                                            shutdown_pool_parallel(&mut to_close).await;
+                                            rt.pool.clear();
+                                            rt.pool_has_executed_runs = false;
+                                            rt.active_initial_conftests.clear();
+                                        } else {
+                                            rt.pool = fresh_pool;
+                                            rt.pool_has_executed_runs = false;
+                                        }
+                                    }
+                                    Some(Err(err)) => {
+                                        eprintln!(
+                                            "[pyrn daemon] post-run worker refill failed (will respawn on next run): {err}"
+                                        );
+                                        rt.pool.clear();
+                                        rt.pool_has_executed_runs = false;
+                                        rt.active_initial_conftests.clear();
+                                    }
+                                    None => {
+                                        rt.pool.clear();
+                                        rt.pool_has_executed_runs = false;
+                                        rt.active_initial_conftests.clear();
+                                    }
+                                }
+                                update_snapshot(&status_snapshot, &rt);
+                            } else {
                                 rt.pool.clear();
                                 rt.pool_has_executed_runs = false;
                                 rt.active_initial_conftests.clear();
+                                update_snapshot(&status_snapshot, &rt);
                             }
                         }
-                        update_snapshot(&status_snapshot, &rt);
+                        None => {}
                     }
                 }
                 Err(err) => {
@@ -1493,10 +1558,18 @@ fn record_generated_coverage_outputs(
     }
 }
 
+enum PostRunPoolAction {
+    /// Broadcast an empty `Invalidate` reset to surviving warm workers after flushing the reply.
+    Reset(Vec<LiveWorker>),
+    /// Pre-warm replacement workers after `finalize_worker_sessions` drained the pool so the next
+    /// steady-state warm run does not pay a synchronous cold respawn penalty.
+    RefillAfterFinalization,
+}
+
 async fn execute_daemon_run_locked(
     rt: &mut DaemonRuntime,
     params: DaemonRunParams,
-) -> Result<(DaemonResponse, Option<Vec<LiveWorker>>)> {
+) -> Result<(DaemonResponse, Option<PostRunPoolAction>)> {
     let CoverageFilterOptions {
         cov_source,
         cov_include,
@@ -2111,11 +2184,12 @@ async fn execute_daemon_run_locked(
     rt.pool_has_executed_runs = true;
 
     // Custom completion validation must run before the client sees success. Such
-    // sessions cannot stay warm; the next request transparently starts a new pool.
-    if report.session_finalization_required == Some(true) {
+    // sessions cannot stay warm; once the reply flushes, the daemon pre-warms a
+    // fresh replacement pool using the active `spawn_spec` and `base_lanes`.
+    let finalized_sessions = report.session_finalization_required == Some(true);
+    if finalized_sessions {
         finalize_worker_sessions(std::mem::take(&mut surviving), &mut report, &run_cfg).await;
         rt.pool_has_executed_runs = false;
-        rt.active_initial_conftests.clear();
     }
 
     if let Some(ref shard_dir) = cov_shard_dir {
@@ -2184,7 +2258,12 @@ async fn execute_daemon_run_locked(
                     DaemonResponse::Error {
                         message: err.to_string(),
                     },
-                    Some(surviving),
+                    if finalized_sessions {
+                        rt.active_initial_conftests.clear();
+                        None
+                    } else {
+                        Some(PostRunPoolAction::Reset(surviving))
+                    },
                 ));
             }
         }
@@ -2260,11 +2339,16 @@ async fn execute_daemon_run_locked(
     }
     rt.runs_served += 1;
 
+    let post_action = if finalized_sessions {
+        Some(PostRunPoolAction::RefillAfterFinalization)
+    } else {
+        Some(PostRunPoolAction::Reset(surviving))
+    };
     Ok((
         DaemonResponse::RunResult {
             report: Box::new(report),
         },
-        Some(surviving),
+        post_action,
     ))
 }
 

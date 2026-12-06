@@ -3179,14 +3179,152 @@ def _filter_ignored_collect_paths(
     return kept
 
 
-def _requires_session_finalization(py_config: Any) -> bool:
+def _is_benign_session_completion_hook(
+    hook_name: str,
+    impl: Any,
+    py_config: Any,
+    trusted_pytest_dir: str | None,
+    trusted_site_dirs: tuple[str, ...],
+    root_str: str | None,
+    root_lower: str | None,
+) -> bool:
+    """Return True only when a completion hook is a verified built-in, display-only, or inactive plugin no-op."""
+    import inspect
+
+    fn = impl.function
+    module = getattr(fn, "__module__", "") or ""
+    if hasattr(fn, "__wrapped__"):
+        return False
+    if module.startswith("_pytest."):
+        if trusted_pytest_dir is None:
+            return True
+        try:
+            src = inspect.getsourcefile(fn) or inspect.getfile(fn)
+        except Exception:
+            return False
+        return bool(src) and _is_under_dir(os.path.realpath(src), trusted_pytest_dir)
+
+    if not trusted_site_dirs:
+        return False
+    try:
+        src = inspect.getsourcefile(fn) or inspect.getfile(fn)
+    except Exception:
+        return False
+    if not src:
+        return False
+    real_src = os.path.realpath(src)
+    if not any(_is_under_dir(real_src, sd) for sd in trusted_site_dirs):
+        return False
+    if root_str is not None and root_lower is not None:
+        if _normalize_repo_rel(real_src, root_str, root_lower) is not None:
+            return False
+
+    fn_name = getattr(fn, "__name__", "")
+    try:
+        # pytest-pretty: only records `end_time = perf_counter_ns()` for terminal formatting.
+        if (hook_name, module, fn_name) == (
+            "pytest_sessionfinish",
+            "pytest_pretty",
+            "pytest_sessionfinish",
+        ):
+            return True
+
+        # pytest-examples: prints module-global `summary` only when examples were updated.
+        if (hook_name, module, fn_name) == (
+            "pytest_terminal_summary",
+            "pytest_examples",
+            "pytest_terminal_summary",
+        ):
+            mod_obj = sys.modules.get("pytest_examples")
+            return mod_obj is not None and not getattr(mod_obj, "summary", True)
+
+        # pytest-codspeed: writes `.codspeed/results_*.json` only when `is_codspeed_enabled` is True.
+        if (hook_name, module, fn_name) == (
+            "pytest_sessionfinish",
+            "pytest_codspeed.plugin",
+            "pytest_sessionfinish",
+        ):
+            cs_mod = sys.modules.get("pytest_codspeed.plugin")
+            get_plugin = getattr(cs_mod, "get_plugin", None)
+            if not callable(get_plugin):
+                return False
+            plugin = get_plugin(py_config)
+            return plugin is not None and getattr(plugin, "is_codspeed_enabled", True) is False
+
+        # pytest-run-parallel: returns immediately unless configured worker threads > 1.
+        if (hook_name, module, fn_name) == (
+            "pytest_terminal_summary",
+            "pytest_run_parallel.plugin",
+            "pytest_terminal_summary",
+        ):
+            rp_mod = sys.modules.get("pytest_run_parallel.plugin")
+            get_nw = getattr(rp_mod, "get_configured_num_workers", None)
+            if not callable(get_nw):
+                return False
+            nw = get_nw(py_config)
+            return isinstance(nw, int) and not isinstance(nw, bool) and nw <= 1
+
+        # pytest-benchmark: `finish()` and `display()` are strict no-ops when zero benchmarks
+        # ran, no grouped stats or regressions exist, and either benchmarking is disabled or no
+        # save/autosave/json output option is active.
+        if module == "pytest_benchmark.plugin" and (
+            (hook_name, fn_name)
+            in (
+                ("pytest_sessionfinish", "pytest_sessionfinish"),
+                ("pytest_terminal_summary", "pytest_terminal_summary"),
+            )
+        ):
+            bs = getattr(py_config, "_benchmarksession", None)
+            if bs is None:
+                return False
+            bs_type = type(bs)
+            if (
+                bs_type.__name__ != "BenchmarkSession"
+                or getattr(bs_type, "__module__", "") != "pytest_benchmark.session"
+            ):
+                return False
+            benchmarks = getattr(bs, "benchmarks", None)
+            if not isinstance(benchmarks, list) or len(benchmarks) != 0:
+                return False
+            if getattr(bs, "groups", None) or getattr(bs, "performance_regressions", None):
+                return False
+            disabled = getattr(bs, "disabled", False) is True
+            has_save_output = bool(
+                getattr(bs, "save", False)
+                or getattr(bs, "autosave", False)
+                or getattr(bs, "json", False)
+            )
+            return disabled or not has_save_output
+    except Exception:
+        return False
+
+    return False
+
+
+def _requires_session_finalization(
+    py_config: Any,
+    trusted_pytest_dir: str | None = None,
+    trusted_site_dirs: tuple[str, ...] = (),
+    root_str: str | None = None,
+    root_lower: str | None = None,
+) -> bool:
     """Project/plugin completion hooks must finish before a run can be accepted."""
     # TerminalReporter dispatches terminal_summary from its built-in sessionfinish
     # implementation, so custom summary validation must finalize too.
-    for hook in (py_config.hook.pytest_sessionfinish, py_config.hook.pytest_terminal_summary):
+    for hook_name, hook in (
+        ("pytest_sessionfinish", py_config.hook.pytest_sessionfinish),
+        ("pytest_terminal_summary", py_config.hook.pytest_terminal_summary),
+    ):
         for impl in hook.get_hookimpls():
-            module = getattr(impl.function, "__module__", "") or ""
-            if not module.startswith("_pytest."):
+            if not _is_benign_session_completion_hook(
+                hook_name,
+                impl,
+                py_config,
+                trusted_pytest_dir,
+                trusted_site_dirs,
+                root_str,
+                root_lower,
+            ):
                 return True
     return False
 
@@ -5227,6 +5365,7 @@ def main() -> int:
             for p in py_config.pluginmanager.get_plugins()
         )
 
+    worker_received_unit = False
     worker_executed_any_test = False
     worker_had_failures = False
     worker_had_collect_errors = False
@@ -5304,6 +5443,7 @@ def main() -> int:
                 chan.send({"event": "worker_error", "message": f"unknown cmd: {cmd}"})
                 continue
 
+            worker_received_unit = True
             unit_id: str = msg["unit_id"]
             paths: list[str] = msg["paths"]
             markers: str | None = msg.get("markers")
@@ -5618,7 +5758,10 @@ def main() -> int:
                     tracer.end_collect()
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
-            if _requires_session_finalization(py_config):
+            trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
+            if _requires_session_finalization(
+                py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower
+            ):
                 if active_cov is not None and not continuous_cold_cov:
                     finalize_cov_on_shutdown = True
                 chan.send({"event": "session_finalization_required"})
@@ -6046,7 +6189,10 @@ def main() -> int:
             }
             if _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
-            if _requires_session_finalization(py_config):
+            trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
+            if _requires_session_finalization(
+                py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower
+            ):
                 if active_cov is not None and not continuous_cold_cov:
                     finalize_cov_on_shutdown = True
                 chan.send({"event": "session_finalization_required"})
@@ -6095,26 +6241,29 @@ def main() -> int:
                     session_exitstatus = int(pytest.ExitCode.TESTS_FAILED)
 
             session.exitstatus = session_exitstatus
-            try:
-                py_config.hook.pytest_sessionfinish(session=session, exitstatus=session_exitstatus)
-            except BaseException as exc:
-                if isinstance(exc, KeyboardInterrupt):
-                    raise
-                import traceback
-
-                teardown_errors.append(
-                    f"pytest_sessionfinish error: {traceback.format_exc().rstrip()}"
-                )
-            try:
-                final_status = int(session.exitstatus)
-                # Existing test/collection failures have already been reported. Only
-                # a new nonzero completion status needs a synthetic shutdown error.
-                if final_status != 0 and final_status != session_exitstatus:
-                    teardown_errors.append(
-                        f"pytest_sessionfinish changed exit status from {session_exitstatus} to {final_status}"
+            if worker_received_unit:
+                try:
+                    py_config.hook.pytest_sessionfinish(
+                        session=session, exitstatus=session_exitstatus
                     )
-            except (TypeError, ValueError) as exc:
-                teardown_errors.append(f"invalid pytest_sessionfinish exit status: {exc}")
+                except BaseException as exc:
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                    import traceback
+
+                    teardown_errors.append(
+                        f"pytest_sessionfinish error: {traceback.format_exc().rstrip()}"
+                    )
+                try:
+                    final_status = int(session.exitstatus)
+                    # Existing test/collection failures have already been reported. Only
+                    # a new nonzero completion status needs a synthetic shutdown error.
+                    if final_status != 0 and final_status != session_exitstatus:
+                        teardown_errors.append(
+                            f"pytest_sessionfinish changed exit status from {session_exitstatus} to {final_status}"
+                        )
+                except (TypeError, ValueError) as exc:
+                    teardown_errors.append(f"invalid pytest_sessionfinish exit status: {exc}")
             with contextlib.suppress(Exception):
                 py_config._ensure_unconfigure()
         finally:
