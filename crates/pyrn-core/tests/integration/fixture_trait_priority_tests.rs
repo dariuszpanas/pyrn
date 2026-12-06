@@ -921,3 +921,171 @@ def test_hub_pure_untainted():
         ".py ChangedSymbols::None must keep selecting unresolved_namespace tests conservatively"
     );
 }
+
+#[test]
+fn unused_conftest_helpers_do_not_taint_subtree_while_active_fixtures_hooks_and_preambles_do() {
+    let mut base = InMemoryTree::default();
+    base.insert("myapp/__init__.py", Vec::new());
+    base.insert(
+        "myapp/net_helpers.py",
+        br#"import subprocess
+
+def run_remote_cmd():
+    return subprocess.run(["echo", "remote"], check=False)
+
+def pure_calc(x):
+    return x * 2
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/conftest.py",
+        br#"import socket
+import pytest
+from myapp.net_helpers import pure_calc, run_remote_cmd
+
+def _open_stripe():
+    return socket.create_connection(("api.stripe.com", 443))
+
+@pytest.fixture(name="stripe_conn")
+def _build_stripe():
+    return _open_stripe()
+
+@pytest.fixture
+def remote_runner():
+    return run_remote_cmd()
+
+@pytest.fixture
+def sample_cfg():
+    return {"doubled": pure_calc(21)}
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/sub/test_subtree.py",
+        br#"def test_completely_pure():
+    assert 1 + 1 == 2
+
+def test_uses_pure_fixture(sample_cfg):
+    assert sample_cfg["doubled"] == 42
+
+def test_uses_stripe(stripe_conn):
+    assert stripe_conn is not None
+
+def test_uses_remote(remote_runner):
+    assert remote_runner is not None
+"#
+        .to_vec(),
+    );
+
+    // Simulate a warm file-granularity trace (`--cache` default without `--trace-symbols`)
+    // where `tests/conftest.py` was recorded in `executed_py_files`.
+    let warm_trace = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        tests: vec![DynamicTestTrace {
+            nodeid: "tests/sub/test_subtree.py::test_uses_pure_fixture".to_string(),
+            file_path: "tests/sub/test_subtree.py".to_string(),
+            outcome: "passed".to_string(),
+            executed_py_files: vec![
+                "tests/sub/test_subtree.py".to_string(),
+                "tests/conftest.py".to_string(),
+            ],
+            fixtures: vec!["sample_cfg".to_string()],
+            ..DynamicTestTrace::default()
+        }],
+        ..DynamicTraceFile::default()
+    });
+
+    for dyn_opt in [None, Some(&warm_trace)] {
+        for tier in [
+            ConfidenceTier::StrictImpacted,
+            ConfidenceTier::TransitiveImpacted,
+            ConfidenceTier::FullVerified,
+        ] {
+            let pure_rec = cache_key_record(
+                &base,
+                dyn_opt,
+                "tests/sub/test_subtree.py::test_completely_pure",
+                tier,
+            );
+            assert_eq!(
+                pure_rec.safety,
+                CacheSafety::DeterministicCacheable,
+                "unused conftest helper must not taint pure test under {tier:?} (dyn={})",
+                dyn_opt.is_some()
+            );
+
+            let pure_fx_rec = cache_key_record(
+                &base,
+                dyn_opt,
+                "tests/sub/test_subtree.py::test_uses_pure_fixture",
+                tier,
+            );
+            assert_eq!(
+                pure_fx_rec.safety,
+                CacheSafety::DeterministicCacheable,
+                "unused conftest helper must not taint sibling pure-fixture test under {tier:?} (dyn={})",
+                dyn_opt.is_some()
+            );
+
+            let stripe_rec = cache_key_record(
+                &base,
+                dyn_opt,
+                "tests/sub/test_subtree.py::test_uses_stripe",
+                tier,
+            );
+            assert!(
+                matches!(
+                    &stripe_rec.safety,
+                    CacheSafety::TaintedAlwaysRun { reasons }
+                        if reasons.iter().any(|r| r == "network:socket.create_connection")
+                ),
+                "expected network taint on test requesting stripe_conn under {tier:?}, got {:?}",
+                stripe_rec.safety
+            );
+
+            let remote_rec = cache_key_record(
+                &base,
+                dyn_opt,
+                "tests/sub/test_subtree.py::test_uses_remote",
+                tier,
+            );
+            assert!(
+                matches!(
+                    &remote_rec.safety,
+                    CacheSafety::TaintedAlwaysRun { reasons }
+                        if reasons.iter().any(|r| r == "call:subprocess.run")
+                ),
+                "expected subprocess taint on test requesting remote_runner under {tier:?}, got {:?}",
+                remote_rec.safety
+            );
+        }
+    }
+
+    // Conversely, a `pytest_runtest_setup` hook or module-preamble call in `conftest.py` executes
+    // for every subtree test and MUST taint `test_completely_pure`!
+    for conftest_global_taint in [
+        "import socket\ndef _open():\n    return socket.create_connection(('example.com', 443))\ndef pytest_runtest_setup(item):\n    _open()\n",
+        "import socket\ndef _open():\n    return socket.create_connection(('example.com', 443))\n_EAGER = _open()\n",
+    ] {
+        let mut hooked = base.clone();
+        hooked.insert(
+            "tests/conftest.py",
+            conftest_global_taint.as_bytes().to_vec(),
+        );
+        let rec = cache_key_record(
+            &hooked,
+            None,
+            "tests/sub/test_subtree.py::test_completely_pure",
+            ConfidenceTier::StrictImpacted,
+        );
+        assert!(
+            matches!(
+                &rec.safety,
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == "network:socket.create_connection")
+            ),
+            "expected conftest hook/preamble taint on subtree test, got {:?}",
+            rec.safety
+        );
+    }
+}

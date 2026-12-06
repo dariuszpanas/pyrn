@@ -155,8 +155,12 @@ struct CompiledEdge {
     has_asset_kind: bool,
     only_settings: bool,
     pure_import_kinds: bool,
+    has_conftest_or_plugin_kind: bool,
+    taint_pure_import_kinds: bool,
     symbols: SymbolFilter,
     caller_symbols: Option<BTreeSet<String>>,
+    non_fixture_symbols: Option<SymbolFilter>,
+    non_fixture_caller_symbols: Option<BTreeSet<String>>,
     local_bindings: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -181,6 +185,9 @@ pub struct EdgeDetail {
     /// Mapping from original imported symbol name in `to` -> local bound symbol name(s) in `from`
     /// (preserves `from .a import foo as bar` alias bindings for sound symbol propagation & CAS duality).
     pub local_bindings: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) non_fixture_symbols: Option<SymbolFilter>,
+    pub(crate) non_fixture_no_file_dyn_symbols: Option<SymbolFilter>,
+    pub(crate) non_fixture_caller_symbols: Option<BTreeSet<String>>,
 }
 
 impl Default for EdgeDetail {
@@ -190,6 +197,9 @@ impl Default for EdgeDetail {
             symbols: SymbolFilter::PreambleOnly,
             caller_symbols: Some(BTreeSet::new()),
             local_bindings: BTreeMap::new(),
+            non_fixture_symbols: None,
+            non_fixture_no_file_dyn_symbols: None,
+            non_fixture_caller_symbols: Some(BTreeSet::new()),
         }
     }
 }
@@ -219,6 +229,30 @@ impl EdgeDetail {
                 } else {
                     entry.insert(orig.clone());
                 }
+            }
+        }
+        if !matches!(
+            kind,
+            EdgeKind::ConftestFile | EdgeKind::ConftestPlugin | EdgeKind::FixtureDep
+        ) {
+            match &mut self.non_fixture_symbols {
+                None => self.non_fixture_symbols = Some(filter.clone()),
+                Some(existing) => existing.merge(filter.clone()),
+            }
+            if !(kind == EdgeKind::DynamicTracePy && matches!(filter, SymbolFilter::All)) {
+                match &mut self.non_fixture_no_file_dyn_symbols {
+                    None => self.non_fixture_no_file_dyn_symbols = Some(filter.clone()),
+                    Some(existing) => existing.merge(filter.clone()),
+                }
+            }
+            match (&mut self.non_fixture_caller_symbols, caller_sym) {
+                (Some(set), Some(sym)) => {
+                    set.insert(sym.to_string());
+                }
+                (_, None) => {
+                    self.non_fixture_caller_symbols = None;
+                }
+                (None, _) => {}
             }
         }
         let was_empty = self.kinds.is_empty();
@@ -683,6 +717,8 @@ impl DependencyGraph {
             "abc",
             "contextlib",
             "functools",
+            "pytest",
+            "pytest_asyncio",
             "typing",
             "typing_extensions",
         ];
@@ -716,6 +752,9 @@ impl DependencyGraph {
                 parsed.module_preamble_hash = parsed.ast_hash.clone();
                 parsed
                     .preamble_referenced_names
+                    .extend(parsed.symbols.keys().cloned());
+                parsed
+                    .eager_taint_referenced_names
                     .extend(parsed.symbols.keys().cloned());
                 parsed.has_pure_static_collection_surface = false;
                 parsed.has_pure_static_import_surface = false;
@@ -845,6 +884,7 @@ impl DependencyGraph {
             params: Vec<String>,
             markers: Vec<String>,
             taint_reasons: Vec<String>,
+            is_cache_reset_only: bool,
             local_import_targets: Vec<String>,
         }
         // Index fixtures across all parsed Python files (not only `conftest.py`) so fixtures
@@ -860,6 +900,7 @@ impl DependencyGraph {
                         params: f.params.clone(),
                         markers: f.markers.clone(),
                         taint_reasons: f.taint_reasons.clone(),
+                        is_cache_reset_only: f.is_cache_reset_only,
                         local_import_targets: f.local_import_targets.clone(),
                     });
             }
@@ -1297,6 +1338,9 @@ impl DependencyGraph {
 
         // 6. Wire test files to conftest hierarchy, fixtures, and Django semantic dependencies
         let mut tests = Vec::new();
+        let mut per_test_active_fixtures: Vec<BTreeSet<String>> = Vec::new();
+        let mut per_test_provider_files: Vec<BTreeSet<String>> = Vec::new();
+        let mut per_test_fixture_targets: Vec<Vec<(String, bool)>> = Vec::new();
         let mut tests_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut test_safety = Vec::new();
         let mut django_db_test_files: BTreeSet<String> = BTreeSet::new();
@@ -1613,6 +1657,8 @@ impl DependencyGraph {
             for t in &parsed.tests {
                 let mut t_node = t.clone();
                 let mut t_seen_fx: BTreeSet<String> = BTreeSet::new();
+                let mut t_prov_files: BTreeSet<String> = BTreeSet::new();
+                let mut t_fx_targets: Vec<(String, bool)> = Vec::new();
                 let mut t_fx_queue: VecDeque<String> = VecDeque::new();
                 let mut t_uses_db = t_node.uses_django_db;
 
@@ -1721,6 +1767,26 @@ impl DependencyGraph {
                                         t_node.taint_reasons.push(r.clone());
                                     }
                                 }
+                                if !local_fx.is_cache_reset_only {
+                                    let local_mod =
+                                        path_to_module.get(rel).map(String::as_str).unwrap_or("");
+                                    for m in &local_fx.local_import_targets {
+                                        for target in resolve_fixture_local_target(
+                                            m,
+                                            rel,
+                                            local_mod,
+                                            &module_to_all_paths,
+                                            &py_files,
+                                        ) {
+                                            t_fx_targets.push((target.clone(), false));
+                                            for init_path in
+                                                package_init_ancestors(&target, &py_files)
+                                            {
+                                                t_fx_targets.push((init_path, true));
+                                            }
+                                        }
+                                    }
+                                }
                                 for dep_p in &local_fx.params {
                                     if t_seen_fx.insert(dep_p.clone()) {
                                         t_fx_queue.push_back(dep_p.clone());
@@ -1750,6 +1816,29 @@ impl DependencyGraph {
                                         t_node.taint_reasons.push(r.clone());
                                     }
                                 }
+                                if !provider.is_cache_reset_only {
+                                    t_prov_files.insert(provider.cf_path.clone());
+                                    let cf_mod = path_to_module
+                                        .get(&provider.cf_path)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    for m in &provider.local_import_targets {
+                                        for target in resolve_fixture_local_target(
+                                            m,
+                                            &provider.cf_path,
+                                            cf_mod,
+                                            &module_to_all_paths,
+                                            &py_files,
+                                        ) {
+                                            t_fx_targets.push((target.clone(), false));
+                                            for init_path in
+                                                package_init_ancestors(&target, &py_files)
+                                            {
+                                                t_fx_targets.push((init_path, true));
+                                            }
+                                        }
+                                    }
+                                }
                                 for dep_p in &provider.params {
                                     if t_seen_fx.insert(dep_p.clone()) {
                                         t_fx_queue.push_back(dep_p.clone());
@@ -1772,6 +1861,9 @@ impl DependencyGraph {
 
                 let idx = tests.len();
                 tests.push(t_node);
+                per_test_active_fixtures.push(t_seen_fx);
+                per_test_provider_files.push(t_prov_files);
+                per_test_fixture_targets.push(t_fx_targets);
                 tests_by_file.entry(rel.clone()).or_default().push(idx);
             }
         }
@@ -2089,8 +2181,36 @@ impl DependencyGraph {
                             EdgeKind::StaticImport | EdgeKind::LazyImport | EdgeKind::PackageInit
                         )
                     }),
+                    has_conftest_or_plugin_kind: detail.kinds.contains(&EdgeKind::ConftestFile)
+                        || detail.kinds.contains(&EdgeKind::ConftestPlugin),
+                    taint_pure_import_kinds: detail
+                        .kinds
+                        .iter()
+                        .filter(|k| {
+                            !matches!(
+                                k,
+                                EdgeKind::ConftestFile
+                                    | EdgeKind::ConftestPlugin
+                                    | EdgeKind::FixtureDep
+                            )
+                        })
+                        .all(|k| {
+                            matches!(
+                                k,
+                                EdgeKind::StaticImport
+                                    | EdgeKind::LazyImport
+                                    | EdgeKind::ConftestTopImport
+                                    | EdgeKind::PackageInit
+                            )
+                        }),
                     symbols: detail.symbols.clone(),
                     caller_symbols: detail.caller_symbols.clone(),
+                    non_fixture_symbols: if is_conftest_path(to) {
+                        detail.non_fixture_no_file_dyn_symbols.clone()
+                    } else {
+                        detail.non_fixture_symbols.clone()
+                    },
+                    non_fixture_caller_symbols: detail.non_fixture_caller_symbols.clone(),
                     local_bindings: detail.local_bindings.clone(),
                 });
             }
@@ -2347,6 +2467,7 @@ impl DependencyGraph {
         // Narrow candidate test files for `unresolved_namespace` / `parse_fallback` / transitive
         // `module_taint_reasons` & `SymbolDef.taint_reasons` closure proofs via multi-source reverse BFS.
         let mut candidate_taint_test_files: Vec<String> = Vec::new();
+        let mut any_static_code_taint = false;
         {
             let mut seen_taint = vec![false; num_nodes];
             let mut q_taint: VecDeque<u32> = VecDeque::new();
@@ -2357,6 +2478,7 @@ impl DependencyGraph {
                         !p.module_taint_reasons.is_empty()
                             || p.symbols.values().any(|s| !s.taint_reasons.is_empty())
                     });
+                any_static_code_taint |= has_static_mod_or_sym_taint;
                 if meta.uses_unresolved_namespace
                     || meta.parse_fallback
                     || has_static_mod_or_sym_taint
@@ -2424,15 +2546,14 @@ impl DependencyGraph {
             graph.compute_unresolved_dynamic_importer_analysis(false);
 
         if !candidate_taint_test_files.is_empty() {
-            type ClosureTaintTuple = (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>);
-            let closure_taints: BTreeMap<String, ClosureTaintTuple> = candidate_taint_test_files
+            type ClosureNsFbPair = (BTreeSet<String>, BTreeSet<String>);
+            let closure_taints: BTreeMap<String, ClosureNsFbPair> = candidate_taint_test_files
                 .par_iter()
                 .filter_map(|tf| {
                     let indexed =
                         graph.dependency_closure_indexed(tf, graph.config.symbol_level_tia)?;
                     let mut ns_files = BTreeSet::new();
                     let mut fb_files = BTreeSet::new();
-                    let mut dep_taints = BTreeSet::new();
                     for (i, &flag) in indexed.unresolved_ns_flags.iter().enumerate() {
                         if flag && !graph.node_meta[i].is_hub {
                             ns_files.insert(graph.node_names[i].clone());
@@ -2443,82 +2564,54 @@ impl DependencyGraph {
                             fb_files.insert(graph.node_names[i].clone());
                         }
                     }
-                    for (i, slot) in indexed.visited.iter().enumerate() {
-                        let Some((_r, expanded, ref sym_filter)) = *slot else {
-                            continue;
-                        };
-                        if !expanded || graph.node_meta[i].is_hub || !graph.node_meta[i].is_py {
-                            continue;
-                        }
-                        let dep_name = &graph.node_names[i];
-                        if dep_name == tf {
-                            // Same-file module & per-test intra-file symbol taints were already
-                            // resolved per `TestNode` in `parse_python_file`.
-                            continue;
-                        }
-                        if let Some(p) = graph.py_files.get(dep_name) {
-                            for r in &p.module_taint_reasons {
-                                dep_taints.insert(r.clone());
-                            }
-                            match sym_filter {
-                                SymbolFilter::All => {
-                                    for s in p.symbols.values() {
-                                        for r in &s.taint_reasons {
-                                            dep_taints.insert(r.clone());
-                                        }
-                                    }
-                                }
-                                SymbolFilter::Named(names) => {
-                                    let mut seeds = names.clone();
-                                    for pref in &p.preamble_referenced_names {
-                                        if p.symbols.contains_key(pref) {
-                                            seeds.insert(pref.clone());
-                                        }
-                                    }
-                                    for sym in p.intra_symbol_deps(&seeds) {
-                                        if let Some(s) = p.symbols.get(&sym) {
-                                            for r in &s.taint_reasons {
-                                                dep_taints.insert(r.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                                SymbolFilter::PreambleOnly => {
-                                    let seeds: BTreeSet<String> = p
-                                        .preamble_referenced_names
-                                        .iter()
-                                        .filter(|pref| p.symbols.contains_key(*pref))
-                                        .cloned()
-                                        .collect();
-                                    for sym in p.intra_symbol_deps(&seeds) {
-                                        if let Some(s) = p.symbols.get(&sym) {
-                                            for r in &s.taint_reasons {
-                                                dep_taints.insert(r.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    (!ns_files.is_empty() || !fb_files.is_empty() || !dep_taints.is_empty())
-                        .then(|| (tf.clone(), (ns_files, fb_files, dep_taints)))
+                    (!ns_files.is_empty() || !fb_files.is_empty())
+                        .then(|| (tf.clone(), (ns_files, fb_files)))
                 })
                 .collect();
-            for (tf, (ns_files, _, _)) in &closure_taints {
+            for (tf, (ns_files, _)) in &closure_taints {
                 if !ns_files.is_empty() {
                     graph
                         .unresolved_namespace_test_files
                         .insert(tf.clone(), ns_files.clone());
                 }
             }
+            let candidate_set: BTreeSet<&str> = candidate_taint_test_files
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let per_test_dep_taints: Vec<BTreeSet<String>> = if any_static_code_taint {
+                graph
+                    .tests
+                    .par_iter()
+                    .enumerate()
+                    .map(|(idx, test)| {
+                        if !candidate_set.contains(test.file_path.as_str()) {
+                            return BTreeSet::new();
+                        }
+                        graph.compute_test_dep_taints(
+                            test,
+                            &per_test_active_fixtures[idx],
+                            &per_test_provider_files[idx],
+                            &per_test_fixture_targets[idx],
+                        )
+                    })
+                    .collect()
+            } else {
+                vec![BTreeSet::new(); graph.tests.len()]
+            };
             for (idx, test) in graph.tests.iter().enumerate() {
-                if let Some((ns_files, fb_files, dep_taints)) = closure_taints.get(&test.file_path)
-                {
-                    let mut reasons: BTreeSet<String> = ns_files
-                        .iter()
-                        .map(|file| format!("unresolved_namespace:{file}"))
-                        .collect();
+                let ns_fb = closure_taints.get(&test.file_path);
+                let dep_taints = &per_test_dep_taints[idx];
+                if ns_fb.is_none() && dep_taints.is_empty() {
+                    continue;
+                }
+                let mut reasons: BTreeSet<String> = BTreeSet::new();
+                if let Some((ns_files, fb_files)) = ns_fb {
+                    reasons.extend(
+                        ns_files
+                            .iter()
+                            .map(|file| format!("unresolved_namespace:{file}")),
+                    );
                     for file in fb_files {
                         if file == &test.file_path {
                             reasons.insert("parse_fallback".to_owned());
@@ -2526,16 +2619,15 @@ impl DependencyGraph {
                             reasons.insert(format!("parse_fallback:{file}"));
                         }
                     }
-                    reasons.extend(dep_taints.iter().cloned());
-                    if let CacheSafety::TaintedAlwaysRun { reasons: previous } =
-                        &graph.test_safety[idx]
-                    {
-                        reasons.extend(previous.iter().cloned());
-                    }
-                    graph.test_safety[idx] = CacheSafety::TaintedAlwaysRun {
-                        reasons: reasons.into_iter().collect(),
-                    };
                 }
+                reasons.extend(dep_taints.iter().cloned());
+                if let CacheSafety::TaintedAlwaysRun { reasons: previous } = &graph.test_safety[idx]
+                {
+                    reasons.extend(previous.iter().cloned());
+                }
+                graph.test_safety[idx] = CacheSafety::TaintedAlwaysRun {
+                    reasons: reasons.into_iter().collect(),
+                };
             }
         }
         graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
@@ -2772,6 +2864,337 @@ impl DependencyGraph {
             unresolved_ns_flags,
             parse_fallback_flags,
         }
+    }
+
+    fn plugin_active_symbol_filter(
+        parsed: &ParsedPyFile,
+        active_fx: &BTreeSet<String>,
+    ) -> SymbolFilter {
+        if parsed.parse_fallback || parsed.defines_module_getattr {
+            return SymbolFilter::All;
+        }
+        let mut seeds = BTreeSet::new();
+        for hook in &parsed.hook_symbols {
+            if parsed.symbols.contains_key(hook) {
+                seeds.insert(hook.clone());
+            }
+        }
+        for fx in &parsed.fixtures {
+            if !fx.is_cache_reset_only && active_fx.contains(&fx.name) {
+                let def_sym = fx.def_symbol_name();
+                if parsed.symbols.contains_key(def_sym) {
+                    seeds.insert(def_sym.to_owned());
+                }
+            }
+        }
+        SymbolFilter::Named(seeds)
+    }
+
+    fn compute_test_dep_taints(
+        &self,
+        test: &TestNode,
+        active_fx: &BTreeSet<String>,
+        prov_files: &BTreeSet<String>,
+        fx_targets: &[(String, bool)],
+    ) -> BTreeSet<String> {
+        let Some(&start_id) = self.node_index.get(&test.file_path) else {
+            return BTreeSet::new();
+        };
+        let n = self.node_names.len();
+        let mut visited: Vec<Option<(bool, bool, SymbolFilter)>> = vec![None; n];
+        let mut queue: VecDeque<(u32, bool, SymbolFilter)> = VecDeque::new();
+
+        let enqueue = |visited: &mut [Option<(bool, bool, SymbolFilter)>],
+                       queue: &mut VecDeque<(u32, bool, SymbolFilter)>,
+                       nid_u32: u32,
+                       next_restricted: bool,
+                       want_expand: bool,
+                       next_filter: SymbolFilter| {
+            let nid = nid_u32 as usize;
+            let needs_visit = match &mut visited[nid] {
+                None => {
+                    visited[nid] = Some((next_restricted, want_expand, next_filter));
+                    want_expand
+                }
+                Some((prev_restricted, prev_expanded, prev_filter)) => {
+                    let mut changed = false;
+                    if want_expand && !*prev_expanded {
+                        *prev_expanded = true;
+                        changed = true;
+                    }
+                    if *prev_restricted && !next_restricted {
+                        *prev_restricted = false;
+                        if *prev_expanded {
+                            changed = true;
+                        }
+                    }
+                    let before = prev_filter.clone();
+                    prev_filter.merge(next_filter);
+                    if *prev_filter != before && *prev_expanded {
+                        changed = true;
+                    }
+                    changed
+                }
+            };
+            if needs_visit {
+                let (r, _exp, f) = visited[nid].as_ref().expect("visited set").clone();
+                queue.push_back((nid_u32, r, f));
+            }
+        };
+
+        let start_filter = match self.py_files.get(&test.file_path) {
+            Some(tf_parsed) if !tf_parsed.parse_fallback && !tf_parsed.defines_module_getattr => {
+                let mut seeds = match Self::plugin_active_symbol_filter(tf_parsed, active_fx) {
+                    SymbolFilter::Named(s) => s,
+                    other => return self.collect_taints_from_filter(start_id, other),
+                };
+                let root_sym = test.class_name.as_deref().unwrap_or(&test.symbol_name);
+                if tf_parsed.symbols.contains_key(root_sym) {
+                    seeds.insert(root_sym.to_owned());
+                }
+                SymbolFilter::Named(seeds)
+            }
+            _ => SymbolFilter::All,
+        };
+        enqueue(
+            &mut visited,
+            &mut queue,
+            start_id,
+            false,
+            true,
+            start_filter,
+        );
+
+        for prov_path in prov_files {
+            if let Some(&pid) = self.node_index.get(prov_path) {
+                let filt = match self.py_files.get(prov_path) {
+                    Some(prov_p) => Self::plugin_active_symbol_filter(prov_p, active_fx),
+                    None => SymbolFilter::All,
+                };
+                enqueue(&mut visited, &mut queue, pid, false, true, filt);
+            }
+        }
+
+        for (target_path, is_pkg_init_ancestor) in fx_targets {
+            if let Some(&tid) = self.node_index.get(target_path) {
+                let filt = if *is_pkg_init_ancestor {
+                    SymbolFilter::PreambleOnly
+                } else {
+                    SymbolFilter::All
+                };
+                enqueue(&mut visited, &mut queue, tid, false, true, filt);
+            }
+        }
+
+        while let Some((curr_id, restricted, curr_filter)) = queue.pop_front() {
+            let cid = curr_id as usize;
+            let meta = &self.node_meta[cid];
+            let edges = &self.fwd_adj[cid];
+            if edges.is_empty() {
+                continue;
+            }
+            let curr_parsed = if !meta.is_hub && meta.is_py {
+                self.py_files.get(&self.node_names[cid])
+            } else {
+                None
+            };
+            let active_caller_syms: Option<BTreeSet<String>> = match (&curr_filter, curr_parsed) {
+                (SymbolFilter::Named(s), Some(p))
+                    if !p.parse_fallback && !p.defines_module_getattr =>
+                {
+                    if s.iter().all(|name| p.symbols.contains_key(name)) {
+                        let mut seeds = s.clone();
+                        for pref in &p.eager_taint_referenced_names {
+                            if p.symbols.contains_key(pref) {
+                                seeds.insert(pref.clone());
+                            }
+                        }
+                        Some(p.intra_symbol_deps(&seeds))
+                    } else {
+                        None
+                    }
+                }
+                (SymbolFilter::PreambleOnly, Some(p))
+                    if !p.parse_fallback && !p.defines_module_getattr =>
+                {
+                    let seeds: BTreeSet<String> = p
+                        .eager_taint_referenced_names
+                        .iter()
+                        .filter(|pref| p.symbols.contains_key(*pref))
+                        .cloned()
+                        .collect();
+                    Some(p.intra_symbol_deps(&seeds))
+                }
+                _ => None,
+            };
+
+            for edge in edges {
+                if restricted && !meta.is_hub && !edge.allows_restricted {
+                    continue;
+                }
+                let nid = edge.next_id as usize;
+                let next_meta = &self.node_meta[nid];
+                let want_expand =
+                    !(edge.only_repo_asset && !meta.can_exec_assets && next_meta.is_py);
+                let next_restricted = restricted || (!meta.is_hub && edge.only_settings);
+
+                if edge.has_conftest_or_plugin_kind && !next_restricted {
+                    let cf_filter = match self.py_files.get(&self.node_names[nid]) {
+                        Some(next_p) => Self::plugin_active_symbol_filter(next_p, active_fx),
+                        None => SymbolFilter::All,
+                    };
+                    enqueue(
+                        &mut visited,
+                        &mut queue,
+                        edge.next_id,
+                        false,
+                        true,
+                        cf_filter,
+                    );
+                }
+
+                if let Some(ref imp_symbols) = edge.non_fixture_symbols {
+                    if let (Some(active), Some(caller_syms)) =
+                        (&active_caller_syms, &edge.non_fixture_caller_symbols)
+                        && !caller_syms.is_empty()
+                        && caller_syms.is_disjoint(active)
+                    {
+                        continue;
+                    }
+                    let next_filter =
+                        if let (Some(active), Some(curr_p), SymbolFilter::Named(imported_names)) =
+                            (&active_caller_syms, curr_parsed, imp_symbols)
+                            && edge.non_fixture_caller_symbols.is_none()
+                            && !imported_names.is_empty()
+                            && edge.taint_pure_import_kinds
+                            && next_meta.is_py
+                            && !next_meta.parse_fallback
+                            && let Some(next_p) = self.py_files.get(&self.node_names[nid])
+                            && imported_names
+                                .iter()
+                                .all(|nm| next_p.symbols.contains_key(nm))
+                            && imported_names.iter().all(|nm| {
+                                edge.local_names_for(nm).iter().all(|ln| {
+                                    matches!(
+                                        curr_p.symbols.get(*ln).map(|d| d.kind),
+                                        Some(SymbolKind::ImportedName)
+                                    )
+                                })
+                            })
+                        {
+                            let used: BTreeSet<String> = imported_names
+                                .iter()
+                                .filter(|nm| {
+                                    edge.local_names_for(nm)
+                                        .iter()
+                                        .any(|ln| active.contains(*ln))
+                                })
+                                .cloned()
+                                .collect();
+                            if used.is_empty() {
+                                SymbolFilter::PreambleOnly
+                            } else {
+                                SymbolFilter::Named(used)
+                            }
+                        } else {
+                            imp_symbols.clone()
+                        };
+                    enqueue(
+                        &mut visited,
+                        &mut queue,
+                        edge.next_id,
+                        next_restricted,
+                        want_expand,
+                        next_filter,
+                    );
+                }
+            }
+        }
+
+        let mut dep_taints = BTreeSet::new();
+        for (i, slot) in visited.into_iter().enumerate() {
+            let Some((_r, expanded, sym_filter)) = slot else {
+                continue;
+            };
+            if !expanded || self.node_meta[i].is_hub || !self.node_meta[i].is_py {
+                continue;
+            }
+            dep_taints.extend(self.collect_taints_from_filter(i as u32, sym_filter));
+        }
+        dep_taints
+    }
+
+    fn collect_taints_from_filter(
+        &self,
+        node_id: u32,
+        sym_filter: SymbolFilter,
+    ) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let Some(p) = self.py_files.get(&self.node_names[node_id as usize]) else {
+            return out;
+        };
+        for r in &p.module_taint_reasons {
+            out.insert(r.clone());
+        }
+        match sym_filter {
+            SymbolFilter::All => {
+                for s in p.symbols.values() {
+                    for r in &s.taint_reasons {
+                        out.insert(r.clone());
+                    }
+                }
+            }
+            SymbolFilter::Named(names) => {
+                if p.parse_fallback
+                    || p.defines_module_getattr
+                    || !names.iter().all(|nm| p.symbols.contains_key(nm))
+                {
+                    for s in p.symbols.values() {
+                        for r in &s.taint_reasons {
+                            out.insert(r.clone());
+                        }
+                    }
+                } else {
+                    let mut seeds = names;
+                    for pref in &p.eager_taint_referenced_names {
+                        if p.symbols.contains_key(pref) {
+                            seeds.insert(pref.clone());
+                        }
+                    }
+                    for sym in p.intra_symbol_deps(&seeds) {
+                        if let Some(s) = p.symbols.get(&sym) {
+                            for r in &s.taint_reasons {
+                                out.insert(r.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            SymbolFilter::PreambleOnly => {
+                if p.parse_fallback || p.defines_module_getattr {
+                    for s in p.symbols.values() {
+                        for r in &s.taint_reasons {
+                            out.insert(r.clone());
+                        }
+                    }
+                } else {
+                    let seeds: BTreeSet<String> = p
+                        .eager_taint_referenced_names
+                        .iter()
+                        .filter(|pref| p.symbols.contains_key(*pref))
+                        .cloned()
+                        .collect();
+                    for sym in p.intra_symbol_deps(&seeds) {
+                        if let Some(s) = p.symbols.get(&sym) {
+                            for r in &s.taint_reasons {
+                                out.insert(r.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Convenience set of all reachable transitive dependency paths (file-level).
