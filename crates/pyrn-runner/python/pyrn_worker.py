@@ -2681,6 +2681,588 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
         pass
 
 
+class _MonkeyPatchLeakTracker:
+    """Track mutated `_pytest.monkeypatch.MonkeyPatch` instances orphaned without `.undo()`.
+
+    Live instances (e.g. active `scope="session"` fixtures suspended at `yield`) remain strongly
+    referenced and are NEVER touched. Normal `monkeypatch` fixtures call `.undo()` during test
+    teardown and detach their finalizer immediately with zero retained references. Only instances
+    garbage-collected with pending mutations are queued and unwound deterministically in reverse
+    mutation order during between-run `invalidate`.
+    """
+
+    def __init__(self) -> None:
+        self.orphaned_ops: list[tuple[int, str, Any]] = []
+        self._unundone_count: int = 0
+        self._next_seq: int = 0
+        self._installed: bool = False
+        self._notset: Any = None
+
+    def install(self) -> None:
+        if self._installed:
+            return
+        try:
+            import weakref
+            from _pytest.monkeypatch import NOTSET, MonkeyPatch
+        except Exception:
+            return
+        if getattr(MonkeyPatch, "_pyrn_leak_tracked", False):
+            return
+        self._notset = NOTSET
+        tracker = self
+
+        def _ensure_ops(mp: Any) -> list[tuple[int, str, Any]]:
+            ops = mp.__dict__.get("_pyrn_mp_ops")
+            if ops is None:
+                ops = []
+                mp.__dict__["_pyrn_mp_ops"] = ops
+            if not mp.__dict__.get("_pyrn_mp_dirty"):
+                mp.__dict__["_pyrn_mp_dirty"] = True
+                tracker._unundone_count += 1
+
+                def _on_finalize(ops_ref: list[tuple[int, str, Any]]) -> None:
+                    if sys.is_finalizing():
+                        return
+                    tracker._unundone_count = max(0, tracker._unundone_count - 1)
+                    if ops_ref:
+                        tracker.orphaned_ops.extend(ops_ref)
+
+                fin = weakref.finalize(mp, _on_finalize, ops)
+                fin.atexit = False
+                mp.__dict__["_pyrn_mp_fin"] = fin
+            return ops
+
+        def _record_op(mp: Any, kind: str, payload: Any) -> None:
+            tracker._next_seq += 1
+            _ensure_ops(mp).append((tracker._next_seq, kind, payload))
+
+        def _wrap_list_mutator(orig: Any, attr_name: str, kind: str) -> Any:
+            def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+                buf = getattr(self, attr_name)
+                prev_len = len(buf)
+                res = orig(self, *args, **kwargs)
+                if len(buf) > prev_len:
+                    for entry in buf[prev_len:]:
+                        _record_op(self, kind, entry)
+                return res
+
+            _wrapped.__name__ = getattr(orig, "__name__", "_wrapped")
+            return _wrapped
+
+        for method_name, attr_name, kind in (
+            ("setattr", "_setattr", "sa"),
+            ("delattr", "_setattr", "sa"),
+            ("setitem", "_setitem", "si"),
+            ("delitem", "_setitem", "si"),
+        ):
+            orig_fn = getattr(MonkeyPatch, method_name, None)
+            if callable(orig_fn):
+                setattr(MonkeyPatch, method_name, _wrap_list_mutator(orig_fn, attr_name, kind))
+
+        def _wrap_once_mutator(orig: Any, attr_name: str, kind: str) -> Any:
+            def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+                was_none = getattr(self, attr_name, None) is None
+                res = orig(self, *args, **kwargs)
+                if was_none:
+                    saved = getattr(self, attr_name, None)
+                    if saved is not None:
+                        _record_op(self, kind, saved)
+                return res
+
+            _wrapped.__name__ = getattr(orig, "__name__", "_wrapped")
+            return _wrapped
+
+        for method_name, attr_name, kind in (
+            ("syspath_prepend", "_savesyspath", "sp"),
+            ("chdir", "_cwd", "cd"),
+        ):
+            orig_fn = getattr(MonkeyPatch, method_name, None)
+            if callable(orig_fn):
+                setattr(MonkeyPatch, method_name, _wrap_once_mutator(orig_fn, attr_name, kind))
+
+        orig_undo = MonkeyPatch.undo
+
+        def _wrapped_undo(self: Any) -> None:
+            try:
+                orig_undo(self)
+            finally:
+                fin = self.__dict__.pop("_pyrn_mp_fin", None)
+                if fin is not None:
+                    fin.detach()
+                ops = self.__dict__.get("_pyrn_mp_ops")
+                if isinstance(ops, list):
+                    ops.clear()
+                if self.__dict__.pop("_pyrn_mp_dirty", False):
+                    tracker._unundone_count = max(0, tracker._unundone_count - 1)
+
+        _wrapped_undo.__name__ = "undo"
+        MonkeyPatch.undo = _wrapped_undo  # type: ignore[method-assign]
+        MonkeyPatch._pyrn_leak_tracked = True  # type: ignore[attr-defined]
+        self._installed = True
+
+    def undo_orphaned(self) -> None:
+        if not self._installed:
+            return
+        if self._unundone_count > 0:
+            import gc
+
+            gc.collect()
+        if not self.orphaned_ops:
+            return
+        pending = sorted(self.orphaned_ops, key=lambda entry: entry[0], reverse=True)
+        self.orphaned_ops.clear()
+        notset = self._notset
+        for _seq, kind, payload in pending:
+            if kind == "sa":
+                obj, name, value = payload
+                with contextlib.suppress(Exception):
+                    if value is not notset:
+                        setattr(obj, name, value)
+                    else:
+                        delattr(obj, name)
+            elif kind == "si":
+                dictionary, key, value = payload
+                with contextlib.suppress(Exception):
+                    if value is notset:
+                        del dictionary[key]
+                    else:
+                        dictionary[key] = value
+            elif kind == "sp":
+                with contextlib.suppress(Exception):
+                    sys.path[:] = payload
+            elif kind == "cd":
+                with contextlib.suppress(OSError):
+                    if os.path.isdir(payload):
+                        os.chdir(payload)
+
+
+def _prune_evicted_django_signal_receivers(
+    evict_mods: set[str],
+    removed_models: set[type[Any]],
+) -> None:
+    """Disconnect non-weak signal receivers owned by evicted Django test modules."""
+    sig_modules = (
+        ("django.db.models.signals", (
+            "class_prepared",
+            "pre_init",
+            "post_init",
+            "pre_save",
+            "post_save",
+            "pre_delete",
+            "post_delete",
+            "m2m_changed",
+        )),
+        ("django.core.signals", ("setting_changed", "request_started", "request_finished")),
+    )
+    import weakref
+
+    removed_ids = {id(m) for m in removed_models}
+    for mod_path, sig_names in sig_modules:
+        smod = sys.modules.get(mod_path)
+        if smod is None:
+            continue
+        for sname in sig_names:
+            sig = getattr(smod, sname, None)
+            receivers = getattr(sig, "receivers", None)
+            if not isinstance(receivers, list) or not receivers:
+                continue
+            lock = getattr(sig, "lock", None)
+            ctx = lock if lock is not None else contextlib.nullcontext()
+            with contextlib.suppress(Exception), ctx:
+                kept = []
+                changed = False
+                for entry in receivers:
+                    lookup_key = entry[0]
+                    recv = entry[1]
+                    sender_id = lookup_key[1] if isinstance(lookup_key, tuple) and len(lookup_key) >= 2 else None
+                    if sender_id in removed_ids:
+                        changed = True
+                        continue
+                    target = recv() if isinstance(recv, weakref.ReferenceType) else recv
+                    if target is not None and getattr(target, "__module__", None) in evict_mods:
+                        changed = True
+                        continue
+                    kept.append(entry)
+                if changed:
+                    sig.receivers[:] = kept
+                    cache = getattr(sig, "sender_receivers_cache", None)
+                    clear_fn = getattr(cache, "clear", None)
+                    if callable(clear_fn):
+                        clear_fn()
+
+
+def _ref_belongs_to_evicted(
+    val: Any,
+    evict_mods: set[str],
+    removed_model_ids: set[int],
+) -> bool:
+    if removed_model_ids:
+        if id(val) in removed_model_ids:
+            return True
+        owner = _safe_getattr(val, "model")
+        if owner is not None and id(owner) in removed_model_ids:
+            return True
+    mod = _safe_getattr(val, "__module__")
+    return isinstance(mod, str) and mod in evict_mods
+
+
+def _pending_op_belongs_to_evicted(
+    op: Any,
+    evict_mods: set[str],
+    removed_model_ids: set[int],
+) -> bool:
+    """Return True if a Django `_pending_operations` entry belongs to an evicted module or model."""
+    cur: Any = op
+    seen: set[int] = set()
+    for _ in range(32):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if _ref_belongs_to_evicted(cur, evict_mods, removed_model_ids):
+            return True
+        raw_args = _safe_getattr(cur, "args")
+        if isinstance(raw_args, (tuple, list)):
+            for arg in raw_args:
+                if _ref_belongs_to_evicted(arg, evict_mods, removed_model_ids):
+                    return True
+        raw_kw = _safe_getattr(cur, "keywords")
+        if isinstance(raw_kw, dict):
+            for val in raw_kw.values():
+                if _ref_belongs_to_evicted(val, evict_mods, removed_model_ids):
+                    return True
+        nxt = _safe_getattr(cur, "func")
+        if nxt is None:
+            nxt = _safe_getattr(cur, "__wrapped__")
+        cur = nxt
+    return False
+
+
+def _prune_evicted_fixturemanager_refs(
+    session: Any,
+    evict_mods: set[str],
+    evict_rel_paths: set[str],
+) -> None:
+    """Release collector and FixtureDef references to evicted test modules before GC."""
+    fm = getattr(session, "_fixturemanager", None)
+    if fm is None:
+        return
+    is_nt = os.name == "nt"
+    rel_lookup = {p.lower() for p in evict_rel_paths} if is_nt else evict_rel_paths
+
+    def _nodeid_matches_evicted(nid: Any) -> bool:
+        if not isinstance(nid, str) or not nid:
+            return False
+        base = nid.replace("\\", "/").split("::", 1)[0]
+        return (base.lower() if is_nt else base) in rel_lookup
+
+    def _node_matches_evicted(node: Any) -> bool:
+        if node is session or type(node).__name__ in ("Dir", "Package", "Directory"):
+            return False
+        if _nodeid_matches_evicted(_safe_getattr(node, "nodeid")):
+            return True
+        cur = node
+        for _ in range(16):
+            if cur is None:
+                break
+            if type(cur).__name__ == "Module":
+                cached_mod = getattr(cur, "__dict__", {}).get("_obj")
+                cname = getattr(cached_mod, "__name__", None) if cached_mod is not None else None
+                return isinstance(cname, str) and cname in evict_mods
+            cur = _safe_getattr(cur, "parent")
+        return False
+
+    node_auto = getattr(fm, "_node_autousenames", None)
+    if isinstance(node_auto, dict):
+        for node in [n for n in list(node_auto.keys()) if _node_matches_evicted(n)]:
+            node_auto.pop(node, None)
+    arg2node2defs = getattr(fm, "_arg2node2fixturedefs", None)
+    if isinstance(arg2node2defs, dict):
+        for node_map in list(arg2node2defs.values()):
+            if not isinstance(node_map, dict):
+                continue
+            for node in [n for n in list(node_map.keys()) if _node_matches_evicted(n)]:
+                node_map.pop(node, None)
+
+    nodeid_auto = getattr(fm, "_nodeid_autousenames", None)
+    if isinstance(nodeid_auto, dict):
+        for nid in [k for k in list(nodeid_auto.keys()) if _nodeid_matches_evicted(k)]:
+            nodeid_auto.pop(nid, None)
+    arg2defs = getattr(fm, "_arg2fixturedefs", None)
+    if isinstance(arg2defs, dict):
+        for argname, fdefs in list(arg2defs.items()):
+            if not isinstance(fdefs, list):
+                continue
+            kept = [
+                fd
+                for fd in fdefs
+                if not (
+                    _nodeid_matches_evicted(_safe_getattr(fd, "baseid"))
+                    or _safe_getattr(_safe_getattr(fd, "func"), "__module__") in evict_mods
+                )
+            ]
+            if len(kept) != len(fdefs):
+                if kept:
+                    arg2defs[argname] = kept
+                else:
+                    arg2defs.pop(argname, None)
+
+
+def _django_is_configured() -> bool:
+    if "django" not in sys.modules:
+        return False
+    conf_mod = sys.modules.get("django.conf")
+    settings_obj = getattr(conf_mod, "settings", None) if conf_mod is not None else None
+    return bool(settings_obj is not None and getattr(settings_obj, "configured", False))
+
+
+def _evict_django_test_modules(
+    executed_test_modules: set[str],
+    boot_module_names: frozenset[str],
+    session: Any,
+    saved_session_fdefs: dict[tuple[str, str], list[Any]],
+    root_str: str,
+    root_lower: str,
+) -> bool:
+    """Evict executed in-repo Django test modules and return True if any were evicted."""
+    if not executed_test_modules:
+        return False
+    protected_mods: set[str] = set(boot_module_names)
+    pm = getattr(getattr(session, "config", None), "pluginmanager", None)
+    conftest_plugins = set(getattr(pm, "_conftest_plugins", ()) or ()) if pm is not None else set()
+    all_plugins = list(pm.get_plugins()) if pm is not None else []
+
+    # Protect any module owning a live fixture on the session setup stack or saved session defs.
+    stack = getattr(getattr(session, "_setupstate", None), "stack", None)
+    if isinstance(stack, dict):
+        for node in stack:
+            nmod = getattr(node, "module", None)
+            if nmod is not None and isinstance(getattr(nmod, "__name__", None), str):
+                protected_mods.add(nmod.__name__)
+    for fdefs in saved_session_fdefs.values():
+        for fd in fdefs:
+            fmod = getattr(getattr(fd, "func", None), "__module__", None)
+            if isinstance(fmod, str):
+                protected_mods.add(fmod)
+
+    cand_mods: dict[str, Any] = {}
+    cand_rels: dict[str, str] = {}
+    for mn in executed_test_modules:
+        if mn in protected_mods:
+            continue
+        mobj = sys.modules.get(mn)
+        if mobj is None or mobj in conftest_plugins:
+            continue
+        mfile = getattr(mobj, "__file__", None)
+        if not isinstance(mfile, str) or not mfile:
+            continue
+        if os.path.basename(mfile).lower() == "conftest.py":
+            continue
+        rel = _normalize_repo_rel(mfile, root_str, root_lower)
+        if rel is None:
+            continue
+        cand_mods[mn] = mobj
+        cand_rels[mn] = rel
+
+    if not cand_mods:
+        return False
+
+    cand_ids = {id(m) for m in cand_mods.values()}
+    cand_names = set(cand_mods.keys())
+    referenced_by_plugin: set[str] = set()
+    for plug in all_plugins:
+        if id(plug) in cand_ids:
+            pname = getattr(plug, "__name__", None)
+            if isinstance(pname, str):
+                referenced_by_plugin.add(pname)
+            continue
+        pmod = getattr(type(plug), "__module__", None)
+        if pmod in cand_names:
+            referenced_by_plugin.add(pmod)
+        pdict = getattr(plug, "__dict__", None)
+        if isinstance(pdict, dict) and plug in conftest_plugins:
+            for val in pdict.values():
+                if id(val) in cand_ids:
+                    vname = getattr(val, "__name__", None)
+                    if isinstance(vname, str):
+                        referenced_by_plugin.add(vname)
+                else:
+                    vm = _safe_getattr(val, "__module__")
+                    if vm in cand_names:
+                        referenced_by_plugin.add(vm)
+                    else:
+                        vtm = getattr(type(val), "__module__", None)
+                        if vtm in cand_names:
+                            referenced_by_plugin.add(vtm)
+
+    evict_mods = cand_names - referenced_by_plugin
+    if not evict_mods:
+        return False
+
+    removed_models: set[type[Any]] = set()
+    apps_mod = sys.modules.get("django.apps")
+    apps_reg = getattr(apps_mod, "apps", None) if apps_mod is not None else None
+    if apps_reg is not None and getattr(apps_reg, "ready", False):
+        with contextlib.suppress(Exception):
+            for _app_label, model_dict in list(apps_reg.all_models.items()):
+                for mname, mcls in list(model_dict.items()):
+                    if getattr(mcls, "__module__", None) in evict_mods:
+                        removed_models.add(mcls)
+                        model_dict.pop(mname, None)
+            if removed_models:
+                for _app_label, model_dict in list(apps_reg.all_models.items()):
+                    for mname, mcls in list(model_dict.items()):
+                        ac = getattr(getattr(mcls, "_meta", None), "auto_created", None)
+                        if ac in removed_models:
+                            removed_models.add(mcls)
+                            model_dict.pop(mname, None)
+                admin_mod = sys.modules.get("django.contrib.admin")
+                admin_site = getattr(admin_mod, "site", None) if admin_mod is not None else None
+                admin_reg = getattr(admin_site, "_registry", None)
+                if isinstance(admin_reg, dict):
+                    for mcls in removed_models:
+                        admin_reg.pop(mcls, None)
+            pending_ops = getattr(apps_reg, "_pending_operations", None)
+            if isinstance(pending_ops, dict) and pending_ops:
+                removed_model_ids = {id(m) for m in removed_models}
+                for key, ops in list(pending_ops.items()):
+                    kept_ops = [
+                        op
+                        for op in ops
+                        if not _pending_op_belongs_to_evicted(op, evict_mods, removed_model_ids)
+                    ]
+                    if kept_ops:
+                        pending_ops[key] = kept_ops
+                    else:
+                        pending_ops.pop(key, None)
+            if removed_models:
+                apps_reg.clear_cache()
+
+    _prune_evicted_django_signal_receivers(evict_mods, removed_models)
+
+    import importlib
+
+    for mn in evict_mods:
+        mobj = sys.modules.pop(mn, None)
+        if mobj is not None:
+            _IMPORT_TOKENS_CACHE.pop(id(mobj), None)
+        if "." in mn:
+            parent_name, child_attr = mn.rsplit(".", 1)
+            parent_mod = sys.modules.get(parent_name)
+            if parent_mod is not None and (
+                mobj is None or getattr(parent_mod, child_attr, None) is mobj
+            ):
+                with contextlib.suppress(AttributeError):
+                    delattr(parent_mod, child_attr)
+    importlib.invalidate_caches()
+    coll_cache = getattr(session, "_collection_cache", None)
+    if isinstance(coll_cache, dict):
+        coll_cache.clear()
+    evict_rel_paths = {cand_rels[mn] for mn in evict_mods}
+    _prune_evicted_fixturemanager_refs(session, evict_mods, evict_rel_paths)
+    return True
+
+
+def _clear_django_in_memory_state() -> None:
+    """Clear initialized local Django caches and thread-local URL/i18n/mail/template state."""
+    # Clear initialized in-memory `LocMemCache` backends only (never Redis/Memcached/DB/file).
+    cache_mod = sys.modules.get("django.core.cache")
+    locmem_mod = sys.modules.get("django.core.cache.backends.locmem")
+    locmem_cls = getattr(locmem_mod, "LocMemCache", None) if locmem_mod is not None else None
+    caches_obj = getattr(cache_mod, "caches", None) if cache_mod is not None else None
+    if caches_obj is not None and isinstance(locmem_cls, type):
+        initialized = None
+        try:
+            initialized = caches_obj.all(initialized_only=True)
+        except TypeError:
+            raw_caches = getattr(getattr(caches_obj, "_caches", None), "caches", None)
+            if isinstance(raw_caches, dict):
+                initialized = list(raw_caches.values())
+        except Exception:
+            initialized = None
+        for cache_backend in initialized or ():
+            if isinstance(cache_backend, locmem_cls):
+                with contextlib.suppress(Exception):
+                    cache_backend.clear()
+
+    # Clear URL resolver caches and reset thread-local urlconf / script prefix.
+    urls_mod = sys.modules.get("django.urls")
+    if urls_mod is not None:
+        with contextlib.suppress(Exception):
+            urls_mod.clear_url_caches()
+        with contextlib.suppress(Exception):
+            urls_mod.set_urlconf(None)
+        with contextlib.suppress(Exception):
+            urls_mod.set_script_prefix("/")
+
+    # Clear ContentType and Site in-memory caches (covers multi-DB repos without SQLite template reset).
+    ct_mod = sys.modules.get("django.contrib.contenttypes.models")
+    if ct_mod is not None:
+        with contextlib.suppress(Exception):
+            ct_mod.ContentType.objects.clear_cache()
+    sites_mod = sys.modules.get("django.contrib.sites.models")
+    if sites_mod is not None:
+        with contextlib.suppress(Exception):
+            sites_mod.Site.objects.clear_cache()
+
+    # Clear mail outbox, active translation, and cached template loaders.
+    mail_mod = sys.modules.get("django.core.mail")
+    if mail_mod is not None:
+        outbox = getattr(mail_mod, "outbox", None)
+        if isinstance(outbox, list):
+            outbox.clear()
+    trans_mod = sys.modules.get("django.utils.translation")
+    if trans_mod is not None:
+        with contextlib.suppress(Exception):
+            trans_mod.deactivate_all()
+    tpl_mod = sys.modules.get("django.template")
+    engines_obj = getattr(tpl_mod, "engines", None) if tpl_mod is not None else None
+    raw_engines = getattr(engines_obj, "_engines", None)
+    if isinstance(raw_engines, dict):
+        for eng_wrapper in list(raw_engines.values()):
+            inner_eng = getattr(eng_wrapper, "engine", None)
+            for loader in getattr(inner_eng, "template_loaders", ()) or ():
+                reset_fn = getattr(loader, "reset", None)
+                if callable(reset_fn):
+                    with contextlib.suppress(Exception):
+                        reset_fn()
+
+
+def _reset_django_runtime_state(
+    executed_test_modules: set[str],
+    boot_module_names: frozenset[str],
+    session: Any,
+    saved_session_fdefs: dict[tuple[str, str], list[Any]],
+    root_str: str,
+    root_lower: str,
+    mp_tracker: _MonkeyPatchLeakTracker | None = None,
+) -> bool:
+    """Reset in-process Django caches and evict executed test modules between daemon runs.
+
+    Only clears local in-memory `LocMemCache` backends (never external Redis/Memcached/file/DB
+    caches) and skips any test module referenced by a retained `conftest.py`, registered plugin,
+    or live session fixture. When `mp_tracker` is supplied, orphaned `MonkeyPatch` leaks are
+    unwound once immediately after test-module eviction (releasing `setUpClass` / module-global
+    `MonkeyPatch` references while preserving strict global LIFO order) and before clearing Django
+    caches and globals.
+    """
+    if not _django_is_configured():
+        return False
+
+    with _without_active_tracer():
+        evicted = _evict_django_test_modules(
+            executed_test_modules,
+            boot_module_names,
+            session,
+            saved_session_fdefs,
+            root_str,
+            root_lower,
+        )
+        if mp_tracker is not None:
+            mp_tracker.undo_orphaned()
+        _clear_django_in_memory_state()
+        return evicted
+
+
 # ---------------------------------------------------------------------------
 # Pytest session helpers, Hybrid Direct Fast-Path, and Sharding
 # ---------------------------------------------------------------------------
@@ -5452,6 +6034,10 @@ def main() -> int:
     cov_save_count = 0
     cov_save_budget_ms = 0.0
     last_cov_save_t = time.perf_counter()
+    boot_module_names: frozenset[str] = frozenset(sys.modules.keys())
+    executed_test_modules: set[str] = set()
+    mp_tracker = _MonkeyPatchLeakTracker()
+    mp_tracker.install()
 
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 
@@ -5495,6 +6081,19 @@ def main() -> int:
                     cached_collection_hooks_key = None
                     if any(Path(p).name == "conftest.py" for p in inv_paths):
                         saved_session_fdefs.clear()
+                if _django_is_configured():
+                    _reset_django_runtime_state(
+                        executed_test_modules,
+                        boot_module_names,
+                        session,
+                        saved_session_fdefs,
+                        root_str,
+                        root_lower,
+                        mp_tracker=mp_tracker,
+                    )
+                else:
+                    mp_tracker.undo_orphaned()
+                executed_test_modules.clear()
                 session_exited = None
                 session.testsfailed = 0
                 if hasattr(session, "_shouldstop"):
@@ -6068,6 +6667,18 @@ def main() -> int:
                         active_cov.stop()
                         active_cov.save()
                     cov_running = False
+                for _it in collected:
+                    _imod = getattr(_it, "module", None)
+                    _iname = getattr(_imod, "__name__", None) if _imod is not None else None
+                    if isinstance(_iname, str) and _iname:
+                        executed_test_modules.add(_iname)
+                it = None
+                _it = None
+                _imod = None
+                items.clear()
+                collected.clear()
+                session.items = []
+                worker_plugin._collectors_by_nodeid.clear()
                 done_co_payload: dict[str, Any] = {
                     "event": "unit_done",
                     "unit_id": unit_id,
@@ -6230,6 +6841,21 @@ def main() -> int:
                         with contextlib.suppress(Exception):
                             _checkpoint_coverage_fast(active_cov)
                         last_cov_save_t = time.perf_counter()
+                for _it in collected:
+                    _imod = getattr(_it, "module", None)
+                    _iname = getattr(_imod, "__name__", None) if _imod is not None else None
+                    if isinstance(_iname, str) and _iname:
+                        executed_test_modules.add(_iname)
+                it = None
+                item = None
+                nextitem = None
+                _it = None
+                _imod = None
+                cleanup_funcs = []
+                items.clear()
+                collected.clear()
+                session.items = []
+                worker_plugin._collectors_by_nodeid.clear()
 
             if sqlite_template_path:
                 _reset_sqlite_from_template_if_active(sqlite_template_path)
