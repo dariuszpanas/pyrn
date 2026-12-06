@@ -1921,6 +1921,7 @@ class TestLeakedMonkeyPatch(unittest.TestCase):
         assert app_state.SETTINGS == "default"
         assert app_state.SESSION_FLAG == "active"
         assert app_state.EXTRA == {{"k": "orig"}}
+        assert not hasattr(app_state, "NEW_LEAKED_ATTR")
         assert "LEAKED_ENV_VAR" not in os.environ
         assert "/nonexistent-leaked-entry" not in sys.path
 
@@ -1931,6 +1932,7 @@ class TestLeakedMonkeyPatch(unittest.TestCase):
         mp_b.setattr(app_state, "SETTINGS", "v2")
         mp_a.setattr(app_state, "SETTINGS", "v3")
         self.mp.setattr(app_state, "SESSION_FLAG", "overridden-by-test")
+        self.mp.setattr(app_state, "NEW_LEAKED_ATTR", 99, raising=False)
         self.mp.setitem(app_state.EXTRA, "k", "mutated")
         self.mp.setenv("LEAKED_ENV_VAR", "1")
         self.mp.syspath_prepend("/nonexistent-leaked-entry")
@@ -1941,6 +1943,9 @@ class TestLeakedMonkeyPatch(unittest.TestCase):
         assert app_state.SESSION_FLAG == "overridden-by-test"
 
     def test_3_last_item_also_leaks(self):
+        # Self-referential patch on the MonkeyPatch owner must not pin a finalizer cycle.
+        self.mp.setattr(self, "self_flag", "leaked", raising=False)
+        self.mp.setitem(self.__dict__, "self_dict_key", 1)
         self.mp.setattr(app_state, "SETTINGS", "v4-last")
         assert app_state.SETTINGS == "v4-last"
 "#
@@ -2012,6 +2017,150 @@ class TestLeakedMonkeyPatch(unittest.TestCase):
         .await
         .expect("daemon join")
         .expect("daemon task");
+
+    // Verify self-referential `self.mp.setattr(self, ...)` cycle collection, disarm+reuse after
+    // `.undo()`, live session retention, and lowercase `notset` (pytest <= 9.0.x) compatibility.
+    let worker_script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/pyrn_worker.py");
+    let cycle_probe = r#"
+import gc, importlib.util, sys, types, weakref
+from types import SimpleNamespace
+from _pytest.monkeypatch import MonkeyPatch
+
+spec = importlib.util.spec_from_file_location("pyrn_worker_mp_probe", sys.argv[1])
+pw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pw)
+
+tracker = pw._MonkeyPatchLeakTracker()
+tracker.install()
+assert tracker._installed is True, "tracker must install on active pytest version"
+
+ext = SimpleNamespace(val="orig")
+live_mp = MonkeyPatch()
+live_mp.setattr(ext, "session_val", "keep", raising=False)
+
+class _SelfPatcher:
+    def __init__(self):
+        self.flag = "orig"
+        self.mp = MonkeyPatch()
+        self.mp.setattr(ext, "val", "leaked")
+        self.mp.setattr(ext, "added", 123, raising=False)
+        self.mp.setattr(self, "flag", "mutated")
+        self.mp.setitem(self.__dict__, "dyn_key", "v")
+
+class _SelfPatcherWithDel(_SelfPatcher):
+    def __del__(self):
+        pass
+
+h1 = _SelfPatcher()
+h2 = _SelfPatcherWithDel()
+refs = [weakref.ref(h1), weakref.ref(h1.mp), weakref.ref(h2), weakref.ref(h2.mp)]
+del h1, h2
+tracker.undo_orphaned()
+assert ext.val == "orig", f"got {ext.val!r}"
+assert not hasattr(ext, "added"), "new attribute must be removed using active NOTSET/notset sentinel"
+assert ext.session_val == "keep", "live session MonkeyPatch must stay intact"
+assert all(r() is None for r in refs), f"self-referential cycle leaked: {[r() for r in refs]}"
+assert not gc.garbage, f"uncollectable garbage: {gc.garbage}"
+
+# Explicit undo disarms guard cleanly; subsequent reuse still tracks and unwinds.
+reused = MonkeyPatch()
+reused.setattr(ext, "val", "temp")
+reused.undo()
+assert tracker._unundone_count == 1  # only live_mp remains dirty
+reused.setattr(ext, "val", "reused-leak")
+del reused
+tracker.undo_orphaned()
+assert ext.val == "orig"
+assert ext.session_val == "keep"
+live_mp.undo()
+assert tracker._unundone_count == 0
+print("CYCLE_OK")
+"#;
+    let cycle_out = Command::new(&python)
+        .args(["-c", cycle_probe])
+        .arg(&worker_script)
+        .output()
+        .expect("run cycle probe");
+    assert!(
+        cycle_out.status.success()
+            && String::from_utf8_lossy(&cycle_out.stdout).contains("CYCLE_OK"),
+        "cycle probe failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cycle_out.stdout),
+        String::from_utf8_lossy(&cycle_out.stderr)
+    );
+
+    let notset_probe = r#"
+import importlib.util, sys, types
+from types import SimpleNamespace
+
+mock_notset = object()
+class _FakeMP:
+    def __init__(self):
+        self._setattr = []
+        self._setitem = []
+        self._savesyspath = None
+        self._cwd = None
+    def setattr(self, obj, name, val, raising=True):
+        old = getattr(obj, name, mock_notset)
+        self._setattr.append((obj, name, old))
+        setattr(obj, name, val)
+    def delattr(self, obj, name, raising=True):
+        pass
+    def setitem(self, mapping, key, val):
+        old = mapping.get(key, mock_notset)
+        self._setitem.append((mapping, key, old))
+        mapping[key] = val
+    def delitem(self, mapping, key, raising=True):
+        pass
+    def syspath_prepend(self, path):
+        pass
+    def chdir(self, path):
+        pass
+    def undo(self):
+        self._setattr.clear()
+        self._setitem.clear()
+
+fake_pkg = types.ModuleType("_pytest")
+fake_mp_mod = types.ModuleType("_pytest.monkeypatch")
+fake_mp_mod.notset = mock_notset
+fake_mp_mod.MonkeyPatch = _FakeMP
+sys.modules["_pytest"] = fake_pkg
+sys.modules["_pytest.monkeypatch"] = fake_mp_mod
+
+spec = importlib.util.spec_from_file_location("pyrn_worker_notset_probe", sys.argv[1])
+pw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pw)
+
+tracker = pw._MonkeyPatchLeakTracker()
+tracker.install()
+assert tracker._installed is True, "tracker must accept lowercase _pytest.monkeypatch.notset"
+assert tracker._notset is mock_notset
+box = SimpleNamespace(existing="orig")
+bag = {"a": 1}
+def _leak():
+    mp = _FakeMP()
+    mp.setattr(box, "existing", "changed")
+    mp.setattr(box, "fresh", "added", raising=False)
+    mp.setitem(bag, "a", 2)
+    mp.setitem(bag, "b", 3)
+_leak()
+tracker.undo_orphaned()
+assert box.existing == "orig" and not hasattr(box, "fresh")
+assert bag == {"a": 1}
+print("NOTSET_OK")
+"#;
+    let notset_out = Command::new(&python)
+        .args(["-c", notset_probe])
+        .arg(&worker_script)
+        .output()
+        .expect("run notset probe");
+    assert!(
+        notset_out.status.success()
+            && String::from_utf8_lossy(&notset_out.stdout).contains("NOTSET_OK"),
+        "notset probe failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&notset_out.stdout),
+        String::from_utf8_lossy(&notset_out.stderr)
+    );
 }
 
 #[tokio::test]
@@ -2158,6 +2307,7 @@ dj_sigs.post_save = SimpleNamespace(
 # Verify interleaved local mp1 + class-stored cls.mp2 unwind in strict global LIFO once evicted.
 tracker = pw._MonkeyPatchLeakTracker()
 tracker.install()
+assert tracker._installed is True
 shared_box = SimpleNamespace(val="orig")
 def _leak_local_mp():
     mp1 = MonkeyPatch()
@@ -2173,7 +2323,9 @@ _HolderA.__module__ = "tests.test_alpha"
 _HolderA.mp = MonkeyPatch()
 _HolderA.mp.setattr(shared_box, "val", "v2")
 mod_a._HolderA = _HolderA
-del _HolderA
+holder_a_inst = _HolderA()
+ref_mod_a = weakref.ref(mod_a)
+ref_holder_a = weakref.ref(_HolderA)
 mod_p = types.ModuleType("tests.test_protected")
 mod_p.__file__ = test_prot_path
 mod_nm = types.ModuleType("tests.test_nomodel")
@@ -2183,6 +2335,8 @@ pkg_tests.test_protected = mod_p
 pkg_tests.test_nomodel = mod_nm
 conftest_mod = types.ModuleType("tests.conftest")
 conftest_mod.ref = mod_p
+holder_seen = {mod_a, _HolderA, holder_a_inst, mod_p, conftest_mod}
+del _HolderA, holder_a_inst
 
 for name, m in [
     ("django", dj),
@@ -2207,8 +2361,10 @@ for name, m in [
 del mod_a, mod_nm, m
 
 pm = SimpleNamespace(_conftest_plugins={conftest_mod}, get_plugins=lambda: [conftest_mod])
+fm = SimpleNamespace(_holderobjseen=holder_seen)
 sess = SimpleNamespace(
     config=SimpleNamespace(pluginmanager=pm),
+    _fixturemanager=fm,
     _setupstate=SimpleNamespace(stack={}),
     _collection_cache={"k": "v"},
 )
@@ -2223,6 +2379,8 @@ evicted_1 = pw._reset_django_runtime_state(
     mp_tracker=tracker,
 )
 assert evicted_1 is True
+assert holder_seen == {mod_p, conftest_mod}, f"evicted holders leaked in _holderobjseen: {holder_seen}"
+assert ref_mod_a() is None and ref_holder_a() is None, "evicted module/class must be GC-collected"
 assert shared_box.val == "orig", f"expected global LIFO unwind to 'orig', got {shared_box.val!r}"
 assert "tests.test_alpha" not in sys.modules
 assert not hasattr(pkg_tests, "test_alpha")
@@ -2291,6 +2449,109 @@ print("DJ_PROBE_OK")
         String::from_utf8_lossy(&probe_out.stderr)
     );
     assert!(String::from_utf8_lossy(&probe_out.stdout).contains("DJ_PROBE_OK"));
+
+    // 1b. Always-on real pytest `FixtureManager` probe (runs with or without `django` installed)
+    //     verifying `_holderobjseen` (pytest 8.x/9.0.x) and `_arg2node2fixturedefs` (pytest 9.2+)
+    //     release evicted test modules and `setUpClass` / module-global `MonkeyPatch` leaks.
+    let fm_repo = tmp.path().join("fm_repo");
+    fs::create_dir_all(fm_repo.join("tests")).unwrap();
+    fs::write(fm_repo.join("tests/__init__.py"), "").unwrap();
+    fs::write(fm_repo.join("shared_fm.py"), "MOD = 'orig'\nCLS = 'orig'\n").unwrap();
+    fs::write(
+        fm_repo.join("tests/test_fm_holder.py"),
+        r#"import unittest
+from _pytest.monkeypatch import MonkeyPatch
+import shared_fm
+
+MOD_MP = MonkeyPatch()
+MOD_MP.setattr(shared_fm, "MOD", "leaked")
+
+class TestHolder(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mp = MonkeyPatch()
+        cls.mp.setattr(shared_fm, "CLS", "leaked")
+
+    def test_ok(self):
+        assert shared_fm.MOD == "leaked"
+        assert shared_fm.CLS == "leaked"
+"#,
+    )
+    .unwrap();
+    let fm_probe = r#"
+import importlib.util, os, sys, types, weakref
+from types import SimpleNamespace
+import _pytest.config, _pytest.main
+
+worker_path, repo_dir = sys.argv[1:3]
+sys.path.insert(0, repo_dir)
+import shared_fm
+
+dj = types.ModuleType("django")
+dj_conf = types.ModuleType("django.conf")
+dj_conf.settings = SimpleNamespace(configured=True)
+sys.modules["django"] = dj
+sys.modules["django.conf"] = dj_conf
+
+spec = importlib.util.spec_from_file_location("pyrn_worker_fm_probe", worker_path)
+pw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pw)
+
+tracker = pw._MonkeyPatchLeakTracker()
+tracker.install()
+assert tracker._installed is True
+
+test_file = os.path.join(repo_dir, "tests", "test_fm_holder.py")
+cfg = _pytest.config._prepareconfig(["-p", "no:django", "--rootdir", repo_dir, test_file])
+cfg._do_configure()
+sess = _pytest.main.Session.from_config(cfg)
+cfg.hook.pytest_sessionstart(session=sess)
+items = sess.perform_collect(args=[test_file], genitems=True)
+for it in items:
+    it.ihook.pytest_runtest_protocol(item=it, nextitem=None)
+del it
+items.clear()
+sess.items.clear()
+mod = sys.modules["tests.test_fm_holder"]
+rmod = weakref.ref(mod)
+rcls = weakref.ref(mod.TestHolder)
+del mod
+
+root_s = os.path.realpath(repo_dir) + os.sep
+evicted = pw._reset_django_runtime_state(
+    {"tests.test_fm_holder"},
+    frozenset(),
+    sess,
+    {},
+    root_s,
+    root_s.lower(),
+    mp_tracker=tracker,
+)
+assert evicted is True
+holder_seen = getattr(sess._fixturemanager, "_holderobjseen", None)
+if isinstance(holder_seen, set):
+    assert not any(
+        getattr(h, "__name__", None) == "tests.test_fm_holder"
+        or getattr(h, "__module__", None) == "tests.test_fm_holder"
+        for h in holder_seen
+    ), f"stale entries in _holderobjseen: {holder_seen}"
+assert rmod() is None and rcls() is None, "evicted test module/class stayed strongly referenced"
+assert shared_fm.MOD == "orig" and shared_fm.CLS == "orig"
+cfg._ensure_unconfigure()
+print("FM_PROBE_OK")
+"#;
+    let fm_out = Command::new(&python)
+        .args(["-c", fm_probe])
+        .arg(&worker_script)
+        .arg(&fm_repo)
+        .output()
+        .expect("run fm probe");
+    assert!(
+        fm_out.status.success() && String::from_utf8_lossy(&fm_out.stdout).contains("FM_PROBE_OK"),
+        "fm probe failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fm_out.stdout),
+        String::from_utf8_lossy(&fm_out.stderr)
+    );
 
     // 2. End-to-end live warm worker run when real `django` is installed: covers mutated module
     //    global, exhausted module-level generator, mutated class attr, LocMemCache leak, and
