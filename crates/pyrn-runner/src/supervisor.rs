@@ -1515,6 +1515,10 @@ async fn execute_cold_run_inner(
         None
     };
 
+    let spawn_config_is_trusted_base = config_file
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(crate::is_trusted_ephemeral_config_dir);
     let spawn_spec = WorkerSpawnSpec {
         project_root: cfg.project_root.clone(),
         python_exe: effective_python_exe.clone(),
@@ -1540,13 +1544,22 @@ async fn execute_cold_run_inner(
             .unwrap_or_default(),
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
-        extra_pytest_args: crate::discovery::effective_worker_pytest_args_with_env(
-            auth_base_cfg_dir.unwrap_or(&cfg.project_root),
-            &pyrn_cfg,
-            cfg.config_file.as_deref(),
-            &cfg.extra_pytest_args,
-            env_addopts.as_deref(),
-        ),
+        extra_pytest_args: {
+            let mut worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
+                auth_base_cfg_dir.unwrap_or(&cfg.project_root),
+                &pyrn_cfg,
+                cfg.config_file.as_deref(),
+                &cfg.extra_pytest_args,
+                env_addopts.as_deref(),
+            );
+            if spawn_config_is_trusted_base {
+                crate::rebase_pythonpath_overrides_to_project_root(
+                    &mut worker_extra_args,
+                    &cfg.project_root,
+                );
+            }
+            worker_extra_args
+        },
         env_addopts_forwarded: true,
         env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,

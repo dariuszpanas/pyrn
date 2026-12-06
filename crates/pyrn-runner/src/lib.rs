@@ -1255,6 +1255,10 @@ pub async fn execute_unified_run_with_env(
                 base_overrides.push("-o".to_owned());
                 base_overrides.push(format!("pythonpath={}", abs_pp.join(" ")));
             }
+            rebase_pythonpath_overrides_to_project_root(
+                &mut exec_cfg.extra_pytest_args,
+                &project_root,
+            );
             if !base_overrides.is_empty() {
                 base_overrides.extend(exec_cfg.extra_pytest_args);
                 exec_cfg.extra_pytest_args = base_overrides;
@@ -2008,6 +2012,67 @@ pub(crate) fn is_trusted_ephemeral_config_dir(dir: &Path) -> bool {
     trusted_ephemeral_config_dirs()
         .lock()
         .is_ok_and(|set| set.contains(&canon))
+}
+
+pub(crate) fn rebase_pythonpath_overrides_to_project_root(
+    args: &mut [String],
+    project_root: &Path,
+) {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--" {
+            break;
+        }
+        if args[i] == "-o" || args[i] == "--override-ini" {
+            if let Some(spec) = args.get(i + 1).cloned()
+                && let Some(rebased) = rebase_override_ini_pythonpath_spec(&spec, project_root)
+            {
+                args[i + 1] = rebased;
+            }
+            i += 2;
+            continue;
+        } else if let Some(spec) = args[i].strip_prefix("-o=") {
+            if let Some(rebased) = rebase_override_ini_pythonpath_spec(spec, project_root) {
+                args[i] = format!("-o={rebased}");
+            }
+        } else if let Some(spec) = args[i].strip_prefix("--override-ini=") {
+            if let Some(rebased) = rebase_override_ini_pythonpath_spec(spec, project_root) {
+                args[i] = format!("--override-ini={rebased}");
+            }
+        } else if args[i].starts_with("-o") && !args[i].starts_with("--") && args[i].len() > 2 {
+            let spec = &args[i][2..];
+            if let Some(rebased) = rebase_override_ini_pythonpath_spec(spec, project_root) {
+                args[i] = format!("-o{rebased}");
+            }
+        }
+        i += 1;
+    }
+}
+
+fn rebase_override_ini_pythonpath_spec(spec: &str, project_root: &Path) -> Option<String> {
+    let (k, v) = spec.split_once('=')?;
+    if !k.trim().eq_ignore_ascii_case("pythonpath") {
+        return None;
+    }
+    let rebased_entries: Vec<String> = discovery::split_shell_tokens(v)
+        .into_iter()
+        .filter(|tok| !tok.is_empty())
+        .map(|entry| {
+            let candidate = Path::new(&entry);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                project_root.join(candidate)
+            };
+            let s = full.to_string_lossy().replace('\\', "/");
+            if s.chars().any(char::is_whitespace) {
+                format!("\"{s}\"")
+            } else {
+                s
+            }
+        })
+        .collect();
+    Some(format!("pythonpath={}", rebased_entries.join(" ")))
 }
 
 struct EphemeralConfigDir {

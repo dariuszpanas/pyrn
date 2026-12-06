@@ -712,4 +712,48 @@ fn base_ref_authority_isolates_cas_across_different_base_configs_and_hits_same_b
         hit_summary.contains("workers=0(all_cached)"),
         "expected second --tia --cache --base -m slow run to hit collection_empty_cache: {hit_empty_json}"
     );
+
+    // 5. Explicit relative `-o pythonpath=src` override under `--tia --base`: must be rebased
+    //    against `project_root` rather than the ephemeral base snapshot directory so imports from
+    //    `src/` succeed instead of failing with `ModuleNotFoundError`.
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(repo.path().join("src/ext_pkg.py"), "MAGIC = 42\n").unwrap();
+    fs::write(
+        repo.path().join("tests/test_src_import.py"),
+        "from ext_pkg import MAGIC\n\ndef test_src_override_import():\n    assert MAGIC == 42\n",
+    )
+    .unwrap();
+    let py_path_override = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--base",
+            "base-ignore",
+            "-w",
+            "1",
+            "--json",
+            "--",
+            "-o",
+            "pythonpath=src",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        py_path_override.status.code(),
+        Some(0),
+        "expected --tia --base -- -o pythonpath=src to resolve src against project_root: stdout={} stderr={}",
+        String::from_utf8_lossy(&py_path_override.stdout),
+        String::from_utf8_lossy(&py_path_override.stderr)
+    );
+    let pp_json: serde_json::Value = serde_json::from_slice(&py_path_override.stdout).unwrap();
+    assert!(
+        pp_json["receipt"]["tests_passed"].as_u64().unwrap_or(0) >= 1,
+        "expected test_src_override_import to pass: {pp_json}"
+    );
 }
