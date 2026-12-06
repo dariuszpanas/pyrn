@@ -9,7 +9,8 @@
 //! - Optional live NDJSON event streaming
 
 use crate::discovery::{
-    DiscoveredFile, DiscoveryEnv, DiscoveryOptions, compute_migrations_hash,
+    DiscoveredFile, DiscoveryEnv, DiscoveryOptions, collect_file_conftest_scopes,
+    compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
     discover_test_files_with_options_and_env, merge_explicit_allowlists, normalize_ignore_entries,
 };
 use crate::isolation::{
@@ -30,7 +31,8 @@ use crate::protocol::{
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{
-    AffinityWorkQueue, LastFailedStore, TimingHistory, WorkUnit, plan_worker_split,
+    AffinityWorkQueue, LastFailedStore, PopDecision, TimingHistory, WorkUnit,
+    compute_unfiltered_whole_files, plan_worker_split, worker_compatible_with_paths,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
@@ -229,6 +231,11 @@ pub struct LiveWorker {
     pub restarts: u32,
     /// Repo-relative test paths already imported in this worker's `sys.modules` (sticky affinity).
     pub warm_files: HashSet<String>,
+    /// Non-isolated (hook-bearing / module-level stateful) subdirectory `conftest.py` parent
+    /// directories imported into this worker's live `pytest` session.
+    pub loaded_subdir_conftests: BTreeSet<PathBuf>,
+    /// True once this worker registered a dynamic pytest plugin during unit collection/execution.
+    pub tainted_dynamic_plugin: bool,
 }
 
 impl LiveWorker {
@@ -578,6 +585,8 @@ pub async fn spawn_worker(
         stderr_buf: stderr_capture.buf,
         restarts,
         warm_files: HashSet::new(),
+        loaded_subdir_conftests: BTreeSet::new(),
+        tainted_dynamic_plugin: false,
     })
 }
 
@@ -950,6 +959,8 @@ pub async fn spawn_worker_pool(
             stderr_buf: lw.stderr.buf,
             restarts: 0,
             warm_files: HashSet::new(),
+            loaded_subdir_conftests: BTreeSet::new(),
+            tainted_dynamic_plugin: false,
         });
     }
 
@@ -1233,8 +1244,32 @@ async fn execute_cold_run_inner(
         return Ok(report);
     }
 
+    let mut conftest_pythonpath = pyrn_cfg.source_roots.clone();
+    if let Some(ref raw_pp) = env_pythonpath
+        && !raw_pp.trim().is_empty()
+    {
+        for entry in std::env::split_paths(raw_pp).filter(|p| !p.as_os_str().is_empty()) {
+            let s = entry.to_string_lossy().into_owned();
+            if !conftest_pythonpath.contains(&s) {
+                conftest_pythonpath.push(s);
+            }
+        }
+    }
+    let pytest_supports_isolated_conftests = detect_pytest_supports_isolated_subdir_conftests(
+        &cfg.project_root,
+        &effective_python_exe,
+        env_pythonpath.as_deref(),
+        Some(&merged_env),
+    );
+    let file_conftest_scopes = collect_file_conftest_scopes(
+        &cfg.project_root,
+        &files,
+        pytest_supports_isolated_conftests,
+        &conftest_pythonpath,
+    );
+
     let (queue, herm_units, sqlite_units) =
-        AffinityWorkQueue::build_with_nodeid_filters_priority_and_empty_candidates(
+        AffinityWorkQueue::build_with_nodeid_filters_priority_empty_and_conftests(
             &files,
             &history,
             initial_budget.selected_workers,
@@ -1243,6 +1278,7 @@ async fn execute_cold_run_inner(
             exclude_nodeids_by_file,
             priority_files.as_ref(),
             cfg.priority_empty_candidates.as_ref(),
+            file_conftest_scopes,
         );
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();
@@ -1475,7 +1511,26 @@ async fn execute_cold_run_inner(
             .filter(|r| !r.nodeid.starts_with(SESSION_TEARDOWN_NODEID_PREFIX))
             .cloned()
             .collect();
-        history.update_and_save(&cache.timings_path, &real_results);
+        let total_failures_and_errors = report
+            .failed
+            .saturating_add(report.errors)
+            .saturating_add(report.crashed)
+            .saturating_add(report.timed_out);
+        let whole_files = compute_unfiltered_whole_files(
+            &files,
+            &nodeid_filters_by_file,
+            exclude_nodeids_by_file,
+            cfg.markers.as_deref(),
+            cfg.keyword.as_deref(),
+            &spawn_spec.extra_pytest_args,
+            cfg.maxfail,
+            report.deselected,
+            report.total_collected,
+            &real_results,
+            &report.collection_errors,
+            total_failures_and_errors,
+        );
+        history.update_and_save_for_whole_files(&cache.timings_path, &real_results, &whole_files);
         let ran_partial_subset = !cfg.targets.is_empty()
             || cfg.markers.is_some()
             || cfg.keyword.is_some()
@@ -2012,10 +2067,54 @@ impl PoolExecState {
                         }
                         still_failing = true;
                         let mut sub_seq = 0usize;
+                        let conftest_scopes_snap = {
+                            let q = self.shared_queue.lock().await;
+                            q.file_conftest_scopes().clone()
+                        };
                         while !remaining_nodeids.is_empty() {
-                            let Some(mut w) = worker_pool.pop() else {
+                            let file_slice = std::slice::from_ref(file);
+                            let chosen_idx = worker_pool.iter().rposition(|cand| {
+                                worker_compatible_with_paths(
+                                    &cand.loaded_subdir_conftests,
+                                    cand.tainted_dynamic_plugin,
+                                    file_slice,
+                                    &conftest_scopes_snap,
+                                )
+                            });
+                            let mut w = if let Some(idx) = chosen_idx {
+                                worker_pool.swap_remove(idx)
+                            } else if let Some(old_w) = worker_pool.pop() {
+                                let slot = old_w.slot_index;
+                                let lane = old_w.lane;
+                                let next_gen = old_w.restarts + 1;
+                                old_w.graceful_shutdown().await;
+                                let (rspec, rlst) = match TcpListener::bind("127.0.0.1:0").await {
+                                    Ok(l) => match l.local_addr() {
+                                        Ok(addr) => {
+                                            let mut s = spawn_spec.clone();
+                                            s.port = addr.port();
+                                            (s, Arc::new(Mutex::new(l)))
+                                        }
+                                        Err(_) => (spawn_spec.clone(), Arc::clone(listener)),
+                                    },
+                                    Err(_) => (spawn_spec.clone(), Arc::clone(listener)),
+                                };
+                                let Ok(fresh_w) =
+                                    spawn_worker(&rspec, &rlst, slot, lane, next_gen).await
+                                else {
+                                    break;
+                                };
+                                fresh_w
+                            } else {
                                 break;
                             };
+                            if let Some(sc) = conftest_scopes_snap
+                                .get(file.as_str())
+                                .or_else(|| conftest_scopes_snap.get(&file.replace('\\', "/")))
+                            {
+                                w.loaded_subdir_conftests
+                                    .extend(sc.non_isolated_conftests.iter().cloned());
+                            }
                             sub_seq += 1;
                             let unit = WorkUnit {
                                 unit_id: format!("flake-r{attempt}-s{sub_seq}"),
@@ -2070,6 +2169,7 @@ impl PoolExecState {
                             };
                             if rerun.dynamic_plugin_registered {
                                 self.shared_dynamic_plugin.store(true, Ordering::Release);
+                                w.tainted_dynamic_plugin = true;
                             }
                             if rerun.session_finalization_required {
                                 self.shared_session_finalization
@@ -2371,6 +2471,10 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         booting.insert(lw.worker_id.clone(), lw);
     }
 
+    let mut queue = queue;
+    for (slot_idx, &lane) in lanes.iter().enumerate() {
+        queue.register_worker_slot(slot_idx, lane, BTreeSet::new(), false);
+    }
     let state = PoolExecState::new(queue, &respawn_spec, cfg, expected_count, t_start);
     let initial_general_workers = lanes
         .iter()
@@ -2509,6 +2613,8 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                             stderr_buf: lw.stderr.buf,
                             restarts: 0,
                             warm_files: HashSet::new(),
+                            loaded_subdir_conftests: BTreeSet::new(),
+                            tainted_dynamic_plugin: false,
                         };
                         handles.push(state.spawn_worker_task(
                             live,
@@ -2607,6 +2713,15 @@ pub async fn execute_on_pool(
             let _ =
                 invalidate_pycache_for_rel_paths(&prefix, &spawn_spec.project_root, changed_paths);
         }
+    }
+    let mut queue = queue;
+    for w in &workers {
+        queue.register_worker_slot(
+            w.slot_index,
+            w.lane,
+            w.loaded_subdir_conftests.clone(),
+            w.tainted_dynamic_plugin,
+        );
     }
     let state = PoolExecState::new(queue, spawn_spec, cfg, workers_requested, t_start);
     let mut handles = Vec::with_capacity(workers.len());
@@ -2795,17 +2910,102 @@ async fn run_worker_loop(
                 }
             }
         }
-        let maybe_unit = {
+        let pop_decision = {
             let mut q = queue.lock().await;
             if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
-                None
+                PopDecision::Done
             } else {
-                q.pop_for_sticky(worker.lane, &worker.warm_files)
+                q.pop_for_worker(
+                    worker.slot_index,
+                    worker.lane,
+                    &worker.warm_files,
+                    &worker.loaded_subdir_conftests,
+                    worker.tainted_dynamic_plugin,
+                )
             }
         };
         boot_guard.release();
-        let Some(unit) = maybe_unit else {
-            break;
+        let unit = match pop_decision {
+            PopDecision::Run(u) => {
+                let adopted = queue
+                    .lock()
+                    .await
+                    .non_isolated_conftests_for_paths(&u.paths);
+                worker.loaded_subdir_conftests.extend(adopted);
+                u
+            }
+            PopDecision::RecycleWorker => {
+                let slot = worker.slot_index;
+                let lane = worker.lane;
+                let wid = worker.worker_id.clone();
+                let next_gen = worker.restarts + 1;
+                let shut_errs = worker
+                    .graceful_shutdown_collect_errors_async_cleanup()
+                    .await;
+                if !shut_errs.is_empty() {
+                    let mut guard = results.lock().await;
+                    for (idx, msg) in shut_errs.into_iter().enumerate() {
+                        let nodeid = if idx == 0 {
+                            format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid}>")
+                        } else {
+                            format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid}#{idx}>")
+                        };
+                        if ndjson {
+                            emit_stream(&StreamEvent::TestFinished {
+                                nodeid: nodeid.clone(),
+                                outcome: TestOutcome::Error,
+                                duration_ms: 0.0,
+                                worker_id: wid.clone(),
+                                fast_path: false,
+                            });
+                        }
+                        guard.push(TestRecord {
+                            nodeid,
+                            outcome: TestOutcome::Error,
+                            setup_ms: 0.0,
+                            call_ms: 0.0,
+                            teardown_ms: 0.0,
+                            total_ms: 0.0,
+                            worker_id: wid.clone(),
+                            lane,
+                            fast_path: false,
+                            attempts: 1,
+                            longrepr: Some(msg),
+                        });
+                        let _ =
+                            record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1);
+                    }
+                }
+                let (rspec, rlst) = match TcpListener::bind("127.0.0.1:0").await {
+                    Ok(l) => match l.local_addr() {
+                        Ok(addr) => {
+                            let mut s = spawn_spec.clone();
+                            s.port = addr.port();
+                            (s, Arc::new(Mutex::new(l)))
+                        }
+                        Err(_) => (spawn_spec.clone(), Arc::clone(&listener)),
+                    },
+                    Err(_) => (spawn_spec.clone(), Arc::clone(&listener)),
+                };
+                match spawn_worker(&rspec, &rlst, slot, lane, next_gen).await {
+                    Ok(new_w) => {
+                        worker = new_w;
+                        pending_changed_paths.clear();
+                        continue;
+                    }
+                    Err(err) => {
+                        queue.lock().await.unregister_worker_slot(slot);
+                        collect_errors
+                            .lock()
+                            .await
+                            .push(format!("worker {wid} recycle failed: {err}"));
+                        let _ =
+                            record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1);
+                        return (None, stats);
+                    }
+                }
+            }
+            PopDecision::Done => break,
         };
         did_work = true;
         let _busy_guard = progress.worker_busy_guard();
@@ -2935,6 +3135,13 @@ async fn run_worker_loop(
                         deselected_counter.fetch_add(deselected, Ordering::Relaxed);
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
+                            worker.tainted_dynamic_plugin = true;
+                            queue.lock().await.register_worker_slot(
+                                worker.slot_index,
+                                worker.lane,
+                                worker.loaded_subdir_conftests.clone(),
+                                true,
+                            );
                         }
                         if !empty_files.is_empty() {
                             empty_files_store.lock().await.extend(empty_files);
@@ -2954,6 +3161,13 @@ async fn run_worker_loop(
                         stats.collect_ms += collect_ms;
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
+                            worker.tainted_dynamic_plugin = true;
+                            queue.lock().await.register_worker_slot(
+                                worker.slot_index,
+                                worker.lane,
+                                worker.loaded_subdir_conftests.clone(),
+                                true,
+                            );
                         }
                         collect_errors
                             .lock()
@@ -3038,6 +3252,13 @@ async fn run_worker_loop(
                     } => {
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
+                            worker.tainted_dynamic_plugin = true;
+                            queue.lock().await.register_worker_slot(
+                                worker.slot_index,
+                                worker.lane,
+                                worker.loaded_subdir_conftests.clone(),
+                                true,
+                            );
                         }
                         for p in &unit.paths {
                             worker.warm_files.insert(p.clone());
@@ -3242,6 +3463,7 @@ async fn run_worker_loop(
                 || !try_respawn(&mut worker, &mut stats, &spawn_spec, &listener, &reason).await
             {
                 worker_alive = false;
+                queue.lock().await.unregister_worker_slot(worker.slot_index);
                 if !unit_failures_to_verify.is_empty() {
                     record_failure_and_notify(
                         &failure_count,

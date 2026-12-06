@@ -29,6 +29,13 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Preserve warm daemon worker pools across multi-`conftest.py` suites on pytest 9.2+ when
+  subdirectory `conftest.py` files define only isolated fixtures, track hook-bearing or stateful
+  subdirectory `conftest.py` scopes per worker rather than globally, add verified `[pytest11]`
+  sharding summaries for `pytest-django`, `hypothesis`, and `faker` (distinguishing plugin startup
+  `pytest_configure` hooks from `autouse` `scope="module"` fixtures while keeping stateful Django
+  `TestCase` / `TransactionTestCase` subclasses unsharded), and update `TimingHistory.file_ms` only
+  on unfiltered whole-file runs (`#152`).
 - Harden the wheel launcher (`pyrn.entrypoint`) to wait across `KeyboardInterrupt` via
   `subprocess.Popen` so the Rust supervisor completes worker, daemon, and sandbox cleanup on
   `Ctrl-C` and report binary-launch `OSError`s with exit code `2`; stage locked Windows `.exe`

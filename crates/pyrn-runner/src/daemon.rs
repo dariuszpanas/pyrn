@@ -13,8 +13,9 @@
 
 use crate::compute_runtime_env_fingerprint;
 use crate::discovery::{
-    DiscoveredFile, DiscoveryEnv, DiscoveryOptions, RepoFingerprint,
-    collect_configured_report_output_paths_with_env, compute_migrations_hash,
+    DiscoveryEnv, DiscoveryOptions, RepoFingerprint,
+    collect_configured_report_output_paths_with_env, collect_file_conftest_scopes,
+    compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
     diff_changed_test_files, discover_test_files_with_options_and_env, merge_explicit_allowlists,
     normalize_ignore_entries, resolve_targets, scan_repo_fingerprint_excluding,
 };
@@ -23,18 +24,20 @@ use crate::isolation::{
     CacheLayout, clean_canonical_path, extract_config_file_from_addopts,
     extract_config_file_from_args, generate_auth_token, has_non_empty_cov_filters,
     invalidate_pycache_for_dirs, invalidate_pycache_for_rel_paths,
-    merge_and_report_coverage_shards_with_env, path_is_within, prepare_pycache_prefix,
-    prepare_short_sandbox_root, resolve_cov_config, short_sandbox_root, validate_cov_fail_under,
-    validate_cov_filters, validate_cov_report_specs, write_private_file_atomic,
+    merge_and_report_coverage_shards_with_env, prepare_pycache_prefix, prepare_short_sandbox_root,
+    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
+    validate_cov_report_specs, write_private_file_atomic,
 };
 use crate::progress::DaemonProgressGuard;
 use crate::protocol::{
     ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, DaemonRunOverrides,
     ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures, ResourceLane, RunReport, SlotRole,
-    WorkerCommand, WorkerEvent,
+    TestRecord, WorkerCommand, WorkerEvent,
 };
 use crate::resources::{ResourceBudget, detect_worker_budget};
-use crate::scheduler::{AffinityWorkQueue, LastFailedStore, TimingHistory};
+use crate::scheduler::{
+    AffinityWorkQueue, LastFailedStore, TimingHistory, compute_unfiltered_whole_files,
+};
 use crate::supervisor::{
     ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports,
     empty_report, execute_on_pool, finalize_worker_sessions, find_daemon_root_seed_anchor,
@@ -215,8 +218,6 @@ struct DaemonRuntime {
     active_config_file: Option<PathBuf>,
     active_extra_pytest_args: Vec<String>,
     active_passthrough_stdout: bool,
-    /// Subdirectory `conftest.py` parent directories loaded by warm workers since the last recycle.
-    loaded_subdir_conftests: BTreeSet<PathBuf>,
     /// Explicitly configured report/coverage output paths excluded from repository fingerprinting.
     excluded_report_outputs: BTreeSet<PathBuf>,
     /// True once at least one run executed on the current warm pool (so subsequent `--cov` runs
@@ -355,48 +356,131 @@ fn build_env_overrides_for_pool(
     overrides
 }
 
-fn collect_subdir_conftest_dirs(canon_root: &Path, files: &[DiscoveredFile]) -> BTreeSet<PathBuf> {
-    let mut dirs = BTreeSet::new();
-    for f in files {
-        let abs = clean_canonical_path(
-            fs::canonicalize(&f.abs_path).unwrap_or_else(|_| f.abs_path.clone()),
-        );
-        let mut cur = abs.parent();
-        while let Some(dir) = cur {
-            if dir == canon_root || !path_is_within(dir, canon_root) {
-                break;
-            }
-            if dir.join("conftest.py").is_file() {
-                dirs.insert(dir.to_path_buf());
-            }
-            cur = dir.parent();
-        }
-    }
-    dirs
-}
+async fn recycle_incompatible_pool_workers(
+    pool: &mut Vec<LiveWorker>,
+    queue: &AffinityWorkQueue,
+    spawn_spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+) -> Result<u64> {
+    let mut rec_ms = 0u64;
 
-fn loaded_conftests_compatible_with_files(
-    loaded_subdir_conftests: &BTreeSet<PathBuf>,
-    files: &[DiscoveredFile],
-) -> bool {
-    if loaded_subdir_conftests.is_empty() || files.is_empty() {
-        return true;
+    if queue.has_serial_external()
+        && let Some(pos) = pool
+            .iter()
+            .position(|w| w.lane == ResourceLane::SerialExternal)
+        && queue.serial_worker_needs_recycle(
+            &pool[pos].loaded_subdir_conftests,
+            pool[pos].tainted_dynamic_plugin,
+        )
+    {
+        let t0 = Instant::now();
+        let old = pool.remove(pos);
+        old.graceful_shutdown().await;
+        rec_ms += t0.elapsed().as_millis() as u64;
     }
-    let parents: Vec<PathBuf> = files
+
+    let any_tainted_general = pool.iter().any(|w| {
+        w.lane != ResourceLane::SerialExternal
+            && (!w.loaded_subdir_conftests.is_empty() || w.tainted_dynamic_plugin)
+    });
+    if !any_tainted_general {
+        return Ok(rec_ms);
+    }
+
+    let worker_tuples: Vec<(ResourceLane, BTreeSet<PathBuf>, bool)> = pool
         .iter()
-        .map(|f| {
-            let abs = clean_canonical_path(
-                fs::canonicalize(&f.abs_path).unwrap_or_else(|_| f.abs_path.clone()),
-            );
-            abs.parent().map(Path::to_path_buf).unwrap_or(abs)
+        .map(|w| {
+            (
+                w.lane,
+                w.loaded_subdir_conftests.clone(),
+                w.tainted_dynamic_plugin,
+            )
         })
         .collect();
-    for loaded_dir in loaded_subdir_conftests {
-        if !parents.iter().all(|p| path_is_within(p, loaded_dir)) {
-            return false;
+    let uncovered = queue.count_uncovered_general_scopes(&worker_tuples);
+    if uncovered == 0 {
+        return Ok(rec_ms);
+    }
+
+    // 1. Prefer recycling tainted workers that have zero compatible units in this run.
+    let mut recycle_indices: Vec<usize> = Vec::new();
+    for (idx, w) in pool.iter().enumerate() {
+        if recycle_indices.len() >= uncovered {
+            break;
+        }
+        if w.lane != ResourceLane::SerialExternal
+            && (!w.loaded_subdir_conftests.is_empty() || w.tainted_dynamic_plugin)
+            && !queue.general_worker_has_compatible_work(
+                &w.loaded_subdir_conftests,
+                w.tainted_dynamic_plugin,
+            )
+        {
+            recycle_indices.push(idx);
         }
     }
-    true
+
+    // 2. If still uncovered, recycle duplicate owners sharing the exact same non-empty conftest
+    //    scope while keeping at least one warm owner per active scope.
+    if recycle_indices.len() < uncovered {
+        let mut seen_scopes: BTreeSet<BTreeSet<PathBuf>> = BTreeSet::new();
+        for (idx, w) in pool.iter().enumerate() {
+            if recycle_indices.contains(&idx) || w.lane == ResourceLane::SerialExternal {
+                continue;
+            }
+            if w.tainted_dynamic_plugin {
+                if recycle_indices.len() < uncovered {
+                    recycle_indices.push(idx);
+                }
+                continue;
+            }
+            if !w.loaded_subdir_conftests.is_empty()
+                && !seen_scopes.insert(w.loaded_subdir_conftests.clone())
+                && recycle_indices.len() < uncovered
+            {
+                recycle_indices.push(idx);
+            }
+        }
+    }
+
+    if recycle_indices.is_empty() {
+        return Ok(rec_ms);
+    }
+
+    let t0 = Instant::now();
+    recycle_indices.sort_unstable_by(|a, b| b.cmp(a));
+    let mut handles = Vec::with_capacity(recycle_indices.len());
+    for idx in recycle_indices {
+        let old = pool.swap_remove(idx);
+        let slot = old.slot_index;
+        let lane = old.lane;
+        let next_gen = old.restarts + 1;
+        let spec = spawn_spec.clone();
+        let lst = Arc::clone(listener);
+        handles.push(tokio::spawn(async move {
+            old.graceful_shutdown().await;
+            let (rspec, rlst) = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(l) => match l.local_addr() {
+                    Ok(addr) => {
+                        let mut s = spec.clone();
+                        s.port = addr.port();
+                        (s, Arc::new(Mutex::new(l)))
+                    }
+                    Err(_) => (spec, lst),
+                },
+                Err(_) => (spec, lst),
+            };
+            spawn_worker(&rspec, &rlst, slot, lane, next_gen).await
+        }));
+    }
+    for h in handles {
+        let fresh = h
+            .await
+            .context("selective daemon worker recycle panicked")??;
+        pool.push(fresh);
+    }
+    pool.sort_by_key(|w| w.slot_index);
+    rec_ms += t0.elapsed().as_millis() as u64;
+    Ok(rec_ms)
 }
 
 /// Start the warm persistent daemon server (runs until `daemon stop` or Ctrl-C).
@@ -620,7 +704,6 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         active_config_file: config_file,
         active_extra_pytest_args,
         active_passthrough_stdout: false,
-        loaded_subdir_conftests: BTreeSet::new(),
         excluded_report_outputs,
         pool_has_executed_runs: false,
     };
@@ -946,7 +1029,6 @@ async fn handle_daemon_connection(
                                     "[pyrn daemon] post-run worker reset failed (will respawn on next run): {err}"
                                 );
                                 rt.pool.clear();
-                                rt.loaded_subdir_conftests.clear();
                                 rt.pool_has_executed_runs = false;
                             }
                         }
@@ -955,7 +1037,6 @@ async fn handle_daemon_connection(
                 }
                 Err(err) => {
                     if rt.pool.is_empty() {
-                        rt.loaded_subdir_conftests.clear();
                         rt.pool_has_executed_runs = false;
                     }
                     update_snapshot(&status_snapshot, &rt);
@@ -1286,6 +1367,30 @@ async fn execute_daemon_run_locked(
         ));
     }
 
+    let mut conftest_pythonpath = effective_pyrn_cfg.source_roots.clone();
+    if let Some(raw_pp) = effective_pythonpath
+        && !raw_pp.trim().is_empty()
+    {
+        for entry in std::env::split_paths(raw_pp).filter(|p| !p.as_os_str().is_empty()) {
+            let s = entry.to_string_lossy().into_owned();
+            if !conftest_pythonpath.contains(&s) {
+                conftest_pythonpath.push(s);
+            }
+        }
+    }
+    let pytest_supports_isolated_conftests = detect_pytest_supports_isolated_subdir_conftests(
+        &rt.canon_root,
+        &effective_python_exe,
+        effective_pythonpath,
+        Some(&effective_env_normalized),
+    );
+    let file_conftest_scopes = collect_file_conftest_scopes(
+        &rt.canon_root,
+        &files,
+        pytest_supports_isolated_conftests,
+        &conftest_pythonpath,
+    );
+
     let base_parallel_count = rt
         .pool
         .iter()
@@ -1294,8 +1399,6 @@ async fn execute_daemon_run_locked(
     let flags_changed = effective_config_file != rt.active_config_file
         || effective_raw_extra_args != rt.active_extra_pytest_args
         || params.passthrough_stdout != rt.active_passthrough_stdout;
-    let conftest_incompatible =
-        !loaded_conftests_compatible_with_files(&rt.loaded_subdir_conftests, &files);
     // When `--cov` is requested on a pool that already imported repo modules in an earlier run,
     // recycle fresh workers so module-level `def`/`class`/import lines are accurately measured.
     let cov_needs_fresh_imports = effective_cov_sysmon && rt.pool_has_executed_runs;
@@ -1304,14 +1407,12 @@ async fn execute_daemon_run_locked(
         || runtime_env_changed
         || env_changed
         || flags_changed
-        || conftest_incompatible
         || cov_needs_fresh_imports
         || base_parallel_count < rt.base_lanes.len();
 
     if must_recycle {
         let t_rec = Instant::now();
         shutdown_pool_parallel(&mut rt.pool).await;
-        rt.loaded_subdir_conftests.clear();
         rt.pool_has_executed_runs = false;
 
         if let Some((ref interp_fp, _)) = new_runtime_env {
@@ -1395,7 +1496,7 @@ async fn execute_daemon_run_locked(
         }
     }
 
-    let (queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters_and_priority(
+    let (queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters_priority_empty_and_conftests(
         &files,
         &rt.history,
         rt.base_lanes.len(),
@@ -1403,6 +1504,8 @@ async fn execute_daemon_run_locked(
         &nodeid_filters_by_file,
         params.exclude_nodeids_by_file.as_ref(),
         priority_files.as_ref(),
+        None,
+        file_conftest_scopes,
     );
 
     if queue.remaining() == 0 {
@@ -1438,6 +1541,16 @@ async fn execute_daemon_run_locked(
             },
             None,
         ));
+    }
+
+    if !must_recycle {
+        pool_ready_ms += recycle_incompatible_pool_workers(
+            &mut rt.pool,
+            &queue,
+            &rt.spawn_spec,
+            &rt.worker_listener,
+        )
+        .await?;
     }
 
     // Lazily spawn a dedicated `ResourceLane::SerialExternal` worker whenever `serial_markers`
@@ -1532,7 +1645,6 @@ async fn execute_daemon_run_locked(
         priority_empty_candidates: None,
     };
 
-    let run_subdir_conftests = collect_subdir_conftest_dirs(&rt.canon_root, &files);
     let taken_pool: Vec<LiveWorker> = std::mem::take(&mut rt.pool);
     let (mut report, mut surviving) = execute_on_pool(
         taken_pool,
@@ -1550,14 +1662,12 @@ async fn execute_daemon_run_locked(
     )
     .await?;
 
-    rt.loaded_subdir_conftests.extend(run_subdir_conftests);
     rt.pool_has_executed_runs = true;
 
     // Custom completion validation must run before the client sees success. Such
     // sessions cannot stay warm; the next request transparently starts a new pool.
     if report.session_finalization_required == Some(true) {
         finalize_worker_sessions(std::mem::take(&mut surviving), &mut report, &run_cfg).await;
-        rt.loaded_subdir_conftests.clear();
         rt.pool_has_executed_runs = false;
     }
 
@@ -1650,8 +1760,36 @@ async fn execute_daemon_run_locked(
         });
     report.daemon_startup_env = Some(startup_env);
     if !params.collect_only {
-        rt.history
-            .update_and_save(&rt.cache.timings_path, &report.results);
+        let real_results: Vec<TestRecord> = report
+            .results
+            .iter()
+            .filter(|r| !r.nodeid.starts_with("<session teardown:"))
+            .cloned()
+            .collect();
+        let total_failures_and_errors = report
+            .failed
+            .saturating_add(report.errors)
+            .saturating_add(report.crashed)
+            .saturating_add(report.timed_out);
+        let whole_files = compute_unfiltered_whole_files(
+            &files,
+            &nodeid_filters_by_file,
+            params.exclude_nodeids_by_file.as_ref(),
+            run_cfg.markers.as_deref(),
+            run_cfg.keyword.as_deref(),
+            &run_cfg.extra_pytest_args,
+            run_cfg.maxfail,
+            report.deselected,
+            report.total_collected,
+            &real_results,
+            &report.collection_errors,
+            total_failures_and_errors,
+        );
+        rt.history.update_and_save_for_whole_files(
+            &rt.cache.timings_path,
+            &real_results,
+            &whole_files,
+        );
         let ran_partial_subset = !run_cfg.targets.is_empty()
             || run_cfg.markers.is_some()
             || run_cfg.keyword.is_some()
@@ -1662,7 +1800,7 @@ async fn execute_daemon_run_locked(
                 .exclude_nodeids_by_file
                 .as_ref()
                 .is_some_and(|m| !m.is_empty());
-        last_failed_store.update_from_results(&report.results, ran_partial_subset);
+        last_failed_store.update_from_results(&real_results, ran_partial_subset);
         last_failed_store.save(&rt.cache.last_failed_path);
     }
     rt.runs_served += 1;

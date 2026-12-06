@@ -1,12 +1,12 @@
 //! Resource- & Fixture-Affinity LPT Scheduler with dynamic work-stealing,
 //! safe deterministic sub-file sharding for heavy-tail files, and historical timing persistence.
 
-use crate::discovery::DiscoveredFile;
+use crate::discovery::{DiscoveredFile, FileConftestScope};
 use crate::protocol::{ResourceLane, TestRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Persisted historical duration data (stored in external cache dir, NEVER in target repo).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -27,15 +27,41 @@ impl TimingHistory {
     }
 
     pub fn update_and_save(&mut self, path: &Path, results: &[TestRecord]) {
+        self.update_and_save_internal(path, results, None);
+    }
+
+    /// Update `test_ms` for all real test records while updating `file_ms` strictly for files in
+    /// `whole_files` (unfiltered whole-file executions without nodeid subsets, `-k`/`-m`,
+    /// `--deselect`, CAS exclusions, or early `--maxfail` aborts).
+    pub fn update_and_save_for_whole_files(
+        &mut self,
+        path: &Path,
+        results: &[TestRecord],
+        whole_files: &BTreeSet<String>,
+    ) {
+        self.update_and_save_internal(path, results, Some(whole_files));
+    }
+
+    fn update_and_save_internal(
+        &mut self,
+        path: &Path,
+        results: &[TestRecord],
+        whole_files: Option<&BTreeSet<String>>,
+    ) {
         let mut per_file_sum: BTreeMap<String, f64> = BTreeMap::new();
         for r in results {
+            if r.nodeid.starts_with('<') {
+                continue;
+            }
             let file_part = r
                 .nodeid
                 .split("::")
                 .next()
                 .unwrap_or(&r.nodeid)
                 .replace('\\', "/");
-            *per_file_sum.entry(file_part).or_insert(0.0) += r.total_ms;
+            if whole_files.is_none_or(|wf| wf.contains(&file_part)) {
+                *per_file_sum.entry(file_part).or_insert(0.0) += r.total_ms;
+            }
 
             let prev = self.test_ms.get(&r.nodeid).copied();
             let updated = match prev {
@@ -236,12 +262,170 @@ pub struct WorkUnit {
     pub priority: bool,
 }
 
+/// Outcome of popping the next unit for a worker when per-worker subdirectory `conftest.py`
+/// isolation scopes are active.
+#[derive(Debug)]
+pub enum PopDecision {
+    Run(WorkUnit),
+    RecycleWorker,
+    Done,
+}
+
+fn worker_pytest_args_have_item_filter(tokens: &[String]) -> bool {
+    tokens.iter().take_while(|a| a.as_str() != "--").any(|tok| {
+        tok == "-k"
+            || tok == "-m"
+            || tok == "--deselect"
+            || tok == "--lf"
+            || tok == "--last-failed"
+            || tok == "--sw"
+            || tok == "--stepwise"
+            || tok.starts_with("--deselect=")
+            || (tok.starts_with("-k") && !tok.starts_with("--"))
+            || (tok.starts_with("-m") && !tok.starts_with("--"))
+    })
+}
+
+fn worker_pytest_args_maxfail(tokens: &[String]) -> Option<usize> {
+    let mut limit: Option<usize> = None;
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "-x" || tok == "--exitfirst" {
+            limit = Some(1);
+        } else if tok == "--maxfail" {
+            if let Some(next) = tokens.get(idx + 1) {
+                if let Ok(n) = next.trim().parse::<usize>()
+                    && n > 0
+                {
+                    limit = Some(n);
+                }
+                idx += 1;
+            }
+        } else if let Some(val) = tok.strip_prefix("--maxfail=")
+            && let Ok(n) = val.trim().parse::<usize>()
+            && n > 0
+        {
+            limit = Some(n);
+        }
+        idx += 1;
+    }
+    limit
+}
+
+/// Compute the subset of scheduled `files` whose tests executed completely and without any
+/// item-level filtering, CAS negative skip-list, collection error, or `--maxfail` early abort.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn compute_unfiltered_whole_files(
+    files: &[DiscoveredFile],
+    nodeid_filters_by_file: &BTreeMap<String, Vec<String>>,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    markers: Option<&str>,
+    keyword: Option<&str>,
+    effective_worker_args: &[String],
+    maxfail: Option<usize>,
+    deselected: usize,
+    total_collected: usize,
+    real_results: &[TestRecord],
+    collection_errors: &[String],
+    total_failures_and_errors: usize,
+) -> BTreeSet<String> {
+    if markers.is_some_and(|m| !m.trim().is_empty())
+        || keyword.is_some_and(|k| !k.trim().is_empty())
+        || deselected > 0
+        || worker_pytest_args_have_item_filter(effective_worker_args)
+    {
+        return BTreeSet::new();
+    }
+    let effective_maxfail = maxfail
+        .filter(|&n| n > 0)
+        .or_else(|| worker_pytest_args_maxfail(effective_worker_args));
+    let aborted = effective_maxfail.is_some_and(|limit| {
+        total_failures_and_errors.saturating_add(collection_errors.len()) >= limit
+    }) || (total_collected > 0 && real_results.len() < total_collected);
+    if aborted {
+        return BTreeSet::new();
+    }
+
+    let mut faulted_files: BTreeSet<String> = BTreeSet::new();
+    for err in collection_errors {
+        let extracted = extract_collection_error_paths(err);
+        if extracted.is_empty() {
+            // Unattributed global/worker-level collection or respawn failure: fail closed rather
+            // than risking partial-shard timing updates on files whose remaining shards never ran.
+            return BTreeSet::new();
+        }
+        faulted_files.extend(extracted);
+    }
+    for r in real_results {
+        if r.nodeid.starts_with('<') {
+            for p in extract_collection_error_paths(&r.nodeid) {
+                faulted_files.insert(p);
+            }
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    for f in files {
+        let has_nodeid_filter = nodeid_filters_by_file
+            .get(&f.rel_path)
+            .is_some_and(|v| !v.is_empty());
+        let has_exclusions = exclude_nodeids_by_file
+            .and_then(|m| m.get(&f.rel_path))
+            .is_some_and(|v| !v.is_empty());
+        if !has_nodeid_filter && !has_exclusions && !faulted_files.contains(&f.rel_path) {
+            out.insert(f.rel_path.clone());
+        }
+    }
+    out
+}
+
+/// Return `true` when a worker whose session has loaded `loaded_subdir_conftests` (and dynamic
+/// plugin flag `tainted_dynamic_plugin`) can execute all files in `paths` without leaking
+/// sibling `conftest.py` hooks or module-level state.
+#[must_use]
+pub fn worker_compatible_with_paths(
+    loaded_subdir_conftests: &BTreeSet<PathBuf>,
+    tainted_dynamic_plugin: bool,
+    paths: &[String],
+    file_conftest_scopes: &HashMap<String, FileConftestScope>,
+) -> bool {
+    if tainted_dynamic_plugin {
+        return false;
+    }
+    if loaded_subdir_conftests.is_empty() {
+        return true;
+    }
+    for rel in paths {
+        let norm = rel.replace('\\', "/");
+        let Some(scope) = file_conftest_scopes
+            .get(rel.as_str())
+            .or_else(|| file_conftest_scopes.get(&norm))
+        else {
+            return false;
+        };
+        if !loaded_subdir_conftests
+            .iter()
+            .all(|loaded_dir| crate::isolation::path_is_within(&scope.parent_dir, loaded_dir))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Affinity-partitioned LPT work-stealing queue.
 #[derive(Debug)]
 pub struct AffinityWorkQueue {
     hermetic: VecDeque<WorkUnit>,
     sqlite_django: VecDeque<WorkUnit>,
     serial_external: VecDeque<WorkUnit>,
+    file_conftest_scopes: HashMap<String, FileConftestScope>,
+    active_worker_slots: BTreeMap<usize, (ResourceLane, BTreeSet<PathBuf>, bool)>,
 }
 
 impl AffinityWorkQueue {
@@ -340,6 +524,33 @@ impl AffinityWorkQueue {
         exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
         priority_files: Option<&BTreeSet<String>>,
         empty_candidates: Option<&BTreeSet<String>>,
+    ) -> (Self, usize, usize) {
+        Self::build_with_nodeid_filters_priority_empty_and_conftests(
+            files,
+            history,
+            workers,
+            shard_heavy,
+            nodeid_filters_by_file,
+            exclude_nodeids_by_file,
+            priority_files,
+            empty_candidates,
+            HashMap::new(),
+        )
+    }
+
+    /// Build LPT-ordered work units with optional `--ff` priority files, pure-static empty
+    /// collection candidates, and per-file subdirectory `conftest.py` isolation scopes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_nodeid_filters_priority_empty_and_conftests(
+        files: &[DiscoveredFile],
+        history: &TimingHistory,
+        workers: usize,
+        shard_heavy: bool,
+        nodeid_filters_by_file: &BTreeMap<String, Vec<String>>,
+        exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+        priority_files: Option<&BTreeSet<String>>,
+        empty_candidates: Option<&BTreeSet<String>>,
+        file_conftest_scopes: HashMap<String, FileConftestScope>,
     ) -> (Self, usize, usize) {
         let mut hermetic_units = Vec::new();
         let mut sqlite_units = Vec::new();
@@ -615,14 +826,31 @@ impl AffinityWorkQueue {
         // collection and fixture-manager setup overhead while preserving LPT load balance.
         // Package-fixture units stay isolated from unrelated batching so package scopes
         // remain strictly bounded to their owning WorkUnit.
-        hermetic_units = batch_small_units(hermetic_units, planning_workers, history, &mut next_id);
-        sqlite_units = batch_small_units(sqlite_units, planning_workers, history, &mut next_id);
+        hermetic_units = batch_small_units(
+            hermetic_units,
+            planning_workers,
+            history,
+            &file_conftest_scopes,
+            &mut next_id,
+        );
+        sqlite_units = batch_small_units(
+            sqlite_units,
+            planning_workers,
+            history,
+            &file_conftest_scopes,
+            &mut next_id,
+        );
         hermetic_units.extend(package_hermetic_units);
         sqlite_units.extend(package_sqlite_units);
         serial_units.extend(package_serial_units);
-        hermetic_units.extend(batch_empty_candidate_units(empty_herm_units, &mut next_id));
+        hermetic_units.extend(batch_empty_candidate_units(
+            empty_herm_units,
+            &file_conftest_scopes,
+            &mut next_id,
+        ));
         sqlite_units.extend(batch_empty_candidate_units(
             empty_sqlite_units,
+            &file_conftest_scopes,
             &mut next_id,
         ));
 
@@ -649,8 +877,398 @@ impl AffinityWorkQueue {
             hermetic: VecDeque::from(hermetic_units),
             sqlite_django: VecDeque::from(sqlite_units),
             serial_external: VecDeque::from(serial_units),
+            file_conftest_scopes,
+            active_worker_slots: BTreeMap::new(),
         };
         (queue, total_hermetic, total_sqlite)
+    }
+
+    pub fn register_worker_slot(
+        &mut self,
+        slot_index: usize,
+        lane: ResourceLane,
+        loaded_subdir_conftests: BTreeSet<PathBuf>,
+        tainted_dynamic_plugin: bool,
+    ) {
+        self.active_worker_slots.insert(
+            slot_index,
+            (lane, loaded_subdir_conftests, tainted_dynamic_plugin),
+        );
+    }
+
+    pub fn unregister_worker_slot(&mut self, slot_index: usize) {
+        self.active_worker_slots.remove(&slot_index);
+    }
+
+    #[must_use]
+    pub fn file_conftest_scopes(&self) -> &HashMap<String, FileConftestScope> {
+        &self.file_conftest_scopes
+    }
+
+    #[must_use]
+    pub fn non_isolated_conftests_for_paths(&self, paths: &[String]) -> BTreeSet<PathBuf> {
+        let mut out = BTreeSet::new();
+        if self.file_conftest_scopes.is_empty() {
+            return out;
+        }
+        for rel in paths {
+            let norm = rel.replace('\\', "/");
+            if let Some(scope) = self
+                .file_conftest_scopes
+                .get(rel.as_str())
+                .or_else(|| self.file_conftest_scopes.get(&norm))
+            {
+                out.extend(scope.non_isolated_conftests.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Return `true` if `serial_external` has queued units incompatible with an existing warm
+    /// `SerialExternal` worker's loaded subdirectory `conftest.py` state.
+    #[must_use]
+    pub fn serial_worker_needs_recycle(
+        &self,
+        loaded_subdir_conftests: &BTreeSet<PathBuf>,
+        tainted_dynamic_plugin: bool,
+    ) -> bool {
+        if self.serial_external.is_empty() {
+            return false;
+        }
+        if tainted_dynamic_plugin {
+            return true;
+        }
+        if loaded_subdir_conftests.is_empty() {
+            return false;
+        }
+        let Some(first) = self.serial_external.front() else {
+            return false;
+        };
+        !worker_compatible_with_paths(
+            loaded_subdir_conftests,
+            tainted_dynamic_plugin,
+            &first.paths,
+            &self.file_conftest_scopes,
+        )
+    }
+
+    /// Return the number of distinct uncovered general-lane (`Hermetic` + `SqliteDjango`)
+    /// `conftest.py` scopes in `self` that currently have zero compatible workers among `workers`.
+    #[must_use]
+    pub fn count_uncovered_general_scopes(
+        &self,
+        workers: &[(ResourceLane, BTreeSet<PathBuf>, bool)],
+    ) -> usize {
+        let mut uncovered_keys: BTreeSet<Vec<PathBuf>> = BTreeSet::new();
+        let mut needs_clean_root = false;
+        for u in self.hermetic.iter().chain(self.sqlite_django.iter()) {
+            let compatible_exists = workers.iter().any(|(lane, loaded, tainted)| {
+                *lane != ResourceLane::SerialExternal
+                    && worker_compatible_with_paths(
+                        loaded,
+                        *tainted,
+                        &u.paths,
+                        &self.file_conftest_scopes,
+                    )
+            });
+            if !compatible_exists {
+                let req = self.non_isolated_conftests_for_paths(&u.paths);
+                if req.is_empty() {
+                    needs_clean_root = true;
+                } else {
+                    uncovered_keys.insert(req.into_iter().collect());
+                }
+            }
+        }
+        if needs_clean_root && uncovered_keys.is_empty() {
+            1
+        } else {
+            uncovered_keys.len()
+        }
+    }
+
+    /// Return `true` if `worker` is compatible with at least one queued general-lane unit.
+    #[must_use]
+    pub fn general_worker_has_compatible_work(
+        &self,
+        loaded_subdir_conftests: &BTreeSet<PathBuf>,
+        tainted_dynamic_plugin: bool,
+    ) -> bool {
+        self.hermetic
+            .iter()
+            .chain(self.sqlite_django.iter())
+            .any(|u| {
+                worker_compatible_with_paths(
+                    loaded_subdir_conftests,
+                    tainted_dynamic_plugin,
+                    &u.paths,
+                    &self.file_conftest_scopes,
+                )
+            })
+    }
+
+    /// Pop next work unit for a worker, honoring per-worker non-isolated subdirectory
+    /// `conftest.py` compatibility and returning [`PopDecision::RecycleWorker`] only when
+    /// remaining work has zero compatible live workers in the pool.
+    pub fn pop_for_worker(
+        &mut self,
+        slot_index: usize,
+        worker_lane: ResourceLane,
+        warm_files: &HashSet<String>,
+        loaded_subdir_conftests: &BTreeSet<PathBuf>,
+        tainted_dynamic_plugin: bool,
+    ) -> PopDecision {
+        if self.file_conftest_scopes.is_empty()
+            && loaded_subdir_conftests.is_empty()
+            && !tainted_dynamic_plugin
+        {
+            return match self.pop_for_sticky(worker_lane, warm_files) {
+                Some(u) => PopDecision::Run(u),
+                None => PopDecision::Done,
+            };
+        }
+
+        self.active_worker_slots.insert(
+            slot_index,
+            (
+                worker_lane,
+                loaded_subdir_conftests.clone(),
+                tainted_dynamic_plugin,
+            ),
+        );
+
+        let is_clean_general = worker_lane != ResourceLane::SerialExternal
+            && loaded_subdir_conftests.is_empty()
+            && !tainted_dynamic_plugin;
+
+        let scopes_snapshot = self.file_conftest_scopes.clone();
+        let active_snapshot = self.active_worker_slots.clone();
+
+        // Count how many distinct general units would have zero compatible workers if `slot_index`
+        // adopted `candidate_loaded`.
+        let uncovered_after_adopting = |candidate_loaded: &BTreeSet<PathBuf>,
+                                        herm: &VecDeque<WorkUnit>,
+                                        sql: &VecDeque<WorkUnit>,
+                                        skip_unit_id: &str|
+         -> usize {
+            let mut uncovered_scopes: BTreeSet<Vec<PathBuf>> = BTreeSet::new();
+            let mut needs_clean = false;
+            for u in herm.iter().chain(sql.iter()) {
+                if u.unit_id == skip_unit_id {
+                    continue;
+                }
+                let covered = active_snapshot
+                    .iter()
+                    .any(|(&s_idx, (lane, loaded, tainted))| {
+                        if *lane == ResourceLane::SerialExternal {
+                            return false;
+                        }
+                        if s_idx == slot_index {
+                            worker_compatible_with_paths(
+                                candidate_loaded,
+                                false,
+                                &u.paths,
+                                &scopes_snapshot,
+                            )
+                        } else {
+                            worker_compatible_with_paths(
+                                loaded,
+                                *tainted,
+                                &u.paths,
+                                &scopes_snapshot,
+                            )
+                        }
+                    });
+                if !covered {
+                    let mut req = BTreeSet::new();
+                    for rel in &u.paths {
+                        let norm = rel.replace('\\', "/");
+                        if let Some(sc) = scopes_snapshot
+                            .get(rel.as_str())
+                            .or_else(|| scopes_snapshot.get(&norm))
+                        {
+                            req.extend(sc.non_isolated_conftests.iter().cloned());
+                        }
+                    }
+                    if req.is_empty() {
+                        needs_clean = true;
+                    } else {
+                        uncovered_scopes.insert(req.into_iter().collect());
+                    }
+                }
+            }
+            usize::from(needs_clean) + uncovered_scopes.len()
+        };
+
+        let unit_req_conftests = |u: &WorkUnit| -> BTreeSet<PathBuf> {
+            let mut req = BTreeSet::new();
+            for rel in &u.paths {
+                let norm = rel.replace('\\', "/");
+                if let Some(sc) = scopes_snapshot
+                    .get(rel.as_str())
+                    .or_else(|| scopes_snapshot.get(&norm))
+                {
+                    req.extend(sc.non_isolated_conftests.iter().cloned());
+                }
+            }
+            req
+        };
+
+        let find_compatible_pos = |dq: &VecDeque<WorkUnit>,
+                                   avoid_stranding: bool,
+                                   herm_ref: &VecDeque<WorkUnit>,
+                                   sql_ref: &VecDeque<WorkUnit>|
+         -> Option<usize> {
+            let is_ok = |u: &WorkUnit| -> bool {
+                if !worker_compatible_with_paths(
+                    loaded_subdir_conftests,
+                    tainted_dynamic_plugin,
+                    &u.paths,
+                    &scopes_snapshot,
+                ) {
+                    return false;
+                }
+                if avoid_stranding && is_clean_general {
+                    let req = unit_req_conftests(u);
+                    if !req.is_empty() {
+                        let base_uncovered = uncovered_after_adopting(
+                            loaded_subdir_conftests,
+                            herm_ref,
+                            sql_ref,
+                            &u.unit_id,
+                        );
+                        let next_uncovered =
+                            uncovered_after_adopting(&req, herm_ref, sql_ref, &u.unit_id);
+                        if next_uncovered > base_uncovered {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+
+            if let Some(pos) = dq.iter().position(|u| u.priority && is_ok(u)) {
+                return Some(pos);
+            }
+            if !warm_files.is_empty() && dq.len() > 1 {
+                let window = dq.len().min(32);
+                if let Some(pos) = dq
+                    .iter()
+                    .take(window)
+                    .position(|u| is_ok(u) && u.paths.iter().all(|p| warm_files.contains(p)))
+                {
+                    return Some(pos);
+                }
+            }
+            dq.iter().position(is_ok)
+        };
+
+        let record_adopted_and_ret = |this: &mut Self, unit: WorkUnit| -> PopDecision {
+            let mut updated_loaded = loaded_subdir_conftests.clone();
+            updated_loaded.extend(this.non_isolated_conftests_for_paths(&unit.paths));
+            this.active_worker_slots.insert(
+                slot_index,
+                (worker_lane, updated_loaded, tainted_dynamic_plugin),
+            );
+            PopDecision::Run(unit)
+        };
+
+        if worker_lane == ResourceLane::SerialExternal {
+            if let Some(pos) = find_compatible_pos(
+                &self.serial_external,
+                false,
+                &self.hermetic,
+                &self.sqlite_django,
+            ) {
+                let u = self.serial_external.remove(pos).expect("valid pos");
+                return record_adopted_and_ret(self, u);
+            }
+            if !self.serial_external.is_empty() {
+                self.active_worker_slots
+                    .insert(slot_index, (worker_lane, BTreeSet::new(), false));
+                return PopDecision::RecycleWorker;
+            }
+            return PopDecision::Done;
+        }
+
+        // Pass 1: avoid stranding sibling scopes when clean workers are scarce; Pass 2: take any
+        // compatible unit when all remaining choices require adopting one of >W scopes.
+        for avoid_stranding in [true, false] {
+            let chosen = match worker_lane {
+                ResourceLane::SqliteDjango => find_compatible_pos(
+                    &self.sqlite_django,
+                    avoid_stranding,
+                    &self.hermetic,
+                    &self.sqlite_django,
+                )
+                .map(|pos| (true, pos))
+                .or_else(|| {
+                    find_compatible_pos(
+                        &self.hermetic,
+                        avoid_stranding,
+                        &self.hermetic,
+                        &self.sqlite_django,
+                    )
+                    .map(|pos| (false, pos))
+                }),
+                ResourceLane::Hermetic => find_compatible_pos(
+                    &self.hermetic,
+                    avoid_stranding,
+                    &self.hermetic,
+                    &self.sqlite_django,
+                )
+                .map(|pos| (false, pos))
+                .or_else(|| {
+                    find_compatible_pos(
+                        &self.sqlite_django,
+                        avoid_stranding,
+                        &self.hermetic,
+                        &self.sqlite_django,
+                    )
+                    .map(|pos| (true, pos))
+                }),
+                ResourceLane::SerialExternal => None,
+            };
+            if let Some((from_sql, pos)) = chosen {
+                let u = if from_sql {
+                    self.sqlite_django.remove(pos).expect("valid sqlite pos")
+                } else {
+                    self.hermetic.remove(pos).expect("valid hermetic pos")
+                };
+                return record_adopted_and_ret(self, u);
+            }
+            if !is_clean_general {
+                break;
+            }
+        }
+
+        // No compatible unit for this worker: check whether ANY remaining general unit has zero
+        // compatible live workers across the entire active pool.
+        let any_orphaned = self
+            .hermetic
+            .iter()
+            .chain(self.sqlite_django.iter())
+            .any(|u| {
+                !self
+                    .active_worker_slots
+                    .values()
+                    .any(|(lane, loaded, tainted)| {
+                        *lane != ResourceLane::SerialExternal
+                            && worker_compatible_with_paths(
+                                loaded,
+                                *tainted,
+                                &u.paths,
+                                &self.file_conftest_scopes,
+                            )
+                    })
+            });
+        if any_orphaned {
+            self.active_worker_slots
+                .insert(slot_index, (worker_lane, BTreeSet::new(), false));
+            PopDecision::RecycleWorker
+        } else {
+            PopDecision::Done
+        }
     }
 
     /// Pop next work unit for a worker with lane affinity, warm-module sticky preference,
@@ -941,10 +1559,26 @@ fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
     (f.estimated_tests as f64 * per_test + import_prior).max(15.0)
 }
 
+fn unit_non_isolated_conftests<'a>(
+    u: &WorkUnit,
+    scopes: &'a HashMap<String, FileConftestScope>,
+) -> Option<&'a BTreeSet<PathBuf>> {
+    if scopes.is_empty() {
+        return None;
+    }
+    let first = u.paths.first()?;
+    let norm = first.replace('\\', "/");
+    scopes
+        .get(first.as_str())
+        .or_else(|| scopes.get(&norm))
+        .map(|s| &s.non_isolated_conftests)
+}
+
 fn batch_small_units(
     units: Vec<WorkUnit>,
     workers: usize,
     history: &TimingHistory,
+    file_conftest_scopes: &HashMap<String, FileConftestScope>,
     next_id: &mut usize,
 ) -> Vec<WorkUnit> {
     if units.len() <= 1 {
@@ -1083,13 +1717,17 @@ fn batch_small_units(
         let mut current_paths: Vec<String> = Vec::with_capacity(target_len);
         let mut current_ms = 0.0f64;
         let mut current_lane = ResourceLane::Hermetic;
+        let mut current_conftests: Option<BTreeSet<PathBuf>> = None;
 
         for _ in 0..target_len {
             let Some(u) = small_iter.next() else {
                 break;
             };
+            let u_conftests = unit_non_isolated_conftests(&u, file_conftest_scopes).cloned();
             let would_exceed = !current_paths.is_empty()
-                && (current_ms + u.estimated_ms > BATCH_MAX_MS || current_lane != u.lane);
+                && (current_ms + u.estimated_ms > BATCH_MAX_MS
+                    || current_lane != u.lane
+                    || current_conftests != u_conftests);
             if would_exceed {
                 flush(
                     &mut current_paths,
@@ -1100,6 +1738,7 @@ fn batch_small_units(
                 );
             }
             current_lane = u.lane;
+            current_conftests = u_conftests;
             current_paths.extend(u.paths);
             current_ms += u.estimated_ms;
         }
@@ -1115,7 +1754,11 @@ fn batch_small_units(
     kept
 }
 
-fn batch_empty_candidate_units(mut units: Vec<WorkUnit>, next_id: &mut usize) -> Vec<WorkUnit> {
+fn batch_empty_candidate_units(
+    mut units: Vec<WorkUnit>,
+    file_conftest_scopes: &HashMap<String, FileConftestScope>,
+    next_id: &mut usize,
+) -> Vec<WorkUnit> {
     const EMPTY_BATCH_MAX_FILES: usize = 12;
     if units.len() <= 1 {
         return units;
@@ -1124,9 +1767,13 @@ fn batch_empty_candidate_units(mut units: Vec<WorkUnit>, next_id: &mut usize) ->
     let mut out = Vec::new();
     let mut cur_paths = Vec::new();
     let mut cur_ms = 0.0f64;
+    let mut cur_conftests: Option<BTreeSet<PathBuf>> = None;
     let lane = units[0].lane;
     for u in units {
-        if !cur_paths.is_empty() && cur_paths.len() >= EMPTY_BATCH_MAX_FILES {
+        let u_conftests = unit_non_isolated_conftests(&u, file_conftest_scopes).cloned();
+        if !cur_paths.is_empty()
+            && (cur_paths.len() >= EMPTY_BATCH_MAX_FILES || cur_conftests != u_conftests)
+        {
             out.push(WorkUnit {
                 unit_id: format!("u{:04}", *next_id),
                 lane,
@@ -1142,6 +1789,7 @@ fn batch_empty_candidate_units(mut units: Vec<WorkUnit>, next_id: &mut usize) ->
             *next_id += 1;
             cur_ms = 0.0;
         }
+        cur_conftests = u_conftests;
         cur_paths.extend(u.paths);
         cur_ms += u.estimated_ms;
     }
