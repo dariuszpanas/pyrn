@@ -976,6 +976,36 @@ fn split_ini_values(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn strip_unquoted_ini_comment_runner(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_ws = true;
+    for (idx, ch) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                prev_ws = false;
+            }
+            None if (ch == '#' || ch == ';') && prev_ws => {
+                return line[..idx].trim_end();
+            }
+            None => {
+                prev_ws = ch.is_whitespace();
+            }
+        }
+    }
+    line.trim_end()
+}
+
 fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMap<String, String>> {
     let mut in_section = false;
     let mut found = false;
@@ -987,32 +1017,43 @@ fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMa
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = trimmed[1..trimmed.len() - 1].trim();
-            in_section = sec == target_section;
-            if in_section {
-                found = true;
+        if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') && trimmed.starts_with('[') {
+            let header = trimmed
+                .split(['#', ';'])
+                .next()
+                .unwrap_or(trimmed)
+                .trim_end();
+            if header.ends_with(']') {
+                let sec = header[1..header.len() - 1].trim();
+                in_section = sec == target_section;
+                if in_section {
+                    found = true;
+                }
+                current_key = None;
+                continue;
             }
-            current_key = None;
-            continue;
         }
         if !in_section {
             continue;
         }
         let is_continuation = raw_line.starts_with(' ') || raw_line.starts_with('\t');
         if is_continuation && let Some(ref key) = current_key {
-            if let Some(existing) = entries.get_mut(key) {
+            let cont = strip_unquoted_ini_comment_runner(trimmed).trim();
+            if !cont.is_empty()
+                && let Some(existing) = entries.get_mut(key)
+            {
                 if !existing.is_empty() {
                     existing.push(' ');
                 }
-                existing.push_str(trimmed);
+                existing.push_str(cont);
             }
             continue;
         }
         let sep_pos = raw_line.find('=').or_else(|| raw_line.find(':'));
         if let Some(pos) = sep_pos {
             let key = raw_line[..pos].trim().to_ascii_lowercase();
-            let val = raw_line[pos + 1..].trim().to_owned();
+            let raw_val = raw_line[pos + 1..].trim();
+            let val = strip_unquoted_ini_comment_runner(raw_val).trim().to_owned();
             if !key.is_empty() {
                 entries.insert(key.clone(), val);
                 current_key = Some(key);
@@ -1021,6 +1062,23 @@ fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMa
     }
 
     found.then_some(entries)
+}
+
+fn extract_toml_str_list_allow_empty(val: Option<&toml::Value>) -> Option<Vec<String>> {
+    match val? {
+        toml::Value::Array(arr) => {
+            let mut items = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str()?.trim();
+                if !s.is_empty() {
+                    items.push(s.to_owned());
+                }
+            }
+            Some(items)
+        }
+        toml::Value::String(s) => Some(split_ini_values(s)),
+        _ => None,
+    }
 }
 
 fn extract_toml_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {
@@ -1083,9 +1141,11 @@ impl PyrnDiscoveryOverrides {
         if extract_toml_str_list(table.get("python_functions")).is_some() {
             self.python_functions = true;
         }
-        if extract_toml_str_list(table.get("norecursedirs")).is_some()
-            || extract_toml_str_list(table.get("runner").and_then(|r| r.get("norecursedirs")))
-                .is_some()
+        if extract_toml_str_list_allow_empty(table.get("norecursedirs")).is_some()
+            || extract_toml_str_list_allow_empty(
+                table.get("runner").and_then(|r| r.get("norecursedirs")),
+            )
+            .is_some()
         {
             self.norecursedirs = true;
         }
@@ -1218,7 +1278,7 @@ fn apply_toml_pytest_table(
         cfg.python_functions = v;
     }
     if !pyrn_overrides.norecursedirs
-        && let Some(v) = extract_toml_str_list(table.get("norecursedirs"))
+        && let Some(v) = extract_toml_str_list_allow_empty(table.get("norecursedirs"))
     {
         cfg.norecursedirs = v;
     }
@@ -1277,10 +1337,7 @@ fn apply_ini_pytest_entries(
     if !pyrn_overrides.norecursedirs
         && let Some(raw) = entries.get("norecursedirs")
     {
-        let v = split_ini_values(raw);
-        if !v.is_empty() {
-            cfg.norecursedirs = v;
-        }
+        cfg.norecursedirs = split_ini_values(raw);
     }
     if let Some(raw) = entries.get("pythonpath") {
         extend_unique_strings(extra_pythonpath, split_ini_values(raw));
@@ -9619,12 +9676,38 @@ pub(crate) fn discover_test_files_with_options_and_env(
     options: &DiscoveryOptions<'_>,
     env: &DiscoveryEnv<'_>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
+    discover_test_files_with_config_root_and_env(
+        project_root,
+        None,
+        targets,
+        exclude_markers,
+        config,
+        options,
+        env,
+    )
+}
+
+pub(crate) fn discover_test_files_with_config_root_and_env(
+    project_root: &Path,
+    config_root_override: Option<&Path>,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    env: &DiscoveryEnv<'_>,
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
+    let cfg_root_canon = match config_root_override {
+        Some(override_dir) => clean_canonical_path(
+            fs::canonicalize(override_dir).unwrap_or_else(|_| override_dir.to_path_buf()),
+        ),
+        None => root_canon.clone(),
+    };
     let resolved = resolve_targets(&root_canon, targets)?;
     let effective = resolve_effective_discovery_config_with_env(
-        &root_canon,
+        &cfg_root_canon,
         config,
         options,
         env.addopts,

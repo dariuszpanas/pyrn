@@ -305,10 +305,24 @@ pub async fn execute_unified_run_with_env(
     let orig_client_markers = run_cfg.markers.clone();
     let orig_client_config_file = run_cfg.config_file.clone();
     let orig_client_extra_args = run_cfg.extra_pytest_args.clone();
+    let mut base_config_tree_opt: Option<InMemoryTree> = None;
+    let mut preloaded_auth_pyrn_cfg: Option<PyrnConfig> = None;
+    if opts.tia
+        && let Some(base) = opts.base_ref.as_deref()
+        && let Ok(GitBaseConfigSnapshot::Commit(bt)) =
+            load_git_base_config_snapshot(&project_root, base)
+    {
+        let auth_cfg = PyrnConfig::try_from_tree(&bt)?;
+        base_config_tree_opt = Some(bt);
+        preloaded_auth_pyrn_cfg = Some(auth_cfg);
+    }
+    let has_auth_base_cfg = base_config_tree_opt.is_some();
+    let use_daemon = opts.daemon && !has_auth_base_cfg;
+
     // Resolve inherited daemon defaults (`-m`, `-c`, `-- <extra_pytest_args>`, and active
     // `daemon_runtime_env_fp`) before discovery and every CAS lookup. Older daemons cannot
     // attest to this contract, so they remain executable without CAS.
-    let (daemon_marker_contract, daemon_startup_contract, daemon_status_rt_fp) = if opts.daemon
+    let (daemon_marker_contract, daemon_startup_contract, daemon_status_rt_fp) = if use_daemon
         && (opts.cache || opts.tia)
     {
         match daemon_status(
@@ -436,7 +450,8 @@ pub async fn execute_unified_run_with_env(
             }
             (rep, false)
         } else {
-            supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, None, None).await?
+            supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, None, None, None)
+                .await?
         };
 
         normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, false);
@@ -529,22 +544,7 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
-    let mut base_config_tree_opt: Option<InMemoryTree> = None;
-    let mut pyrn_cfg = if opts.tia
-        && let Some(base) = opts.base_ref.as_deref()
-    {
-        match load_git_base_config_snapshot(&project_root, base) {
-            Ok(GitBaseConfigSnapshot::Commit(bt)) => {
-                let auth_cfg = PyrnConfig::try_from_tree(&bt)?;
-                base_config_tree_opt = Some(bt);
-                auth_cfg
-            }
-            Ok(GitBaseConfigSnapshot::EmptyTree) | Err(_) => cand_pyrn_cfg.clone(),
-        }
-    } else {
-        cand_pyrn_cfg.clone()
-    };
-    let has_auth_base_cfg = base_config_tree_opt.is_some();
+    let mut pyrn_cfg = preloaded_auth_pyrn_cfg.unwrap_or_else(|| cand_pyrn_cfg.clone());
     let norm_ignores = normalize_ignore_entries(&project_root, &run_cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &run_cfg.ignore_globs);
     let norm_tia_exclude = normalize_ignore_entries(&project_root, &opts.tia_exclude);
@@ -833,7 +833,7 @@ pub async fn execute_unified_run_with_env(
     // fingerprinted soundly.
     let runtime_fp_opt = if opts.cache
         && !run_cfg.collect_only
-        && (!opts.daemon || daemon_startup_contract.is_some())
+        && (!use_daemon || daemon_startup_contract.is_some())
     {
         let indexed_repo_files: BTreeSet<String> =
             tree.paths().iter().map(|p| normalize_rel_path(p)).collect();
@@ -1148,7 +1148,7 @@ pub async fn execute_unified_run_with_env(
     // advertised `daemon_runtime_env_fp` does not match the client's computed runtime fingerprint
     // (for example, first run after environment/flag change or mismatched daemon runtime).
     if files_to_run.is_empty()
-        && opts.daemon
+        && use_daemon
         && !selected_files.is_empty()
         && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
             daemon_status_rt_fp.as_deref() != Some(client_rt_fp.as_str())
@@ -1169,7 +1169,7 @@ pub async fn execute_unified_run_with_env(
     let emit_ndjson_after = run_cfg.ndjson;
     let mut streamed_live_ndjson = false;
     let mut report = if files_to_run.is_empty() {
-        let mode_label = if opts.daemon {
+        let mode_label = if use_daemon {
             "warm-daemon+cas"
         } else {
             "cold+cas"
@@ -1190,7 +1190,7 @@ pub async fn execute_unified_run_with_env(
         rep.empty_collection_cached = empty_cached_count;
         rep.tia_parse_ms = tia_parse_ms;
         rep.tia_graph_ms = tia_graph_ms;
-        if opts.daemon {
+        if use_daemon {
             rep.daemon_marker_selection = daemon_marker_contract.clone();
             rep.daemon_startup_contract = daemon_startup_contract.clone();
             rep.daemon_runtime_env_fp = daemon_status_rt_fp.clone();
@@ -1200,16 +1200,62 @@ pub async fn execute_unified_run_with_env(
         rep
     } else {
         let mut exec_cfg = run_cfg.clone();
-        if opts.daemon {
+        if use_daemon {
             // Send raw client overrides so the daemon merges its startup `-m`, `-c`, and `--`
             // defaults once and attests the effective contract back on `RunReport`.
             exec_cfg.markers = orig_client_markers.clone();
             exec_cfg.config_file = orig_client_config_file.clone();
             exec_cfg.extra_pytest_args = orig_client_extra_args.clone();
+        } else if ephemeral_base_dir.is_some() {
+            let mut base_overrides = Vec::new();
+            if !pyrn_cfg.python_files.is_empty() {
+                base_overrides.push("-o".to_owned());
+                base_overrides.push(format!("python_files={}", pyrn_cfg.python_files.join(" ")));
+            }
+            if !pyrn_cfg.python_classes.is_empty() {
+                base_overrides.push("-o".to_owned());
+                base_overrides.push(format!(
+                    "python_classes={}",
+                    pyrn_cfg.python_classes.join(" ")
+                ));
+            }
+            if !pyrn_cfg.python_functions.is_empty() {
+                base_overrides.push("-o".to_owned());
+                base_overrides.push(format!(
+                    "python_functions={}",
+                    pyrn_cfg.python_functions.join(" ")
+                ));
+            }
+            if !effective_discovery.extra_pythonpath.is_empty() {
+                let abs_pp: Vec<String> = effective_discovery
+                    .extra_pythonpath
+                    .iter()
+                    .map(|p| {
+                        let candidate = Path::new(p);
+                        let full = if candidate.is_absolute() {
+                            candidate.to_path_buf()
+                        } else {
+                            project_root.join(candidate)
+                        };
+                        let s = full.to_string_lossy().replace('\\', "/");
+                        if s.chars().any(char::is_whitespace) {
+                            format!("\"{s}\"")
+                        } else {
+                            s
+                        }
+                    })
+                    .collect();
+                base_overrides.push("-o".to_owned());
+                base_overrides.push(format!("pythonpath={}", abs_pp.join(" ")));
+            }
+            if !base_overrides.is_empty() {
+                base_overrides.extend(exec_cfg.extra_pytest_args);
+                exec_cfg.extra_pytest_args = base_overrides;
+            }
         }
         // On cold runs, pass the exact resolved absolute interpreter path and environment
         // overrides that were fingerprinted so worker execution always matches the CAS key.
-        if !opts.daemon {
+        if !use_daemon {
             if let Some((ref interp_fp, _)) = runtime_fp_opt {
                 exec_cfg.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
             }
@@ -1281,11 +1327,12 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.trace = true;
         }
         let can_stream_cold_live =
-            emit_ndjson_after && !opts.daemon && cached_count == 0 && empty_cached_count == 0;
+            emit_ndjson_after && !use_daemon && cached_count == 0 && empty_cached_count == 0;
         exec_cfg.ndjson = can_stream_cold_live;
 
+        let auth_base_dir_arg = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
         let exclude_arg = (!exclude_by_file.is_empty()).then_some(&exclude_by_file);
-        let mut rep = if opts.daemon {
+        let mut rep = if use_daemon {
             let r = execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?;
             verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
             verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
@@ -1298,6 +1345,7 @@ pub async fn execute_unified_run_with_env(
                 &exec_cfg,
                 exclude_arg,
                 has_auth_base_cfg.then_some(&pyrn_cfg),
+                auth_base_dir_arg,
             )
             .await?;
             streamed_live_ndjson = streamed;
@@ -1307,6 +1355,7 @@ pub async fn execute_unified_run_with_env(
                 &exec_cfg,
                 exclude_arg,
                 has_auth_base_cfg.then_some(&pyrn_cfg),
+                auth_base_dir_arg,
             )
             .await?
         };
@@ -1316,7 +1365,7 @@ pub async fn execute_unified_run_with_env(
         // daemon's executed `daemon_runtime_env_fp` differed from the client CAS fingerprint)
         // while CAS or empty-collection hits skipped or excluded tests, re-run all selected files
         // cleanly without cache exclusions and merge preserving Pass 1 failures.
-        let daemon_rt_fp_mismatch = opts.daemon
+        let daemon_rt_fp_mismatch = use_daemon
             && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
                 rep.daemon_runtime_env_fp.as_deref() != Some(client_rt_fp.as_str())
             });
@@ -1338,7 +1387,7 @@ pub async fn execute_unified_run_with_env(
                 .collect();
             fallback_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.clone();
 
-            let pass2 = if opts.daemon {
+            let pass2 = if use_daemon {
                 let r = execute_via_daemon_with_exclusions(&fallback_cfg, None).await?;
                 verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
                 verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
@@ -1348,6 +1397,7 @@ pub async fn execute_unified_run_with_env(
                     &fallback_cfg,
                     None,
                     has_auth_base_cfg.then_some(&pyrn_cfg),
+                    auth_base_dir_arg,
                 )
                 .await?
             };
@@ -1456,7 +1506,7 @@ pub async fn execute_unified_run_with_env(
             .iter()
             .any(|reason| reason.contains("daemon_untraced_imports"))
     });
-    let daemon_traced_from_boot = if opts.daemon {
+    let daemon_traced_from_boot = if use_daemon {
         !daemon_has_untraced_taint
             && !daemon_untraced_marker_matches(&layout, &project_root, &run_cfg).await
     } else {
@@ -1472,7 +1522,7 @@ pub async fn execute_unified_run_with_env(
             "pyrn warning: skipping CAS seeding (fail-closed) because PEP 669 `sys.monitoring` was unavailable in the Python worker runtime (Python >= 3.12 with a free monitoring tool ID is required)."
         );
     }
-    let daemon_env_matches = if opts.daemon {
+    let daemon_env_matches = if use_daemon {
         daemon_traced_from_boot
             && daemon_marker_contract.is_some()
             && daemon_startup_contract.is_some()
@@ -1770,7 +1820,7 @@ pub async fn execute_unified_run_with_env(
         cas_opt.as_mut(),
         collection_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
-    ) && !opts.daemon
+    ) && !use_daemon
         && !sysmon_unavailable_in_worker
         && !run_cfg.collect_only
         && !run_cfg.last_failed

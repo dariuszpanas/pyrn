@@ -166,15 +166,17 @@ fn cli_base_enforces_merge_base_config_authority_and_fail_on_empty_guard() {
     };
     let repo = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
     fs::create_dir_all(repo.path().join("tests")).unwrap();
+    fs::write(repo.path().join("src/helper_mod.py"), "VALUE = 42\n").unwrap();
     fs::write(
         repo.path().join("pyproject.toml"),
-        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npythonpath = [\"src\"]\n",
     )
     .unwrap();
     fs::write(
         repo.path().join("tests/test_guard.py"),
-        "def test_guard():\n    assert True\n",
+        "import helper_mod\ndef test_guard():\n    assert helper_mod.VALUE == 42\n",
     )
     .unwrap();
     fs::write(repo.path().join("README.md"), "v1\n").unwrap();
@@ -225,6 +227,11 @@ fn cli_base_enforces_merge_base_config_authority_and_fail_on_empty_guard() {
     //    authoritative config from `main`, escalate to `full`, and select/execute `tests/test_guard.py`!
     git_ok(repo.path(), &["checkout", "-qb", "pr-suppress", "main"]);
     fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\npython_functions = none_*\naddopts = -k \"not test_guard\"\n",
+    )
+    .unwrap();
+    fs::write(
         repo.path().join(".pyrn.toml"),
         concat!(
             "testpaths = [\"nonexistent\"]\n",
@@ -236,7 +243,7 @@ fn cli_base_enforces_merge_base_config_authority_and_fail_on_empty_guard() {
         ),
     )
     .unwrap();
-    git_ok(repo.path(), &["add", ".pyrn.toml"]);
+    git_ok(repo.path(), &["add", "pytest.ini", ".pyrn.toml"]);
     git_ok(
         repo.path(),
         &["commit", "-qm", "attempt config suppression"],
@@ -280,6 +287,82 @@ fn cli_base_enforces_merge_base_config_authority_and_fail_on_empty_guard() {
     let run_json: serde_json::Value = serde_json::from_slice(&suppress_run.stdout).unwrap();
     assert_eq!(run_json["receipt"]["tests_passed"].as_u64(), Some(1));
 
+    // Also verify `--daemon` under `--tia --base main` bypasses candidate-config reload and executes `test_guard`.
+    let suppress_daemon_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--daemon",
+            "--tia",
+            "--base",
+            "main",
+            "--fail-on-empty",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(suppress_daemon_run.status.code(), Some(0));
+    let daemon_json: serde_json::Value =
+        serde_json::from_slice(&suppress_daemon_run.stdout).unwrap();
+    assert_eq!(daemon_json["receipt"]["tests_passed"].as_u64(), Some(1));
+
+    // 2b. Config-less `--base` (zero config files at `main`) where candidate PR adds a brand-new
+    //     `pytest.ini` (`python_functions = none_*`, `addopts = -k nonexistent`): `pyrn run --tia --base main`
+    //     must synthesize a clean base `pytest.ini` stub so candidate `pytest.ini` cannot auto-load!
+    let bare_repo = tempfile::tempdir().unwrap();
+    fs::create_dir_all(bare_repo.path().join("tests")).unwrap();
+    fs::write(
+        bare_repo.path().join("tests/test_bare.py"),
+        "def test_bare_ok():\n    assert True\n",
+    )
+    .unwrap();
+    git_ok(bare_repo.path(), &["init", "-q", "-b", "main"]);
+    git_ok(
+        bare_repo.path(),
+        &["config", "user.email", "ci@example.com"],
+    );
+    git_ok(bare_repo.path(), &["config", "user.name", "CI"]);
+    git_ok(bare_repo.path(), &["add", "."]);
+    git_ok(bare_repo.path(), &["commit", "-qm", "config-less base"]);
+    git_ok(bare_repo.path(), &["checkout", "-qb", "pr-add-ini"]);
+    fs::write(
+        bare_repo.path().join("pytest.ini"),
+        "[pytest]\npython_functions = none_*\naddopts = -k nonexistent\n",
+    )
+    .unwrap();
+    git_ok(bare_repo.path(), &["add", "pytest.ini"]);
+    git_ok(bare_repo.path(), &["commit", "-qm", "inject pytest.ini"]);
+
+    let bare_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            bare_repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--base",
+            "main",
+            "--fail-on-empty",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bare_run.status.code(), Some(0));
+    let bare_json: serde_json::Value = serde_json::from_slice(&bare_run.stdout).unwrap();
+    assert_eq!(bare_json["receipt"]["tests_passed"].as_u64(), Some(1));
+
     // 3. Repository with 0 tests at both base and candidate MUST exit 5 under `--tia --fail-on-empty`
     //    (`total_test_files == 0` must never masquerade as `is_tia_zero_impact`).
     let empty_repo = tempfile::tempdir().unwrap();
@@ -317,4 +400,81 @@ fn cli_base_enforces_merge_base_config_authority_and_fail_on_empty_guard() {
         "0-test repository must still exit 5 under --tia --fail-on-empty: stdout={}",
         String::from_utf8_lossy(&empty_run.stdout)
     );
+}
+
+#[test]
+fn explicit_config_empty_norecursedirs_override_allows_darcs_tests_in_runner() {
+    let Some(python) = find_test_python() else {
+        eprintln!("skipping: no Python with pytest found");
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("_darcs")).unwrap();
+    fs::write(
+        repo.path().join("_darcs/test_darcs.py"),
+        "def test_inside_darcs():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("allow_all.ini"),
+        "[pytest] # inline comment\nnorecursedirs = ; explicitly clear defaults\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("allow_all.toml"),
+        "[pytest]\nnorecursedirs = []\n",
+    )
+    .unwrap();
+
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+
+    // Default run skips `_darcs/` (`--fail-on-empty` -> exit 5).
+    let default_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--fail-on-empty",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(default_run.status.code(), Some(5));
+
+    // Explicit `-c allow_all.ini` and `-c allow_all.toml` clear `norecursedirs` and execute `_darcs/test_darcs.py`.
+    for cfg_name in ["allow_all.ini", "allow_all.toml"] {
+        let out = Command::new(pyrn_bin())
+            .args([
+                "run",
+                "--repo",
+                repo_s,
+                "--python",
+                &python,
+                "--cache-dir",
+                cache_s,
+                "-c",
+                cfg_name,
+                "-w",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected -c {cfg_name} to clear norecursedirs and run _darcs test: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["receipt"]["tests_passed"].as_u64(), Some(1));
+    }
 }

@@ -10,7 +10,8 @@
 
 use crate::discovery::{
     DiscoveredFile, DiscoveryEnv, DiscoveryOptions, compute_migrations_hash,
-    discover_test_files_with_options_and_env, merge_explicit_allowlists, normalize_ignore_entries,
+    discover_test_files_with_config_root_and_env, merge_explicit_allowlists,
+    normalize_ignore_entries,
 };
 use crate::isolation::{
     CacheLayout, CoverageReportKind, SELECTIVE_PYCACHE_BOOTSTRAP_PY, WorkerSandbox,
@@ -1187,7 +1188,7 @@ pub async fn execute_cold_run_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
-    execute_cold_run_inner(cfg, exclude_nodeids_by_file, None, true, None).await
+    execute_cold_run_inner(cfg, exclude_nodeids_by_file, None, None, true, None).await
 }
 
 /// Execute a cold one-shot test run using an explicit authoritative `PyrnConfig` (e.g. from `--base`).
@@ -1195,8 +1196,17 @@ pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
 ) -> Result<RunReport> {
-    execute_cold_run_inner(cfg, exclude_nodeids_by_file, auth_pyrn_cfg, true, None).await
+    execute_cold_run_inner(
+        cfg,
+        exclude_nodeids_by_file,
+        auth_pyrn_cfg,
+        auth_base_cfg_dir,
+        true,
+        None,
+    )
+    .await
 }
 
 /// Execute a cold one-shot test run while preserving incremental live NDJSON emission
@@ -1206,12 +1216,14 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
 ) -> Result<(RunReport, bool)> {
     let mut streamed_live = false;
     let report = execute_cold_run_inner(
         cfg,
         exclude_nodeids_by_file,
         auth_pyrn_cfg,
+        auth_base_cfg_dir,
         false,
         Some(&mut streamed_live),
     )
@@ -1223,6 +1235,7 @@ async fn execute_cold_run_inner(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
@@ -1254,8 +1267,9 @@ async fn execute_cold_run_inner(
         crate::env_fp::env_get(&merged_env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
             .is_some_and(|v| !v.is_empty());
     let env_pythonpath = crate::env_fp::env_get(&merged_env, "PYTHONPATH").map(str::to_owned);
-    let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
+    let (discovered_files, resolved_targets) = discover_test_files_with_config_root_and_env(
         &cfg.project_root,
+        auth_base_cfg_dir,
         &cfg.targets,
         cfg.markers.as_deref(),
         &pyrn_cfg,
@@ -1465,7 +1479,14 @@ async fn execute_cold_run_inner(
                 .as_deref()
                 .and_then(|raw| extract_config_file_from_addopts(raw, &cfg.project_root))
         })
-        .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
+        .or_else(|| match auth_base_cfg_dir {
+            Some(base_dir) => PyrnConfig::detect_pytest_config_in_dir(base_dir).or_else(|| {
+                let stub = base_dir.join("pytest.ini");
+                let _ = std::fs::write(&stub, b"[pytest]\n");
+                Some(stub)
+            }),
+            None => PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root),
+        });
 
     let cov_shard_dir = if effective_cov_sysmon {
         let sandbox_root = prepare_short_sandbox_root()?;
@@ -1513,7 +1534,7 @@ async fn execute_cold_run_inner(
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: crate::discovery::effective_worker_pytest_args_with_env(
-            &cfg.project_root,
+            auth_base_cfg_dir.unwrap_or(&cfg.project_root),
             &pyrn_cfg,
             cfg.config_file.as_deref(),
             &cfg.extra_pytest_args,
