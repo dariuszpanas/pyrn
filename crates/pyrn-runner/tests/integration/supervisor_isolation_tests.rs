@@ -83,6 +83,7 @@ fn make_discovered(root: &Path, rel: &str) -> DiscoveredFile {
         estimated_tests: 1,
         has_module_fixture: false,
         package_fixture_roots: Vec::new(),
+        speculative_custom_file: false,
     }
 }
 

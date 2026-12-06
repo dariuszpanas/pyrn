@@ -172,6 +172,36 @@ fn resolve_changed_file_spec_normalizes_paths_casing_and_disk_existence() {
         assert_eq!(case_spec.symbols, ChangedSymbols::All);
     }
 
+    // Differently-cased root prefix (`.../SUBREPO/tests/test_billing.py`):
+    // - On case-insensitive filesystems, `SUBREPO` canonicalizes to `root` and strips cleanly.
+    // - On case-sensitive filesystems, a missing or distinct sibling `SUBREPO` directory must
+    //   NEVER strip its prefix and impersonate `tests/test_billing.py` inside `subrepo`.
+    let upper_root = tmp.path().join("SUBREPO");
+    let upper_abs_file = format!("{}/tests/test_billing.py", upper_root.to_string_lossy());
+    if fs::symlink_metadata(&upper_root).is_ok() {
+        assert_eq!(
+            normalize_changed_path_for_repo(&root, None, &upper_abs_file, &tree),
+            "tests/test_billing.py"
+        );
+    } else {
+        assert_ne!(
+            normalize_changed_path_for_repo(&root, None, &upper_abs_file, &tree),
+            "tests/test_billing.py",
+            "missing differently-cased sibling root must not strip to repo-relative path"
+        );
+        fs::create_dir_all(upper_root.join("tests")).unwrap();
+        fs::write(
+            upper_root.join("tests/test_billing.py"),
+            "def test_other_repo(): assert True\n",
+        )
+        .unwrap();
+        assert_ne!(
+            normalize_changed_path_for_repo(&root, None, &upper_abs_file, &tree),
+            "tests/test_billing.py",
+            "distinct sibling SUBREPO on case-sensitive FS must not strip into subrepo"
+        );
+    }
+
     // Existing gitignored file on disk must emit `ChangedSymbols::All` (escalating fail-closed to
     // `FullVerified`) instead of `ChangedSymbols::Deleted` (`is_safe_deleted` -> 0 tests).
     let ignored_spec =

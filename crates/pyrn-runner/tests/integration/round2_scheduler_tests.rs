@@ -65,6 +65,7 @@ fn synthetic_file(
         line_count,
         has_module_fixture,
         package_fixture_roots: Vec::new(),
+        speculative_custom_file: false,
     }
 }
 

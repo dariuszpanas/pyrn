@@ -803,7 +803,11 @@ pub async fn execute_unified_run_with_env(
     // 1. Determine selected files (either via TIA impact analysis or full discovery).
     // Include ALL discovered test files when `!opts.tia` so files with 0 static `def test_*`
     // functions (e.g. inherited `unittest.TestCase` subclasses or `pytest_generate_tests`) are NEVER dropped!
-    let (impact_opt, selected_files): (Option<ImpactResult>, BTreeSet<String>) = if opts.tia {
+    let (impact_opt, selected_files, discovered_speculative_custom): (
+        Option<ImpactResult>,
+        BTreeSet<String>,
+        BTreeSet<String>,
+    ) = if opts.tia {
         let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) = match precomputed_tia_diff
         {
             Some(Ok(specs)) => {
@@ -820,7 +824,7 @@ pub async fn execute_unified_run_with_env(
             }
             None => unreachable!("precomputed_tia_diff is always Some when opts.tia"),
         };
-        let discovered_paths = discover_test_paths_without_reread(
+        let (discovered_paths, spec_custom) = discover_test_paths_without_reread(
             &project_root,
             &resolved_targets,
             &effective_discovery,
@@ -867,9 +871,9 @@ pub async fn execute_unified_run_with_env(
         if let Some(ref caller_map) = run_cfg.explicit_nodeids_by_file {
             files.retain(|f| caller_map.get(f).is_some_and(|v| !v.is_empty()));
         }
-        (Some(imp), files)
+        (Some(imp), files, spec_custom)
     } else {
-        let mut files = discover_test_paths_without_reread(
+        let (mut files, spec_custom) = discover_test_paths_without_reread(
             &project_root,
             &resolved_targets,
             &effective_discovery,
@@ -880,8 +884,12 @@ pub async fn execute_unified_run_with_env(
         if let Some(ref caller_map) = run_cfg.explicit_nodeids_by_file {
             files.retain(|f| caller_map.get(f).is_some_and(|v| !v.is_empty()));
         }
-        (None, files)
+        (None, files, spec_custom)
     };
+    let effective_speculative_custom = run_cfg
+        .speculative_custom_files
+        .clone()
+        .unwrap_or(discovered_speculative_custom);
 
     // 2. Compute BLAKE3 cache keys strictly across selected test files (avoiding full-suite
     //    closure walks during incremental `--tia --cache` runs).
@@ -1379,6 +1387,7 @@ pub async fn execute_unified_run_with_env(
                 .collect();
         }
         exec_cfg.tier = effective_tier;
+        exec_cfg.speculative_custom_files = Some(effective_speculative_custom.clone());
         exec_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.as_ref().map(|map| {
             let run_set: BTreeSet<&str> = files_to_run.iter().map(String::as_str).collect();
             map.iter()
@@ -1451,6 +1460,7 @@ pub async fn execute_unified_run_with_env(
                 )
                 .collect();
             fallback_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.clone();
+            fallback_cfg.speculative_custom_files = Some(effective_speculative_custom);
 
             let pass2 = if use_daemon {
                 let r = execute_via_daemon_with_exclusions(&fallback_cfg, None).await?;
@@ -3031,23 +3041,30 @@ fn compute_cas_env_fingerprint(
     h.finalize().to_hex().to_string()
 }
 
-/// Discover matching test file paths from the filesystem without reading file contents.
+/// Discover matching test file paths (and the subset discovered speculatively via custom
+/// directory collectors) from the filesystem without reading file contents.
 ///
-/// Delegates to [`discovery::collect_matching_test_paths`] so directory discovery (including
-/// `.gitignore` filtering) and explicit file-target handling stay strictly identical to uncached
-/// [`discover_test_files`] while avoiding redundant per-file reads.
+/// Delegates to [`discovery::collect_matching_test_paths_with_provenance`] so directory discovery
+/// (including `.gitignore` filtering) and explicit file-target handling stay strictly identical to
+/// uncached [`discover_test_files`] while avoiding redundant per-file reads.
 fn discover_test_paths_without_reread(
     project_root: &Path,
     resolved_targets: &ResolvedTargets,
     effective: &discovery::EffectiveDiscoveryConfig,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
-    discovery::collect_matching_test_paths(&root_canon, resolved_targets, effective)
+    let (seen, spec_custom) = discovery::collect_matching_test_paths_with_provenance(
+        &root_canon,
+        resolved_targets,
+        effective,
+    );
+    let paths = seen
         .into_keys()
         .map(|rel| normalize_rel_path(&rel))
-        .collect()
+        .collect();
+    (paths, spec_custom)
 }
 
 fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, incoming: &[DynamicTestTrace]) -> bool {
