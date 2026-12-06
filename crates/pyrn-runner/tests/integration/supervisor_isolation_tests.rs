@@ -799,6 +799,7 @@ async fn graceful_shutdown_collects_worker_error_and_nonzero_exit() {
         worker_script: script_err,
         config_file: None,
         conftest_seed_dir: None,
+        extra_conftest_seeds: Vec::new(),
         markers: None,
         sqlite_template_path: None,
         sandbox_parent: sandbox_parent.clone(),

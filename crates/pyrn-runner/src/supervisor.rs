@@ -514,6 +514,10 @@ pub struct WorkerSpawnSpec {
     pub worker_script: PathBuf,
     pub config_file: Option<PathBuf>,
     pub conftest_seed_dir: Option<PathBuf>,
+    /// Additional initial `conftest.py` file anchors loaded alongside `conftest_seed_dir`
+    /// during pytest `_prepareconfig` (e.g. multi-branch targets whose `conftest.py` files
+    /// declare `pytest_plugins` or `pytest_addoption`).
+    pub extra_conftest_seeds: Vec<PathBuf>,
     pub markers: Option<String>,
     pub sqlite_template_path: Option<PathBuf>,
     pub sandbox_parent: PathBuf,
@@ -757,6 +761,11 @@ fn build_worker_boot_json(
         "config_file": spec.config_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "trusted_config_root": trusted_config_root,
         "conftest_seed_dir": effective_seed,
+        "extra_conftest_seeds": spec
+            .extra_conftest_seeds
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
         "markers": spec.markers,
         "sqlite_template_path": spec.sqlite_template_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "pure_autouse_guards": spec.pure_autouse_guards,
@@ -1597,6 +1606,7 @@ async fn execute_cold_run_inner(
         worker_script: cache.worker_script.clone(),
         config_file,
         conftest_seed_dir,
+        extra_conftest_seeds: Vec::new(),
         markers: cfg.markers.clone(),
         sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
@@ -4862,6 +4872,7 @@ mod tests {
             auth_token: generate_auth_token(),
             config_file: Some(repo.join("pyproject.toml")),
             conftest_seed_dir: Some(repo.join("pyproject.toml")),
+            extra_conftest_seeds: Vec::new(),
             markers: None,
             sqlite_template_path: None,
             cov_sysmon: false,
