@@ -1610,4 +1610,74 @@ fn base_symlinked_config_and_empty_python_functions_pattern_preserved_under_tia_
         Some(1),
         "expected test_origin to select and pass against old_pkg/mod_z.py: {reset_json}"
     );
+
+    // 6. Base `pythonpath = src,extra` (single directory containing a comma) must be preserved as
+    //    one path token under `run --tia --base` rather than split on commas.
+    let comma_repo = tempfile::tempdir().unwrap();
+    git_ok(comma_repo.path(), &["init"]);
+    git_ok(
+        comma_repo.path(),
+        &["config", "user.email", "test@example.com"],
+    );
+    git_ok(comma_repo.path(), &["config", "user.name", "Test"]);
+    fs::create_dir_all(comma_repo.path().join("src,extra")).unwrap();
+    fs::create_dir_all(comma_repo.path().join("tests")).unwrap();
+    fs::write(
+        comma_repo.path().join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\npythonpath = src,extra\n",
+    )
+    .unwrap();
+    fs::write(
+        comma_repo.path().join("src,extra/comma_mod.py"),
+        "COMMA_VAL = 10\n",
+    )
+    .unwrap();
+    fs::write(
+        comma_repo.path().join("tests/test_comma_pp.py"),
+        "from comma_mod import COMMA_VAL\n\ndef test_comma_pp():\n    assert COMMA_VAL == 20\n",
+    )
+    .unwrap();
+    git_ok(comma_repo.path(), &["add", "."]);
+    git_ok(
+        comma_repo.path(),
+        &["commit", "-m", "base with comma pythonpath"],
+    );
+    git_ok(comma_repo.path(), &["branch", "base-comma"]);
+
+    fs::write(
+        comma_repo.path().join("src,extra/comma_mod.py"),
+        "COMMA_VAL = 20\n",
+    )
+    .unwrap();
+    let comma_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            comma_repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "--tia",
+            "--base",
+            "base-comma",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        comma_run.status.code(),
+        Some(0),
+        "expected comma directory in base pythonpath to resolve intact: stdout={} stderr={}",
+        String::from_utf8_lossy(&comma_run.stdout),
+        String::from_utf8_lossy(&comma_run.stderr)
+    );
+    let comma_json: serde_json::Value = serde_json::from_slice(&comma_run.stdout).unwrap();
+    assert_eq!(
+        comma_json["receipt"]["tests_passed"].as_u64(),
+        Some(1),
+        "expected test_comma_pp to import from `src,extra` and pass: {comma_json}"
+    );
 }
