@@ -1675,11 +1675,14 @@ impl DependencyGraph {
         for (rel, parsed) in &py_files {
             let in_testpaths = config.project.testpaths.is_empty()
                 || config.project.testpaths.iter().any(|tp| {
-                    let p = tp.trim_end_matches('/');
+                    let norm_tp = crate::normalize_rel_path(tp);
+                    let p = norm_tp.trim_end_matches('/');
                     p.is_empty() || p == "." || rel == p || rel.starts_with(&format!("{p}/"))
                 });
             let is_test_file = in_testpaths
-                && !config.project.is_collection_ignored(rel)
+                && !config
+                    .project
+                    .is_collection_ignored_below(rel, &config.project.testpaths)
                 && !config
                     .project
                     .has_norecursedir_ancestor_below(rel, &config.project.testpaths)
@@ -5015,7 +5018,8 @@ impl DependencyGraph {
                     .any(|pat| pat == "*.py" || pat == "*");
                 let in_testpaths = self.config.project.testpaths.is_empty()
                     || self.config.project.testpaths.iter().any(|tp| {
-                        let p = tp.trim_end_matches('/');
+                        let norm_tp = crate::normalize_rel_path(tp);
+                        let p = norm_tp.trim_end_matches('/');
                         p.is_empty()
                             || p == "."
                             || changed == p
@@ -5025,7 +5029,10 @@ impl DependencyGraph {
                     && !catchall_python_files
                     && !is_conftest_path(changed)
                     && fname != "__init__.py"
-                    && !self.config.project.is_collection_ignored(changed)
+                    && !self
+                        .config
+                        .project
+                        .is_collection_ignored_below(changed, &self.config.project.testpaths)
                     && !self
                         .config
                         .project

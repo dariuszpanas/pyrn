@@ -14016,17 +14016,21 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
             let is_explicit_dir = !resolved.is_empty()
                 && (resolved.whole_dirs.contains(&target_rel)
                     || (target_rel.is_empty() && resolved.whole_dirs.contains(".")));
+            let is_configured_testpath_target =
+                resolved.is_empty() && effective.explicit_testpaths && !target_rel.is_empty();
+            let is_initial_collection_dir = is_explicit_dir || is_configured_testpath_target;
             if !target_rel.is_empty()
                 && (cfg.is_ignored(&target_rel)
+                    || (!is_initial_collection_dir
+                        && cfg.is_pytest_ignored_below(&target_rel, None))
                     || (!is_explicit_dir
-                        && (cfg.is_pytest_ignored_below(&target_rel, None)
-                            || gitignore
-                                .as_ref()
-                                .is_some_and(|gi| gi.is_ignored(&lexical_path, true)))))
+                        && gitignore
+                            .as_ref()
+                            .is_some_and(|gi| gi.is_ignored(&lexical_path, true))))
             {
                 continue;
             }
-            let explicit_dir_root = is_explicit_dir.then_some(target_rel.as_str());
+            let pytest_ignore_root = is_initial_collection_dir.then_some(target_rel.as_str());
             let is_configured_testpath = effective.explicit_testpaths
                 && !target_rel.is_empty()
                 && cfg.testpaths.iter().any(|tp| {
@@ -14099,7 +14103,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 (None, _) => false,
                             };
                             if cfg.is_ignored(&rel)
-                                || cfg.is_pytest_ignored_below(&rel, explicit_dir_root)
+                                || cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
                                 || gi_blocked
                             {
@@ -14140,7 +14144,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 name,
                                 sym_depth.max(1),
                             ) || cfg.is_ignored(&rel)
-                                || cfg.is_pytest_ignored_below(&rel, explicit_dir_root)
+                                || cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
                             {
                                 continue;
@@ -14215,7 +14219,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 (None, _) => false,
                             };
                             if !cfg.is_ignored(&rel)
-                                && !cfg.is_pytest_ignored_below(&rel, explicit_dir_root)
+                                && !cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)
                                 && !cfg.has_norecursedir_ancestor_below(
                                     &rel,
                                     std::slice::from_ref(&target_rel),

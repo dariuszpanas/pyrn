@@ -313,3 +313,205 @@ addopts = '--ignore=old_ign'
     .expect("discover pyrn-ignored target");
     assert!(found_pyrn_ignored_target.is_empty());
 }
+
+#[test]
+fn runner_discovery_matches_pytest_root_glob_testpaths_and_shlex_semantics() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+
+    fs::create_dir_all(root.join("tests/sub")).unwrap();
+    fs::create_dir_all(root.join("tests docs")).unwrap();
+    fs::write(root.join("test_root.py"), "def test_r(): assert True\n").unwrap();
+    fs::write(root.join("tests/test_ok.py"), "def test_o(): assert True\n").unwrap();
+    fs::write(
+        root.join("tests/test_man.py"),
+        "def test_m(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/sub/test_sub.py"),
+        "def test_s(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests docs/test_sp.py"),
+        "def test_sp(): assert True\n",
+    )
+    .unwrap();
+
+    // 1. Root-relative `--ignore-glob=test_*.py` excludes `test_root.py`, NOT `tests/test_ok.py`,
+    //    and `shlex.split` `--ignore tests\ docs` excludes `tests docs/` without touching `tests/`.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore-glob=test_*.py --ignore tests\\ docs\n",
+    )
+    .unwrap();
+    let loaded_glob = PyrnConfig::load_from_dir(root);
+    for base in [&loaded_glob, &PyrnConfig::default()] {
+        let found = discover_test_files(root, &[], None, base).expect("discover root glob");
+        assert_eq!(
+            rels(&found),
+            vec![
+                "tests/sub/test_sub.py",
+                "tests/test_man.py",
+                "tests/test_ok.py",
+            ]
+        );
+    }
+
+    // `-o addopts=` also parses POSIX shell escapes and root-relative fnmatch character classes.
+    let override_args = vec![
+        "-o".to_owned(),
+        r"addopts=--ignore tests\ docs --ignore-glob=tests/test_[m]*.py --ignore-glob=**/test_root.py"
+            .to_owned(),
+    ];
+    let (found_override, _) = discover_test_files_with_options(
+        root,
+        &[],
+        None,
+        &loaded_glob,
+        &DiscoveryOptions {
+            config_file: None,
+            extra_pytest_args: &override_args,
+            doctest_modules: false,
+        },
+    )
+    .expect("discover override shlex/glob");
+    assert_eq!(
+        rels(&found_override),
+        vec!["test_root.py", "tests/sub/test_sub.py", "tests/test_ok.py",]
+    );
+
+    // 2. Configured `testpaths = tests` is exempt from `--ignore=tests` (matching pytest's
+    //    `Dir.collect` / `isinitpath`), while enforcing descendant `--ignore=tests/sub`.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = --ignore=tests --ignore=tests/sub\n",
+    )
+    .unwrap();
+    let loaded_tp = PyrnConfig::load_from_dir(root);
+    for base in [&loaded_tp, &PyrnConfig::default()] {
+        let found = discover_test_files(root, &[], None, base).expect("discover testpaths");
+        assert_eq!(rels(&found), vec!["tests/test_man.py", "tests/test_ok.py"]);
+    }
+
+    // Explicit CLI `.` overrides `testpaths`, so `--ignore=tests` applies again.
+    let found_cli_dot =
+        discover_test_files(root, &[".".to_owned()], None, &loaded_tp).expect("discover cli dot");
+    assert_eq!(
+        rels(&found_cli_dot),
+        vec!["test_root.py", "tests docs/test_sp.py"]
+    );
+
+    // Nested `testpaths = tests/sub` and dotted `testpaths = ./tests/` both bypass `--ignore=tests`.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests/sub\naddopts = --ignore=tests\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rels(&discover_test_files(root, &[], None, &PyrnConfig::load_from_dir(root)).unwrap()),
+        vec!["tests/sub/test_sub.py"]
+    );
+
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = ./tests/\naddopts = --ignore=tests\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rels(&discover_test_files(root, &[], None, &PyrnConfig::load_from_dir(root)).unwrap()),
+        vec![
+            "tests/sub/test_sub.py",
+            "tests/test_man.py",
+            "tests/test_ok.py",
+        ]
+    );
+
+    // Root-matching `--ignore-glob=tests` and `--ignore-glob=*s` allow descending into
+    // `testpaths = tests`, while `--ignore-glob=tests*` excludes the files beneath it.
+    for (glob, expect_empty) in [("tests", false), ("*s", false), ("tests*", true)] {
+        fs::write(
+            root.join("pytest.ini"),
+            format!("[pytest]\ntestpaths = tests\naddopts = --ignore-glob={glob}\n"),
+        )
+        .unwrap();
+        let found = discover_test_files(root, &[], None, &PyrnConfig::load_from_dir(root)).unwrap();
+        assert_eq!(found.is_empty(), expect_empty, "glob={glob}");
+    }
+
+    // File-level `testpaths` bypasses `--ignore` and `--ignore-glob=*`.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests/sub/test_sub.py\naddopts = --ignore=tests --ignore-glob=*\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rels(&discover_test_files(root, &[], None, &PyrnConfig::load_from_dir(root)).unwrap()),
+        vec!["tests/sub/test_sub.py"]
+    );
+
+    // `-o testpaths=tests` and `-c custom.ini` also treat their configured root as initial path.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=tests\n",
+    )
+    .unwrap();
+    let tp_override = vec!["-o".to_owned(), "testpaths=tests".to_owned()];
+    let (found_tp_o, _) = discover_test_files_with_options(
+        root,
+        &[],
+        None,
+        &PyrnConfig::load_from_dir(root),
+        &DiscoveryOptions {
+            config_file: None,
+            extra_pytest_args: &tp_override,
+            doctest_modules: false,
+        },
+    )
+    .expect("discover -o testpaths=tests");
+    assert_eq!(
+        rels(&found_tp_o),
+        vec![
+            "tests/sub/test_sub.py",
+            "tests/test_man.py",
+            "tests/test_ok.py",
+        ]
+    );
+
+    let custom_ini = root.join("custom.ini");
+    fs::write(
+        &custom_ini,
+        "[pytest]\ntestpaths = tests\naddopts = --ignore=tests --ignore=tests/sub\n",
+    )
+    .unwrap();
+    let (found_custom_tp, _) = discover_test_files_with_options(
+        root,
+        &[],
+        None,
+        &PyrnConfig::default(),
+        &DiscoveryOptions {
+            config_file: Some(&custom_ini),
+            extra_pytest_args: &[],
+            doctest_modules: false,
+        },
+    )
+    .expect("discover -c custom.ini testpaths");
+    assert_eq!(
+        rels(&found_custom_tp),
+        vec!["tests/test_man.py", "tests/test_ok.py"]
+    );
+
+    // Explicit `.pyrn.toml` `ignore = ["tests"]` still suppresses `testpaths = tests`.
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = --ignore=tests\n",
+    )
+    .unwrap();
+    fs::write(root.join(".pyrn.toml"), "ignore = [\"tests\"]\n").unwrap();
+    assert!(
+        discover_test_files(root, &[], None, &PyrnConfig::load_from_dir(root))
+            .unwrap()
+            .is_empty()
+    );
+}
