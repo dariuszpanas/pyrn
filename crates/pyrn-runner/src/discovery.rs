@@ -473,10 +473,15 @@ pub(crate) fn project_is_auto_mode_for_files(files: &[DiscoveredFile]) -> bool {
 }
 
 fn lookup_file_hints(path: &Path) -> FileHints {
-    if let Ok(guard) = file_hints_cache().read()
-        && let Some(&hints) = guard.get(path)
-    {
-        return hints;
+    if let Ok(guard) = file_hints_cache().read() {
+        if let Some(&hints) = guard.get(path) {
+            return hints;
+        }
+        let canon =
+            clean_canonical_path(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        if let Some(&hints) = guard.get(&canon) {
+            return hints;
+        }
     }
     let Ok(bytes) = fs::read(path) else {
         return FileHints::default();
@@ -6997,6 +7002,7 @@ fn resolve_single_module_attr_binding(
     active_stack: &mut HashSet<PathBuf>,
     memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     depth: usize,
+    site_plugin_mode: bool,
     lhs: &str,
     dots: usize,
     mod_name: &str,
@@ -7054,13 +7060,14 @@ fn resolve_single_module_attr_binding(
     if let Some(target) =
         resolve_module_file_in_repo(root_canon, file_path, dots, &target_mod, pythonpath)
     {
-        let sub = parse_module_fixtures_recursive(
+        let sub = parse_module_fixtures_recursive_with_mode(
             root_canon,
             &target,
             pythonpath,
             active_stack,
             memo,
             depth + 1,
+            site_plugin_mode,
         );
         if !has_nested_obj && import_named_fixture_binding(leaf_attr, lhs, &sub, &mut summary.defs)
         {
@@ -7090,6 +7097,334 @@ fn resolve_single_module_attr_binding(
     }
 }
 
+fn is_benign_site_plugin_hook_decorator(dec: &str) -> bool {
+    let trimmed = dec.trim().strip_prefix('@').unwrap_or("").trim();
+    if trimmed.contains("specname") {
+        return false;
+    }
+    if let Some(open) = trimmed.find('(') {
+        let Some(inner) = extract_balanced_paren_inner(trimmed, open) else {
+            return false;
+        };
+        if !trimmed[open + 1 + inner.len() + 1..].trim().is_empty() || inner.contains('(') {
+            return false;
+        }
+    }
+    let callee = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    matches!(
+        callee,
+        "pytest.hookimpl"
+            | "hookimpl"
+            | "pytest.mark.tryfirst"
+            | "pytest.mark.trylast"
+            | "pytest.mark.optionalhook"
+            | "pytest.mark.hookwrapper"
+            | "mark.tryfirst"
+            | "mark.trylast"
+            | "mark.optionalhook"
+            | "mark.hookwrapper"
+    )
+}
+
+fn is_site_plugin_startup_hook_name(name: &str) -> bool {
+    is_conftest_startup_hook_name(name) || name == "pytest_addoption"
+}
+
+fn contains_suspicious_addinivalue_line(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"addinivalue_line";
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_idx = i + needle.len();
+            let after_ok = after_idx >= bytes.len()
+                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
+            if before_ok && after_ok {
+                let after_ident = code[after_idx..].trim_start();
+                if !after_ident.starts_with('(') {
+                    return true;
+                }
+                let open_idx = code.len() - after_ident.len();
+                let Some(inner) = extract_balanced_paren_inner(code, open_idx) else {
+                    return true;
+                };
+                let args = split_top_level_args(inner);
+                if args.is_empty() || args.iter().any(|a| a.trim_start().starts_with('*')) {
+                    return true;
+                }
+                let mut name_arg: Option<&str> = None;
+                for (idx, raw_arg) in args.iter().enumerate() {
+                    if let Some((kw, val)) = find_top_level_assign(raw_arg) {
+                        if kw.trim() == "name" {
+                            name_arg = Some(val.trim());
+                            break;
+                        }
+                    } else if idx == 0 {
+                        name_arg = Some(raw_arg.trim());
+                    }
+                }
+                let Some(raw_key_expr) = name_arg else {
+                    return true;
+                };
+                let unparen_key = strip_balanced_outer_parens(raw_key_expr);
+                let Some((ini_key, has_backslash, rest)) =
+                    consume_plain_string_literal(unparen_key)
+                else {
+                    return true;
+                };
+                if has_backslash || !rest.trim().is_empty() {
+                    return true;
+                }
+                let key_norm = ini_key.trim().to_ascii_lowercase();
+                if matches!(
+                    key_norm.as_str(),
+                    "usefixtures" | "addopts" | "pytest_plugins"
+                ) {
+                    return true;
+                }
+            }
+            i = after_idx;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_non_readonly_inicfg_access(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"inicfg";
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_idx = i + needle.len();
+            let after_ok = after_idx >= bytes.len()
+                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
+            if before_ok && after_ok {
+                let after_ident = code[after_idx..].trim_start();
+                if !after_ident.starts_with(".get(") {
+                    return true;
+                }
+            }
+            i = after_idx;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn site_plugin_config_mutation_is_dynamic(code: &str) -> bool {
+    contains_suspicious_addinivalue_line(code)
+        || contains_token_outside_strings(code, "usefixtures")
+        || contains_token_outside_strings(code, "_inicache")
+        || contains_token_outside_strings(code, "override_ini")
+        || contains_non_readonly_inicfg_access(code)
+}
+
+fn site_plugin_startup_stmt_is_dynamic(
+    code: &str,
+    dynamic_import_aliases: &HashSet<String>,
+    importlib_aliases: &HashSet<String>,
+    dynamic_exec_aliases: &HashSet<String>,
+) -> bool {
+    contains_dynamic_module_mutation(
+        code,
+        dynamic_import_aliases,
+        importlib_aliases,
+        dynamic_exec_aliases,
+    ) || site_plugin_config_mutation_is_dynamic(code)
+}
+
+fn extract_balanced_bracket_inner(code: &str, open_idx: usize) -> Option<&str> {
+    let after = &code[open_idx + 1..];
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (rel, ch) in after.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' | '(' | '{' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after[..rel]);
+                }
+            }
+            ')' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_def_header_parts(code: &str) -> Option<(&str, &str, &str, Option<&str>)> {
+    let colon_idx = find_top_level_colon(code)?;
+    let header_part = &code[..colon_idx];
+    let after_kw = header_part
+        .strip_prefix("def ")
+        .or_else(|| header_part.strip_prefix("async def "))?
+        .trim_start();
+    let name_len = after_kw
+        .find(|c: char| !is_py_ident_char(c))
+        .unwrap_or(after_kw.len());
+    let fn_name = &after_kw[..name_len];
+    if !is_valid_py_ident(fn_name) {
+        return None;
+    }
+    let mut rest = after_kw[name_len..].trim_start();
+    let type_params_inner = if rest.starts_with('[') {
+        let inner = extract_balanced_bracket_inner(rest, 0)?;
+        rest = rest[1 + inner.len() + 1..].trim_start();
+        inner
+    } else {
+        ""
+    };
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let params_inner = extract_balanced_paren_inner(rest, 0)?;
+    let after_params = rest[1 + params_inner.len() + 1..].trim();
+    let ret_ann = if after_params.is_empty() {
+        None
+    } else {
+        let arrow_rest = after_params.strip_prefix("->")?;
+        let trimmed = arrow_rest.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(trimmed)
+    };
+    Some((fn_name, type_params_inner, params_inner, ret_ann))
+}
+
+fn def_header_exprs_have_call<F>(
+    type_params_inner: &str,
+    params_inner: &str,
+    ret_ann: Option<&str>,
+    future_annotations: bool,
+    mut has_bad_call: F,
+) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    if !type_params_inner.is_empty() && has_bad_call(type_params_inner) {
+        return true;
+    }
+    for raw_param in split_top_level_args(params_inner) {
+        let param = raw_param.trim();
+        if param.is_empty() || param == "/" || param == "*" {
+            continue;
+        }
+        let (decl, default_opt) = match find_top_level_assign(param) {
+            Some((l, r)) => (l, Some(r)),
+            None => (param, None),
+        };
+        if let Some(def_expr) = default_opt
+            && has_bad_call(def_expr)
+        {
+            return true;
+        }
+        if !future_annotations
+            && let Some((_pname, ann)) = decl.split_once(':')
+            && has_bad_call(ann)
+        {
+            return true;
+        }
+    }
+    if !future_annotations
+        && let Some(ret) = ret_ann
+        && has_bad_call(ret)
+    {
+        return true;
+    }
+    false
+}
+
 /// Shared module-scope fixture/plugin/binding scanner used by both `parse_module_fixtures_recursive`
 /// (`strict_conftest_mode = true`) and `resolve_test_file_direct_fixture_imports`
 /// (`strict_conftest_mode = false`).
@@ -7103,6 +7438,7 @@ fn scan_module_level_fixture_bindings(
     memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     depth: usize,
     strict_conftest_mode: bool,
+    site_plugin_mode: bool,
     summary: &mut ConftestFixtureSummary,
 ) {
     let fixture_def_names: HashSet<String> = summary
@@ -7123,7 +7459,10 @@ fn scan_module_level_fixture_bindings(
     let mut importlib_aliases: HashSet<String> = HashSet::new();
     let mut dynamic_exec_aliases: HashSet<String> = HashSet::new();
     let mut in_pytest_configure: Option<(usize, String)> = None;
+    let mut in_site_startup_hook: Option<usize> = None;
+    let mut future_annotations = false;
     let mut pending_decorator_indent: Option<usize> = None;
+    let mut pending_decorators: Vec<String> = Vec::new();
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
@@ -7133,7 +7472,9 @@ fn scan_module_level_fixture_bindings(
         // `pluginmanager.register(...)` (and `import_plugin`/`consider_*` or aliasing
         // `config.pluginmanager` into a helper variable) can appear inside `pytest_configure`
         // or any helper/hook body, so detect it everywhere outside `if TYPE_CHECKING:`.
-        if contains_pluginmanager_register(code) || contains_non_readonly_pluginmanager_access(code)
+        if contains_pluginmanager_register(code)
+            || contains_non_readonly_pluginmanager_access(code)
+            || (site_plugin_mode && site_plugin_config_mutation_is_dynamic(code))
         {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
@@ -7148,15 +7489,34 @@ fn scan_module_level_fixture_bindings(
             }
         }
 
-        let is_decorated = if code.starts_with('@') {
+        if let Some(hook_indent) = in_site_startup_hook {
+            if indent <= hook_indent {
+                in_site_startup_hook = None;
+            } else if site_plugin_startup_stmt_is_dynamic(
+                code,
+                &dynamic_import_aliases,
+                &importlib_aliases,
+                &dynamic_exec_aliases,
+            ) {
+                summary.dynamic_module_scope = true;
+                summary.has_unresolved_wildcard_or_plugin = true;
+            }
+        }
+
+        let (is_decorated, active_decorators) = if code.starts_with('@') {
+            if pending_decorator_indent != Some(indent) {
+                pending_decorators.clear();
+            }
             pending_decorator_indent = Some(indent);
-            false
+            pending_decorators.push(code.to_owned());
+            (false, Vec::new())
         } else if pending_decorator_indent.is_some_and(|d| indent <= d) {
             let matched = pending_decorator_indent == Some(indent);
             pending_decorator_indent = None;
-            matched
+            let decs = std::mem::take(&mut pending_decorators);
+            (matched, if matched { decs } else { Vec::new() })
         } else {
-            false
+            (false, Vec::new())
         };
 
         if !scope_tracker.step(indent, code) {
@@ -7166,7 +7526,52 @@ fn scan_module_level_fixture_bindings(
         // Inspect module-level `def`/`async def`/`class` headers.
         if code.starts_with("def ") || code.starts_with("async def ") {
             if let Some(fn_name) = extract_def_name(code) {
-                if strict_conftest_mode && fn_name == "pytest_configure" {
+                if site_plugin_mode && is_site_plugin_startup_hook_name(fn_name) {
+                    let decs_ok = !is_decorated
+                        || active_decorators
+                            .iter()
+                            .all(|d| is_benign_site_plugin_hook_decorator(d));
+                    let header_ok = split_def_header_parts(code).is_some_and(
+                        |(_, type_params, params_clean, ret_ann)| {
+                            !def_header_exprs_have_call(
+                                type_params,
+                                params_clean,
+                                ret_ann,
+                                future_annotations,
+                                |expr| {
+                                    expr_has_non_benign_call(
+                                        expr,
+                                        &stdlib_modules,
+                                        &stdlib_symbols,
+                                        &pytest_modules,
+                                        &pytest_benign_symbols,
+                                        &summary.known_non_fixture_values,
+                                        &fixture_bindings,
+                                    )
+                                },
+                            )
+                        },
+                    );
+                    if decs_ok && header_ok {
+                        if let Some(inline_suite) = extract_def_inline_suite(code) {
+                            if site_plugin_startup_stmt_is_dynamic(
+                                inline_suite,
+                                &dynamic_import_aliases,
+                                &importlib_aliases,
+                                &dynamic_exec_aliases,
+                            ) {
+                                summary.dynamic_module_scope = true;
+                                summary.has_unresolved_wildcard_or_plugin = true;
+                            }
+                        } else {
+                            in_site_startup_hook = Some(indent);
+                        }
+                    } else {
+                        summary.dynamic_module_scope = true;
+                        summary.has_unresolved_wildcard_or_plugin = true;
+                    }
+                    summary.known_non_fixture_symbols.insert(fn_name.to_owned());
+                } else if strict_conftest_mode && fn_name == "pytest_configure" {
                     // Benign, undecorated `def pytest_configure(config):` hooks (marker /
                     // filterwarnings registration via literal `addinivalue_line` calls) do not
                     // introduce module-scoped fixtures; every other construct (including
@@ -7265,6 +7670,12 @@ fn scan_module_level_fixture_bindings(
                 }
                 if dots == 0 {
                     let top_pkg = mod_name.split('.').next().unwrap_or("");
+                    if mod_name == "__future__"
+                        && let ParsedFromImportItems::Named(ref pairs) = items
+                        && pairs.iter().any(|(orig, _)| orig == "annotations")
+                    {
+                        future_annotations = true;
+                    }
                     if top_pkg == "importlib" {
                         if let ParsedFromImportItems::Named(pairs) = items {
                             for (orig, alias) in pairs {
@@ -7325,13 +7736,14 @@ fn scan_module_level_fixture_bindings(
                 let resolved_mod =
                     resolve_module_file_in_repo(root_canon, file_path, dots, &mod_name, pythonpath);
                 if let Some(target) = resolved_mod {
-                    let sub = parse_module_fixtures_recursive(
+                    let sub = parse_module_fixtures_recursive_with_mode(
                         root_canon,
                         &target,
                         pythonpath,
                         active_stack,
                         memo,
                         depth + 1,
+                        site_plugin_mode,
                     );
                     match items {
                         ParsedFromImportItems::Wildcard => {
@@ -7446,13 +7858,14 @@ fn scan_module_level_fixture_bindings(
                         if let Some(target) =
                             resolve_module_file_in_repo(root_canon, file_path, 0, &plug, pythonpath)
                         {
-                            let sub = parse_module_fixtures_recursive(
+                            let sub = parse_module_fixtures_recursive_with_mode(
                                 root_canon,
                                 &target,
                                 pythonpath,
                                 active_stack,
                                 memo,
                                 depth + 1,
+                                site_plugin_mode,
                             );
                             summary.dynamic_module_scope |= sub.dynamic_module_scope;
                             summary.dynamic_package_scope |= sub.dynamic_package_scope;
@@ -7516,6 +7929,7 @@ fn scan_module_level_fixture_bindings(
                                     active_stack,
                                     memo,
                                     depth,
+                                    site_plugin_mode,
                                     &lhs,
                                     dots,
                                     &mod_name,
@@ -7555,6 +7969,7 @@ fn scan_module_level_fixture_bindings(
                             active_stack,
                             memo,
                             depth,
+                            site_plugin_mode,
                             &lhs,
                             dots,
                             &mod_name,
@@ -7672,6 +8087,26 @@ fn parse_module_fixtures_recursive(
     memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     depth: usize,
 ) -> ConftestFixtureSummary {
+    parse_module_fixtures_recursive_with_mode(
+        root_canon,
+        file_path,
+        pythonpath,
+        active_stack,
+        memo,
+        depth,
+        false,
+    )
+}
+
+fn parse_module_fixtures_recursive_with_mode(
+    root_canon: &Path,
+    file_path: &Path,
+    pythonpath: &[String],
+    active_stack: &mut HashSet<PathBuf>,
+    memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
+    depth: usize,
+    site_plugin_mode: bool,
+) -> ConftestFixtureSummary {
     if depth >= 8 {
         return ConftestFixtureSummary {
             dynamic_module_scope: true,
@@ -7703,6 +8138,7 @@ fn parse_module_fixtures_recursive(
         memo,
         depth,
         true,
+        site_plugin_mode,
         &mut summary,
     );
 
@@ -8171,6 +8607,7 @@ fn resolve_test_file_direct_fixture_imports(
         &mut active_stack,
         &mut memo,
         0,
+        false,
         false,
         &mut summary,
     );
@@ -8695,11 +9132,37 @@ fn resolve_base_class_stateful_recursive(
         })
         .clone();
 
+    fn is_django_stateful_test_base(module: &str, attr: &str) -> bool {
+        let is_django_mod = module == "django.test"
+            || module.starts_with("django.test.")
+            || module == "django.contrib.staticfiles.testing"
+            || module == "rest_framework.test"
+            || module.starts_with("rest_framework.test.")
+            || module == "channels.testing"
+            || module.starts_with("channels.testing.");
+        is_django_mod
+            && matches!(
+                attr,
+                "SimpleTestCase"
+                    | "TransactionTestCase"
+                    | "TestCase"
+                    | "LiveServerTestCase"
+                    | "StaticLiveServerTestCase"
+                    | "APISimpleTestCase"
+                    | "APITransactionTestCase"
+                    | "APITestCase"
+                    | "ChannelsLiveServerTestCase"
+            )
+    }
+
     // Case 1: Dotted base expression, e.g. `unittest.TestCase` or `base_cases.StatefulBase` or `pkg.mod.Base`.
     if let Some((prefix, cls_attr)) = expr.rsplit_once('.') {
         if let Some(resolved_mod) = mod_info.module_imports.get(prefix) {
             if is_stdlib_stateless_base(resolved_mod, cls_attr) {
                 return false;
+            }
+            if is_django_stateful_test_base(resolved_mod, cls_attr) {
+                return true;
             }
             if let Some(target) =
                 resolve_module_file_in_repo(root_canon, current_file, 0, resolved_mod, source_roots)
@@ -8726,6 +9189,9 @@ fn resolve_base_class_stateful_recursive(
             };
             if *dots == 0 && is_stdlib_stateless_base(&full_mod, cls_attr) {
                 return false;
+            }
+            if *dots == 0 && is_django_stateful_test_base(&full_mod, cls_attr) {
+                return true;
             }
             if let Some(target) = resolve_module_file_in_repo(
                 root_canon,
@@ -8755,6 +9221,9 @@ fn resolve_base_class_stateful_recursive(
             let full_mod = format!("{mapped_top}{tail}");
             if is_stdlib_stateless_base(&full_mod, cls_attr) {
                 return false;
+            }
+            if is_django_stateful_test_base(&full_mod, cls_attr) {
+                return true;
             }
             if let Some(target) =
                 resolve_module_file_in_repo(root_canon, current_file, 0, &full_mod, source_roots)
@@ -8793,6 +9262,9 @@ fn resolve_base_class_stateful_recursive(
     if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(expr) {
         if *dots == 0 && is_stdlib_stateless_base(from_mod, orig_sym) {
             return false;
+        }
+        if *dots == 0 && is_django_stateful_test_base(from_mod, orig_sym) {
+            return true;
         }
         if let Some(target) =
             resolve_module_file_in_repo(root_canon, current_file, *dots, from_mod, source_roots)
@@ -9011,6 +9483,24 @@ fn make_plugin_fixture(
     is_package_scope: bool,
     is_class_scope: bool,
 ) -> ConftestFixtureDef {
+    make_plugin_fixture_with_deps(
+        name,
+        is_module_scope,
+        is_package_scope,
+        is_class_scope,
+        false,
+        &[],
+    )
+}
+
+fn make_plugin_fixture_with_deps(
+    name: &str,
+    is_module_scope: bool,
+    is_package_scope: bool,
+    is_class_scope: bool,
+    autouse: bool,
+    deps: &[&str],
+) -> ConftestFixtureDef {
     ConftestFixtureDef {
         name: name.to_owned(),
         binding_name: name.to_owned(),
@@ -9021,13 +9511,51 @@ fn make_plugin_fixture(
         has_dynamic_getfixturevalue: false,
         is_class_scope,
         is_async: false,
-        autouse: false,
-        params: Vec::new(),
+        autouse,
+        params: deps.iter().map(|&d| d.to_owned()).collect(),
     }
 }
 
-fn known_installed_pytest11_summary(plug: &str, target: &Path) -> Option<ConftestFixtureSummary> {
-    if !is_site_packages_plugin_path(target) {
+fn has_external_dist_info_anchor(root_canon: &Path, target: &Path) -> bool {
+    let canon =
+        clean_canonical_path(fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()));
+    if crate::isolation::path_is_within(&canon, root_canon) {
+        return false;
+    }
+    let mut cur = canon.parent();
+    for _ in 0..4 {
+        let Some(dir) = cur else {
+            break;
+        };
+        if let Ok(entries) = fs::read_dir(dir) {
+            let has_dist_meta = entries.flatten().any(|e| {
+                let low = e.file_name().to_string_lossy().to_ascii_lowercase();
+                low.ends_with(".dist-info") || low.ends_with(".egg-info")
+            });
+            if has_dist_meta {
+                return true;
+            }
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn is_installed_external_plugin_path(root_canon: &Path, target: &Path) -> bool {
+    let canon =
+        clean_canonical_path(fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()));
+    if is_site_packages_plugin_path(&canon) {
+        return true;
+    }
+    has_external_dist_info_anchor(root_canon, &canon)
+}
+
+fn known_installed_pytest11_summary(
+    root_canon: &Path,
+    plug: &str,
+    target: &Path,
+) -> Option<ConftestFixtureSummary> {
+    if !is_installed_external_plugin_path(root_canon, target) {
         return None;
     }
     match plug {
@@ -9037,30 +9565,73 @@ fn known_installed_pytest11_summary(plug: &str, target: &Path) -> Option<Conftes
                 ..ConftestFixtureSummary::default()
             };
             for name in ["_module_scoped_runner", "event_loop"] {
-                s.defs.push(make_plugin_fixture(name, true, false, false));
+                s.defs.push(make_plugin_fixture_with_deps(
+                    name,
+                    true,
+                    false,
+                    false,
+                    false,
+                    &["event_loop_policy"],
+                ));
             }
-            s.defs.push(make_plugin_fixture(
+            s.defs.push(make_plugin_fixture_with_deps(
                 "_package_scoped_runner",
                 false,
                 true,
                 false,
+                false,
+                &["event_loop_policy"],
             ));
-            s.defs.push(make_plugin_fixture(
+            s.defs.push(make_plugin_fixture_with_deps(
                 "_class_scoped_runner",
                 false,
                 false,
                 true,
+                false,
+                &["event_loop_policy"],
             ));
-            for name in [
+            s.defs.push(make_plugin_fixture_with_deps(
                 "_function_scoped_runner",
+                false,
+                false,
+                false,
+                false,
+                &["event_loop_policy"],
+            ));
+            s.defs.push(make_plugin_fixture(
                 "event_loop_policy",
-                "unused_tcp_port",
+                false,
+                false,
+                false,
+            ));
+            s.defs.push(make_plugin_fixture(
                 "unused_tcp_port_factory",
-                "unused_udp_port",
+                false,
+                false,
+                false,
+            ));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "unused_tcp_port",
+                false,
+                false,
+                false,
+                false,
+                &["unused_tcp_port_factory"],
+            ));
+            s.defs.push(make_plugin_fixture(
                 "unused_udp_port_factory",
-            ] {
-                s.defs.push(make_plugin_fixture(name, false, false, false));
-            }
+                false,
+                false,
+                false,
+            ));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "unused_udp_port",
+                false,
+                false,
+                false,
+                false,
+                &["unused_udp_port_factory"],
+            ));
             Some(s)
         }
         "pytest_mock" | "pytest_mock.plugin" => {
@@ -9081,34 +9652,232 @@ fn known_installed_pytest11_summary(plug: &str, target: &Path) -> Option<Conftes
                 has_anyio_plugin: true,
                 ..ConftestFixtureSummary::default()
             };
-            for name in ["anyio_backend", "anyio_backend_name"] {
-                s.defs.push(make_plugin_fixture(name, true, false, false));
+            s.defs
+                .push(make_plugin_fixture("anyio_backend", true, false, false));
+            for name in ["anyio_backend_name", "anyio_backend_options"] {
+                s.defs.push(make_plugin_fixture_with_deps(
+                    name,
+                    true,
+                    false,
+                    false,
+                    false,
+                    &["anyio_backend"],
+                ));
             }
-            for name in [
-                "free_tcp_port",
-                "free_udp_port",
+            s.defs.push(make_plugin_fixture(
                 "free_tcp_port_factory",
+                false,
+                false,
+                false,
+            ));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "free_tcp_port",
+                false,
+                false,
+                false,
+                false,
+                &["free_tcp_port_factory"],
+            ));
+            s.defs.push(make_plugin_fixture(
                 "free_udp_port_factory",
-            ] {
-                s.defs.push(make_plugin_fixture(name, false, false, false));
+                false,
+                false,
+                false,
+            ));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "free_udp_port",
+                false,
+                false,
+                false,
+                false,
+                &["free_udp_port_factory"],
+            ));
+            Some(s)
+        }
+        "pytest_django" | "pytest_django.plugin" => {
+            // `pytest-django` exposes session- and function-scoped fixtures (plus
+            // `_django_setup_unittest`, which is a strict no-op for function tests and plain
+            // pytest classes; `django.test.*TestCase` subclasses are already guarded by
+            // `file_has_inherited_stateful_class`). Preserve all inter-fixture dependency edges
+            // and `autouse` flags so project `conftest.py` overrides (such as a `scope="module"`
+            // override of `django_db_setup`, `django_db_keepdb`, or `django_mail_dnsname`)
+            // propagate through `_django_db_helper` -> `db` / `_django_db_marker`.
+            let mut s = ConftestFixtureSummary::default();
+            let specs: &[(&str, bool, &[&str])] = &[
+                ("django_test_environment", true, &[]),
+                ("django_db_blocker", false, &[]),
+                ("django_db_keepdb", false, &[]),
+                ("django_db_createdb", false, &[]),
+                ("django_db_use_migrations", false, &[]),
+                ("django_db_modify_db_settings_tox_suffix", false, &[]),
+                ("django_db_modify_db_settings_xdist_suffix", false, &[]),
+                (
+                    "django_db_modify_db_settings_parallel_suffix",
+                    false,
+                    &[
+                        "django_db_modify_db_settings_tox_suffix",
+                        "django_db_modify_db_settings_xdist_suffix",
+                    ],
+                ),
+                (
+                    "django_db_modify_db_settings",
+                    false,
+                    &["django_db_modify_db_settings_parallel_suffix"],
+                ),
+                (
+                    "django_db_setup",
+                    false,
+                    &[
+                        "django_test_environment",
+                        "django_db_blocker",
+                        "django_db_use_migrations",
+                        "django_db_keepdb",
+                        "django_db_createdb",
+                        "django_db_modify_db_settings",
+                    ],
+                ),
+                (
+                    "_django_db_helper",
+                    false,
+                    &["django_db_setup", "django_db_blocker"],
+                ),
+                ("db", false, &["_django_db_helper"]),
+                ("transactional_db", false, &["_django_db_helper"]),
+                (
+                    "django_db_reset_sequences",
+                    false,
+                    &["_django_db_helper", "transactional_db"],
+                ),
+                (
+                    "django_db_serialized_rollback",
+                    false,
+                    &["_django_db_helper", "db"],
+                ),
+                ("rf", false, &[]),
+                ("async_rf", false, &[]),
+                ("client", false, &[]),
+                ("async_client", false, &[]),
+                ("django_user_model", false, &["db"]),
+                ("django_username_field", false, &["django_user_model"]),
+                (
+                    "admin_user",
+                    false,
+                    &["db", "django_user_model", "django_username_field"],
+                ),
+                ("admin_client", false, &["db", "admin_user"]),
+                ("settings", false, &[]),
+                (
+                    "live_server",
+                    false,
+                    &["django_db_setup", "transactional_db"],
+                ),
+                ("_live_server_helper", true, &[]),
+                ("django_assert_num_queries", false, &[]),
+                (
+                    "django_assert_max_num_queries",
+                    false,
+                    &["django_assert_num_queries"],
+                ),
+                ("django_capture_on_commit_callbacks", false, &[]),
+                ("django_mail_dnsname", false, &[]),
+                (
+                    "django_mail_patch_dns",
+                    false,
+                    &["monkeypatch", "django_mail_dnsname"],
+                ),
+                (
+                    "mailoutbox",
+                    false,
+                    &["django_mail_patch_dns", "_dj_autoclear_mailbox"],
+                ),
+                ("_dj_autoclear_mailbox", true, &[]),
+                ("_django_clear_site_cache", true, &[]),
+                ("_django_db_marker", true, &["_django_db_helper"]),
+                ("_django_isolate_apps", false, &[]),
+                ("_django_set_urlconf", true, &[]),
+                ("_django_setup_unittest", true, &["django_db_blocker"]),
+                ("_template_string_if_invalid_marker", true, &[]),
+                (
+                    "_fail_for_invalid_template_variable",
+                    true,
+                    &["_template_string_if_invalid_marker"],
+                ),
+            ];
+            for &(name, autouse, deps) in specs {
+                s.defs.push(make_plugin_fixture_with_deps(
+                    name, false, false, false, autouse, deps,
+                ));
             }
             Some(s)
         }
+        "faker" | "faker.contrib.pytest.plugin" => {
+            let mut s = ConftestFixtureSummary::default();
+            for name in ["faker_session_locale", "faker_locale", "faker_seed"] {
+                s.defs.push(make_plugin_fixture(name, false, false, false));
+            }
+            s.defs.push(make_plugin_fixture_with_deps(
+                "_session_faker",
+                false,
+                false,
+                false,
+                true,
+                &["faker_session_locale", "faker_seed"],
+            ));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "faker",
+                false,
+                false,
+                false,
+                false,
+                &["_session_faker", "faker_locale", "faker_seed"],
+            ));
+            Some(s)
+        }
+        "pytest_httpx" | "pytest_httpx._httpx_mock" => {
+            let mut s = ConftestFixtureSummary::default();
+            s.defs
+                .push(make_plugin_fixture("non_mocked_hosts", false, false, false));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "httpx_mock",
+                false,
+                false,
+                false,
+                false,
+                &["non_mocked_hosts"],
+            ));
+            Some(s)
+        }
+        "syrupy" => {
+            let mut s = ConftestFixtureSummary::default();
+            s.defs
+                .push(make_plugin_fixture("snapshot", false, false, false));
+            Some(s)
+        }
+        "respx.plugin" => {
+            let mut s = ConftestFixtureSummary::default();
+            s.defs
+                .push(make_plugin_fixture("respx_mock", false, false, false));
+            Some(s)
+        }
+        "pytest_freezegun" => {
+            let mut s = ConftestFixtureSummary::default();
+            s.defs
+                .push(make_plugin_fixture("freezer", false, false, false));
+            Some(s)
+        }
         // Ubiquitous site-packages plugins that only define markers, CLI options, reporting,
-        // or function-scoped fixtures (zero autouse module/package/class fixtures).
-        "pytest_timeout"
+        // or property strategies (zero fixtures).
+        "hypothesis"
+        | "hypothesis.extra.pytestplugin"
+        | "_hypothesis_pytestplugin"
+        | "pytest_timeout"
         | "pytest_env.plugin"
         | "pytest_sugar"
         | "pytest_randomly"
         | "pytest_metadata.plugin"
         | "pytest_html.plugin"
         | "pytest_rerunfailures"
-        | "pytest_httpx"
-        | "pytest_httpx._httpx_mock"
-        | "syrupy"
-        | "respx.plugin"
-        | "responses._recorder"
-        | "pytest_freezegun" => Some(ConftestFixtureSummary::default()),
+        | "responses._recorder" => Some(ConftestFixtureSummary::default()),
         _ => None,
     }
 }
@@ -9128,16 +9897,19 @@ fn resolve_cli_plugins_fixture_summary(
     for plug in active_plugins {
         if let Some(target) = resolve_module_file_in_repo(root_canon, &anchor, 0, plug, pythonpath)
         {
-            let sub = known_installed_pytest11_summary(plug, &target).unwrap_or_else(|| {
-                parse_module_fixtures_recursive(
-                    root_canon,
-                    &target,
-                    pythonpath,
-                    &mut active_stack,
-                    &mut memo,
-                    0,
-                )
-            });
+            let is_ext_plugin = is_installed_external_plugin_path(root_canon, &target);
+            let sub =
+                known_installed_pytest11_summary(root_canon, plug, &target).unwrap_or_else(|| {
+                    parse_module_fixtures_recursive_with_mode(
+                        root_canon,
+                        &target,
+                        pythonpath,
+                        &mut active_stack,
+                        &mut memo,
+                        0,
+                        is_ext_plugin,
+                    )
+                });
             combined.dynamic_module_scope |= sub.dynamic_module_scope;
             combined.dynamic_package_scope |= sub.dynamic_package_scope;
             combined.has_dynamic_scope |= sub.has_dynamic_scope;
@@ -9157,6 +9929,2394 @@ fn resolve_cli_plugins_fixture_summary(
         }
     }
     combined
+}
+
+/// Per-file ancestor `conftest.py` isolation metadata used by the scheduler and warm daemon to
+/// preserve pure-fixture pools on pytest 9.2+ while pinning/recycling hook-bearing subdirectory
+/// `conftest.py` scopes per worker rather than globally.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileConftestScope {
+    /// Canonical directory containing this test file.
+    pub parent_dir: PathBuf,
+    /// Ancestor subdirectory `conftest.py` directories (strictly inside `canon_root`) that define
+    /// global hooks, `pytest_plugins`, or module-level imperative side effects (or all
+    /// subdirectory `conftest.py` directories when running on pytest < 9.2).
+    pub non_isolated_conftests: BTreeSet<PathBuf>,
+}
+
+fn pytest_version_probe_cache() -> &'static RwLock<HashMap<String, bool>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn parse_major_minor_version_str(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"' || c == ' ');
+    let mut parts = trimmed.split('.');
+    let lead_digits = |seg: &str| -> Option<u32> {
+        let digits: String = seg.chars().take_while(char::is_ascii_digit).collect();
+        (!digits.is_empty()).then(|| digits.parse::<u32>().ok())?
+    };
+    let major = lead_digits(parts.next()?)?;
+    let minor = lead_digits(parts.next()?)?;
+    Some((major, minor))
+}
+
+fn parse_pytest_version_py(text: &str) -> Option<(u32, u32)> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if (line.starts_with("__version__") || line.starts_with("version "))
+            && let Some((_, rhs)) = line.split_once('=')
+        {
+            let val = rhs.rsplit('=').next().unwrap_or(rhs).trim();
+            if let Some(ver) = parse_major_minor_version_str(val) {
+                return Some(ver);
+            }
+        }
+        if (line.starts_with("__version_tuple__") || line.starts_with("version_tuple"))
+            && let Some(open) = line.find('(')
+            && let Some(close) = line[open + 1..].find(')')
+        {
+            let inner = &line[open + 1..open + 1 + close];
+            let nums: Vec<u32> = inner
+                .split(',')
+                .take(2)
+                .filter_map(|s| s.trim().trim_matches(['\'', '"']).parse::<u32>().ok())
+                .collect();
+            if nums.len() == 2 {
+                return Some((nums[0], nums[1]));
+            }
+        }
+    }
+    None
+}
+
+fn detect_pytest_version_in_search_dirs(search_dirs: &[PathBuf]) -> Option<(u32, u32)> {
+    for dir in search_dirs {
+        let ver_py = dir.join("_pytest").join("_version.py");
+        if ver_py.is_file()
+            && let Some(text) = read_text_lossy(&ver_py)
+            && let Some(ver) = parse_pytest_version_py(&text)
+        {
+            return Some(ver);
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let low = name.to_ascii_lowercase();
+                if let Some(rest) = low.strip_prefix("pytest-")
+                    && let Some(ver_part) = rest
+                        .strip_suffix(".dist-info")
+                        .or_else(|| rest.strip_suffix(".egg-info"))
+                    && let Some(ver) = parse_major_minor_version_str(ver_part)
+                {
+                    return Some(ver);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Return `true` when the active Python environment has `pytest >= 9.2` (where
+/// `_prepare_fixturemanager_for_unit` isolates pure-fixture subdirectory `conftest.py` files
+/// across sibling directories without leaking fixtures).
+pub fn detect_pytest_supports_isolated_subdir_conftests(
+    project_root: &Path,
+    python_exe: &str,
+    pythonpath: Option<&str>,
+    env_map: Option<&BTreeMap<String, String>>,
+) -> bool {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let search_dirs = crate::env_fp::collect_python_plugin_search_dirs(
+        &root_canon,
+        Some(python_exe),
+        &[],
+        pythonpath,
+        env_map,
+    );
+    if let Some((major, minor)) = detect_pytest_version_in_search_dirs(&search_dirs) {
+        return major > 9 || (major == 9 && minor >= 2);
+    }
+
+    let cache_key = format!(
+        "{}|{}|{}",
+        python_exe,
+        pythonpath.unwrap_or(""),
+        env_map
+            .and_then(|m| crate::env_fp::env_get(m, "PATH"))
+            .unwrap_or("")
+    );
+    if let Ok(guard) = pytest_version_probe_cache().read()
+        && let Some(&cached) = guard.get(&cache_key)
+    {
+        return cached;
+    }
+
+    let mut cmd = std::process::Command::new(python_exe);
+    cmd.current_dir(&root_canon)
+        .args(["-c", "import pytest; print(pytest.__version__)"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(map) = env_map {
+        for (k, v) in map {
+            cmd.env(k, v);
+        }
+    }
+    if let Some(pp) = pythonpath {
+        cmd.env("PYTHONPATH", pp);
+    }
+    let supported = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| parse_major_minor_version_str(&s))
+        .is_some_and(|(major, minor)| major > 9 || (major == 9 && minor >= 2));
+
+    if let Ok(mut guard) = pytest_version_probe_cache().write() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(cache_key, supported);
+    }
+    supported
+}
+
+fn is_valid_py_ident(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(is_py_ident_char)
+}
+
+fn is_pure_conftest_chained_method(method: &str) -> bool {
+    matches!(
+        method,
+        "resolve"
+            | "expanduser"
+            | "absolute"
+            | "joinpath"
+            | "with_name"
+            | "with_suffix"
+            | "with_stem"
+            | "as_posix"
+            | "as_uri"
+            | "relative_to"
+            | "is_absolute"
+            | "exists"
+            | "is_file"
+            | "is_dir"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "split"
+            | "rsplit"
+            | "splitlines"
+            | "join"
+            | "replace"
+            | "lower"
+            | "upper"
+            | "title"
+            | "encode"
+            | "decode"
+            | "startswith"
+            | "endswith"
+    )
+}
+
+fn is_path_or_str_returning_method(method: &str) -> bool {
+    matches!(
+        method,
+        "resolve"
+            | "expanduser"
+            | "absolute"
+            | "joinpath"
+            | "with_name"
+            | "with_suffix"
+            | "with_stem"
+            | "as_posix"
+            | "as_uri"
+            | "relative_to"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "join"
+            | "replace"
+            | "lower"
+            | "upper"
+            | "title"
+            | "encode"
+            | "decode"
+    )
+}
+
+fn is_pure_stdlib_module_call(mod_root: &str, attr_rest: &str) -> bool {
+    matches!(
+        (mod_root, attr_rest),
+        (
+            "pathlib",
+            "Path" | "PurePath" | "PurePosixPath" | "PureWindowsPath"
+        ) | (
+            "os.path" | "posixpath" | "ntpath",
+            "join"
+                | "dirname"
+                | "basename"
+                | "abspath"
+                | "normpath"
+                | "realpath"
+                | "expanduser"
+                | "splitext"
+        ) | (
+            "os",
+            "path.join"
+                | "path.dirname"
+                | "path.basename"
+                | "path.abspath"
+                | "path.normpath"
+                | "path.realpath"
+                | "path.expanduser"
+                | "path.splitext"
+                | "fspath"
+                | "getenv"
+                | "environ.get"
+        ) | ("re", "compile" | "escape")
+            | ("decimal", "Decimal")
+            | ("uuid", "UUID")
+            | ("collections", "namedtuple")
+            | (
+                "typing" | "typing_extensions",
+                "TypeVar" | "NewType" | "ParamSpec"
+            )
+            | ("functools", "partial")
+            | (
+                "datetime",
+                "datetime" | "date" | "time" | "timedelta" | "timezone"
+            )
+    )
+}
+
+fn expr_has_formatted_string_outside_quotes(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let mut p = i;
+            while p > 0 && (bytes[p - 1].is_ascii_alphanumeric() || bytes[p - 1] == b'_') {
+                p -= 1;
+            }
+            // Check 1- or 2-character string prefix immediately preceding the opening quote.
+            let prefix_has_fmt = match &bytes[p..i] {
+                [c1] => matches!(*c1, b'f' | b'F' | b't' | b'T'),
+                [c2, c1] if c2.is_ascii_alphabetic() && c1.is_ascii_alphabetic() => {
+                    matches!(*c2, b'f' | b'F' | b't' | b'T')
+                        || matches!(*c1, b'f' | b'F' | b't' | b'T')
+                }
+                _ => false,
+            };
+            if prefix_has_fmt {
+                return true;
+            }
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            let step = if triple { 3 } else { 1 };
+            i += step;
+            let mut escape = false;
+            while i < bytes.len() {
+                if escape {
+                    escape = false;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'\\' {
+                    escape = true;
+                    i += 1;
+                    continue;
+                }
+                if triple {
+                    if i + 2 < bytes.len()
+                        && bytes[i] == b
+                        && bytes[i + 1] == b
+                        && bytes[i + 2] == b
+                    {
+                        i += 3;
+                        break;
+                    }
+                } else if bytes[i] == b {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_safe_unresolved_conftest_import_root(top_pkg: &str) -> bool {
+    is_known_non_fixture_module_root(top_pkg) && !is_dynamic_stdlib_module(top_pkg)
+        || matches!(
+            top_pkg,
+            "pytest_asyncio"
+                | "pytest_mock"
+                | "pytest_django"
+                | "anyio"
+                | "hypothesis"
+                | "faker"
+                | "freezegun"
+                | "responses"
+                | "respx"
+                | "syrupy"
+                | "httpx"
+                | "pydantic"
+                | "fastapi"
+                | "starlette"
+                | "flask"
+                | "sqlalchemy"
+        )
+}
+
+struct PureConftestEnv {
+    pure_module_aliases: HashMap<String, String>,
+    pure_callable_symbols: HashSet<String>,
+    path_or_str_callable_symbols: HashSet<String>,
+    pure_base_symbols: HashSet<String>,
+    enum_base_symbols: HashSet<String>,
+    abc_meta_symbols: HashSet<String>,
+    type_checking_symbols: HashSet<String>,
+    pure_local_classes: HashSet<String>,
+    pure_enum_classes: HashSet<String>,
+    local_classes_with_methods_or_dunders: HashSet<String>,
+    pytest_modules: HashSet<String>,
+    safe_path_or_str_vars: HashSet<String>,
+    shadowed_names: HashSet<String>,
+    fixture_bindings: FixtureDecoratorBindings,
+    future_annotations: bool,
+}
+
+impl Default for PureConftestEnv {
+    fn default() -> Self {
+        Self {
+            pure_module_aliases: HashMap::new(),
+            pure_callable_symbols: HashSet::new(),
+            path_or_str_callable_symbols: HashSet::new(),
+            pure_base_symbols: HashSet::new(),
+            enum_base_symbols: HashSet::new(),
+            abc_meta_symbols: HashSet::new(),
+            type_checking_symbols: HashSet::new(),
+            pure_local_classes: HashSet::new(),
+            pure_enum_classes: HashSet::new(),
+            local_classes_with_methods_or_dunders: HashSet::new(),
+            pytest_modules: HashSet::new(),
+            safe_path_or_str_vars: HashSet::new(),
+            shadowed_names: HashSet::new(),
+            fixture_bindings: FixtureDecoratorBindings {
+                fixture_modules: HashSet::new(),
+                direct_aliases: HashMap::new(),
+                functools_modules: HashSet::new(),
+                partial_aliases: HashSet::new(),
+            },
+            future_annotations: false,
+        }
+    }
+}
+
+impl PureConftestEnv {
+    fn clear_symbol_provenance(&mut self, name: &str) {
+        self.pure_module_aliases.remove(name);
+        self.pure_callable_symbols.remove(name);
+        self.path_or_str_callable_symbols.remove(name);
+        self.pure_base_symbols.remove(name);
+        self.enum_base_symbols.remove(name);
+        self.abc_meta_symbols.remove(name);
+        self.type_checking_symbols.remove(name);
+        self.pure_local_classes.remove(name);
+        self.pure_enum_classes.remove(name);
+        self.local_classes_with_methods_or_dunders.remove(name);
+        self.pytest_modules.remove(name);
+        self.safe_path_or_str_vars.remove(name);
+        self.fixture_bindings.fixture_modules.remove(name);
+        self.fixture_bindings.direct_aliases.remove(name);
+        self.fixture_bindings.functools_modules.remove(name);
+        self.fixture_bindings.partial_aliases.remove(name);
+        self.shadowed_names.insert(name.to_owned());
+    }
+
+    fn is_shadowed(&self, name: &str, extra_shadowed: Option<&HashSet<String>>) -> bool {
+        self.shadowed_names.contains(name) || extra_shadowed.is_some_and(|s| s.contains(name))
+    }
+}
+
+fn is_provenanced_conftest_fixture_callee(
+    callee: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    let clean = callee.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if is_valid_py_ident(clean) {
+        return !extra_shadowed.is_some_and(|s| s.contains(clean))
+            && env.fixture_bindings.direct_aliases.contains_key(clean);
+    }
+    if let Some((mod_part, rest)) = clean.split_once('.') {
+        let mod_alias = mod_part.trim();
+        let attr = rest.trim();
+        if !is_valid_py_ident(mod_alias) || extra_shadowed.is_some_and(|s| s.contains(mod_alias)) {
+            return false;
+        }
+        if env.fixture_bindings.fixture_modules.contains(mod_alias)
+            && matches!(attr, "fixture" | "yield_fixture" | "async_fixture")
+        {
+            return true;
+        }
+        if env
+            .pure_module_aliases
+            .get(mod_alias)
+            .is_some_and(|m| m == "_pytest")
+            && matches!(attr, "fixtures.fixture" | "fixtures.yield_fixture")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pure_conftest_builtin_call(callee: &str, call_args_inner: &str) -> bool {
+    match callee {
+        // Higher-order builtins (`map`, `filter`, `iter(fn, sentinel)`) invoke arbitrary callbacks
+        // eagerly when consumed; exclude them completely.
+        "sorted" => {
+            let args = split_top_level_args(call_args_inner);
+            !args.is_empty()
+                && args.iter().all(|raw| {
+                    let arg = raw.trim();
+                    !arg.starts_with('*')
+                        && match find_top_level_assign(arg) {
+                            Some((kw, _)) => kw.trim() == "reverse",
+                            None => true,
+                        }
+                })
+        }
+        "min" | "max" => {
+            let args = split_top_level_args(call_args_inner);
+            !args.is_empty()
+                && args.iter().all(|raw| {
+                    let arg = raw.trim();
+                    !arg.starts_with("**")
+                        && match find_top_level_assign(arg) {
+                            Some((kw, _)) => kw.trim() == "default",
+                            None => true,
+                        }
+                })
+        }
+        "int" | "float" | "str" | "bytes" | "bytearray" | "bool" | "list" | "tuple" | "dict"
+        | "set" | "frozenset" | "range" | "len" | "sum" | "abs" | "round" | "reversed"
+        | "enumerate" | "zip" | "slice" | "complex" | "object" | "chr" | "ord" | "hex" | "oct"
+        | "bin" | "repr" | "ascii" | "hash" | "id" | "isinstance" | "issubclass" | "any"
+        | "all" | "pow" | "divmod" => true,
+        _ => false,
+    }
+}
+
+fn is_safe_conftest_fixture_call_args(
+    call_args_inner: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    for raw_arg in split_top_level_args(call_args_inner) {
+        let arg = raw_arg.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if arg.starts_with('*') {
+            return false;
+        }
+        if let Some((kw, val)) = find_top_level_assign(arg) {
+            let kw = kw.trim();
+            let val = strip_balanced_outer_parens(val.trim());
+            if kw == "scope" {
+                if !consume_plain_string_literal(val)
+                    .is_some_and(|(_, _, rest)| rest.trim().is_empty())
+                {
+                    return false;
+                }
+            } else if kw == "ids" {
+                let ids_ok = val == "None"
+                    || (val.starts_with('[') && val.ends_with(']'))
+                    || (val.starts_with('(') && val.ends_with(')'))
+                    || (matches!(val, "str" | "int" | "float" | "repr" | "ascii")
+                        && !env.is_shadowed(val, extra_shadowed));
+                if !ids_ok {
+                    return false;
+                }
+            }
+        } else {
+            let unparen = strip_balanced_outer_parens(arg);
+            if !consume_plain_string_literal(unparen)
+                .is_some_and(|(_, _, rest)| rest.trim().is_empty())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_expr_local_bound_idents_or_reject(expr: &str) -> Option<HashSet<String>> {
+    if contains_token_outside_strings(expr, ":=") {
+        return None;
+    }
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut locals = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        if bytes[i..].starts_with(b"lambda") {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_lam = i + 6;
+            let after_ok = after_lam >= bytes.len()
+                || (!bytes[after_lam].is_ascii_alphanumeric() && bytes[after_lam] != b'_');
+            if before_ok && after_ok && expr.contains('(') {
+                return None;
+            }
+        }
+        if bytes[i..].starts_with(b"for") {
+            let before_ok = i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'_'
+                    && bytes[i - 1] < 0x80);
+            let after_for = i + 3;
+            let after_ok = after_for < bytes.len()
+                && !bytes[after_for].is_ascii_alphanumeric()
+                && bytes[after_for] != b'_'
+                && bytes[after_for] < 0x80;
+            if before_ok && after_ok {
+                // Scan forward to matching standalone `in` and ensure the loop target consists
+                // solely of plain identifiers, whitespace, commas, and grouping parens (rejecting
+                // attribute/subscript targets such as `[1 for os.environ['K'] in ['1']]`), while
+                // recording all comprehension-bound identifiers so `[len([1]) for len in [bad]]`
+                // cannot invoke a shadowed callable!
+                let mut j = after_for;
+                let mut found_in = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' || bytes[j] == b'\'' || bytes[j] == b'#' {
+                        return None;
+                    }
+                    if bytes[j..].starts_with(b"in") {
+                        let in_before_ok =
+                            !bytes[j - 1].is_ascii_alphanumeric() && bytes[j - 1] != b'_';
+                        let after_in = j + 2;
+                        let in_after_ok = after_in < bytes.len()
+                            && (!bytes[after_in].is_ascii_alphanumeric()
+                                && bytes[after_in] != b'_');
+                        if in_before_ok && in_after_ok {
+                            found_in = Some(j);
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                let in_idx = found_in?;
+                let target_slice = expr[after_for..in_idx].trim();
+                if target_slice.is_empty()
+                    || !target_slice.chars().all(|c| {
+                        is_py_ident_char(c)
+                            || c.is_ascii_whitespace()
+                            || matches!(c, ',' | '(' | ')')
+                    })
+                {
+                    return None;
+                }
+                for tok in target_slice.split(|c: char| !is_py_ident_char(c)) {
+                    if !tok.is_empty() {
+                        if !is_valid_py_ident(tok) {
+                            return None;
+                        }
+                        locals.insert(tok.to_owned());
+                    }
+                }
+                i = in_idx + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Some(locals)
+}
+
+fn is_provenanced_type_checking_guard(
+    code: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    let after_if = if let Some(rest) = code.strip_prefix("if ") {
+        rest
+    } else if code.starts_with("if(") {
+        &code[2..]
+    } else {
+        return false;
+    };
+    let Some(colon_pos) = find_top_level_colon(after_if) else {
+        return false;
+    };
+    let cond = strip_balanced_outer_parens(after_if[..colon_pos].trim());
+    if is_valid_py_ident(cond)
+        && env.type_checking_symbols.contains(cond)
+        && !extra_shadowed.is_some_and(|s| s.contains(cond))
+    {
+        return true;
+    }
+    if let Some((raw_alias, raw_attr)) = cond.split_once('.') {
+        let m_alias = raw_alias.trim();
+        let attr = raw_attr.trim();
+        if is_valid_py_ident(m_alias)
+            && attr == "TYPE_CHECKING"
+            && !extra_shadowed.is_some_and(|s| s.contains(m_alias))
+            && env
+                .pure_module_aliases
+                .get(m_alias)
+                .is_some_and(|m| matches!(m.as_str(), "typing" | "typing_extensions"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_trailing_primary(s: &str) -> Option<&str> {
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut skip_until = 0usize;
+    let mut seg_start: Vec<usize> = vec![0];
+    let mut word_start: Option<usize> = None;
+
+    for (i, ch) in trimmed.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    skip_until = i + 3;
+                }
+            } else if bytes[i] == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '#' {
+            return None;
+        }
+        if let Some(ws) = word_start
+            && !is_py_ident_char(ch)
+        {
+            if matches!(
+                &trimmed[ws..i],
+                "and"
+                    | "or"
+                    | "not"
+                    | "in"
+                    | "is"
+                    | "if"
+                    | "else"
+                    | "for"
+                    | "lambda"
+                    | "return"
+                    | "yield"
+                    | "await"
+            ) && let Some(top) = seg_start.last_mut()
+            {
+                *top = i;
+            }
+            word_start = None;
+        } else if word_start.is_none() && is_py_ident_char(ch) {
+            word_start = Some(i);
+        }
+        if ch == '"' || ch == '\'' {
+            let q = ch as u8;
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q;
+            quote = Some((q, triple));
+            if triple {
+                skip_until = i + 3;
+            }
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => seg_start.push(i + 1),
+            ')' | ']' | '}' => {
+                if seg_start.len() <= 1 {
+                    return None;
+                }
+                seg_start.pop();
+            }
+            ',' | ':' | ';' | '/' | '+' | '-' | '*' | '%' | '|' | '&' | '^' | '=' | '<' | '>'
+            | '!' | '~' => {
+                if let Some(top) = seg_start.last_mut() {
+                    *top = i + ch.len_utf8();
+                }
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    let start = *seg_start.last()?;
+    let candidate = trimmed[start..].trim();
+    (!candidate.is_empty()).then_some(candidate)
+}
+
+fn split_top_level_single_slash(expr: &str) -> Option<Vec<&str>> {
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut parts = Vec::new();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'/' if depth == 0 => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    continue;
+                }
+                parts.push(&expr[last..i]);
+                last = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(&expr[last..]);
+    Some(parts)
+}
+
+fn is_proven_path_or_str_expr(
+    expr: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    is_proven_path_or_str_expr_inner(expr, env, extra_shadowed, 0)
+}
+
+fn is_proven_path_or_str_expr_inner(
+    expr: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let e = strip_balanced_outer_parens(expr.trim());
+    if e.is_empty() {
+        return false;
+    }
+    if consume_plain_string_concat(e).is_some_and(|r| r.trim().is_empty()) {
+        return true;
+    }
+    if let Some(parts) = split_top_level_single_slash(e) {
+        return parts
+            .into_iter()
+            .all(|p| is_proven_path_or_str_expr_inner(p, env, extra_shadowed, depth + 1));
+    }
+    if is_valid_py_ident(e) {
+        if e == "__file__" && !env.is_shadowed("__file__", extra_shadowed) {
+            return true;
+        }
+        return !extra_shadowed.is_some_and(|s| s.contains(e))
+            && env.safe_path_or_str_vars.contains(e);
+    }
+    if let Some(base) = e.strip_suffix(".parent") {
+        return is_proven_path_or_str_expr_inner(base, env, extra_shadowed, depth + 1);
+    }
+    if let Some((head_raw, args_inner)) = split_trailing_call(e) {
+        let head = head_raw.trim();
+        if is_valid_py_ident(head) {
+            if extra_shadowed.is_some_and(|s| s.contains(head)) {
+                return false;
+            }
+            if !env.is_shadowed(head, extra_shadowed) && matches!(head, "str" | "bytes") {
+                return true;
+            }
+            if env.path_or_str_callable_symbols.contains(head) {
+                return true;
+            }
+            return false;
+        }
+        if is_simple_dotted_ident(head)
+            && let Some((root, rest)) = head.split_once('.')
+        {
+            if extra_shadowed.is_some_and(|s| s.contains(root)) {
+                return false;
+            }
+            if let Some(orig_mod) = env.pure_module_aliases.get(root) {
+                if orig_mod == "pathlib"
+                    && matches!(
+                        rest,
+                        "Path" | "PurePath" | "PurePosixPath" | "PureWindowsPath"
+                    )
+                {
+                    return true;
+                }
+                if matches!(orig_mod.as_str(), "os.path" | "posixpath" | "ntpath")
+                    && matches!(
+                        rest,
+                        "join"
+                            | "dirname"
+                            | "basename"
+                            | "abspath"
+                            | "normpath"
+                            | "realpath"
+                            | "expanduser"
+                    )
+                {
+                    return true;
+                }
+                if orig_mod == "os"
+                    && matches!(
+                        rest,
+                        "path.join"
+                            | "path.dirname"
+                            | "path.basename"
+                            | "path.abspath"
+                            | "path.normpath"
+                            | "path.realpath"
+                            | "path.expanduser"
+                            | "fspath"
+                    )
+                {
+                    return true;
+                }
+                if orig_mod == "os" && matches!(rest, "getenv" | "environ.get") {
+                    let args = split_top_level_args(args_inner);
+                    return (args.len() == 1 && !args[0].trim().is_empty())
+                        || (args.len() == 2
+                            && is_proven_path_or_str_expr_inner(
+                                &args[1],
+                                env,
+                                extra_shadowed,
+                                depth + 1,
+                            ));
+                }
+                if orig_mod == "re" && rest == "escape" {
+                    return true;
+                }
+                return false;
+            }
+        }
+        if let Some((recv_part, method_raw)) = head.rsplit_once('.') {
+            let method = method_raw.trim();
+            return is_valid_py_ident(method)
+                && is_path_or_str_returning_method(method)
+                && is_proven_path_or_str_expr_inner(recv_part, env, extra_shadowed, depth + 1);
+        }
+    }
+    false
+}
+
+fn is_pure_chained_attr_and_method(callee: &str) -> bool {
+    let segs: Vec<&str> = callee.split('.').collect();
+    let Some((&last, init)) = segs.split_last() else {
+        return false;
+    };
+    init.iter().all(|&seg| seg == "parent") && is_pure_conftest_chained_method(last)
+}
+
+fn conftest_expr_has_side_effect_call(
+    expr: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    if expr_has_formatted_string_outside_quotes(expr) {
+        return true;
+    }
+    let Some(expr_locals) = collect_expr_local_bound_idents_or_reject(expr) else {
+        return true;
+    };
+    if !expr.contains('(') {
+        return false;
+    }
+    let mut combined_shadowed;
+    let effective_shadowed = if expr_locals.is_empty() {
+        extra_shadowed
+    } else {
+        combined_shadowed = expr_locals.clone();
+        if let Some(ext) = extra_shadowed {
+            combined_shadowed.extend(ext.iter().cloned());
+        }
+        Some(&combined_shadowed)
+    };
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut skip_until = 0usize;
+    for (i, ch) in expr.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    skip_until = i + 3;
+                }
+            } else if bytes[i] == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            let q = ch as u8;
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q;
+            quote = Some((q, triple));
+            if triple {
+                skip_until = i + 3;
+            }
+            continue;
+        }
+        if ch != '(' {
+            continue;
+        }
+        let prefix = expr[..i].trim_end();
+        let Some(prev_ch) = prefix.chars().last() else {
+            continue;
+        };
+        if !is_py_ident_char(prev_ch) && prev_ch != ')' && prev_ch != ']' {
+            continue;
+        }
+        if prev_ch == ']' || prev_ch == ')' {
+            return true;
+        }
+        let callee = extract_preceding_callee(prefix);
+        if callee.is_empty() {
+            return true;
+        }
+        let Some(call_inner) = extract_balanced_paren_inner(expr, i) else {
+            return true;
+        };
+        let before_callee = prefix.strip_suffix(callee).unwrap_or("").trim_end();
+        if let Some(dot_prefix) = before_callee.strip_suffix('.') {
+            if is_pure_chained_attr_and_method(callee)
+                && let Some(recv_primary) = extract_trailing_primary(dot_prefix)
+                && is_proven_path_or_str_expr(recv_primary, env, effective_shadowed)
+            {
+                continue;
+            }
+            return true;
+        }
+        let callee_root = callee.split('.').next().unwrap_or(callee);
+        if effective_shadowed.is_some_and(|s| s.contains(callee_root)) {
+            return true;
+        }
+        if is_provenanced_conftest_fixture_callee(callee, env, effective_shadowed) {
+            if is_safe_conftest_fixture_call_args(call_inner, env, effective_shadowed) {
+                continue;
+            }
+            return true;
+        }
+        if let Some((root, rest)) = callee.split_once('.') {
+            if env.pytest_modules.contains(root)
+                && (rest == "mark"
+                    || rest.starts_with("mark.")
+                    || matches!(rest, "param" | "approx"))
+            {
+                continue;
+            }
+            if let Some(orig_mod) = env.pure_module_aliases.get(root)
+                && is_pure_stdlib_module_call(orig_mod, rest)
+            {
+                continue;
+            }
+            if env.safe_path_or_str_vars.contains(root) && is_pure_chained_attr_and_method(rest) {
+                continue;
+            }
+            return true;
+        } else {
+            if (!env.is_shadowed(callee, effective_shadowed)
+                && is_pure_conftest_builtin_call(callee, call_inner))
+                || (callee != "fixture" && env.pure_callable_symbols.contains(callee))
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_pure_assign_target_and_ann(raw_target: &str) -> Option<(Vec<String>, Option<&str>)> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Annotated single-target `NAME: Ann` (Python syntax forbids parenthesizing or tuple-chaining `AnnAssign`).
+    if let Some((lhs, ann)) = trimmed.split_once(':') {
+        let ident = lhs.trim();
+        let ann_trim = ann.trim();
+        if is_valid_py_ident(ident) && !ann_trim.is_empty() {
+            return Some((vec![ident.to_owned()], Some(ann_trim)));
+        }
+        return None;
+    }
+    let clean = strip_balanced_outer_brackets(trimmed);
+    if clean.is_empty() || clean.contains(':') {
+        return None;
+    }
+    let items = split_top_level_args(clean);
+    if items.is_empty() {
+        return None;
+    }
+    let mut names = Vec::with_capacity(items.len());
+    for item in items {
+        let inner = strip_balanced_outer_brackets(item.trim());
+        if !is_valid_py_ident(inner) {
+            return None;
+        }
+        names.push(inner.to_owned());
+    }
+    Some((names, None))
+}
+
+fn is_pure_builtin_conftest_base(base: &str) -> bool {
+    matches!(
+        base,
+        "object"
+            | "Exception"
+            | "BaseException"
+            | "ValueError"
+            | "RuntimeError"
+            | "TypeError"
+            | "KeyError"
+            | "LookupError"
+            | "OSError"
+            | "IOError"
+            | "AssertionError"
+            | "AttributeError"
+            | "dict"
+            | "list"
+            | "tuple"
+            | "set"
+            | "frozenset"
+            | "int"
+            | "str"
+            | "bytes"
+            | "float"
+    )
+}
+
+fn is_pure_stdlib_conftest_base(mod_name: &str, sym_name: &str) -> bool {
+    matches!(
+        (mod_name, sym_name),
+        ("enum", "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag")
+            | (
+                "typing" | "typing_extensions",
+                "Protocol" | "TypedDict" | "NamedTuple" | "Generic"
+            )
+            | ("abc", "ABC")
+    )
+}
+
+fn validate_pure_conftest_class_header(
+    code: &str,
+    env: &PureConftestEnv,
+) -> Option<(String, bool, bool)> {
+    let rest = code.strip_prefix("class ")?.trim_start();
+    let colon_pos = find_top_level_colon(rest)?;
+    let header = rest[..colon_pos].trim();
+    let name_len = header
+        .find(|c: char| !is_py_ident_char(c))
+        .unwrap_or(header.len());
+    let cls_name = &header[..name_len];
+    if !is_valid_py_ident(cls_name) || cls_name.starts_with("pytest_") {
+        return None;
+    }
+    let mut after_name = header[name_len..].trim_start();
+    if after_name.starts_with('[') {
+        let type_params = extract_balanced_bracket_inner(after_name, 0)?;
+        if conftest_expr_has_side_effect_call(type_params, env, None) {
+            return None;
+        }
+        after_name = after_name[1 + type_params.len() + 1..].trim_start();
+    }
+    if after_name.is_empty() {
+        return Some((cls_name.to_owned(), false, false));
+    }
+    if !after_name.starts_with('(') {
+        return None;
+    }
+    let bases_raw = extract_balanced_paren_inner(after_name, 0)?;
+    if !after_name[1 + bases_raw.len() + 1..].trim().is_empty() {
+        return None;
+    }
+    if conftest_expr_has_side_effect_call(bases_raw, env, None) {
+        return None;
+    }
+    let mut inherits_enum = false;
+    let mut inherits_methods_or_dunders = false;
+    for raw_arg in split_top_level_args(bases_raw) {
+        let arg = raw_arg.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if arg.starts_with('*') {
+            return None;
+        }
+        if let Some((kw, val)) = find_top_level_assign(arg) {
+            if kw.trim() != "metaclass" {
+                return None;
+            }
+            let meta = val.trim();
+            let is_abc_meta = env.abc_meta_symbols.contains(meta)
+                || meta.split_once('.').is_some_and(|(m_alias, attr)| {
+                    attr == "ABCMeta"
+                        && env
+                            .pure_module_aliases
+                            .get(m_alias)
+                            .is_some_and(|m| m == "abc")
+                });
+            if !is_abc_meta {
+                return None;
+            }
+            continue;
+        }
+        let base_name = if let Some(br_open) = arg.find('[') {
+            let sub_inner = extract_balanced_bracket_inner(arg, br_open)?;
+            if !arg[br_open + 1 + sub_inner.len() + 1..].trim().is_empty() {
+                return None;
+            }
+            if !env.future_annotations && conftest_expr_has_side_effect_call(sub_inner, env, None) {
+                return None;
+            }
+            arg[..br_open].trim()
+        } else {
+            arg
+        };
+        if !is_simple_dotted_ident(base_name) {
+            return None;
+        }
+        let is_enum_base = env.enum_base_symbols.contains(base_name)
+            || env.pure_enum_classes.contains(base_name)
+            || base_name.split_once('.').is_some_and(|(m_alias, attr)| {
+                env.pure_module_aliases
+                    .get(m_alias)
+                    .is_some_and(|orig_mod| {
+                        orig_mod == "enum"
+                            && matches!(attr, "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag")
+                    })
+            });
+        if is_enum_base {
+            inherits_enum = true;
+        }
+        if env
+            .local_classes_with_methods_or_dunders
+            .contains(base_name)
+        {
+            inherits_methods_or_dunders = true;
+        }
+        let base_ok = (!env.is_shadowed(base_name, None)
+            && is_pure_builtin_conftest_base(base_name))
+            || env.pure_base_symbols.contains(base_name)
+            || env.pure_local_classes.contains(base_name)
+            || base_name.split_once('.').is_some_and(|(m_alias, attr)| {
+                env.pure_module_aliases
+                    .get(m_alias)
+                    .is_some_and(|orig_mod| is_pure_stdlib_conftest_base(orig_mod, attr))
+            });
+        if !base_ok {
+            return None;
+        }
+    }
+    if inherits_enum && inherits_methods_or_dunders {
+        return None;
+    }
+    Some((
+        cls_name.to_owned(),
+        inherits_enum,
+        inherits_methods_or_dunders,
+    ))
+}
+
+fn is_pure_conftest_class_simple_stmt(
+    part: &str,
+    env: &PureConftestEnv,
+    is_enum_cls: bool,
+    defines_methods_or_dunders: &mut bool,
+    class_shadowed: &mut HashSet<String>,
+) -> bool {
+    let p = part.trim();
+    if matches!(p, "" | "pass" | "...")
+        || consume_plain_string_concat(p).is_some_and(|r| r.trim().is_empty())
+    {
+        return true;
+    }
+    let chain = split_top_level_assign_chain(p);
+    if chain.len() == 1 {
+        if let Some((names, Some(ann))) = collect_pure_assign_target_and_ann(p)
+            && !names.iter().any(|n| {
+                matches!(
+                    n.as_str(),
+                    "__init_subclass__" | "__set_name__" | "__metaclass__" | "__class_getitem__"
+                ) || (is_enum_cls && n.starts_with('_'))
+            })
+            && (env.future_annotations
+                || !conftest_expr_has_side_effect_call(ann, env, Some(class_shadowed)))
+        {
+            return true;
+        }
+        return false;
+    }
+    let mut cls_bound = Vec::new();
+    for raw_t in &chain[..chain.len() - 1] {
+        let Some((names, opt_ann)) = collect_pure_assign_target_and_ann(raw_t) else {
+            return false;
+        };
+        if opt_ann.is_some() && chain.len() != 2 {
+            return false;
+        }
+        if names.iter().any(|n| {
+            matches!(
+                n.as_str(),
+                "__init_subclass__" | "__set_name__" | "__metaclass__" | "__class_getitem__"
+            ) || (is_enum_cls && n.starts_with('_'))
+        }) {
+            return false;
+        }
+        if names.iter().any(|n| n.starts_with('_')) {
+            *defines_methods_or_dunders = true;
+        }
+        if !env.future_annotations
+            && let Some(ann) = opt_ann
+            && conftest_expr_has_side_effect_call(ann, env, Some(class_shadowed))
+        {
+            return false;
+        }
+        cls_bound.extend(names);
+    }
+    let rhs = chain[chain.len() - 1].trim();
+    if conftest_expr_has_side_effect_call(rhs, env, Some(class_shadowed)) {
+        return false;
+    }
+    class_shadowed.extend(cls_bound);
+    true
+}
+
+fn is_pure_conftest_func_decorator(dec: &str, env: &PureConftestEnv) -> bool {
+    let body = dec.trim().strip_prefix('@').unwrap_or("").trim();
+    if body.is_empty() {
+        return false;
+    }
+    let (callee, args_inner) = if let Some(open) = body.find('(') {
+        let Some(inner) = extract_balanced_paren_inner(body, open) else {
+            return false;
+        };
+        if !body[open + 1 + inner.len() + 1..].trim().is_empty() {
+            return false;
+        }
+        (body[..open].trim(), Some(inner))
+    } else {
+        (body, None)
+    };
+    if !is_simple_dotted_ident(callee) {
+        return false;
+    }
+    let is_fixture_dec = is_provenanced_conftest_fixture_callee(callee, env, None);
+    let is_stdlib_dec = callee.split_once('.').is_some_and(|(m_alias, attr)| {
+        env.pure_module_aliases
+            .get(m_alias)
+            .is_some_and(|orig_mod| {
+                (orig_mod == "functools" && matches!(attr, "lru_cache" | "cache"))
+                    || (orig_mod == "contextlib"
+                        && matches!(attr, "contextmanager" | "asynccontextmanager"))
+            })
+    }) || (matches!(
+        callee,
+        "lru_cache" | "cache" | "contextmanager" | "asynccontextmanager"
+    ) && env.pure_callable_symbols.contains(callee));
+    if !is_fixture_dec && !is_stdlib_dec {
+        return false;
+    }
+    if let Some(inner) = args_inner {
+        if conftest_expr_has_side_effect_call(inner, env, None) {
+            return false;
+        }
+        if is_fixture_dec && !is_safe_conftest_fixture_call_args(inner, env, None) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_pure_conftest_class_decorator(dec: &str, env: &PureConftestEnv) -> bool {
+    let body = dec.trim().strip_prefix('@').unwrap_or("").trim();
+    if body.is_empty() {
+        return false;
+    }
+    let (callee, args_inner) = if let Some(open) = body.find('(') {
+        let Some(inner) = extract_balanced_paren_inner(body, open) else {
+            return false;
+        };
+        if !body[open + 1 + inner.len() + 1..].trim().is_empty() {
+            return false;
+        }
+        (body[..open].trim(), Some(inner))
+    } else {
+        (body, None)
+    };
+    if !is_simple_dotted_ident(callee) {
+        return false;
+    }
+    let allowed = callee.split_once('.').is_some_and(|(m_alias, attr)| {
+        attr == "dataclass"
+            && env
+                .pure_module_aliases
+                .get(m_alias)
+                .is_some_and(|m| m == "dataclasses")
+    }) || (callee == "dataclass" && env.pure_callable_symbols.contains("dataclass"));
+    if !allowed {
+        return false;
+    }
+    if let Some(inner) = args_inner {
+        if conftest_expr_has_side_effect_call(inner, env, None) {
+            return false;
+        }
+        for raw_arg in split_top_level_args(inner) {
+            let arg = raw_arg.trim();
+            if arg.is_empty() {
+                continue;
+            }
+            let Some((kw, val)) = find_top_level_assign(arg) else {
+                return false;
+            };
+            if !matches!(
+                kw.trim(),
+                "init"
+                    | "repr"
+                    | "eq"
+                    | "order"
+                    | "unsafe_hash"
+                    | "frozen"
+                    | "match_args"
+                    | "kw_only"
+                    | "slots"
+                    | "weakref_slot"
+            ) || !matches!(strip_balanced_outer_parens(val.trim()), "True" | "False")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn resolve_module_and_package_inits_in_repo(
+    root_canon: &Path,
+    current_file: &Path,
+    dots: usize,
+    module_name: &str,
+    pythonpath: &[String],
+) -> Option<Vec<PathBuf>> {
+    let probe_with_inits =
+        |base: &Path, mod_path: &str, mut prefix_inits: Vec<PathBuf>| -> Option<Vec<PathBuf>> {
+            let mut cur = base.to_path_buf();
+            if !mod_path.is_empty() {
+                let segs: Vec<&str> = mod_path.split('.').collect();
+                if segs
+                    .iter()
+                    .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+                {
+                    return None;
+                }
+                for seg in &segs[..segs.len() - 1] {
+                    cur.push(seg);
+                    let pkg_init = cur.join("__init__.py");
+                    if pkg_init.is_file() && !prefix_inits.contains(&pkg_init) {
+                        prefix_inits.push(pkg_init);
+                    }
+                }
+                cur.push(segs[segs.len() - 1]);
+                let as_py = cur.with_extension("py");
+                if as_py.is_file() {
+                    prefix_inits.push(as_py);
+                    return Some(prefix_inits);
+                }
+            }
+            let as_init = cur.join("__init__.py");
+            if as_init.is_file() {
+                if !prefix_inits.contains(&as_init) {
+                    prefix_inits.push(as_init);
+                }
+                return Some(prefix_inits);
+            }
+            None
+        };
+
+    if dots > 0 {
+        let mut base = current_file.parent()?;
+        let mut ancestor_inits = Vec::new();
+        let start_init = base.join("__init__.py");
+        if start_init.is_file() {
+            ancestor_inits.push(start_init);
+        }
+        for _ in 1..dots {
+            base = base.parent()?;
+            let init_p = base.join("__init__.py");
+            if init_p.is_file() && !ancestor_inits.contains(&init_p) {
+                ancestor_inits.push(init_p);
+            }
+        }
+        ancestor_inits.reverse();
+        return probe_with_inits(base, module_name, ancestor_inits);
+    }
+
+    if module_name.is_empty() {
+        return None;
+    }
+
+    // Compute pytest's `resolve_package_path` import root for `current_file`: walk upward from
+    // `current_file.parent()` while `dir != root_canon && dir.join("__init__.py").is_file()`.
+    let mut pytest_import_root = current_file.parent().map(Path::to_path_buf);
+    let mut packaged_ancestors: Vec<PathBuf> = Vec::new();
+    while let Some(ref dir) = pytest_import_root {
+        if dir == root_canon
+            || !crate::isolation::path_is_within(dir, root_canon)
+            || !dir.join("__init__.py").is_file()
+        {
+            break;
+        }
+        packaged_ancestors.push(dir.clone());
+        pytest_import_root = dir.parent().map(Path::to_path_buf);
+    }
+
+    let mut primary_roots: Vec<PathBuf> = Vec::new();
+    let push_unique = |vec: &mut Vec<PathBuf>, p: PathBuf| {
+        if !vec.iter().any(|existing| existing == &p) {
+            vec.push(p);
+        }
+    };
+    if let Some(imp_root) = pytest_import_root {
+        push_unique(&mut primary_roots, imp_root);
+    }
+    push_unique(&mut primary_roots, root_canon.to_path_buf());
+    for entry in pythonpath {
+        let p = Path::new(entry);
+        push_unique(
+            &mut primary_roots,
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root_canon.join(p)
+            },
+        );
+    }
+    push_unique(&mut primary_roots, root_canon.join("src"));
+    push_unique(&mut primary_roots, root_canon.join("tests"));
+
+    // Union ALL matches across `primary_roots` so ambiguous helper resolutions across pytest
+    // `--import-mode` / `PYTHONPATH` configurations require every candidate module and parent
+    // `__init__.py` chain to be pure rather than masking a side-effecting root helper behind a
+    // packaged subtree sibling.
+    let mut combined: Vec<PathBuf> = Vec::new();
+    for base in &primary_roots {
+        if let Some(found) = probe_with_inits(base, module_name, Vec::new()) {
+            for p in found {
+                push_unique(&mut combined, p);
+            }
+        }
+    }
+    if !combined.is_empty() {
+        for dir in &packaged_ancestors {
+            if let Some(found) = probe_with_inits(dir, module_name, Vec::new()) {
+                for p in found {
+                    push_unique(&mut combined, p);
+                }
+            }
+        }
+        return Some(combined);
+    }
+    let top_pkg = module_name.split('.').next().unwrap_or("");
+    if is_safe_unresolved_conftest_import_root(top_pkg) {
+        for dir in &packaged_ancestors {
+            if let Some(found) = probe_with_inits(dir, module_name, Vec::new()) {
+                for p in found {
+                    push_unique(&mut combined, p);
+                }
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+fn is_monkeypatching_module_root(top_pkg: &str) -> bool {
+    matches!(
+        top_pkg,
+        "gevent" | "eventlet" | "icecream" | "sitecustomize" | "usercustomize"
+    )
+}
+
+fn is_pure_conftest_or_helper_recursive(
+    root_canon: &Path,
+    file_path: &Path,
+    search_pythonpath: &[String],
+    active_stack: &mut HashSet<PathBuf>,
+    memo: &mut HashMap<PathBuf, bool>,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let canon = clean_canonical_path(
+        fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf()),
+    );
+    if let Some(&cached) = memo.get(&canon) {
+        return cached;
+    }
+    if !active_stack.insert(canon.clone()) {
+        return false;
+    }
+
+    let result = (|| -> bool {
+        let Ok(raw_bytes) = fs::read(file_path) else {
+            return false;
+        };
+        let Ok(content) = std::str::from_utf8(&raw_bytes) else {
+            return false;
+        };
+        let parsed =
+            pyrn_core::parse_python_file("conftest.py", &raw_bytes, "", &PyrnConfig::default());
+        if parsed.parse_fallback
+            || !parsed.pytest_plugins.is_empty()
+            || parsed.defines_module_getattr
+        {
+            return false;
+        }
+        if parsed
+            .top_level_runtime_bound_names
+            .iter()
+            .chain(parsed.module_bound_names.iter())
+            .any(|n| {
+                n.starts_with("pytest_")
+                    || matches!(
+                        n.as_str(),
+                        "__getattr__" | "__dir__" | "__path__" | "load_tests"
+                    )
+            })
+        {
+            return false;
+        }
+        if parsed
+            .top_level_runtime_imports
+            .iter()
+            .any(|imp| imp.is_wildcard)
+        {
+            return false;
+        }
+        if contains_pluginmanager_register(content)
+            || contains_non_readonly_pluginmanager_access(content)
+        {
+            return false;
+        }
+
+        let logical_lines = split_python_logical_lines(content);
+        let mut tc_skip_stack: Vec<usize> = Vec::new();
+        let mut def_skip_indent: Option<usize> = None;
+        let mut env = PureConftestEnv::default();
+        let mut pending_decorator_indent: Option<usize> = None;
+        let mut pending_decorators: Vec<String> = Vec::new();
+        let mut in_class_indent: Option<(usize, String, bool, bool, bool, HashSet<String>)> = None;
+        let mut in_class_method_indent: Option<usize> = None;
+
+        for (indent, stmt) in logical_lines {
+            let code = stmt.trim();
+            if code.is_empty() {
+                continue;
+            }
+            while tc_skip_stack
+                .last()
+                .is_some_and(|&blk_indent| blk_indent >= indent)
+            {
+                tc_skip_stack.pop();
+            }
+            if !tc_skip_stack.is_empty() {
+                continue;
+            }
+
+            if let Some((
+                cls_indent,
+                ref active_cls_name,
+                is_enum_cls,
+                ref mut defines_methods_or_dunders,
+                ref mut has_pending_method_dec,
+                ref mut class_shadowed,
+            )) = in_class_indent
+            {
+                if indent <= cls_indent {
+                    if *has_pending_method_dec {
+                        return false;
+                    }
+                    let cls_done = active_cls_name.clone();
+                    if is_enum_cls {
+                        env.pure_enum_classes.insert(cls_done.clone());
+                    }
+                    if *defines_methods_or_dunders {
+                        env.local_classes_with_methods_or_dunders
+                            .insert(cls_done.clone());
+                    }
+                    env.pure_local_classes.insert(cls_done);
+                    in_class_indent = None;
+                    in_class_method_indent = None;
+                } else {
+                    if let Some(m_indent) = in_class_method_indent {
+                        if indent > m_indent {
+                            continue;
+                        }
+                        in_class_method_indent = None;
+                    }
+                    if code.starts_with('@') {
+                        if is_enum_cls {
+                            return false;
+                        }
+                        let dec_clean = code.trim_start_matches('@').trim();
+                        if !matches!(dec_clean, "staticmethod" | "classmethod" | "property")
+                            || env.is_shadowed(dec_clean, Some(class_shadowed))
+                        {
+                            return false;
+                        }
+                        *has_pending_method_dec = true;
+                        *defines_methods_or_dunders = true;
+                        continue;
+                    }
+                    if code.starts_with("def ") || code.starts_with("async def ") {
+                        if is_enum_cls {
+                            return false;
+                        }
+                        *has_pending_method_dec = false;
+                        *defines_methods_or_dunders = true;
+                        let Some((m_name, type_params, params_clean, ret_ann)) =
+                            split_def_header_parts(code)
+                        else {
+                            return false;
+                        };
+                        if matches!(
+                            m_name,
+                            "__init_subclass__" | "__set_name__" | "__class_getitem__"
+                        ) {
+                            return false;
+                        }
+                        if def_header_exprs_have_call(
+                            type_params,
+                            params_clean,
+                            ret_ann,
+                            env.future_annotations,
+                            |expr| {
+                                conftest_expr_has_side_effect_call(expr, &env, Some(class_shadowed))
+                            },
+                        ) {
+                            return false;
+                        }
+                        class_shadowed.insert(m_name.to_owned());
+                        if extract_def_inline_suite(code).is_none() {
+                            in_class_method_indent = Some(indent);
+                        }
+                        continue;
+                    }
+                    if *has_pending_method_dec {
+                        return false;
+                    }
+                    if is_provenanced_type_checking_guard(code, &env, Some(class_shadowed)) {
+                        if extract_header_inline_suite(code).is_none() {
+                            tc_skip_stack.push(indent);
+                        }
+                        continue;
+                    }
+                    if code.starts_with("class ")
+                        || code.starts_with("if ")
+                        || code.starts_with("elif ")
+                        || code.starts_with("else:")
+                        || code.starts_with("else ")
+                        || code.starts_with("for ")
+                        || code.starts_with("async for ")
+                        || code.starts_with("while ")
+                        || code.starts_with("with ")
+                        || code.starts_with("async with ")
+                        || code.starts_with("try:")
+                        || code.starts_with("try ")
+                        || code.starts_with("match ")
+                    {
+                        return false;
+                    }
+                    for part in module_level_simple_stmts(code) {
+                        if !is_pure_conftest_class_simple_stmt(
+                            part,
+                            &env,
+                            is_enum_cls,
+                            defines_methods_or_dunders,
+                            class_shadowed,
+                        ) {
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if let Some(d_indent) = def_skip_indent {
+                if indent > d_indent {
+                    continue;
+                }
+                def_skip_indent = None;
+            }
+
+            if is_provenanced_type_checking_guard(code, &env, None) {
+                if pending_decorator_indent.is_some() {
+                    return false;
+                }
+                if extract_header_inline_suite(code).is_none() {
+                    tc_skip_stack.push(indent);
+                }
+                continue;
+            }
+
+            let active_decorators = if code.starts_with('@') {
+                if pending_decorator_indent != Some(indent) {
+                    pending_decorators.clear();
+                }
+                pending_decorator_indent = Some(indent);
+                pending_decorators.push(code.to_owned());
+                continue;
+            } else if pending_decorator_indent.is_some_and(|d| indent <= d) {
+                let matched = pending_decorator_indent == Some(indent);
+                pending_decorator_indent = None;
+                let decs = std::mem::take(&mut pending_decorators);
+                if matched { decs } else { return false }
+            } else {
+                Vec::new()
+            };
+
+            if code.starts_with("if ") {
+                if active_decorators.is_empty() {
+                    let cond = code
+                        .strip_prefix("if ")
+                        .and_then(|s| s.strip_suffix(':'))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !env.is_shadowed("__name__", None)
+                        && matches!(cond, "__name__ == '__main__'" | "__name__ == \"__main__\"")
+                        && extract_header_inline_suite(code).is_none()
+                    {
+                        tc_skip_stack.push(indent);
+                        continue;
+                    }
+                }
+                return false;
+            }
+            if code.starts_with("elif ")
+                || code.starts_with("else:")
+                || code.starts_with("else ")
+                || code.starts_with("for ")
+                || code.starts_with("async for ")
+                || code.starts_with("while ")
+                || code.starts_with("with ")
+                || code.starts_with("async with ")
+                || code.starts_with("try:")
+                || code.starts_with("try ")
+                || code.starts_with("match ")
+            {
+                return false;
+            }
+
+            if code.starts_with("def ") || code.starts_with("async def ") {
+                let Some((fn_name, type_params, params_clean, ret_ann)) =
+                    split_def_header_parts(code)
+                else {
+                    return false;
+                };
+                if fn_name.starts_with("pytest_") || matches!(fn_name, "__getattr__" | "__dir__") {
+                    return false;
+                }
+                if !active_decorators
+                    .iter()
+                    .all(|d| is_pure_conftest_func_decorator(d, &env))
+                {
+                    return false;
+                }
+                if def_header_exprs_have_call(
+                    type_params,
+                    params_clean,
+                    ret_ann,
+                    env.future_annotations,
+                    |expr| conftest_expr_has_side_effect_call(expr, &env, None),
+                ) {
+                    return false;
+                }
+                env.clear_symbol_provenance(fn_name);
+                if extract_def_inline_suite(code).is_none() {
+                    def_skip_indent = Some(indent);
+                }
+                continue;
+            }
+
+            if code.starts_with("class ") {
+                if !active_decorators
+                    .iter()
+                    .all(|d| is_pure_conftest_class_decorator(d, &env))
+                {
+                    return false;
+                }
+                let Some((cls_name, is_enum_cls, mut defines_methods_or_dunders)) =
+                    validate_pure_conftest_class_header(code, &env)
+                else {
+                    return false;
+                };
+                env.clear_symbol_provenance(&cls_name);
+                if let Some(inline_suite) = extract_header_inline_suite(code) {
+                    let mut class_shadowed = HashSet::new();
+                    for part in split_top_level_semicolons(inline_suite) {
+                        if !is_pure_conftest_class_simple_stmt(
+                            part,
+                            &env,
+                            is_enum_cls,
+                            &mut defines_methods_or_dunders,
+                            &mut class_shadowed,
+                        ) {
+                            return false;
+                        }
+                    }
+                    if is_enum_cls {
+                        env.pure_enum_classes.insert(cls_name.clone());
+                    }
+                    if defines_methods_or_dunders {
+                        env.local_classes_with_methods_or_dunders
+                            .insert(cls_name.clone());
+                    }
+                    env.pure_local_classes.insert(cls_name);
+                } else {
+                    in_class_indent = Some((
+                        indent,
+                        cls_name,
+                        is_enum_cls,
+                        defines_methods_or_dunders,
+                        false,
+                        HashSet::new(),
+                    ));
+                }
+                continue;
+            }
+
+            if !active_decorators.is_empty() {
+                return false;
+            }
+
+            for part in module_level_simple_stmts(code) {
+                let p = part.trim();
+                if matches!(p, "" | "pass" | "...")
+                    || consume_plain_string_concat(p).is_some_and(|r| r.trim().is_empty())
+                {
+                    continue;
+                }
+                if p.starts_with("import ") {
+                    for (alias, mod_name) in parse_import_stmt_aliases(p) {
+                        let top_pkg = mod_name.split('.').next().unwrap_or("");
+                        if is_monkeypatching_module_root(top_pkg) {
+                            return false;
+                        }
+                        env.clear_symbol_provenance(&alias);
+                        if let Some(targets) = resolve_module_and_package_inits_in_repo(
+                            root_canon,
+                            file_path,
+                            0,
+                            &mod_name,
+                            search_pythonpath,
+                        ) {
+                            for target in targets {
+                                if !is_pure_conftest_or_helper_recursive(
+                                    root_canon,
+                                    &target,
+                                    search_pythonpath,
+                                    active_stack,
+                                    memo,
+                                    depth + 1,
+                                ) {
+                                    return false;
+                                }
+                            }
+                        } else if is_safe_unresolved_conftest_import_root(top_pkg) {
+                            if matches!(mod_name.as_str(), "pytest" | "_pytest" | "pytest_asyncio")
+                            {
+                                env.pytest_modules.insert(alias.clone());
+                            }
+                            if matches!(mod_name.as_str(), "pytest" | "pytest_asyncio" | "anyio") {
+                                env.fixture_bindings.fixture_modules.insert(alias.clone());
+                            } else if mod_name == "functools" {
+                                env.fixture_bindings.functools_modules.insert(alias.clone());
+                            }
+                            env.pure_module_aliases.insert(alias, mod_name.clone());
+                        } else {
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                if let Some((dots, mod_name, items)) = parse_from_import_stmt(p) {
+                    let ParsedFromImportItems::Named(pairs) = items else {
+                        return false;
+                    };
+                    let top_pkg = mod_name.split('.').next().unwrap_or("");
+                    if dots == 0 && is_monkeypatching_module_root(top_pkg) {
+                        return false;
+                    }
+                    if dots == 0 && mod_name == "__future__" {
+                        for (orig, alias) in &pairs {
+                            if orig == "annotations" {
+                                env.future_annotations = true;
+                            }
+                            env.clear_symbol_provenance(alias);
+                        }
+                        continue;
+                    }
+                    let resolved_targets = resolve_module_and_package_inits_in_repo(
+                        root_canon,
+                        file_path,
+                        dots,
+                        &mod_name,
+                        search_pythonpath,
+                    );
+                    let is_external_stdlib_or_safe = resolved_targets.is_none() && dots == 0;
+                    for (orig, alias) in &pairs {
+                        if orig.starts_with("pytest_")
+                            || alias.starts_with("pytest_")
+                            || matches!(orig.as_str(), "pytest_plugins" | "__getattr__" | "__dir__")
+                            || matches!(
+                                alias.as_str(),
+                                "pytest_plugins" | "__getattr__" | "__dir__"
+                            )
+                        {
+                            return false;
+                        }
+                        env.clear_symbol_provenance(alias);
+                        if is_external_stdlib_or_safe {
+                            match mod_name.as_str() {
+                                "pytest" | "pytest_asyncio" | "anyio" | "_pytest.fixtures" => {
+                                    if matches!(
+                                        orig.as_str(),
+                                        "fixture" | "yield_fixture" | "async_fixture"
+                                    ) {
+                                        env.fixture_bindings.direct_aliases.insert(
+                                            alias.clone(),
+                                            ParsedFixtureDecoratorArgs::default(),
+                                        );
+                                        env.pure_callable_symbols.insert(alias.clone());
+                                    }
+                                }
+                                "_pytest" if orig == "fixtures" => {
+                                    env.fixture_bindings.fixture_modules.insert(alias.clone());
+                                }
+                                "functools" if orig == "partial" => {
+                                    env.fixture_bindings.partial_aliases.insert(alias.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if is_external_stdlib_or_safe
+                            && matches!(mod_name.as_str(), "typing" | "typing_extensions")
+                            && orig == "TYPE_CHECKING"
+                        {
+                            env.type_checking_symbols.insert(alias.clone());
+                        }
+                        if is_external_stdlib_or_safe
+                            && is_pure_stdlib_conftest_base(&mod_name, orig)
+                        {
+                            env.pure_base_symbols.insert(alias.clone());
+                            if mod_name == "enum" {
+                                env.enum_base_symbols.insert(alias.clone());
+                            }
+                        }
+                        if is_external_stdlib_or_safe && mod_name == "abc" && orig == "ABCMeta" {
+                            env.abc_meta_symbols.insert(alias.clone());
+                        }
+                        if is_external_stdlib_or_safe && is_pure_stdlib_module_call(&mod_name, orig)
+                        {
+                            env.pure_callable_symbols.insert(alias.clone());
+                            if (mod_name == "pathlib"
+                                && matches!(
+                                    orig.as_str(),
+                                    "Path" | "PurePath" | "PurePosixPath" | "PureWindowsPath"
+                                ))
+                                || (matches!(mod_name.as_str(), "os.path" | "posixpath" | "ntpath")
+                                    && matches!(
+                                        orig.as_str(),
+                                        "join"
+                                            | "dirname"
+                                            | "basename"
+                                            | "abspath"
+                                            | "normpath"
+                                            | "realpath"
+                                            | "expanduser"
+                                    ))
+                                || (mod_name == "os" && orig == "fspath")
+                                || (mod_name == "re" && orig == "escape")
+                            {
+                                env.path_or_str_callable_symbols.insert(alias.clone());
+                            }
+                        }
+                        if is_external_stdlib_or_safe
+                            && ((mod_name == "functools"
+                                && matches!(orig.as_str(), "lru_cache" | "cache" | "partial"))
+                                || (mod_name == "contextlib"
+                                    && matches!(
+                                        orig.as_str(),
+                                        "contextmanager" | "asynccontextmanager"
+                                    ))
+                                || (mod_name == "dataclasses" && orig == "dataclass"))
+                        {
+                            env.pure_callable_symbols.insert(alias.clone());
+                        }
+                        if is_external_stdlib_or_safe && mod_name == "os" && orig == "path" {
+                            env.pure_module_aliases
+                                .insert(alias.clone(), "os.path".to_owned());
+                        }
+                    }
+                    if let Some(targets) = resolved_targets {
+                        for target in targets {
+                            if !is_pure_conftest_or_helper_recursive(
+                                root_canon,
+                                &target,
+                                search_pythonpath,
+                                active_stack,
+                                memo,
+                                depth + 1,
+                            ) {
+                                return false;
+                            }
+                        }
+                        for (orig, _) in &pairs {
+                            let child_mod = if mod_name.is_empty() {
+                                orig.clone()
+                            } else {
+                                format!("{mod_name}.{orig}")
+                            };
+                            if let Some(sub_targets) = resolve_module_and_package_inits_in_repo(
+                                root_canon,
+                                file_path,
+                                dots,
+                                &child_mod,
+                                search_pythonpath,
+                            ) {
+                                for sub_target in sub_targets {
+                                    if !is_pure_conftest_or_helper_recursive(
+                                        root_canon,
+                                        &sub_target,
+                                        search_pythonpath,
+                                        active_stack,
+                                        memo,
+                                        depth + 1,
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    } else if dots > 0 || !is_safe_unresolved_conftest_import_root(top_pkg) {
+                        return false;
+                    }
+                    continue;
+                }
+
+                let chain = split_top_level_assign_chain(p);
+                if chain.len() == 1 {
+                    // Bare type annotation `NAME: Ann` (no `=`).
+                    if let Some((names, Some(ann))) = collect_pure_assign_target_and_ann(p)
+                        && !names.iter().any(|n| n.starts_with("pytest_"))
+                        && (env.future_annotations
+                            || !conftest_expr_has_side_effect_call(ann, &env, None))
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+
+                let mut bound_names = Vec::new();
+                for raw_t in &chain[..chain.len() - 1] {
+                    let Some((names, opt_ann)) = collect_pure_assign_target_and_ann(raw_t) else {
+                        return false;
+                    };
+                    if opt_ann.is_some() && chain.len() != 2 {
+                        return false;
+                    }
+                    if names.iter().any(|n| n.starts_with("pytest_")) {
+                        return false;
+                    }
+                    if !env.future_annotations
+                        && let Some(ann) = opt_ann
+                        && conftest_expr_has_side_effect_call(ann, &env, None)
+                    {
+                        return false;
+                    }
+                    bound_names.extend(names);
+                }
+                let rhs = chain[chain.len() - 1].trim();
+                if conftest_expr_has_side_effect_call(rhs, &env, None) {
+                    return false;
+                }
+                let rhs_clean = strip_balanced_outer_parens(rhs);
+                let is_derived_fixture_alias =
+                    is_provenanced_conftest_fixture_callee(rhs_clean, &env, None)
+                        || split_trailing_call(rhs_clean).is_some_and(|(callee, args_str)| {
+                            if is_provenanced_conftest_fixture_callee(callee, &env, None) {
+                                return is_safe_conftest_fixture_call_args(args_str, &env, None);
+                            }
+                            if is_partial_callee(callee, &env.fixture_bindings) {
+                                let args = split_top_level_args(args_str);
+                                if let Some(first_raw) = args.first() {
+                                    let target = strip_balanced_outer_parens(first_raw.trim());
+                                    let rest_args = args[1..].join(", ");
+                                    return is_provenanced_conftest_fixture_callee(
+                                        target, &env, None,
+                                    ) && is_safe_conftest_fixture_call_args(
+                                        &rest_args, &env, None,
+                                    );
+                                }
+                            }
+                            false
+                        });
+                let is_safe_path_or_str = is_proven_path_or_str_expr(rhs_clean, &env, None);
+                for n in bound_names {
+                    env.clear_symbol_provenance(&n);
+                    if is_derived_fixture_alias {
+                        env.fixture_bindings
+                            .direct_aliases
+                            .insert(n.clone(), ParsedFixtureDecoratorArgs::default());
+                    }
+                    if is_safe_path_or_str {
+                        env.safe_path_or_str_vars.insert(n);
+                    }
+                }
+            }
+        }
+        pending_decorators.is_empty()
+            && in_class_indent
+                .as_ref()
+                .is_none_or(|(_, _, _, _, has_pending_dec, _)| !*has_pending_dec)
+    })();
+
+    active_stack.remove(&canon);
+    memo.insert(canon, result);
+    result
+}
+
+fn is_pure_subdir_conftest_with_memo(
+    root_canon: &Path,
+    conftest_path: &Path,
+    search_pythonpath: &[String],
+    memo: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    if !is_pure_conftest_or_helper_recursive(
+        root_canon,
+        conftest_path,
+        search_pythonpath,
+        &mut active_stack,
+        memo,
+        0,
+    ) {
+        return false;
+    }
+    // When `conftest.py` resides inside a Python package (`__init__.py` chain), importing the
+    // conftest module also executes its enclosing package initializers.
+    let mut pkg_dir = conftest_path.parent();
+    while let Some(dir) = pkg_dir {
+        if dir == root_canon || !crate::isolation::path_is_within(dir, root_canon) {
+            break;
+        }
+        let init_py = dir.join("__init__.py");
+        if !init_py.is_file() {
+            break;
+        }
+        if !is_pure_conftest_or_helper_recursive(
+            root_canon,
+            &init_py,
+            search_pythonpath,
+            &mut active_stack,
+            memo,
+            1,
+        ) {
+            return false;
+        }
+        pkg_dir = dir.parent();
+    }
+    true
+}
+
+/// Return `true` when `<subdir>/conftest.py` defines only isolated fixtures, pure constants, and
+/// helper functions/classes (zero `pytest_*` hooks, zero `pytest_plugins`, and zero module-level
+/// imperative side effects).
+pub fn is_pure_fixture_subdir_conftest(
+    root_canon: &Path,
+    conftest_path: &Path,
+    search_pythonpath: &[String],
+) -> bool {
+    let mut memo = HashMap::new();
+    is_pure_subdir_conftest_with_memo(root_canon, conftest_path, search_pythonpath, &mut memo)
+}
+
+/// Build per-file ancestor subdirectory `conftest.py` isolation scopes for all scheduled `files`.
+pub fn collect_file_conftest_scopes(
+    project_root: &Path,
+    files: &[DiscoveredFile],
+    pytest_supports_isolated_conftests: bool,
+    search_pythonpath: &[String],
+) -> HashMap<String, FileConftestScope> {
+    let canon_root = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let mut dir_non_isolated_cache: HashMap<PathBuf, Option<bool>> = HashMap::new();
+    let mut helper_memo: HashMap<PathBuf, bool> = HashMap::new();
+    let mut out = HashMap::with_capacity(files.len());
+
+    for f in files {
+        let abs = clean_canonical_path(
+            fs::canonicalize(&f.abs_path).unwrap_or_else(|_| f.abs_path.clone()),
+        );
+        let parent_dir = abs
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| abs.clone());
+        let mut non_isolated = BTreeSet::new();
+        let mut cur = Some(parent_dir.as_path());
+        while let Some(dir) = cur {
+            if dir == canon_root || !crate::isolation::path_is_within(dir, &canon_root) {
+                break;
+            }
+            let entry = dir_non_isolated_cache
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| {
+                    let cf = dir.join("conftest.py");
+                    if !cf.is_file() {
+                        None
+                    } else if !pytest_supports_isolated_conftests {
+                        Some(true)
+                    } else {
+                        let is_pure = is_pure_subdir_conftest_with_memo(
+                            &canon_root,
+                            &cf,
+                            search_pythonpath,
+                            &mut helper_memo,
+                        );
+                        Some(!is_pure)
+                    }
+                });
+            if *entry == Some(true) {
+                non_isolated.insert(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+        out.insert(
+            f.rel_path.clone(),
+            FileConftestScope {
+                parent_dir,
+                non_isolated_conftests: non_isolated,
+            },
+        );
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

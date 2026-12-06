@@ -1042,7 +1042,10 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
         sandbox,
         stderr_buf: Arc::new(Mutex::new(String::new())),
         restarts: 0,
+        generation: 0,
         warm_files: std::collections::HashSet::new(),
+        loaded_subdir_conftests: std::collections::BTreeSet::new(),
+        tainted_dynamic_plugin: false,
     };
 
     let disc =
