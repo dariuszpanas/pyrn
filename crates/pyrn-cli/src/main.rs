@@ -2006,13 +2006,7 @@ async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
     let report =
         collect_doctor_report(&project_root, &python_exe, role, args.cache_dir.as_deref()).await?;
 
-    let timings_path = Path::new(&report.cas_db_path)
-        .parent()
-        .map(|dir| dir.join("timings.json"));
-    let history = timings_path
-        .as_deref()
-        .map(TimingHistory::load)
-        .unwrap_or_default();
+    let history = TimingHistory::load(Path::new(&report.timings_path));
     let mut slowest_files: Vec<(String, f64)> = history
         .file_ms
         .iter()

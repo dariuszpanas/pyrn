@@ -27,7 +27,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   `except A, B:`), bump AST and CAS domains to `.v3`, share `CasTestCache` (`cas_cache.sqlite3` and
   `dynamic_traces_<fp>.json`) across linked Git worktrees (`git_common_dir` / `git_shared_repo_identity`,
   excluding `.git` gitlink files from `InMemoryTree`) and shared `--cache-dir` workspaces while
-  isolating per-worktree `daemon.json`, `last_failed.json`, and `timings.json`, and upgrade
+  scoping checkout-location-dependent test keys per worktree and isolating per-worktree
+  `daemon.json`, `last_failed.json`, and `timings.json` (`DoctorReport.timings_path`), and upgrade
   `rusqlite` (`0.43`) and `getrandom` (`0.4`) (`#161`).
 - Upgrade dynamic traces to `DynamicTraceFile` schema v2 (`TRACE_SCHEMA_VERSION_V2`), factoring
   shared per-file trace entries into `file_shared` and storing only sorted `os.environ` variable

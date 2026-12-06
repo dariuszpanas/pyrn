@@ -407,43 +407,135 @@ fn encode_interpolated_elements(
     encode_merged_interp_items(enc, &merged, preserve_tstring_expr_source);
 }
 
+/// Strip `# ...` Python comments (up to, not including, `\r`/`\n`) outside string literals inside
+/// a PEP 750 t-string expression slice, matching CPython 3.14's tokenizer behavior while keeping
+/// all leading, internal, and trailing whitespace verbatim.
+fn strip_python_comments_preserving_whitespace(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('#') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut active_quote: Option<&[u8]> = None;
+
+    while i < bytes.len() {
+        if let Some(delim) = active_quote {
+            if bytes[i] == b'\\' {
+                let ch = raw[i..].chars().next().unwrap_or('\\');
+                out.push(ch);
+                i += ch.len_utf8();
+                if i < bytes.len() {
+                    let esc = raw[i..].chars().next().unwrap_or(' ');
+                    out.push(esc);
+                    i += esc.len_utf8();
+                }
+                continue;
+            }
+            if bytes[i..].starts_with(delim) {
+                for &b in delim {
+                    out.push(b as char);
+                }
+                i += delim.len();
+                active_quote = None;
+                continue;
+            }
+            let ch = raw[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if bytes[i] == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            active_quote = Some(b"\"\"\"");
+            out.push_str("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            active_quote = Some(b"'''");
+            out.push_str("'''");
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            active_quote = Some(b"\"");
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            active_quote = Some(b"'");
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+
+        let ch = raw[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    std::borrow::Cow::Owned(out)
+}
+
 /// Extract the runtime-observable `Interpolation.expression` text for a PEP 750 t-string
 /// interpolation (`{<expr>[=][!conv][:spec]}`, preserving leading and trailing whitespace around
-/// `<expr>` inside `{...}` because Python 3.14 exposes `t'{ x}'` -> `' x'` and `t'{x }'` -> `'x '`).
+/// `<expr>` inside `{...}` while stripping `#...` comments to match Python 3.14).
 fn extract_tstring_expression_source<'a>(
     source: &'a str,
     interp: &'a ast::InterpolatedElement,
-) -> &'a str {
+) -> std::borrow::Cow<'a, str> {
     if let Some(dt) = &interp.debug_text {
         let min_eq_idx = dt.leading().len() + dt.expression().len();
         let full = dt.as_str();
-        if let Some(rel_eq) = full.get(min_eq_idx..).and_then(|tail| tail.rfind('=')) {
-            return &full[..min_eq_idx + rel_eq];
+        if let Some(rel_eq) = full.get(min_eq_idx..).and_then(|tail| tail.find('=')) {
+            return std::borrow::Cow::Borrowed(&full[..min_eq_idx + rel_eq]);
         }
-        return &full[..min_eq_idx];
+        return std::borrow::Cow::Borrowed(&full[..min_eq_idx]);
     }
     let start = interp.range.start().to_usize().saturating_add(1);
-    let expr_end = interp.expression.range().end().to_usize();
-    let mut end = match &interp.format_spec {
-        Some(fs) => {
-            let fs_start = fs.range.start().to_usize();
-            source
-                .get(..fs_start)
-                .and_then(|s| s.rfind(':'))
-                .unwrap_or(fs_start)
+    let interp_inner_end = interp.range.end().to_usize().saturating_sub(1);
+    let expr_end = interp
+        .expression
+        .range()
+        .end()
+        .to_usize()
+        .min(interp_inner_end);
+    let mut end = interp_inner_end;
+    if let Some(tail) = source.get(expr_end..interp_inner_end) {
+        let bytes = tail.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'#' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                        i += 1;
+                    }
+                }
+                b'=' | b'!' | b':' => {
+                    end = expr_end + i;
+                    break;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
         }
-        None => interp.range.end().to_usize().saturating_sub(1),
-    };
-    if interp.conversion != ast::ConversionFlag::None
-        && let Some(tail) = source.get(expr_end..end)
-        && let Some(rel_bang) = tail.rfind('!')
-    {
-        end = expr_end + rel_bang;
     }
-    source
+    let raw = source
         .get(start..end)
         .or_else(|| source.get(interp.expression.range().start().to_usize()..expr_end))
-        .unwrap_or("")
+        .unwrap_or("");
+    strip_python_comments_preserving_whitespace(raw)
 }
 
 fn encode_merged_interp_items(
@@ -471,7 +563,9 @@ fn encode_merged_interp_items(
                 expression.encode(enc);
                 debug_text.as_ref().map(ast::DebugText::as_str).encode(enc);
                 if preserve_tstring_expr_source {
-                    extract_tstring_expression_source(enc.source, interp).encode(enc);
+                    extract_tstring_expression_source(enc.source, interp)
+                        .as_ref()
+                        .encode(enc);
                 }
                 conversion.encode(enc);
                 match format_spec {

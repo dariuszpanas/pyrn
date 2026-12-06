@@ -140,7 +140,8 @@ pub struct UnifiedRunOutcome {
     pub cas_reads_bypassed: bool,
 }
 
-/// Remove a corrupt SQLite CAS database and its `-wal`/`-shm` sidecars so a clean DB can be created.
+/// Remove a SQLite CAS database, its `-wal`/`-shm` sidecars, and any sibling `dynamic_traces_*.json`
+/// shared trace snapshots so a clean cache state can be created.
 pub fn remove_cas_db_files(path: &Path) -> Result<bool> {
     let mut removed_any = false;
     let base = path.as_os_str().to_os_string();
@@ -155,6 +156,25 @@ pub fn remove_cas_db_files(path: &Path) -> Result<bool> {
             Err(e) => {
                 return Err(e)
                     .with_context(|| format!("remove CAS cache file '{}'", cand.display()));
+            }
+        }
+    }
+    if let Some(parent) = path.parent()
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if s.starts_with("dynamic_traces_") && s.ends_with(".json") {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => removed_any = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("remove shared trace file '{}'", entry.path().display())
+                        });
+                    }
+                }
             }
         }
     }
@@ -537,63 +557,6 @@ pub async fn execute_unified_run_with_env(
         .with_context(|| format!("load repo tree {}", project_root.display()))?;
 
     let persisted_trace_path = layout.project_dir.join("dynamic_traces.json");
-    let shared_trace_path = {
-        let mut th = blake3::Hasher::new();
-        th.update(b"pyrn.shared-traces.v1\0");
-        for cfg_name in [
-            "pyproject.toml",
-            "pytest.toml",
-            ".pytest.toml",
-            "pytest.ini",
-            ".pytest.ini",
-            "tox.ini",
-            "setup.cfg",
-            ".pyrn.toml",
-            "pyrn.toml",
-        ] {
-            if let Some(h) = tree.raw_blob_hash(cfg_name) {
-                th.update(cfg_name.as_bytes());
-                th.update(b"=");
-                th.update(h.as_bytes());
-                th.update(b";");
-            }
-        }
-        let hex = th.finalize().to_hex();
-        let fp = &hex.as_str()[..16];
-        layout
-            .cas_db_path
-            .with_file_name(format!("dynamic_traces_{fp}.json"))
-    };
-    let mut dynamic_idx = if let Some(ref loaded) = loaded_trace_in {
-        loaded.clone()
-    } else {
-        let local_opt = persisted_trace_path
-            .is_file()
-            .then(|| DynamicTraceIndex::load_json(&persisted_trace_path).ok())
-            .flatten();
-        let shared_opt = (shared_trace_path != persisted_trace_path && shared_trace_path.is_file())
-            .then(|| DynamicTraceIndex::load_json(&shared_trace_path).ok())
-            .flatten();
-        match (local_opt, shared_opt) {
-            (Some(local), Some(shared)) => {
-                let mut combined = shared.by_nodeid;
-                for (nid, tr) in local.by_nodeid {
-                    combined.insert(nid, tr);
-                }
-                DynamicTraceIndex::from_trace_file(DynamicTraceFile {
-                    schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
-                    python_version: String::new(),
-                    monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
-                    total_wall_ms: 0.0,
-                    file_shared: BTreeMap::new(),
-                    tests: combined.into_values().collect(),
-                })
-            }
-            (Some(local), None) => local,
-            (None, Some(shared)) => shared,
-            (None, None) => DynamicTraceIndex::default(),
-        }
-    };
 
     let mut combined_overrides = run_cfg.env_overrides.clone();
     if let Some(custom) = env_override {
@@ -717,11 +680,50 @@ pub async fn execute_unified_run_with_env(
         };
 
     let (eff_cfg, _) = base_graph_cfg.clone().effective_for_tier(run_cfg.tier);
+    let project_fp_prefix = compute_project_fp_prefix(&tree, &eff_cfg.project);
+    let shared_trace_path = layout
+        .cas_db_path
+        .with_file_name(format!("dynamic_traces_{project_fp_prefix}.json"));
+    let mut dynamic_idx = if let Some(ref loaded) = loaded_trace_in {
+        loaded.clone()
+    } else {
+        let local_opt = persisted_trace_path
+            .is_file()
+            .then(|| DynamicTraceIndex::load_json(&persisted_trace_path).ok())
+            .flatten();
+        let shared_opt = (shared_trace_path != persisted_trace_path && shared_trace_path.is_file())
+            .then(|| DynamicTraceIndex::load_json(&shared_trace_path).ok())
+            .flatten();
+        match (local_opt, shared_opt) {
+            (Some(local), Some(shared)) => {
+                let mut combined = shared.by_nodeid;
+                for (nid, tr) in local.by_nodeid {
+                    combined.insert(nid, tr);
+                }
+                DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+                    schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
+                    python_version: String::new(),
+                    monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+                    total_wall_ms: 0.0,
+                    file_shared: BTreeMap::new(),
+                    tests: combined.into_values().collect(),
+                })
+            }
+            (Some(local), None) => local,
+            (None, Some(shared)) => shared,
+            (None, None) => DynamicTraceIndex::default(),
+        }
+    };
 
     let graph = DependencyGraph::build(
         &tree,
         (!dynamic_idx.is_empty()).then_some(&dynamic_idx),
         eff_cfg,
+    );
+    debug_assert_eq!(
+        &graph.project_fingerprint[..16],
+        project_fp_prefix.as_str(),
+        "shared_trace_path prefix must match DependencyGraph::project_fingerprint[..16]"
     );
     let tia_parse_ms = graph.timings.parse_and_hash_ms.round() as u64;
     let tia_graph_ms = graph.timings.graph_build_ms.round() as u64;
@@ -814,9 +816,17 @@ pub async fn execute_unified_run_with_env(
     let effective_tier = impact_opt
         .as_ref()
         .map_or(run_cfg.tier, |i| i.effective_tier);
+    let checkout_id = canonical_checkout_id(&project_root);
     let selected_file_set: BTreeSet<String> = selected_files.iter().cloned().collect();
-    let all_key_records =
+    let mut all_key_records =
         graph.compute_cache_keys_for_files(&selected_file_set, &env_map, effective_tier);
+    apply_checkout_scoping_to_test_keys(
+        &mut all_key_records,
+        &graph,
+        &dynamic_idx,
+        effective_tier,
+        &checkout_id,
+    );
 
     let selected_key_records: Vec<TestCacheKeyRecord> = all_key_records
         .into_iter()
@@ -936,7 +946,13 @@ pub async fn execute_unified_run_with_env(
 
     let file_collection_keys: BTreeMap<String, FileCollectionKeyRecord> =
         if collection_env_fp_opt.is_some() {
-            compute_file_collection_keys_parallel(&graph, &selected_files, &env_map, effective_tier)
+            compute_file_collection_keys_parallel(
+                &graph,
+                &selected_files,
+                &env_map,
+                effective_tier,
+                &checkout_id,
+            )
         } else {
             BTreeMap::new()
         };
@@ -1562,12 +1578,8 @@ pub async fn execute_unified_run_with_env(
                     .is_file()
                     .then(|| DynamicTraceIndex::load_json(&shared_trace_path).ok())
                     .flatten();
-                let shared_merged = merge_traces_for_export(
-                    existing_shared.as_ref(),
-                    &report.traces,
-                    &project_root,
-                    &executed_full_files,
-                );
+                let shared_merged =
+                    merge_traces_union_non_destructive(existing_shared.as_ref(), &report.traces);
                 let _ = write_trace_file(
                     &shared_trace_path,
                     &shared_merged,
@@ -1596,10 +1608,17 @@ pub async fn execute_unified_run_with_env(
                     .values()
                     .map(|rec| rec.file_path.clone())
                     .collect();
-                let updated_keys = updated_graph.compute_cache_keys_for_files(
+                let mut updated_keys = updated_graph.compute_cache_keys_for_files(
                     &tracked_files,
                     &env_map,
                     effective_tier,
+                );
+                apply_checkout_scoping_to_test_keys(
+                    &mut updated_keys,
+                    &updated_graph,
+                    &dynamic_idx,
+                    effective_tier,
+                    &checkout_id,
                 );
                 for rec in updated_keys {
                     if key_by_base_nodeid.contains_key(&rec.nodeid) {
@@ -1746,10 +1765,20 @@ pub async fn execute_unified_run_with_env(
                         run_cfg.markers.as_deref(),
                         run_cfg.keyword.as_deref(),
                     );
-                    let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_graph
+                    let mut tier_key_vec: Vec<TestCacheKeyRecord> = tier_graph
                         .compute_cache_keys_for_files(&eligible_files, &env_map, lower_tier)
                         .into_iter()
                         .filter(|rec| eligible_set.contains(rec.nodeid.as_str()))
+                        .collect();
+                    apply_checkout_scoping_to_test_keys(
+                        &mut tier_key_vec,
+                        tier_graph,
+                        &dynamic_idx,
+                        lower_tier,
+                        &checkout_id,
+                    );
+                    let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_key_vec
+                        .into_iter()
                         .map(|rec| (rec.nodeid.clone(), rec))
                         .collect();
 
@@ -1885,10 +1914,15 @@ pub async fn execute_unified_run_with_env(
                     };
 
                     for ecf in &eligible_empty {
-                        let tier_key = tier_graph.compute_file_collection_key_for_path(
+                        let tier_key = scope_collection_key_if_checkout_dependent(
                             &ecf.file_path,
-                            &env_map,
-                            lower_tier,
+                            tier_graph.compute_file_collection_key_for_path(
+                                &ecf.file_path,
+                                &env_map,
+                                lower_tier,
+                            ),
+                            tier_graph,
+                            &checkout_id,
                         );
                         if !tier_key.pure_static_collection_surface {
                             continue;
@@ -2717,18 +2751,362 @@ fn tiers_share_graph_config(a: ConfidenceTier, b: ConfidenceTier) -> bool {
         )
 }
 
+fn canonical_checkout_id(project_root: &Path) -> String {
+    let canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    canon.to_string_lossy().into_owned()
+}
+
+fn scope_cas_key_for_checkout(base_cache_key: &str, checkout_id: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"pyrn.checkout-scoped-key.v1\0");
+    hasher.update(base_cache_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(checkout_id.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+fn resolve_relative_base_module(
+    curr_mod: &str,
+    is_pkg_init: bool,
+    level: usize,
+    sub_module: Option<&str>,
+) -> String {
+    let mut parts: Vec<&str> = if curr_mod.is_empty() {
+        Vec::new()
+    } else {
+        curr_mod.split('.').collect()
+    };
+    let pops = level.saturating_sub(usize::from(is_pkg_init));
+    for _ in 0..pops {
+        parts.pop();
+    }
+    if let Some(sub) = sub_module
+        && !sub.is_empty()
+    {
+        parts.extend(sub.split('.'));
+    }
+    parts.join(".")
+}
+
+fn parsed_file_imports_submodule_as_bare_value(
+    p: &pyrn_core::ParsedPyFile,
+    curr_mod: &str,
+    is_pkg_init: bool,
+    graph: &DependencyGraph,
+) -> bool {
+    if p.bare_value_names.is_empty() {
+        return false;
+    }
+    for imp in &p.imports {
+        if imp.is_whole_module {
+            continue;
+        }
+        let base_mod = if imp.level == 0 {
+            imp.module.clone().unwrap_or_default()
+        } else {
+            resolve_relative_base_module(curr_mod, is_pkg_init, imp.level, imp.module.as_deref())
+        };
+        for orig_name in &imp.names {
+            if orig_name == "*" {
+                continue;
+            }
+            let any_local_used = match imp.aliases.get(orig_name) {
+                Some(locals) if !locals.is_empty() => {
+                    locals.iter().any(|ln| p.bare_value_names.contains(ln))
+                }
+                _ => p.bare_value_names.contains(orig_name),
+            };
+            if !any_local_used {
+                continue;
+            }
+            let cand = if base_mod.is_empty() {
+                orig_name.clone()
+            } else {
+                format!("{base_mod}.{orig_name}")
+            };
+            if graph.module_to_path.contains_key(&cand) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parsed_file_top_level_uses_checkout_location(
+    dep_path: &str,
+    p: &pyrn_core::ParsedPyFile,
+    graph: &DependencyGraph,
+) -> bool {
+    if p.parse_fallback
+        || p.module_uses_checkout_location
+        || p.uses_source_introspection
+        || p.uses_unresolved_namespace
+        || p.uses_dynamic_file_exec
+        || p.uses_unresolvable_dynamic_import
+    {
+        return true;
+    }
+    let curr_mod = graph
+        .path_to_module
+        .get(dep_path)
+        .map_or("", String::as_str);
+    let is_pkg_init = dep_path == "__init__.py" || dep_path.ends_with("/__init__.py");
+    if parsed_file_imports_submodule_as_bare_value(p, curr_mod, is_pkg_init, graph) {
+        return true;
+    }
+    (dep_path == "conftest.py" || dep_path.ends_with("/conftest.py"))
+        && p.hook_symbols
+            .iter()
+            .any(|h| p.symbols.get(h).is_some_and(|s| s.uses_checkout_location))
+}
+
+fn parsed_filter_uses_checkout_location(
+    dep_path: &str,
+    p: &pyrn_core::ParsedPyFile,
+    filter: &pyrn_core::SymbolFilter,
+    use_sym: bool,
+    graph: &DependencyGraph,
+) -> bool {
+    if parsed_file_top_level_uses_checkout_location(dep_path, p, graph) {
+        return true;
+    }
+    match (use_sym && !p.defines_module_getattr, filter) {
+        (false, _) | (true, pyrn_core::SymbolFilter::All) => {
+            p.symbols.values().any(|s| s.uses_checkout_location)
+        }
+        (true, pyrn_core::SymbolFilter::Named(names)) => {
+            if !names.iter().all(|nm| p.symbols.contains_key(nm)) {
+                p.symbols.values().any(|s| s.uses_checkout_location)
+            } else {
+                let mut seeds = names.clone();
+                for pref in &p.eager_taint_referenced_names {
+                    if p.symbols.contains_key(pref) {
+                        seeds.insert(pref.clone());
+                    }
+                }
+                p.intra_taint_symbol_deps(&seeds)
+                    .iter()
+                    .any(|sym| p.symbols.get(sym).is_some_and(|s| s.uses_checkout_location))
+            }
+        }
+        (true, pyrn_core::SymbolFilter::PreambleOnly) => {
+            let seeds: BTreeSet<String> = p
+                .eager_taint_referenced_names
+                .iter()
+                .filter(|pref| p.symbols.contains_key(*pref))
+                .cloned()
+                .collect();
+            p.intra_taint_symbol_deps(&seeds)
+                .iter()
+                .any(|sym| p.symbols.get(sym).is_some_and(|s| s.uses_checkout_location))
+        }
+    }
+}
+
+/// Scope CAS keys by canonical checkout directory strictly for tests whose AST, active/autouse
+/// fixtures, or transitive module/symbol closure may observe checkout-location state (`__file__`,
+/// `os.getcwd()`, `Path.resolve()`, `sys.path`, `request`/`pytestconfig`, etc.).
+///
+/// Location-independent tests keep checkout-agnostic keys (enabling cross-worktree CAS hits),
+/// while location-dependent tests keep full single-checkout CAS reuse without cross-checkout
+/// false positives.
+fn apply_checkout_scoping_to_test_keys(
+    records: &mut [TestCacheKeyRecord],
+    graph: &DependencyGraph,
+    dynamic_idx: &DynamicTraceIndex,
+    tier: ConfidenceTier,
+    checkout_id: &str,
+) {
+    if records.is_empty() {
+        return;
+    }
+    let use_sym = tier == ConfidenceTier::StrictImpacted && graph.config.symbol_level_tia;
+    let test_by_nodeid: BTreeMap<&str, &pyrn_core::TestNode> =
+        graph.tests.iter().map(|t| (t.nodeid.as_str(), t)).collect();
+    let mut file_closure_cache: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+
+    for rec in records {
+        let (closure_uses_loc, provider_files) = file_closure_cache
+            .entry(rec.file_path.clone())
+            .or_insert_with(|| {
+                let closure = graph.transitive_deps_detailed(&rec.file_path, use_sym);
+                let mut uses_loc = false;
+                let mut providers = Vec::new();
+                for (dep, filter) in &closure {
+                    let Some(p) = graph.py_files.get(dep) else {
+                        continue;
+                    };
+                    if !p.fixtures.is_empty() {
+                        providers.push(dep.clone());
+                    }
+                    let dep_loc = if dep == &rec.file_path {
+                        parsed_file_top_level_uses_checkout_location(dep, p, graph)
+                    } else {
+                        parsed_filter_uses_checkout_location(dep, p, filter, use_sym, graph)
+                    };
+                    if dep_loc {
+                        uses_loc = true;
+                    }
+                }
+                if !providers.iter().any(|f| f == &rec.file_path)
+                    && graph
+                        .py_files
+                        .get(&rec.file_path)
+                        .is_some_and(|p| !p.fixtures.is_empty())
+                {
+                    providers.push(rec.file_path.clone());
+                }
+                (uses_loc, providers)
+            });
+
+        let mut uses_loc = *closure_uses_loc;
+        let Some(&test_node) = test_by_nodeid.get(rec.nodeid.as_str()) else {
+            rec.cache_key = scope_cas_key_for_checkout(&rec.cache_key, checkout_id);
+            continue;
+        };
+        if test_node.uses_checkout_location {
+            uses_loc = true;
+        }
+
+        let base_nid = base_nodeid(&rec.nodeid);
+        let dyn_deps = dynamic_idx
+            .by_base_nodeid
+            .get(&base_nid)
+            .or_else(|| dynamic_idx.by_test_file.get(&rec.file_path));
+
+        if !uses_loc && let Some(d) = dyn_deps {
+            for exec_py in &d.executed_py_files {
+                if exec_py == &rec.file_path {
+                    continue;
+                }
+                let dep_loc = match graph.py_files.get(exec_py) {
+                    Some(p) => parsed_filter_uses_checkout_location(
+                        exec_py,
+                        p,
+                        &pyrn_core::SymbolFilter::All,
+                        false,
+                        graph,
+                    ),
+                    None => true,
+                };
+                if dep_loc {
+                    uses_loc = true;
+                    break;
+                }
+            }
+        }
+
+        if !uses_loc {
+            let mut seen_fx = BTreeSet::new();
+            let mut fx_queue = std::collections::VecDeque::new();
+            for fx in &test_node.fixture_params {
+                if seen_fx.insert(fx.clone()) {
+                    fx_queue.push_back(fx.clone());
+                }
+            }
+            if let Some(d) = dyn_deps {
+                for fx in &d.fixtures {
+                    if seen_fx.insert(fx.clone()) {
+                        fx_queue.push_back(fx.clone());
+                    }
+                }
+            }
+            for prov_file in provider_files.iter() {
+                if let Some(p) = graph.py_files.get(prov_file) {
+                    for fx in &p.fixtures {
+                        if fx.autouse
+                            && !fx.is_cache_reset_only
+                            && (!fx.is_db_conditional || test_node.uses_django_db)
+                            && seen_fx.insert(fx.name.clone())
+                        {
+                            fx_queue.push_back(fx.name.clone());
+                        }
+                    }
+                }
+            }
+            while let Some(fx_name) = fx_queue.pop_front() {
+                if pyrn_core::parser::is_checkout_location_fixture(&fx_name) {
+                    uses_loc = true;
+                    break;
+                }
+                for prov_file in provider_files.iter() {
+                    let Some(p) = graph.py_files.get(prov_file) else {
+                        continue;
+                    };
+                    for fx_def in &p.fixtures {
+                        if fx_def.name != fx_name {
+                            continue;
+                        }
+                        if fx_def.uses_checkout_location {
+                            uses_loc = true;
+                            break;
+                        }
+                        for dep_param in &fx_def.params {
+                            if seen_fx.insert(dep_param.clone()) {
+                                fx_queue.push_back(dep_param.clone());
+                            }
+                        }
+                    }
+                    if uses_loc {
+                        break;
+                    }
+                }
+                if uses_loc {
+                    break;
+                }
+            }
+        }
+
+        if uses_loc {
+            rec.cache_key = scope_cas_key_for_checkout(&rec.cache_key, checkout_id);
+        }
+    }
+}
+
+fn scope_collection_key_if_checkout_dependent(
+    file_path: &str,
+    mut rec: FileCollectionKeyRecord,
+    graph: &DependencyGraph,
+    checkout_id: &str,
+) -> FileCollectionKeyRecord {
+    let (_pure, closure) = graph.collection_import_closure(file_path);
+    let uses_loc = closure.iter().any(|dep| {
+        graph.py_files.get(dep).is_some_and(|p| {
+            parsed_filter_uses_checkout_location(
+                dep,
+                p,
+                &pyrn_core::SymbolFilter::All,
+                false,
+                graph,
+            )
+        })
+    });
+    if uses_loc {
+        rec.cache_key = scope_cas_key_for_checkout(&rec.cache_key, checkout_id);
+    }
+    rec
+}
+
 fn compute_file_collection_keys_parallel(
     graph: &DependencyGraph,
     selected_files: &BTreeSet<String>,
     env_map: &BTreeMap<String, String>,
     effective_tier: ConfidenceTier,
+    checkout_id: &str,
 ) -> BTreeMap<String, FileCollectionKeyRecord> {
     let files: Vec<&String> = selected_files.iter().collect();
     if files.len() < 32 {
         return files
             .into_iter()
             .map(|file| {
-                let rec = graph.compute_file_collection_key_for_path(file, env_map, effective_tier);
+                let rec = scope_collection_key_if_checkout_dependent(
+                    file,
+                    graph.compute_file_collection_key_for_path(file, env_map, effective_tier),
+                    graph,
+                    checkout_id,
+                );
                 (file.clone(), rec)
             })
             .collect();
@@ -2748,10 +3126,15 @@ fn compute_file_collection_keys_parallel(
                 chunk
                     .iter()
                     .map(|file| {
-                        let rec = graph.compute_file_collection_key_for_path(
+                        let rec = scope_collection_key_if_checkout_dependent(
                             file,
-                            env_map,
-                            effective_tier,
+                            graph.compute_file_collection_key_for_path(
+                                file,
+                                env_map,
+                                effective_tier,
+                            ),
+                            graph,
+                            checkout_id,
                         );
                         ((*file).clone(), rec)
                     })
@@ -3305,6 +3688,103 @@ fn merge_traces_for_export(
         let mut normalized = tr.clone();
         normalized.file_path = normalize_rel_path(&normalized.file_path);
         by_nodeid.insert(normalized.nodeid.clone(), normalized);
+    }
+    by_nodeid.into_values().collect()
+}
+
+fn compute_project_fp_prefix(tree: &InMemoryTree, project: &PyrnConfig) -> String {
+    let mut roots = project.source_roots.clone();
+    let has_src_init = tree.contains("src/__init__.py");
+    let has_src_py = tree
+        .paths()
+        .iter()
+        .any(|p| p.starts_with("src/") && p.ends_with(".py"));
+    if !has_src_init && has_src_py && !roots.iter().any(|r| r == "src") {
+        roots.push("src".to_owned());
+    }
+    if !roots.iter().any(String::is_empty) {
+        roots.push(String::new());
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(pyrn_core::DOMAIN_PROJECT_FP.as_bytes());
+    hasher.update(b"\0");
+    for r in &roots {
+        hasher.update(r.as_bytes());
+        hasher.update(b";");
+    }
+    for cfg_file in [
+        "pyproject.toml",
+        "pytest.toml",
+        ".pytest.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "tox.ini",
+        "setup.cfg",
+    ] {
+        if let Some(h) = tree.raw_blob_hash(cfg_file) {
+            hasher.update(cfg_file.as_bytes());
+            hasher.update(b"=");
+            hasher.update(h.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+    let hex = hasher.finalize().to_hex();
+    hex.as_str()[..16].to_owned()
+}
+
+fn sorted_vec_union(a: &[String], b: &[String]) -> Vec<String> {
+    let mut set: BTreeSet<String> = a.iter().cloned().collect();
+    set.extend(b.iter().cloned());
+    set.into_iter().collect()
+}
+
+/// Non-destructively merge `new_traces` into the shared cross-worktree trace seed snapshot:
+/// preserves absent-file entries from sibling branches and unions all dependency/taint sets per
+/// `nodeid` so a branch that drops a runtime dependency can never erase TIA edges for sibling worktrees.
+fn merge_traces_union_non_destructive(
+    base: Option<&DynamicTraceIndex>,
+    new_traces: &[DynamicTestTrace],
+) -> Vec<DynamicTestTrace> {
+    let mut by_nodeid: BTreeMap<String, DynamicTestTrace> =
+        base.map(|idx| idx.by_nodeid.clone()).unwrap_or_default();
+    for tr in new_traces {
+        let mut inc = tr.clone();
+        inc.file_path = normalize_rel_path(&inc.file_path);
+        if let Some(prev) = by_nodeid.get_mut(&inc.nodeid) {
+            let merged_py = sorted_vec_union(&prev.executed_py_files, &inc.executed_py_files);
+            let mut merged_syms: BTreeSet<String> = BTreeSet::new();
+            for sym in prev.executed_symbols.iter().chain(&inc.executed_symbols) {
+                if let Some((f, _)) = sym.split_once("::") {
+                    let prev_whole = prev.executed_py_files.iter().any(|p| p == f)
+                        && !prev
+                            .executed_symbols
+                            .iter()
+                            .any(|s| s.starts_with(&format!("{f}::")));
+                    let inc_whole = inc.executed_py_files.iter().any(|p| p == f)
+                        && !inc
+                            .executed_symbols
+                            .iter()
+                            .any(|s| s.starts_with(&format!("{f}::")));
+                    if prev_whole || inc_whole {
+                        continue;
+                    }
+                }
+                merged_syms.insert(sym.clone());
+            }
+            prev.file_path = inc.file_path;
+            prev.outcome = inc.outcome;
+            prev.duration_ms = inc.duration_ms;
+            prev.executed_py_files = merged_py;
+            prev.executed_symbols = merged_syms.into_iter().collect();
+            prev.read_assets = sorted_vec_union(&prev.read_assets, &inc.read_assets);
+            prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &inc.listed_dirs);
+            prev.env_vars_read.extend(inc.env_vars_read);
+            prev.fixtures = sorted_vec_union(&prev.fixtures, &inc.fixtures);
+            prev.markers = sorted_vec_union(&prev.markers, &inc.markers);
+            prev.taint_reasons = sorted_vec_union(&prev.taint_reasons, &inc.taint_reasons);
+        } else {
+            by_nodeid.insert(inc.nodeid.clone(), inc);
+        }
     }
     by_nodeid.into_values().collect()
 }

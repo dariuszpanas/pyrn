@@ -279,9 +279,26 @@ fn pep750_template_strings_distinguish_from_fstrings_preserve_expression_source_
     let t_bare = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{x}'\n");
     let t_lead = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{ x}'\n");
     let t_trail = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{x }'\n");
+    let t_both = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{ x }'\n");
     assert_ne!(t_bare.ast_hash, t_lead.ast_hash);
     assert_ne!(t_bare.ast_hash, t_trail.ast_hash);
     assert_ne!(t_lead.ast_hash, t_trail.ast_hash);
+    assert_ne!(t_both.ast_hash, t_lead.ast_hash);
+    assert_ne!(t_both.ast_hash, t_trail.ast_hash);
+
+    // Trailing `#` comments containing `!`, `:`, or `=` inside multiline t-string interpolations
+    // must be stripped without confusing conversion/format-spec delimiters (`expression == ' x '`).
+    let t_comment_bang_a = parse_ok(
+        "src/tmpl.py",
+        "def build(x: int):\n    return t'''{ x !r # bang ! and : and = after\n }'''\n",
+    );
+    let t_comment_bang_b = parse_ok(
+        "src/tmpl.py",
+        "def build(x: int):\n    return t'''{ x !r # different comment\n }'''\n",
+    );
+    let t_no_comment_repr = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{ x !r}'\n");
+    assert_eq!(t_comment_bang_a.ast_hash, t_comment_bang_b.ast_hash);
+    assert_eq!(t_comment_bang_a.ast_hash, t_no_comment_repr.ast_hash);
 
     let mut ws_base = InMemoryTree::default();
     ws_base.insert(

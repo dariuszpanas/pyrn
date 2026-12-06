@@ -135,6 +135,9 @@ fn collect_pyrn_runtime_excluded_paths(
     }
     push_unique(absolutize_runtime_path(&cache.project_dir));
     push_unique(absolutize_runtime_path(&cache.runtime_dir));
+    if let Some(cas_parent) = cache.cas_db_path.parent() {
+        push_unique(absolutize_runtime_path(cas_parent));
+    }
     push_unique(absolutize_runtime_path(sandbox_parent));
     for env_key in ["PYRN_CACHE_DIR", "PYTHONPYCACHEPREFIX"] {
         if let Some(raw) = env_fp::env_get(env_map, env_key) {
@@ -2167,10 +2170,11 @@ mod tests {
         );
         let fp_root0 = scan_repo_fingerprint_excluding(root, &cfg, &root_excluded);
         fs::write(&root_layout.timings_path, "{\"v\": 2}\n").unwrap();
+        fs::write(&root_layout.cas_db_path, b"sqlite-bytes").unwrap();
         let fp_root1 = scan_repo_fingerprint_excluding(root, &cfg, &root_excluded);
         assert_eq!(
             fp_root1.core_epoch, fp_root0.core_epoch,
-            "writes inside project_dir under repo-root cache_dir must not change core_epoch"
+            "writes inside project_dir or shared_cas under repo-root cache_dir must not change core_epoch"
         );
         fs::write(root.join("data/app.json"), "{\"v\": 2}\n").unwrap();
         let fp_root2 = scan_repo_fingerprint_excluding(root, &cfg, &root_excluded);
