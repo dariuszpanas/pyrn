@@ -408,7 +408,8 @@ fn encode_interpolated_elements(
 }
 
 /// Extract the runtime-observable `Interpolation.expression` text for a PEP 750 t-string
-/// interpolation (`{ <expr> [=] [!conv] [:spec] }`, stripped of leading/trailing whitespace).
+/// interpolation (`{<expr>[=][!conv][:spec]}`, preserving leading and trailing whitespace around
+/// `<expr>` inside `{...}` because Python 3.14 exposes `t'{ x}'` -> `' x'` and `t'{x }'` -> `'x '`).
 fn extract_tstring_expression_source<'a>(
     source: &'a str,
     interp: &'a ast::InterpolatedElement,
@@ -417,9 +418,9 @@ fn extract_tstring_expression_source<'a>(
         let min_eq_idx = dt.leading().len() + dt.expression().len();
         let full = dt.as_str();
         if let Some(rel_eq) = full.get(min_eq_idx..).and_then(|tail| tail.rfind('=')) {
-            return full[..min_eq_idx + rel_eq].trim();
+            return &full[..min_eq_idx + rel_eq];
         }
-        return dt.expression().trim();
+        return &full[..min_eq_idx];
     }
     let start = interp.range.start().to_usize().saturating_add(1);
     let expr_end = interp.expression.range().end().to_usize();
@@ -443,7 +444,6 @@ fn extract_tstring_expression_source<'a>(
         .get(start..end)
         .or_else(|| source.get(interp.expression.range().start().to_usize()..expr_end))
         .unwrap_or("")
-        .trim()
 }
 
 fn encode_merged_interp_items(

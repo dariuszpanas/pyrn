@@ -273,6 +273,41 @@ fn pep750_template_strings_distinguish_from_fstrings_preserve_expression_source_
     let t_dbg_b = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{x = }'\n");
     assert_ne!(t_dbg_a.ast_hash, t_dbg_b.ast_hash);
 
+    // Leading and trailing whitespace inside `{...}` (`t'{x}'` vs `t'{ x}'` vs `t'{x }'`) is
+    // preserved verbatim on `Interpolation.expression` in Python 3.14 and MUST alter AST digests,
+    // TIA selection, and CAS cache keys.
+    let t_bare = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{x}'\n");
+    let t_lead = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{ x}'\n");
+    let t_trail = parse_ok("src/tmpl.py", "def build(x: int):\n    return t'{x }'\n");
+    assert_ne!(t_bare.ast_hash, t_lead.ast_hash);
+    assert_ne!(t_bare.ast_hash, t_trail.ast_hash);
+    assert_ne!(t_lead.ast_hash, t_trail.ast_hash);
+
+    let mut ws_base = InMemoryTree::default();
+    ws_base.insert(
+        "src/tmpl.py",
+        b"def build(x: int):\n    return t'{x}'\n".to_vec(),
+    );
+    ws_base.insert(
+        "tests/test_tmpl.py",
+        b"from src.tmpl import build\ndef test_t():\n    assert build(1) is not None\n".to_vec(),
+    );
+    let mut ws_cand = ws_base.clone();
+    ws_cand.insert(
+        "src/tmpl.py",
+        b"def build(x: int):\n    return t'{ x}'\n".to_vec(),
+    );
+    let ws_before = plan_python_tests(Some(&ws_base), &ws_base, None, &PlanOptions::default());
+    let ws_after = plan_python_tests(Some(&ws_base), &ws_cand, None, &PlanOptions::default());
+    assert_eq!(
+        ws_after.selected_files,
+        vec!["tests/test_tmpl.py".to_owned()]
+    );
+    assert_ne!(
+        ws_before.cache_keys[0].cache_key,
+        ws_after.cache_keys[0].cache_key
+    );
+
     // 3. Dependencies (symbols, env vars, asset paths, taints) inside t-string interpolations and
     //    format specs propagate into TIA selection and CAS keys.
     let mut base = InMemoryTree::default();
