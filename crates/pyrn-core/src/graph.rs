@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ConftestPolicy, PyrnConfig, UnknownPathPolicy};
 use crate::dynamic::{DynamicTraceIndex, base_nodeid};
-use crate::parser::{ChangedSymbols, ParsedPyFile, SymbolKind, TestNode, parse_python_file};
+use crate::parser::{
+    ChangedSymbols, DB_FIXTURES, ParsedPyFile, SymbolKind, TestNode, parse_python_file,
+};
 use crate::receipt::ConfidenceTier;
 use crate::tree::{
     DOMAIN_ENV_FP, DOMAIN_PROJECT_FP, DOMAIN_RAW_BLOB, TreeSource, blake3_domain_hex,
@@ -383,6 +385,8 @@ pub struct DependencyGraph {
     pub py_files: BTreeMap<String, ParsedPyFile>,
     /// Dotted Python module name -> `rel_path` (`myapp.admin` -> `src/myapp/admin.py`).
     pub module_to_path: BTreeMap<String, String>,
+    /// All candidate `rel_path`s per dotted module name ordered by `source_roots` priority.
+    pub(crate) module_to_all_paths: BTreeMap<String, Vec<String>>,
     /// `rel_path` -> dotted Python module name.
     pub path_to_module: BTreeMap<String, String>,
     /// Forward file-to-file dependencies with edge kinds and symbol specificity.
@@ -422,6 +426,9 @@ pub struct DependencyGraph {
     unresolved_namespace_test_files: BTreeMap<String, BTreeSet<String>>,
     /// Test files using Django database fixtures/markers (`@pytest.mark.django_db`, `db`, etc.).
     django_db_test_files: BTreeSet<String>,
+    django_admin_test_files: BTreeSet<String>,
+    django_urls_test_files: BTreeSet<String>,
+    django_settings_test_files: BTreeSet<String>,
     /// Target paths with at least one incoming `RepoAssetLiteral`/`RepoAssetDirPrefix`/`DynamicTraceAsset` edge.
     has_asset_incoming: BTreeSet<String>,
     /// Test files that can reach at least one `uses_source_introspection` module via non-terminal edges.
@@ -620,25 +627,53 @@ impl DependencyGraph {
         let source_roots = detect_source_roots(&config.project, &py_files);
 
         // 3. Build module <-> path index across all configured source roots, setuptools
-        //    package-dir aliases, and repo root.
-        let mut module_to_path = BTreeMap::new();
+        //    package-dir aliases, and repo root, ranking candidates by `source_roots` priority
+        //    instead of alphabetical file path order while retaining colliding paths fail-closed.
+        let mut ranked_by_module: BTreeMap<String, Vec<(usize, bool, String)>> = BTreeMap::new();
         let mut path_to_module = BTreeMap::new();
         for rel in py_files.keys() {
-            let candidates = rel_path_to_module_candidates(
+            let ranked = rel_path_to_ranked_module_candidates(
                 rel,
                 &source_roots,
                 &config.project.package_dir_aliases,
                 &py_files,
             );
-            if let Some(primary) = candidates.first() {
+            if let Some((_, primary)) = ranked.first() {
                 path_to_module.insert(rel.clone(), primary.clone());
             }
-            for mod_name in candidates {
-                module_to_path
-                    .entry(mod_name)
-                    .or_insert_with(|| rel.clone());
+            let non_pkg_init = !(rel == "__init__.py" || rel.ends_with("/__init__.py"));
+            for (rank, mod_name) in ranked {
+                ranked_by_module.entry(mod_name).or_default().push((
+                    rank,
+                    non_pkg_init,
+                    rel.clone(),
+                ));
             }
         }
+        let mut module_to_path = BTreeMap::new();
+        let mut module_to_all_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (mod_name, mut entries) in ranked_by_module {
+            entries.sort();
+            let mut paths: Vec<String> = Vec::with_capacity(entries.len());
+            for (_, _, p) in entries {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+            if let Some(winner) = paths.first() {
+                module_to_path.insert(mod_name.clone(), winner.clone());
+                module_to_all_paths.insert(mod_name, paths);
+            }
+        }
+
+        // 3b. Propagate indirect `TestCase` / Django `TestCase` / class marker & `usefixtures`
+        //     traits across repository base classes (same-file and cross-file) to a fixed point.
+        propagate_indirect_testcase_traits(
+            &mut py_files,
+            &path_to_module,
+            &module_to_all_paths,
+            &config.project,
+        );
 
         // Parser provenance proves the binding spelling, not which import location
         // supplies it. A repository module can replace a trusted decorator library,
@@ -808,6 +843,8 @@ impl DependencyGraph {
         struct FixtureProvider {
             cf_path: String,
             params: Vec<String>,
+            markers: Vec<String>,
+            taint_reasons: Vec<String>,
             local_import_targets: Vec<String>,
         }
         // Index fixtures across all parsed Python files (not only `conftest.py`) so fixtures
@@ -821,6 +858,8 @@ impl DependencyGraph {
                     .push(FixtureProvider {
                         cf_path: path.clone(),
                         params: f.params.clone(),
+                        markers: f.markers.clone(),
+                        taint_reasons: f.taint_reasons.clone(),
                         local_import_targets: f.local_import_targets.clone(),
                     });
             }
@@ -862,7 +901,7 @@ impl DependencyGraph {
                     rel,
                     current_mod,
                     is_pkg_init,
-                    &module_to_path,
+                    &module_to_all_paths,
                     &py_files,
                 );
                 let edge_kind = if is_cf && !imp.is_local {
@@ -906,7 +945,7 @@ impl DependencyGraph {
                     rel,
                     current_mod,
                     is_pkg_init,
-                    &module_to_path,
+                    &module_to_all_paths,
                     &py_files,
                 ) {
                     type_checking_targets.insert(target);
@@ -915,7 +954,9 @@ impl DependencyGraph {
 
             // 5b. `pytest_plugins`
             for plugin_mod in &parsed.pytest_plugins {
-                if let Some(target) = resolve_dotted_module(plugin_mod, &module_to_path) {
+                for target in
+                    resolve_all_dotted_modules(plugin_mod, rel, &module_to_all_paths, &py_files)
+                {
                     add_edge(
                         &mut forward_deps,
                         rel,
@@ -943,10 +984,11 @@ impl DependencyGraph {
             //     never prefix-stripping unknown suffixes!
             //   - Explicit dynamic import / mock.patch / monkeypatch.setattr / import_string /
             //     from_object call sites support `:attr` colon syntax, relative `import_module`,
-            //     1-segment modules, and narrow `SymbolFilter::Named` when the symbol is known.
+            //     1-segment modules, sibling bare test helpers, and narrow `SymbolFilter::Named`
+            //     when the symbol is known.
             for sref in &parsed.string_module_refs {
-                if let Some((target, filter)) =
-                    resolve_bare_dotted_module_strict(sref, &module_to_path, &py_files)
+                for (target, filter) in
+                    resolve_bare_dotted_module_strict(sref, &module_to_all_paths, &py_files)
                 {
                     add_edge(
                         &mut forward_deps,
@@ -969,11 +1011,12 @@ impl DependencyGraph {
                 }
             }
             for (sref, caller_sym) in &parsed.explicit_module_refs {
-                if let Some((target, filter)) = resolve_explicit_module_ref(
+                for (target, filter) in resolve_explicit_module_ref(
                     sref,
+                    rel,
                     current_mod,
                     is_pkg_init,
-                    &module_to_path,
+                    &module_to_all_paths,
                     &py_files,
                 ) {
                     add_edge(
@@ -1001,31 +1044,35 @@ impl DependencyGraph {
             for raw_pkg in &parsed.pkgutil_package_refs {
                 let resolved_pkg = resolve_pkgutil_package_name(raw_pkg, parsed, &module_to_path);
                 if let Some(pkg_mod) = resolved_pkg {
-                    if let Some(pkg_path) = module_to_path.get(&pkg_mod) {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            pkg_path,
-                            EdgeKind::StringModuleRef,
-                            SymbolFilter::All,
-                            None,
-                        );
-                        let pkg_dir = parent_dir(pkg_path);
-                        if !pkg_dir.is_empty() && !is_broad_code_root(&pkg_dir) {
-                            dir_watchers.entry(pkg_dir).or_default().insert(rel.clone());
-                        }
-                    }
-                    let prefix = format!("{pkg_mod}.");
-                    for (m, p) in &module_to_path {
-                        if m.starts_with(&prefix) {
+                    if let Some(pkg_paths) = module_to_all_paths.get(&pkg_mod) {
+                        for pkg_path in pkg_paths {
                             add_edge(
                                 &mut forward_deps,
                                 rel,
-                                p,
+                                pkg_path,
                                 EdgeKind::StringModuleRef,
                                 SymbolFilter::All,
                                 None,
                             );
+                            let pkg_dir = parent_dir(pkg_path);
+                            if !pkg_dir.is_empty() && !is_broad_code_root(&pkg_dir) {
+                                dir_watchers.entry(pkg_dir).or_default().insert(rel.clone());
+                            }
+                        }
+                    }
+                    let prefix = format!("{pkg_mod}.");
+                    for (m, paths) in &module_to_all_paths {
+                        if m.starts_with(&prefix) {
+                            for p in paths {
+                                add_edge(
+                                    &mut forward_deps,
+                                    rel,
+                                    p,
+                                    EdgeKind::StringModuleRef,
+                                    SymbolFilter::All,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
@@ -1253,6 +1300,9 @@ impl DependencyGraph {
         let mut tests_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut test_safety = Vec::new();
         let mut django_db_test_files: BTreeSet<String> = BTreeSet::new();
+        let mut django_admin_test_files: BTreeSet<String> = BTreeSet::new();
+        let mut django_urls_test_files: BTreeSet<String> = BTreeSet::new();
+        let mut django_settings_test_files: BTreeSet<String> = BTreeSet::new();
         let mut models_hub_consumers: Vec<String> = Vec::new();
         let mut migrations_hub_consumers: Vec<String> = Vec::new();
         let mut backends_hub_consumers: Vec<String> = Vec::new();
@@ -1347,93 +1397,175 @@ impl DependencyGraph {
                     }
                 }
             }
-            // Seed active `autouse=True` fixtures from in-scope `conftest.py` / `pytest_plugins`
-            // providers so `autouse -> non-autouse` fixture chains propagate local imports soundly
-            // under `ConftestPolicy::SmartFixtureScoped`.
-            for cf_path in &in_scope_fixture_providers {
-                if let Some(cf_parsed) = py_files.get(cf_path) {
-                    for fx in &cf_parsed.fixtures {
-                        if !fx.autouse || fx.is_cache_reset_only {
-                            continue;
-                        }
-                        if fx.is_db_conditional && !file_uses_db {
-                            continue;
-                        }
-                        if seen_fixtures.insert(fx.name.clone()) {
-                            fixture_queue.push_back(fx.name.clone());
-                        }
+            if let Some(dyn_idx) = dynamic
+                && let Some(file_agg) = dyn_idx.by_test_file.get(rel)
+            {
+                if file_agg.markers.contains("django_db") {
+                    file_uses_db = true;
+                }
+                for fx in &file_agg.fixtures {
+                    if seen_fixtures.insert(fx.clone()) {
+                        fixture_queue.push_back(fx.clone());
                     }
                 }
             }
 
-            // Transitive fixture BFS: expand `test -> user_svc(db_conn) -> db_conn` across
-            // ancestor `conftest.py`s, `pytest_plugins` / re-exported fixture modules, and
-            // same-file fixtures, resolving relative, submodule, and sibling local imports cleanly.
-            while let Some(fx_name) = fixture_queue.pop_front() {
-                // Same-file fixture parameter chain
-                for local_fx in &parsed.fixtures {
-                    if local_fx.name == fx_name {
-                        for dep_param in &local_fx.params {
-                            if seen_fixtures.insert(dep_param.clone()) {
-                                fixture_queue.push_back(dep_param.clone());
+            // Fixed-point transitive fixture BFS alongside DB-conditional `autouse=True` seeding:
+            // discovering `db`/`transactional_db` (or `@pytest.mark.django_db` on a fixture)
+            // through an intermediate fixture (e.g. `test(sample_user) -> sample_user(db)`)
+            // updates `file_uses_db`, `file_uses_admin`, `file_uses_urls_templates`, and unlocks
+            // any `is_db_conditional` autouse fixtures in `in_scope_fixture_providers`.
+            loop {
+                for cf_path in &in_scope_fixture_providers {
+                    if let Some(cf_parsed) = py_files.get(cf_path) {
+                        for fx in &cf_parsed.fixtures {
+                            if !fx.autouse || fx.is_cache_reset_only {
+                                continue;
+                            }
+                            if fx.is_db_conditional && !file_uses_db {
+                                continue;
+                            }
+                            if seen_fixtures.insert(fx.name.clone()) {
+                                fixture_queue.push_back(fx.name.clone());
                             }
                         }
                     }
                 }
-                if let Some(providers) = fixture_providers.get(&fx_name) {
-                    for provider in providers {
-                        let cf_path = &provider.cf_path;
-                        let fx_params = &provider.params;
-                        let local_mods = &provider.local_import_targets;
-                        if !in_scope_fixture_providers.contains(cf_path) {
-                            continue;
-                        }
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            cf_path,
-                            EdgeKind::FixtureDep,
-                            SymbolFilter::All,
-                            None,
-                        );
-                        for dep_param in fx_params {
-                            if seen_fixtures.insert(dep_param.clone()) {
-                                fixture_queue.push_back(dep_param.clone());
+                for fx in &parsed.fixtures {
+                    if !fx.autouse || fx.is_cache_reset_only {
+                        continue;
+                    }
+                    if fx.is_db_conditional && !file_uses_db {
+                        continue;
+                    }
+                    if seen_fixtures.insert(fx.name.clone()) {
+                        fixture_queue.push_back(fx.name.clone());
+                    }
+                }
+
+                if fixture_queue.is_empty() {
+                    break;
+                }
+                let prev_uses_db = file_uses_db;
+
+                while let Some(fx_name) = fixture_queue.pop_front() {
+                    if DB_FIXTURES.contains(&fx_name.as_str()) {
+                        file_uses_db = true;
+                    }
+                    if matches!(fx_name.as_str(), "admin_client" | "admin_user") {
+                        file_uses_admin = true;
+                    }
+                    if matches!(
+                        fx_name.as_str(),
+                        "client" | "admin_client" | "rf" | "live_server"
+                    ) {
+                        file_uses_urls_templates = true;
+                    }
+
+                    // Same-file fixture parameter, marker, and local-import chain
+                    for local_fx in &parsed.fixtures {
+                        if local_fx.name == fx_name {
+                            if local_fx.markers.iter().any(|m| m == "django_db") {
+                                file_uses_db = true;
                             }
-                        }
-                        let cf_mod = path_to_module
-                            .get(cf_path)
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        for m in local_mods {
-                            if let Some(target) = resolve_fixture_local_target(
-                                m,
-                                cf_path,
-                                cf_mod,
-                                &module_to_path,
-                                &py_files,
-                            ) {
-                                add_edge(
-                                    &mut forward_deps,
+                            for dep_param in &local_fx.params {
+                                if seen_fixtures.insert(dep_param.clone()) {
+                                    fixture_queue.push_back(dep_param.clone());
+                                }
+                            }
+                            let local_mod =
+                                path_to_module.get(rel).map(String::as_str).unwrap_or("");
+                            for m in &local_fx.local_import_targets {
+                                for target in resolve_fixture_local_target(
+                                    m,
                                     rel,
-                                    &target,
-                                    EdgeKind::FixtureDep,
-                                    SymbolFilter::All,
-                                    None,
-                                );
-                                for init_path in package_init_ancestors(&target, &py_files) {
+                                    local_mod,
+                                    &module_to_all_paths,
+                                    &py_files,
+                                ) {
                                     add_edge(
                                         &mut forward_deps,
                                         rel,
-                                        &init_path,
-                                        EdgeKind::PackageInit,
-                                        SymbolFilter::PreambleOnly,
+                                        &target,
+                                        EdgeKind::FixtureDep,
+                                        SymbolFilter::All,
                                         None,
                                     );
+                                    for init_path in package_init_ancestors(&target, &py_files) {
+                                        add_edge(
+                                            &mut forward_deps,
+                                            rel,
+                                            &init_path,
+                                            EdgeKind::PackageInit,
+                                            SymbolFilter::PreambleOnly,
+                                            None,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
+
+                    if let Some(providers) = fixture_providers.get(&fx_name) {
+                        for provider in providers {
+                            let cf_path = &provider.cf_path;
+                            if !in_scope_fixture_providers.contains(cf_path) {
+                                continue;
+                            }
+                            add_edge(
+                                &mut forward_deps,
+                                rel,
+                                cf_path,
+                                EdgeKind::FixtureDep,
+                                SymbolFilter::All,
+                                None,
+                            );
+                            if provider.markers.iter().any(|m| m == "django_db") {
+                                file_uses_db = true;
+                            }
+                            for dep_param in &provider.params {
+                                if seen_fixtures.insert(dep_param.clone()) {
+                                    fixture_queue.push_back(dep_param.clone());
+                                }
+                            }
+                            let cf_mod = path_to_module
+                                .get(cf_path)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            for m in &provider.local_import_targets {
+                                for target in resolve_fixture_local_target(
+                                    m,
+                                    cf_path,
+                                    cf_mod,
+                                    &module_to_all_paths,
+                                    &py_files,
+                                ) {
+                                    add_edge(
+                                        &mut forward_deps,
+                                        rel,
+                                        &target,
+                                        EdgeKind::FixtureDep,
+                                        SymbolFilter::All,
+                                        None,
+                                    );
+                                    for init_path in package_init_ancestors(&target, &py_files) {
+                                        add_edge(
+                                            &mut forward_deps,
+                                            rel,
+                                            &init_path,
+                                            EdgeKind::PackageInit,
+                                            SymbolFilter::PreambleOnly,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if file_uses_db == prev_uses_db && fixture_queue.is_empty() {
+                    break;
                 }
             }
 
@@ -1455,12 +1587,17 @@ impl DependencyGraph {
                     backends_hub_consumers.push(rel.clone());
                 }
 
+                if file_uses_settings {
+                    django_settings_test_files.insert(rel.clone());
+                }
                 if file_uses_admin {
+                    django_admin_test_files.insert(rel.clone());
                     admin_hub_consumers.push(rel.clone());
                     admin_tpl_hub_consumers.push(rel.clone());
                 }
 
                 if file_uses_urls_templates {
+                    django_urls_test_files.insert(rel.clone());
                     urls_tpl_hub_consumers.push(rel.clone());
                     needs_settings_hub = true;
                 }
@@ -1470,9 +1607,171 @@ impl DependencyGraph {
                 }
             }
 
+            // Expand per-test transitive fixtures so `tainted_fixtures`, `tainted_markers`,
+            // fixture-body taints, and Django trait flags on `TestNode` reflect transitive
+            // fixture chains without cross-tainting unrelated pure tests in the same file.
             for t in &parsed.tests {
+                let mut t_node = t.clone();
+                let mut t_seen_fx: BTreeSet<String> = BTreeSet::new();
+                let mut t_fx_queue: VecDeque<String> = VecDeque::new();
+                let mut t_uses_db = t_node.uses_django_db;
+
+                for fx in &t_node.fixture_params {
+                    if t_seen_fx.insert(fx.clone()) {
+                        t_fx_queue.push_back(fx.clone());
+                    }
+                }
+                if let Some(dyn_idx) = dynamic {
+                    let base = base_nodeid(&t_node.nodeid);
+                    if let Some(d) = dyn_idx
+                        .by_base_nodeid
+                        .get(&base)
+                        .or_else(|| dyn_idx.by_test_file.get(rel))
+                    {
+                        for fx in &d.fixtures {
+                            if t_seen_fx.insert(fx.clone()) {
+                                t_fx_queue.push_back(fx.clone());
+                            }
+                        }
+                        for mk in &d.markers {
+                            if !t_node.markers.contains(mk) {
+                                t_node.markers.push(mk.clone());
+                            }
+                            if mk == "django_db" {
+                                t_uses_db = true;
+                            }
+                            if config.project.tainted_markers.iter().any(|tm| tm == mk) {
+                                let tag = format!("marker:{mk}");
+                                if !t_node.taint_reasons.contains(&tag) {
+                                    t_node.taint_reasons.push(tag);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                loop {
+                    for cf_path in &in_scope_fixture_providers {
+                        if let Some(cf_parsed) = py_files.get(cf_path) {
+                            for fx in &cf_parsed.fixtures {
+                                if !fx.autouse || fx.is_cache_reset_only {
+                                    continue;
+                                }
+                                if fx.is_db_conditional && !t_uses_db {
+                                    continue;
+                                }
+                                if t_seen_fx.insert(fx.name.clone()) {
+                                    t_fx_queue.push_back(fx.name.clone());
+                                }
+                            }
+                        }
+                    }
+                    for fx in &parsed.fixtures {
+                        if !fx.autouse || fx.is_cache_reset_only {
+                            continue;
+                        }
+                        if fx.is_db_conditional && !t_uses_db {
+                            continue;
+                        }
+                        if t_seen_fx.insert(fx.name.clone()) {
+                            t_fx_queue.push_back(fx.name.clone());
+                        }
+                    }
+
+                    if t_fx_queue.is_empty() {
+                        break;
+                    }
+                    let prev_db = t_uses_db;
+
+                    while let Some(fx_n) = t_fx_queue.pop_front() {
+                        if DB_FIXTURES.contains(&fx_n.as_str()) {
+                            t_uses_db = true;
+                        }
+                        if matches!(fx_n.as_str(), "admin_client" | "admin_user") {
+                            t_node.uses_django_admin = true;
+                        }
+                        if matches!(
+                            fx_n.as_str(),
+                            "client" | "admin_client" | "rf" | "live_server"
+                        ) {
+                            t_node.uses_django_client_or_url = true;
+                        }
+                        if config.project.tainted_fixtures.iter().any(|tf| tf == &fx_n) {
+                            let tag = format!("fixture:{fx_n}");
+                            if !t_node.taint_reasons.contains(&tag) {
+                                t_node.taint_reasons.push(tag);
+                            }
+                        }
+
+                        for local_fx in &parsed.fixtures {
+                            if local_fx.name == fx_n {
+                                if local_fx.markers.iter().any(|m| m == "django_db") {
+                                    t_uses_db = true;
+                                }
+                                for m in &local_fx.markers {
+                                    if config.project.tainted_markers.iter().any(|tm| tm == m) {
+                                        let tag = format!("marker:{m}");
+                                        if !t_node.taint_reasons.contains(&tag) {
+                                            t_node.taint_reasons.push(tag);
+                                        }
+                                    }
+                                }
+                                for r in &local_fx.taint_reasons {
+                                    if !t_node.taint_reasons.contains(r) {
+                                        t_node.taint_reasons.push(r.clone());
+                                    }
+                                }
+                                for dep_p in &local_fx.params {
+                                    if t_seen_fx.insert(dep_p.clone()) {
+                                        t_fx_queue.push_back(dep_p.clone());
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(providers) = fixture_providers.get(&fx_n) {
+                            for provider in providers {
+                                if !in_scope_fixture_providers.contains(&provider.cf_path) {
+                                    continue;
+                                }
+                                if provider.markers.iter().any(|m| m == "django_db") {
+                                    t_uses_db = true;
+                                }
+                                for m in &provider.markers {
+                                    if config.project.tainted_markers.iter().any(|tm| tm == m) {
+                                        let tag = format!("marker:{m}");
+                                        if !t_node.taint_reasons.contains(&tag) {
+                                            t_node.taint_reasons.push(tag);
+                                        }
+                                    }
+                                }
+                                for r in &provider.taint_reasons {
+                                    if !t_node.taint_reasons.contains(r) {
+                                        t_node.taint_reasons.push(r.clone());
+                                    }
+                                }
+                                for dep_p in &provider.params {
+                                    if t_seen_fx.insert(dep_p.clone()) {
+                                        t_fx_queue.push_back(dep_p.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if t_uses_db == prev_db && t_fx_queue.is_empty() {
+                        break;
+                    }
+                }
+
+                t_node.uses_django_db = t_uses_db;
+                t_node.markers.sort();
+                t_node.markers.dedup();
+                t_node.taint_reasons.sort();
+                t_node.taint_reasons.dedup();
+
                 let idx = tests.len();
-                tests.push(t.clone());
+                tests.push(t_node);
                 tests_by_file.entry(rel.clone()).or_default().push(idx);
             }
         }
@@ -1950,6 +2249,20 @@ impl DependencyGraph {
                         }
                     }
                 } else if let Some(file_d) = dyn_idx.by_test_file.get(&t.file_path) {
+                    for r in &file_d.taint_reasons {
+                        taint_reasons.insert(r.clone());
+                    }
+                    for k in &file_d.env_vars_read {
+                        if is_sandbox_managed_env_key_for_platform(k, is_windows_env) {
+                            continue;
+                        }
+                        let norm_k = if is_windows_env {
+                            k.to_ascii_uppercase()
+                        } else {
+                            k.clone()
+                        };
+                        env_keys.insert(norm_k);
+                    }
                     for py_dep in &file_d.executed_py_files {
                         let norm_py = normalize_rel_path(py_dep);
                         if !norm_py.is_empty()
@@ -2031,14 +2344,23 @@ impl DependencyGraph {
             total_ms,
         };
 
-        // Narrow candidate test files for `unresolved_namespace` / `parse_fallback` closure proofs
-        // via a fast multi-source reverse BFS before constructing `graph`.
+        // Narrow candidate test files for `unresolved_namespace` / `parse_fallback` / transitive
+        // `module_taint_reasons` & `SymbolDef.taint_reasons` closure proofs via multi-source reverse BFS.
         let mut candidate_taint_test_files: Vec<String> = Vec::new();
         {
             let mut seen_taint = vec![false; num_nodes];
             let mut q_taint: VecDeque<u32> = VecDeque::new();
             for (idx, meta) in node_meta.iter().enumerate() {
-                if meta.uses_unresolved_namespace || meta.parse_fallback {
+                let has_static_mod_or_sym_taint = !meta.is_hub
+                    && meta.is_py
+                    && py_files.get(&node_names[idx]).is_some_and(|p| {
+                        !p.module_taint_reasons.is_empty()
+                            || p.symbols.values().any(|s| !s.taint_reasons.is_empty())
+                    });
+                if meta.uses_unresolved_namespace
+                    || meta.parse_fallback
+                    || has_static_mod_or_sym_taint
+                {
                     seen_taint[idx] = true;
                     q_taint.push_back(idx as u32);
                 }
@@ -2064,6 +2386,7 @@ impl DependencyGraph {
             raw_hashes,
             py_files,
             module_to_path,
+            module_to_all_paths,
             path_to_module,
             forward_deps,
             reverse_deps,
@@ -2083,6 +2406,9 @@ impl DependencyGraph {
             helm_chart_roots,
             unresolved_namespace_test_files: BTreeMap::new(),
             django_db_test_files,
+            django_admin_test_files,
+            django_urls_test_files,
+            django_settings_test_files,
             has_asset_incoming,
             potential_source_introspection_test_files,
             dynamic_importer_analysis: DynamicImporterAnalysis::default(),
@@ -2098,29 +2424,88 @@ impl DependencyGraph {
             graph.compute_unresolved_dynamic_importer_analysis(false);
 
         if !candidate_taint_test_files.is_empty() {
-            let closure_taints: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
-                candidate_taint_test_files
-                    .par_iter()
-                    .filter_map(|tf| {
-                        let indexed =
-                            graph.dependency_closure_indexed(tf, graph.config.symbol_level_tia)?;
-                        let mut ns_files = BTreeSet::new();
-                        let mut fb_files = BTreeSet::new();
-                        for (i, &flag) in indexed.unresolved_ns_flags.iter().enumerate() {
-                            if flag && !graph.node_meta[i].is_hub {
-                                ns_files.insert(graph.node_names[i].clone());
+            type ClosureTaintTuple = (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>);
+            let closure_taints: BTreeMap<String, ClosureTaintTuple> = candidate_taint_test_files
+                .par_iter()
+                .filter_map(|tf| {
+                    let indexed =
+                        graph.dependency_closure_indexed(tf, graph.config.symbol_level_tia)?;
+                    let mut ns_files = BTreeSet::new();
+                    let mut fb_files = BTreeSet::new();
+                    let mut dep_taints = BTreeSet::new();
+                    for (i, &flag) in indexed.unresolved_ns_flags.iter().enumerate() {
+                        if flag && !graph.node_meta[i].is_hub {
+                            ns_files.insert(graph.node_names[i].clone());
+                        }
+                    }
+                    for (i, &flag) in indexed.parse_fallback_flags.iter().enumerate() {
+                        if flag && !graph.node_meta[i].is_hub {
+                            fb_files.insert(graph.node_names[i].clone());
+                        }
+                    }
+                    for (i, slot) in indexed.visited.iter().enumerate() {
+                        let Some((_r, expanded, ref sym_filter)) = *slot else {
+                            continue;
+                        };
+                        if !expanded || graph.node_meta[i].is_hub || !graph.node_meta[i].is_py {
+                            continue;
+                        }
+                        let dep_name = &graph.node_names[i];
+                        if dep_name == tf {
+                            // Same-file module & per-test intra-file symbol taints were already
+                            // resolved per `TestNode` in `parse_python_file`.
+                            continue;
+                        }
+                        if let Some(p) = graph.py_files.get(dep_name) {
+                            for r in &p.module_taint_reasons {
+                                dep_taints.insert(r.clone());
+                            }
+                            match sym_filter {
+                                SymbolFilter::All => {
+                                    for s in p.symbols.values() {
+                                        for r in &s.taint_reasons {
+                                            dep_taints.insert(r.clone());
+                                        }
+                                    }
+                                }
+                                SymbolFilter::Named(names) => {
+                                    let mut seeds = names.clone();
+                                    for pref in &p.preamble_referenced_names {
+                                        if p.symbols.contains_key(pref) {
+                                            seeds.insert(pref.clone());
+                                        }
+                                    }
+                                    for sym in p.intra_symbol_deps(&seeds) {
+                                        if let Some(s) = p.symbols.get(&sym) {
+                                            for r in &s.taint_reasons {
+                                                dep_taints.insert(r.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                SymbolFilter::PreambleOnly => {
+                                    let seeds: BTreeSet<String> = p
+                                        .preamble_referenced_names
+                                        .iter()
+                                        .filter(|pref| p.symbols.contains_key(*pref))
+                                        .cloned()
+                                        .collect();
+                                    for sym in p.intra_symbol_deps(&seeds) {
+                                        if let Some(s) = p.symbols.get(&sym) {
+                                            for r in &s.taint_reasons {
+                                                dep_taints.insert(r.clone());
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                        for (i, &flag) in indexed.parse_fallback_flags.iter().enumerate() {
-                            if flag && !graph.node_meta[i].is_hub {
-                                fb_files.insert(graph.node_names[i].clone());
-                            }
-                        }
-                        (!ns_files.is_empty() || !fb_files.is_empty())
-                            .then(|| (tf.clone(), (ns_files, fb_files)))
-                    })
-                    .collect();
-            for (tf, (ns_files, _)) in &closure_taints {
+                    }
+                    (!ns_files.is_empty() || !fb_files.is_empty() || !dep_taints.is_empty())
+                        .then(|| (tf.clone(), (ns_files, fb_files, dep_taints)))
+                })
+                .collect();
+            for (tf, (ns_files, _, _)) in &closure_taints {
                 if !ns_files.is_empty() {
                     graph
                         .unresolved_namespace_test_files
@@ -2128,7 +2513,8 @@ impl DependencyGraph {
                 }
             }
             for (idx, test) in graph.tests.iter().enumerate() {
-                if let Some((ns_files, fb_files)) = closure_taints.get(&test.file_path) {
+                if let Some((ns_files, fb_files, dep_taints)) = closure_taints.get(&test.file_path)
+                {
                     let mut reasons: BTreeSet<String> = ns_files
                         .iter()
                         .map(|file| format!("unresolved_namespace:{file}"))
@@ -2140,6 +2526,7 @@ impl DependencyGraph {
                             reasons.insert(format!("parse_fallback:{file}"));
                         }
                     }
+                    reasons.extend(dep_taints.iter().cloned());
                     if let CacheSafety::TaintedAlwaysRun { reasons: previous } =
                         &graph.test_safety[idx]
                     {
@@ -2488,10 +2875,27 @@ impl DependencyGraph {
             }
         }
 
-        // An escaped/computed namespace can dispatch outside the modeled import set.
-        // Historical traces cannot prove future dispatch, so retain these consumers for
-        // any non-excluded repository change and never reuse or seed passing results for them.
-        if !semantic_specs.is_empty() || !comment_or_format_only.is_empty() {
+        // An escaped/computed namespace can dispatch outside the modeled import set (including
+        // reflected `inspect.getsource` or `.__doc__` on Python modules, so `.py` `ChangedSymbols::None`
+        // stays conservative). Suppress `unresolved_namespace_test_files` strictly when every
+        // non-excluded change is an unreferenced non-Python safe-doc / ignored /
+        // `ChangedSymbols::NonGlobalAssetOnly` edit!
+        let has_namespace_relevant_change =
+            comment_or_format_only.iter().any(|p| {
+                self.py_files.contains_key(p)
+                    || p.ends_with(".py")
+                    || p.ends_with(".pyi")
+                    || self.has_asset_incoming.contains(p)
+                    || self.dynamic_file_refs.contains_key(p)
+                    || self.has_dir_watcher_for_path(p)
+            }) || semantic_specs.iter().any(|(changed, changed_syms)| {
+                !self.is_pure_non_python_safe_or_linter_change(
+                    changed,
+                    changed_syms,
+                    &effective_helm_roots,
+                )
+            });
+        if has_namespace_relevant_change {
             for (tf, files) in &self.unresolved_namespace_test_files {
                 impacted_map.entry(tf.clone()).or_default().extend(
                     files
@@ -3376,6 +3780,13 @@ impl DependencyGraph {
                 }
                 if imp.is_whole_module {
                     for name in &imp.names {
+                        if self
+                            .module_to_all_paths
+                            .get(name)
+                            .is_some_and(|v| v.len() > 1)
+                        {
+                            pure = false;
+                        }
                         if let Some(target_path) = self.module_to_path.get(name) {
                             enqueue_collection_dep(
                                 target_path,
@@ -3414,6 +3825,13 @@ impl DependencyGraph {
                     continue;
                 };
 
+                if self
+                    .module_to_all_paths
+                    .get(&base_mod)
+                    .is_some_and(|v| v.len() > 1)
+                {
+                    pure = false;
+                }
                 let base_target = self.module_to_path.get(&base_mod).cloned();
                 if let Some(ref base_path) = base_target {
                     enqueue_collection_dep(base_path, &mut closure, &mut queue, &self.py_files);
@@ -3435,6 +3853,13 @@ impl DependencyGraph {
 
                 for name in &imp.names {
                     let sub_mod = format!("{base_mod}.{name}");
+                    if self
+                        .module_to_all_paths
+                        .get(&sub_mod)
+                        .is_some_and(|v| v.len() > 1)
+                    {
+                        pure = false;
+                    }
                     if let Some(sub_path) = self.module_to_path.get(&sub_mod) {
                         // `from pkg import submod` calls `hasattr(pkg, submod)` before loading
                         // the submodule, which invokes `pkg.__getattr__(submod)` when `__getattr__`
@@ -3480,6 +3905,69 @@ impl DependencyGraph {
     #[must_use]
     pub fn has_pure_static_import_closure(&self, file_path: &str) -> bool {
         self.collection_import_closure(file_path).0
+    }
+
+    fn has_dir_watcher_for_path(&self, path: &str) -> bool {
+        if !path.contains('/') && self.dir_watchers.contains_key(".") {
+            return true;
+        }
+        ancestor_dirs(path)
+            .into_iter()
+            .any(|dir| self.dir_watchers.contains_key(&dir))
+    }
+
+    fn has_static_asset_ref_for_missing_path(&self, path: &str) -> bool {
+        if self.raw_hashes.contains_key(path) {
+            return false;
+        }
+        for (importer, parsed) in &self.py_files {
+            for asset in &parsed.asset_path_refs {
+                let norm = normalize_rel_path(asset).trim_matches('/').to_string();
+                if !norm.is_empty() && asset_literal_matches_path(importer, &norm, path) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True ONLY when `changed` is a non-Python unreferenced safe documentation/metadata/Helm file,
+    /// an unreferenced ignored file, or an unreferenced `ChangedSymbols::NonGlobalAssetOnly`
+    /// linter-only config edit that cannot alter any Python module namespace at runtime.
+    fn is_pure_non_python_safe_or_linter_change(
+        &self,
+        changed: &str,
+        changed_syms: &ChangedSymbols,
+        effective_helm_roots: &BTreeSet<String>,
+    ) -> bool {
+        if self.py_files.contains_key(changed)
+            || changed.ends_with(".py")
+            || changed.ends_with(".pyi")
+            || is_conftest_path(changed)
+        {
+            return false;
+        }
+        if self.has_asset_incoming.contains(changed)
+            || self.dynamic_file_refs.contains_key(changed)
+            || self.has_dir_watcher_for_path(changed)
+            || self.has_static_asset_ref_for_missing_path(changed)
+        {
+            return false;
+        }
+        if matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly) {
+            return true;
+        }
+        if self.global_trigger_files.contains(changed) {
+            return false;
+        }
+        if self.is_django_project
+            && is_helm_chart_marker_path(changed)
+            && self.config.trusted_helm_chart_roots.is_none()
+        {
+            return false;
+        }
+        self.config.project.is_ignored(changed)
+            || is_known_unreferenced_safe_file(changed, effective_helm_roots)
     }
 
     /// Return `true` iff `dep -> target` is strictly a non-executing repo-asset edge to a Python
@@ -3642,14 +4130,18 @@ impl DependencyGraph {
             let Some(parsed) = self.py_files.get(tf) else {
                 continue;
             };
-            let uses_db = parsed.uses_migration_executor
+            let uses_db = self.django_db_test_files.contains(tf)
+                || parsed.uses_migration_executor
                 || parsed.uses_django_db_module
                 || parsed.tests.iter().any(|t| t.uses_django_db);
-            let uses_admin =
-                parsed.uses_django_admin || parsed.tests.iter().any(|t| t.uses_django_admin);
-            let uses_urls = parsed.uses_django_client_or_url
+            let uses_admin = self.django_admin_test_files.contains(tf)
+                || parsed.uses_django_admin
+                || parsed.tests.iter().any(|t| t.uses_django_admin);
+            let uses_urls = self.django_urls_test_files.contains(tf)
+                || parsed.uses_django_client_or_url
                 || parsed.tests.iter().any(|t| t.uses_django_client_or_url);
-            let uses_settings = parsed.uses_django_settings
+            let uses_settings = self.django_settings_test_files.contains(tf)
+                || parsed.uses_django_settings
                 || parsed
                     .tests
                     .iter()
@@ -4204,42 +4696,46 @@ fn stripped_path_to_module(stripped: &str) -> Option<String> {
     Some(mod_path.replace('/', "."))
 }
 
-/// Return all candidate dotted Python module names for `rel` across `package_dir_aliases`,
-/// `source_roots`, and repo root (primary module name first for relative-import resolution,
-/// followed by aliases).
-fn rel_path_to_module_candidates(
+/// Return ranked `(priority_tier, dotted_module)` candidates for `rel` across
+/// `package_dir_aliases`, `source_roots` (in configured precedence order), and repo root.
+/// Lower `priority_tier` wins in `module_to_path` across the entire repository regardless of
+/// alphabetical file path order.
+fn rel_path_to_ranked_module_candidates(
     rel: &str,
     source_roots: &[String],
     package_dir_aliases: &BTreeMap<String, String>,
     py_files: &BTreeMap<String, ParsedPyFile>,
-) -> Vec<String> {
+) -> Vec<(usize, String)> {
     if !rel.ends_with(".py") {
         return Vec::new();
     }
     let mut pkg_dir_mods = Vec::new();
     for (pkg_alias, dir_prefix) in package_dir_aliases {
         if rel == format!("{dir_prefix}/__init__.py") {
-            if !pkg_dir_mods.contains(pkg_alias) {
-                pkg_dir_mods.push(pkg_alias.clone());
+            if !pkg_dir_mods.iter().any(|(_, m)| m == pkg_alias) {
+                pkg_dir_mods.push((0usize, pkg_alias.clone()));
             }
         } else if let Some(rest) = rel.strip_prefix(&format!("{dir_prefix}/"))
             && let Some(sub_mod) = stripped_path_to_module(rest)
         {
             let full = format!("{pkg_alias}.{sub_mod}");
-            if !pkg_dir_mods.contains(&full) {
-                pkg_dir_mods.push(full);
+            if !pkg_dir_mods.iter().any(|(_, m)| m == &full) {
+                pkg_dir_mods.push((0usize, full));
             }
         }
     }
 
     let mut container_mods = Vec::new();
     let mut package_root_stripped = Vec::new();
-    let mut repo_root_mod = None;
+    let mut repo_root_mod: Option<(usize, String)> = None;
 
-    for root in source_roots {
+    for (root_idx, root) in source_roots.iter().enumerate() {
+        let tier = 1 + root_idx;
         if root.is_empty() {
-            if repo_root_mod.is_none() {
-                repo_root_mod = stripped_path_to_module(rel);
+            if repo_root_mod.is_none()
+                && let Some(m) = stripped_path_to_module(rel)
+            {
+                repo_root_mod = Some((tier, m));
             }
             continue;
         }
@@ -4251,11 +4747,12 @@ fn rel_path_to_module_candidates(
         };
         let root_is_package = py_files.contains_key(&format!("{root}/__init__.py"));
         if root_is_package {
-            if !package_root_stripped.contains(&mod_name) {
-                package_root_stripped.push(mod_name);
+            let pkg_tier = 2 + source_roots.len() + root_idx;
+            if !package_root_stripped.iter().any(|(_, m)| m == &mod_name) {
+                package_root_stripped.push((pkg_tier, mod_name));
             }
-        } else if !container_mods.contains(&mod_name) {
-            container_mods.push(mod_name);
+        } else if !container_mods.iter().any(|(_, m)| m == &mod_name) {
+            container_mods.push((tier, mod_name));
         }
     }
 
@@ -4263,18 +4760,352 @@ fn rel_path_to_module_candidates(
     // names (e.g. `src/pkg/mod.py` -> `pkg.mod`) as primary, then repo-root names (preserving
     // relative imports when a configured source root itself has `__init__.py`), then stripped
     // aliases under package source roots.
-    let mut out = Vec::new();
-    for m in pkg_dir_mods
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (tier, m) in pkg_dir_mods
         .into_iter()
         .chain(container_mods)
         .chain(repo_root_mod)
         .chain(package_root_stripped)
     {
-        if !out.contains(&m) {
-            out.push(m);
+        if let Some(existing) = out.iter_mut().find(|(_, em)| em == &m) {
+            existing.0 = existing.0.min(tier);
+        } else {
+            out.push((tier, m));
         }
     }
     out
+}
+
+/// Return all candidate dotted Python module names for `rel` across `package_dir_aliases`,
+/// `source_roots`, and repo root (primary module name first for relative-import resolution,
+/// followed by aliases).
+fn rel_path_to_module_candidates(
+    rel: &str,
+    source_roots: &[String],
+    package_dir_aliases: &BTreeMap<String, String>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> Vec<String> {
+    rel_path_to_ranked_module_candidates(rel, source_roots, package_dir_aliases, py_files)
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect()
+}
+
+/// Propagate `unittest.TestCase`, Django `TestCase`, class `markers`, and class `usefixtures`
+/// across repository base-class chains (`from tests.base import ApiSuiteBase`, qualified `base.Cls`,
+/// relative imports, and multi-hop inheritance), promoting candidate `test_*` methods on classes
+/// whose names do not match `Test*` iff transitive inheritance proves `is_unittest_subclass`.
+fn propagate_indirect_testcase_traits(
+    py_files: &mut BTreeMap<String, ParsedPyFile>,
+    path_to_module: &BTreeMap<String, String>,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
+    project: &PyrnConfig,
+) {
+    #[derive(Clone, PartialEq, Eq)]
+    struct ResolvedClassTraits {
+        is_unittest: bool,
+        is_django_testcase: bool,
+        enables_django_databases: bool,
+        is_bare_simple_testcase: bool,
+        markers: BTreeSet<String>,
+        usefixtures: BTreeSet<String>,
+    }
+
+    let mut state: BTreeMap<(String, String), ResolvedClassTraits> = BTreeMap::new();
+    for (rel, parsed) in py_files.iter() {
+        for cls in &parsed.classes {
+            state.insert(
+                (rel.clone(), cls.name.clone()),
+                ResolvedClassTraits {
+                    is_unittest: cls.direct_is_unittest,
+                    is_django_testcase: cls.direct_is_django_testcase,
+                    enables_django_databases: cls.enables_django_databases,
+                    is_bare_simple_testcase: cls.is_bare_simple_testcase,
+                    markers: cls.markers.iter().cloned().collect(),
+                    usefixtures: cls.usefixtures.iter().cloned().collect(),
+                },
+            );
+        }
+    }
+    if state.is_empty() {
+        return;
+    }
+
+    // Precompute resolved base `(target_file, target_class_name)` edges for every class with bases.
+    let mut base_edges: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    for (rel, parsed) in py_files.iter() {
+        let current_mod = path_to_module.get(rel).map(String::as_str).unwrap_or("");
+        let is_pkg_init = rel == "__init__.py" || rel.ends_with("/__init__.py");
+        for cls in &parsed.classes {
+            if cls.bases.is_empty() {
+                continue;
+            }
+            let mut resolved_bases = Vec::new();
+            for base_expr in &cls.bases {
+                // 1. Same-file class
+                if state.contains_key(&(rel.clone(), base_expr.clone())) {
+                    resolved_bases.push((rel.clone(), base_expr.clone()));
+                }
+                // 2. Top-level imports (`from mod import Base [as Alias]`, `from pkg import sub`,
+                //    `import pkg.mod [as m]`)
+                for imp in &parsed.imports {
+                    if imp.is_local {
+                        continue;
+                    }
+                    if imp.is_whole_module {
+                        // `import pkg.base` -> `pkg.base.Cls` or `import pkg.base as b` -> `b.Cls`
+                        for mod_name in &imp.names {
+                            let head = mod_name.split('.').next().unwrap_or(mod_name);
+                            if let Some(cls_tail) = base_expr.strip_prefix(&format!("{mod_name}."))
+                                && !cls_tail.contains('.')
+                            {
+                                if let Some(paths) = module_to_all_paths.get(mod_name) {
+                                    for p in paths {
+                                        if state.contains_key(&(p.clone(), cls_tail.to_owned())) {
+                                            resolved_bases.push((p.clone(), cls_tail.to_owned()));
+                                        }
+                                    }
+                                }
+                                if let Some(sib) =
+                                    resolve_sibling_bare_module(rel, mod_name, py_files)
+                                    && state.contains_key(&(sib.clone(), cls_tail.to_owned()))
+                                {
+                                    resolved_bases.push((sib, cls_tail.to_owned()));
+                                }
+                            } else if let Some(rest) = base_expr.strip_prefix(&format!("{head}."))
+                                && let Some((sub_part, cls_tail)) = rest.rsplit_once('.')
+                            {
+                                let full_mod = format!("{head}.{sub_part}");
+                                if let Some(paths) = module_to_all_paths.get(&full_mod) {
+                                    for p in paths {
+                                        if state.contains_key(&(p.clone(), cls_tail.to_owned())) {
+                                            resolved_bases.push((p.clone(), cls_tail.to_owned()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    let base_mod = if imp.level > 0 {
+                        resolve_relative_module(
+                            current_mod,
+                            is_pkg_init,
+                            imp.level,
+                            imp.module.as_deref(),
+                        )
+                    } else {
+                        imp.module.clone()
+                    };
+                    let Some(base_mod) = base_mod else {
+                        continue;
+                    };
+
+                    if imp.is_wildcard {
+                        if !base_expr.contains('.') {
+                            if let Some(paths) = module_to_all_paths.get(&base_mod) {
+                                for p in paths {
+                                    if state.contains_key(&(p.clone(), base_expr.clone())) {
+                                        resolved_bases.push((p.clone(), base_expr.clone()));
+                                    }
+                                }
+                            }
+                            if imp.level == 0
+                                && let Some(sib) =
+                                    resolve_sibling_bare_module(rel, &base_mod, py_files)
+                                && state.contains_key(&(sib.clone(), base_expr.clone()))
+                            {
+                                resolved_bases.push((sib, base_expr.clone()));
+                            }
+                        }
+                        continue;
+                    }
+
+                    for orig_name in &imp.names {
+                        let local_bounds: Vec<&str> = match imp.aliases.get(orig_name) {
+                            Some(bounds) => bounds.iter().map(String::as_str).collect(),
+                            None => vec![orig_name.as_str()],
+                        };
+                        for local_bound in local_bounds {
+                            if base_expr == local_bound {
+                                if let Some(paths) = module_to_all_paths.get(&base_mod) {
+                                    for p in paths {
+                                        if state.contains_key(&(p.clone(), orig_name.clone())) {
+                                            resolved_bases.push((p.clone(), orig_name.clone()));
+                                        }
+                                    }
+                                }
+                                if imp.level == 0
+                                    && let Some(sib) =
+                                        resolve_sibling_bare_module(rel, &base_mod, py_files)
+                                    && state.contains_key(&(sib.clone(), orig_name.clone()))
+                                {
+                                    resolved_bases.push((sib, orig_name.clone()));
+                                }
+                            } else if let Some(cls_tail) =
+                                base_expr.strip_prefix(&format!("{local_bound}."))
+                                && !cls_tail.contains('.')
+                            {
+                                let sub_mod = format!("{base_mod}.{orig_name}");
+                                if let Some(paths) = module_to_all_paths.get(&sub_mod) {
+                                    for p in paths {
+                                        if state.contains_key(&(p.clone(), cls_tail.to_owned())) {
+                                            resolved_bases.push((p.clone(), cls_tail.to_owned()));
+                                        }
+                                    }
+                                }
+                                if imp.level == 0
+                                    && let Some(sib) =
+                                        resolve_sibling_bare_module(rel, &sub_mod, py_files)
+                                    && state.contains_key(&(sib.clone(), cls_tail.to_owned()))
+                                {
+                                    resolved_bases.push((sib, cls_tail.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                }
+                // Also support TopLevelProvenance-recorded module aliases (`import tests.base as tb`)
+                // when `base_expr` is `<alias>.<ClassName>`: check `parsed.top_level_runtime_imports`
+                // and `module_to_all_paths` directly when `base_expr` matches `<mod>.<ClassName>`.
+                if let Some((mod_prefix, cls_tail)) = base_expr.rsplit_once('.')
+                    && let Some(paths) = module_to_all_paths.get(mod_prefix)
+                {
+                    for p in paths {
+                        if state.contains_key(&(p.clone(), cls_tail.to_owned())) {
+                            resolved_bases.push((p.clone(), cls_tail.to_owned()));
+                        }
+                    }
+                }
+            }
+            resolved_bases.sort();
+            resolved_bases.dedup();
+            if !resolved_bases.is_empty() {
+                base_edges.insert((rel.clone(), cls.name.clone()), resolved_bases);
+            }
+        }
+    }
+
+    if base_edges.is_empty() {
+        return;
+    }
+
+    loop {
+        let mut changed_any = false;
+        let keys: Vec<(String, String)> = base_edges.keys().cloned().collect();
+        for key in keys {
+            let Some(parents) = base_edges.get(&key) else {
+                continue;
+            };
+            let mut updated = state[&key].clone();
+            for parent_key in parents {
+                let Some(parent_traits) = state.get(parent_key) else {
+                    continue;
+                };
+                updated.is_unittest |= parent_traits.is_unittest;
+                updated.is_bare_simple_testcase |= parent_traits.is_bare_simple_testcase;
+                updated.is_django_testcase |= parent_traits.is_django_testcase
+                    || (parent_traits.is_bare_simple_testcase && updated.enables_django_databases);
+                updated
+                    .markers
+                    .extend(parent_traits.markers.iter().cloned());
+                updated
+                    .usefixtures
+                    .extend(parent_traits.usefixtures.iter().cloned());
+            }
+            if updated != state[&key] {
+                state.insert(key, updated);
+                changed_any = true;
+            }
+        }
+        if !changed_any {
+            break;
+        }
+    }
+
+    for (rel, parsed) in py_files.iter_mut() {
+        if parsed.classes.is_empty() {
+            continue;
+        }
+        let mut promoted_any = false;
+        for cls in &mut parsed.classes {
+            let Some(resolved) = state.get(&(rel.clone(), cls.name.clone())) else {
+                continue;
+            };
+            if resolved.is_django_testcase {
+                parsed.uses_django_db_module = true;
+            }
+            if resolved.is_unittest && !cls.candidate_tests.is_empty() {
+                let existing_nodeids: BTreeSet<String> =
+                    parsed.tests.iter().map(|t| t.nodeid.clone()).collect();
+                for cand in &cls.candidate_tests {
+                    if !existing_nodeids.contains(&cand.nodeid) {
+                        parsed.tests.push(cand.clone());
+                        promoted_any = true;
+                    }
+                }
+            }
+        }
+        if promoted_any {
+            parsed.tests.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
+        }
+
+        for t in &mut parsed.tests {
+            let Some(ref cls_name) = t.class_name else {
+                continue;
+            };
+            let Some(resolved) = state.get(&(rel.clone(), cls_name.clone())) else {
+                continue;
+            };
+            t.is_unittest_subclass |= resolved.is_unittest;
+            for m in &resolved.markers {
+                if !t.markers.contains(m) {
+                    t.markers.push(m.clone());
+                }
+                if project.tainted_markers.iter().any(|tm| tm == m) {
+                    let tag = format!("marker:{m}");
+                    if !t.taint_reasons.contains(&tag) {
+                        t.taint_reasons.push(tag);
+                    }
+                }
+            }
+            for uf in &resolved.usefixtures {
+                if !t.fixture_params.contains(uf) {
+                    t.fixture_params.push(uf.clone());
+                }
+                if project.tainted_fixtures.iter().any(|tf| tf == uf) {
+                    let tag = format!("fixture:{uf}");
+                    if !t.taint_reasons.contains(&tag) {
+                        t.taint_reasons.push(tag);
+                    }
+                }
+            }
+            if resolved.is_django_testcase
+                || t.markers.iter().any(|m| m == "django_db")
+                || t.fixture_params
+                    .iter()
+                    .any(|p| DB_FIXTURES.contains(&p.as_str()))
+            {
+                t.uses_django_db = true;
+                parsed.uses_django_db_module = true;
+            }
+            if t.fixture_params
+                .iter()
+                .any(|p| matches!(p.as_str(), "client" | "admin_client" | "rf" | "live_server"))
+            {
+                t.uses_django_client_or_url = true;
+            }
+            if t.fixture_params
+                .iter()
+                .any(|p| matches!(p.as_str(), "admin_client" | "admin_user"))
+            {
+                t.uses_django_admin = true;
+            }
+            t.markers.sort();
+            t.taint_reasons.sort();
+        }
+    }
 }
 
 /// Fallback resolver for bare sibling/ancestor imports inside non-package directories
@@ -4306,13 +5137,14 @@ fn resolve_sibling_bare_module(
     None
 }
 
-/// Resolve an import into `(target_file, SymbolFilter)` pairs.
+/// Resolve an import into `(target_file, SymbolFilter)` pairs across all candidate paths
+/// (preserving primary source-root resolution while wiring colliding shadowed paths fail-closed).
 fn resolve_import_targets_with_symbols(
     imp: &crate::parser::ImportRef,
     rel: &str,
     current_mod: &str,
     is_pkg_init: bool,
-    module_to_path: &BTreeMap<String, String>,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
     py_files: &BTreeMap<String, ParsedPyFile>,
 ) -> Vec<(String, SymbolFilter)> {
     let mut map: BTreeMap<String, SymbolFilter> = BTreeMap::new();
@@ -4321,14 +5153,16 @@ fn resolve_import_targets_with_symbols(
             .and_modify(|e| e.merge(filter.clone()))
             .or_insert(filter);
     };
-    let resolve_mod = |m: &str| -> Option<String> {
-        if let Some(p) = module_to_path.get(m) {
-            return Some(p.clone());
+    let resolve_mod = |m: &str| -> Vec<String> {
+        if let Some(paths) = module_to_all_paths.get(m) {
+            return paths.clone();
         }
-        if imp.level == 0 {
-            return resolve_sibling_bare_module(rel, m, py_files);
+        if imp.level == 0
+            && let Some(sib) = resolve_sibling_bare_module(rel, m, py_files)
+        {
+            return vec![sib];
         }
-        None
+        Vec::new()
     };
 
     let base_mod = if imp.level > 0 {
@@ -4342,7 +5176,7 @@ fn resolve_import_targets_with_symbols(
         let mut non_submodule_names = BTreeSet::new();
         for name in &imp.names {
             if name == "*" {
-                if let Some(p) = resolve_mod(base) {
+                for p in resolve_mod(base) {
                     if let Some(pkg_dir) = p.strip_suffix("/__init__.py") {
                         let dir_prefix = format!("{pkg_dir}/");
                         for child in py_files.keys() {
@@ -4357,26 +5191,31 @@ fn resolve_import_targets_with_symbols(
                     record(p, SymbolFilter::All);
                 }
                 let prefix = format!("{base}.");
-                for (m, p) in module_to_path {
+                for (m, paths) in module_to_all_paths {
                     if m.starts_with(&prefix) && !m[prefix.len()..].contains('.') {
-                        record(p.clone(), SymbolFilter::All);
+                        for p in paths {
+                            record(p.clone(), SymbolFilter::All);
+                        }
                     }
                 }
             } else {
                 let candidate = format!("{base}.{name}");
-                if let Some(sub_path) = resolve_mod(&candidate) {
+                let sub_paths = resolve_mod(&candidate);
+                if !sub_paths.is_empty() {
                     // Importing a submodule (`from pkg import submod`): whole submodule imported
-                    record(sub_path, SymbolFilter::All);
+                    for sub_path in sub_paths {
+                        record(sub_path, SymbolFilter::All);
+                    }
                 } else {
                     non_submodule_names.insert(name.clone());
                 }
             }
         }
-        if let Some(p) = resolve_mod(base) {
+        for p in resolve_mod(base) {
             if imp.is_whole_module || imp.is_wildcard {
                 record(p, SymbolFilter::All);
             } else if !non_submodule_names.is_empty() {
-                record(p, SymbolFilter::Named(non_submodule_names));
+                record(p, SymbolFilter::Named(non_submodule_names.clone()));
             } else {
                 // Only submodules imported from package `base`: only executes `base/__init__.py` preamble.
                 record(p, SymbolFilter::PreambleOnly);
@@ -4384,7 +5223,7 @@ fn resolve_import_targets_with_symbols(
         }
     } else if imp.level == 0 {
         for name in &imp.names {
-            if let Some(p) = resolve_mod(name) {
+            for p in resolve_mod(name) {
                 record(p, SymbolFilter::All);
             }
         }
@@ -4424,16 +5263,23 @@ fn resolve_relative_module(
     }
 }
 
-fn resolve_dotted_module(
+fn resolve_all_dotted_modules(
     dotted: &str,
-    module_to_path: &BTreeMap<String, String>,
-) -> Option<String> {
-    module_to_path.get(dotted).cloned()
+    rel: &str,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> Vec<String> {
+    if let Some(paths) = module_to_all_paths.get(dotted) {
+        return paths.clone();
+    }
+    resolve_sibling_bare_module(rel, dotted, py_files)
+        .into_iter()
+        .collect()
 }
 
 /// Strict full-path resolver for bare dotted string literals:
 /// ONLY matches when the ENTIRE dotted string resolves to:
-/// 1. An exact module in `module_to_path` (`SymbolFilter::All`), OR
+/// 1. An exact module in `module_to_all_paths` (`SymbolFilter::All`), OR
 /// 2. `<exact_module>.<existing_defined_symbol>` (`SymbolFilter::Named({sym})`), OR
 /// 3. `<exact_module>.<runtime_bound_module_attr>` (`SymbolFilter::All`, e.g. `app = Flask(__name__)`), OR
 /// 4. `<exact_module>.<existing_Class_or_runtime_obj>.<attr>`.
@@ -4450,68 +5296,74 @@ fn is_valid_attr_ident(seg: &str) -> bool {
 
 fn resolve_bare_dotted_module_strict(
     dotted: &str,
-    module_to_path: &BTreeMap<String, String>,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
     py_files: &BTreeMap<String, ParsedPyFile>,
-) -> Option<(String, SymbolFilter)> {
+) -> Vec<(String, SymbolFilter)> {
     let s = dotted.trim();
-    if let Some(p) = module_to_path.get(s) {
-        return Some((p.clone(), SymbolFilter::All));
+    if let Some(paths) = module_to_all_paths.get(s) {
+        return paths
+            .iter()
+            .map(|p| (p.clone(), SymbolFilter::All))
+            .collect();
     }
+    let mut out = Vec::new();
     if let Some((mod_part, sym_part)) = s.rsplit_once('.') {
-        if let Some(p) = module_to_path.get(mod_part)
-            && let Some(parsed) = py_files.get(p)
-        {
-            if parsed.parse_fallback {
-                if is_valid_attr_ident(sym_part) {
-                    return Some((p.clone(), SymbolFilter::All));
+        if let Some(paths) = module_to_all_paths.get(mod_part) {
+            for p in paths {
+                if let Some(parsed) = py_files.get(p) {
+                    if parsed.parse_fallback {
+                        if is_valid_attr_ident(sym_part) {
+                            out.push((p.clone(), SymbolFilter::All));
+                        }
+                    } else if parsed.symbols.contains_key(sym_part) {
+                        out.push((
+                            p.clone(),
+                            SymbolFilter::Named(BTreeSet::from([sym_part.to_string()])),
+                        ));
+                    } else if parsed.module_bound_names.contains(sym_part)
+                        || (is_valid_attr_ident(sym_part)
+                            && parsed.imports.iter().any(|imp| imp.is_wildcard))
+                    {
+                        out.push((p.clone(), SymbolFilter::All));
+                    }
                 }
-            } else {
-                if parsed.symbols.contains_key(sym_part) {
-                    return Some((
-                        p.clone(),
-                        SymbolFilter::Named(BTreeSet::from([sym_part.to_string()])),
-                    ));
-                }
-                if parsed.module_bound_names.contains(sym_part)
-                    || (is_valid_attr_ident(sym_part)
-                        && parsed.imports.iter().any(|imp| imp.is_wildcard))
-                {
-                    return Some((p.clone(), SymbolFilter::All));
-                }
+            }
+            if !out.is_empty() {
+                return out;
             }
         }
         // Check `<exact_module>.<existing_Class_or_runtime_obj>.<method_or_attr>`
         if let Some((mod2, cls_part)) = mod_part.rsplit_once('.')
-            && let Some(p) = module_to_path.get(mod2)
-            && let Some(parsed) = py_files.get(p)
+            && let Some(paths) = module_to_all_paths.get(mod2)
         {
-            if parsed.parse_fallback {
-                if is_valid_attr_ident(cls_part) && is_valid_attr_ident(sym_part) {
-                    return Some((p.clone(), SymbolFilter::All));
-                }
-            } else {
-                if parsed
-                    .symbols
-                    .get(cls_part)
-                    .is_some_and(|d| d.kind == SymbolKind::Class)
-                {
-                    return Some((
-                        p.clone(),
-                        SymbolFilter::Named(BTreeSet::from([cls_part.to_string()])),
-                    ));
-                }
-                if (!parsed.symbols.contains_key(cls_part)
-                    && parsed.module_bound_names.contains(cls_part))
-                    || (is_valid_attr_ident(cls_part)
-                        && is_valid_attr_ident(sym_part)
-                        && parsed.imports.iter().any(|imp| imp.is_wildcard))
-                {
-                    return Some((p.clone(), SymbolFilter::All));
+            for p in paths {
+                if let Some(parsed) = py_files.get(p) {
+                    if parsed.parse_fallback {
+                        if is_valid_attr_ident(cls_part) && is_valid_attr_ident(sym_part) {
+                            out.push((p.clone(), SymbolFilter::All));
+                        }
+                    } else if parsed
+                        .symbols
+                        .get(cls_part)
+                        .is_some_and(|d| d.kind == SymbolKind::Class)
+                    {
+                        out.push((
+                            p.clone(),
+                            SymbolFilter::Named(BTreeSet::from([cls_part.to_string()])),
+                        ));
+                    } else if (!parsed.symbols.contains_key(cls_part)
+                        && parsed.module_bound_names.contains(cls_part))
+                        || (is_valid_attr_ident(cls_part)
+                            && is_valid_attr_ident(sym_part)
+                            && parsed.imports.iter().any(|imp| imp.is_wildcard))
+                    {
+                        out.push((p.clone(), SymbolFilter::All));
+                    }
                 }
             }
         }
     }
-    None
+    out
 }
 
 /// Resolver for explicit dynamic import, mock/patch, and config call sites
@@ -4521,72 +5373,99 @@ fn resolve_bare_dotted_module_strict(
 /// Supports:
 /// - Relative `import_module(".ext")` (resolved against `current_mod` / `is_pkg_init`)
 /// - Colon syntax (`"app.views:index"`, `"app.views:MyCls.method"`)
-/// - 1-segment modules (`"wsgi"`, `"flatmod"`)
+/// - 1-segment modules (`"wsgi"`, `"flatmod"`) and sibling bare test helpers (`"helper.fetch"`)
 /// - Dotted `<module>.<attr>` with `SymbolFilter::Named` when the top attribute is a known symbol
 fn resolve_explicit_module_ref(
     raw: &str,
+    rel: &str,
     current_mod: &str,
     is_pkg_init: bool,
-    module_to_path: &BTreeMap<String, String>,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
     py_files: &BTreeMap<String, ParsedPyFile>,
-) -> Option<(String, SymbolFilter)> {
+) -> Vec<(String, SymbolFilter)> {
     let s = raw.trim();
     if s.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let filter_for_attr = |p: &str, top_attr: &str| -> SymbolFilter {
+        if !top_attr.is_empty()
+            && py_files.get(p).is_some_and(|parsed| {
+                !parsed.parse_fallback && parsed.symbols.contains_key(top_attr)
+            })
+        {
+            SymbolFilter::Named(BTreeSet::from([top_attr.to_string()]))
+        } else {
+            SymbolFilter::All
+        }
+    };
 
     // Relative spec (from `import_module(".ext")` without literal `package=`)
     if s.starts_with('.') {
         let level = s.bytes().take_while(|&b| b == b'.').count();
         let rest = &s[level..];
         let sub = if rest.is_empty() { None } else { Some(rest) };
-        let resolved = resolve_relative_module(current_mod, is_pkg_init, level, sub)?;
-        return module_to_path
+        let Some(resolved) = resolve_relative_module(current_mod, is_pkg_init, level, sub) else {
+            return Vec::new();
+        };
+        return module_to_all_paths
             .get(&resolved)
-            .map(|p| (p.clone(), SymbolFilter::All));
+            .map(|paths| {
+                paths
+                    .iter()
+                    .map(|p| (p.clone(), SymbolFilter::All))
+                    .collect()
+            })
+            .unwrap_or_default();
     }
 
     // Colon syntax: `pkg.mod:attr` or `pkg.mod:Cls.meth`
     if let Some((mod_part, attr_part)) = s.split_once(':') {
-        let p = module_to_path.get(mod_part.trim())?;
+        let mod_trimmed = mod_part.trim();
         let top_attr = attr_part.trim().split('.').next().unwrap_or("");
-        let filter = if !top_attr.is_empty()
-            && py_files.get(p).is_some_and(|parsed| {
-                !parsed.parse_fallback && parsed.symbols.contains_key(top_attr)
-            }) {
-            SymbolFilter::Named(BTreeSet::from([top_attr.to_string()]))
-        } else {
-            SymbolFilter::All
-        };
-        return Some((p.clone(), filter));
+        if let Some(paths) = module_to_all_paths.get(mod_trimmed) {
+            return paths
+                .iter()
+                .map(|p| (p.clone(), filter_for_attr(p, top_attr)))
+                .collect();
+        }
+        if let Some(sib) = resolve_sibling_bare_module(rel, mod_trimmed, py_files) {
+            let f = filter_for_attr(&sib, top_attr);
+            return vec![(sib, f)];
+        }
+        return Vec::new();
     }
 
     // Exact full module match (handles 1-segment `"wsgi"` and dotted `"app.ext"`).
-    if let Some(p) = module_to_path.get(s) {
-        return Some((p.clone(), SymbolFilter::All));
+    if let Some(paths) = module_to_all_paths.get(s) {
+        return paths
+            .iter()
+            .map(|p| (p.clone(), SymbolFilter::All))
+            .collect();
+    }
+    if let Some(sib) = resolve_sibling_bare_module(rel, s, py_files) {
+        return vec![(sib, SymbolFilter::All)];
     }
 
     // Right-to-left split to separate `<module>` from `<attr(.subattr)*>` in explicit call sites
-    // (e.g. `mock.patch("app.services.billing.charge")` or `from_object("app.config.ProdConfig")`).
+    // (e.g. `mock.patch("app.services.billing.charge")` or `mock.patch("helper.fetch")`).
     let mut split_at = s.len();
     while let Some(idx) = s[..split_at].rfind('.') {
         let mod_prefix = &s[..idx];
         let attr_tail = &s[idx + 1..];
-        if let Some(p) = module_to_path.get(mod_prefix) {
-            let top_attr = attr_tail.split('.').next().unwrap_or("");
-            let filter = if !top_attr.is_empty()
-                && py_files.get(p).is_some_and(|parsed| {
-                    !parsed.parse_fallback && parsed.symbols.contains_key(top_attr)
-                }) {
-                SymbolFilter::Named(BTreeSet::from([top_attr.to_string()]))
-            } else {
-                SymbolFilter::All
-            };
-            return Some((p.clone(), filter));
+        let top_attr = attr_tail.split('.').next().unwrap_or("");
+        if let Some(paths) = module_to_all_paths.get(mod_prefix) {
+            return paths
+                .iter()
+                .map(|p| (p.clone(), filter_for_attr(p, top_attr)))
+                .collect();
+        }
+        if let Some(sib) = resolve_sibling_bare_module(rel, mod_prefix, py_files) {
+            let f = filter_for_attr(&sib, top_attr);
+            return vec![(sib, f)];
         }
         split_at = idx;
     }
-    None
+    Vec::new()
 }
 
 /// Resolve a package identifier referenced by `pkgutil.iter_modules(pkg.__path__)` against
@@ -4629,16 +5508,16 @@ fn resolve_fixture_local_target(
     raw: &str,
     cf_path: &str,
     cf_mod: &str,
-    module_to_path: &BTreeMap<String, String>,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
     py_files: &BTreeMap<String, ParsedPyFile>,
-) -> Option<String> {
+) -> Vec<String> {
     let s = raw.trim();
     if s.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mod_part = s.split(':').next().unwrap_or(s).trim();
     if mod_part.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     // Relative import inside `conftest.py` fixture (e.g. `.db_helper`, `..shared.util`).
@@ -4646,26 +5525,32 @@ fn resolve_fixture_local_target(
         let level = mod_part.bytes().take_while(|&b| b == b'.').count();
         let rest = &mod_part[level..];
         let sub = if rest.is_empty() { None } else { Some(rest) };
-        let resolved = resolve_relative_module(cf_mod, false, level, sub)?;
+        let Some(resolved) = resolve_relative_module(cf_mod, false, level, sub) else {
+            return Vec::new();
+        };
         let mut cur = resolved.as_str();
         loop {
-            if let Some(p) = module_to_path.get(cur) {
-                return Some(p.clone());
+            if let Some(paths) = module_to_all_paths.get(cur) {
+                return paths.clone();
             }
-            let idx = cur.rfind('.')?;
+            let Some(idx) = cur.rfind('.') else {
+                return Vec::new();
+            };
             cur = &cur[..idx];
         }
     }
 
     let mut cur = mod_part;
     loop {
-        if let Some(p) = module_to_path.get(cur) {
-            return Some(p.clone());
+        if let Some(paths) = module_to_all_paths.get(cur) {
+            return paths.clone();
         }
         if let Some(p) = resolve_sibling_bare_module(cf_path, cur, py_files) {
-            return Some(p);
+            return vec![p];
         }
-        let idx = cur.rfind('.')?;
+        let Some(idx) = cur.rfind('.') else {
+            return Vec::new();
+        };
         cur = &cur[..idx];
     }
 }
@@ -4970,28 +5855,37 @@ pub(crate) fn tree_has_django_marker_files(tree: &dyn TreeSource) -> bool {
 }
 
 pub(crate) fn parsed_file_indicates_django(parsed: &ParsedPyFile) -> bool {
+    let is_unambiguous_django_fixture = |fx: &str| {
+        matches!(
+            fx,
+            "transactional_db"
+                | "django_db_reset_sequences"
+                | "django_db_serialized_rollback"
+                | "admin_client"
+                | "admin_user"
+                | "django_user_model"
+                | "django_assert_num_queries"
+                | "django_assert_max_num_queries"
+                | "django_capture_on_commit_callbacks"
+                | "django_db_blocker"
+                | "django_db_setup"
+        )
+    };
     parsed.imports_django
         || parsed.uses_migration_executor
         || parsed.uses_django_admin
         || parsed.uses_django_tasks
         || parsed.tests.iter().any(|t| {
             t.markers.iter().any(|m| m == "django_db")
-                || t.fixture_params.iter().any(|fx| {
-                    matches!(
-                        fx.as_str(),
-                        "transactional_db"
-                            | "django_db_reset_sequences"
-                            | "django_db_serialized_rollback"
-                            | "admin_client"
-                            | "admin_user"
-                            | "django_user_model"
-                            | "django_assert_num_queries"
-                            | "django_assert_max_num_queries"
-                            | "django_capture_on_commit_callbacks"
-                            | "django_db_blocker"
-                            | "django_db_setup"
-                    )
-                })
+                || t.fixture_params
+                    .iter()
+                    .any(|fx| is_unambiguous_django_fixture(fx.as_str()))
+        })
+        || parsed.fixtures.iter().any(|f| {
+            f.markers.iter().any(|m| m == "django_db")
+                || f.params
+                    .iter()
+                    .any(|fx| is_unambiguous_django_fixture(fx.as_str()))
         })
 }
 

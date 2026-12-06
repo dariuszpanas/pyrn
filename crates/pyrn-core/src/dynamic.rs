@@ -396,6 +396,10 @@ pub struct AggregatedDynamicDeps {
     pub listed_dirs: BTreeSet<String>,
     /// Observed environment variable names read dynamically (keys only; raw values are never stored).
     pub env_vars_read: BTreeSet<String>,
+    /// Observed pytest fixture names active for this test / file.
+    pub fixtures: BTreeSet<String>,
+    /// Observed pytest marker names active for this test / file.
+    pub markers: BTreeSet<String>,
     pub taint_reasons: BTreeSet<String>,
     pub total_duration_ms: f64,
     pub dynamic_test_count: usize,
@@ -477,6 +481,18 @@ impl DynamicTraceIndex {
                 file_agg.env_vars_read.insert(env_k.clone());
                 base_agg.env_vars_read.insert(env_k.clone());
             }
+            for fx in &t.fixtures {
+                if !fx.is_empty() {
+                    file_agg.fixtures.insert(fx.clone());
+                    base_agg.fixtures.insert(fx.clone());
+                }
+            }
+            for mk in &t.markers {
+                if !mk.is_empty() {
+                    file_agg.markers.insert(mk.clone());
+                    base_agg.markers.insert(mk.clone());
+                }
+            }
             for reason in &t.taint_reasons {
                 file_agg.taint_reasons.insert(reason.clone());
                 base_agg.taint_reasons.insert(reason.clone());
@@ -524,8 +540,17 @@ impl DynamicTraceIndex {
 /// `tests/unit/test_a.py::TestCls::test_foo[bar-1]` -> `tests/unit/test_a.py::TestCls::test_foo`
 #[must_use]
 pub fn base_nodeid(nodeid: &str) -> String {
-    match nodeid.find('[') {
-        Some(idx) => nodeid[..idx].to_string(),
-        None => nodeid.to_string(),
+    if let Some((file_part, qual_part)) = nodeid.split_once("::") {
+        let norm_file = normalize_rel_path(file_part);
+        let base_qual = match qual_part.find('[') {
+            Some(idx) => &qual_part[..idx],
+            None => qual_part,
+        };
+        format!("{norm_file}::{base_qual}")
+    } else {
+        match nodeid.find('[') {
+            Some(idx) => normalize_rel_path(&nodeid[..idx]),
+            None => normalize_rel_path(nodeid),
+        }
     }
 }

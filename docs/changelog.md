@@ -28,6 +28,16 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Expand transitive `fixture_queue` to a fixed point alongside DB-conditional `autouse` seeding
+  before evaluating Django category traits and per-test `tainted_fixtures`, retain traced
+  `fixtures` and `markers` in `AggregatedDynamicDeps`, fail closed (`autouse = true`) on
+  non-literal `autouse=...` / `*args` / `**kwargs` in `@pytest.fixture`, recognize
+  `@pytest_asyncio.fixture` (and aliased `*.fixture`) and `from pytest import mark`, verify
+  negative DB-absence polarity with zero pre-guard side effects on DB-conditional fixture
+  early-return guards, rank `module_to_path` by `source_roots` precedence (wiring shadowed
+  collisions fail-closed), propagate static `module_taint_reasons` / symbol / fixture taints and
+  indirect `TestCase` base traits, and suppress `unresolved_namespace` selection on unreferenced
+  non-Python safe-doc / ignored / linter-only edits (`#155`).
 - Harden the wheel launcher (`pyrn.entrypoint`) to wait across `KeyboardInterrupt` via
   `subprocess.Popen` so the Rust supervisor completes worker, daemon, and sandbox cleanup on
   `Ctrl-C` and report binary-launch `OSError`s with exit code `2`; stage locked Windows `.exe`
