@@ -797,23 +797,31 @@ fn resolve_target_preserving_repo_symlinks(
         fs::canonicalize(&full).with_context(|| format!("resolve target path '{raw_path}'"))?,
     );
 
+    // Lexical `..` collapsing after a directory symlink can redirect to a different existing file
+    // (`link -> other/nested`, `link/../test_x.py`), so only accept a lexical candidate when it
+    // still resolves to the same filesystem target as `deref_canon`.
+    let same_target = |cand: &Path| {
+        fs::canonicalize(cand)
+            .map(clean_canonical_path)
+            .is_ok_and(|c| c == deref_canon)
+    };
     if !p.is_absolute() {
         let cand = lexically_normalize_path(&root_canon.join(&p));
-        if cand == root_canon {
+        if cand == root_canon && same_target(&cand) {
             return Ok((cand, deref_canon, true, String::new()));
         }
         if let Some(rel) = strip_repo_root_posix(root_canon, &cand)
-            && fs::metadata(&cand).is_ok()
+            && same_target(&cand)
         {
             return Ok((cand, deref_canon, true, rel));
         }
     } else {
         let cleaned = lexically_normalize_path(&clean_canonical_path(p));
-        if cleaned == root_canon {
+        if cleaned == root_canon && same_target(&cleaned) {
             return Ok((cleaned, deref_canon, true, String::new()));
         }
         if let Some(rel) = strip_repo_root_posix(root_canon, &cleaned)
-            && fs::metadata(&cleaned).is_ok()
+            && same_target(&cleaned)
         {
             return Ok((cleaned, deref_canon, true, rel));
         }
