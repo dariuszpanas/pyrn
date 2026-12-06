@@ -2,7 +2,10 @@
 //! (native pytest 9 `[tool.pytest]` / `pytest.toml`, `[tool.pytest.ini_options]`, `pytest.ini`,
 //! `tox.ini`, `setup.cfg`) across `PyrnConfig`, `DependencyGraph`, and `plan_python_tests` (#195).
 
-use pyrn_core::config::{extract_ignores_from_args, extract_toml_addopts_args, split_addopts_args};
+use pyrn_core::config::{
+    extract_ignores_from_args, extract_ignores_from_args_for_platform, extract_toml_addopts_args,
+    split_addopts_args,
+};
 use pyrn_core::{
     ConfidenceTier, DependencyGraph, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig,
     plan_python_tests,
@@ -330,7 +333,11 @@ addopts = "--ignore=from_ini_options"
             "pytest.ini",
             "[pytest]\naddopts =\n    --ignore=./docs_b/\n    --ignore extra_b\n    --ignore-glob=sub\\\\*.py\n",
             vec!["docs_b", "extra_b"],
-            vec!["sub/*.py"],
+            vec![if cfg!(windows) {
+                "sub/*.py"
+            } else {
+                r"sub\*.py"
+            }],
         ),
         (
             "tox.ini",
@@ -400,12 +407,17 @@ addopts = "--ignore=from_ini_options"
 #[test]
 fn extract_ignores_from_args_handles_edge_cases() {
     // Empty quoted token does not swallow following `--ignore=docs_src`; `--cov` takes optional arg;
-    // `-k` / `-m` values are skipped; `--` stops parsing; duplicates and Windows paths normalize
-    // (using POSIX `shlex.split` escaping: `\\` inside unquoted token yields literal `\`).
+    // `-k` / `-m` values are skipped; `--` stops parsing; duplicates and Windows separators
+    // normalize only on Windows (on POSIX, `\` after `shlex.split` stays a literal filename char).
     let raw = "--cov --ignore '' --ignore=\"./docs_src/\" --ignore=docs_src\\\\ -k --ignore=fake -m --ignore-glob=*.py --ignore --strict-markers --ignore-glob=./gen/*.py -- --ignore=after_sep";
     let tokens = split_addopts_args(raw);
     let (ign, globs) = extract_ignores_from_args(&tokens);
-    assert_eq!(ign, vec!["docs_src"]);
+    let expected_ign = if cfg!(windows) {
+        vec!["docs_src"]
+    } else {
+        vec!["docs_src", r"docs_src\"]
+    };
+    assert_eq!(ign, expected_ign);
     assert_eq!(globs, vec!["gen/*.py"]);
 
     // `--ignore` followed directly by `--` stops option scanning cleanly.
@@ -415,7 +427,7 @@ fn extract_ignores_from_args_handles_edge_cases() {
         .collect();
     assert_eq!(extract_ignores_from_args(&stop_tokens), (vec![], vec![]));
 
-    // Empty, dot-only, parent-escaping, and absolute ignores are skipped (fail-closed);
+    // Empty, dot-only, parent-escaping, and POSIX absolute ignores are skipped (fail-closed);
     // lexical `..` segments inside the repo resolve like `os.path.abspath`.
     let empty_tokens: Vec<String> = [
         "--ignore=",
@@ -423,7 +435,6 @@ fn extract_ignores_from_args_handles_edge_cases() {
         "--ignore=foo/..",
         "--ignore=../outside",
         "--ignore=/abs/dir",
-        "--ignore=C:\\abs\\dir",
         "--ignore-glob=",
         "--ignore-glob=.",
         "--ignore-glob=../outside/*.py",
@@ -771,4 +782,200 @@ fn split_addopts_args_matches_python_posix_shlex_semantics() {
         extract_toml_addopts_args(&arr),
         vec!["--ignore", r"tests\ docs"]
     );
+}
+
+#[test]
+fn pytest_ignore_respects_posix_backslashes_and_windows_normcase() {
+    // 1. `PRRT_kwDOV9gUg87AZTKv`: verify BOTH POSIX (`windows_paths = false`) and Windows
+    //    (`windows_paths = true`) backslash/drive handling deterministically on every CI OS.
+    let toml_args: Vec<String> = [
+        r"--ignore=tests\generated",
+        r"--ignore=tests\..\other",
+        r"--ignore=C:\abs\dir",
+        r"--ignore=\rooted",
+        r"--ignore=\\server\share\dir",
+        r"--ignore-glob=tests\*.py",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+
+    // POSIX: backslashes and `C:` are literal filename chars, not path separators or drives.
+    let (posix_ign, posix_globs) = extract_ignores_from_args_for_platform(&toml_args, false);
+    assert_eq!(
+        posix_ign,
+        vec![
+            r"tests\generated",
+            r"tests\..\other",
+            r"C:\abs\dir",
+            r"\rooted",
+            r"\\server\share\dir",
+        ]
+    );
+    assert_eq!(posix_globs, vec![r"tests\*.py"]);
+
+    let posix_cfg = PyrnConfig {
+        pytest_ignore: vec![r"tests\generated".to_owned()],
+        pytest_ignore_globs: vec![r"tests\*.py".to_owned()],
+        ..PyrnConfig::default()
+    };
+    let dot_root = vec![".".to_owned()];
+    assert!(!posix_cfg.is_collection_ignored_below_for_platform(
+        "tests/generated/test_ok.py",
+        &dot_root,
+        false
+    ));
+    assert!(!posix_cfg.is_collection_ignored_below_for_platform(
+        "tests/test_ok.py",
+        &dot_root,
+        false
+    ));
+    assert!(posix_cfg.is_collection_ignored_below_for_platform(
+        r"tests\generated/test_ok.py",
+        &dot_root,
+        false
+    ));
+    assert!(posix_cfg.is_collection_ignored_below_for_platform(
+        r"tests\literal.py",
+        &dot_root,
+        false
+    ));
+
+    // Windows: backslashes normalize to `/`, `..` collapses across `\`, and drive/UNC/rooted
+    // paths fail closed (`OutsideOrInvalid`).
+    let (win_ign, win_globs) = extract_ignores_from_args_for_platform(&toml_args, true);
+    assert_eq!(win_ign, vec!["tests/generated", "other"]);
+    assert_eq!(win_globs, vec!["tests/*.py"]);
+    assert!(posix_cfg.is_collection_ignored_below_for_platform(
+        "tests/generated/test_ok.py",
+        &dot_root,
+        true
+    ));
+    assert!(posix_cfg.is_collection_ignored_below_for_platform(
+        "tests/test_ok.py",
+        &dot_root,
+        true
+    ));
+    // Windows case-insensitive dedup preserves original casing of the first entry.
+    let dup_args: Vec<String> = ["--ignore=Tests", "--ignore=tests"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        extract_ignores_from_args_for_platform(&dup_args, true).0,
+        vec!["Tests"]
+    );
+    assert_eq!(
+        extract_ignores_from_args_for_platform(&dup_args, false).0,
+        vec!["Tests", "tests"]
+    );
+
+    // 2. `PRRT_kwDOV9gUg87AZTKy`: Windows applies `ntpath.normcase` (`/` -> `\` and `.to_lowercase()`)
+    //    before matching so `[!A-Z]` folds to `[!a-z]` and `[Z-a]` folds to empty `[z-a]`.
+    let neg_upper = PyrnConfig {
+        pytest_ignore_globs: vec!["tests/test_[!A-Z]*.py".to_owned()],
+        ..PyrnConfig::default()
+    };
+    // On Windows: lowercase & uppercase ASCII letters are inside `[a-z]`, so `[!a-z]` keeps them
+    // and only ignores non-letters like `test_1.py`.
+    assert!(!neg_upper.is_collection_ignored_below_for_platform(
+        "tests/test_lower.py",
+        &dot_root,
+        true
+    ));
+    assert!(!neg_upper.is_collection_ignored_below_for_platform(
+        "tests/Test_Upper.py",
+        &dot_root,
+        true
+    ));
+    assert!(neg_upper.is_collection_ignored_below_for_platform("tests/test_1.py", &dot_root, true));
+    // On POSIX: case-sensitive `[!A-Z]` ignores `test_lower.py` and keeps `test_Upper.py`.
+    assert!(neg_upper.is_collection_ignored_below_for_platform(
+        "tests/test_lower.py",
+        &dot_root,
+        false
+    ));
+    assert!(!neg_upper.is_collection_ignored_below_for_platform(
+        "tests/test_Upper.py",
+        &dot_root,
+        false
+    ));
+
+    // `[Z-a]` folds to empty `[z-a]` on Windows (`'z' > 'a'`), keeping `test_a.py` and `test_^.py`.
+    let z_to_a = PyrnConfig {
+        pytest_ignore_globs: vec!["tests/test_[Z-a]*.py".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(!z_to_a.is_collection_ignored_below_for_platform("tests/test_a.py", &dot_root, true));
+    assert!(!z_to_a.is_collection_ignored_below_for_platform("tests/test_^.py", &dot_root, true));
+    assert!(z_to_a.is_collection_ignored_below_for_platform("tests/test_^.py", &dot_root, false));
+
+    // Windows separator ordering in ranges uses `\` (ASCII 92), not `/` (ASCII 47).
+    let slash_range = PyrnConfig {
+        pytest_ignore_globs: vec!["tests[.-0]test_ok.py".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(!slash_range.is_collection_ignored_below_for_platform(
+        "tests/test_ok.py",
+        &dot_root,
+        true
+    ));
+    assert!(slash_range.is_collection_ignored_below_for_platform(
+        "tests/test_ok.py",
+        &dot_root,
+        false
+    ));
+
+    // Windows `--ignore` and initial collection root matching are case-insensitive (`PureWindowsPath`).
+    let case_ign = PyrnConfig {
+        pytest_ignore: vec!["TESTS".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(case_ign.is_pytest_ignored_below_for_platform("tests/test_ok.py", None, true));
+    assert!(!case_ign.is_pytest_ignored_below_for_platform("tests/test_ok.py", None, false));
+    assert!(!case_ign.is_pytest_ignored_below_for_platform(
+        "tests/test_ok.py",
+        Some("tests"),
+        true
+    ));
+    assert!(!case_ign.is_pytest_ignored_below_for_platform(
+        "tests/test_ok.py",
+        Some("TESTS"),
+        true
+    ));
+
+    // 3. End-to-end host-OS `plan_python_tests` contract check.
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pyproject.toml",
+        br#"[tool.pytest]
+addopts = ['--ignore=tests\generated', '--ignore-glob=tests/test_[!A-Z]*.py']
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/generated/test_g.py",
+        b"def test_g(): pass\n".to_vec(),
+    );
+    tree.insert("tests/test_lower.py", b"def test_l(): pass\n".to_vec());
+    tree.insert("tests/test_Upper.py", b"def test_u(): pass\n".to_vec());
+    tree.insert("tests/test_1.py", b"def test_1(): pass\n".to_vec());
+    let plan = plan_python_tests(None, &tree, None, &PlanOptions::default());
+    if cfg!(windows) {
+        assert_eq!(
+            plan.selected_files,
+            vec![
+                "tests/test_Upper.py".to_owned(),
+                "tests/test_lower.py".to_owned(),
+            ]
+        );
+    } else {
+        assert_eq!(
+            plan.selected_files,
+            vec![
+                "tests/generated/test_g.py".to_owned(),
+                "tests/test_Upper.py".to_owned(),
+            ]
+        );
+    }
 }

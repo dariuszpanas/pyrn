@@ -1043,7 +1043,24 @@ impl PyrnConfig {
     /// least one root reaches it without hitting an ignored prefix (fail-closed superset).
     #[must_use]
     pub fn is_collection_ignored_below(&self, rel_path: &str, collection_roots: &[String]) -> bool {
-        self.is_ignored(rel_path) || self.is_pytest_ignored_below_roots(rel_path, collection_roots)
+        self.is_collection_ignored_below_for_platform(rel_path, collection_roots, cfg!(windows))
+    }
+
+    /// Deterministic platform-parameterized variant of [`Self::is_collection_ignored_below`].
+    ///
+    /// When `windows_paths` is `true`, pytest ignores treat `\` as a path separator, reject
+    /// Windows drive-prefixed paths, and apply `ntpath.normcase` folding (`/` -> `\` and
+    /// `.to_lowercase()`) before matching. When `false` (POSIX), backslashes are preserved as
+    /// literal filename characters and matching is case-sensitive.
+    #[must_use]
+    pub fn is_collection_ignored_below_for_platform(
+        &self,
+        rel_path: &str,
+        collection_roots: &[String],
+        windows_paths: bool,
+    ) -> bool {
+        self.is_ignored(rel_path)
+            || self.is_pytest_ignored_below_roots(rel_path, collection_roots, windows_paths)
     }
 
     /// Return `true` if `rel_path` matches pytest config `addopts` (`pytest_ignore` /
@@ -1053,38 +1070,61 @@ impl PyrnConfig {
     /// Matches pytest 9 semantics: `explicit_root` itself and its ancestors bypass `--ignore` and
     /// `--ignore-glob` checks, while every descendant directory and file strictly below
     /// `explicit_root` is matched against root-relative `--ignore` paths and Python `fnmatch`
-    /// `--ignore-glob` patterns (where `*` matches `/` and there is no basename fallback).
+    /// `--ignore-glob` patterns (where `*` matches `/` and there is no basename fallback; on
+    /// Windows, `\` acts as a path separator and both path and pattern are `normcase`-folded).
     #[must_use]
     pub fn is_pytest_ignored_below(&self, rel_path: &str, explicit_root: Option<&str>) -> bool {
+        self.is_pytest_ignored_below_for_platform(rel_path, explicit_root, cfg!(windows))
+    }
+
+    /// Deterministic platform-parameterized variant of [`Self::is_pytest_ignored_below`].
+    #[must_use]
+    pub fn is_pytest_ignored_below_for_platform(
+        &self,
+        rel_path: &str,
+        explicit_root: Option<&str>,
+        windows_paths: bool,
+    ) -> bool {
         if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
             return false;
         }
-        let NormalizedPytestPath::Relative(norm) = classify_pytest_rel_path(rel_path) else {
+        let NormalizedPytestPath::Relative(norm) =
+            classify_pytest_rel_path(rel_path, windows_paths)
+        else {
             return false;
         };
         let segments: Vec<&str> = norm.split('/').collect();
         match explicit_root {
             Some(root) => self
-                .is_pytest_ignored_for_root(&norm, &segments, root)
-                .unwrap_or_else(|| self.is_pytest_ignored_from_depth(&segments, 0)),
-            None => self.is_pytest_ignored_from_depth(&segments, 0),
+                .is_pytest_ignored_for_root(&norm, &segments, root, windows_paths)
+                .unwrap_or_else(|| self.is_pytest_ignored_from_depth(&segments, 0, windows_paths)),
+            None => self.is_pytest_ignored_from_depth(&segments, 0, windows_paths),
         }
     }
 
-    fn is_pytest_ignored_below_roots(&self, rel_path: &str, collection_roots: &[String]) -> bool {
+    fn is_pytest_ignored_below_roots(
+        &self,
+        rel_path: &str,
+        collection_roots: &[String],
+        windows_paths: bool,
+    ) -> bool {
         if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
             return false;
         }
-        let NormalizedPytestPath::Relative(norm) = classify_pytest_rel_path(rel_path) else {
+        let NormalizedPytestPath::Relative(norm) =
+            classify_pytest_rel_path(rel_path, windows_paths)
+        else {
             return false;
         };
         let segments: Vec<&str> = norm.split('/').collect();
         if collection_roots.is_empty() {
-            return self.is_pytest_ignored_from_depth(&segments, 0);
+            return self.is_pytest_ignored_from_depth(&segments, 0, windows_paths);
         }
         let mut matched_any_root = false;
         for raw_root in collection_roots {
-            if let Some(ignored) = self.is_pytest_ignored_for_root(&norm, &segments, raw_root) {
+            if let Some(ignored) =
+                self.is_pytest_ignored_for_root(&norm, &segments, raw_root, windows_paths)
+            {
                 matched_any_root = true;
                 if !ignored {
                     return false;
@@ -1092,7 +1132,7 @@ impl PyrnConfig {
             }
         }
         if !matched_any_root {
-            return self.is_pytest_ignored_from_depth(&segments, 0);
+            return self.is_pytest_ignored_from_depth(&segments, 0, windows_paths);
         }
         true
     }
@@ -1102,22 +1142,39 @@ impl PyrnConfig {
         norm: &str,
         segments: &[&str],
         raw_root: &str,
+        windows_paths: bool,
     ) -> Option<bool> {
         if raw_root.is_empty() {
-            return Some(self.is_pytest_ignored_from_depth(segments, 0));
+            return Some(self.is_pytest_ignored_from_depth(segments, 0, windows_paths));
         }
-        match classify_pytest_rel_path(raw_root) {
-            NormalizedPytestPath::RepoRoot => Some(self.is_pytest_ignored_from_depth(segments, 0)),
+        match classify_pytest_rel_path(raw_root, windows_paths) {
+            NormalizedPytestPath::RepoRoot => {
+                Some(self.is_pytest_ignored_from_depth(segments, 0, windows_paths))
+            }
             NormalizedPytestPath::OutsideOrInvalid => None,
             NormalizedPytestPath::Relative(root_norm) => {
-                if norm == root_norm {
+                let (is_same, is_descendant) = if windows_paths {
+                    let norm_lc = norm.to_lowercase();
+                    let root_lc = root_norm.to_lowercase();
+                    let same = norm_lc == root_lc;
+                    let desc = !same
+                        && norm_lc
+                            .strip_prefix(&root_lc)
+                            .is_some_and(|rest| rest.starts_with('/'));
+                    (same, desc)
+                } else {
+                    let same = norm == root_norm;
+                    let desc = !same
+                        && norm
+                            .strip_prefix(&root_norm)
+                            .is_some_and(|rest| rest.starts_with('/'));
+                    (same, desc)
+                };
+                if is_same {
                     Some(false)
-                } else if norm
-                    .strip_prefix(&root_norm)
-                    .is_some_and(|rest| rest.starts_with('/'))
-                {
+                } else if is_descendant {
                     let root_depth = root_norm.split('/').count();
-                    Some(self.is_pytest_ignored_from_depth(segments, root_depth))
+                    Some(self.is_pytest_ignored_from_depth(segments, root_depth, windows_paths))
                 } else {
                     None
                 }
@@ -1125,7 +1182,12 @@ impl PyrnConfig {
         }
     }
 
-    fn is_pytest_ignored_from_depth(&self, segments: &[&str], start_depth: usize) -> bool {
+    fn is_pytest_ignored_from_depth(
+        &self,
+        segments: &[&str],
+        start_depth: usize,
+        windows_paths: bool,
+    ) -> bool {
         if start_depth >= segments.len() {
             return false;
         }
@@ -1138,16 +1200,24 @@ impl PyrnConfig {
             if idx < start_depth {
                 continue;
             }
+            let prefix_lc = windows_paths.then(|| prefix.to_lowercase());
             for raw in &self.pytest_ignore {
-                if let NormalizedPytestPath::Relative(ign) = classify_pytest_rel_path(raw)
-                    && prefix == ign
+                if let NormalizedPytestPath::Relative(ign) =
+                    classify_pytest_rel_path(raw, windows_paths)
                 {
-                    return true;
+                    let eq = match prefix_lc.as_deref() {
+                        Some(plc) => plc == ign.to_lowercase(),
+                        None => prefix == ign,
+                    };
+                    if eq {
+                        return true;
+                    }
                 }
             }
             for raw in &self.pytest_ignore_globs {
-                if let NormalizedPytestPath::Relative(glob) = classify_pytest_rel_path(raw)
-                    && pytest_fnmatch(&glob, &prefix)
+                if let NormalizedPytestPath::Relative(glob) =
+                    classify_pytest_rel_path(raw, windows_paths)
+                    && pytest_fnmatch(&glob, &prefix, windows_paths)
                 {
                     return true;
                 }
@@ -1708,16 +1778,26 @@ enum NormalizedPytestPath {
 
 /// Lexically normalize a pytest `--ignore`, `--ignore-glob`, or collection root path relative to
 /// the repository root, mirroring pytest's `absolutepath(x)` (`os.path.abspath`) without stripping
-/// significant escaped/quoted whitespace. Absolute paths and paths escaping above the repository
-/// root via `..` yield `OutsideOrInvalid` (fail-closed: never drops repo-relative tests).
-fn classify_pytest_rel_path(raw: &str) -> NormalizedPytestPath {
+/// significant escaped/quoted whitespace.
+///
+/// Only converts `\` to `/` and checks Windows drive-letter prefixes when `windows_paths` is
+/// `true`; on POSIX (`windows_paths == false`), backslashes and `C:...` prefixes are preserved as
+/// literal filename characters (matching `posixpath.abspath`). Absolute paths and paths escaping
+/// above the repository root via `..` yield `OutsideOrInvalid` (fail-closed: never drops
+/// repo-relative tests).
+fn classify_pytest_rel_path(raw: &str, windows_paths: bool) -> NormalizedPytestPath {
     if raw.is_empty() {
         return NormalizedPytestPath::OutsideOrInvalid;
     }
-    let s = raw.replace('\\', "/");
+    let normalized: std::borrow::Cow<'_, str> = if windows_paths && raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let s = normalized.as_ref();
     let bytes = s.as_bytes();
     if s.starts_with('/')
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (windows_paths && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
     {
         return NormalizedPytestPath::OutsideOrInvalid;
     }
@@ -1793,12 +1873,24 @@ fn char_class_matches(
     if negate { !matched } else { matched }
 }
 
-/// Exact Python `fnmatch.fnmatchcase` matcher used for root-relative pytest `--ignore-glob`
-/// patterns (`*` and `?` match `/`; `[seq]` / `[!seq]` support ranges, leading literal `]`,
-/// literal `^`, literal `\`, and treat unclosed `[` as literal).
-fn pytest_fnmatch(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+/// Exact Python `fnmatch.fnmatch` matcher used for root-relative pytest `--ignore-glob`
+/// patterns (`*` and `?` cross path separators; `[seq]` / `[!seq]` support ranges, leading
+/// literal `]`, literal `^`, literal `\`, and treat unclosed `[` as literal).
+///
+/// When `windows_paths` is `true`, applies Python `ntpath.normcase` (`/` -> `\` and
+/// `.to_lowercase()`) to both pattern and text before matching so patterns such as `[!A-Z]` fold
+/// to `[!a-z]` and separator character ranges use `\` ordering just like Windows pytest.
+fn pytest_fnmatch(pattern: &str, text: &str, windows_paths: bool) -> bool {
+    let p: Vec<char> = if windows_paths {
+        pattern.replace('/', "\\").to_lowercase().chars().collect()
+    } else {
+        pattern.chars().collect()
+    };
+    let t: Vec<char> = if windows_paths {
+        text.replace('/', "\\").to_lowercase().chars().collect()
+    } else {
+        text.chars().collect()
+    };
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
 
@@ -1841,11 +1933,18 @@ fn pytest_fnmatch(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn push_normalized_ignore(dst: &mut Vec<String>, raw: &str) {
-    if let NormalizedPytestPath::Relative(norm) = classify_pytest_rel_path(raw)
-        && !dst.iter().any(|existing| existing == &norm)
-    {
-        dst.push(norm);
+fn push_normalized_ignore(dst: &mut Vec<String>, raw: &str, windows_paths: bool) {
+    if let NormalizedPytestPath::Relative(norm) = classify_pytest_rel_path(raw, windows_paths) {
+        let dup = if windows_paths {
+            let norm_lc = norm.to_lowercase();
+            dst.iter()
+                .any(|existing| existing.to_lowercase() == norm_lc)
+        } else {
+            dst.iter().any(|existing| existing == &norm)
+        };
+        if !dup {
+            dst.push(norm);
+        }
     }
 }
 
@@ -1854,9 +1953,19 @@ fn push_normalized_ignore(dst: &mut Vec<String>, raw: &str) {
 ///
 /// Stops scanning at `--` (end of options) and skips argument values belonging to known pytest
 /// options that require a separate parameter. Preserves significant leading/trailing whitespace
-/// in already-tokenized arguments (for example `tests\ ` or native TOML array entries).
+/// in already-tokenized arguments (for example `tests\ ` or native TOML array entries). Uses the
+/// host platform's path-separator and case-dedup rules (`cfg!(windows)`).
 #[must_use]
 pub fn extract_ignores_from_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    extract_ignores_from_args_for_platform(args, cfg!(windows))
+}
+
+/// Deterministic platform-parameterized variant of [`extract_ignores_from_args`].
+#[must_use]
+pub fn extract_ignores_from_args_for_platform(
+    args: &[String],
+    windows_paths: bool,
+) -> (Vec<String>, Vec<String>) {
     let mut ignores = Vec::new();
     let mut ignore_globs = Vec::new();
     let mut i = 0usize;
@@ -1874,17 +1983,17 @@ pub fn extract_ignores_from_args(args: &[String]) -> (Vec<String>, Vec<String>) 
             }
             if !next.starts_with('-') {
                 if arg == "--ignore" {
-                    push_normalized_ignore(&mut ignores, next);
+                    push_normalized_ignore(&mut ignores, next, windows_paths);
                 } else {
-                    push_normalized_ignore(&mut ignore_globs, next);
+                    push_normalized_ignore(&mut ignore_globs, next, windows_paths);
                 }
                 i += 2;
                 continue;
             }
         } else if let Some(raw) = arg.strip_prefix("--ignore=") {
-            push_normalized_ignore(&mut ignores, raw);
+            push_normalized_ignore(&mut ignores, raw, windows_paths);
         } else if let Some(raw) = arg.strip_prefix("--ignore-glob=") {
-            push_normalized_ignore(&mut ignore_globs, raw);
+            push_normalized_ignore(&mut ignore_globs, raw, windows_paths);
         } else if addopts_option_takes_separate_value(arg)
             && let Some(next) = args.get(i + 1)
         {

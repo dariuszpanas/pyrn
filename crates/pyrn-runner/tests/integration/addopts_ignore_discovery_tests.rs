@@ -514,4 +514,46 @@ fn runner_discovery_matches_pytest_root_glob_testpaths_and_shlex_semantics() {
             .unwrap()
             .is_empty()
     );
+
+    // 3. Host-platform backslash & `normcase` parity (`PRRT_kwDOV9gUg87AZTKv` / `PRRT_kwDOV9gUg87AZTKy`).
+    let plat_dir = tempfile::tempdir().expect("tempdir plat");
+    let plat_root = plat_dir.path();
+    fs::create_dir_all(plat_root.join("tests/generated")).unwrap();
+    fs::write(
+        plat_root.join("pyproject.toml"),
+        br#"[tool.pytest]
+addopts = ['--ignore=tests\generated', '--ignore-glob=tests/test_[!A-Z]*.py']
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plat_root.join("tests/generated/test_g.py"),
+        "def test_g(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        plat_root.join("tests/test_lower.py"),
+        "def test_l(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        plat_root.join("tests/test_Upper.py"),
+        "def test_u(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        plat_root.join("tests/test_1.py"),
+        "def test_1(): assert True\n",
+    )
+    .unwrap();
+    let expected_plat = if cfg!(windows) {
+        vec!["tests/test_Upper.py", "tests/test_lower.py"]
+    } else {
+        vec!["tests/generated/test_g.py", "tests/test_Upper.py"]
+    };
+    let loaded_plat = PyrnConfig::load_from_dir(plat_root);
+    for base in [&loaded_plat, &PyrnConfig::default()] {
+        let found = discover_test_files(plat_root, &[], None, base).expect("discover plat");
+        assert_eq!(rels(&found), expected_plat);
+    }
 }
