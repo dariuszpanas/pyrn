@@ -4,7 +4,7 @@
 //! 1. In-process inside host services or library embedders directly over in-memory trees (zero checkout).
 //! 2. Locally via `pyrn-runner` and `pyrn-cli`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -89,12 +89,68 @@ impl SymbolFilter {
 
 /// Shared forward proof for selection and cache keys. A Python dependency can be both
 /// executed through a symbol filter and observed as bytes through an asset edge.
-pub(crate) struct DependencyClosure {
-    pub paths: BTreeMap<String, SymbolFilter>,
-    pub raw_sources: BTreeSet<String>,
+/// Prefix used by internal virtual Django category hub nodes (`O(T + M)` representation).
+pub const DJANGO_HUB_PREFIX: &str = "__pyrn_django_hub__:";
+
+const HUB_DJANGO_MODELS: &str = "__pyrn_django_hub__:models";
+const HUB_DJANGO_MIGRATIONS: &str = "__pyrn_django_hub__:migrations";
+const HUB_DJANGO_SETTINGS: &str = "__pyrn_django_hub__:settings";
+const HUB_DJANGO_BACKENDS: &str = "__pyrn_django_hub__:backends";
+const HUB_DJANGO_ADMIN: &str = "__pyrn_django_hub__:admin";
+const HUB_DJANGO_ADMIN_TEMPLATES: &str = "__pyrn_django_hub__:admin_templates";
+const HUB_DJANGO_URLS_TEMPLATES: &str = "__pyrn_django_hub__:urls_templates";
+
+/// Return `true` if `path` is an internal virtual Django category hub node rather than a
+/// repository file path.
+#[must_use]
+pub fn is_virtual_hub_node(path: &str) -> bool {
+    path.starts_with(DJANGO_HUB_PREFIX)
+}
+
+pub(crate) struct IndexedClosure {
+    pub visited: Vec<Option<(bool, bool, SymbolFilter)>>,
+    pub raw_source_flags: Vec<bool>,
     pub source_introspection: bool,
-    pub unresolved_namespaces: BTreeSet<String>,
-    pub parse_fallbacks: BTreeSet<String>,
+    pub has_unresolved_ns: bool,
+    pub unresolved_ns_flags: Vec<bool>,
+    pub parse_fallback_flags: Vec<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NodeMeta {
+    pub is_py: bool,
+    pub is_hub: bool,
+    pub is_pkg_init: bool,
+    pub parse_fallback: bool,
+    pub uses_source_introspection: bool,
+    pub uses_unresolved_namespace: bool,
+    pub can_exec_assets: bool,
+    pub raw_hash: Option<String>,
+    pub py_raw_hash: String,
+    pub ast_hash: String,
+    pub preamble_hash: String,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledEdge {
+    next_id: u32,
+    allows_restricted: bool,
+    only_repo_asset: bool,
+    has_asset_kind: bool,
+    only_settings: bool,
+    pure_import_kinds: bool,
+    symbols: SymbolFilter,
+    caller_symbols: Option<BTreeSet<String>>,
+    local_bindings: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl CompiledEdge {
+    fn local_names_for<'a>(&'a self, orig: &'a str) -> Vec<&'a str> {
+        match self.local_bindings.get(orig) {
+            Some(set) if !set.is_empty() => set.iter().map(String::as_str).collect(),
+            _ => vec![orig],
+        }
+    }
 }
 
 /// Metadata attached to a directed dependency edge `from -> to`.
@@ -350,6 +406,26 @@ pub struct DependencyGraph {
     pub(crate) helm_chart_roots: BTreeSet<String>,
     /// Test file -> execution-reachable files with unbounded reflective namespace access.
     unresolved_namespace_test_files: BTreeMap<String, BTreeSet<String>>,
+    /// Test files using Django database fixtures/markers (`@pytest.mark.django_db`, `db`, etc.).
+    django_db_test_files: BTreeSet<String>,
+    /// Target paths with at least one incoming `RepoAssetLiteral`/`RepoAssetDirPrefix`/`DynamicTraceAsset` edge.
+    has_asset_incoming: BTreeSet<String>,
+    /// Test files that can reach at least one `uses_source_introspection` module via non-terminal edges.
+    potential_source_introspection_test_files: BTreeSet<String>,
+    /// Precomputed test-reachable unresolved dynamic importer summary.
+    dynamic_importer_analysis: DynamicImporterAnalysis,
+    /// Precomputed test-reachable dynamic asset-execution / parse-fallback summary.
+    dynamic_asset_exec_analysis: DynamicImporterAnalysis,
+    /// Lexicographically sorted node universe (`0..node_names.len()`) for allocation-free closures.
+    pub(crate) node_names: Vec<String>,
+    /// Fast `node_name -> u32` lookup table.
+    pub(crate) node_index: HashMap<String, u32>,
+    /// Dense per-node metadata & pre-extracted hashes aligned with `node_names`.
+    pub(crate) node_meta: Vec<NodeMeta>,
+    /// Compiled integer forward adjacency list aligned with `node_names`.
+    fwd_adj: Vec<Vec<CompiledEdge>>,
+    /// Precomputed multi-source reachability from `tests_by_file` (`O(1)` `has_reachable_test`).
+    test_reachable: Vec<bool>,
 }
 
 /// One impacted test file with explainable dependency reasons.
@@ -728,6 +804,7 @@ impl DependencyGraph {
         }
 
         let mut type_checking_targets: BTreeSet<String> = BTreeSet::new();
+        let mut settings_hub_consumers: Vec<String> = Vec::new();
 
         for (rel, parsed) in &py_files {
             let is_cf = is_conftest_path(rel);
@@ -946,16 +1023,7 @@ impl DependencyGraph {
             }
             if is_django_project && parsed.uses_django_settings && !django_conf_files.contains(rel)
             {
-                for s in &django_conf_files {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        s,
-                        EdgeKind::DjangoSettings,
-                        SymbolFilter::All,
-                        None,
-                    );
-                }
+                settings_hub_consumers.push(rel.clone());
             }
 
             // 5e. Repo-relative non-Python asset & directory literals.
@@ -1161,6 +1229,13 @@ impl DependencyGraph {
         let mut tests = Vec::new();
         let mut tests_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut test_safety = Vec::new();
+        let mut django_db_test_files: BTreeSet<String> = BTreeSet::new();
+        let mut models_hub_consumers: Vec<String> = Vec::new();
+        let mut migrations_hub_consumers: Vec<String> = Vec::new();
+        let mut backends_hub_consumers: Vec<String> = Vec::new();
+        let mut admin_hub_consumers: Vec<String> = Vec::new();
+        let mut admin_tpl_hub_consumers: Vec<String> = Vec::new();
+        let mut urls_tpl_hub_consumers: Vec<String> = Vec::new();
 
         for (rel, parsed) in &py_files {
             let in_testpaths = config.project.testpaths.is_empty()
@@ -1343,119 +1418,32 @@ impl DependencyGraph {
                 parsed.uses_django_settings || seen_fixtures.contains("settings");
 
             if is_django_project {
+                let mut needs_settings_hub = false;
                 if file_uses_db {
-                    for m in &django_models_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            m,
-                            EdgeKind::DjangoDbModels,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
-                    for mig in &django_migration_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            mig,
-                            EdgeKind::DjangoDbMigrations,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
-                    for s in &django_conf_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            s,
-                            EdgeKind::DjangoSettings,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
+                    django_db_test_files.insert(rel.clone());
+                    models_hub_consumers.push(rel.clone());
+                    migrations_hub_consumers.push(rel.clone());
+                    needs_settings_hub = true;
                 } else if file_uses_settings {
-                    for s in &django_conf_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            s,
-                            EdgeKind::DjangoSettings,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
+                    needs_settings_hub = true;
                 }
 
                 if parsed.uses_django_tasks {
-                    for b in &django_backend_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            b,
-                            EdgeKind::StaticImport,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
+                    backends_hub_consumers.push(rel.clone());
                 }
 
                 if file_uses_admin {
-                    for a in &django_admin_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            a,
-                            EdgeKind::DjangoAdmin,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
-                    for t in &django_template_files {
-                        if t.contains("admin") {
-                            add_edge(
-                                &mut forward_deps,
-                                rel,
-                                t,
-                                EdgeKind::DjangoUrlsTemplates,
-                                SymbolFilter::All,
-                                None,
-                            );
-                        }
-                    }
+                    admin_hub_consumers.push(rel.clone());
+                    admin_tpl_hub_consumers.push(rel.clone());
                 }
 
                 if file_uses_urls_templates {
-                    for u in &django_url_view_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            u,
-                            EdgeKind::DjangoUrlsTemplates,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
-                    for t in &django_template_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            t,
-                            EdgeKind::DjangoUrlsTemplates,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
-                    for s in &django_conf_files {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            s,
-                            EdgeKind::DjangoSettings,
-                            SymbolFilter::All,
-                            None,
-                        );
-                    }
+                    urls_tpl_hub_consumers.push(rel.clone());
+                    needs_settings_hub = true;
+                }
+
+                if needs_settings_hub && !django_conf_files.contains(rel) {
+                    settings_hub_consumers.push(rel.clone());
                 }
             }
 
@@ -1464,6 +1452,71 @@ impl DependencyGraph {
                 tests.push(t.clone());
                 tests_by_file.entry(rel.clone()).or_default().push(idx);
             }
+        }
+
+        // Materialize `O(T + M)` virtual Django category hubs (replacing `O(T * M)` Cartesian edges).
+        if is_django_project {
+            let mut wire_hub =
+                |hub: &str, kind: EdgeKind, consumers: &[String], targets: &BTreeSet<String>| {
+                    if consumers.is_empty() || targets.is_empty() {
+                        return;
+                    }
+                    for c in consumers {
+                        add_edge(&mut forward_deps, c, hub, kind, SymbolFilter::All, None);
+                    }
+                    for t in targets {
+                        add_edge(&mut forward_deps, hub, t, kind, SymbolFilter::All, None);
+                    }
+                };
+            wire_hub(
+                HUB_DJANGO_MODELS,
+                EdgeKind::DjangoDbModels,
+                &models_hub_consumers,
+                &django_models_files,
+            );
+            wire_hub(
+                HUB_DJANGO_MIGRATIONS,
+                EdgeKind::DjangoDbMigrations,
+                &migrations_hub_consumers,
+                &django_migration_files,
+            );
+            wire_hub(
+                HUB_DJANGO_SETTINGS,
+                EdgeKind::DjangoSettings,
+                &settings_hub_consumers,
+                &django_conf_files,
+            );
+            wire_hub(
+                HUB_DJANGO_BACKENDS,
+                EdgeKind::StaticImport,
+                &backends_hub_consumers,
+                &django_backend_files,
+            );
+            wire_hub(
+                HUB_DJANGO_ADMIN,
+                EdgeKind::DjangoAdmin,
+                &admin_hub_consumers,
+                &django_admin_files,
+            );
+            let django_admin_templates: BTreeSet<String> = django_template_files
+                .iter()
+                .filter(|t| t.contains("admin"))
+                .cloned()
+                .collect();
+            wire_hub(
+                HUB_DJANGO_ADMIN_TEMPLATES,
+                EdgeKind::DjangoUrlsTemplates,
+                &admin_tpl_hub_consumers,
+                &django_admin_templates,
+            );
+            let mut django_urls_and_templates = django_url_view_files.clone();
+            django_urls_and_templates.extend(django_template_files.iter().cloned());
+            wire_hub(
+                HUB_DJANGO_URLS_TEMPLATES,
+                EdgeKind::DjangoUrlsTemplates,
+                &urls_tpl_hub_consumers,
+                &django_urls_and_templates,
+            );
         }
 
         // 7. Merge dynamic traces (if provided) into forward edges & dir watchers
@@ -1593,34 +1646,218 @@ impl DependencyGraph {
             }
         }
 
-        // 7b. Compute per-test CacheSafety AFTER all static, conftest, fixture, and dynamic edges
-        //     are wired so `env_vars_read` from transitive production modules & `conftest.py`
-        //     files (import-time & collection-time `os.environ` reads) are included in CAS keys!
-        let mut file_transitive_env_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for tf in tests_by_file.keys() {
-            let mut env_set: BTreeSet<String> = BTreeSet::new();
-            let mut seen_py: BTreeSet<String> = BTreeSet::new();
-            let mut q_py: VecDeque<String> = VecDeque::new();
-            seen_py.insert(tf.clone());
-            q_py.push_back(tf.clone());
-            while let Some(curr) = q_py.pop_front() {
-                if let Some(p) = py_files.get(&curr) {
-                    for k in &p.env_vars_read {
-                        env_set.insert(k.clone());
-                    }
+        // 7b. Build reverse dependency adjacency map & dense integer graph index BEFORE
+        //     propagating transitive `env_vars_read`, reachability, and safety taints.
+        let mut reverse_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut has_asset_incoming: BTreeSet<String> = BTreeSet::new();
+        let mut all_node_set: BTreeSet<String> = BTreeSet::new();
+        for k in raw_hashes.keys() {
+            all_node_set.insert(k.clone());
+        }
+        for k in py_files.keys() {
+            all_node_set.insert(k.clone());
+        }
+        for k in tests_by_file.keys() {
+            all_node_set.insert(k.clone());
+        }
+        for (from, deps) in &forward_deps {
+            all_node_set.insert(from.clone());
+            for (to, detail) in deps {
+                all_node_set.insert(to.clone());
+                reverse_deps
+                    .entry(to.clone())
+                    .or_default()
+                    .insert(from.clone());
+                if !is_virtual_hub_node(to)
+                    && detail.kinds.iter().any(|kind| {
+                        matches!(
+                            kind,
+                            EdgeKind::RepoAssetLiteral
+                                | EdgeKind::RepoAssetDirPrefix
+                                | EdgeKind::DynamicTraceAsset
+                        )
+                    })
+                {
+                    has_asset_incoming.insert(to.clone());
                 }
-                if let Some(deps) = forward_deps.get(&curr) {
-                    for (next, detail) in deps {
-                        if !edge_is_only_repo_asset(detail)
-                            && py_files.contains_key(next)
-                            && seen_py.insert(next.clone())
-                        {
-                            q_py.push_back(next.clone());
-                        }
+            }
+        }
+
+        let node_names: Vec<String> = all_node_set.into_iter().collect();
+        let num_nodes = node_names.len();
+        let mut node_index: HashMap<String, u32> = HashMap::with_capacity(num_nodes);
+        let mut node_meta: Vec<NodeMeta> = Vec::with_capacity(num_nodes);
+        for (idx, name) in node_names.iter().enumerate() {
+            node_index.insert(name.clone(), idx as u32);
+            let is_hub = is_virtual_hub_node(name);
+            let py = py_files.get(name);
+            let raw_h = raw_hashes.get(name).cloned();
+            node_meta.push(NodeMeta {
+                is_py: py.is_some(),
+                is_hub,
+                is_pkg_init: name == "__init__.py" || name.ends_with("/__init__.py"),
+                parse_fallback: py.is_some_and(|p| p.parse_fallback),
+                uses_source_introspection: py.is_some_and(|p| p.uses_source_introspection),
+                uses_unresolved_namespace: py.is_some_and(|p| p.uses_unresolved_namespace),
+                can_exec_assets: if is_hub {
+                    false
+                } else {
+                    py.map(|p| p.parse_fallback || p.uses_dynamic_file_exec)
+                        .unwrap_or(true)
+                },
+                raw_hash: raw_h,
+                py_raw_hash: py.map(|p| p.raw_hash.clone()).unwrap_or_default(),
+                ast_hash: py.map(|p| p.ast_hash.clone()).unwrap_or_default(),
+                preamble_hash: py
+                    .map(|p| p.module_preamble_hash.clone())
+                    .unwrap_or_default(),
+            });
+        }
+
+        let mut fwd_adj: Vec<Vec<CompiledEdge>> = vec![Vec::new(); num_nodes];
+        // Reverse adjacency `(caller_id, is_non_transitive_asset_edge)` for fast multi-source reverse BFS.
+        let mut rev_exec_adj: Vec<Vec<(u32, bool)>> = vec![Vec::new(); num_nodes];
+        for (from, deps) in &forward_deps {
+            let from_id = node_index[from];
+            let from_meta = &node_meta[from_id as usize];
+            let adj_list = &mut fwd_adj[from_id as usize];
+            adj_list.reserve(deps.len());
+            for (to, detail) in deps {
+                let to_id = node_index[to];
+                let to_meta = &node_meta[to_id as usize];
+                let only_repo_asset = edge_is_only_repo_asset(detail);
+                let non_transitive_asset =
+                    only_repo_asset && to_meta.is_py && !from_meta.can_exec_assets;
+                rev_exec_adj[to_id as usize].push((from_id, non_transitive_asset));
+                adj_list.push(CompiledEdge {
+                    next_id: to_id,
+                    allows_restricted: detail.kinds.contains(&EdgeKind::StaticImport)
+                        || detail.kinds.contains(&EdgeKind::PackageInit),
+                    only_repo_asset,
+                    has_asset_kind: detail.kinds.iter().any(|k| {
+                        matches!(
+                            k,
+                            EdgeKind::RepoAssetLiteral
+                                | EdgeKind::RepoAssetDirPrefix
+                                | EdgeKind::DynamicTraceAsset
+                        )
+                    }),
+                    only_settings: detail.kinds.len() == 1
+                        && detail.kinds.contains(&EdgeKind::DjangoSettings),
+                    pure_import_kinds: detail.kinds.iter().all(|k| {
+                        matches!(
+                            k,
+                            EdgeKind::StaticImport | EdgeKind::LazyImport | EdgeKind::PackageInit
+                        )
+                    }),
+                    symbols: detail.symbols.clone(),
+                    caller_symbols: detail.caller_symbols.clone(),
+                    local_bindings: detail.local_bindings.clone(),
+                });
+            }
+        }
+
+        // Precompute `test_reachable` via a single O(V + E) multi-source BFS from `tests_by_file`.
+        let mut test_reachable = vec![false; num_nodes];
+        let mut tr_queue: VecDeque<u32> = VecDeque::new();
+        for tf in tests_by_file.keys() {
+            if let Some(&id) = node_index.get(tf)
+                && !test_reachable[id as usize]
+            {
+                test_reachable[id as usize] = true;
+                tr_queue.push_back(id);
+            }
+        }
+        while let Some(curr_id) = tr_queue.pop_front() {
+            for edge in &fwd_adj[curr_id as usize] {
+                if !test_reachable[edge.next_id as usize] {
+                    test_reachable[edge.next_id as usize] = true;
+                    tr_queue.push_back(edge.next_id);
+                }
+            }
+        }
+
+        // Precompute `potential_source_introspection_test_files` via multi-source reverse BFS.
+        let mut potential_source_introspection_test_files: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut seen_si = vec![false; num_nodes];
+            let mut q_si: VecDeque<u32> = VecDeque::new();
+            for (idx, meta) in node_meta.iter().enumerate() {
+                if meta.uses_source_introspection {
+                    seen_si[idx] = true;
+                    q_si.push_back(idx as u32);
+                }
+            }
+            while let Some(curr_id) = q_si.pop_front() {
+                let curr_name = &node_names[curr_id as usize];
+                if tests_by_file.contains_key(curr_name) {
+                    potential_source_introspection_test_files.insert(curr_name.clone());
+                }
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !non_trans_asset && !seen_si[caller_id as usize] {
+                        seen_si[caller_id as usize] = true;
+                        q_si.push_back(caller_id);
                     }
                 }
             }
-            file_transitive_env_keys.insert(tf.clone(), env_set);
+        }
+
+        // 7c. Propagate transitive `env_vars_read` from the (typically sparse) set of Python files
+        //     that read `os.environ` back to reaching test files via reverse BFS over `py_files` + hubs!
+        let mut file_transitive_env_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let env_sources: Vec<(u32, &Vec<String>)> = py_files
+            .iter()
+            .filter(|(_, p)| !p.env_vars_read.is_empty())
+            .filter_map(|(f, p)| node_index.get(f).map(|&id| (id, &p.env_vars_read)))
+            .collect();
+        if !env_sources.is_empty() {
+            // Reverse edges limited strictly to `(py_files || hub)` and `!only_repo_asset`,
+            // preserving 100% equivalence with per-test forward Python env walks.
+            let mut rev_py_env_adj: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
+            for (caller_id, edges) in fwd_adj.iter().enumerate() {
+                let caller_meta = &node_meta[caller_id];
+                if !caller_meta.is_py && !caller_meta.is_hub {
+                    continue;
+                }
+                for edge in edges {
+                    let next_meta = &node_meta[edge.next_id as usize];
+                    if !edge.only_repo_asset && (next_meta.is_py || next_meta.is_hub) {
+                        rev_py_env_adj[edge.next_id as usize].push(caller_id as u32);
+                    }
+                }
+            }
+            let reached_per_source: Vec<(&Vec<String>, Vec<u32>)> = env_sources
+                .par_iter()
+                .map(|&(src_id, keys)| {
+                    let mut seen = vec![false; num_nodes];
+                    let mut q = VecDeque::new();
+                    let mut hit_test_ids = Vec::new();
+                    seen[src_id as usize] = true;
+                    q.push_back(src_id);
+                    while let Some(curr_id) = q.pop_front() {
+                        if tests_by_file.contains_key(&node_names[curr_id as usize]) {
+                            hit_test_ids.push(curr_id);
+                        }
+                        for &caller_id in &rev_py_env_adj[curr_id as usize] {
+                            if !seen[caller_id as usize] {
+                                seen[caller_id as usize] = true;
+                                q.push_back(caller_id);
+                            }
+                        }
+                    }
+                    (keys, hit_test_ids)
+                })
+                .collect();
+            for (keys, hit_test_ids) in reached_per_source {
+                for tf_id in hit_test_ids {
+                    let entry = file_transitive_env_keys
+                        .entry(node_names[tf_id as usize].clone())
+                        .or_default();
+                    for k in keys {
+                        entry.insert(k.clone());
+                    }
+                }
+            }
         }
 
         for t in &tests {
@@ -1687,17 +1924,6 @@ impl DependencyGraph {
             test_safety.push(safety);
         }
 
-        // 8. Build reverse dependency adjacency map
-        let mut reverse_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (from, deps) in &forward_deps {
-            for to in deps.keys() {
-                reverse_deps
-                    .entry(to.clone())
-                    .or_default()
-                    .insert(from.clone());
-            }
-        }
-
         // Modules referenced strictly inside `if TYPE_CHECKING:` with zero runtime dependents.
         let type_checking_only_files: BTreeSet<String> = type_checking_targets
             .into_iter()
@@ -1747,6 +1973,33 @@ impl DependencyGraph {
             total_ms,
         };
 
+        // Narrow candidate test files for `unresolved_namespace` / `parse_fallback` closure proofs
+        // via a fast multi-source reverse BFS before constructing `graph`.
+        let mut candidate_taint_test_files: Vec<String> = Vec::new();
+        {
+            let mut seen_taint = vec![false; num_nodes];
+            let mut q_taint: VecDeque<u32> = VecDeque::new();
+            for (idx, meta) in node_meta.iter().enumerate() {
+                if meta.uses_unresolved_namespace || meta.parse_fallback {
+                    seen_taint[idx] = true;
+                    q_taint.push_back(idx as u32);
+                }
+            }
+            while let Some(curr_id) = q_taint.pop_front() {
+                let curr_name = &node_names[curr_id as usize];
+                if tests_by_file.contains_key(curr_name) {
+                    candidate_taint_test_files.push(curr_name.clone());
+                }
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !non_trans_asset && !seen_taint[caller_id as usize] {
+                        seen_taint[caller_id as usize] = true;
+                        q_taint.push_back(caller_id);
+                    }
+                }
+            }
+            candidate_taint_test_files.sort();
+        }
+
         let mut graph = Self {
             config,
             timings,
@@ -1771,26 +2024,44 @@ impl DependencyGraph {
             is_django_project,
             helm_chart_roots,
             unresolved_namespace_test_files: BTreeMap::new(),
+            django_db_test_files,
+            has_asset_incoming,
+            potential_source_introspection_test_files,
+            dynamic_importer_analysis: DynamicImporterAnalysis::default(),
+            dynamic_asset_exec_analysis: DynamicImporterAnalysis::default(),
+            node_names,
+            node_index,
+            node_meta,
+            fwd_adj,
+            test_reachable,
         };
-        let has_unresolved_namespaces =
-            graph.py_files.values().any(|p| p.uses_unresolved_namespace);
-        let has_parse_fallbacks = graph.timings.py_parse_fallbacks > 0;
-        if has_unresolved_namespaces || has_parse_fallbacks {
-            let test_files: Vec<_> = graph.tests_by_file.keys().cloned().collect();
-            let closure_taints: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = test_files
-                .par_iter()
-                .filter_map(|tf| {
-                    let closure = graph.dependency_closure(tf, graph.config.symbol_level_tia);
-                    (!closure.unresolved_namespaces.is_empty()
-                        || !closure.parse_fallbacks.is_empty())
-                    .then(|| {
-                        (
-                            tf.clone(),
-                            (closure.unresolved_namespaces, closure.parse_fallbacks),
-                        )
+        graph.dynamic_importer_analysis = graph.compute_unresolved_dynamic_importer_analysis(true);
+        graph.dynamic_asset_exec_analysis =
+            graph.compute_unresolved_dynamic_importer_analysis(false);
+
+        if !candidate_taint_test_files.is_empty() {
+            let closure_taints: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+                candidate_taint_test_files
+                    .par_iter()
+                    .filter_map(|tf| {
+                        let indexed =
+                            graph.dependency_closure_indexed(tf, graph.config.symbol_level_tia)?;
+                        let mut ns_files = BTreeSet::new();
+                        let mut fb_files = BTreeSet::new();
+                        for (i, &flag) in indexed.unresolved_ns_flags.iter().enumerate() {
+                            if flag && !graph.node_meta[i].is_hub {
+                                ns_files.insert(graph.node_names[i].clone());
+                            }
+                        }
+                        for (i, &flag) in indexed.parse_fallback_flags.iter().enumerate() {
+                            if flag && !graph.node_meta[i].is_hub {
+                                fb_files.insert(graph.node_names[i].clone());
+                            }
+                        }
+                        (!ns_files.is_empty() || !fb_files.is_empty())
+                            .then(|| (tf.clone(), (ns_files, fb_files)))
                     })
-                })
-                .collect();
+                    .collect();
             for (tf, (ns_files, _)) in &closure_taints {
                 if !ns_files.is_empty() {
                     graph
@@ -1842,58 +2113,90 @@ impl DependencyGraph {
         start_file: &str,
         symbol_aware: bool,
     ) -> BTreeMap<String, SymbolFilter> {
-        self.dependency_closure(start_file, symbol_aware).paths
+        let Some(indexed) = self.dependency_closure_indexed(start_file, symbol_aware) else {
+            let mut paths = BTreeMap::new();
+            if !is_virtual_hub_node(start_file) {
+                paths.insert(start_file.to_owned(), SymbolFilter::All);
+            }
+            return paths;
+        };
+        let mut paths = BTreeMap::new();
+        for (i, slot) in indexed.visited.into_iter().enumerate() {
+            if self.node_meta[i].is_hub {
+                continue;
+            }
+            if let Some((_r, _exp, filter)) = slot {
+                paths.insert(self.node_names[i].clone(), filter);
+            }
+        }
+        paths
     }
 
-    pub(crate) fn dependency_closure(
+    pub(crate) fn dependency_closure_indexed(
         &self,
         start_file: &str,
         symbol_aware: bool,
-    ) -> DependencyClosure {
-        let mut closure = self.walk_dependency_closure(start_file, symbol_aware);
-        if closure.source_introspection || !closure.unresolved_namespaces.is_empty() {
+    ) -> Option<IndexedClosure> {
+        let &start_id = self.node_index.get(start_file)?;
+        let mut closure = self.walk_dependency_closure_indexed(start_id, symbol_aware);
+        if closure.source_introspection || closure.has_unresolved_ns {
             // A helper may inspect an object supplied by its caller, including a dependency
             // reached through a sibling edge. Without argument-level dataflow, the entire
             // executable closure is observable. Repeat without symbol pruning so selection
             // and hashing use the same conservative dependency set.
             if symbol_aware {
-                closure = self.walk_dependency_closure(start_file, false);
+                closure = self.walk_dependency_closure_indexed(start_id, false);
             }
             if closure.source_introspection {
-                closure.raw_sources.extend(closure.paths.keys().cloned());
+                for (i, slot) in closure.visited.iter().enumerate() {
+                    if slot.is_some() && !self.node_meta[i].is_hub {
+                        closure.raw_source_flags[i] = true;
+                    }
+                }
             }
         }
-        closure
+        Some(closure)
     }
 
-    fn walk_dependency_closure(&self, start_file: &str, symbol_aware: bool) -> DependencyClosure {
-        // Maps node -> (only_via_synthetic_settings, expanded_transitive, merged_symbol_filter)
-        let mut visited: BTreeMap<String, (bool, bool, SymbolFilter)> = BTreeMap::new();
-        let mut raw_sources = BTreeSet::new();
+    fn walk_dependency_closure_indexed(&self, start_id: u32, symbol_aware: bool) -> IndexedClosure {
+        let n = self.node_names.len();
+        // Maps node_id -> (only_via_synthetic_settings, expanded_transitive, merged_symbol_filter)
+        let mut visited: Vec<Option<(bool, bool, SymbolFilter)>> = vec![None; n];
+        let mut raw_source_flags = vec![false; n];
         let mut source_introspection = false;
-        let mut unresolved_namespaces = BTreeSet::new();
-        let mut parse_fallbacks = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(start_file.to_string(), (false, true, SymbolFilter::All));
-        queue.push_back((start_file.to_string(), false, SymbolFilter::All));
+        let mut has_unresolved_ns = false;
+        let mut unresolved_ns_flags = vec![false; n];
+        let mut parse_fallback_flags = vec![false; n];
+        let mut queue: VecDeque<(u32, bool, SymbolFilter)> = VecDeque::new();
+        visited[start_id as usize] = Some((false, true, SymbolFilter::All));
+        queue.push_back((start_id, false, SymbolFilter::All));
 
-        while let Some((curr, restricted, curr_filter)) = queue.pop_front() {
-            let curr_parsed = self.py_files.get(&curr);
-            // Only expanded (executed) nodes can activate introspection. Reading a Python
-            // file as data must not execute the introspection calls or imports it contains.
-            source_introspection |= curr_parsed.is_some_and(|p| p.uses_source_introspection);
-            if curr_parsed.is_some_and(|p| p.uses_unresolved_namespace) {
-                unresolved_namespaces.insert(curr.clone());
+        while let Some((curr_id, restricted, curr_filter)) = queue.pop_front() {
+            let cid = curr_id as usize;
+            let meta = &self.node_meta[cid];
+            if !meta.is_hub {
+                // Only expanded (executed) nodes can activate introspection. Reading a Python
+                // file as data must not execute the introspection calls or imports it contains.
+                source_introspection |= meta.uses_source_introspection;
+                if meta.uses_unresolved_namespace {
+                    has_unresolved_ns = true;
+                    unresolved_ns_flags[cid] = true;
+                }
+                if meta.parse_fallback {
+                    parse_fallback_flags[cid] = true;
+                }
             }
-            if curr_parsed.is_some_and(|p| p.parse_fallback) {
-                parse_fallbacks.insert(curr.clone());
-            }
-            let Some(neighbors) = self.forward_deps.get(&curr) else {
+
+            let edges = &self.fwd_adj[cid];
+            if edges.is_empty() {
                 continue;
+            }
+
+            let curr_parsed = if !meta.is_hub && meta.is_py {
+                self.py_files.get(&self.node_names[cid])
+            } else {
+                None
             };
-            let curr_can_exec_assets = curr_parsed
-                .map(|p| p.parse_fallback || p.uses_dynamic_file_exec)
-                .unwrap_or(true);
             let active_caller_syms: Option<BTreeSet<String>> = match (&curr_filter, curr_parsed) {
                 (SymbolFilter::Named(s), Some(p)) if symbol_aware && !p.parse_fallback => {
                     if s.iter().all(|name| p.symbols.contains_key(name)) {
@@ -1920,73 +2223,45 @@ impl DependencyGraph {
                 _ => None,
             };
 
-            for (next, detail) in neighbors {
-                if restricted
-                    && !detail.kinds.contains(&EdgeKind::StaticImport)
-                    && !detail.kinds.contains(&EdgeKind::PackageInit)
-                {
+            for edge in edges {
+                if restricted && !meta.is_hub && !edge.allows_restricted {
                     continue;
                 }
                 // If caller `curr` is only needed for `active_caller_syms`, and edge `curr -> next`
                 // occurs strictly inside local functions disjoint from `active_caller_syms`, skip!
                 if let (Some(active), Some(caller_syms)) =
-                    (&active_caller_syms, &detail.caller_symbols)
+                    (&active_caller_syms, &edge.caller_symbols)
                     && !caller_syms.is_empty()
                     && caller_syms.is_disjoint(active)
                 {
                     continue;
                 }
 
-                // Non-executing callers referencing another Python file solely via string path literals
-                // (`RepoAssetLiteral`/`RepoAssetDirPrefix`) depend on that file's direct bytes,
-                // not on its transitive Python imports. Non-Python template assets (e.g. Jinja2
-                // `child.html -> base.html`) remain expandable for full TIA/CAS duality.
-                let want_expand = !(edge_is_only_repo_asset(detail)
-                    && !curr_can_exec_assets
-                    && self.py_files.contains_key(next));
+                let nid = edge.next_id as usize;
+                let next_meta = &self.node_meta[nid];
+                let want_expand =
+                    !(edge.only_repo_asset && !meta.can_exec_assets && next_meta.is_py);
 
-                // A mixed import + asset edge still observes bytes. This applies at every
-                // depth, independently of whether the target's Python imports are expanded.
-                if detail.kinds.iter().any(|kind| {
-                    matches!(
-                        kind,
-                        EdgeKind::RepoAssetLiteral
-                            | EdgeKind::RepoAssetDirPrefix
-                            | EdgeKind::DynamicTraceAsset
-                    )
-                }) {
-                    raw_sources.insert(next.clone());
+                if edge.has_asset_kind && !next_meta.is_hub {
+                    raw_source_flags[nid] = true;
                 }
 
-                let edge_is_only_settings =
-                    detail.kinds.len() == 1 && detail.kinds.contains(&EdgeKind::DjangoSettings);
-                let next_restricted = restricted || edge_is_only_settings;
+                let next_restricted = restricted || (!meta.is_hub && edge.only_settings);
                 let next_filter = if !symbol_aware {
                     SymbolFilter::All
-                } else if let (
-                    Some(active),
-                    Some(curr_p),
-                    SymbolFilter::Named(imported_names),
-                    Some(next_p),
-                ) = (
-                    &active_caller_syms,
-                    curr_parsed,
-                    &detail.symbols,
-                    self.py_files.get(next),
-                ) && detail.caller_symbols.is_none()
+                } else if let (Some(active), Some(curr_p), SymbolFilter::Named(imported_names)) =
+                    (&active_caller_syms, curr_parsed, &edge.symbols)
+                    && edge.caller_symbols.is_none()
                     && !imported_names.is_empty()
-                    && !next_p.parse_fallback
-                    && detail.kinds.iter().all(|k| {
-                        matches!(
-                            k,
-                            EdgeKind::StaticImport | EdgeKind::LazyImport | EdgeKind::PackageInit
-                        )
-                    })
+                    && edge.pure_import_kinds
+                    && next_meta.is_py
+                    && !next_meta.parse_fallback
+                    && let Some(next_p) = self.py_files.get(&self.node_names[nid])
                     && imported_names
                         .iter()
                         .all(|n| next_p.symbols.contains_key(n))
                     && imported_names.iter().all(|n| {
-                        detail.local_names_for(n).iter().all(|ln| {
+                        edge.local_names_for(n).iter().all(|ln| {
                             matches!(
                                 curr_p.symbols.get(*ln).map(|d| d.kind),
                                 Some(SymbolKind::ImportedName)
@@ -1997,8 +2272,7 @@ impl DependencyGraph {
                     let used: BTreeSet<String> = imported_names
                         .iter()
                         .filter(|n| {
-                            detail
-                                .local_names_for(n)
+                            edge.local_names_for(n)
                                 .iter()
                                 .any(|ln| active.contains(*ln))
                         })
@@ -2010,15 +2284,12 @@ impl DependencyGraph {
                         SymbolFilter::Named(used)
                     }
                 } else {
-                    detail.symbols.clone()
+                    edge.symbols.clone()
                 };
 
-                let needs_visit = match visited.get_mut(next) {
+                let needs_visit = match &mut visited[nid] {
                     None => {
-                        visited.insert(
-                            next.clone(),
-                            (next_restricted, want_expand, next_filter.clone()),
-                        );
+                        visited[nid] = Some((next_restricted, want_expand, next_filter.clone()));
                         want_expand
                     }
                     Some((prev_restricted, prev_expanded, prev_filter)) => {
@@ -2042,21 +2313,19 @@ impl DependencyGraph {
                     }
                 };
                 if needs_visit {
-                    let (r, _exp, f) = visited[next].clone();
-                    queue.push_back((next.clone(), r, f));
+                    let (r, _exp, f) = visited[nid].as_ref().expect("visited set").clone();
+                    queue.push_back((edge.next_id, r, f));
                 }
             }
         }
 
-        DependencyClosure {
-            paths: visited
-                .into_iter()
-                .map(|(path, (_r, _exp, filter))| (path, filter))
-                .collect(),
-            raw_sources,
+        IndexedClosure {
+            visited,
+            raw_source_flags,
             source_introspection,
-            unresolved_namespaces,
-            parse_fallbacks,
+            has_unresolved_ns,
+            unresolved_ns_flags,
+            parse_fallback_flags,
         }
     }
 
@@ -2144,8 +2413,8 @@ impl DependencyGraph {
         }
 
         let mut impacted_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut cached_dyn_analysis: Option<DynamicImporterAnalysis> = None;
-        let mut cached_asset_exec_analysis: Option<DynamicImporterAnalysis> = None;
+        let dyn_info = &self.dynamic_importer_analysis;
+        let exec_info = &self.dynamic_asset_exec_analysis;
         let mut dynamic_fanout_triggered = false;
         let mut asset_exec_fanout_triggered = false;
         let mut effective_helm_roots = self.helm_chart_roots.clone();
@@ -2308,8 +2577,6 @@ impl DependencyGraph {
                     // `exempt_dynamic_imports`, though `parse_fallback` is never exemptible),
                     // without marking `del_matched_any` so unmapped deletions still fail closed
                     // under `unknown_path_policy=full`.
-                    let dyn_info = cached_dyn_analysis
-                        .get_or_insert_with(|| self.unresolved_dynamic_importer_analysis());
                     if !dyn_info.test_to_importers.is_empty() {
                         dynamic_fanout_triggered = true;
                         for (tf, importers) in &dyn_info.test_to_importers {
@@ -2327,8 +2594,6 @@ impl DependencyGraph {
                     // dynamic-file-exec callers and `parse_fallback` modules (which cannot extract
                     // static `asset_path_refs`), even when another static reader or safe-doc rule
                     // prevents `FullVerified`.
-                    let exec_info = cached_asset_exec_analysis
-                        .get_or_insert_with(|| self.unresolved_dynamic_asset_exec_analysis());
                     if !exec_info.test_to_importers.is_empty() {
                         asset_exec_fanout_triggered = true;
                         for (tf, importers) in &exec_info.test_to_importers {
@@ -2343,10 +2608,7 @@ impl DependencyGraph {
                     }
                 }
                 if !del_matched_any {
-                    let has_dyn_tests = is_deleted_py
-                        && cached_dyn_analysis
-                            .as_ref()
-                            .is_some_and(|info| !info.test_to_importers.is_empty());
+                    let has_dyn_tests = is_deleted_py && !dyn_info.test_to_importers.is_empty();
                     // Exempt unreferenced deleted TEST files (when all remaining Python files
                     // parsed cleanly and no unexempted test-reachable dynamic importers exist),
                     // unreferenced ignored files, and known unreferenced safe non-code/Helm files.
@@ -2395,13 +2657,15 @@ impl DependencyGraph {
             }
 
             let mut visited: BTreeMap<String, VisitState> = BTreeMap::new();
-            let mut queue: VecDeque<(String, usize, VisitState)> = VecDeque::new();
+            // `(curr_node, logical_depth, last_real_file, state)` so internal virtual Django hubs
+            // act as zero-hop edge compressors preserving exact `direct_dep:` / `transitive_dep:` reasons.
+            let mut queue: VecDeque<(String, usize, String, VisitState)> = VecDeque::new();
             let root_state = VisitState {
                 only_static_or_init: true,
                 affected_exports: initial_affected,
             };
             visited.insert(changed.clone(), root_state.clone());
-            queue.push_back((changed.clone(), 0, root_state));
+            queue.push_back((changed.clone(), 0, changed.clone(), root_state));
 
             // Directory / Git submodule gitlink expansion: when `changed` names an indexed
             // directory prefix (e.g. a Git submodule gitlink `"vendor_sub"`), seed the BFS
@@ -2431,18 +2695,26 @@ impl DependencyGraph {
                         .insert(sub_path.clone(), sub_state.clone())
                         .is_none()
                     {
-                        queue.push_back((sub_path, 0, sub_state));
+                        queue.push_back((sub_path.clone(), 0, sub_path, sub_state));
                     }
                 }
             }
 
-            while let Some((curr, depth, state)) = queue.pop_front() {
+            while let Some((curr, depth, last_real, state)) = queue.pop_front() {
                 let Some(dependents) = self.reverse_deps.get(&curr) else {
                     continue;
                 };
-                let curr_parsed = self.py_files.get(&curr);
+                let curr_is_hub = is_virtual_hub_node(&curr);
+                let curr_parsed = if curr_is_hub {
+                    None
+                } else {
+                    self.py_files.get(&curr)
+                };
 
                 for dep in dependents {
+                    if curr_is_hub && dep == changed {
+                        continue;
+                    }
                     let Some(detail) = self.forward_deps.get(dep).and_then(|m| m.get(&curr)) else {
                         continue;
                     };
@@ -2453,8 +2725,9 @@ impl DependencyGraph {
                     // Non-Python template assets (e.g. `base.html -> child.html -> app.py`) still
                     // propagate transitively.
                     if depth > 0
+                        && !curr_is_hub
                         && edge_is_only_repo_asset(detail)
-                        && self.py_files.contains_key(&curr)
+                        && curr_parsed.is_some()
                     {
                         let dep_can_exec_assets = self
                             .py_files
@@ -2466,32 +2739,32 @@ impl DependencyGraph {
                         }
                     }
 
-                    // 1. Symmetric DjangoSettings check
+                    // 1. Symmetric DjangoSettings check (enforced on entering the settings edge/hub;
+                    //    stepping out of a hub completes that single logical edge).
                     let only_synthetic_settings =
                         detail.kinds.len() == 1 && detail.kinds.contains(&EdgeKind::DjangoSettings);
-                    if only_synthetic_settings && !state.only_static_or_init {
+                    if !curr_is_hub && only_synthetic_settings && !state.only_static_or_init {
                         continue;
                     }
 
-                    let only_import_edges = detail.kinds.iter().all(|k| {
-                        matches!(
-                            k,
-                            EdgeKind::StaticImport
-                                | EdgeKind::LazyImport
-                                | EdgeKind::PackageInit
-                                | EdgeKind::StringModuleRef
-                        )
-                    });
+                    let dep_is_hub = is_virtual_hub_node(dep);
+                    let only_import_edges = !curr_is_hub
+                        && !dep_is_hub
+                        && detail.kinds.iter().all(|k| {
+                            matches!(
+                                k,
+                                EdgeKind::StaticImport
+                                    | EdgeKind::LazyImport
+                                    | EdgeKind::PackageInit
+                                    | EdgeKind::StringModuleRef
+                            )
+                        });
 
                     // 2. Sound symbol-level edge check (when `state.affected_exports` is `Some(aff)`)
                     let mut next_affected: Option<BTreeSet<String>> = None;
                     if let Some(ref aff) = state.affected_exports {
                         match detail.symbols {
                             SymbolFilter::PreambleOnly => {
-                                // Pure package-init edge (`from pkg.sibling import ...` triggering
-                                // `pkg/__init__.py`'s preamble): when `depth > 0`, `curr` itself was
-                                // NOT edited and its preamble does NOT call any affected symbol, so
-                                // sibling submodules cannot observe the change -> PRUNE!
                                 if depth > 0 {
                                     if self.has_reachable_test(dep) {
                                         file_symbol_pruned += 1;
@@ -2512,22 +2785,12 @@ impl DependencyGraph {
                                     })
                                     .unwrap_or(false);
                                 if all_known_in_curr && imported_names.is_disjoint(aff) {
-                                    // ZERO overlap between affected exports and caller's named imports -> PRUNE!
                                     if self.has_reachable_test(dep) {
                                         file_symbol_pruned += 1;
                                     }
                                     symbol_pruned_edges += 1;
                                     continue;
                                 }
-                                // Overlap! Narrow downstream affected exports soundly:
-                                // (a) Local import inside named enclosing symbols `caller_syms` ->
-                                //     propagate only `dep.affected_exports(caller_syms)`.
-                                // (b) Top-level `from curr import x [as y]` (re-export or module binding) ->
-                                //     translate each overlapping original name to its local bound
-                                //     alias(es) in `dep` (`detail.local_names_for`), verify every
-                                //     local name is a known `ImportedName`, and propagate
-                                //     `dep.affected_exports(&local_overlap)` (automatically fails
-                                //     closed to `None` if `dep`'s preamble calls any overlapping symbol!).
                                 if all_known_in_curr
                                     && only_import_edges
                                     && let Some(dep_parsed) = self.py_files.get(dep)
@@ -2562,11 +2825,6 @@ impl DependencyGraph {
                         }
                     }
 
-                    // Even when `curr` had a whole-file edit (`state.affected_exports` is `None`)
-                    // or `dep` imports `curr` as a whole module (`SymbolFilter::All`), if every
-                    // edge `dep -> curr` occurs strictly inside named local symbols `caller_syms`
-                    // (e.g. PEP 562 `def __getattr__` lazy re-exports or function-body imports),
-                    // only `dep.affected_exports(caller_syms)` can observe the change.
                     if use_symbol_tia
                         && next_affected.is_none()
                         && only_import_edges
@@ -2578,9 +2836,13 @@ impl DependencyGraph {
                         next_affected = dep_parsed.affected_exports(caller_syms);
                     }
 
-                    let next_only_static = state.only_static_or_init
-                        && (detail.kinds.contains(&EdgeKind::StaticImport)
-                            || detail.kinds.contains(&EdgeKind::PackageInit));
+                    let next_only_static = if curr_is_hub {
+                        state.only_static_or_init
+                    } else {
+                        state.only_static_or_init
+                            && (detail.kinds.contains(&EdgeKind::StaticImport)
+                                || detail.kinds.contains(&EdgeKind::PackageInit))
+                    };
 
                     let candidate = VisitState {
                         only_static_or_init: next_only_static,
@@ -2617,20 +2879,27 @@ impl DependencyGraph {
                     };
 
                     if should_push {
-                        // Only mark `matched_any` when a TEST file is actually reached — never
-                        // merely because a non-test `.py` file imports `changed`, otherwise
-                        // missing source->test edges silently bypass `unknown_path_policy=full`!
-                        if self.tests_by_file.contains_key(dep) {
+                        if !dep_is_hub && self.tests_by_file.contains_key(dep) {
                             matched_any = true;
+                            let via_curr = if curr_is_hub { &last_real } else { &curr };
                             let via = if depth == 0 {
                                 format!("direct_dep:{changed}")
                             } else {
-                                format!("transitive_dep:{changed}->..->{curr}")
+                                format!("transitive_dep:{changed}->..->{via_curr}")
                             };
                             impacted_map.entry(dep.clone()).or_default().insert(via);
                         }
                         let merged = visited[dep].clone();
-                        queue.push_back((dep.clone(), depth + 1, merged));
+                        if dep_is_hub {
+                            let next_real = if curr_is_hub {
+                                last_real.clone()
+                            } else {
+                                curr.clone()
+                            };
+                            queue.push_back((dep.clone(), depth, next_real, merged));
+                        } else {
+                            queue.push_back((dep.clone(), depth + 1, dep.clone(), merged));
+                        }
                     }
                 }
             }
@@ -2675,18 +2944,12 @@ impl DependencyGraph {
                 && changed.contains("/migrations/")
                 && changed.ends_with(".py")
             {
-                for (tf, deps) in &self.forward_deps {
-                    if self.tests_by_file.contains_key(tf)
-                        && deps
-                            .values()
-                            .any(|d| d.kinds.contains(&EdgeKind::DjangoDbMigrations))
-                    {
-                        matched_any = true;
-                        impacted_map
-                            .entry(tf.clone())
-                            .or_default()
-                            .insert(format!("django_migration:{changed}"));
-                    }
+                for tf in &self.django_db_test_files {
+                    matched_any = true;
+                    impacted_map
+                        .entry(tf.clone())
+                        .or_default()
+                        .insert(format!("django_migration:{changed}"));
                 }
             }
 
@@ -2753,8 +3016,6 @@ impl DependencyGraph {
                 && !self.config.project.is_ignored(changed)
                 && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
             {
-                let dyn_info = cached_dyn_analysis
-                    .get_or_insert_with(|| self.unresolved_dynamic_importer_analysis());
                 if !dyn_info.test_to_importers.is_empty() {
                     dynamic_fanout_triggered = true;
                     for (tf, importers) in &dyn_info.test_to_importers {
@@ -2770,20 +3031,17 @@ impl DependencyGraph {
             } else if !self.py_files.contains_key(changed)
                 && !self.config.project.is_ignored(changed)
                 && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
+                && !exec_info.test_to_importers.is_empty()
             {
-                let exec_info = cached_asset_exec_analysis
-                    .get_or_insert_with(|| self.unresolved_dynamic_asset_exec_analysis());
-                if !exec_info.test_to_importers.is_empty() {
-                    asset_exec_fanout_triggered = true;
-                    for (tf, importers) in &exec_info.test_to_importers {
-                        impacted_map.entry(tf.clone()).or_default().insert(
-                            format_dynamic_import_reason(
-                                "dynamic_asset_exec_suspect",
-                                changed,
-                                importers,
-                            ),
-                        );
-                    }
+                asset_exec_fanout_triggered = true;
+                for (tf, importers) in &exec_info.test_to_importers {
+                    impacted_map.entry(tf.clone()).or_default().insert(
+                        format_dynamic_import_reason(
+                            "dynamic_asset_exec_suspect",
+                            changed,
+                            importers,
+                        ),
+                    );
                 }
             }
 
@@ -2794,11 +3052,7 @@ impl DependencyGraph {
             if !matched_any {
                 let is_known_py = self.py_files.contains_key(changed);
                 let is_tc_only = self.type_checking_only_files.contains(changed);
-                let has_dyn_tests = is_known_py
-                    && !cached_dyn_analysis
-                        .get_or_insert_with(|| self.unresolved_dynamic_importer_analysis())
-                        .test_to_importers
-                        .is_empty();
+                let has_dyn_tests = is_known_py && !dyn_info.test_to_importers.is_empty();
                 let is_safe = is_known_unreferenced_safe_file(changed, &effective_helm_roots)
                     || self.config.project.is_ignored(changed)
                     || matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
@@ -2810,7 +3064,7 @@ impl DependencyGraph {
                         full_fallback_reasons.push(format!(
                             "unmapped file under fail-closed unknown_path_policy=full: {changed}"
                         ));
-                    } else if has_dyn_tests && let Some(dyn_info) = cached_dyn_analysis.as_ref() {
+                    } else if has_dyn_tests {
                         dynamic_fanout_triggered = true;
                         for (tf, importers) in &dyn_info.test_to_importers {
                             impacted_map.entry(tf.clone()).or_default().insert(
@@ -2828,8 +3082,9 @@ impl DependencyGraph {
 
         // Source bytes can change even when AST/symbol filtering reports no impact. Use
         // the same forward proof as cache keys for comments AND semantic edits outside
-        // an imported symbol slice. Reverse reachability only narrows the candidate tests;
-        // the forward closure enforces caller filters and non-transitive asset boundaries.
+        // an imported symbol slice. Only tests that either (a) can reach a `uses_source_introspection`
+        // module or (b) reverse-reach a changed file with incoming asset-read edges can ever
+        // record `closure.raw_sources.contains(changed)`!
         if requested_tier == ConfidenceTier::StrictImpacted
             && effective_tier != ConfidenceTier::FullVerified
         {
@@ -2839,31 +3094,78 @@ impl DependencyGraph {
                 .iter()
                 .filter(|p| !excluded_set.contains(p.as_str()))
                 .collect();
-            let mut raw_candidates = BTreeSet::new();
-            let mut visited: BTreeSet<String> = raw_changed.iter().map(|s| (*s).clone()).collect();
-            let mut queue: VecDeque<String> = visited.iter().cloned().collect();
-            while let Some(curr) = queue.pop_front() {
-                if self.tests_by_file.contains_key(&curr) && !impacted_map.contains_key(&curr) {
-                    raw_candidates.insert(curr.clone());
-                }
-                if let Some(dependents) = self.reverse_deps.get(&curr) {
-                    for dep in dependents {
-                        if visited.insert(dep.clone()) {
-                            queue.push_back(dep.clone());
+            let has_any_si_tests = !self.potential_source_introspection_test_files.is_empty();
+            let asset_changed: Vec<&String> = raw_changed
+                .iter()
+                .copied()
+                .filter(|p| self.has_asset_incoming.contains(*p))
+                .collect();
+
+            if !raw_changed.is_empty() && (has_any_si_tests || !asset_changed.is_empty()) {
+                let mut raw_candidates: BTreeSet<String> = BTreeSet::new();
+                if has_any_si_tests {
+                    let mut visited: BTreeSet<String> =
+                        raw_changed.iter().map(|s| (*s).clone()).collect();
+                    let mut queue: VecDeque<String> = visited.iter().cloned().collect();
+                    while let Some(curr) = queue.pop_front() {
+                        if self
+                            .potential_source_introspection_test_files
+                            .contains(&curr)
+                            && !impacted_map.contains_key(&curr)
+                        {
+                            raw_candidates.insert(curr.clone());
+                        }
+                        if let Some(dependents) = self.reverse_deps.get(&curr) {
+                            for dep in dependents {
+                                if visited.insert(dep.clone()) {
+                                    queue.push_back(dep.clone());
+                                }
+                            }
                         }
                     }
                 }
-            }
-            for tf in raw_candidates {
-                let use_symbols =
-                    use_symbol_tia && self.py_files.get(&tf).is_some_and(|p| !p.parse_fallback);
-                let closure = self.dependency_closure(&tf, use_symbols);
-                for changed in &raw_changed {
-                    if closure.raw_sources.contains(*changed) {
-                        impacted_map
-                            .entry(tf.clone())
-                            .or_default()
-                            .insert(format!("raw_source_dependency:{changed}"));
+                if !asset_changed.is_empty() {
+                    let mut visited: BTreeSet<String> =
+                        asset_changed.iter().map(|s| (*s).clone()).collect();
+                    let mut queue: VecDeque<String> = visited.iter().cloned().collect();
+                    while let Some(curr) = queue.pop_front() {
+                        if self.tests_by_file.contains_key(&curr)
+                            && !impacted_map.contains_key(&curr)
+                        {
+                            raw_candidates.insert(curr.clone());
+                        }
+                        if let Some(dependents) = self.reverse_deps.get(&curr) {
+                            for dep in dependents {
+                                if visited.insert(dep.clone()) {
+                                    queue.push_back(dep.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !raw_candidates.is_empty() {
+                    let raw_changed_ids: Vec<(u32, &str)> = raw_changed
+                        .iter()
+                        .filter_map(|p| self.node_index.get(*p).map(|&id| (id, p.as_str())))
+                        .collect();
+                    let cand_vec: Vec<String> = raw_candidates.into_iter().collect();
+                    let hits: Vec<(String, Vec<String>)> = cand_vec
+                        .into_par_iter()
+                        .filter_map(|tf| {
+                            let use_symbols = use_symbol_tia
+                                && self.py_files.get(&tf).is_some_and(|p| !p.parse_fallback);
+                            let indexed = self.dependency_closure_indexed(&tf, use_symbols)?;
+                            let mut matched_reasons = Vec::new();
+                            for &(cid, cname) in &raw_changed_ids {
+                                if indexed.raw_source_flags[cid as usize] {
+                                    matched_reasons.push(format!("raw_source_dependency:{cname}"));
+                                }
+                            }
+                            (!matched_reasons.is_empty()).then_some((tf, matched_reasons))
+                        })
+                        .collect();
+                    for (tf, reasons) in hits {
+                        impacted_map.entry(tf).or_default().extend(reasons);
                     }
                 }
             }
@@ -2916,14 +3218,16 @@ impl DependencyGraph {
 
         let dynamic_import_sources = {
             let mut merged_by_module: BTreeMap<String, DynamicImportSource> = BTreeMap::new();
-            if dynamic_fanout_triggered && let Some(a) = cached_dyn_analysis {
-                for s in a.sources {
-                    merged_by_module.insert(s.module.clone(), s);
+            if dynamic_fanout_triggered {
+                for s in &dyn_info.sources {
+                    merged_by_module.insert(s.module.clone(), s.clone());
                 }
             }
-            if asset_exec_fanout_triggered && let Some(a) = cached_asset_exec_analysis {
-                for s in a.sources {
-                    merged_by_module.entry(s.module.clone()).or_insert(s);
+            if asset_exec_fanout_triggered {
+                for s in &exec_info.sources {
+                    merged_by_module
+                        .entry(s.module.clone())
+                        .or_insert_with(|| s.clone());
                 }
             }
             let mut list: Vec<DynamicImportSource> = merged_by_module.into_values().collect();
@@ -3141,18 +3445,7 @@ impl DependencyGraph {
     /// Analyze all unexempted Python files performing unresolvable dynamic imports, dynamic file
     /// execution (`subprocess`, `runpy`, `exec`, `eval`, etc.), or parse fallbacks, returning both
     /// per-test triggering importers and a sorted summary of sources.
-    fn unresolved_dynamic_importer_analysis(&self) -> DynamicImporterAnalysis {
-        self.unresolved_dynamic_importer_analysis_inner(true)
-    }
-
-    /// Analyze Python files performing unexempted dynamic file execution (`subprocess`, `runpy`,
-    /// `exec`, etc.) or `parse_fallback` (never exemptible), used to select affected tests when
-    /// non-Python repository assets are modified or deleted.
-    fn unresolved_dynamic_asset_exec_analysis(&self) -> DynamicImporterAnalysis {
-        self.unresolved_dynamic_importer_analysis_inner(false)
-    }
-
-    fn unresolved_dynamic_importer_analysis_inner(
+    fn compute_unresolved_dynamic_importer_analysis(
         &self,
         include_dynamic_imports: bool,
     ) -> DynamicImporterAnalysis {
@@ -3174,6 +3467,9 @@ impl DependencyGraph {
                     .project
                     .is_dynamic_import_exempt(importer, mod_name)
             {
+                continue;
+            }
+            if !self.has_reachable_test(importer) {
                 continue;
             }
 
@@ -3233,30 +3529,14 @@ impl DependencyGraph {
         }
     }
 
-    /// Return `true` iff `start` is itself a test file or can reach at least one test file via
-    /// `reverse_deps`. Used to ensure symbol-level pruning only suppresses fail-closed fallback
-    /// when a real test dependency edge was pruned (not an orphaned non-test module).
+    /// O(1) precomputed test-reachability lookup (`true` iff `start` is a test file or can reach
+    /// at least one test file via `reverse_deps`).
     fn has_reachable_test(&self, start: &str) -> bool {
-        if self.tests_by_file.contains_key(start) {
-            return true;
-        }
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut queue: VecDeque<&str> = VecDeque::new();
-        seen.insert(start);
-        queue.push_back(start);
-        while let Some(curr) = queue.pop_front() {
-            if let Some(deps) = self.reverse_deps.get(curr) {
-                for dep in deps {
-                    if self.tests_by_file.contains_key(dep) {
-                        return true;
-                    }
-                    if seen.insert(dep.as_str()) {
-                        queue.push_back(dep.as_str());
-                    }
-                }
-            }
-        }
-        false
+        self.tests_by_file.contains_key(start)
+            || self
+                .node_index
+                .get(start)
+                .is_some_and(|&id| self.test_reachable[id as usize])
     }
 
     /// Find tests that depend synthetically on a deleted Django file (models, apps, migrations,
@@ -4657,6 +4937,37 @@ pub(crate) fn parsed_file_indicates_django(parsed: &ParsedPyFile) -> bool {
         })
 }
 
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let max_start = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= max_start {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fast zero-allocation ASCII byte pre-filter covering 100% of signals checked by
+/// [`parsed_file_indicates_django`] (identical across UTF-8, Latin-1, and Windows-1252).
+fn bytes_may_indicate_django(bytes: &[u8]) -> bool {
+    find_subslice(bytes, b"django")
+        || find_subslice(bytes, b"rest_framework")
+        || find_subslice(bytes, b"MigrationExecutor")
+        || find_subslice(bytes, b"transactional_db")
+        || find_subslice(bytes, b"admin_client")
+        || find_subslice(bytes, b"admin_user")
+        || find_subslice(bytes, b"task_backends")
+}
+
 pub(crate) fn tree_is_django_project(
     tree: &dyn TreeSource,
     project: &PyrnConfig,
@@ -4676,18 +4987,19 @@ pub(crate) fn tree_is_django_project(
     if tree_has_django_marker_files(tree) {
         return true;
     }
-    for rel in tree.paths() {
+    tree.paths().par_iter().any(|rel| {
         if !rel.ends_with(".py") || project.is_ignored(rel) {
-            continue;
+            return false;
         }
-        if let Some(bytes) = tree.get(rel) {
-            let parsed = parse_python_file(rel, bytes, "", project);
-            if parsed_file_indicates_django(&parsed) {
-                return true;
-            }
+        let Some(bytes) = tree.get(rel) else {
+            return false;
+        };
+        if !bytes_may_indicate_django(bytes) {
+            return false;
         }
-    }
-    false
+        let parsed = parse_python_file(rel, bytes, "", project);
+        parsed_file_indicates_django(&parsed)
+    })
 }
 
 fn detect_django_project(
@@ -4736,6 +5048,7 @@ fn ancestor_dirs(rel: &str) -> Vec<String> {
     dirs
 }
 
+#[derive(Debug, Clone, Default)]
 struct DynamicImporterAnalysis {
     test_to_importers: BTreeMap<String, BTreeSet<String>>,
     sources: Vec<DynamicImportSource>,

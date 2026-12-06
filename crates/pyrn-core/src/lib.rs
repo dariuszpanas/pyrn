@@ -35,9 +35,10 @@ pub use dynamic::{
     TRACE_SCHEMA_VERSION_V2, base_nodeid,
 };
 pub use graph::{
-    BuildTimings, CacheSafety, ChangedFileSpec, DependencyGraph, DynamicImportSource, EdgeDetail,
-    EdgeKind, GraphConfig, ImpactResult, ImpactedTestFile, SymbolFilter,
-    is_django_synthetic_deleted_path, is_django_synthetic_path_for_tree,
+    BuildTimings, CacheSafety, ChangedFileSpec, DJANGO_HUB_PREFIX, DependencyGraph,
+    DynamicImportSource, EdgeDetail, EdgeKind, GraphConfig, ImpactResult, ImpactedTestFile,
+    SymbolFilter, is_django_synthetic_deleted_path, is_django_synthetic_path_for_tree,
+    is_virtual_hub_node,
 };
 pub use key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 pub use parser::{

@@ -400,18 +400,38 @@ fn custom_django_settings_module_resolves_module_and_package_init_ancestors() {
     };
     let graph = DependencyGraph::build(&base, None, g_cfg);
     assert!(graph.is_django_project);
+    let settings_hub = "__pyrn_django_hub__:settings";
     let db_deps = graph.forward_deps.get("tests/test_models.py").unwrap();
+    assert!(
+        db_deps
+            .get(settings_hub)
+            .is_some_and(|d| d.kinds.contains(&EdgeKind::DjangoSettings)),
+        "expected DjangoSettings edge via settings hub, got {:?}",
+        db_deps.keys().collect::<Vec<_>>()
+    );
+    let hub_deps = graph.forward_deps.get(settings_hub).unwrap();
+    let trans_deps = graph.transitive_deps("tests/test_models.py");
+    assert!(
+        trans_deps
+            .iter()
+            .all(|p| !pyrn_core::is_virtual_hub_node(p)),
+        "virtual hub nodes must never leak into transitive_deps: {trans_deps:?}"
+    );
     for expected_target in [
         "custom/sub/cfg_mod.py",
         "custom/sub/__init__.py",
         "custom/__init__.py",
     ] {
         assert!(
-            db_deps
+            hub_deps
                 .get(expected_target)
                 .is_some_and(|d| d.kinds.contains(&EdgeKind::DjangoSettings)),
-            "expected DjangoSettings edge to {expected_target}, got {:?}",
-            db_deps.keys().collect::<Vec<_>>()
+            "expected DjangoSettings hub edge to {expected_target}, got {:?}",
+            hub_deps.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            trans_deps.contains(expected_target),
+            "expected {expected_target} in transitive_deps: {trans_deps:?}"
         );
     }
 

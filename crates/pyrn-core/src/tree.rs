@@ -59,8 +59,11 @@ impl InMemoryTree {
         self.streamed_hashes.remove(&key);
         self.blobs.insert(key.clone(), bytes);
         if !had_path {
-            self.paths.push(key);
-            self.paths.sort();
+            if self.paths.last().is_none_or(|last| last < &key) {
+                self.paths.push(key);
+            } else if let Err(pos) = self.paths.binary_search(&key) {
+                self.paths.insert(pos, key);
+            }
         }
     }
 
@@ -72,8 +75,11 @@ impl InMemoryTree {
         self.blobs.remove(&key);
         self.streamed_hashes.insert(key.clone(), raw_hash);
         if !had_path {
-            self.paths.push(key);
-            self.paths.sort();
+            if self.paths.last().is_none_or(|last| last < &key) {
+                self.paths.push(key);
+            } else if let Err(pos) = self.paths.binary_search(&key) {
+                self.paths.insert(pos, key);
+            }
         }
     }
 
