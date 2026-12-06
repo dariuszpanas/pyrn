@@ -2022,7 +2022,7 @@ class TestLeakedMonkeyPatch(unittest.TestCase):
     // `.undo()`, live session retention, and lowercase `notset` (pytest <= 9.0.x) compatibility.
     let worker_script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/pyrn_worker.py");
     let cycle_probe = r#"
-import gc, importlib.util, sys, types, weakref
+import gc, importlib.util, os, sys, tempfile, types, weakref
 from types import SimpleNamespace
 from _pytest.monkeypatch import MonkeyPatch
 
@@ -2072,8 +2072,134 @@ del reused
 tracker.undo_orphaned()
 assert ext.val == "orig"
 assert ext.session_val == "keep"
+
+# Explicit undo reconciliation (overlapping outer fixture vs leaked inner MonkeyPatch):
+# Case A: inner leak dies BEFORE outer fixture undo.
+bag = {"k": "orig"}
+orig_path = list(sys.path)
+ext.other = "orig_other"
+outer_a = MonkeyPatch()
+outer_a.setattr(ext, "val", "fixture_a")
+outer_a.setitem(bag, "k", "fixture_a")
+outer_a.syspath_prepend("/tmp-fixture-a")
+def _inner_leak_a():
+    inner = MonkeyPatch()
+    inner.setattr(ext, "val", "leak_a")
+    inner.setattr(ext, "other", "leak_other")
+    inner.setitem(bag, "k", "leak_a")
+    inner.syspath_prepend("/tmp-leak-a")
+_inner_leak_a()
+outer_a.undo()
+assert ext.val == "orig" and bag["k"] == "orig" and sys.path == orig_path
+tracker.undo_orphaned()
+assert ext.val == "orig", f"superseded orphan overwrote outer undo: {ext.val!r}"
+assert bag["k"] == "orig", f"superseded setitem orphan overwrote outer undo: {bag!r}"
+assert sys.path == orig_path, "superseded syspath_prepend orphan overwrote outer undo"
+assert ext.other == "orig_other", "non-overlapping slot on leaked mp must still unwind"
+
+# Case B: outer fixture undo runs BEFORE inner leak dies (plus delattr sharing `sa` slot).
+outer_b = MonkeyPatch()
+outer_b.setattr(ext, "val", "fixture_b")
+inner_b = MonkeyPatch()
+inner_b.delattr(ext, "val")
+outer_b.undo()
+del inner_b
+tracker.undo_orphaned()
+assert ext.val == "orig", f"superseded delattr orphan overwrote outer undo: {ext.val!r}"
+
+# Case C: sequential leak AFTER outer fixture undo MUST still unwind.
+outer_c = MonkeyPatch()
+outer_c.setattr(ext, "val", "fixture_c")
+outer_c.undo()
+def _seq_leak():
+    inner = MonkeyPatch()
+    inner.setattr(ext, "val", "leak_after_undo")
+_seq_leak()
+tracker.undo_orphaned()
+assert ext.val == "orig", f"post-undo leak must unwind: {ext.val!r}"
+
+# Case D: outer leak + inner fixture undo -> outer leak MUST still unwind.
+def _outer_leak_with_inner_undo():
+    outer = MonkeyPatch()
+    outer.setattr(ext, "val", "outer_leak")
+    inner = MonkeyPatch()
+    inner.setattr(ext, "val", "inner_fix")
+    inner.undo()
+    assert ext.val == "outer_leak"
+_outer_leak_with_inner_undo()
+tracker.undo_orphaned()
+assert ext.val == "orig", f"outer leak beneath inner undo must unwind: {ext.val!r}"
+
+# Case E: 3-way interleaving (outer leak, middle undo, inner leak) -> skip inner, replay outer.
+def _three_way():
+    m1 = MonkeyPatch()
+    m1.setattr(ext, "val", "v1")
+    m2 = MonkeyPatch()
+    m2.setattr(ext, "val", "v2")
+    m3 = MonkeyPatch()
+    m3.setattr(ext, "val", "v3")
+    m2.undo()
+    assert ext.val == "v1"
+_three_way()
+tracker.undo_orphaned()
+assert ext.val == "orig", f"3-way interleaved unwind failed: {ext.val!r}"
+
+# Case F: Windows os.environ case-insensitive key reconciliation (setenv/delenv mixed case).
+if os.name == "nt":
+    os.environ["PYRN_TEST_CASE_KEY"] = "orig_env"
+    try:
+        outer_env = MonkeyPatch()
+        outer_env.setenv("pyrn_test_case_key", "fixture_env")
+        def _inner_env_leak():
+            inner_env = MonkeyPatch()
+            inner_env.setenv("PYRN_TEST_CASE_KEY", "leak_env")
+        _inner_env_leak()
+        outer_env.undo()
+        assert os.environ["PYRN_TEST_CASE_KEY"] == "orig_env"
+        tracker.undo_orphaned()
+        assert os.environ["PYRN_TEST_CASE_KEY"] == "orig_env", (
+            f"mixed-case env orphan overwrote outer undo: {os.environ.get('PYRN_TEST_CASE_KEY')!r}"
+        )
+    finally:
+        os.environ.pop("PYRN_TEST_CASE_KEY", None)
+
+# Case G: second syspath_prepend / chdir on still-live inner MP AFTER outer.undo() must unwind.
+orig_cwd = os.getcwd()
+with tempfile.TemporaryDirectory() as _td1, tempfile.TemporaryDirectory() as _td2, tempfile.TemporaryDirectory() as _td3:
+    outer_sc = MonkeyPatch()
+    outer_sc.syspath_prepend("/tmp-sc-a")
+    outer_sc.chdir(_td1)
+    inner_sc = MonkeyPatch()
+    inner_sc.syspath_prepend("/tmp-sc-b")
+    inner_sc.chdir(_td2)
+    outer_sc.undo()
+    assert sys.path == orig_path and os.path.realpath(os.getcwd()) == os.path.realpath(orig_cwd)
+    inner_sc.syspath_prepend("/tmp-sc-c")
+    inner_sc.chdir(_td3)
+    del inner_sc
+    tracker.undo_orphaned()
+    assert sys.path == orig_path, f"post-undo syspath_prepend leaked: {sys.path[:3]!r}"
+    assert os.path.realpath(os.getcwd()) == os.path.realpath(orig_cwd), (
+        f"post-undo chdir leaked: {os.getcwd()!r}"
+    )
+
+# Guard disarm returns bool and avoids double decrement if __del__ ran before mp.undo().
+raced = MonkeyPatch()
+raced.setattr(ext, "val", "raced")
+assert tracker._unundone_count == 2  # live_mp + raced
+guard = raced.__dict__["_pyrn_mp_guard"]
+guard.__del__()
+assert tracker._unundone_count == 1
+assert guard.disarm() is False
+raced.undo()
+assert tracker._unundone_count == 1, "must not double-decrement when guard already finalized"
+assert not tracker.orphaned_ops, "explicit undo after guard.__del__ must drop own queued ops"
+assert ext.val == "orig"
+
 live_mp.undo()
 assert tracker._unundone_count == 0
+tracker.undo_orphaned()
+assert not tracker._undo_intervals, "undo intervals must clear once no dirty instances remain"
 print("CYCLE_OK")
 "#;
     let cycle_out = Command::new(&python)
@@ -2237,7 +2363,8 @@ dj_sites.Site = SimpleNamespace(objects=SimpleNamespace(clear_cache=lambda: even
 dj_mail = types.ModuleType("django.core.mail")
 dj_mail.outbox = ["msg1"]
 dj_trans = types.ModuleType("django.utils.translation")
-dj_trans.deactivate_all = lambda: events.append("trans_deactivate")
+dj_trans.deactivate = lambda: events.append("trans_deactivate")
+dj_trans.deactivate_all = lambda: events.append("trans_deactivate_all")
 dj_tpl = types.ModuleType("django.template")
 dj_tpl.engines = SimpleNamespace(
     _engines={"django": SimpleNamespace(engine=SimpleNamespace(template_loaders=[SimpleNamespace(reset=lambda: events.append("tpl_reset"))]))}
@@ -2368,7 +2495,9 @@ sess = SimpleNamespace(
     _setupstate=SimpleNamespace(stack={}),
     _collection_cache={"k": "v"},
 )
-root_s = os.path.realpath(repo_dir) + os.sep
+root_s = os.path.realpath(repo_dir)
+if not root_s.endswith(os.sep):
+    root_s += os.sep
 evicted_1 = pw._reset_django_runtime_state(
     {"tests.test_alpha", "tests.test_protected"},
     frozenset(),
@@ -2378,7 +2507,7 @@ evicted_1 = pw._reset_django_runtime_state(
     root_s.lower(),
     mp_tracker=tracker,
 )
-assert evicted_1 is True
+assert evicted_1 is True, f"expected eviction for {test_a_path!r} under {root_s!r}"
 assert holder_seen == {mod_p, conftest_mod}, f"evicted holders leaked in _holderobjseen: {holder_seen}"
 assert ref_mod_a() is None and ref_holder_a() is None, "evicted module/class must be GC-collected"
 assert shared_box.val == "orig", f"expected global LIFO unwind to 'orig', got {shared_box.val!r}"
@@ -2409,8 +2538,12 @@ for expected in (
     "tpl_reset",
 ):
     assert expected in events, f"missing {expected} in {events}"
+assert "trans_deactivate_all" not in events, "must call deactivate(), not deactivate_all()"
 
-# Model-less evicted module still prunes its lazy_model_operation callback even with removed_models empty.
+# Model-less evicted module still prunes its lazy_model_operation callback even with removed_models empty,
+# and FORCE_SCRIPT_NAME is preserved instead of hardcoded "/".
+events.clear()
+dj_conf.settings.FORCE_SCRIPT_NAME = "/subapp"
 evicted_2 = pw._reset_django_runtime_state(
     {"tests.test_nomodel"},
     frozenset(),
@@ -2420,9 +2553,12 @@ evicted_2 = pw._reset_django_runtime_state(
     root_s.lower(),
 )
 assert evicted_2 is True
+assert "set_script_prefix:/subapp" in events, f"expected FORCE_SCRIPT_NAME in {events}"
 assert dj_apps.apps._pending_operations == {("other", "missing"): [op_keep]}
 
-# Protected-only invocation reports evicted=False.
+# Empty-string FORCE_SCRIPT_NAME matches django.setup() (`"/" if None else FORCE_SCRIPT_NAME`).
+events.clear()
+dj_conf.settings.FORCE_SCRIPT_NAME = ""
 assert pw._reset_django_runtime_state(
     {"tests.test_protected"},
     frozenset(),
@@ -2431,6 +2567,18 @@ assert pw._reset_django_runtime_state(
     root_s,
     root_s.lower(),
 ) is False
+assert "set_script_prefix:" in events, f"expected empty FORCE_SCRIPT_NAME in {events}"
+
+# Unconfigured LazySettings (where getattr raises ImproperlyConfigured) still resets prefix to "/".
+class _UnconfiguredSettings:
+    configured = False
+    def __getattr__(self, name):
+        raise RuntimeError("ImproperlyConfigured")
+
+events.clear()
+dj_conf.settings = _UnconfiguredSettings()
+pw._clear_django_in_memory_state()
+assert "set_script_prefix:/" in events, f"expected '/' fallback for unconfigured settings: {events}"
 print("DJ_PROBE_OK")
 "#;
     let probe_out = Command::new(&python)
@@ -2517,7 +2665,9 @@ rmod = weakref.ref(mod)
 rcls = weakref.ref(mod.TestHolder)
 del mod
 
-root_s = os.path.realpath(repo_dir) + os.sep
+root_s = os.path.realpath(repo_dir)
+if not root_s.endswith(os.sep):
+    root_s += os.sep
 evicted = pw._reset_django_runtime_state(
     {"tests.test_fm_holder"},
     frozenset(),
@@ -2527,7 +2677,7 @@ evicted = pw._reset_django_runtime_state(
     root_s.lower(),
     mp_tracker=tracker,
 )
-assert evicted is True
+assert evicted is True, f"expected fm eviction for {test_file!r} under {root_s!r}"
 holder_seen = getattr(sess._fixturemanager, "_holderobjseen", None)
 if isinstance(holder_seen, set):
     assert not any(
@@ -2602,6 +2752,9 @@ def pytest_configure(config):
             CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
             INSTALLED_APPS=["django.contrib.contenttypes", "tests"],
             ROOT_URLCONF="tests.urls",
+            FORCE_SCRIPT_NAME="/subapp",
+            LANGUAGE_CODE="fr",
+            USE_I18N=True,
         )
         django.setup()
         apps.lazy_model_operation(_retained_lazy_cb, ("missing_app", "ghost"))
@@ -2618,6 +2771,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import models
 from django.db.models.signals import post_save
+from django.urls import get_script_prefix, set_script_prefix
+from django.utils import translation
 import shared_state
 
 assert shared_state.MOD_VAL == "orig", f"leaked MOD_VAL={shared_state.MOD_VAL!r}"
@@ -2653,6 +2808,15 @@ def test_module_global_generator_class_attr_signals_lazy_ops_and_locmem():
     LocalThrottle.called = True
     assert cache.get("throttle_key") is None
     cache.set("throttle_key", 1, timeout=60)
+
+    # Configured FORCE_SCRIPT_NAME and LANGUAGE_CODE baselines must survive warm invalidation.
+    assert get_script_prefix() == "/subapp/", f"got script prefix {get_script_prefix()!r}"
+    set_script_prefix("/override/")
+    assert translation.get_language() == "fr", f"got language {translation.get_language()!r}"
+    if shared_state.SIGNAL_HITS == 0:
+        translation.activate("de")
+    else:
+        translation.deactivate_all()
 
     # Real ModelSignal.sender_receivers_cache (WeakKeyDictionary) must drop prior non-weak receiver.
     live_before = post_save._live_receivers(ContentType)

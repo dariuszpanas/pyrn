@@ -2701,9 +2701,11 @@ class _MonkeyPatchLeakGuard:
         self.ops: list[tuple[int, str, Any]] | None = ops
         self._is_finalizing = sys.is_finalizing
 
-    def disarm(self) -> None:
+    def disarm(self) -> bool:
+        was_armed = self.tracker is not None
         self.tracker = None
         self.ops = None
+        return was_armed
 
     def __del__(self) -> None:
         tracker = self.tracker
@@ -2731,8 +2733,67 @@ class _MonkeyPatchLeakTracker:
         self.orphaned_ops: list[tuple[int, str, Any]] = []
         self._unundone_count: int = 0
         self._next_seq: int = 0
+        self._undo_intervals: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
         self._installed: bool = False
         self._notset: Any = None
+
+    @staticmethod
+    def _slot_key(kind: str, payload: Any) -> tuple[Any, ...] | None:
+        if kind == "sa":
+            obj, name, _value = payload
+            return ("sa", id(obj), name)
+        if kind == "si":
+            dictionary, key, _value = payload
+            if dictionary is os.environ and os.name == "nt" and isinstance(key, str):
+                key = key.upper()
+            try:
+                hash(key)
+            except TypeError:
+                return None
+            return ("si", id(dictionary), key)
+        if kind in ("sp", "cd"):
+            return (kind,)
+        return None
+
+    def _record_explicit_undo(self, ops: list[tuple[int, str, Any]]) -> None:
+        # Fast path: if no other MonkeyPatch performed any mutation during this instance's
+        # lifetime, no external op can fall inside (min_op_seq, undo_seq).
+        min_mp_seq = ops[0][0]
+        if self._next_seq - min_mp_seq + 1 == len(ops):
+            return
+        if self._unundone_count == 0 and not self.orphaned_ops:
+            return
+        self._next_seq += 1
+        undo_seq = self._next_seq
+        min_by_slot: dict[tuple[Any, ...], int] = {}
+        for op_seq, kind, payload in ops:
+            skey = self._slot_key(kind, payload)
+            if skey is None:
+                continue
+            prev = min_by_slot.get(skey)
+            if prev is None or op_seq < prev:
+                min_by_slot[skey] = op_seq
+        for skey, min_seq in min_by_slot.items():
+            # Because `mp` held a strong ref to the target throughout [min_seq, undo_seq],
+            # no freed-and-reallocated object can share `id(target)` at any seq in (min_seq, undo_seq).
+            existing = self._undo_intervals.get(skey)
+            if existing is None:
+                self._undo_intervals[skey] = [(min_seq, undo_seq)]
+            else:
+                kept = [(a, b) for (a, b) in existing if not (min_seq <= a and b <= undo_seq)]
+                kept.append((min_seq, undo_seq))
+                self._undo_intervals[skey] = kept
+
+    def _is_superseded_by_undo(self, op_seq: int, kind: str, payload: Any) -> bool:
+        if not self._undo_intervals:
+            return False
+        skey = self._slot_key(kind, payload)
+        if skey is None:
+            return False
+        intervals = self._undo_intervals.get(skey)
+        if not intervals:
+            return False
+        return any(min_seq < op_seq < undo_seq for min_seq, undo_seq in intervals)
 
     def install(self) -> None:
         if self._installed:
@@ -2794,41 +2855,60 @@ class _MonkeyPatchLeakTracker:
             if callable(orig_fn):
                 setattr(MonkeyPatch, method_name, _wrap_list_mutator(orig_fn, attr_name, kind))
 
-        def _wrap_once_mutator(orig: Any, attr_name: str, kind: str) -> Any:
-            def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-                was_none = getattr(self, attr_name, None) is None
-                res = orig(self, *args, **kwargs)
-                if was_none:
-                    saved = getattr(self, attr_name, None)
-                    if saved is not None:
-                        _record_op(self, kind, saved)
+        orig_syspath = getattr(MonkeyPatch, "syspath_prepend", None)
+        if callable(orig_syspath):
+
+            def _wrapped_syspath_prepend(self: Any, *args: Any, **kwargs: Any) -> Any:
+                prev_path = sys.path[:]
+                res = orig_syspath(self, *args, **kwargs)
+                if sys.path != prev_path:
+                    _record_op(self, "sp", prev_path)
                 return res
 
-            _wrapped.__name__ = getattr(orig, "__name__", "_wrapped")
-            return _wrapped
+            _wrapped_syspath_prepend.__name__ = getattr(
+                orig_syspath, "__name__", "syspath_prepend"
+            )
+            MonkeyPatch.syspath_prepend = _wrapped_syspath_prepend  # type: ignore[method-assign]
 
-        for method_name, attr_name, kind in (
-            ("syspath_prepend", "_savesyspath", "sp"),
-            ("chdir", "_cwd", "cd"),
-        ):
-            orig_fn = getattr(MonkeyPatch, method_name, None)
-            if callable(orig_fn):
-                setattr(MonkeyPatch, method_name, _wrap_once_mutator(orig_fn, attr_name, kind))
+        orig_chdir = getattr(MonkeyPatch, "chdir", None)
+        if callable(orig_chdir):
+
+            def _wrapped_chdir(self: Any, *args: Any, **kwargs: Any) -> Any:
+                try:
+                    prev_cwd: str | None = os.getcwd()
+                except OSError:
+                    prev_cwd = None
+                res = orig_chdir(self, *args, **kwargs)
+                if prev_cwd is not None:
+                    _record_op(self, "cd", prev_cwd)
+                return res
+
+            _wrapped_chdir.__name__ = getattr(orig_chdir, "__name__", "chdir")
+            MonkeyPatch.chdir = _wrapped_chdir  # type: ignore[method-assign]
 
         orig_undo = MonkeyPatch.undo
 
         def _wrapped_undo(self: Any) -> None:
+            undo_ok = False
             try:
                 orig_undo(self)
+                undo_ok = True
             finally:
                 guard = self.__dict__.pop("_pyrn_mp_guard", None)
-                if guard is not None:
-                    guard.disarm()
+                disarmed_guard = guard.disarm() if guard is not None else False
                 ops = self.__dict__.pop("_pyrn_mp_ops", None)
+                was_dirty = self.__dict__.pop("_pyrn_mp_dirty", False)
+                if was_dirty and (guard is None or disarmed_guard):
+                    tracker._unundone_count = max(0, tracker._unundone_count - 1)
+                if undo_ok and isinstance(ops, list) and ops:
+                    if guard is not None and not disarmed_guard and tracker.orphaned_ops:
+                        own_seqs = {entry[0] for entry in ops}
+                        tracker.orphaned_ops[:] = [
+                            e for e in tracker.orphaned_ops if e[0] not in own_seqs
+                        ]
+                    tracker._record_explicit_undo(ops)
                 if isinstance(ops, list):
                     ops.clear()
-                if self.__dict__.pop("_pyrn_mp_dirty", False):
-                    tracker._unundone_count = max(0, tracker._unundone_count - 1)
 
         _wrapped_undo.__name__ = "undo"
         MonkeyPatch.undo = _wrapped_undo  # type: ignore[method-assign]
@@ -2848,7 +2928,9 @@ class _MonkeyPatchLeakTracker:
                 break
             pending = sorted(self.orphaned_ops, key=lambda entry: entry[0], reverse=True)
             self.orphaned_ops.clear()
-            for _seq, kind, payload in pending:
+            for op_seq, kind, payload in pending:
+                if self._is_superseded_by_undo(op_seq, kind, payload):
+                    continue
                 if kind == "sa":
                     obj, name, value = payload
                     with contextlib.suppress(Exception):
@@ -2881,6 +2963,8 @@ class _MonkeyPatchLeakTracker:
             gc.collect()
             if not self.orphaned_ops:
                 break
+        if self._unundone_count == 0 and not self.orphaned_ops:
+            self._undo_intervals.clear()
 
 
 def _prune_evicted_django_signal_receivers(
@@ -3111,6 +3195,8 @@ def _evict_django_test_modules(
 
     cand_mods: dict[str, Any] = {}
     cand_rels: dict[str, str] = {}
+    real_root_str: str | None = None
+    real_root_lower: str = ""
     for mn in executed_test_modules:
         if mn in protected_mods:
             continue
@@ -3123,6 +3209,14 @@ def _evict_django_test_modules(
         if os.path.basename(mfile).lower() == "conftest.py":
             continue
         rel = _normalize_repo_rel(mfile, root_str, root_lower)
+        if rel is None:
+            if real_root_str is None:
+                rr = os.path.realpath(root_str)
+                if not rr.endswith(os.sep):
+                    rr = rr + os.sep
+                real_root_str = rr
+                real_root_lower = rr.lower()
+            rel = _normalize_repo_rel(os.path.realpath(mfile), real_root_str, real_root_lower)
         if rel is None:
             continue
         cand_mods[mn] = mobj
@@ -3257,7 +3351,15 @@ def _clear_django_in_memory_state() -> None:
         with contextlib.suppress(Exception):
             urls_mod.set_urlconf(None)
         with contextlib.suppress(Exception):
-            urls_mod.set_script_prefix("/")
+            force_script_name = None
+            conf_mod = sys.modules.get("django.conf")
+            settings_obj = getattr(conf_mod, "settings", None) if conf_mod is not None else None
+            if settings_obj is not None and getattr(settings_obj, "configured", True):
+                with contextlib.suppress(Exception):
+                    force_script_name = getattr(settings_obj, "FORCE_SCRIPT_NAME", None)
+            urls_mod.set_script_prefix(
+                "/" if force_script_name is None else force_script_name
+            )
 
     # Clear ContentType and Site in-memory caches (covers multi-DB repos without SQLite template reset).
     ct_mod = sys.modules.get("django.contrib.contenttypes.models")
@@ -3278,7 +3380,7 @@ def _clear_django_in_memory_state() -> None:
     trans_mod = sys.modules.get("django.utils.translation")
     if trans_mod is not None:
         with contextlib.suppress(Exception):
-            trans_mod.deactivate_all()
+            trans_mod.deactivate()
     tpl_mod = sys.modules.get("django.template")
     engines_obj = getattr(tpl_mod, "engines", None) if tpl_mod is not None else None
     raw_engines = getattr(engines_obj, "_engines", None)
