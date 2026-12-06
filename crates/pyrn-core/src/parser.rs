@@ -620,13 +620,6 @@ pub fn parse_python_file(
         &module_bound_names,
         "builtins",
     );
-    let verified_platform_aliases = collect_verified_whole_module_aliases(
-        &suite,
-        &provenance,
-        &nested_rebindings,
-        &module_bound_names,
-        "platform",
-    );
     let mut ctx = ExtractCtx {
         rel_path: rel_path.to_string(),
         source,
@@ -635,7 +628,6 @@ pub fn parse_python_file(
         nested_rebindings: &nested_rebindings,
         namespace_bindings: &module_bound_names,
         verified_builtins_aliases,
-        verified_platform_aliases,
         is_conftest: rel_path == "conftest.py" || rel_path.ends_with("/conftest.py"),
         imports: Vec::new(),
         type_checking_imports: Vec::new(),
@@ -673,6 +665,7 @@ pub fn parse_python_file(
         dynamic_import_reasons: BTreeSet::new(),
         loader_module_aliases: BTreeMap::new(),
         loader_fn_aliases: BTreeMap::new(),
+        scoped_module_registry_attrs: BTreeMap::new(),
         module_import_aliases: BTreeMap::new(),
         imported_module_bindings: BTreeSet::new(),
         bare_value_names: BTreeSet::new(),
@@ -3603,9 +3596,16 @@ fn is_shadowable_constant_reflection_builtin(name: &str) -> bool {
 }
 
 /// Collect top-level identifiers uniquely imported via `import <expected_mod> [as alias]` that
-/// are never rebound, mutated, deleted, wildcard-shadowed, or locally shadowed in any nested
-/// scope (function/lambda parameters, class bodies, comprehensions, `except`, `match`, type
-/// parameters, or walrus targets).
+/// are never rebound, mutated, deleted, wildcard-shadowed, escaped outside direct read-only
+/// attribute access (`alias.<attr>` in `Load` context with non-dunder `<attr>`), or locally
+/// shadowed in any nested scope (function/lambda parameters, class bodies, comprehensions,
+/// `except`, `match`, type parameters, or walrus targets).
+///
+/// Because Python modules are process-wide singletons, any escape, attribute mutation, call-based
+/// mutation (`setattr(alias, ...)`, `delattr(alias, ...)`, `vars(alias)`, `patch.object(alias, ...)`),
+/// `sys.modules` / `__builtins__` / `globals()` access, nested re-import of `expected_mod`, or
+/// dotted string reference to `expected_mod` (`patch("builtins.getattr", ...)`) disqualifies all
+/// aliases in the file.
 fn collect_verified_whole_module_aliases(
     suite: &[Stmt],
     provenance: &TopLevelProvenance,
@@ -3616,44 +3616,126 @@ fn collect_verified_whole_module_aliases(
     if module_bound_names.contains("*") || nested_rebindings.contains("*") {
         return BTreeSet::new();
     }
-    let mut aliases: BTreeSet<String> = provenance
+    let all_mod_aliases: BTreeSet<String> = provenance
         .imports
         .keys()
-        .filter(|ident| {
-            provenance.is_module_origin(ident.as_str(), expected_mod, None)
-                && !nested_rebindings.contains(ident.as_str())
-        })
+        .filter(|ident| provenance.is_module_origin(ident.as_str(), expected_mod, None))
+        .cloned()
+        .collect();
+    let mut aliases: BTreeSet<String> = all_mod_aliases
+        .iter()
+        .filter(|ident| !nested_rebindings.contains(ident.as_str()))
         .cloned()
         .collect();
     if aliases.is_empty() {
         return aliases;
     }
+    let mod_prefix = format!("{expected_mod}.");
 
-    fn prune_attr_mutation_roots(expr: &Expr, aliases: &mut BTreeSet<String>) {
+    struct AliasPruneCtx<'a> {
+        all_mod_aliases: &'a BTreeSet<String>,
+        expected_mod: &'a str,
+        mod_prefix: &'a str,
+    }
+
+    fn disqualifies_singleton_name(name: &str) -> bool {
+        matches!(
+            name,
+            "__builtins__"
+                | "f_builtins"
+                | "globals"
+                | "locals"
+                | "vars"
+                | "eval"
+                | "exec"
+                | "__import__"
+                | "import_module"
+        )
+    }
+
+    fn disqualifies_singleton_attr(attr: &str) -> bool {
+        matches!(
+            attr,
+            "modules"
+                | "__builtins__"
+                | "f_builtins"
+                | "__globals__"
+                | "f_globals"
+                | "f_locals"
+                | "globals"
+                | "locals"
+                | "vars"
+                | "eval"
+                | "exec"
+                | "setattr"
+                | "delattr"
+                | "__import__"
+                | "import_module"
+        )
+    }
+
+    fn prune_attr_mutation_roots(
+        expr: &Expr,
+        ctx: &AliasPruneCtx<'_>,
+        aliases: &mut BTreeSet<String>,
+    ) {
         match expr {
             Expr::Attribute(a) => {
                 let mut root = a.value.as_ref();
-                while let Expr::Attribute(parent) = root {
-                    root = parent.value.as_ref();
+                loop {
+                    match root {
+                        Expr::Attribute(parent) => root = parent.value.as_ref(),
+                        Expr::Subscript(parent) => root = parent.value.as_ref(),
+                        _ => break,
+                    }
                 }
-                if let Expr::Name(n) = root {
-                    aliases.remove(n.id.as_str());
+                if let Expr::Name(n) = root
+                    && ctx.all_mod_aliases.contains(n.id.as_str())
+                {
+                    aliases.clear();
                 }
             }
+            Expr::Subscript(s) => prune_attr_mutation_roots(&s.value, ctx, aliases),
             Expr::Tuple(t) => t
                 .elts
                 .iter()
-                .for_each(|e| prune_attr_mutation_roots(e, aliases)),
+                .for_each(|e| prune_attr_mutation_roots(e, ctx, aliases)),
             Expr::List(l) => l
                 .elts
                 .iter()
-                .for_each(|e| prune_attr_mutation_roots(e, aliases)),
-            Expr::Starred(s) => prune_attr_mutation_roots(&s.value, aliases),
+                .for_each(|e| prune_attr_mutation_roots(e, ctx, aliases)),
+            Expr::Starred(s) => prune_attr_mutation_roots(&s.value, ctx, aliases),
             _ => {}
         }
     }
 
-    fn prune_params(params: &Parameters, aliases: &mut BTreeSet<String>) {
+    fn prune_interpolated(
+        elements: &[ast::InterpolatedStringElement],
+        ctx: &AliasPruneCtx<'_>,
+        aliases: &mut BTreeSet<String>,
+    ) {
+        for el in elements {
+            if aliases.is_empty() {
+                return;
+            }
+            match el {
+                ast::InterpolatedStringElement::Literal(lit) => {
+                    if lit.value.contains(ctx.expected_mod) {
+                        aliases.clear();
+                        return;
+                    }
+                }
+                ast::InterpolatedStringElement::Interpolation(interp) => {
+                    prune_expr(&interp.expression, ctx, aliases);
+                    if let Some(ref spec) = interp.format_spec {
+                        prune_interpolated(&spec.elements, ctx, aliases);
+                    }
+                }
+            }
+        }
+    }
+
+    fn prune_params(params: &Parameters, ctx: &AliasPruneCtx<'_>, aliases: &mut BTreeSet<String>) {
         for p in params
             .posonlyargs
             .iter()
@@ -3662,27 +3744,31 @@ fn collect_verified_whole_module_aliases(
         {
             aliases.remove(p.parameter.name.as_str());
             if let Some(ref ann) = p.parameter.annotation {
-                prune_expr(ann, aliases);
+                prune_expr(ann, ctx, aliases);
             }
             if let Some(ref def) = p.default {
-                prune_expr(def, aliases);
+                prune_expr(def, ctx, aliases);
             }
         }
         if let Some(ref va) = params.vararg {
             aliases.remove(va.name.as_str());
             if let Some(ref ann) = va.annotation {
-                prune_expr(ann, aliases);
+                prune_expr(ann, ctx, aliases);
             }
         }
         if let Some(ref kw) = params.kwarg {
             aliases.remove(kw.name.as_str());
             if let Some(ref ann) = kw.annotation {
-                prune_expr(ann, aliases);
+                prune_expr(ann, ctx, aliases);
             }
         }
     }
 
-    fn prune_type_params(tp: Option<&ast::TypeParams>, aliases: &mut BTreeSet<String>) {
+    fn prune_type_params(
+        tp: Option<&ast::TypeParams>,
+        ctx: &AliasPruneCtx<'_>,
+        aliases: &mut BTreeSet<String>,
+    ) {
         let Some(tp) = tp else {
             return;
         };
@@ -3691,183 +3777,216 @@ fn collect_verified_whole_module_aliases(
                 ast::TypeParam::TypeVar(v) => {
                     aliases.remove(v.name.as_str());
                     if let Some(ref b) = v.bound {
-                        prune_expr(b, aliases);
+                        prune_expr(b, ctx, aliases);
                     }
                     if let Some(ref d) = v.default {
-                        prune_expr(d, aliases);
+                        prune_expr(d, ctx, aliases);
                     }
                 }
                 ast::TypeParam::ParamSpec(v) => {
                     aliases.remove(v.name.as_str());
                     if let Some(ref d) = v.default {
-                        prune_expr(d, aliases);
+                        prune_expr(d, ctx, aliases);
                     }
                 }
                 ast::TypeParam::TypeVarTuple(v) => {
                     aliases.remove(v.name.as_str());
                     if let Some(ref d) = v.default {
-                        prune_expr(d, aliases);
+                        prune_expr(d, ctx, aliases);
                     }
                 }
             }
         }
     }
 
-    fn prune_expr(expr: &Expr, aliases: &mut BTreeSet<String>) {
+    fn prune_expr(expr: &Expr, ctx: &AliasPruneCtx<'_>, aliases: &mut BTreeSet<String>) {
         if aliases.is_empty() {
             return;
         }
         match expr {
+            Expr::Name(n) => {
+                if ctx.all_mod_aliases.contains(n.id.as_str())
+                    || disqualifies_singleton_name(n.id.as_str())
+                {
+                    aliases.clear();
+                }
+            }
+            Expr::StringLiteral(s) => {
+                let raw = s.value.to_str();
+                if raw == ctx.expected_mod || raw.starts_with(ctx.mod_prefix) {
+                    aliases.clear();
+                }
+            }
             Expr::Named(n) => {
                 collect_target_bound_names(&n.target, &mut |name| {
                     aliases.remove(name);
                 });
-                prune_expr(&n.value, aliases);
+                prune_expr(&n.value, ctx, aliases);
             }
             Expr::Lambda(l) => {
                 if let Some(ref params) = l.parameters {
-                    prune_params(params, aliases);
+                    prune_params(params, ctx, aliases);
                 }
-                prune_expr(&l.body, aliases);
+                prune_expr(&l.body, ctx, aliases);
             }
             Expr::ListComp(c) => {
                 for g in &c.generators {
                     collect_target_bound_names(&g.target, &mut |name| {
                         aliases.remove(name);
                     });
-                    prune_attr_mutation_roots(&g.target, aliases);
-                    prune_expr(&g.iter, aliases);
+                    prune_attr_mutation_roots(&g.target, ctx, aliases);
+                    prune_expr(&g.iter, ctx, aliases);
                     for cond in &g.ifs {
-                        prune_expr(cond, aliases);
+                        prune_expr(cond, ctx, aliases);
                     }
                 }
-                prune_expr(&c.elt, aliases);
+                prune_expr(&c.elt, ctx, aliases);
             }
             Expr::SetComp(c) => {
                 for g in &c.generators {
                     collect_target_bound_names(&g.target, &mut |name| {
                         aliases.remove(name);
                     });
-                    prune_attr_mutation_roots(&g.target, aliases);
-                    prune_expr(&g.iter, aliases);
+                    prune_attr_mutation_roots(&g.target, ctx, aliases);
+                    prune_expr(&g.iter, ctx, aliases);
                     for cond in &g.ifs {
-                        prune_expr(cond, aliases);
+                        prune_expr(cond, ctx, aliases);
                     }
                 }
-                prune_expr(&c.elt, aliases);
+                prune_expr(&c.elt, ctx, aliases);
             }
             Expr::Generator(c) => {
                 for g in &c.generators {
                     collect_target_bound_names(&g.target, &mut |name| {
                         aliases.remove(name);
                     });
-                    prune_attr_mutation_roots(&g.target, aliases);
-                    prune_expr(&g.iter, aliases);
+                    prune_attr_mutation_roots(&g.target, ctx, aliases);
+                    prune_expr(&g.iter, ctx, aliases);
                     for cond in &g.ifs {
-                        prune_expr(cond, aliases);
+                        prune_expr(cond, ctx, aliases);
                     }
                 }
-                prune_expr(&c.elt, aliases);
+                prune_expr(&c.elt, ctx, aliases);
             }
             Expr::DictComp(c) => {
                 for g in &c.generators {
                     collect_target_bound_names(&g.target, &mut |name| {
                         aliases.remove(name);
                     });
-                    prune_attr_mutation_roots(&g.target, aliases);
-                    prune_expr(&g.iter, aliases);
+                    prune_attr_mutation_roots(&g.target, ctx, aliases);
+                    prune_expr(&g.iter, ctx, aliases);
                     for cond in &g.ifs {
-                        prune_expr(cond, aliases);
+                        prune_expr(cond, ctx, aliases);
                     }
                 }
                 if let Some(ref k) = c.key {
-                    prune_expr(k, aliases);
+                    prune_expr(k, ctx, aliases);
                 }
-                prune_expr(&c.value, aliases);
+                prune_expr(&c.value, ctx, aliases);
             }
             Expr::Call(c) => {
-                prune_expr(&c.func, aliases);
+                prune_expr(&c.func, ctx, aliases);
                 for a in &c.arguments.args {
-                    prune_expr(a, aliases);
+                    prune_expr(a, ctx, aliases);
                 }
                 for kw in &c.arguments.keywords {
-                    prune_expr(&kw.value, aliases);
+                    prune_expr(&kw.value, ctx, aliases);
                 }
             }
-            Expr::BoolOp(b) => b.values.iter().for_each(|v| prune_expr(v, aliases)),
+            Expr::BoolOp(b) => b.values.iter().for_each(|v| prune_expr(v, ctx, aliases)),
             Expr::BinOp(b) => {
-                prune_expr(&b.left, aliases);
-                prune_expr(&b.right, aliases);
+                prune_expr(&b.left, ctx, aliases);
+                prune_expr(&b.right, ctx, aliases);
             }
-            Expr::UnaryOp(u) => prune_expr(&u.operand, aliases),
+            Expr::UnaryOp(u) => prune_expr(&u.operand, ctx, aliases),
             Expr::If(i) => {
-                prune_expr(&i.test, aliases);
-                prune_expr(&i.body, aliases);
-                prune_expr(&i.orelse, aliases);
+                prune_expr(&i.test, ctx, aliases);
+                prune_expr(&i.body, ctx, aliases);
+                prune_expr(&i.orelse, ctx, aliases);
             }
             Expr::Dict(d) => {
                 for item in &d.items {
                     if let Some(ref k) = item.key {
-                        prune_expr(k, aliases);
+                        prune_expr(k, ctx, aliases);
                     }
-                    prune_expr(&item.value, aliases);
+                    prune_expr(&item.value, ctx, aliases);
                 }
             }
-            Expr::Set(s) => s.elts.iter().for_each(|e| prune_expr(e, aliases)),
-            Expr::List(l) => l.elts.iter().for_each(|e| prune_expr(e, aliases)),
-            Expr::Tuple(t) => t.elts.iter().for_each(|e| prune_expr(e, aliases)),
-            Expr::Await(a) => prune_expr(&a.value, aliases),
+            Expr::Set(s) => s.elts.iter().for_each(|e| prune_expr(e, ctx, aliases)),
+            Expr::List(l) => l.elts.iter().for_each(|e| prune_expr(e, ctx, aliases)),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| prune_expr(e, ctx, aliases)),
+            Expr::Await(a) => prune_expr(&a.value, ctx, aliases),
             Expr::Yield(y) => {
                 if let Some(ref v) = y.value {
-                    prune_expr(v, aliases);
+                    prune_expr(v, ctx, aliases);
                 }
             }
-            Expr::YieldFrom(y) => prune_expr(&y.value, aliases),
+            Expr::YieldFrom(y) => prune_expr(&y.value, ctx, aliases),
             Expr::Compare(c) => {
-                c.operands.iter().for_each(|e| prune_expr(e, aliases));
+                c.operands.iter().for_each(|e| prune_expr(e, ctx, aliases));
             }
             Expr::Subscript(s) => {
-                prune_expr(&s.value, aliases);
-                prune_expr(&s.slice, aliases);
+                prune_expr(&s.value, ctx, aliases);
+                prune_expr(&s.slice, ctx, aliases);
             }
-            Expr::Attribute(a) => prune_expr(&a.value, aliases),
-            Expr::Starred(s) => prune_expr(&s.value, aliases),
+            Expr::Attribute(a) => {
+                if disqualifies_singleton_attr(a.attr.as_str()) {
+                    aliases.clear();
+                    return;
+                }
+                if matches!(a.ctx, ast::ExprContext::Load)
+                    && !a.attr.as_str().starts_with("__")
+                    && matches!(
+                        a.value.as_ref(),
+                        Expr::Name(n) if ctx.all_mod_aliases.contains(n.id.as_str())
+                    )
+                {
+                    return;
+                }
+                prune_expr(&a.value, ctx, aliases);
+            }
+            Expr::Starred(s) => prune_expr(&s.value, ctx, aliases),
             Expr::Slice(s) => {
                 if let Some(ref l) = s.lower {
-                    prune_expr(l, aliases);
+                    prune_expr(l, ctx, aliases);
                 }
                 if let Some(ref u) = s.upper {
-                    prune_expr(u, aliases);
+                    prune_expr(u, ctx, aliases);
                 }
                 if let Some(ref st) = s.step {
-                    prune_expr(st, aliases);
+                    prune_expr(st, ctx, aliases);
                 }
             }
             Expr::FString(fs) => {
                 for part in &fs.value {
-                    if let ast::FStringPartRef::FString(fp) = part {
-                        for el in &fp.elements {
-                            if let ast::InterpolatedStringElement::Interpolation(interp) = el {
-                                prune_expr(&interp.expression, aliases);
+                    match part {
+                        ast::FStringPartRef::Literal(lit) => {
+                            if lit.value.contains(ctx.expected_mod) {
+                                aliases.clear();
+                                return;
                             }
+                        }
+                        ast::FStringPartRef::FString(fp) => {
+                            prune_interpolated(&fp.elements, ctx, aliases);
                         }
                     }
                 }
             }
             Expr::TString(ts) => {
                 for tp in &ts.value {
-                    for el in &tp.elements {
-                        if let ast::InterpolatedStringElement::Interpolation(interp) = el {
-                            prune_expr(&interp.expression, aliases);
-                        }
-                    }
+                    prune_interpolated(&tp.elements, ctx, aliases);
                 }
             }
             _ => {}
         }
     }
 
-    fn prune_stmts(stmts: &[Stmt], in_nested: bool, aliases: &mut BTreeSet<String>) {
+    fn prune_stmts(
+        stmts: &[Stmt],
+        in_nested: bool,
+        ctx: &AliasPruneCtx<'_>,
+        aliases: &mut BTreeSet<String>,
+    ) {
         for stmt in stmts {
             if aliases.is_empty() {
                 return;
@@ -3878,101 +3997,116 @@ fn collect_verified_whole_module_aliases(
                 });
             }
             match stmt {
+                Stmt::Import(i) if in_nested => {
+                    if i.names.iter().any(|a| a.name.as_str() == ctx.expected_mod) {
+                        aliases.clear();
+                        return;
+                    }
+                }
                 Stmt::Delete(d) => {
                     for t in &d.targets {
                         collect_target_bound_names(t, &mut |name| {
                             aliases.remove(name);
                         });
-                        prune_attr_mutation_roots(t, aliases);
-                        prune_expr(t, aliases);
+                        prune_attr_mutation_roots(t, ctx, aliases);
+                        prune_expr(t, ctx, aliases);
                     }
                 }
-                Stmt::ImportFrom(i) if i.names.iter().any(|a| a.name.as_str() == "*") => {
+                Stmt::ImportFrom(i)
+                    if i.names.iter().any(|a| {
+                        let name = a.name.as_str();
+                        name == "*"
+                            || name == ctx.expected_mod
+                            || name == "__dict__"
+                            || disqualifies_singleton_attr(name)
+                            || disqualifies_singleton_name(name)
+                    }) =>
+                {
                     aliases.clear();
                     return;
                 }
                 Stmt::FunctionDef(f) => {
                     for d in &f.decorator_list {
-                        prune_expr(&d.expression, aliases);
+                        prune_expr(&d.expression, ctx, aliases);
                     }
-                    prune_type_params(f.type_params.as_deref(), aliases);
-                    prune_params(&f.parameters, aliases);
+                    prune_type_params(f.type_params.as_deref(), ctx, aliases);
+                    prune_params(&f.parameters, ctx, aliases);
                     if let Some(ref ret) = f.returns {
-                        prune_expr(ret, aliases);
+                        prune_expr(ret, ctx, aliases);
                     }
-                    prune_stmts(&f.body, true, aliases);
+                    prune_stmts(&f.body, true, ctx, aliases);
                 }
                 Stmt::ClassDef(c) => {
                     for d in &c.decorator_list {
-                        prune_expr(&d.expression, aliases);
+                        prune_expr(&d.expression, ctx, aliases);
                     }
-                    prune_type_params(c.type_params.as_deref(), aliases);
+                    prune_type_params(c.type_params.as_deref(), ctx, aliases);
                     if let Some(ref args) = c.arguments {
-                        args.args.iter().for_each(|a| prune_expr(a, aliases));
+                        args.args.iter().for_each(|a| prune_expr(a, ctx, aliases));
                         args.keywords
                             .iter()
-                            .for_each(|kw| prune_expr(&kw.value, aliases));
+                            .for_each(|kw| prune_expr(&kw.value, ctx, aliases));
                     }
-                    prune_stmts(&c.body, true, aliases);
+                    prune_stmts(&c.body, true, ctx, aliases);
                 }
                 Stmt::If(i) => {
-                    prune_expr(&i.test, aliases);
-                    prune_stmts(&i.body, true, aliases);
+                    prune_expr(&i.test, ctx, aliases);
+                    prune_stmts(&i.body, true, ctx, aliases);
                     for cl in &i.elif_else_clauses {
                         if let Some(ref test) = cl.test {
-                            prune_expr(test, aliases);
+                            prune_expr(test, ctx, aliases);
                         }
-                        prune_stmts(&cl.body, true, aliases);
+                        prune_stmts(&cl.body, true, ctx, aliases);
                     }
                 }
                 Stmt::Try(t) => {
-                    prune_stmts(&t.body, true, aliases);
+                    prune_stmts(&t.body, true, ctx, aliases);
                     for h in &t.handlers {
                         let ExceptHandler::ExceptHandler(eh) = h;
                         if let Some(ref ty) = eh.type_ {
-                            prune_expr(ty, aliases);
+                            prune_expr(ty, ctx, aliases);
                         }
                         if let Some(ref name) = eh.name {
                             aliases.remove(name.as_str());
                         }
-                        prune_stmts(&eh.body, true, aliases);
+                        prune_stmts(&eh.body, true, ctx, aliases);
                     }
-                    prune_stmts(&t.orelse, true, aliases);
-                    prune_stmts(&t.finalbody, true, aliases);
+                    prune_stmts(&t.orelse, true, ctx, aliases);
+                    prune_stmts(&t.finalbody, true, ctx, aliases);
                 }
                 Stmt::With(w) => {
                     for item in &w.items {
-                        prune_expr(&item.context_expr, aliases);
+                        prune_expr(&item.context_expr, ctx, aliases);
                         if let Some(ref var) = item.optional_vars {
                             collect_target_bound_names(var, &mut |name| {
                                 aliases.remove(name);
                             });
-                            prune_attr_mutation_roots(var, aliases);
+                            prune_attr_mutation_roots(var, ctx, aliases);
                         }
                     }
-                    prune_stmts(&w.body, true, aliases);
+                    prune_stmts(&w.body, true, ctx, aliases);
                 }
                 Stmt::For(f) => {
                     collect_target_bound_names(&f.target, &mut |name| {
                         aliases.remove(name);
                     });
-                    prune_attr_mutation_roots(&f.target, aliases);
-                    prune_expr(&f.iter, aliases);
-                    prune_stmts(&f.body, true, aliases);
-                    prune_stmts(&f.orelse, true, aliases);
+                    prune_attr_mutation_roots(&f.target, ctx, aliases);
+                    prune_expr(&f.iter, ctx, aliases);
+                    prune_stmts(&f.body, true, ctx, aliases);
+                    prune_stmts(&f.orelse, true, ctx, aliases);
                 }
                 Stmt::While(w) => {
-                    prune_expr(&w.test, aliases);
-                    prune_stmts(&w.body, true, aliases);
-                    prune_stmts(&w.orelse, true, aliases);
+                    prune_expr(&w.test, ctx, aliases);
+                    prune_stmts(&w.body, true, ctx, aliases);
+                    prune_stmts(&w.orelse, true, ctx, aliases);
                 }
                 Stmt::Match(m) => {
-                    prune_expr(&m.subject, aliases);
+                    prune_expr(&m.subject, ctx, aliases);
                     for case in &m.cases {
                         let mut pat_names: Vec<String> = Vec::new();
                         walk_pattern_parts(
                             &case.pattern,
-                            &mut |e| prune_expr(e, aliases),
+                            &mut |e| prune_expr(e, ctx, aliases),
                             &mut |name| {
                                 pat_names.push(name.to_owned());
                             },
@@ -3981,61 +4115,66 @@ fn collect_verified_whole_module_aliases(
                             aliases.remove(name.as_str());
                         }
                         if let Some(ref g) = case.guard {
-                            prune_expr(g, aliases);
+                            prune_expr(g, ctx, aliases);
                         }
-                        prune_stmts(&case.body, true, aliases);
+                        prune_stmts(&case.body, true, ctx, aliases);
                     }
                 }
                 Stmt::Assign(a) => {
                     for t in &a.targets {
-                        prune_attr_mutation_roots(t, aliases);
-                        prune_expr(t, aliases);
+                        prune_attr_mutation_roots(t, ctx, aliases);
+                        prune_expr(t, ctx, aliases);
                     }
-                    prune_expr(&a.value, aliases);
+                    prune_expr(&a.value, ctx, aliases);
                 }
                 Stmt::AnnAssign(a) => {
-                    prune_attr_mutation_roots(&a.target, aliases);
-                    prune_expr(&a.target, aliases);
-                    prune_expr(&a.annotation, aliases);
+                    prune_attr_mutation_roots(&a.target, ctx, aliases);
+                    prune_expr(&a.target, ctx, aliases);
+                    prune_expr(&a.annotation, ctx, aliases);
                     if let Some(ref v) = a.value {
-                        prune_expr(v, aliases);
+                        prune_expr(v, ctx, aliases);
                     }
                 }
                 Stmt::AugAssign(a) => {
-                    prune_attr_mutation_roots(&a.target, aliases);
-                    prune_expr(&a.target, aliases);
-                    prune_expr(&a.value, aliases);
+                    prune_attr_mutation_roots(&a.target, ctx, aliases);
+                    prune_expr(&a.target, ctx, aliases);
+                    prune_expr(&a.value, ctx, aliases);
                 }
                 Stmt::Return(r) => {
                     if let Some(ref v) = r.value {
-                        prune_expr(v, aliases);
+                        prune_expr(v, ctx, aliases);
                     }
                 }
                 Stmt::Raise(r) => {
                     if let Some(ref e) = r.exc {
-                        prune_expr(e, aliases);
+                        prune_expr(e, ctx, aliases);
                     }
                     if let Some(ref c) = r.cause {
-                        prune_expr(c, aliases);
+                        prune_expr(c, ctx, aliases);
                     }
                 }
                 Stmt::Assert(a) => {
-                    prune_expr(&a.test, aliases);
+                    prune_expr(&a.test, ctx, aliases);
                     if let Some(ref m) = a.msg {
-                        prune_expr(m, aliases);
+                        prune_expr(m, ctx, aliases);
                     }
                 }
-                Stmt::Expr(e) => prune_expr(&e.value, aliases),
+                Stmt::Expr(e) => prune_expr(&e.value, ctx, aliases),
                 Stmt::TypeAlias(ta) => {
-                    prune_type_params(ta.type_params.as_deref(), aliases);
-                    prune_expr(&ta.value, aliases);
+                    prune_type_params(ta.type_params.as_deref(), ctx, aliases);
+                    prune_expr(&ta.value, ctx, aliases);
                 }
                 _ => {}
             }
         }
     }
 
-    prune_stmts(suite, false, &mut aliases);
+    let ctx = AliasPruneCtx {
+        all_mod_aliases: &all_mod_aliases,
+        expected_mod,
+        mod_prefix: &mod_prefix,
+    };
+    prune_stmts(suite, false, &ctx, &mut aliases);
     aliases
 }
 
@@ -4125,6 +4264,511 @@ fn is_namespace_container(name: &str) -> bool {
             | "f_builtins"
             | "modules"
     )
+}
+
+fn module_registry_attr_base(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Attribute(a) if a.attr.as_str() == "modules" => Some(a.value.as_ref()),
+        _ => None,
+    }
+}
+
+fn is_valid_module_registry_key(key: &str) -> bool {
+    !key.is_empty() && key.split('.').all(is_valid_py_ident)
+}
+
+fn is_exact_module_registry_value_key(key: &str) -> bool {
+    is_valid_module_registry_key(key) && key != "sys" && !is_dynamic_import_loader_module(key)
+}
+
+fn extract_literal_module_registry_lookup(expr: &Expr) -> Option<(&Expr, &str)> {
+    match expr {
+        Expr::Subscript(sub) => {
+            let base = module_registry_attr_base(&sub.value)?;
+            let key = expr_as_str(&sub.slice)?;
+            is_exact_module_registry_value_key(key).then_some((base, key))
+        }
+        Expr::Call(call) => {
+            let Expr::Attribute(meth) = call.func.as_ref() else {
+                return None;
+            };
+            if meth.attr.as_str() != "get" || !call.arguments.keywords.is_empty() {
+                return None;
+            }
+            let args = &call.arguments.args;
+            if !(1..=2).contains(&args.len())
+                || args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                || args
+                    .get(1)
+                    .is_some_and(|d| !matches!(d, Expr::NoneLiteral(_)))
+            {
+                return None;
+            }
+            let base = module_registry_attr_base(&meth.value)?;
+            let key = expr_as_str(&args[0])?;
+            is_exact_module_registry_value_key(key).then_some((base, key))
+        }
+        _ => None,
+    }
+}
+
+/// For a function body, identify local variables assigned once at top level of `body` via
+/// `m = sys.modules["pkg.mod"]` or `m = sys.modules.get("pkg.mod"[, None])` whose every subsequent
+/// reference in the function is either an identity check against `None` (`m is [not] None`) or a
+/// direct non-dunder attribute load/store (`m.attr` / `m.attr = ...`), with no escapes, nested
+/// captures, rebindings, or frame/locals inspection. Returns `var -> (mod_key, accessed_attrs)` so
+/// callers can emit precise `pkg.mod:attr` explicit refs instead of widening to `SymbolFilter::All`.
+fn collect_scoped_module_registry_attrs(
+    params: &Parameters,
+    body: &[Stmt],
+) -> BTreeMap<String, (String, BTreeSet<String>)> {
+    struct Cand {
+        bind_idx: usize,
+        mod_key: String,
+        attrs: BTreeSet<String>,
+    }
+
+    let mut cands: BTreeMap<String, Cand> = BTreeMap::new();
+    let mut dup_names: BTreeSet<String> = BTreeSet::new();
+    for (idx, stmt) in body.iter().enumerate() {
+        if let Stmt::Assign(a) = stmt
+            && a.targets.len() == 1
+            && let Expr::Name(n) = &a.targets[0]
+            && let Some((_, mod_key)) = extract_literal_module_registry_lookup(&a.value)
+        {
+            let name = n.id.as_str();
+            if is_checkout_location_name(name)
+                || is_reflection_builtin(name)
+                || is_namespace_inspector(name)
+                || dup_names.contains(name)
+            {
+                continue;
+            }
+            if cands.contains_key(name) {
+                cands.remove(name);
+                dup_names.insert(name.to_owned());
+            } else {
+                cands.insert(
+                    name.to_owned(),
+                    Cand {
+                        bind_idx: idx,
+                        mod_key: mod_key.to_owned(),
+                        attrs: BTreeSet::new(),
+                    },
+                );
+            }
+        }
+    }
+    if cands.is_empty() {
+        return BTreeMap::new();
+    }
+
+    for p in params
+        .posonlyargs
+        .iter()
+        .chain(&params.args)
+        .chain(&params.kwonlyargs)
+    {
+        cands.remove(p.parameter.name.as_str());
+    }
+    if let Some(ref va) = params.vararg {
+        cands.remove(va.name.as_str());
+    }
+    if let Some(ref kw) = params.kwarg {
+        cands.remove(kw.name.as_str());
+    }
+    if cands.is_empty() {
+        return BTreeMap::new();
+    }
+
+    fn is_frame_or_locals_name(name: &str) -> bool {
+        matches!(
+            name,
+            "locals" | "vars" | "eval" | "exec" | "_getframe" | "currentframe" | "stack"
+        )
+    }
+
+    fn is_frame_attr(attr: &str) -> bool {
+        matches!(attr, "f_locals" | "_getframe" | "currentframe" | "stack")
+    }
+
+    fn scan_expr(expr: &Expr, cur_idx: usize, cands: &mut BTreeMap<String, Cand>) {
+        if cands.is_empty() {
+            return;
+        }
+        match expr {
+            Expr::Name(n) => {
+                let id = n.id.as_str();
+                if is_frame_or_locals_name(id) {
+                    cands.clear();
+                } else {
+                    cands.remove(id);
+                }
+            }
+            Expr::Attribute(a) => {
+                if is_frame_attr(a.attr.as_str()) {
+                    cands.clear();
+                    return;
+                }
+                if let Expr::Name(n) = a.value.as_ref()
+                    && let Some(cand) = cands.get_mut(n.id.as_str())
+                {
+                    if cur_idx > cand.bind_idx
+                        && matches!(a.ctx, ast::ExprContext::Load | ast::ExprContext::Store)
+                        && !a.attr.as_str().starts_with("__")
+                    {
+                        cand.attrs.insert(a.attr.to_string());
+                    } else {
+                        cands.remove(n.id.as_str());
+                    }
+                    return;
+                }
+                scan_expr(&a.value, cur_idx, cands);
+            }
+            Expr::Compare(c) => {
+                if c.ops.len() == 1
+                    && c.operands.len() == 2
+                    && matches!(c.ops[0], ast::CmpOp::Is | ast::CmpOp::IsNot)
+                {
+                    let check_pair = |a: &Expr, b: &Expr, cands: &mut BTreeMap<String, Cand>| {
+                        if matches!(b, Expr::NoneLiteral(_))
+                            && let Expr::Name(n) = a
+                            && let Some(cand) = cands.get(n.id.as_str())
+                        {
+                            if cur_idx <= cand.bind_idx {
+                                cands.remove(n.id.as_str());
+                            }
+                            return true;
+                        }
+                        false
+                    };
+                    if check_pair(&c.operands[0], &c.operands[1], cands)
+                        || check_pair(&c.operands[1], &c.operands[0], cands)
+                    {
+                        return;
+                    }
+                }
+                for opnd in &c.operands {
+                    scan_expr(opnd, cur_idx, cands);
+                }
+            }
+            Expr::Lambda(_)
+            | Expr::ListComp(_)
+            | Expr::SetComp(_)
+            | Expr::DictComp(_)
+            | Expr::Generator(_) => {
+                cands.clear();
+            }
+            Expr::Call(c) => {
+                scan_expr(&c.func, cur_idx, cands);
+                for a in &c.arguments.args {
+                    scan_expr(a, cur_idx, cands);
+                }
+                for kw in &c.arguments.keywords {
+                    scan_expr(&kw.value, cur_idx, cands);
+                }
+            }
+            Expr::BoolOp(b) => b.values.iter().for_each(|v| scan_expr(v, cur_idx, cands)),
+            Expr::BinOp(b) => {
+                scan_expr(&b.left, cur_idx, cands);
+                scan_expr(&b.right, cur_idx, cands);
+            }
+            Expr::UnaryOp(u) => scan_expr(&u.operand, cur_idx, cands),
+            Expr::Named(n) => {
+                collect_target_bound_names(&n.target, &mut |name| {
+                    cands.remove(name);
+                });
+                scan_expr(&n.value, cur_idx, cands);
+            }
+            Expr::If(i) => {
+                scan_expr(&i.test, cur_idx, cands);
+                scan_expr(&i.body, cur_idx, cands);
+                scan_expr(&i.orelse, cur_idx, cands);
+            }
+            Expr::Dict(d) => {
+                for item in &d.items {
+                    if let Some(ref k) = item.key {
+                        scan_expr(k, cur_idx, cands);
+                    }
+                    scan_expr(&item.value, cur_idx, cands);
+                }
+            }
+            Expr::Set(s) => s.elts.iter().for_each(|e| scan_expr(e, cur_idx, cands)),
+            Expr::List(l) => l.elts.iter().for_each(|e| scan_expr(e, cur_idx, cands)),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| scan_expr(e, cur_idx, cands)),
+            Expr::Await(a) => scan_expr(&a.value, cur_idx, cands),
+            Expr::Yield(y) => {
+                if let Some(ref v) = y.value {
+                    scan_expr(v, cur_idx, cands);
+                }
+            }
+            Expr::YieldFrom(y) => scan_expr(&y.value, cur_idx, cands),
+            Expr::Subscript(s) => {
+                scan_expr(&s.value, cur_idx, cands);
+                scan_expr(&s.slice, cur_idx, cands);
+            }
+            Expr::Starred(s) => scan_expr(&s.value, cur_idx, cands),
+            Expr::Slice(s) => {
+                if let Some(ref l) = s.lower {
+                    scan_expr(l, cur_idx, cands);
+                }
+                if let Some(ref u) = s.upper {
+                    scan_expr(u, cur_idx, cands);
+                }
+                if let Some(ref st) = s.step {
+                    scan_expr(st, cur_idx, cands);
+                }
+            }
+            Expr::FString(fs) => {
+                for part in &fs.value {
+                    if let ast::FStringPartRef::FString(fp) = part {
+                        for el in &fp.elements {
+                            if let ast::InterpolatedStringElement::Interpolation(interp) = el {
+                                scan_expr(&interp.expression, cur_idx, cands);
+                                if interp.format_spec.is_some() {
+                                    cands.clear();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::TString(ts) => {
+                for tp in &ts.value {
+                    for el in &tp.elements {
+                        if let ast::InterpolatedStringElement::Interpolation(interp) = el {
+                            scan_expr(&interp.expression, cur_idx, cands);
+                            if interp.format_spec.is_some() {
+                                cands.clear();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_stmt(
+        stmt: &Stmt,
+        cur_idx: usize,
+        is_direct_binding: bool,
+        cands: &mut BTreeMap<String, Cand>,
+    ) {
+        if cands.is_empty() {
+            return;
+        }
+        match stmt {
+            Stmt::Global(g) => {
+                for n in &g.names {
+                    cands.remove(n.as_str());
+                }
+            }
+            Stmt::Nonlocal(nl) => {
+                for n in &nl.names {
+                    cands.remove(n.as_str());
+                }
+            }
+            Stmt::Import(i) => {
+                for a in &i.names {
+                    let bound = a
+                        .asname
+                        .as_ref()
+                        .map(|id| id.as_str())
+                        .unwrap_or_else(|| a.name.split('.').next().unwrap_or(a.name.as_str()));
+                    cands.remove(bound);
+                }
+            }
+            Stmt::ImportFrom(i) => {
+                for a in &i.names {
+                    if a.name.as_str() == "*" {
+                        cands.clear();
+                        return;
+                    }
+                    let bound = a.asname.as_deref().unwrap_or(a.name.as_str());
+                    cands.remove(bound);
+                }
+            }
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::TypeAlias(_) => {
+                cands.clear();
+            }
+            Stmt::Assign(a) => {
+                if is_direct_binding
+                    && let Some((reg_base, _)) = extract_literal_module_registry_lookup(&a.value)
+                {
+                    scan_expr(reg_base, cur_idx, cands);
+                    return;
+                }
+                for t in &a.targets {
+                    collect_target_bound_names(t, &mut |name| {
+                        cands.remove(name);
+                    });
+                    scan_expr(t, cur_idx, cands);
+                }
+                scan_expr(&a.value, cur_idx, cands);
+            }
+            Stmt::AnnAssign(a) => {
+                collect_target_bound_names(&a.target, &mut |name| {
+                    cands.remove(name);
+                });
+                scan_expr(&a.target, cur_idx, cands);
+                scan_expr(&a.annotation, cur_idx, cands);
+                if let Some(ref v) = a.value {
+                    scan_expr(v, cur_idx, cands);
+                }
+            }
+            Stmt::AugAssign(a) => {
+                collect_target_bound_names(&a.target, &mut |name| {
+                    cands.remove(name);
+                });
+                scan_expr(&a.target, cur_idx, cands);
+                scan_expr(&a.value, cur_idx, cands);
+            }
+            Stmt::Delete(d) => {
+                for t in &d.targets {
+                    collect_target_bound_names(t, &mut |name| {
+                        cands.remove(name);
+                    });
+                    scan_expr(t, cur_idx, cands);
+                }
+            }
+            Stmt::If(i) => {
+                scan_expr(&i.test, cur_idx, cands);
+                for s in &i.body {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+                for cl in &i.elif_else_clauses {
+                    if let Some(ref t) = cl.test {
+                        scan_expr(t, cur_idx, cands);
+                    }
+                    for s in &cl.body {
+                        scan_stmt(s, cur_idx, false, cands);
+                    }
+                }
+            }
+            Stmt::For(f) => {
+                collect_target_bound_names(&f.target, &mut |name| {
+                    cands.remove(name);
+                });
+                scan_expr(&f.target, cur_idx, cands);
+                scan_expr(&f.iter, cur_idx, cands);
+                for s in &f.body {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+                for s in &f.orelse {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+            }
+            Stmt::While(w) => {
+                scan_expr(&w.test, cur_idx, cands);
+                for s in &w.body {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+                for s in &w.orelse {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+            }
+            Stmt::With(w) => {
+                for item in &w.items {
+                    scan_expr(&item.context_expr, cur_idx, cands);
+                    if let Some(ref var) = item.optional_vars {
+                        collect_target_bound_names(var, &mut |name| {
+                            cands.remove(name);
+                        });
+                        scan_expr(var, cur_idx, cands);
+                    }
+                }
+                for s in &w.body {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+            }
+            Stmt::Try(t) => {
+                for s in &t.body {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ref ty) = eh.type_ {
+                        scan_expr(ty, cur_idx, cands);
+                    }
+                    if let Some(ref name) = eh.name {
+                        cands.remove(name.as_str());
+                    }
+                    for s in &eh.body {
+                        scan_stmt(s, cur_idx, false, cands);
+                    }
+                }
+                for s in &t.orelse {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+                for s in &t.finalbody {
+                    scan_stmt(s, cur_idx, false, cands);
+                }
+            }
+            Stmt::Match(m) => {
+                scan_expr(&m.subject, cur_idx, cands);
+                for case in &m.cases {
+                    let mut pat_names = Vec::new();
+                    walk_pattern_parts(
+                        &case.pattern,
+                        &mut |e| scan_expr(e, cur_idx, cands),
+                        &mut |name| pat_names.push(name.to_owned()),
+                    );
+                    for name in pat_names {
+                        cands.remove(name.as_str());
+                    }
+                    if let Some(ref g) = case.guard {
+                        scan_expr(g, cur_idx, cands);
+                    }
+                    for s in &case.body {
+                        scan_stmt(s, cur_idx, false, cands);
+                    }
+                }
+            }
+            Stmt::Return(r) => {
+                if let Some(ref v) = r.value {
+                    scan_expr(v, cur_idx, cands);
+                }
+            }
+            Stmt::Raise(r) => {
+                if let Some(ref e) = r.exc {
+                    scan_expr(e, cur_idx, cands);
+                }
+                if let Some(ref c) = r.cause {
+                    scan_expr(c, cur_idx, cands);
+                }
+            }
+            Stmt::Assert(a) => {
+                scan_expr(&a.test, cur_idx, cands);
+                if let Some(ref m) = a.msg {
+                    scan_expr(m, cur_idx, cands);
+                }
+            }
+            Stmt::Expr(e) => scan_expr(&e.value, cur_idx, cands),
+            _ => {}
+        }
+    }
+
+    for (idx, stmt) in body.iter().enumerate() {
+        let is_direct = matches!(
+            stmt,
+            Stmt::Assign(a)
+                if a.targets.len() == 1
+                    && matches!(&a.targets[0], Expr::Name(n) if cands.get(n.id.as_str()).is_some_and(|c| c.bind_idx == idx))
+        );
+        scan_stmt(stmt, idx, is_direct, &mut cands);
+        if cands.is_empty() {
+            return BTreeMap::new();
+        }
+    }
+
+    cands
+        .into_iter()
+        .filter(|(_, c)| !c.attrs.is_empty())
+        .map(|(k, c)| (k, (c.mod_key, c.attrs)))
+        .collect()
 }
 
 fn collect_expr_name_refs(expr: &Expr, out: &mut BTreeSet<String>) {
@@ -5013,11 +5657,9 @@ struct ExtractCtx<'a> {
     nested_rebindings: &'a BTreeSet<String>,
     namespace_bindings: &'a BTreeSet<String>,
     /// Top-level `import builtins [as alias]` bindings proved never shadowed, mutated, deleted,
-    /// or rebound anywhere in the file (including nested functions, classes, comprehensions,
-    /// lambdas, `except`, `match`, type parameters, or walrus targets).
+    /// escaped outside direct read-only attribute access (`alias.<attr>` in `Load` ctx with
+    /// non-dunder `<attr>`), or rebound anywhere in the file.
     verified_builtins_aliases: BTreeSet<String>,
-    /// Top-level `import platform [as alias]` bindings proved never shadowed or rebound anywhere.
-    verified_platform_aliases: BTreeSet<String>,
     is_conftest: bool,
     imports: Vec<ImportRef>,
     type_checking_imports: Vec<ImportRef>,
@@ -5057,6 +5699,10 @@ struct ExtractCtx<'a> {
     loader_module_aliases: BTreeMap<String, String>,
     /// Local alias -> canonical dynamic loader callable (e.g. `"load" -> "importlib.import_module"`).
     loader_fn_aliases: BTreeMap<String, String>,
+    /// Non-escaping local `m = sys.modules["pkg.mod"]` / `.get("pkg.mod"[, None])` bindings in the
+    /// active function body whose uses are limited to `m is [not] None` and direct non-dunder
+    /// `m.<attr>` accesses -> `(mod_key, attrs)`.
+    scoped_module_registry_attrs: BTreeMap<String, (String, BTreeSet<String>)>,
     /// Conservative union of all non-relative module/submodule aliases observed anywhere in the
     /// file (top-level or local, e.g. `"_os" -> {"os"}`, `"ur" -> {"urllib.request"}`).
     module_import_aliases: BTreeMap<String, BTreeSet<String>>,
@@ -5252,6 +5898,11 @@ impl ExtractCtx<'_> {
                 self.dynamic_import_reasons
                     .insert(format!("eval_annotations:{orig}"));
             }
+            if orig == "modules" {
+                self.uses_unresolvable_dynamic_import = true;
+                self.dynamic_import_reasons
+                    .insert("module_registry:sys.modules".to_owned());
+            }
         }
         if imp.level > 0 {
             return;
@@ -5307,6 +5958,11 @@ impl ExtractCtx<'_> {
             self.uses_unresolvable_dynamic_import = true;
             self.dynamic_import_reasons
                 .insert(format!("eval_annotations:{mod_name}.*"));
+        }
+        if mod_name == "sys" && imp.names.iter().any(|alias| alias.name.as_str() == "*") {
+            self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert("module_registry:sys.*".to_owned());
         }
         for alias in &imp.names {
             let orig = alias.name.as_str();
@@ -5371,6 +6027,21 @@ impl ExtractCtx<'_> {
                         .insert(name.to_owned(), canon_mod.clone());
                 }
                 return true;
+            } else if all_simple && self.expr_bases_include_sys(&rhs_dotted) {
+                for name in &simple_names {
+                    self.module_import_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .insert("sys".to_owned());
+                }
+            } else if all_simple && let Some(canon_refl) = self.resolve_sys_reflective_callee(value)
+            {
+                for name in &simple_names {
+                    self.module_import_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .insert(canon_refl.to_owned());
+                }
             }
         }
         if allow_erase {
@@ -5851,6 +6522,10 @@ impl ExtractCtx<'_> {
             .collect();
         let prev_mod_aliases = self.loader_module_aliases.clone();
         let prev_fn_aliases = self.loader_fn_aliases.clone();
+        let prev_scoped_reg = std::mem::replace(
+            &mut self.scoped_module_registry_attrs,
+            collect_scoped_module_registry_attrs(args, body),
+        );
         for s in body {
             self.visit_stmt_deep(
                 s,
@@ -5862,6 +6537,7 @@ impl ExtractCtx<'_> {
                 &mut body_taints,
             );
         }
+        self.scoped_module_registry_attrs = prev_scoped_reg;
         self.loader_module_aliases = prev_mod_aliases;
         self.loader_fn_aliases = prev_fn_aliases;
         self.current_enclosing_symbol = prev_enclosing;
@@ -6121,6 +6797,10 @@ impl ExtractCtx<'_> {
                 self.current_enclosing_symbol = body_enclosing.map(ToOwned::to_owned);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
+                let prev_scoped_reg = std::mem::replace(
+                    &mut self.scoped_module_registry_attrs,
+                    collect_scoped_module_registry_attrs(&f.parameters, &f.body),
+                );
                 if is_local {
                     for s in &f.body {
                         self.visit_stmt_deep(
@@ -6154,6 +6834,7 @@ impl ExtractCtx<'_> {
                             .extend(lazy_taints);
                     }
                 }
+                self.scoped_module_registry_attrs = prev_scoped_reg;
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
                 self.current_enclosing_symbol = prev_enclosing;
@@ -6172,6 +6853,7 @@ impl ExtractCtx<'_> {
                 let prev_in_class_body = std::mem::replace(&mut self.in_class_body, true);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
+                let prev_scoped_reg = std::mem::take(&mut self.scoped_module_registry_attrs);
                 for s in &c.body {
                     self.visit_stmt_deep(
                         s,
@@ -6183,6 +6865,7 @@ impl ExtractCtx<'_> {
                         taints,
                     );
                 }
+                self.scoped_module_registry_attrs = prev_scoped_reg;
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
                 self.in_class_body = prev_in_class_body;
@@ -6207,6 +6890,28 @@ impl ExtractCtx<'_> {
             Stmt::Assign(a) => {
                 let tracked_loader_alias =
                     self.record_loader_assign(&a.targets, &a.value, is_local);
+                if !tracked_loader_alias
+                    && is_local
+                    && a.targets.len() == 1
+                    && let Expr::Name(n) = &a.targets[0]
+                    && let Some((mod_key, attrs)) = self
+                        .scoped_module_registry_attrs
+                        .get(n.id.as_str())
+                        .cloned()
+                    && let Some((reg_base, rhs_key)) =
+                        extract_literal_module_registry_lookup(&a.value)
+                    && rhs_key == mod_key
+                {
+                    self.uses_unresolved_namespace = true;
+                    for attr in attrs {
+                        self.explicit_module_refs.insert((
+                            format!("{mod_key}:{attr}"),
+                            self.current_enclosing_symbol.clone(),
+                        ));
+                    }
+                    self.visit_callee_or_attr_base(reg_base, taints);
+                    return;
+                }
                 for t in &a.targets {
                     if !matches!(t, Expr::Name(_)) {
                         self.visit_expr(t, taints);
@@ -6598,6 +7303,29 @@ impl ExtractCtx<'_> {
             Expr::Call(call) => {
                 let call_args = &call.arguments.args;
                 let call_keywords = &call.arguments.keywords;
+                // Direct constant-key lookups on `sys.modules` (and aliased `<sys>.modules`):
+                // `.get("pkg.mod"[, default])`, `.pop("pkg.mod"[, default])`, and
+                // `.setdefault("pkg.mod"[, default])`. Resolve to that exact module ref without
+                // firing global `module_registry:sys.modules` fanout; computed keys, `sys` /
+                // loader modules, keywords, starred args, and escaping references fall through.
+                if let Expr::Attribute(meth) = call.func.as_ref()
+                    && matches!(meth.attr.as_str(), "get" | "pop" | "setdefault")
+                    && let Some(reg_base) = module_registry_attr_base(&meth.value)
+                    && call_keywords.is_empty()
+                    && (1..=2).contains(&call_args.len())
+                    && !call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                    && let Some(key) = expr_as_str(&call_args[0])
+                    && is_exact_module_registry_value_key(key)
+                {
+                    self.uses_unresolved_namespace = true;
+                    self.explicit_module_refs
+                        .insert((key.to_owned(), self.current_enclosing_symbol.clone()));
+                    self.visit_callee_or_attr_base(reg_base, taints);
+                    if let Some(default_arg) = call_args.get(1) {
+                        self.visit_expr(default_arg, taints);
+                    }
+                    return;
+                }
                 let raw_callee = dotted_expr_name(&call.func).unwrap_or_default();
                 let canonical_loader_callee = self.resolve_loader_callee(&raw_callee);
                 let callee = canonical_loader_callee
@@ -6614,6 +7342,58 @@ impl ExtractCtx<'_> {
                     self.extract_unshadowed_literal_getattr(call);
                 if let Some(attr_name) = literal_getattr_attr {
                     self.apply_literal_getattr_effects(&call_args[0], attr_name, taints);
+                } else if self.is_builtin_getattr_callee(&call.func) {
+                    if (2..=3).contains(&call_args.len())
+                        && call_keywords.is_empty()
+                        && !call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                        && let Some(attr_name) = expr_as_str(&call_args[1])
+                    {
+                        // Preserve static `call:*` / `network:*` / loader / source-reader signals
+                        // even when `getattr` is shadowed or a `builtins` alias was disqualified.
+                        self.apply_literal_getattr_effects(&call_args[0], attr_name, taints);
+                    } else if call_args
+                        .first()
+                        .and_then(dotted_expr_name)
+                        .is_some_and(|raw| self.expr_bases_include_sys(&raw))
+                    {
+                        self.uses_unresolvable_dynamic_import = true;
+                        self.dynamic_import_reasons
+                            .insert("module_registry:getattr(sys)".to_owned());
+                    }
+                }
+                let call_has_sys_arg = call_args
+                    .iter()
+                    .filter_map(dotted_expr_name)
+                    .any(|raw| self.expr_bases_include_sys(&raw));
+                if let Some(refl_kind) = self.resolve_sys_reflective_callee(&call.func) {
+                    if refl_kind == "operator.attrgetter" {
+                        if call_args.iter().any(|arg| {
+                            expr_as_str(arg).is_some_and(|s| {
+                                s.split('.').any(|seg| {
+                                    matches!(seg, "modules" | "__dict__" | "__getattribute__")
+                                })
+                            })
+                        }) {
+                            self.uses_unresolvable_dynamic_import = true;
+                            self.dynamic_import_reasons
+                                .insert("module_registry:attrgetter".to_owned());
+                        }
+                    } else if call_has_sys_arg
+                        && (refl_kind != "builtins.getattr" || literal_getattr_attr.is_none())
+                    {
+                        let short = refl_kind.rsplit('.').next().unwrap_or(refl_kind);
+                        self.uses_unresolvable_dynamic_import = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("module_registry:{short}(sys)"));
+                    }
+                } else if call_has_sys_arg
+                    && let Expr::Call(inner) = call.func.as_ref()
+                    && self.resolve_sys_reflective_callee(&inner.func)
+                        == Some("operator.attrgetter")
+                {
+                    self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert("module_registry:attrgetter(sys)".to_owned());
                 }
 
                 if (raw_callee == "getattr" || raw_callee == "builtins.getattr")
@@ -6873,6 +7653,16 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Subscript(sub) => {
+                if let Some(reg_base) = module_registry_attr_base(&sub.value)
+                    && let Some(key) = expr_as_str(&sub.slice)
+                    && is_exact_module_registry_value_key(key)
+                {
+                    self.uses_unresolved_namespace = true;
+                    self.explicit_module_refs
+                        .insert((key.to_owned(), self.current_enclosing_symbol.clone()));
+                    self.visit_callee_or_attr_base(reg_base, taints);
+                    return;
+                }
                 let base = dotted_expr_name(&sub.value).unwrap_or_default();
                 if (base == "os.environ" || base == "environ")
                     && let Some(k) = expr_as_str(&sub.slice)
@@ -6918,6 +7708,19 @@ impl ExtractCtx<'_> {
                     self.dynamic_import_reasons
                         .insert(format!("eval_annotations:{}", a.attr.as_str()));
                 }
+                if a.attr.as_str() == "modules" {
+                    self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert("module_registry:sys.modules".to_owned());
+                }
+                if matches!(a.attr.as_str(), "__dict__" | "__getattribute__")
+                    && dotted_expr_name(&a.value)
+                        .is_some_and(|raw| self.expr_bases_include_sys(&raw))
+                {
+                    self.uses_unresolvable_dynamic_import = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("module_registry:sys.{}", a.attr.as_str()));
+                }
                 if builtin_reflection && matches!(a.attr.as_str(), "eval" | "exec") {
                     self.uses_dynamic_file_exec = true;
                     self.dynamic_import_reasons
@@ -6946,6 +7749,15 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Named(n) => {
+                if let Expr::Name(target_name) = n.target.as_ref()
+                    && let Some(rhs_dotted) = dotted_expr_name(&n.value)
+                    && self.expr_bases_include_sys(&rhs_dotted)
+                {
+                    self.module_import_aliases
+                        .entry(target_name.id.to_string())
+                        .or_default()
+                        .insert("sys".to_owned());
+                }
                 self.visit_expr(&n.target, taints);
                 self.visit_expr(&n.value, taints);
             }
@@ -7037,6 +7849,19 @@ impl ExtractCtx<'_> {
             }
             Expr::YieldFrom(y) => self.visit_expr(&y.value, taints),
             Expr::Compare(c) => {
+                if c.ops.len() == 1
+                    && c.operands.len() == 2
+                    && matches!(c.ops[0], ast::CmpOp::In | ast::CmpOp::NotIn)
+                    && let Some(key) = expr_as_str(&c.operands[0])
+                    && is_valid_module_registry_key(key)
+                    && let Some(reg_base) = module_registry_attr_base(&c.operands[1])
+                {
+                    self.uses_unresolved_namespace = true;
+                    self.explicit_module_refs
+                        .insert((key.to_owned(), self.current_enclosing_symbol.clone()));
+                    self.visit_callee_or_attr_base(reg_base, taints);
+                    return;
+                }
                 for opnd in &c.operands {
                     self.visit_expr(opnd, taints);
                 }
@@ -7080,6 +7905,41 @@ impl ExtractCtx<'_> {
                 }
             }
         }
+    }
+
+    fn expr_bases_include_sys(&self, raw: &str) -> bool {
+        self.expand_literal_getattr_bases(raw)
+            .iter()
+            .any(|b| b == "sys" || b.ends_with(".sys"))
+    }
+
+    fn resolve_sys_reflective_callee(&self, func: &Expr) -> Option<&'static str> {
+        let dotted = dotted_expr_name(func)?;
+        for cand in self.expand_literal_getattr_bases(&dotted) {
+            match cand.as_str() {
+                "getattr" | "builtins.getattr" => return Some("builtins.getattr"),
+                "vars" | "builtins.vars" => return Some("builtins.vars"),
+                "attrgetter" | "operator.attrgetter" | "_operator.attrgetter" => {
+                    return Some("operator.attrgetter");
+                }
+                "getattr_static" | "inspect.getattr_static" => {
+                    return Some("inspect.getattr_static");
+                }
+                "getmembers" | "inspect.getmembers" => return Some("inspect.getmembers"),
+                "getmembers_static" | "inspect.getmembers_static" => {
+                    return Some("inspect.getmembers_static");
+                }
+                _ if cand == "__getattribute__" || cand.ends_with(".__getattribute__") => {
+                    return Some("object.__getattribute__");
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn is_builtin_getattr_callee(&self, func: &Expr) -> bool {
+        self.resolve_sys_reflective_callee(func) == Some("builtins.getattr")
     }
 
     fn extract_unshadowed_literal_getattr<'b>(&self, call: &'b ast::ExprCall) -> Option<&'b str> {
@@ -7177,6 +8037,18 @@ impl ExtractCtx<'_> {
             self.uses_unresolvable_dynamic_import = true;
             self.dynamic_import_reasons
                 .insert(format!("eval_annotations:{attr_name}"));
+        }
+        if attr_name == "modules" {
+            self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert("module_registry:sys.modules".to_owned());
+        }
+        if matches!(attr_name, "__dict__" | "__getattribute__")
+            && cand_bases.iter().any(|b| b == "sys" || b.ends_with(".sys"))
+        {
+            self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert(format!("module_registry:sys.{attr_name}"));
         }
         if is_checkout_location_attr(attr_name) {
             push_checkout_loc_tag(taints);
@@ -7277,30 +8149,28 @@ impl ExtractCtx<'_> {
         }
 
         // Receiver-agnostic fallbacks so indirect module variables (`m = os; getattr(m, "system")`)
-        // cannot bypass static call/network/exec/env/Django tracking either.
-        let is_verified_platform = matches!(
-            base_expr,
-            Expr::Name(n) if self.verified_platform_aliases.contains(n.id.as_str())
-        );
-        let is_unaudited_exec_attr = (attr_name == "system" && !is_verified_platform)
-            || matches!(
-                attr_name,
-                "spawn"
-                    | "execl"
-                    | "execle"
-                    | "execlp"
-                    | "execlpe"
-                    | "execv"
-                    | "execve"
-                    | "execvp"
-                    | "execvpe"
+        // and call-based or cross-module mutations (`setattr(platform, "system", os.system)`)
+        // cannot bypass static call/network/exec/env/Django tracking either. Direct
+        // `platform.system()` calls remain unaffected; only reflective `getattr(..., "system")`
+        // emits `call:getattr.system`.
+        let is_unaudited_exec_attr = matches!(
+            attr_name,
+            "system"
+                | "spawn"
+                | "execl"
+                | "execle"
+                | "execlp"
+                | "execlpe"
+                | "execv"
+                | "execve"
+                | "execvp"
+                | "execvpe"
+        ) || attr_name.strip_prefix("spawn").is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "l" | "le" | "lp" | "lpe" | "v" | "ve" | "vp" | "vpe"
             )
-            || attr_name.strip_prefix("spawn").is_some_and(|suffix| {
-                matches!(
-                    suffix,
-                    "l" | "le" | "lp" | "lpe" | "v" | "ve" | "vp" | "vpe"
-                )
-            });
+        });
         if is_unaudited_exec_attr {
             if !emitted_call_taint {
                 Self::push_taint_unique(taints, format!("call:getattr.{attr_name}"));

@@ -104,8 +104,13 @@ non-literal or shadowed `getattr`, `eval`, and `exec`, indirect attribute access
 annotation inspectors such as `typing.get_type_hints`. Tests with such an execution-reachable
 dependency use full `SymbolFilter::All` AST dependency closures (`key.rs`) and disable symbol-level
 TIA pruning for any change inside their unpruned file-level executable closure (including imported
-and dynamically traced modules, and `sys.modules` lookups of imported modules), without triggering
-global fan-out on unrelated `.py` or documentation edits outside their closure. Without an exact
+and dynamically traced modules, and constant-key `sys.modules["pkg.mod"]` / `.get("pkg.mod")`
+lookups resolved directly to that module), without triggering global fan-out on unrelated `.py` or
+documentation edits outside their closure. Computed or escaped `sys.modules` lookups (such as
+`sys.modules[name]`, `sys.modules.get(name)`, `sys.modules.values()`, `from sys import modules`, or
+`sys.__dict__`) and annotation evaluators (`get_type_hints`, `get_annotations`, etc.) additionally
+retain conservative off-closure `uses_unresolvable_dynamic_import` TIA fan-out by default (opt-out
+via `--exempt-dynamic-import` / `[tia].exempt_dynamic_imports`). Without an exact
 per-test (`by_base_nodeid`) verified PEP 669 (`sys.monitoring`) + PEP 578 (`sys.addaudithook`) +
 `os.environ` proxy trace—or an explicit `--exempt-dynamic-import` / `[tia].exempt_dynamic_imports`
 exemption on the reflective module—those tests receive `unresolved_namespace:<path>` safety reasons

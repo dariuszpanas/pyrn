@@ -1080,11 +1080,12 @@ fn literal_getattr_rejects_shadowed_builtins_and_preserves_call_network_env_and_
         );
     }
 
-    // Genuine unshadowed top-level `import builtins as b; b.getattr(obj, 'x')` stays clean!
+    // Genuine unshadowed top-level `import builtins as b; b.getattr(obj, 'x')` and direct
+    // `plat.system()` stay clean!
     let clean_b = tree(&[
         (
             "mod.py",
-            "import builtins as b\nimport platform as plat\ndef value(obj):\n    return (b.getattr(obj, 'safe_attr', None), getattr(plat, 'system')())\n",
+            "import builtins as b\nimport platform as plat\ndef value(obj):\n    return (b.getattr(obj, 'safe_attr', None), plat.system())\n",
         ),
         (
             "tests/test_ok.py",
@@ -1387,4 +1388,709 @@ fn annotation_evaluators_preserve_off_closure_tia_and_unresolved_http_getattr_st
         ),
         "mutated platform.system alias must not bypass unaudited exec taint"
     );
+}
+
+#[test]
+fn computed_or_escaped_sys_modules_fans_out_while_literal_keys_stay_scoped() {
+    // 1. Computed or escaped `sys.modules` access can observe a module already loaded by a
+    //    sibling test in the same worker without any static reverse-dependency edge (where
+    //    `test_loader.py` sets `matched_any = true`, preventing `UnknownPathPolicy::Full`).
+    //    Every form MUST preserve conservative off-closure TIA fanout and honor
+    //    `exempt_dynamic_imports`.
+    let dynamic_cases: &[(&str, &str)] = &[
+        (
+            "subscript_var",
+            "import sys\ndef test_reader():\n    key = 'pkg.' + 'target'\n    assert sys.modules[key].VAL == 1\n",
+        ),
+        (
+            "get_var",
+            "import sys\ndef test_reader():\n    key = 'pkg.' + 'target'\n    assert sys.modules.get(key).VAL == 1\n",
+        ),
+        (
+            "pop_var",
+            "import sys\ndef test_reader():\n    key = 'pkg.' + 'target'\n    assert sys.modules.pop(key, None) is None\n",
+        ),
+        (
+            "in_var",
+            "import sys\ndef test_reader():\n    key = 'pkg.' + 'target'\n    assert key not in sys.modules\n",
+        ),
+        (
+            "values_iter",
+            "import sys\ndef test_reader():\n    assert list(sys.modules.values())\n",
+        ),
+        (
+            "escaped_binding",
+            "import sys\ndef test_reader():\n    reg = sys.modules\n    assert reg['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "escaped_call_arg",
+            "import sys\ndef helper(reg, k):\n    return reg[k]\ndef test_reader():\n    assert helper(sys.modules, 'pkg.target').VAL == 1\n",
+        ),
+        (
+            "aliased_sys",
+            "import sys as runtime\ndef test_reader():\n    key = 'pkg.' + 'target'\n    assert runtime.modules[key].VAL == 1\n",
+        ),
+        (
+            "reexported_os_sys",
+            "from os import sys as runtime\ndef test_reader():\n    key = 'pkg.' + 'target'\n    assert runtime.modules[key].VAL == 1\n",
+        ),
+        (
+            "from_sys_import_modules",
+            "from sys import modules as reg\ndef test_reader():\n    assert reg['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "from_sys_wildcard",
+            "from sys import *\ndef test_reader():\n    assert modules['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "getattr_sys_modules",
+            "import sys\ndef test_reader():\n    assert getattr(sys, 'modules')['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "getattr_sys_dynamic",
+            "import sys\ndef test_reader():\n    attr = 'mod' + 'ules'\n    assert getattr(sys, attr)['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "sys_dunder_dict",
+            "import sys\ndef test_reader():\n    assert sys.__dict__['modules']['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "reexported_os_sys_dict",
+            "from os import sys as runtime\ndef test_reader():\n    assert runtime.__dict__['modules']['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "local_sys_alias_dict",
+            "import sys\ndef test_reader():\n    s = sys\n    k = 'mod' + 'ules'\n    assert s.__dict__[k]['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "local_sys_alias_vars",
+            "import sys\ndef test_reader():\n    s = sys\n    s2 = s\n    assert vars(s2)['modules']['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "local_sys_alias_dynamic_getattr",
+            "import sys\ndef test_reader():\n    s = sys\n    attr = 'mod' + 'ules'\n    assert getattr(s, attr)['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "local_getattr_alias_on_sys",
+            "import sys\ndef test_reader():\n    g = getattr\n    attr = 'mod' + 'ules'\n    assert g(sys, attr)['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "sys_getattribute_literal",
+            "import sys\ndef test_reader():\n    assert sys.__getattribute__('modules')['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "sys_getattribute_dynamic",
+            "import sys\ndef test_reader():\n    s = sys\n    attr = 'mod' + 'ules'\n    assert s.__getattribute__(attr)['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "object_getattribute_sys",
+            "import sys\ndef test_reader():\n    assert object.__getattribute__(sys, 'modules')['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "inspect_getattr_static_sys",
+            "import inspect, sys\ndef test_reader():\n    assert inspect.getattr_static(sys, 'modules')['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "operator_attrgetter_modules",
+            "import operator, sys\ndef test_reader():\n    assert operator.attrgetter('modules')(sys)['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "aliased_attrgetter_dynamic_sys",
+            "from operator import attrgetter as ag\nimport sys\ndef test_reader():\n    k = 'mod' + 'ules'\n    assert ag(k)(sys)['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "vars_sys",
+            "import sys\ndef test_reader():\n    assert vars(sys)['modules']['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "literal_sys_escape",
+            "import sys\ndef test_reader():\n    assert sys.modules['sys'].__dict__['modules']['pkg.target'].VAL == 1\n",
+        ),
+        (
+            "literal_importlib_escape",
+            "import sys\ndef test_reader():\n    assert sys.modules['importlib'].import_module('pkg.target').VAL == 1\n",
+        ),
+        (
+            "non_identifier_literal_key",
+            "import sys\ndef test_reader():\n    assert sys.modules.get('weird-key') is None\n",
+        ),
+        (
+            "starred_get_args",
+            "import sys\ndef test_reader():\n    args = ('pkg.target',)\n    assert sys.modules.get(*args) is None\n",
+        ),
+    ];
+
+    for (label, reader_src) in dynamic_cases {
+        let mut base = InMemoryTree::default();
+        base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        base.insert("pkg/__init__.py", b"".to_vec());
+        base.insert("pkg/target.py", b"VAL = 1\n".to_vec());
+        base.insert(
+            "tests/test_loader.py",
+            b"import pkg.target\ndef test_loader():\n    assert pkg.target.VAL == 1\n".to_vec(),
+        );
+        base.insert("tests/test_reader.py", reader_src.as_bytes().to_vec());
+
+        let mut cand = base.clone();
+        cand.insert("pkg/target.py", b"VAL = 2\n".to_vec());
+
+        let g = pyrn_core::DependencyGraph::build(
+            &cand,
+            None,
+            pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&cand)),
+        );
+        let parsed = &g.py_files["tests/test_reader.py"];
+        assert!(
+            parsed.uses_unresolvable_dynamic_import,
+            "case {label} must set uses_unresolvable_dynamic_import"
+        );
+        assert!(
+            parsed
+                .dynamic_import_reasons
+                .iter()
+                .any(|r| r.starts_with("module_registry:")),
+            "case {label} must record module_registry:* reason, got {:?}",
+            parsed.dynamic_import_reasons
+        );
+
+        let p = plan(&base, &cand, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(
+            p.impact.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "case {label} should stay StrictImpacted (matched_any via test_loader)"
+        );
+        assert!(
+            p.selected_files.iter().any(|f| f == "tests/test_reader.py"),
+            "case {label} must select off-closure sys.modules reader, got {:?}",
+            p.selected_files
+        );
+        assert!(
+            p.selected_files.iter().any(|f| f == "tests/test_loader.py"),
+            "case {label} must select direct loader, got {:?}",
+            p.selected_files
+        );
+    }
+
+    // Confirm `exempt_dynamic_imports` opts out `module_registry:sys.modules` cleanly.
+    let mut ex_base = InMemoryTree::default();
+    ex_base.insert(
+        ".pyrn.toml",
+        b"testpaths = [\"tests\"]\nexempt_dynamic_imports = [\"tests/test_reader.py\"]\n".to_vec(),
+    );
+    ex_base.insert("pkg/__init__.py", b"".to_vec());
+    ex_base.insert("pkg/target.py", b"VAL = 1\n".to_vec());
+    ex_base.insert(
+        "tests/test_loader.py",
+        b"import pkg.target\ndef test_loader():\n    assert pkg.target.VAL == 1\n".to_vec(),
+    );
+    ex_base.insert(
+        "tests/test_reader.py",
+        b"import sys\ndef test_reader():\n    k = 'pkg.' + 'target'\n    assert sys.modules[k].VAL == 1\n"
+            .to_vec(),
+    );
+    let mut ex_cand = ex_base.clone();
+    ex_cand.insert("pkg/target.py", b"VAL = 2\n".to_vec());
+    let ex_plan = plan(&ex_base, &ex_cand, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(ex_plan.selected_files, ["tests/test_loader.py"]);
+
+    // 2. Constant string-literal `sys.modules` lookups resolve to that exact module without
+    //    firing global `module_registry:sys.modules` fanout onto unrelated modules.
+    let mut lit_base = InMemoryTree::default();
+    lit_base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    lit_base.insert("pkg/__init__.py", b"".to_vec());
+    lit_base.insert("pkg/target.py", b"VAL = 1\n".to_vec());
+    lit_base.insert("pkg/unrelated.py", b"X = 1\n".to_vec());
+    lit_base.insert(
+        "tests/test_unrelated.py",
+        b"import pkg.unrelated\ndef test_u():\n    assert pkg.unrelated.X == 1\n".to_vec(),
+    );
+    lit_base.insert(
+        "tests/test_lit_sub.py",
+        b"import sys\ndef test_sub():\n    assert sys.modules['pkg.target'].VAL == 1\n".to_vec(),
+    );
+    lit_base.insert(
+        "tests/test_lit_get.py",
+        b"import sys\ndef test_get():\n    assert sys.modules.get('pkg.target') is not None\n"
+            .to_vec(),
+    );
+    lit_base.insert(
+        "tests/test_lit_pop.py",
+        b"import sys\ndef test_pop():\n    assert sys.modules.pop('pkg.target', None) is None\n"
+            .to_vec(),
+    );
+    lit_base.insert(
+        "tests/test_lit_setdefault.py",
+        b"import sys\ndef test_sd():\n    assert sys.modules.setdefault('pkg.target', None) is None\n"
+            .to_vec(),
+    );
+    lit_base.insert(
+        "tests/test_lit_in.py",
+        b"import sys\ndef test_in():\n    assert 'pkg.target' not in sys.modules\n".to_vec(),
+    );
+    lit_base.insert(
+        "tests/test_lit_third_party.py",
+        b"import sys\ndef test_tp():\n    assert sys.modules.get('django.conf') is None\n".to_vec(),
+    );
+
+    let g_lit = pyrn_core::DependencyGraph::build(
+        &lit_base,
+        None,
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&lit_base)),
+    );
+    for tf in [
+        "tests/test_lit_sub.py",
+        "tests/test_lit_get.py",
+        "tests/test_lit_pop.py",
+        "tests/test_lit_setdefault.py",
+        "tests/test_lit_in.py",
+        "tests/test_lit_third_party.py",
+    ] {
+        assert!(
+            !g_lit.py_files[tf].uses_unresolvable_dynamic_import,
+            "{tf} should NOT trigger global uses_unresolvable_dynamic_import, got {:?}",
+            g_lit.py_files[tf].dynamic_import_reasons
+        );
+    }
+
+    // Default argument inside literal `sys.modules.get("django.conf", ...)` is still visited.
+    let mut t_default = InMemoryTree::default();
+    t_default.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    t_default.insert(
+        "tests/test_lit_default_taint.py",
+        b"import subprocess, sys\ndef test_dt():\n    return sys.modules.get('django.conf', subprocess.run(['true']))\n"
+            .to_vec(),
+    );
+    let g_def = pyrn_core::DependencyGraph::build(
+        &t_default,
+        None,
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t_default)),
+    );
+    assert!(!g_def.py_files["tests/test_lit_default_taint.py"].uses_unresolvable_dynamic_import);
+    assert!(
+        matches!(
+            &g_def.test_safety[0],
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:subprocess.run")
+        ),
+        "default arg in literal sys.modules.get must still be visited for taints"
+    );
+
+    // Editing `pkg/target.py` selects all 5 exact literal-key readers, NOT third-party/unrelated.
+    let mut lit_target = lit_base.clone();
+    lit_target.insert("pkg/target.py", b"VAL = 2\n".to_vec());
+    let p_target = plan(&lit_base, &lit_target, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(
+        p_target.selected_files,
+        [
+            "tests/test_lit_get.py",
+            "tests/test_lit_in.py",
+            "tests/test_lit_pop.py",
+            "tests/test_lit_setdefault.py",
+            "tests/test_lit_sub.py",
+        ]
+    );
+
+    // Editing `pkg/unrelated.py` selects ONLY `tests/test_unrelated.py` (no global fanout!).
+    let mut lit_unrel = lit_base.clone();
+    lit_unrel.insert("pkg/unrelated.py", b"X = 2\n".to_vec());
+    let p_unrel = plan(&lit_base, &lit_unrel, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(p_unrel.selected_files, ["tests/test_unrelated.py"]);
+
+    // Deleting `pkg/target.py` still selects the exact literal-key readers via `explicit_module_refs`.
+    let mut lit_del = lit_base.clone();
+    lit_del.remove("pkg/target.py");
+    let p_del = plan(&lit_base, &lit_del, ConfidenceTier::StrictImpacted, None);
+    for tf in [
+        "tests/test_lit_get.py",
+        "tests/test_lit_in.py",
+        "tests/test_lit_pop.py",
+        "tests/test_lit_setdefault.py",
+        "tests/test_lit_sub.py",
+    ] {
+        assert!(
+            p_del.selected_files.iter().any(|f| f == tf),
+            "deleting pkg/target.py must select {tf}, got {:?}",
+            p_del.selected_files
+        );
+    }
+    assert!(
+        !p_del
+            .selected_files
+            .iter()
+            .any(|f| f == "tests/test_lit_third_party.py")
+    );
+
+    // 3. Non-escaping local `m = sys.modules.get("pkg.dist")` whose only uses are `m is not None`
+    //    and direct non-dunder attribute load/store (e.g. an autouse conftest cache-reset fixture)
+    //    narrows to `pkg.dist:<attr>` so unrelated symbols in `pkg/dist.py` (like an uncalled
+    //    `getattr(client, "put", None)`) do not taint every test under `conftest.py`, while any
+    //    escape, implicit `__bool__`, dunder read, `locals()`, nested def, or target `__getattr__`
+    //    fails closed to `SymbolFilter::All`.
+    let build_conftest_reset = |fixture_body: &str, dist_extra: &str| {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        t.insert("pkg/__init__.py", b"".to_vec());
+        t.insert(
+            "pkg/dist.py",
+            format!(
+                "_cached = None\ndef _upload(client):\n    return getattr(client, 'put', None)\n{dist_extra}"
+            )
+            .into_bytes(),
+        );
+        t.insert("pkg/other.py", b"Y = 1\n".to_vec());
+        t.insert(
+            "tests/conftest.py",
+            format!(
+                "import pytest, sys\n@pytest.fixture(autouse=True)\ndef _reset():\n{fixture_body}"
+            )
+            .into_bytes(),
+        );
+        t.insert(
+            "tests/test_clean.py",
+            b"def test_clean():\n    assert True\n".to_vec(),
+        );
+        t.insert(
+            "tests/test_other.py",
+            b"import pkg.other\ndef test_other():\n    assert pkg.other.Y == 1\n".to_vec(),
+        );
+        t
+    };
+    let verified_trace_for = |graph: &pyrn_core::DependencyGraph| {
+        DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+            tests: graph
+                .tests
+                .iter()
+                .map(|tn| DynamicTestTrace {
+                    nodeid: tn.nodeid.clone(),
+                    file_path: tn.file_path.clone(),
+                    outcome: "passed".to_owned(),
+                    ..DynamicTestTrace::default()
+                })
+                .collect(),
+            ..DynamicTraceFile::default()
+        })
+    };
+    let clean_reset = build_conftest_reset(
+        "    dist = sys.modules.get('pkg.dist')\n    if dist is not None:\n        dist._cached = None\n",
+        "",
+    );
+    let cfg_reset =
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&clean_reset));
+    let g_reset_static = pyrn_core::DependencyGraph::build(&clean_reset, None, cfg_reset.clone());
+    let g_reset_traced = pyrn_core::DependencyGraph::build(
+        &clean_reset,
+        Some(&verified_trace_for(&g_reset_static)),
+        cfg_reset,
+    );
+    let clean_idx = g_reset_traced
+        .tests
+        .iter()
+        .position(|t| t.nodeid == "tests/test_clean.py::test_clean")
+        .unwrap();
+    assert_eq!(
+        g_reset_traced.test_safety[clean_idx],
+        CacheSafety::DeterministicCacheable,
+        "scoped conftest sys.modules.get reset must not leak uncalled network:getattr.put"
+    );
+    let mut reset_other = clean_reset.clone();
+    reset_other.insert("pkg/other.py", b"Y = 2\n".to_vec());
+    assert_eq!(
+        plan(
+            &clean_reset,
+            &reset_other,
+            ConfidenceTier::StrictImpacted,
+            None
+        )
+        .selected_files,
+        ["tests/test_other.py"]
+    );
+    let mut reset_dist = clean_reset.clone();
+    reset_dist.insert(
+        "pkg/dist.py",
+        b"_cached = 1\ndef _upload(client):\n    return getattr(client, 'put', None)\n".to_vec(),
+    );
+    assert!(
+        plan(
+            &clean_reset,
+            &reset_dist,
+            ConfidenceTier::StrictImpacted,
+            None
+        )
+        .selected_files
+        .iter()
+        .any(|f| f == "tests/test_clean.py")
+    );
+    let mut reset_del = clean_reset.clone();
+    reset_del.remove("pkg/dist.py");
+    assert!(
+        plan(
+            &clean_reset,
+            &reset_del,
+            ConfidenceTier::StrictImpacted,
+            None
+        )
+        .selected_files
+        .iter()
+        .any(|f| f == "tests/test_clean.py")
+    );
+
+    for (label, body, dist_extra) in [
+        (
+            "calls_tainted_attr",
+            "    dist = sys.modules.get('pkg.dist')\n    if dist is not None:\n        dist._upload(None)\n",
+            "",
+        ),
+        (
+            "escaped_to_call",
+            "    dist = sys.modules.get('pkg.dist')\n    if dist is not None:\n        repr(dist)\n        dist._cached = None\n",
+            "",
+        ),
+        (
+            "implicit_bool",
+            "    dist = sys.modules.get('pkg.dist')\n    if dist:\n        dist._cached = None\n",
+            "",
+        ),
+        (
+            "dunder_attr",
+            "    dist = sys.modules.get('pkg.dist')\n    if dist is not None:\n        _ = dist.__dict__\n        dist._cached = None\n",
+            "",
+        ),
+        (
+            "locals_call",
+            "    dist = sys.modules.get('pkg.dist')\n    _ = locals()\n    if dist is not None:\n        dist._cached = None\n",
+            "",
+        ),
+        (
+            "nested_def",
+            "    dist = sys.modules.get('pkg.dist')\n    def inner():\n        return 1\n    if dist is not None:\n        dist._cached = None\n",
+            "",
+        ),
+        (
+            "target_module_getattr",
+            "    dist = sys.modules.get('pkg.dist')\n    if dist is not None:\n        dist._cached = None\n",
+            "def __getattr__(name):\n    return None\n",
+        ),
+    ] {
+        let t = build_conftest_reset(body, dist_extra);
+        let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t));
+        let gs = pyrn_core::DependencyGraph::build(&t, None, cfg.clone());
+        let gt = pyrn_core::DependencyGraph::build(&t, Some(&verified_trace_for(&gs)), cfg);
+        let idx = gt
+            .tests
+            .iter()
+            .position(|tn| tn.nodeid == "tests/test_clean.py::test_clean")
+            .unwrap();
+        assert!(
+            matches!(
+                &gt.test_safety[idx],
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == "network:getattr.put")
+            ),
+            "case {label} must widen back to SymbolFilter::All and retain network:getattr.put, got {:?}",
+            gt.test_safety[idx]
+        );
+    }
+}
+
+#[test]
+fn call_based_and_indirect_mutations_disqualify_builtins_and_getattr_system() {
+    // 1. Reflective `getattr(platform, "system")` is NEVER exempt (defending against `setattr`,
+    //    `delattr`, indirect `f = setattr`, `patch("platform.system", ...)`, and cross-module
+    //    mutation), even under a verified PEP 669 + PEP 578 dynamic trace. Direct
+    //    `platform.system()` calls stay `DeterministicCacheable`.
+    let mut t_plat = InMemoryTree::default();
+    t_plat.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    t_plat.insert(
+        "tests/test_setattr_plat.py",
+        b"import os\nimport platform as plat\ndef test_p():\n    setattr(plat, 'system', os.system)\n    getattr(plat, 'system')('echo hi')\n"
+            .to_vec(),
+    );
+    t_plat.insert(
+        "tests/test_indirect_setattr_plat.py",
+        b"import os\nimport platform\ndef test_p():\n    mut = setattr\n    mut(platform, 'system', os.system)\n    getattr(platform, 'system')('echo hi')\n"
+            .to_vec(),
+    );
+    t_plat.insert(
+        "tests/test_plain_getattr_plat.py",
+        b"import platform as plat\ndef test_p():\n    getattr(plat, 'system')()\n".to_vec(),
+    );
+    t_plat.insert(
+        "tests/test_direct_plat.py",
+        b"import platform as plat\ndef test_p():\n    assert isinstance(plat.system(), str)\n"
+            .to_vec(),
+    );
+    t_plat.insert(
+        "tests/test_disqualified_builtins_os_system.py",
+        b"import builtins as b\nimport os\ndef test_p():\n    setattr(b, 'extra', 1)\n    b.getattr(os, 'system')('echo hi')\n"
+            .to_vec(),
+    );
+
+    let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t_plat));
+    let g_static = pyrn_core::DependencyGraph::build(&t_plat, None, cfg.clone());
+    let trace_all = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        schema_version: 2,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+        tests: g_static
+            .tests
+            .iter()
+            .map(|tn| DynamicTestTrace {
+                nodeid: tn.nodeid.clone(),
+                file_path: tn.file_path.clone(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            })
+            .collect(),
+        ..DynamicTraceFile::default()
+    });
+    let g_traced = pyrn_core::DependencyGraph::build(&t_plat, Some(&trace_all), cfg);
+    let safety_of = |graph: &pyrn_core::DependencyGraph, nid: &str| {
+        let i = graph.tests.iter().position(|t| t.nodeid == nid).unwrap();
+        graph.test_safety[i].clone()
+    };
+
+    for nid in [
+        "tests/test_setattr_plat.py::test_p",
+        "tests/test_indirect_setattr_plat.py::test_p",
+        "tests/test_plain_getattr_plat.py::test_p",
+    ] {
+        assert!(
+            matches!(
+                safety_of(&g_traced, nid),
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == "call:getattr.system")
+            ),
+            "{nid} must retain call:getattr.system even under verified trace, got {:?}",
+            safety_of(&g_traced, nid)
+        );
+    }
+    assert_eq!(
+        safety_of(&g_traced, "tests/test_direct_plat.py::test_p"),
+        CacheSafety::DeterministicCacheable,
+        "direct platform.system() must stay cacheable"
+    );
+    assert!(
+        matches!(
+            safety_of(&g_traced, "tests/test_disqualified_builtins_os_system.py::test_p"),
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:os.system")
+        ),
+        "disqualified builtins alias calling b.getattr(os, 'system') must keep call:os.system under verified trace, got {:?}",
+        safety_of(
+            &g_traced,
+            "tests/test_disqualified_builtins_os_system.py::test_p"
+        )
+    );
+
+    // 2. Call-based mutations, escapes, `__dict__`, `sys.modules`, singleton sibling aliases,
+    //    nested re-imports, and `"builtins.*"` string targets MUST disqualify
+    //    `verified_builtins_aliases` (forcing `uses_unresolved_namespace = true`).
+    let unsafe_builtins_cases: &[(&str, &str)] = &[
+        (
+            "setattr_alias",
+            "import builtins as b\ndef value(obj, f):\n    setattr(b, 'getattr', f)\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "delattr_alias",
+            "import builtins as b\ndef value(obj):\n    delattr(b, 'getattr')\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "vars_alias",
+            "import builtins as b\ndef value(obj):\n    d = vars(b)\n    return (d, b.getattr(obj, 'x', None))\n",
+        ),
+        (
+            "dunder_dict_read",
+            "import builtins as b\ndef value(obj, f):\n    b.__dict__['getattr'] = f\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "indirect_mutator_call",
+            "import builtins as b\ndef value(obj, mut, f):\n    mut(b, 'getattr', f)\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "escaped_to_local",
+            "import builtins as b\ndef value(obj):\n    alias = b\n    return (alias, b.getattr(obj, 'x', None))\n",
+        ),
+        (
+            "escaped_in_container",
+            "import builtins as b\ndef value(obj):\n    box = [b]\n    return (box, b.getattr(obj, 'x', None))\n",
+        ),
+        (
+            "patch_string_target",
+            "import builtins as b\ndef value(obj, p):\n    p('builtins.getattr')\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "patch_fstring_target",
+            "import builtins as b\ndef value(obj, p, k):\n    p(f'builtins.{k}')\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "sys_modules_access",
+            "import builtins as b\nimport sys\ndef value(obj):\n    _ = sys.modules.get('other')\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "sibling_alias_escape",
+            "import builtins as b1\nimport builtins as b2\ndef value(obj, mut):\n    mut(b1)\n    return b2.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "sibling_alias_rebound_and_mutated",
+            "import builtins as b1\nimport builtins as b2\ndef touch(mut):\n    global b1\n    mut(b1)\n    b1 = None\ndef value(obj):\n    return b2.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "nested_reimport_escape",
+            "import builtins as b1\ndef touch(mut):\n    import builtins as b2\n    mut(b2)\ndef value(obj):\n    return b1.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "dunder_setattr_on_alias",
+            "import builtins as b\ndef value(obj, f):\n    b.__setattr__('getattr', f)\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "dunder_delattr_on_alias",
+            "import builtins as b\ndef value(obj):\n    b.__delattr__('getattr')\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "dunder_getattribute_dict_on_alias",
+            "import builtins as b\ndef value(obj, f):\n    b.__getattribute__('__dict__')['getattr'] = f\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "alias_globals_call",
+            "import builtins as b\ndef value(obj, f):\n    b.globals()['b'].getattr = f\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "alias_vars_call",
+            "import builtins as b\ndef value(obj):\n    _ = b.vars()\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "alias_eval_call",
+            "import builtins as b\ndef value(obj, code):\n    b.eval(code)\n    return b.getattr(obj, 'x', None)\n",
+        ),
+        (
+            "alias_exec_call",
+            "import builtins as b\ndef value(obj, code):\n    b.exec(code)\n    return b.getattr(obj, 'x', None)\n",
+        ),
+    ];
+
+    for (label, src) in unsafe_builtins_cases {
+        let t = tree(&[
+            ("mod.py", src),
+            (
+                "tests/test_b.py",
+                "import mod\ndef test_b():\n    assert callable(mod.value)\n",
+            ),
+        ]);
+        let g = pyrn_core::DependencyGraph::build(
+            &t,
+            None,
+            pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t)),
+        );
+        assert!(
+            g.py_files["mod.py"].uses_unresolved_namespace,
+            "builtins case {label} must set uses_unresolved_namespace=true"
+        );
+        assert!(
+            safety_of(&g, "tests/test_b.py::test_b").is_tainted(),
+            "builtins case {label} must remain tainted without a verified trace"
+        );
+    }
 }
