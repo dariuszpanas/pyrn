@@ -41,7 +41,7 @@ use crate::scheduler::{
 use crate::supervisor::{
     ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports,
     empty_report, execute_on_pool, finalize_worker_sessions, find_daemon_root_seed_anchor,
-    spawn_worker, spawn_worker_pool,
+    spawn_worker, spawn_worker_pool, spawn_worker_with_generation,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
@@ -453,7 +453,7 @@ async fn recycle_incompatible_pool_workers(
         let old = pool.swap_remove(idx);
         let slot = old.slot_index;
         let lane = old.lane;
-        let next_gen = old.restarts + 1;
+        let next_gen = old.generation.saturating_add(1);
         let spec = spawn_spec.clone();
         let lst = Arc::clone(listener);
         handles.push(tokio::spawn(async move {
@@ -469,7 +469,7 @@ async fn recycle_incompatible_pool_workers(
                 },
                 Err(_) => (spec, lst),
             };
-            spawn_worker(&rspec, &rlst, slot, lane, next_gen).await
+            spawn_worker_with_generation(&rspec, &rlst, slot, lane, 0, next_gen).await
         }));
     }
     for h in handles {
@@ -1645,6 +1645,9 @@ async fn execute_daemon_run_locked(
         priority_empty_candidates: None,
     };
 
+    for w in &mut rt.pool {
+        w.restarts = 0;
+    }
     let taken_pool: Vec<LiveWorker> = std::mem::take(&mut rt.pool);
     let (mut report, mut surviving) = execute_on_pool(
         taken_pool,
@@ -1874,7 +1877,7 @@ async fn broadcast_invalidate_all(
             } else {
                 let slot = w.slot_index;
                 let lane = w.lane;
-                let restarts = w.restarts + 1;
+                let next_gen = w.generation.saturating_add(1);
                 w.hard_kill().await;
                 let (respawn_spec, respawn_lst) = match TcpListener::bind("127.0.0.1:0").await {
                     Ok(l) => match l.local_addr() {
@@ -1887,7 +1890,8 @@ async fn broadcast_invalidate_all(
                     },
                     Err(_) => (spec, lst),
                 };
-                spawn_worker(&respawn_spec, &respawn_lst, slot, lane, restarts).await
+                spawn_worker_with_generation(&respawn_spec, &respawn_lst, slot, lane, 0, next_gen)
+                    .await
             }
         }));
     }

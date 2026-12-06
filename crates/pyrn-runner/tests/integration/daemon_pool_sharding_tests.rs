@@ -463,8 +463,8 @@ def test_hook_{sub}_{idx}():
     // Also verify 1-worker cold run (`workers = 1` < 2 hook-bearing trees) recycles cleanly mid-run
     // instead of leaking `api` hooks onto `cli`!
     let r_single = execute_cold_run(&RunConfig {
-        project_root: repo,
-        python_exe: python,
+        project_root: repo.clone(),
+        python_exe: python.clone(),
         workers: Some(1),
         role: SlotRole::Verify,
         cache_dir: Some(cache),
@@ -477,6 +477,56 @@ def test_hook_{sub}_{idx}():
         (r_single.exit_code, r_single.passed),
         (0, 4),
         "1-worker run must recycle cleanly between incompatible hook-bearing subtrees: {r_single:?}"
+    );
+
+    // Verify >16 planned subdirectory-conftest recycles on a single worker do NOT consume the
+    // `MAX_RESTARTS_PER_SLOT` (16) crash-recovery budget: after 18 disjoint hook-bearing scopes,
+    // a hard `os._exit(1)` crash in the final scope must still respawn and run the healthy test!
+    let many_repo = tmp.path().join("many_scopes_repo");
+    for idx in 0..18 {
+        let sub_dir = many_repo.join("tests").join(format!("scope_{idx:02}"));
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(
+            sub_dir.join("conftest.py"),
+            format!(
+                "def pytest_runtest_setup(item):\n    item.user_properties.append(('scope', {idx}))\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sub_dir.join("test_ok.py"),
+            "def test_scope_ok():\n    assert True\n",
+        )
+        .unwrap();
+    }
+    let crash_dir = many_repo.join("tests/scope_99_crash");
+    fs::create_dir_all(&crash_dir).unwrap();
+    fs::write(
+        crash_dir.join("conftest.py"),
+        "def pytest_runtest_setup(item):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        crash_dir.join("test_crash_then_recover.py"),
+        "import os\n\ndef test_a_crash():\n    os._exit(1)\n\ndef test_b_survivor():\n    assert True\n",
+    )
+    .unwrap();
+
+    let r_many = execute_cold_run(&RunConfig {
+        project_root: many_repo,
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(tmp.path().join("many_cache")),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("1-worker run across 19 scopes with crash recovery");
+    assert_eq!(
+        (r_many.crashed, r_many.passed),
+        (1, 19),
+        "planned scope recycles must not exhaust crash-retry budget: {r_many:?}"
     );
 }
 
@@ -1193,6 +1243,14 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
         (
             "dynamic fixture scope or ids callback",
             "import pytest\ndef dyn_id(v):\n    return str(v)\n@pytest.fixture(params=[1, 2], ids=dyn_id)\ndef sample(request):\n    return request.param\n",
+        ),
+        (
+            "Enum class with custom __init__ callback invoked at member creation",
+            "from enum import Enum\nimport os\nimport pytest\nclass Mode(Enum):\n    FAST = 'fast'\n    def __init__(self, v):\n        os.environ['LEAKED_ENUM'] = v\n@pytest.fixture\ndef sample():\n    return Mode.FAST\n",
+        ),
+        (
+            "Enum subclass inheriting __init__ from local mixin class",
+            "from enum import Enum\nimport os\nimport pytest\nclass Mixin:\n    def __init__(self, v):\n        os.environ['LEAKED_MIXIN_ENUM'] = v\nclass Mode(Mixin, Enum):\n    FAST = 'fast'\n@pytest.fixture\ndef sample():\n    return Mode.FAST\n",
         ),
     ];
     for (label, src) in impure_conftest_cases {

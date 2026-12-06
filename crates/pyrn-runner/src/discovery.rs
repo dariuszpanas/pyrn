@@ -10062,8 +10062,11 @@ struct PureConftestEnv {
     pure_module_aliases: HashMap<String, String>,
     pure_callable_symbols: HashSet<String>,
     pure_base_symbols: HashSet<String>,
+    enum_base_symbols: HashSet<String>,
     abc_meta_symbols: HashSet<String>,
     pure_local_classes: HashSet<String>,
+    pure_enum_classes: HashSet<String>,
+    local_classes_with_init_or_new: HashSet<String>,
     pytest_modules: HashSet<String>,
     pure_local_values: BTreeSet<String>,
     shadowed_names: HashSet<String>,
@@ -10076,8 +10079,11 @@ impl PureConftestEnv {
         self.pure_module_aliases.remove(name);
         self.pure_callable_symbols.remove(name);
         self.pure_base_symbols.remove(name);
+        self.enum_base_symbols.remove(name);
         self.abc_meta_symbols.remove(name);
         self.pure_local_classes.remove(name);
+        self.pure_enum_classes.remove(name);
+        self.local_classes_with_init_or_new.remove(name);
         self.pytest_modules.remove(name);
         self.pure_local_values.remove(name);
         self.shadowed_names.insert(name.to_owned());
@@ -10371,7 +10377,17 @@ fn is_pure_stdlib_conftest_base(mod_name: &str, sym_name: &str) -> bool {
     )
 }
 
-fn validate_pure_conftest_class_header(code: &str, env: &PureConftestEnv) -> Option<String> {
+fn is_enum_conftest_member_hook(name: &str) -> bool {
+    matches!(
+        name,
+        "__init__" | "__new__" | "_generate_next_value_" | "_missing_"
+    )
+}
+
+fn validate_pure_conftest_class_header(
+    code: &str,
+    env: &PureConftestEnv,
+) -> Option<(String, bool, bool)> {
     let rest = code.strip_prefix("class ")?.trim_start();
     let colon_pos = find_top_level_colon(rest)?;
     let header = rest[..colon_pos].trim();
@@ -10391,7 +10407,7 @@ fn validate_pure_conftest_class_header(code: &str, env: &PureConftestEnv) -> Opt
         after_name = after_name[1 + type_params.len() + 1..].trim_start();
     }
     if after_name.is_empty() {
-        return Some(cls_name.to_owned());
+        return Some((cls_name.to_owned(), false, false));
     }
     if !after_name.starts_with('(') {
         return None;
@@ -10403,6 +10419,8 @@ fn validate_pure_conftest_class_header(code: &str, env: &PureConftestEnv) -> Opt
     if conftest_expr_has_side_effect_call(bases_raw, env, None) {
         return None;
     }
+    let mut inherits_enum = false;
+    let mut inherits_init_or_new = false;
     for raw_arg in split_top_level_args(bases_raw) {
         let arg = raw_arg.trim();
         if arg.is_empty() {
@@ -10444,6 +10462,22 @@ fn validate_pure_conftest_class_header(code: &str, env: &PureConftestEnv) -> Opt
         if !is_simple_dotted_ident(base_name) {
             return None;
         }
+        let is_enum_base = env.enum_base_symbols.contains(base_name)
+            || env.pure_enum_classes.contains(base_name)
+            || base_name.split_once('.').is_some_and(|(m_alias, attr)| {
+                env.pure_module_aliases
+                    .get(m_alias)
+                    .is_some_and(|orig_mod| {
+                        orig_mod == "enum"
+                            && matches!(attr, "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag")
+                    })
+            });
+        if is_enum_base {
+            inherits_enum = true;
+        }
+        if env.local_classes_with_init_or_new.contains(base_name) {
+            inherits_init_or_new = true;
+        }
         let base_ok = (!env.is_shadowed(base_name, None)
             && is_pure_builtin_conftest_base(base_name))
             || env.pure_base_symbols.contains(base_name)
@@ -10457,12 +10491,17 @@ fn validate_pure_conftest_class_header(code: &str, env: &PureConftestEnv) -> Opt
             return None;
         }
     }
-    Some(cls_name.to_owned())
+    if inherits_enum && inherits_init_or_new {
+        return None;
+    }
+    Some((cls_name.to_owned(), inherits_enum, inherits_init_or_new))
 }
 
 fn is_pure_conftest_class_simple_stmt(
     part: &str,
     env: &PureConftestEnv,
+    is_enum_cls: bool,
+    defines_init_or_new: &mut bool,
     class_shadowed: &mut HashSet<String>,
 ) -> bool {
     let p = part.trim();
@@ -10478,7 +10517,7 @@ fn is_pure_conftest_class_simple_stmt(
                 matches!(
                     n.as_str(),
                     "__init_subclass__" | "__set_name__" | "__metaclass__"
-                )
+                ) || (is_enum_cls && is_enum_conftest_member_hook(n))
             })
             && (env.future_annotations
                 || !conftest_expr_has_side_effect_call(ann, env, Some(class_shadowed)))
@@ -10499,9 +10538,12 @@ fn is_pure_conftest_class_simple_stmt(
             matches!(
                 n.as_str(),
                 "__init_subclass__" | "__set_name__" | "__metaclass__"
-            )
+            ) || (is_enum_cls && is_enum_conftest_member_hook(n))
         }) {
             return false;
+        }
+        if names.iter().any(|n| is_enum_conftest_member_hook(n)) {
+            *defines_init_or_new = true;
         }
         if !env.future_annotations
             && let Some(ann) = opt_ann
@@ -10769,7 +10811,7 @@ fn is_pure_conftest_or_helper_recursive(
         let mut env = PureConftestEnv::default();
         let mut pending_decorator_indent: Option<usize> = None;
         let mut pending_decorators: Vec<String> = Vec::new();
-        let mut in_class_indent: Option<(usize, String, HashSet<String>)> = None;
+        let mut in_class_indent: Option<(usize, String, bool, bool, HashSet<String>)> = None;
         let mut in_class_method_indent: Option<usize> = None;
 
         for (indent, stmt) in logical_lines {
@@ -10778,10 +10820,23 @@ fn is_pure_conftest_or_helper_recursive(
                 continue;
             }
 
-            if let Some((cls_indent, ref active_cls_name, ref mut class_shadowed)) = in_class_indent
+            if let Some((
+                cls_indent,
+                ref active_cls_name,
+                is_enum_cls,
+                ref mut defines_init_or_new,
+                ref mut class_shadowed,
+            )) = in_class_indent
             {
                 if indent <= cls_indent {
-                    env.pure_local_classes.insert(active_cls_name.clone());
+                    let cls_done = active_cls_name.clone();
+                    if is_enum_cls {
+                        env.pure_enum_classes.insert(cls_done.clone());
+                    }
+                    if *defines_init_or_new {
+                        env.local_classes_with_init_or_new.insert(cls_done.clone());
+                    }
+                    env.pure_local_classes.insert(cls_done);
                     in_class_indent = None;
                     in_class_method_indent = None;
                 } else {
@@ -10807,8 +10862,12 @@ fn is_pure_conftest_or_helper_recursive(
                         if matches!(
                             m_name,
                             "__init_subclass__" | "__set_name__" | "__class_getitem__"
-                        ) {
+                        ) || (is_enum_cls && is_enum_conftest_member_hook(m_name))
+                        {
                             return false;
+                        }
+                        if is_enum_conftest_member_hook(m_name) {
+                            *defines_init_or_new = true;
                         }
                         if def_header_exprs_have_call(
                             type_params,
@@ -10841,7 +10900,13 @@ fn is_pure_conftest_or_helper_recursive(
                         return false;
                     }
                     for part in module_level_simple_stmts(code) {
-                        if !is_pure_conftest_class_simple_stmt(part, &env, class_shadowed) {
+                        if !is_pure_conftest_class_simple_stmt(
+                            part,
+                            &env,
+                            is_enum_cls,
+                            defines_init_or_new,
+                            class_shadowed,
+                        ) {
                             return false;
                         }
                     }
@@ -10930,20 +10995,40 @@ fn is_pure_conftest_or_helper_recursive(
                 {
                     return false;
                 }
-                let Some(cls_name) = validate_pure_conftest_class_header(code, &env) else {
+                let Some((cls_name, is_enum_cls, mut defines_init_or_new)) =
+                    validate_pure_conftest_class_header(code, &env)
+                else {
                     return false;
                 };
                 env.clear_symbol_provenance(&cls_name);
                 if let Some(inline_suite) = extract_header_inline_suite(code) {
                     let mut class_shadowed = HashSet::new();
                     for part in split_top_level_semicolons(inline_suite) {
-                        if !is_pure_conftest_class_simple_stmt(part, &env, &mut class_shadowed) {
+                        if !is_pure_conftest_class_simple_stmt(
+                            part,
+                            &env,
+                            is_enum_cls,
+                            &mut defines_init_or_new,
+                            &mut class_shadowed,
+                        ) {
                             return false;
                         }
                     }
+                    if is_enum_cls {
+                        env.pure_enum_classes.insert(cls_name.clone());
+                    }
+                    if defines_init_or_new {
+                        env.local_classes_with_init_or_new.insert(cls_name.clone());
+                    }
                     env.pure_local_classes.insert(cls_name);
                 } else {
-                    in_class_indent = Some((indent, cls_name, HashSet::new()));
+                    in_class_indent = Some((
+                        indent,
+                        cls_name,
+                        is_enum_cls,
+                        defines_init_or_new,
+                        HashSet::new(),
+                    ));
                 }
                 continue;
             }
@@ -11028,6 +11113,9 @@ fn is_pure_conftest_or_helper_recursive(
                         env.clear_symbol_provenance(alias);
                         if dots == 0 && is_pure_stdlib_conftest_base(&mod_name, orig) {
                             env.pure_base_symbols.insert(alias.clone());
+                            if mod_name == "enum" {
+                                env.enum_base_symbols.insert(alias.clone());
+                            }
                         }
                         if dots == 0 && mod_name == "abc" && orig == "ABCMeta" {
                             env.abc_meta_symbols.insert(alias.clone());

@@ -229,6 +229,10 @@ pub struct LiveWorker {
     pub sandbox: WorkerSandbox,
     pub stderr_buf: Arc<Mutex<String>>,
     pub restarts: u32,
+    /// Monotonic slot process-generation counter incremented across both planned scope recycles
+    /// and fault respawns (used to disambiguate `.coverage.<worker_id>.g<generation>` shards
+    /// without consuming `MAX_RESTARTS_PER_SLOT`).
+    pub generation: u32,
     /// Repo-relative test paths already imported in this worker's `sys.modules` (sticky affinity).
     pub warm_files: HashSet<String>,
     /// Non-isolated (hook-bearing / module-level stateful) subdirectory `conftest.py` parent
@@ -533,6 +537,19 @@ pub async fn spawn_worker(
     lane: ResourceLane,
     restarts: u32,
 ) -> Result<LiveWorker> {
+    spawn_worker_with_generation(spec, listener, slot_index, lane, restarts, restarts).await
+}
+
+/// Spawn a single isolated Python worker with independent fault-restart (`restarts`) and
+/// process-generation (`generation`) counters.
+pub async fn spawn_worker_with_generation(
+    spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+    slot_index: usize,
+    lane: ResourceLane,
+    restarts: u32,
+    generation: u32,
+) -> Result<LiveWorker> {
     let worker_id = format!("w{slot_index}-{}", lane.as_str());
     let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
     let use_selective_pycache = pycache_prefix.is_some()
@@ -584,6 +601,7 @@ pub async fn spawn_worker(
         sandbox,
         stderr_buf: stderr_capture.buf,
         restarts,
+        generation,
         warm_files: HashSet::new(),
         loaded_subdir_conftests: BTreeSet::new(),
         tainted_dynamic_plugin: false,
@@ -958,6 +976,7 @@ pub async fn spawn_worker_pool(
             sandbox: lw.sandbox,
             stderr_buf: lw.stderr.buf,
             restarts: 0,
+            generation: 0,
             warm_files: HashSet::new(),
             loaded_subdir_conftests: BTreeSet::new(),
             tainted_dynamic_plugin: false,
@@ -2086,7 +2105,8 @@ impl PoolExecState {
                             } else if let Some(old_w) = worker_pool.pop() {
                                 let slot = old_w.slot_index;
                                 let lane = old_w.lane;
-                                let next_gen = old_w.restarts + 1;
+                                let prev_restarts = old_w.restarts;
+                                let next_gen = old_w.generation.saturating_add(1);
                                 old_w.graceful_shutdown().await;
                                 let (rspec, rlst) = match TcpListener::bind("127.0.0.1:0").await {
                                     Ok(l) => match l.local_addr() {
@@ -2099,8 +2119,15 @@ impl PoolExecState {
                                     },
                                     Err(_) => (spawn_spec.clone(), Arc::clone(listener)),
                                 };
-                                let Ok(fresh_w) =
-                                    spawn_worker(&rspec, &rlst, slot, lane, next_gen).await
+                                let Ok(fresh_w) = spawn_worker_with_generation(
+                                    &rspec,
+                                    &rlst,
+                                    slot,
+                                    lane,
+                                    prev_restarts,
+                                    next_gen,
+                                )
+                                .await
                                 else {
                                     break;
                                 };
@@ -2208,15 +2235,17 @@ impl PoolExecState {
                                 let slot = w.slot_index;
                                 let lane = w.lane;
                                 let prev_restarts = w.restarts;
+                                let next_gen = w.generation.saturating_add(1);
                                 let wid = w.worker_id.clone();
                                 w.hard_kill().await;
                                 if prev_restarts < MAX_RESTARTS_PER_SLOT
-                                    && let Ok(new_w) = spawn_worker(
+                                    && let Ok(new_w) = spawn_worker_with_generation(
                                         spawn_spec,
                                         listener,
                                         slot,
                                         lane,
                                         prev_restarts + 1,
+                                        next_gen,
                                     )
                                     .await
                                 {
@@ -2612,6 +2641,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                             sandbox: lw.sandbox,
                             stderr_buf: lw.stderr.buf,
                             restarts: 0,
+                            generation: 0,
                             warm_files: HashSet::new(),
                             loaded_subdir_conftests: BTreeSet::new(),
                             tainted_dynamic_plugin: false,
@@ -2938,7 +2968,8 @@ async fn run_worker_loop(
                 let slot = worker.slot_index;
                 let lane = worker.lane;
                 let wid = worker.worker_id.clone();
-                let next_gen = worker.restarts + 1;
+                let prev_restarts = worker.restarts;
+                let next_gen = worker.generation.saturating_add(1);
                 let shut_errs = worker
                     .graceful_shutdown_collect_errors_async_cleanup()
                     .await;
@@ -2987,7 +3018,16 @@ async fn run_worker_loop(
                     },
                     Err(_) => (spawn_spec.clone(), Arc::clone(&listener)),
                 };
-                match spawn_worker(&rspec, &rlst, slot, lane, next_gen).await {
+                match spawn_worker_with_generation(
+                    &rspec,
+                    &rlst,
+                    slot,
+                    lane,
+                    prev_restarts,
+                    next_gen,
+                )
+                .await
+                {
                     Ok(new_w) => {
                         worker = new_w;
                         pending_changed_paths.clear();
@@ -3014,8 +3054,8 @@ async fn run_worker_loop(
         for p in &changed_to_send {
             worker.warm_files.remove(p);
         }
-        // In daemon mode, `worker.sandbox.cov_data_file` is `None`; append `.g<restarts>` so a
-        // respawned worker writes to a fresh shard instead of overwriting prior passing coverage.
+        // In daemon mode, `worker.sandbox.cov_data_file` is `None`; append `.g<generation>` so a
+        // recycled or respawned worker writes to a fresh shard instead of overwriting prior passing coverage.
         let unit_cov = worker
             .sandbox
             .cov_data_file
@@ -3025,7 +3065,7 @@ async fn run_worker_loop(
                 run_cov_shard_dir.as_ref().map(|d| {
                     d.join(format!(
                         ".coverage.{}.g{}",
-                        worker.worker_id, worker.restarts
+                        worker.worker_id, worker.generation
                     ))
                     .to_string_lossy()
                     .into_owned()
@@ -3621,6 +3661,7 @@ async fn try_respawn(
         return false;
     }
     let next_restarts = worker.restarts + 1;
+    let next_gen = worker.generation.saturating_add(1);
     // Bind a dedicated ephemeral loopback listener per respawn so concurrent worker respawns can
     // never steal each other's `Hello` handshake on a shared listener.
     let (respawn_spec, respawn_listener) = match TcpListener::bind("127.0.0.1:0").await {
@@ -3634,12 +3675,13 @@ async fn try_respawn(
         },
         Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
     };
-    match spawn_worker(
+    match spawn_worker_with_generation(
         &respawn_spec,
         &respawn_listener,
         worker.slot_index,
         worker.lane,
         next_restarts,
+        next_gen,
     )
     .await
     {
