@@ -130,8 +130,11 @@ pyrn cache clear --repo . --role agent
 - `--cov-sysmon` uses `COVERAGE_CORE=sysmon`, which requires **Python 3.12+** and the `coverage`
   package installed in the target environment.
 - Run `pyrn doctor --repo .` and confirm `sys.monitoring=true` and a valid `coverage=` version.
-- On Python 3.11, `sys.monitoring` is unavailable (`sys.monitoring=false`); upgrade the test
-  interpreter to Python 3.12+ to use `--cov-sysmon` or PEP 669 dynamic tracing.
+- On Python 3.11, `sys.monitoring` is unavailable (`sys.monitoring=false`): `pyrn` omits
+  default `COVERAGE_CORE=sysmon` injection so `--cov` runs cleanly via `coverage.py`'s default
+  `ctrace`/`pytrace` core, and `--cache` fails closed with a clear `stderr` warning (`dynamic:sys_monitoring_unavailable`)
+  rather than seeding unverified cache entries. Upgrade the test interpreter to Python 3.12+ to
+  enable `COVERAGE_CORE=sysmon` and PEP 669 dynamic-traced CAS caching.
 - When `--cov-out` is omitted, `pyrn` writes the merged `.coverage` file inside its cache directory
   so your repository stays clean. Pass `--cov-out .coverage` to write to the repository root.
 

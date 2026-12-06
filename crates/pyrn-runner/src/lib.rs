@@ -57,10 +57,10 @@ pub use progress::{
 };
 pub use protocol::{
     CompactReceipt, ConfidenceTier, CoverageFilterOptions, CrashCapsule, DEFAULT_METRICS_PREFIX,
-    DaemonRequest, DaemonResponse, DynamicTestTrace, DynamicTraceFile, EmptyCollectedFile,
-    ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES,
-    MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome,
-    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    DaemonMarkerSelection, DaemonRequest, DaemonResponse, DaemonStartupContract, DynamicTestTrace,
+    DynamicTraceFile, EmptyCollectedFile, ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures,
+    MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, SlotRole,
+    StreamEvent, TestOutcome, TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
@@ -218,6 +218,72 @@ fn verify_daemon_marker_contract(
     Ok(())
 }
 
+fn verify_daemon_startup_contract(
+    report: &RunReport,
+    expected: Option<&protocol::DaemonStartupContract>,
+) -> Result<()> {
+    if let Some(expected) = expected
+        && report.daemon_startup_contract.as_ref() != Some(expected)
+    {
+        bail!(
+            "daemon startup configuration or pytest arguments changed after cache lookup; retry the run against the current daemon"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_contract_config_path(
+    project_root: &Path,
+    config_file: Option<&Path>,
+) -> Option<String> {
+    let raw = config_file?;
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        project_root.join(raw)
+    };
+    let canon = clean_canonical_path(fs::canonicalize(&abs).unwrap_or(abs));
+    Some(canon.to_string_lossy().into_owned())
+}
+
+pub(crate) fn merge_daemon_and_client_extra_args(
+    daemon_args: &[String],
+    client_args: &[String],
+    client_has_config_file: bool,
+) -> Vec<String> {
+    if daemon_args.is_empty() {
+        return client_args.to_vec();
+    }
+    let client_sets_cfg = client_has_config_file
+        || client_args.iter().any(|arg| {
+            arg == "-c"
+                || arg == "--config-file"
+                || arg.starts_with("--config-file=")
+                || (arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--"))
+        });
+    let mut merged = Vec::with_capacity(daemon_args.len() + client_args.len());
+    let mut i = 0usize;
+    while i < daemon_args.len() {
+        let tok = &daemon_args[i];
+        if client_sets_cfg {
+            if tok == "-c" || tok == "--config-file" {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with("--config-file=")
+                || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+            {
+                i += 1;
+                continue;
+            }
+        }
+        merged.push(tok.clone());
+        i += 1;
+    }
+    merged.extend_from_slice(client_args);
+    merged
+}
+
 /// Like [`execute_unified_run`], allowing callers/tests to inject an explicit environment map
 /// (e.g. `DJANGO_SETTINGS_MODULE`) without mutating process-global environment variables.
 pub async fn execute_unified_run_with_env(
@@ -232,9 +298,15 @@ pub async fn execute_unified_run_with_env(
 
     let mut run_cfg = opts.run.clone();
     run_cfg.project_root = project_root.clone();
-    // Resolve inherited daemon defaults before discovery and every CAS lookup. Older
-    // daemons cannot attest to this contract, so they remain executable without CAS.
-    let daemon_marker_contract = if opts.daemon && opts.cache {
+    let orig_client_markers = run_cfg.markers.clone();
+    let orig_client_config_file = run_cfg.config_file.clone();
+    let orig_client_extra_args = run_cfg.extra_pytest_args.clone();
+    // Resolve inherited daemon defaults (`-m`, `-c`, `-- <extra_pytest_args>`, and active
+    // `daemon_runtime_env_fp`) before discovery and every CAS lookup. Older daemons cannot
+    // attest to this contract, so they remain executable without CAS.
+    let (daemon_marker_contract, daemon_startup_contract, daemon_status_rt_fp) = if opts.daemon
+        && (opts.cache || opts.tia)
+    {
         match daemon_status(
             &project_root,
             &run_cfg.python_exe,
@@ -244,24 +316,55 @@ pub async fn execute_unified_run_with_env(
         .await?
         {
             DaemonResponse::Status {
-                marker_selection: Some(defaults),
+                startup_contract: Some(defaults),
+                daemon_runtime_env_fp,
                 ..
             } => {
+                let defaults = *defaults;
+                let client_has_cfg = orig_client_config_file.is_some();
                 run_cfg.markers = run_cfg.markers.or(defaults.markers);
-                Some(protocol::DaemonMarkerSelection {
-                    markers: run_cfg.markers.clone(),
-                })
-            }
-            DaemonResponse::Status { .. } => {
-                eprintln!(
-                    "pyrn warning: daemon does not report its marker selection; disabling CAS until the daemon is restarted"
+                run_cfg.config_file = run_cfg
+                    .config_file
+                    .or_else(|| defaults.config_file.map(PathBuf::from));
+                run_cfg.extra_pytest_args = merge_daemon_and_client_extra_args(
+                    &defaults.extra_pytest_args,
+                    &orig_client_extra_args,
+                    client_has_cfg,
                 );
-                None
+                let marker_contract = protocol::DaemonMarkerSelection {
+                    markers: run_cfg.markers.clone(),
+                };
+                let startup_contract = protocol::DaemonStartupContract {
+                    markers: run_cfg.markers.clone(),
+                    config_file: normalize_contract_config_path(
+                        &project_root,
+                        run_cfg.config_file.as_deref(),
+                    ),
+                    extra_pytest_args: run_cfg.extra_pytest_args.clone(),
+                };
+                (
+                    Some(marker_contract),
+                    Some(startup_contract),
+                    daemon_runtime_env_fp,
+                )
+            }
+            DaemonResponse::Status {
+                marker_selection, ..
+            } => {
+                if let Some(defaults) = marker_selection {
+                    run_cfg.markers = run_cfg.markers.or(defaults.markers);
+                }
+                if opts.cache {
+                    eprintln!(
+                        "pyrn warning: daemon does not report its startup config/extra-args contract; disabling CAS until the daemon is restarted"
+                    );
+                }
+                (None, None, None)
             }
             other => bail!("unable to resolve daemon cache selection: {other:?}"),
         }
     } else {
-        None
+        (None, None, None)
     };
     if let Some(ref trace_out) = opts.trace_out {
         run_cfg.trace = true;
@@ -693,7 +796,7 @@ pub async fn execute_unified_run_with_env(
     // fingerprinted soundly.
     let runtime_fp_opt = if opts.cache
         && !run_cfg.collect_only
-        && (!opts.daemon || daemon_marker_contract.is_some())
+        && (!opts.daemon || daemon_startup_contract.is_some())
     {
         let indexed_repo_files: BTreeSet<String> =
             tree.paths().iter().map(|p| normalize_rel_path(p)).collect();
@@ -705,13 +808,39 @@ pub async fn execute_unified_run_with_env(
             &effective_interp_env,
             Some(&indexed_repo_files),
         );
-        if computed.is_none() {
+        if let Some((ref interp_fp, _)) = computed {
+            let py_lt_312 = match interp_fp.python_version {
+                Some((maj, min)) => (maj, min) < (3, 12),
+                None => !isolation::python_supports_sys_monitoring(
+                    &project_root,
+                    &interp_fp.resolved_python_exe.to_string_lossy(),
+                ),
+            };
+            if py_lt_312 {
+                let ver_label = interp_fp
+                    .python_version
+                    .map(|(maj, min)| format!("{maj}.{min}"))
+                    .unwrap_or_else(|| {
+                        env_fp::resolve_python_version_fast(
+                            &project_root,
+                            &run_cfg.python_exe,
+                            Some(interp_fp),
+                        )
+                    });
+                eprintln!(
+                    "pyrn warning: --cache disabled (fail-closed) because Python {ver_label} does not provide PEP 669 `sys.monitoring` (Python >= 3.12 required for verified dynamic dependency tracing)."
+                );
+                None
+            } else {
+                computed
+            }
+        } else {
             eprintln!(
                 "pyrn warning: --cache disabled (fail-closed) because the Python runtime environment could not be fingerprinted for '{}'; check PYTHONHOME, executable .pth files, or Windows Store AppExecAlias venvs (run `pyrn doctor --repo .` for details).",
                 run_cfg.python_exe
             );
+            None
         }
-        computed
     } else {
         None
     };
@@ -974,9 +1103,29 @@ pub async fn execute_unified_run_with_env(
         files_to_run.push(file.clone());
     }
 
-    let cached_count = cached_records.len();
-    let empty_cached_count = empty_cached_by_file.len();
-    let empty_cached_deselected: usize = empty_cached_by_file.values().sum();
+    let mut cached_count = cached_records.len();
+    let mut empty_cached_count = empty_cached_by_file.len();
+    let mut empty_cached_deselected: usize = empty_cached_by_file.values().sum();
+
+    // Never short-circuit `DaemonRequest::Run` before contacting the daemon when the daemon's
+    // advertised `daemon_runtime_env_fp` does not match the client's computed runtime fingerprint
+    // (for example, first run after environment/flag change or mismatched daemon runtime).
+    if files_to_run.is_empty()
+        && opts.daemon
+        && !selected_files.is_empty()
+        && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
+            daemon_status_rt_fp.as_deref() != Some(client_rt_fp.as_str())
+        })
+    {
+        files_to_run = selected_files.iter().cloned().collect();
+        exclude_by_file.clear();
+        cached_records.clear();
+        cached_base_nodeids.clear();
+        empty_cached_by_file.clear();
+        cached_count = 0;
+        empty_cached_count = 0;
+        empty_cached_deselected = 0;
+    }
 
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
@@ -1004,11 +1153,23 @@ pub async fn execute_unified_run_with_env(
         rep.empty_collection_cached = empty_cached_count;
         rep.tia_parse_ms = tia_parse_ms;
         rep.tia_graph_ms = tia_graph_ms;
+        if opts.daemon {
+            rep.daemon_marker_selection = daemon_marker_contract.clone();
+            rep.daemon_startup_contract = daemon_startup_contract.clone();
+            rep.daemon_runtime_env_fp = daemon_status_rt_fp.clone();
+        }
         rep.results = cached_records;
         rep.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
         rep
     } else {
         let mut exec_cfg = run_cfg.clone();
+        if opts.daemon {
+            // Send raw client overrides so the daemon merges its startup `-m`, `-c`, and `--`
+            // defaults once and attests the effective contract back on `RunReport`.
+            exec_cfg.markers = orig_client_markers.clone();
+            exec_cfg.config_file = orig_client_config_file.clone();
+            exec_cfg.extra_pytest_args = orig_client_extra_args.clone();
+        }
         // On cold runs, pass the exact resolved absolute interpreter path and environment
         // overrides that were fingerprinted so worker execution always matches the CAS key.
         if !opts.daemon {
@@ -1090,6 +1251,7 @@ pub async fn execute_unified_run_with_env(
         let mut rep = if opts.daemon {
             let r = execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?;
             verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
+            verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
             if !exec_cfg.trace {
                 mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
             }
@@ -1104,11 +1266,18 @@ pub async fn execute_unified_run_with_env(
             execute_cold_run_with_exclusions(&exec_cfg, exclude_arg).await?
         };
 
-        // Fail-closed dynamic-plugin fallback: if any worker observed a dynamic non-conftest
-        // plugin registration during collection while CAS or empty-collection hits skipped or
-        // excluded tests, re-run all selected files cleanly without cache exclusions and merge
-        // preserving Pass 1 failures.
-        if rep.dynamic_plugin_registered && (cached_count > 0 || empty_cached_count > 0) {
+        // Fail-closed dynamic-plugin or daemon-runtime-fingerprint mismatch fallback: if any
+        // worker observed a dynamic non-conftest plugin registration during collection (or the
+        // daemon's executed `daemon_runtime_env_fp` differed from the client CAS fingerprint)
+        // while CAS or empty-collection hits skipped or excluded tests, re-run all selected files
+        // cleanly without cache exclusions and merge preserving Pass 1 failures.
+        let daemon_rt_fp_mismatch = opts.daemon
+            && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
+                rep.daemon_runtime_env_fp.as_deref() != Some(client_rt_fp.as_str())
+            });
+        if (rep.dynamic_plugin_registered || daemon_rt_fp_mismatch)
+            && (cached_count > 0 || empty_cached_count > 0)
+        {
             let mut fallback_cfg = exec_cfg.clone();
             fallback_cfg.ndjson = false;
             fallback_cfg.pure_static_collection_files = None;
@@ -1127,11 +1296,14 @@ pub async fn execute_unified_run_with_env(
             let pass2 = if opts.daemon {
                 let r = execute_via_daemon_with_exclusions(&fallback_cfg, None).await?;
                 verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
+                verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
                 r
             } else {
                 execute_cold_run_with_exclusions(&fallback_cfg, None).await?
             };
+            let had_dyn_plugin = rep.dynamic_plugin_registered || pass2.dynamic_plugin_registered;
             rep = merge_fallback_run_reports(rep, pass2, run_cfg.reruns);
+            rep.dynamic_plugin_registered = had_dyn_plugin;
             rep.tia_parse_ms = tia_parse_ms;
             rep.tia_graph_ms = tia_graph_ms;
             rep.tests_selected = tests_selected.max(rep.total_collected);
@@ -1139,19 +1311,6 @@ pub async fn execute_unified_run_with_env(
             rep.empty_collection_cached = 0;
             rep.tests_tainted = tests_tainted;
             rep.tier = effective_tier;
-            if !run_cfg.collect_only {
-                let mut lf_store =
-                    LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
-                let ran_partial_subset = opts.tia
-                    || !run_cfg.targets.is_empty()
-                    || run_cfg.markers.is_some()
-                    || run_cfg.keyword.is_some()
-                    || run_cfg.last_failed
-                    || run_cfg.maxfail.is_some_and(|n| n > 0)
-                    || run_cfg.explicit_nodeids_by_file.is_some();
-                lf_store.update_from_results(&rep.results, ran_partial_subset);
-                lf_store.save(&layout.last_failed_path);
-            }
             rep
         } else {
             rep.tia_parse_ms = tia_parse_ms;
@@ -1171,6 +1330,40 @@ pub async fn execute_unified_run_with_env(
             rep
         }
     };
+
+    if !run_cfg.collect_only {
+        let mut lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+        let ran_partial_subset = opts.tia
+            || !run_cfg.targets.is_empty()
+            || run_cfg.markers.is_some()
+            || run_cfg.keyword.is_some()
+            || run_cfg.last_failed
+            || run_cfg.maxfail.is_some_and(|n| n > 0)
+            || run_cfg.explicit_nodeids_by_file.is_some();
+        let real_results: Vec<TestRecord> = report
+            .results
+            .iter()
+            .filter(|r| !scheduler::is_synthetic_teardown_nodeid(&r.nodeid))
+            .cloned()
+            .collect();
+        lf_store.update_from_results_and_collection_errors(
+            &real_results,
+            &report.collection_errors,
+            ran_partial_subset,
+        );
+        if ran_partial_subset {
+            let mut clean_empty: Vec<String> = report
+                .empty_collected_files
+                .iter()
+                .map(|e| e.file_path.clone())
+                .collect();
+            clean_empty.extend(empty_cached_by_file.keys().cloned());
+            if !clean_empty.is_empty() {
+                lf_store.clear_clean_empty_files(&clean_empty, &report.collection_errors);
+            }
+        }
+        lf_store.save(&layout.last_failed_path);
+    }
 
     let mut effective_opt_cfg = run_cfg.clone();
     effective_opt_cfg.env_overrides = combined_overrides.clone();
@@ -1218,10 +1411,22 @@ pub async fn execute_unified_run_with_env(
     } else {
         true
     };
+    let sysmon_unavailable_in_worker = report.traces.iter().any(|tr| {
+        tr.taint_reasons
+            .iter()
+            .any(|reason| reason == "dynamic:sys_monitoring_unavailable")
+    });
+    if cas_opt.is_some() && sysmon_unavailable_in_worker {
+        eprintln!(
+            "pyrn warning: skipping CAS seeding (fail-closed) because PEP 669 `sys.monitoring` was unavailable in the Python worker runtime (Python >= 3.12 with a free monitoring tool ID is required)."
+        );
+    }
     let daemon_env_matches = if opts.daemon {
         daemon_traced_from_boot
             && daemon_marker_contract.is_some()
+            && daemon_startup_contract.is_some()
             && report.daemon_marker_selection == daemon_marker_contract
+            && report.daemon_startup_contract == daemon_startup_contract
             && runtime_fp_opt.as_ref().is_some_and(|(_, client_rt_fp)| {
                 report.daemon_runtime_env_fp.as_deref() == Some(client_rt_fp.as_str())
                     && report.daemon_startup_env.as_ref().is_some_and(|startup| {
@@ -1248,6 +1453,7 @@ pub async fn execute_unified_run_with_env(
         cas_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
     ) && daemon_env_matches
+        && !sysmon_unavailable_in_worker
         && !has_session_teardown_error
         && report.session_finalization_required == Some(false)
         && !report.dynamic_plugin_registered
@@ -1368,11 +1574,11 @@ pub async fn execute_unified_run_with_env(
                 let param_cut_short = is_param
                     && (incomplete_run_aborted
                         || (total_run_failures > 0 && failed_files.contains(&file_part)));
-                let missing_daemon_trace = opts.daemon && !traced_bases.contains(&base_nid);
+                let missing_trace = !traced_bases.contains(&base_nid);
                 if passed_n == 0
                     || non_passed_n > 0
                     || param_cut_short
-                    || missing_daemon_trace
+                    || missing_trace
                     || dynamic_taint_by_base.contains(&base_nid)
                     || !key_by_base_nodeid.contains_key(&base_nid)
                 {
@@ -1514,6 +1720,7 @@ pub async fn execute_unified_run_with_env(
         collection_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
     ) && !opts.daemon
+        && !sysmon_unavailable_in_worker
         && !run_cfg.collect_only
         && !run_cfg.last_failed
         && !maxfail_aborted
@@ -3741,6 +3948,7 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         traces,
         daemon_runtime_env_fp: pass2.daemon_runtime_env_fp,
         daemon_marker_selection: pass2.daemon_marker_selection,
+        daemon_startup_contract: pass2.daemon_startup_contract,
         daemon_startup_env: pass2.daemon_startup_env,
         empty_collected_files: Vec::new(),
         empty_collection_cached: 0,
@@ -3804,6 +4012,82 @@ mod cas_config_tests {
             });
             assert!(verify_daemon_marker_contract(&report, Some(&selection)).is_err());
         }
+    }
+
+    #[test]
+    fn daemon_startup_contract_distinguishes_legacy_and_merges_extra_args() {
+        let base_status = serde_json::json!({
+            "status": "status", "pid": 1, "project_root": "repo", "role": "verify",
+            "workers_total": 1, "workers_hermetic": 1, "workers_sqlite": 0,
+            "code_epoch": "a", "migrations_hash": "b", "runs_served": 0,
+            "marker_selection": { "markers": null }
+        });
+        let legacy: DaemonResponse = serde_json::from_value(base_status.clone()).unwrap();
+        assert!(matches!(
+            legacy,
+            DaemonResponse::Status {
+                startup_contract: None,
+                ..
+            }
+        ));
+
+        let mut attested = base_status;
+        attested["config_file"] = serde_json::json!("strict.ini");
+        attested["extra_pytest_args"] = serde_json::json!(["--strict-markers", "-W", "error"]);
+        attested["daemon_runtime_env_fp"] = serde_json::json!("fp123");
+        attested["startup_contract"] = serde_json::json!({
+            "config_file": "strict.ini",
+            "extra_pytest_args": ["--strict-markers", "-W", "error"]
+        });
+        let parsed: DaemonResponse = serde_json::from_value(attested).unwrap();
+        let DaemonResponse::Status {
+            config_file,
+            extra_pytest_args,
+            daemon_runtime_env_fp,
+            startup_contract: Some(contract),
+            ..
+        } = parsed
+        else {
+            panic!("expected attested startup contract");
+        };
+        assert_eq!(config_file.as_deref(), Some("strict.ini"));
+        assert_eq!(
+            *extra_pytest_args,
+            vec![
+                "--strict-markers".to_owned(),
+                "-W".to_owned(),
+                "error".to_owned()
+            ]
+        );
+        assert_eq!(daemon_runtime_env_fp.as_deref(), Some("fp123"));
+
+        let merged = merge_daemon_and_client_extra_args(
+            &contract.extra_pytest_args,
+            &["-vv".to_owned()],
+            false,
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "--strict-markers".to_owned(),
+                "-W".to_owned(),
+                "error".to_owned(),
+                "-vv".to_owned()
+            ]
+        );
+
+        let mut report = empty_report(
+            "warm-daemon",
+            SlotRole::Verify,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "test",
+            0,
+            0,
+        );
+        assert!(verify_daemon_startup_contract(&report, Some(&contract)).is_err());
+        report.daemon_startup_contract = Some((*contract).clone());
+        assert!(verify_daemon_startup_contract(&report, Some(&contract)).is_ok());
     }
 
     #[test]

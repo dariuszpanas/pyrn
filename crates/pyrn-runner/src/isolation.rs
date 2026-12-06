@@ -2201,18 +2201,42 @@ impl WorkerSandbox {
     }
 
     /// Apply isolated environment variables to a Tokio child command, selecting an appropriate
-    /// `COVERAGE_CORE` when coverage capture is active (respecting explicit caller `COVERAGE_CORE`
-    /// and letting `coverage.py` choose its branch-capable default core under `--cov-branch`).
+    /// `COVERAGE_CORE` when coverage capture is active (respecting explicit caller `COVERAGE_CORE`,
+    /// letting `coverage.py` choose its branch-capable default core under `--cov-branch`, and
+    /// injecting `COVERAGE_CORE=sysmon` by default only when detected Python >= 3.12).
     pub fn apply_env_with_cov_branch(
         &self,
         cmd: &mut tokio::process::Command,
         cov_sysmon: bool,
         cov_branch: bool,
     ) {
-        let explicit_cov_core = std::env::var("COVERAGE_CORE")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
+        let mut cmd_cov_override: Option<Option<String>> = None;
+        for (k, v) in cmd.as_std().get_envs() {
+            if k.to_string_lossy().eq_ignore_ascii_case("COVERAGE_CORE") {
+                cmd_cov_override = Some(
+                    v.map(|os_v| os_v.to_string_lossy().trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                );
+            }
+        }
+        let explicit_cov_core = match cmd_cov_override {
+            Some(opt) => opt,
+            None => std::env::var("COVERAGE_CORE")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+        };
+        let python_has_sysmon = if cov_sysmon && explicit_cov_core.is_none() && !cov_branch {
+            let prog = cmd.as_std().get_program().to_string_lossy().into_owned();
+            let cwd = cmd
+                .as_std()
+                .get_current_dir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            python_supports_sys_monitoring(&cwd, &prog)
+        } else {
+            false
+        };
         for key in STRIPPED_ENV_KEYS {
             cmd.env_remove(key);
         }
@@ -2235,7 +2259,7 @@ impl WorkerSandbox {
         if cov_sysmon {
             if let Some(core) = explicit_cov_core {
                 cmd.env("COVERAGE_CORE", core);
-            } else if !cov_branch {
+            } else if !cov_branch && python_has_sysmon {
                 cmd.env("COVERAGE_CORE", "sysmon");
             }
             if let Some(ref cov_file) = self.cov_data_file {
@@ -2243,6 +2267,47 @@ impl WorkerSandbox {
             }
         }
     }
+}
+
+pub(crate) fn parse_major_minor_version(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('.');
+    let maj: u32 = parts.next()?.trim().parse().ok()?;
+    let min_raw = parts.next()?.trim();
+    let min_digits: String = min_raw.chars().take_while(char::is_ascii_digit).collect();
+    let min: u32 = min_digits.parse().ok()?;
+    Some((maj, min))
+}
+
+fn parse_python_stem_version_hint(python_exe: &str) -> Option<(u32, u32)> {
+    let stem = Path::new(python_exe).file_stem()?.to_str()?;
+    let lower = stem.to_ascii_lowercase();
+    let rest = lower.strip_prefix("python")?;
+    if let Some((maj_s, min_s)) = rest.split_once('.') {
+        let maj: u32 = maj_s.parse().ok()?;
+        let min_digits: String = min_s.chars().take_while(char::is_ascii_digit).collect();
+        let min: u32 = min_digits.parse().ok()?;
+        return Some((maj, min));
+    }
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.len() >= 2 && digits.starts_with('3') {
+        let maj: u32 = digits[..1].parse().ok()?;
+        let min: u32 = digits[1..].parse().ok()?;
+        return Some((maj, min));
+    }
+    None
+}
+
+/// Return `true` when `python_exe` is detected to be Python `>= 3.12` (providing PEP 669
+/// `sys.monitoring` and `COVERAGE_CORE=sysmon`). Fails safe (`false`) on Python `< 3.12`
+/// or unknown versions so `coverage.py` selects its supported default core instead of raising.
+#[must_use]
+pub(crate) fn python_supports_sys_monitoring(project_root: &Path, python_exe: &str) -> bool {
+    let ver = crate::env_fp::resolve_python_version_fast(project_root, python_exe, None);
+    if let Some((maj, min)) = parse_major_minor_version(&ver) {
+        return (maj, min) >= (3, 12);
+    }
+    parse_python_stem_version_hint(python_exe).is_some_and(|(maj, min)| (maj, min) >= (3, 12))
 }
 
 impl Drop for WorkerSandbox {

@@ -42,17 +42,27 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinSet;
 
 /// Maximum worker restarts per slot to guarantee termination (never infinite xdist loops).
 const MAX_RESTARTS_PER_SLOT: u32 = 16;
 
 /// Prefix for synthetic `TestRecord` nodeids recording session-level teardown failures.
 const SESSION_TEARDOWN_NODEID_PREFIX: &str = "<session teardown:";
+
+/// Maximum byte length for pre-authentication worker `Hello` NDJSON frames (64 KiB).
+const MAX_HELLO_FRAME_BYTES: usize = 64 * 1024;
+
+/// Per-socket timeout for an unauthenticated connection to deliver a valid `Hello` frame.
+const HELLO_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum byte length for authenticated worker NDJSON event frames (64 MiB).
+const MAX_WORKER_EVENT_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Return the smallest byte index `>= idx` that lies on a UTF-8 char boundary in `s`.
 fn ceil_utf8_boundary(s: &str, idx: usize) -> usize {
@@ -231,6 +241,104 @@ pub struct LiveWorker {
     pub warm_files: HashSet<String>,
 }
 
+struct AuthenticatedWorkerHello {
+    worker_id: String,
+    boot_ms: f64,
+    pid: u32,
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("NDJSON frame exceeded {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+async fn authenticate_worker_hello(
+    stream: TcpStream,
+    expected_token: String,
+    auth_timeout: Duration,
+) -> Option<AuthenticatedWorkerHello> {
+    let _ = stream.set_nodelay(true);
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let line = match tokio::time::timeout(
+        auth_timeout,
+        read_bounded_line(&mut reader, MAX_HELLO_FRAME_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => line,
+        _ => return None,
+    };
+    let Ok(WorkerEvent::Hello {
+        auth_token,
+        worker_id,
+        pid,
+        boot_ms,
+        ..
+    }) = serde_json::from_str::<WorkerEvent>(line.trim_end())
+    else {
+        return None;
+    };
+    if auth_token != expected_token {
+        return None;
+    }
+    Some(AuthenticatedWorkerHello {
+        worker_id,
+        boot_ms,
+        pid,
+        reader,
+        writer: write_half,
+    })
+}
+
+fn resolve_worker_unit_cov_file(
+    worker: &LiveWorker,
+    run_cov_shard_dir: Option<&Path>,
+) -> Option<String> {
+    worker
+        .sandbox
+        .cov_data_file
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| {
+            run_cov_shard_dir.map(|d| {
+                d.join(format!(
+                    ".coverage.{}.g{}",
+                    worker.worker_id, worker.restarts
+                ))
+                .to_string_lossy()
+                .into_owned()
+            })
+        })
+}
+
+fn is_rerun_recovery(outcome: TestOutcome) -> bool {
+    matches!(
+        outcome,
+        TestOutcome::Passed | TestOutcome::Xfailed | TestOutcome::Xpassed
+    )
+}
+
 impl LiveWorker {
     pub async fn send_cmd(&mut self, cmd: &WorkerCommand) -> Result<()> {
         let mut line = serde_json::to_string(cmd)?;
@@ -241,11 +349,10 @@ impl LiveWorker {
     }
 
     pub async fn read_event(&mut self) -> Result<Option<WorkerEvent>> {
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line).await?;
-        if n == 0 {
+        let Some(line) = read_bounded_line(&mut self.reader, MAX_WORKER_EVENT_FRAME_BYTES).await?
+        else {
             return Ok(None);
-        }
+        };
         let ev: WorkerEvent = serde_json::from_str(line.trim_end())
             .with_context(|| format!("decode worker event: {}", line.trim()))?;
         Ok(Some(ev))
@@ -548,7 +655,7 @@ pub async fn spawn_worker(
 
     let stderr_capture = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
 
-    let (stream, boot_ms, remote_pid) = match accept_matching_worker(
+    let hello = match accept_matching_worker(
         listener,
         &spec.auth_token,
         &worker_id,
@@ -563,17 +670,16 @@ pub async fn spawn_worker(
             return Err(err);
         }
     };
-    let (read_half, write_half) = stream.into_split();
 
     Ok(LiveWorker {
         worker_id,
         slot_index,
         lane,
-        pid: if remote_pid != 0 { remote_pid } else { pid },
-        boot_ms,
+        pid: if hello.pid != 0 { hello.pid } else { pid },
+        boot_ms: hello.boot_ms,
         child,
-        reader: BufReader::new(read_half),
-        writer: write_half,
+        reader: hello.reader,
+        writer: hello.writer,
         sandbox,
         stderr_buf: stderr_capture.buf,
         restarts,
@@ -817,13 +923,17 @@ pub async fn spawn_worker_pool(
     let expected_count = lanes.len();
     let mut launched = launch_worker_processes(spec, lanes)?;
 
-    let mut pending: HashMap<String, (TcpStream, f64, u32)> =
+    let expected_ids: HashSet<String> = launched.iter().map(|lw| lw.worker_id.clone()).collect();
+    let max_inflight = expected_count.saturating_mul(4).max(32);
+    let mut handshakes: JoinSet<Option<AuthenticatedWorkerHello>> = JoinSet::new();
+    let mut pending: HashMap<String, AuthenticatedWorkerHello> =
         HashMap::with_capacity(expected_count);
     let deadline = Instant::now() + Duration::from_secs(60);
 
     while pending.len() < expected_count {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            handshakes.abort_all();
             let mut details = Vec::new();
             for lw in &launched {
                 if !pending.contains_key(&lw.worker_id) {
@@ -851,62 +961,48 @@ pub async fn spawn_worker_pool(
         }
 
         let poll_slice = Duration::from_millis(50).min(remaining);
-        let accept_res = tokio::time::timeout(poll_slice, async {
-            let l = listener.lock().await;
-            l.accept().await
-        })
-        .await;
-
-        match accept_res {
-            Ok(Ok((mut stream, _))) => {
-                let _ = stream.set_nodelay(true);
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                let read_timeout = Duration::from_secs(30).min(remaining);
-                let read_res =
-                    tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await;
-                let n = match read_res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => {
-                        kill_launched_workers(&mut launched).await;
-                        return Err(e).context("reading worker hello payload");
+        tokio::select! {
+            accept_out = async {
+                let l = listener.lock().await;
+                l.accept().await
+            }, if handshakes.len() < max_inflight => {
+                match accept_out {
+                    Ok((stream, _)) => {
+                        let tok = spec.auth_token.clone();
+                        let hs_timeout = HELLO_AUTH_TIMEOUT.min(remaining);
+                        handshakes.spawn(async move {
+                            authenticate_worker_hello(stream, tok, hs_timeout).await
+                        });
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        handshakes.abort_all();
                         kill_launched_workers(&mut launched).await;
-                        bail!("timeout waiting for worker hello");
-                    }
-                };
-                if n > 0 {
-                    let ev: WorkerEvent = match serde_json::from_str(line.trim_end()) {
-                        Ok(ev) => ev,
-                        Err(e) => {
-                            kill_launched_workers(&mut launched).await;
-                            return Err(e).with_context(|| {
-                                format!("invalid hello payload: {}", line.trim())
-                            });
-                        }
-                    };
-                    if let WorkerEvent::Hello {
-                        auth_token,
-                        worker_id,
-                        pid,
-                        boot_ms,
-                        ..
-                    } = ev
-                        && auth_token == spec.auth_token
-                    {
-                        pending.insert(worker_id, (stream, boot_ms, pid));
-                        continue;
+                        return Err(e.into());
                     }
                 }
             }
-            Ok(Err(e)) => {
-                kill_launched_workers(&mut launched).await;
-                return Err(e.into());
+            Some(joined) = handshakes.join_next(), if !handshakes.is_empty() => {
+                if let Ok(Some(hello)) = joined
+                    && expected_ids.contains(&hello.worker_id)
+                    && !pending.contains_key(&hello.worker_id)
+                {
+                    pending.insert(hello.worker_id.clone(), hello);
+                    continue;
+                }
             }
-            Err(_) => {
-                // Poll tick elapsed: check whether any pending worker exited early.
+            () = tokio::time::sleep(poll_slice) => {}
+        }
+
+        while let Some(joined) = handshakes.try_join_next() {
+            if let Ok(Some(hello)) = joined
+                && expected_ids.contains(&hello.worker_id)
+                && !pending.contains_key(&hello.worker_id)
+            {
+                pending.insert(hello.worker_id.clone(), hello);
             }
+        }
+        if pending.len() >= expected_count {
+            break;
         }
 
         // Fail fast if any worker process has already terminated before sending Hello.
@@ -916,6 +1012,19 @@ pub async fn spawn_worker_pool(
             }
             if let Ok(Some(status)) = launched[idx].proc.try_wait() {
                 let failed_wid = launched[idx].worker_id.clone();
+                // Drain any in-flight handshake briefly in case Hello arrived just before exit.
+                if !handshakes.is_empty()
+                    && let Ok(Some(Ok(Some(hello)))) =
+                        tokio::time::timeout(Duration::from_millis(50), handshakes.join_next())
+                            .await
+                    && expected_ids.contains(&hello.worker_id)
+                {
+                    pending.insert(hello.worker_id.clone(), hello);
+                    if pending.contains_key(&failed_wid) {
+                        continue;
+                    }
+                }
+                handshakes.abort_all();
                 let stderr_tail = launched[idx]
                     .stderr
                     .wait_and_read_tail(Duration::from_millis(250))
@@ -930,22 +1039,22 @@ pub async fn spawn_worker_pool(
             }
         }
     }
+    handshakes.abort_all();
 
     let mut workers = Vec::with_capacity(expected_count);
     for lw in launched {
-        let (stream, boot_ms, remote_pid) = pending
+        let hello = pending
             .remove(&lw.worker_id)
             .ok_or_else(|| anyhow!("missing handshake for worker {}", lw.worker_id))?;
-        let (r, w) = stream.into_split();
         workers.push(LiveWorker {
             worker_id: lw.worker_id,
             slot_index: lw.slot_index,
             lane: lw.lane,
-            pid: if remote_pid != 0 { remote_pid } else { lw.pid },
-            boot_ms,
+            pid: if hello.pid != 0 { hello.pid } else { lw.pid },
+            boot_ms: hello.boot_ms,
             child: lw.proc.take_child(),
-            reader: BufReader::new(r),
-            writer: w,
+            reader: hello.reader,
+            writer: hello.writer,
             sandbox: lw.sandbox,
             stderr_buf: lw.stderr.buf,
             restarts: 0,
@@ -962,11 +1071,14 @@ async fn accept_matching_worker(
     expected_worker_id: &str,
     child: &mut Child,
     stderr: &StderrPipeCapture,
-) -> Result<(TcpStream, f64, u32)> {
+) -> Result<AuthenticatedWorkerHello> {
     let deadline = Instant::now() + Duration::from_secs(45);
+    let mut handshakes: JoinSet<Option<AuthenticatedWorkerHello>> = JoinSet::new();
+    let max_inflight = 32usize;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            handshakes.abort_all();
             let stderr_tail = stderr.wait_and_read_tail(Duration::from_millis(50)).await;
             if stderr_tail.is_empty() {
                 bail!("timeout waiting for respawned worker {expected_worker_id} handshake");
@@ -977,35 +1089,39 @@ async fn accept_matching_worker(
         }
 
         let poll_slice = Duration::from_millis(50).min(remaining);
-        let accept_res = tokio::time::timeout(poll_slice, async {
-            let l = listener.lock().await;
-            l.accept().await
-        })
-        .await;
-
-        if let Ok(accept_out) = accept_res {
-            let (mut stream, _) = accept_out?;
-            let _ = stream.set_nodelay(true);
-            let mut reader = BufReader::new(&mut stream);
-            let mut line = String::new();
-            let read_timeout = Duration::from_secs(15).min(remaining);
-            if let Ok(Ok(n)) = tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await
-                && n > 0
-                && let Ok(WorkerEvent::Hello {
-                    auth_token,
-                    worker_id,
-                    pid,
-                    boot_ms,
-                    ..
-                }) = serde_json::from_str::<WorkerEvent>(line.trim_end())
-                && auth_token == expected_token
-                && worker_id == expected_worker_id
-            {
-                return Ok((stream, boot_ms, pid));
+        tokio::select! {
+            accept_out = async {
+                let l = listener.lock().await;
+                l.accept().await
+            }, if handshakes.len() < max_inflight => {
+                let (stream, _) = accept_out?;
+                let tok = expected_token.to_owned();
+                let hs_timeout = HELLO_AUTH_TIMEOUT.min(remaining);
+                handshakes.spawn(async move {
+                    authenticate_worker_hello(stream, tok, hs_timeout).await
+                });
             }
+            Some(joined) = handshakes.join_next(), if !handshakes.is_empty() => {
+                if let Ok(Some(hello)) = joined
+                    && hello.worker_id == expected_worker_id
+                {
+                    handshakes.abort_all();
+                    return Ok(hello);
+                }
+            }
+            () = tokio::time::sleep(poll_slice) => {}
         }
 
         if let Ok(Some(status)) = child.try_wait() {
+            if !handshakes.is_empty()
+                && let Ok(Some(Ok(Some(hello)))) =
+                    tokio::time::timeout(Duration::from_millis(50), handshakes.join_next()).await
+                && hello.worker_id == expected_worker_id
+            {
+                handshakes.abort_all();
+                return Ok(hello);
+            }
+            handshakes.abort_all();
             let stderr_tail = stderr.wait_and_read_tail(Duration::from_millis(250)).await;
             if stderr_tail.is_empty() {
                 bail!(
@@ -1472,7 +1588,7 @@ async fn execute_cold_run_inner(
         let real_results: Vec<TestRecord> = report
             .results
             .iter()
-            .filter(|r| !r.nodeid.starts_with(SESSION_TEARDOWN_NODEID_PREFIX))
+            .filter(|r| !crate::scheduler::is_synthetic_teardown_nodeid(&r.nodeid))
             .cloned()
             .collect();
         history.update_and_save(&cache.timings_path, &real_results);
@@ -1483,7 +1599,19 @@ async fn execute_cold_run_inner(
             || cfg.maxfail.is_some_and(|n| n > 0)
             || cfg.explicit_nodeids_by_file.is_some()
             || exclude_nodeids_by_file.is_some_and(|m| !m.is_empty());
-        last_failed_store.update_from_results(&real_results, ran_partial_subset);
+        last_failed_store.update_from_results_and_collection_errors(
+            &real_results,
+            &report.collection_errors,
+            ran_partial_subset,
+        );
+        if ran_partial_subset && !report.empty_collected_files.is_empty() {
+            let empty_paths: Vec<String> = report
+                .empty_collected_files
+                .iter()
+                .map(|e| e.file_path.clone())
+                .collect();
+            last_failed_store.clear_clean_empty_files(&empty_paths, &report.collection_errors);
+        }
         last_failed_store.save(&cache.last_failed_path);
     }
 
@@ -1586,6 +1714,8 @@ struct PoolExecState {
     progress: Arc<LiveProgress>,
     progress_ticker: Option<tokio::task::JoinHandle<()>>,
     cov_filters: CoverageFilterOptions,
+    run_cov_shard_dir: Option<PathBuf>,
+    ndjson_emitted: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Releases one still-booting general-lane slot as soon as the worker pops its first unit or exits.
@@ -1618,6 +1748,7 @@ impl PoolExecState {
         cfg: &RunConfig,
         workers_requested: usize,
         t_start: Instant,
+        run_cov_shard_dir: Option<&Path>,
     ) -> Self {
         let total_units = queue.remaining();
         let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
@@ -1675,6 +1806,8 @@ impl PoolExecState {
             progress,
             progress_ticker,
             cov_filters,
+            run_cov_shard_dir: run_cov_shard_dir.map(Path::to_path_buf),
+            ndjson_emitted: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1723,6 +1856,7 @@ impl PoolExecState {
         let changed = changed_paths.to_vec();
         let run_cov_dir = run_cov_shard_dir.map(Path::to_path_buf);
         let cov_filters = self.cov_filters.clone();
+        let ndjson_emitted = Arc::clone(&self.ndjson_emitted);
         let effective_maxfail = self.effective_maxfail;
         let collect_only = self.collect_only;
 
@@ -1760,6 +1894,7 @@ impl PoolExecState {
                 trace_symbols,
                 run_cov_dir,
                 cov_filters,
+                ndjson_emitted,
                 changed,
                 prog,
             )
@@ -2004,7 +2139,10 @@ impl PoolExecState {
                     for (file, indices) in &rerun_map {
                         let mut remaining_nodeids: Vec<String> = indices
                             .iter()
-                            .filter(|&&i| all_results[i].outcome.is_failure())
+                            .filter(|&&i| {
+                                all_results[i].outcome.is_failure()
+                                    && all_results[i].outcome != TestOutcome::TimedOut
+                            })
                             .map(|&i| all_results[i].nodeid.clone())
                             .collect();
                         if remaining_nodeids.is_empty() {
@@ -2029,6 +2167,8 @@ impl PoolExecState {
                                 retry_attempt: attempt,
                                 priority: true,
                             };
+                            let unit_cov_file =
+                                resolve_worker_unit_cov_file(&w, self.run_cov_shard_dir.as_deref());
                             let rerun = if let Some(ref mut watcher) = interrupt {
                                 tokio::select! {
                                     res = run_single_unit_for_flake(
@@ -2041,6 +2181,8 @@ impl PoolExecState {
                                         cfg.trace,
                                         &cfg.trace_granularity,
                                         cfg.trace_symbols,
+                                        unit_cov_file,
+                                        &self.cov_filters,
                                     ) => res,
                                     () = watcher.recv() => {
                                         w.hard_kill().await;
@@ -2065,6 +2207,8 @@ impl PoolExecState {
                                     cfg.trace,
                                     &cfg.trace_granularity,
                                     cfg.trace_symbols,
+                                    unit_cov_file,
+                                    &self.cov_filters,
                                 )
                                 .await
                             };
@@ -2075,6 +2219,12 @@ impl PoolExecState {
                                 self.shared_session_finalization
                                     .store(true, Ordering::Release);
                             }
+                            if !rerun.worker_errors.is_empty() {
+                                self.shared_collect_errors
+                                    .lock()
+                                    .await
+                                    .extend(rerun.worker_errors);
+                            }
 
                             let mut handled: HashSet<String> = HashSet::new();
                             for (nid, out) in rerun.outcomes {
@@ -2082,7 +2232,7 @@ impl PoolExecState {
                                 if let Some(rec) = all_results.iter_mut().find(|r| r.nodeid == nid)
                                 {
                                     rec.attempts += 1;
-                                    if out == TestOutcome::Passed {
+                                    if is_rerun_recovery(out) {
                                         rec.outcome = TestOutcome::Flaky;
                                     }
                                 }
@@ -2090,6 +2240,14 @@ impl PoolExecState {
                             all_traces.extend(rerun.traces);
 
                             if rerun.worker_faulted {
+                                if cfg.ndjson {
+                                    emit_stream(&StreamEvent::WorkerFault {
+                                        worker_id: w.worker_id.clone(),
+                                        kind: rerun.fault_kind.unwrap_or("crashed").to_owned(),
+                                        nodeid: rerun.blamed_nodeid.clone(),
+                                        requeued: 0,
+                                    });
+                                }
                                 if let Some(ref blamed) = rerun.blamed_nodeid {
                                     handled.insert(blamed.clone());
                                     if let Some(rec) =
@@ -2139,6 +2297,21 @@ impl PoolExecState {
                     }
                 }
                 surviving_workers = worker_pool;
+            }
+        }
+
+        if cfg.ndjson {
+            let mut emitted = self.ndjson_emitted.lock().await;
+            for rec in &all_results {
+                if emitted.insert(rec.nodeid.clone()) {
+                    emit_stream(&StreamEvent::TestFinished {
+                        nodeid: rec.nodeid.clone(),
+                        outcome: rec.outcome,
+                        duration_ms: rec.total_ms,
+                        worker_id: rec.worker_id.clone(),
+                        fast_path: rec.fast_path,
+                    });
+                }
             }
         }
 
@@ -2289,6 +2462,7 @@ impl PoolExecState {
             traces: all_traces,
             daemon_runtime_env_fp: None,
             daemon_marker_selection: None,
+            daemon_startup_contract: None,
             daemon_startup_env: None,
             empty_collected_files,
             empty_collection_cached: 0,
@@ -2371,7 +2545,14 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         booting.insert(lw.worker_id.clone(), lw);
     }
 
-    let state = PoolExecState::new(queue, &respawn_spec, cfg, expected_count, t_start);
+    let state = PoolExecState::new(
+        queue,
+        &respawn_spec,
+        cfg,
+        expected_count,
+        t_start,
+        run_cov_shard_dir,
+    );
     let initial_general_workers = lanes
         .iter()
         .filter(|lane| **lane != ResourceLane::SerialExternal)
@@ -2380,9 +2561,12 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     let mut handles = Vec::with_capacity(expected_count);
     let mut emitted_started = false;
     let deadline = Instant::now() + Duration::from_secs(60);
+    let max_inflight = expected_count.saturating_mul(4).max(32);
+    let mut handshakes: JoinSet<Option<AuthenticatedWorkerHello>> = JoinSet::new();
 
     while !booting.is_empty() {
         if maxfail_reached(&state.shared_failures, state.effective_maxfail) {
+            handshakes.abort_all();
             let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
             kill_launched_workers(&mut rem).await;
             state.booting_general.store(0, Ordering::Release);
@@ -2391,6 +2575,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            handshakes.abort_all();
             let mut details = Vec::new();
             let mut remaining_workers: Vec<LaunchedWorker> = booting.into_values().collect();
             remaining_workers.sort_by_key(|lw| lw.slot_index);
@@ -2418,120 +2603,134 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         }
 
         let poll_slice = Duration::from_millis(50).min(remaining);
-        let accept_res = tokio::select! {
-            res = tokio::time::timeout(poll_slice, boot_listener.accept()) => Some(res),
-            () = interrupt.recv() => None,
-        };
-        let Some(accept_res) = accept_res else {
-            let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
-            kill_launched_workers(&mut rem).await;
-            state.abort_and_cleanup(handles).await;
-            bail!("test run interrupted by signal");
+        enum BootStep {
+            Accepted(std::io::Result<(TcpStream, std::net::SocketAddr)>),
+            Authenticated(Option<AuthenticatedWorkerHello>),
+            Tick,
+            Interrupted,
+        }
+        let step = tokio::select! {
+            res = boot_listener.accept(), if handshakes.len() < max_inflight => BootStep::Accepted(res),
+            Some(joined) = handshakes.join_next(), if !handshakes.is_empty() => {
+                BootStep::Authenticated(joined.ok().flatten())
+            }
+            () = tokio::time::sleep(poll_slice) => BootStep::Tick,
+            () = interrupt.recv() => BootStep::Interrupted,
         };
 
-        match accept_res {
-            Ok(Ok((mut stream, _))) => {
-                let _ = stream.set_nodelay(true);
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                let read_timeout = Duration::from_secs(30).min(remaining);
-                let read_res = tokio::select! {
-                    res = tokio::time::timeout(read_timeout, reader.read_line(&mut line)) => Some(res),
-                    () = interrupt.recv() => None,
-                };
-                let Some(read_res) = read_res else {
-                    let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
-                    kill_launched_workers(&mut rem).await;
-                    state.abort_and_cleanup(handles).await;
-                    bail!("test run interrupted by signal");
-                };
-                let n = match read_res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => {
-                        let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
-                        kill_launched_workers(&mut rem).await;
-                        state.abort_and_cleanup(handles).await;
-                        return Err(e).context("reading worker hello payload");
-                    }
-                    Err(_) => {
-                        let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
-                        kill_launched_workers(&mut rem).await;
-                        state.abort_and_cleanup(handles).await;
-                        bail!("timeout waiting for worker hello");
-                    }
-                };
-                if n > 0 {
-                    let ev: WorkerEvent = match serde_json::from_str(line.trim_end()) {
-                        Ok(ev) => ev,
-                        Err(e) => {
-                            let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
-                            kill_launched_workers(&mut rem).await;
-                            state.abort_and_cleanup(handles).await;
-                            return Err(e).with_context(|| {
-                                format!("invalid hello payload: {}", line.trim())
-                            });
-                        }
-                    };
-                    if let WorkerEvent::Hello {
-                        auth_token,
-                        worker_id,
-                        pid,
-                        boot_ms,
-                        ..
-                    } = ev
-                        && auth_token == boot_spec.auth_token
-                        && let Some(lw) = booting.remove(&worker_id)
-                    {
-                        if cfg.ndjson && !emitted_started {
-                            emitted_started = true;
-                            emit_stream(&StreamEvent::RunStarted {
-                                mode: "cold".to_owned(),
-                                role: cfg.role,
-                                tier: cfg.tier,
-                                project_root: cfg.project_root.to_string_lossy().into_owned(),
-                                workers: expected_count,
-                                files_discovered,
-                                units_scheduled: total_units,
-                                tests_cached: 0,
-                            });
-                        }
-                        let (r, w) = stream.into_split();
-                        let live = LiveWorker {
-                            worker_id: lw.worker_id,
-                            slot_index: lw.slot_index,
-                            lane: lw.lane,
-                            pid: if pid != 0 { pid } else { lw.pid },
-                            boot_ms,
-                            child: lw.proc.take_child(),
-                            reader: BufReader::new(r),
-                            writer: w,
-                            sandbox: lw.sandbox,
-                            stderr_buf: lw.stderr.buf,
-                            restarts: 0,
-                            warm_files: HashSet::new(),
-                        };
-                        handles.push(state.spawn_worker_task(
-                            live,
-                            &respawn_spec,
-                            &respawn_listener,
-                            cfg,
-                            &[],
-                            run_cov_shard_dir,
-                            true,
-                        ));
-                        continue;
-                    }
-                }
+        match step {
+            BootStep::Interrupted => {
+                handshakes.abort_all();
+                let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
+                kill_launched_workers(&mut rem).await;
+                state.abort_and_cleanup(handles).await;
+                bail!("test run interrupted by signal");
             }
-            Ok(Err(e)) => {
+            BootStep::Accepted(Ok((stream, _))) => {
+                let tok = boot_spec.auth_token.clone();
+                let hs_timeout = HELLO_AUTH_TIMEOUT.min(remaining);
+                handshakes
+                    .spawn(async move { authenticate_worker_hello(stream, tok, hs_timeout).await });
+            }
+            BootStep::Accepted(Err(e)) => {
+                handshakes.abort_all();
                 let mut rem: Vec<LaunchedWorker> = booting.into_values().collect();
                 kill_launched_workers(&mut rem).await;
                 state.abort_and_cleanup(handles).await;
                 return Err(e.into());
             }
-            Err(_) => {
-                // Poll tick elapsed: check whether any booting worker exited early.
+            BootStep::Authenticated(Some(hello)) => {
+                if let Some(lw) = booting.remove(&hello.worker_id) {
+                    if cfg.ndjson && !emitted_started {
+                        emitted_started = true;
+                        emit_stream(&StreamEvent::RunStarted {
+                            mode: "cold".to_owned(),
+                            role: cfg.role,
+                            tier: cfg.tier,
+                            project_root: cfg.project_root.to_string_lossy().into_owned(),
+                            workers: expected_count,
+                            files_discovered,
+                            units_scheduled: total_units,
+                            tests_cached: 0,
+                        });
+                    }
+                    let live = LiveWorker {
+                        worker_id: lw.worker_id,
+                        slot_index: lw.slot_index,
+                        lane: lw.lane,
+                        pid: if hello.pid != 0 { hello.pid } else { lw.pid },
+                        boot_ms: hello.boot_ms,
+                        child: lw.proc.take_child(),
+                        reader: hello.reader,
+                        writer: hello.writer,
+                        sandbox: lw.sandbox,
+                        stderr_buf: lw.stderr.buf,
+                        restarts: 0,
+                        warm_files: HashSet::new(),
+                    };
+                    handles.push(state.spawn_worker_task(
+                        live,
+                        &respawn_spec,
+                        &respawn_listener,
+                        cfg,
+                        &[],
+                        run_cov_shard_dir,
+                        true,
+                    ));
+                    continue;
+                }
             }
+            BootStep::Authenticated(None) | BootStep::Tick => {}
+        }
+
+        let mut ready_hellos = Vec::new();
+        while let Some(joined) = handshakes.try_join_next() {
+            if let Ok(Some(hello)) = joined {
+                ready_hellos.push(hello);
+            }
+        }
+        for hello in ready_hellos {
+            if let Some(lw) = booting.remove(&hello.worker_id) {
+                if cfg.ndjson && !emitted_started {
+                    emitted_started = true;
+                    emit_stream(&StreamEvent::RunStarted {
+                        mode: "cold".to_owned(),
+                        role: cfg.role,
+                        tier: cfg.tier,
+                        project_root: cfg.project_root.to_string_lossy().into_owned(),
+                        workers: expected_count,
+                        files_discovered,
+                        units_scheduled: total_units,
+                        tests_cached: 0,
+                    });
+                }
+                let live = LiveWorker {
+                    worker_id: lw.worker_id,
+                    slot_index: lw.slot_index,
+                    lane: lw.lane,
+                    pid: if hello.pid != 0 { hello.pid } else { lw.pid },
+                    boot_ms: hello.boot_ms,
+                    child: lw.proc.take_child(),
+                    reader: hello.reader,
+                    writer: hello.writer,
+                    sandbox: lw.sandbox,
+                    stderr_buf: lw.stderr.buf,
+                    restarts: 0,
+                    warm_files: HashSet::new(),
+                };
+                handles.push(state.spawn_worker_task(
+                    live,
+                    &respawn_spec,
+                    &respawn_listener,
+                    cfg,
+                    &[],
+                    run_cov_shard_dir,
+                    true,
+                ));
+            }
+        }
+        if booting.is_empty() {
+            break;
         }
 
         let mut failed_info: Option<(String, std::process::ExitStatus)> = None;
@@ -2542,6 +2741,53 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
             }
         }
         if let Some((failed_wid, status)) = failed_info {
+            if !handshakes.is_empty()
+                && let Ok(Some(Ok(Some(hello)))) =
+                    tokio::time::timeout(Duration::from_millis(50), handshakes.join_next()).await
+                && let Some(lw) = booting.remove(&hello.worker_id)
+            {
+                let matched_failed = lw.worker_id == failed_wid;
+                if cfg.ndjson && !emitted_started {
+                    emitted_started = true;
+                    emit_stream(&StreamEvent::RunStarted {
+                        mode: "cold".to_owned(),
+                        role: cfg.role,
+                        tier: cfg.tier,
+                        project_root: cfg.project_root.to_string_lossy().into_owned(),
+                        workers: expected_count,
+                        files_discovered,
+                        units_scheduled: total_units,
+                        tests_cached: 0,
+                    });
+                }
+                let live = LiveWorker {
+                    worker_id: lw.worker_id,
+                    slot_index: lw.slot_index,
+                    lane: lw.lane,
+                    pid: if hello.pid != 0 { hello.pid } else { lw.pid },
+                    boot_ms: hello.boot_ms,
+                    child: lw.proc.take_child(),
+                    reader: hello.reader,
+                    writer: hello.writer,
+                    sandbox: lw.sandbox,
+                    stderr_buf: lw.stderr.buf,
+                    restarts: 0,
+                    warm_files: HashSet::new(),
+                };
+                handles.push(state.spawn_worker_task(
+                    live,
+                    &respawn_spec,
+                    &respawn_listener,
+                    cfg,
+                    &[],
+                    run_cov_shard_dir,
+                    true,
+                ));
+                if matched_failed {
+                    continue;
+                }
+            }
+            handshakes.abort_all();
             let stderr_tail = if let Some(lw) = booting.get(&failed_wid) {
                 lw.stderr
                     .wait_and_read_tail(Duration::from_millis(250))
@@ -2560,6 +2806,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
             );
         }
     }
+    handshakes.abort_all();
 
     let pool_ready_ms = t_pool.elapsed().as_millis() as u64;
     state
@@ -2608,7 +2855,14 @@ pub async fn execute_on_pool(
                 invalidate_pycache_for_rel_paths(&prefix, &spawn_spec.project_root, changed_paths);
         }
     }
-    let state = PoolExecState::new(queue, spawn_spec, cfg, workers_requested, t_start);
+    let state = PoolExecState::new(
+        queue,
+        spawn_spec,
+        cfg,
+        workers_requested,
+        t_start,
+        run_cov_shard_dir,
+    );
     let mut handles = Vec::with_capacity(workers.len());
     for worker in workers {
         handles.push(state.spawn_worker_task(
@@ -2728,6 +2982,7 @@ async fn run_worker_loop(
     trace_symbols: bool,
     run_cov_shard_dir: Option<PathBuf>,
     cov_filters: CoverageFilterOptions,
+    ndjson_emitted: Arc<Mutex<HashSet<String>>>,
     mut pending_changed_paths: Vec<String>,
     progress: Arc<LiveProgress>,
 ) -> (Option<LiveWorker>, WorkerStats) {
@@ -2816,21 +3071,7 @@ async fn run_worker_loop(
         }
         // In daemon mode, `worker.sandbox.cov_data_file` is `None`; append `.g<restarts>` so a
         // respawned worker writes to a fresh shard instead of overwriting prior passing coverage.
-        let unit_cov = worker
-            .sandbox
-            .cov_data_file
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| {
-                run_cov_shard_dir.as_ref().map(|d| {
-                    d.join(format!(
-                        ".coverage.{}.g{}",
-                        worker.worker_id, worker.restarts
-                    ))
-                    .to_string_lossy()
-                    .into_owned()
-                })
-            });
+        let unit_cov = resolve_worker_unit_cov_file(&worker, run_cov_shard_dir.as_deref());
         let unit_maxfail = if reruns == 0 {
             maxfail.map(|limit| {
                 let remaining = limit.saturating_sub(failure_count.load(Ordering::Acquire));
@@ -2992,7 +3233,10 @@ async fn run_worker_loop(
                             traces.lock().await.push(*tr);
                         }
                         progress.on_test_finished(outcome, &nodeid);
-                        if ndjson {
+                        let defer_ndjson =
+                            reruns > 0 && outcome.is_failure() && outcome != TestOutcome::TimedOut;
+                        if ndjson && !defer_ndjson {
+                            ndjson_emitted.lock().await.insert(nodeid.clone());
                             emit_stream(&StreamEvent::TestFinished {
                                 nodeid: nodeid.clone(),
                                 outcome,
@@ -3191,11 +3435,12 @@ async fn run_worker_loop(
                 }
             } else {
                 let paths_label = unit.paths.join(",");
-                let annotated = if paths_label.is_empty() || reason.contains(&paths_label) {
-                    reason.clone()
-                } else {
-                    format!("{paths_label}: {reason}")
-                };
+                let annotated =
+                    if paths_label.is_empty() || reason.starts_with(&format!("{paths_label}: ")) {
+                        reason.clone()
+                    } else {
+                        format!("{paths_label}: {reason}")
+                    };
                 collect_errors.lock().await.push(annotated);
                 record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1);
             }
@@ -3232,9 +3477,31 @@ async fn run_worker_loop(
                 emit_stream(&StreamEvent::WorkerFault {
                     worker_id: worker.worker_id.clone(),
                     kind: kind.to_owned(),
-                    nodeid: blamed,
+                    nodeid: blamed.clone(),
                     requeued: requeued_count,
                 });
+                if let Some(ref culprit_nodeid) = blamed
+                    && !(reruns > 0 && kind != "timed_out")
+                    && ndjson_emitted.lock().await.insert(culprit_nodeid.clone())
+                {
+                    let fault_outcome = if kind == "timed_out" {
+                        TestOutcome::TimedOut
+                    } else {
+                        TestOutcome::Crashed
+                    };
+                    let fault_dur = if kind == "timed_out" {
+                        (timeout_secs as f64) * 1000.0
+                    } else {
+                        0.0
+                    };
+                    emit_stream(&StreamEvent::TestFinished {
+                        nodeid: culprit_nodeid.clone(),
+                        outcome: fault_outcome,
+                        duration_ms: fault_dur,
+                        worker_id: worker.worker_id.clone(),
+                        fast_path: false,
+                    });
+                }
             }
 
             if abort_flag.load(Ordering::Acquire)
@@ -3265,6 +3532,7 @@ async fn run_worker_loop(
             }
 
             for (file, mut remaining) in verify_by_file {
+                let file_verified_nodeids = remaining.clone();
                 for attempt in 1..=reruns {
                     if remaining.is_empty() || !worker_alive {
                         break;
@@ -3285,6 +3553,8 @@ async fn run_worker_loop(
                             retry_attempt: attempt,
                             priority: true,
                         };
+                        let rerun_cov_file =
+                            resolve_worker_unit_cov_file(&worker, run_cov_shard_dir.as_deref());
                         let rerun = run_single_unit_for_flake(
                             &mut worker,
                             &rerun_unit,
@@ -3295,6 +3565,8 @@ async fn run_worker_loop(
                             trace,
                             &trace_granularity,
                             trace_symbols,
+                            rerun_cov_file,
+                            &cov_filters,
                         )
                         .await;
                         if rerun.dynamic_plugin_registered {
@@ -3302,6 +3574,9 @@ async fn run_worker_loop(
                         }
                         if rerun.session_finalization_required {
                             session_finalization_flag.store(true, Ordering::Release);
+                        }
+                        if !rerun.worker_errors.is_empty() {
+                            collect_errors.lock().await.extend(rerun.worker_errors);
                         }
 
                         let mut handled: HashSet<String> = HashSet::new();
@@ -3311,7 +3586,7 @@ async fn run_worker_loop(
                                 handled.insert(nid.clone());
                                 if let Some(rec) = res_guard.iter_mut().find(|r| r.nodeid == nid) {
                                     rec.attempts += 1;
-                                    if out == TestOutcome::Passed {
+                                    if is_rerun_recovery(out) {
                                         rec.outcome = TestOutcome::Flaky;
                                         remaining.retain(|x| x != &nid);
                                     }
@@ -3323,6 +3598,14 @@ async fn run_worker_loop(
                         }
 
                         if rerun.worker_faulted {
+                            if ndjson {
+                                emit_stream(&StreamEvent::WorkerFault {
+                                    worker_id: worker.worker_id.clone(),
+                                    kind: rerun.fault_kind.unwrap_or("crashed").to_owned(),
+                                    nodeid: rerun.blamed_nodeid.clone(),
+                                    requeued: 0,
+                                });
+                            }
                             if let Some(ref blamed) = rerun.blamed_nodeid {
                                 handled.insert(blamed.clone());
                                 let mut res_guard = results.lock().await;
@@ -3362,6 +3645,24 @@ async fn run_worker_loop(
                             attempt_remaining.retain(|nid| !handled.contains(nid));
                         } else {
                             break;
+                        }
+                    }
+                }
+
+                if ndjson {
+                    let res_guard = results.lock().await;
+                    let mut emitted = ndjson_emitted.lock().await;
+                    for nid in &file_verified_nodeids {
+                        if emitted.insert(nid.clone())
+                            && let Some(rec) = res_guard.iter().find(|r| &r.nodeid == nid)
+                        {
+                            emit_stream(&StreamEvent::TestFinished {
+                                nodeid: rec.nodeid.clone(),
+                                outcome: rec.outcome,
+                                duration_ms: rec.total_ms,
+                                worker_id: rec.worker_id.clone(),
+                                fast_path: rec.fast_path,
+                            });
                         }
                     }
                 }
@@ -3433,6 +3734,7 @@ async fn try_respawn(
 struct FlakeRerunResult {
     outcomes: Vec<(String, TestOutcome)>,
     traces: Vec<DynamicTestTrace>,
+    worker_errors: Vec<String>,
     worker_faulted: bool,
     fault_kind: Option<&'static str>,
     blamed_nodeid: Option<String>,
@@ -3451,10 +3753,13 @@ async fn run_single_unit_for_flake(
     trace: bool,
     trace_granularity: &str,
     trace_symbols: bool,
+    cov_data_file: Option<String>,
+    cov_filters: &CoverageFilterOptions,
 ) -> FlakeRerunResult {
     let mut res = FlakeRerunResult {
         outcomes: Vec::new(),
         traces: Vec::new(),
+        worker_errors: Vec::new(),
         worker_faulted: false,
         fault_kind: None,
         blamed_nodeid: None,
@@ -3475,8 +3780,8 @@ async fn run_single_unit_for_flake(
         trace,
         trace_granularity: trace_granularity.to_owned(),
         trace_symbols,
-        cov_data_file: None,
-        cov_filters: Box::default(),
+        cov_data_file,
+        cov_filters: Box::new(cov_filters.clone()),
         maxfail: None,
         collect_only: false,
     };
@@ -3527,6 +3832,10 @@ async fn run_single_unit_for_flake(
                     if dynamic_plugin_registered {
                         res.dynamic_plugin_registered = true;
                     }
+                    break;
+                }
+                WorkerEvent::WorkerError { message } => {
+                    res.worker_errors.push(message);
                     break;
                 }
                 _ => {}
@@ -3788,6 +4097,7 @@ pub fn empty_report(
         traces: Vec::new(),
         daemon_runtime_env_fp: None,
         daemon_marker_selection: None,
+        daemon_startup_contract: None,
         daemon_startup_env: None,
         empty_collected_files: Vec::new(),
         empty_collection_cached: 0,

@@ -1110,6 +1110,10 @@ class _WorkerTracer:
                 )
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
                 mon.set_events(self.tool_id, mon.events.PY_START)
+            else:
+                self.backend = "audit+environ(no-sys-monitoring)"
+        else:
+            self.backend = "audit+environ(no-sys-monitoring)"
 
         if not _AUDIT_HOOK_INSTALLED:
             sys.addaudithook(_audit_hook)
@@ -1284,6 +1288,8 @@ class _WorkerTracer:
 
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
         """Merge boot, per-unit collection, and prior non-test import captures into `cap`."""
+        if self.tool_id is None:
+            cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
         if self.untraced_imports_occurred:
             cap.taint_reasons.add("dynamic:daemon_untraced_imports")
         for col in (self._boot_collect_cap, self._unit_collect_cap):

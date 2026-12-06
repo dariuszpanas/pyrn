@@ -164,6 +164,9 @@ struct DaemonStatusSnapshot {
     migrations_hash: String,
     runs_served: u64,
     markers: Option<String>,
+    config_file: Option<String>,
+    extra_pytest_args: Vec<String>,
+    daemon_runtime_env_fp: Option<String>,
 }
 
 impl DaemonStatusSnapshot {
@@ -186,6 +189,13 @@ impl DaemonStatusSnapshot {
             migrations_hash: rt.current_migrations_hash.clone(),
             runs_served: rt.runs_served,
             markers: rt.cfg.markers.clone(),
+            config_file: rt
+                .cfg
+                .config_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            extra_pytest_args: rt.cfg.extra_pytest_args.clone(),
+            daemon_runtime_env_fp: rt.daemon_runtime_env_fp.clone(),
         }
     }
 }
@@ -509,6 +519,9 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         initial_env_addopts,
     );
 
+    let python_has_sysmon =
+        crate::isolation::python_supports_sys_monitoring(&cfg.project_root, &resolved_python);
+
     // Keep `spawn_spec.markers = None` so `pyrn_worker.py` preserves `pyproject.toml` `addopts -m`
     // as `default_markexpr`; `cfg.markers` is applied per run as the fallback when requests omit `-m`.
     let spawn_spec = WorkerSpawnSpec {
@@ -521,7 +534,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
         cov_shard_dir: None,
-        cov_sysmon: true, // Always expose COVERAGE_CORE=sysmon so per-run cov requests work zero-restart!
+        cov_sysmon: python_has_sysmon, // Expose COVERAGE_CORE=sysmon on Python >= 3.12 so per-run cov works!
         cov_branch: false,
         cov_source: Vec::new(),
         cov_include: Vec::new(),
@@ -798,6 +811,11 @@ async fn handle_daemon_connection(
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_else(|e| e.into_inner().clone());
+            let startup_contract = crate::protocol::DaemonStartupContract {
+                markers: s.markers.clone(),
+                config_file: s.config_file.clone(),
+                extra_pytest_args: s.extra_pytest_args.clone(),
+            };
             let _ = write_daemon_resp(
                 &mut w_half,
                 &DaemonResponse::Status {
@@ -813,6 +831,10 @@ async fn handle_daemon_connection(
                     marker_selection: Some(crate::protocol::DaemonMarkerSelection {
                         markers: s.markers,
                     }),
+                    config_file: s.config_file,
+                    extra_pytest_args: Box::new(s.extra_pytest_args),
+                    daemon_runtime_env_fp: s.daemon_runtime_env_fp,
+                    startup_contract: Some(Box::new(startup_contract)),
                 },
             )
             .await;
@@ -885,8 +907,26 @@ async fn handle_daemon_connection(
             } = *run_overrides;
 
             let mut rt = runtime.lock().await;
+            let effective_markers_contract = markers.clone().or_else(|| rt.cfg.markers.clone());
+            let effective_cfg_contract = config_file
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| rt.cfg.config_file.clone());
+            let effective_extra_contract = crate::merge_daemon_and_client_extra_args(
+                &rt.cfg.extra_pytest_args,
+                &extra_pytest_args,
+                config_file.is_some(),
+            );
             let marker_selection = crate::protocol::DaemonMarkerSelection {
-                markers: markers.clone().or_else(|| rt.cfg.markers.clone()),
+                markers: effective_markers_contract.clone(),
+            };
+            let startup_contract = crate::protocol::DaemonStartupContract {
+                markers: effective_markers_contract,
+                config_file: crate::normalize_contract_config_path(
+                    &rt.cfg.project_root,
+                    effective_cfg_contract.as_deref(),
+                ),
+                extra_pytest_args: effective_extra_contract,
             };
             let run_params = DaemonRunParams {
                 paths,
@@ -923,6 +963,7 @@ async fn handle_daemon_connection(
                 Ok((mut resp, post_reset_pool)) => {
                     if let DaemonResponse::RunResult { report } = &mut resp {
                         report.daemon_marker_selection = Some(marker_selection);
+                        report.daemon_startup_contract = Some(startup_contract);
                     }
                     update_snapshot(&status_snapshot, &rt);
                     // Flush the response to the client BEFORE running the post-run empty-reset
@@ -1079,11 +1120,11 @@ async fn execute_daemon_run_locked(
     let effective_env_normalized = build_normalized_env_map(&effective_raw_env);
     let env_changed = effective_env_canon != rt.active_env_canon;
 
-    let effective_raw_extra_args = if !params.extra_pytest_args.is_empty() {
-        params.extra_pytest_args.clone()
-    } else {
-        rt.cfg.extra_pytest_args.clone()
-    };
+    let effective_raw_extra_args = crate::merge_daemon_and_client_extra_args(
+        &rt.cfg.extra_pytest_args,
+        &params.extra_pytest_args,
+        params.config_file.is_some(),
+    );
     let effective_env_addopts = env_fp::env_get(&effective_env_normalized, "PYTEST_ADDOPTS");
     let effective_env_plugins = env_fp::env_get(&effective_env_normalized, "PYTEST_PLUGINS");
     let explicit_req_config = params.config_file.as_deref().map(|raw| {
@@ -1650,8 +1691,14 @@ async fn execute_daemon_run_locked(
         });
     report.daemon_startup_env = Some(startup_env);
     if !params.collect_only {
+        let real_results: Vec<crate::protocol::TestRecord> = report
+            .results
+            .iter()
+            .filter(|r| !crate::scheduler::is_synthetic_teardown_nodeid(&r.nodeid))
+            .cloned()
+            .collect();
         rt.history
-            .update_and_save(&rt.cache.timings_path, &report.results);
+            .update_and_save(&rt.cache.timings_path, &real_results);
         let ran_partial_subset = !run_cfg.targets.is_empty()
             || run_cfg.markers.is_some()
             || run_cfg.keyword.is_some()
@@ -1662,7 +1709,19 @@ async fn execute_daemon_run_locked(
                 .exclude_nodeids_by_file
                 .as_ref()
                 .is_some_and(|m| !m.is_empty());
-        last_failed_store.update_from_results(&report.results, ran_partial_subset);
+        last_failed_store.update_from_results_and_collection_errors(
+            &real_results,
+            &report.collection_errors,
+            ran_partial_subset,
+        );
+        if ran_partial_subset && !report.empty_collected_files.is_empty() {
+            let empty_paths: Vec<String> = report
+                .empty_collected_files
+                .iter()
+                .map(|e| e.file_path.clone())
+                .collect();
+            last_failed_store.clear_clean_empty_files(&empty_paths, &report.collection_errors);
+        }
         last_failed_store.save(&rt.cache.last_failed_path);
     }
     rt.runs_served += 1;

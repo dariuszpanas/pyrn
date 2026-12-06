@@ -240,6 +240,19 @@ pub struct DaemonMarkerSelection {
     pub markers: Option<String>,
 }
 
+/// Startup configuration and passthrough pytest arguments advertised by a warm daemon.
+/// An absent contract (`None`) identifies an older daemon that cannot attest to its
+/// startup `-c <config>` or `-- <extra_pytest_args>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStartupContract {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markers: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_pytest_args: Vec<String>,
+}
+
 /// Complete run report returned by cold execution, warm daemon execution, and unified TIA+CAS runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunReport {
@@ -296,6 +309,9 @@ pub struct RunReport {
     /// Effective marker override used by the daemon, including inherited startup defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_marker_selection: Option<DaemonMarkerSelection>,
+    /// Effective `(markers, config_file, extra_pytest_args)` contract executed by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_startup_contract: Option<DaemonStartupContract>,
     /// Warm daemon startup values for environment variables observed via `traces[*].env_vars_read`
     /// (plus `DJANGO_SETTINGS_MODULE`), captured before test execution so test-local mutations
     /// like `monkeypatch.setenv` do not cause false parity mismatches. `None` for cold runs.
@@ -368,6 +384,10 @@ pub enum DaemonRequest {
     },
 }
 
+fn is_boxed_vec_empty(v: &[String]) -> bool {
+    v.is_empty()
+}
+
 /// Warm Daemon -> Client RPC responses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -385,6 +405,19 @@ pub enum DaemonResponse {
         /// Startup marker defaults, resolved before client cache lookup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         marker_selection: Option<DaemonMarkerSelection>,
+        /// Startup `-c <config>` path configured when the daemon started, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_file: Option<String>,
+        /// Startup `-- <extra_pytest_args>` configured when the daemon started.
+        #[serde(default, skip_serializing_if = "is_boxed_vec_empty")]
+        extra_pytest_args: Box<Vec<String>>,
+        /// Active daemon worker pool runtime environment fingerprint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_runtime_env_fp: Option<String>,
+        /// Attested startup configuration contract (`markers`, `config_file`, `extra_pytest_args`),
+        /// resolved before client cache lookup (`None` on older daemons).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        startup_contract: Option<Box<DaemonStartupContract>>,
     },
     Stopped,
     RunResult {

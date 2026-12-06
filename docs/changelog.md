@@ -28,6 +28,18 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Bind warm-daemon startup `config_file`, `extra_pytest_args`, and `daemon_runtime_env_fp` in
+  `DaemonResponse::Status` and `DaemonStartupContract` to `cas_env_fp` while merging daemon and
+  client `--` extra pytest arguments instead of overwriting startup flags; wire
+  `LastFailedStore::update_from_results_and_collection_errors` (filtering synthetic
+  `<session teardown:...>` / `<unit teardown:...>` pseudo-paths and clearing whole-file markers on
+  clean zero-test collections) across cold, daemon, and unified / 100%-CAS-hit runs so `--lf`
+  retains `SyntaxError` / `ImportError` files and clears resolved entries; forward `cov_data_file`
+  and `cov_filters` into `run_single_unit_for_flake`, exclude `TimedOut` from pool reruns, break
+  immediately on `WorkerError`, reconcile live `--ndjson` `Flaky` / `Crashed` / `TimedOut` events,
+  and isolate pre-auth worker `Hello` handshakes with bounded 64 KiB frame reads; and inject
+  `COVERAGE_CORE=sysmon` by default only on Python `>= 3.12` while failing closed
+  (`dynamic:sys_monitoring_unavailable`) on `--cache` when `sys.monitoring` is unavailable (`#158`).
 - Expand transitive `fixture_queue` to a fixed point alongside DB-conditional `autouse` seeding
   before evaluating Django category traits and per-test `tainted_fixtures`, retain traced
   `fixtures` and `markers` in `AggregatedDynamicDeps`, fail closed (`autouse = true`) on
