@@ -556,4 +556,131 @@ addopts = ['--ignore=tests\generated', '--ignore-glob=tests/test_[!A-Z]*.py']
         let found = discover_test_files(plat_root, &[], None, base).expect("discover plat");
         assert_eq!(rels(&found), expected_plat);
     }
+
+    // 4. Positional targets supplied inside `addopts` (`PRRT_kwDOV9gUg87AZjbI`):
+    //    `WalkDir` descends through ignored ancestors to reach exempt targets while keeping
+    //    siblings and stricter descendants excluded, and `-o addopts=` / `-c` reset the roots.
+    let pos_dir = tempfile::tempdir().expect("tempdir pos");
+    let pos_root = pos_dir.path();
+    fs::create_dir_all(pos_root.join("tests/sub")).unwrap();
+    fs::create_dir_all(pos_root.join("tests/other")).unwrap();
+    fs::create_dir_all(pos_root.join("-dash")).unwrap();
+    fs::write(
+        pos_root.join("tests/test_ok.py"),
+        "def test_o(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        pos_root.join("tests/sub/test_sub.py"),
+        "def test_s(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        pos_root.join("tests/other/test_other.py"),
+        "def test_other(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        pos_root.join("-dash/test_d.py"),
+        "def test_d(): assert True\n",
+    )
+    .unwrap();
+
+    // `addopts = --ignore=tests --ignore=tests/sub tests` collects `tests/test_ok.py` and
+    // `tests/other/test_other.py` while still pruning stricter descendant `tests/sub`.
+    fs::write(
+        pos_root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=tests --ignore=tests/sub tests\n",
+    )
+    .unwrap();
+    let loaded_pos = PyrnConfig::load_from_dir(pos_root);
+    for base in [&loaded_pos, &PyrnConfig::default()] {
+        let found = discover_test_files(pos_root, &[], None, base).expect("discover addopts pos");
+        assert_eq!(
+            rels(&found),
+            vec![
+                "-dash/test_d.py",
+                "tests/other/test_other.py",
+                "tests/test_ok.py",
+            ]
+        );
+    }
+
+    // Nested file after `--` (`--ignore=tests -- tests/sub/test_sub.py`) descends through `tests`
+    // and `tests/sub`, collecting `tests/sub/test_sub.py` while skipping siblings under `tests`.
+    fs::write(
+        pos_root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=tests -- tests/sub/test_sub.py\n",
+    )
+    .unwrap();
+    let loaded_dd = PyrnConfig::load_from_dir(pos_root);
+    for base in [&loaded_dd, &PyrnConfig::default()] {
+        let found = discover_test_files(pos_root, &[], None, base).expect("discover addopts --");
+        assert_eq!(
+            rels(&found),
+            vec!["-dash/test_d.py", "tests/sub/test_sub.py"]
+        );
+    }
+
+    // `-dash` target after `--` bypasses `--ignore=-dash`.
+    fs::write(
+        pos_root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=-dash --ignore=tests -- -dash\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rels(&discover_test_files(pos_root, &[], None, &PyrnConfig::default()).unwrap()),
+        vec!["-dash/test_d.py"]
+    );
+
+    // `-o addopts=--ignore=tests` drops the previous positional root `tests`, re-ignoring `tests`.
+    let drop_root_args = vec!["-o".to_owned(), "addopts=--ignore=tests".to_owned()];
+    let (found_dropped, _) = discover_test_files_with_options(
+        pos_root,
+        &[],
+        None,
+        &loaded_pos,
+        &DiscoveryOptions {
+            config_file: None,
+            extra_pytest_args: &drop_root_args,
+            doctest_modules: false,
+        },
+    )
+    .expect("discover -o drops addopts root");
+    assert_eq!(rels(&found_dropped), vec!["-dash/test_d.py"]);
+
+    // Explicit `-c` resets `pytest_addopts_roots` from the root config.
+    let reset_cfg = pos_root.join("reset.ini");
+    fs::write(&reset_cfg, "[pytest]\naddopts = --ignore=tests\n").unwrap();
+    let (found_reset, _) = discover_test_files_with_options(
+        pos_root,
+        &[],
+        None,
+        &loaded_pos,
+        &DiscoveryOptions {
+            config_file: Some(&reset_cfg),
+            extra_pytest_args: &[],
+            doctest_modules: false,
+        },
+    )
+    .expect("discover -c resets addopts root");
+    assert_eq!(rels(&found_reset), vec!["-dash/test_d.py"]);
+
+    // Dual `[tool.pytest]` + `[tool.pytest.ini_options]`: native `addopts = ['--ignore=tests']`
+    // clears `pytest_addopts_roots` from `ini_options`.
+    fs::remove_file(pos_root.join("pytest.ini")).unwrap();
+    fs::write(
+        pos_root.join("pyproject.toml"),
+        br#"[tool.pytest]
+addopts = ['--ignore=tests']
+
+[tool.pytest.ini_options]
+addopts = '--ignore=tests tests'
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rels(&discover_test_files(pos_root, &[], None, &PyrnConfig::default()).unwrap()),
+        vec!["-dash/test_d.py"]
+    );
 }
