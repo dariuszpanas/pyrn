@@ -88,6 +88,8 @@ pub enum ChangedSymbols {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixtureDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub def_name: String,
     pub scope: String,
     pub autouse: bool,
     pub params: Vec<String>,
@@ -98,6 +100,17 @@ pub struct FixtureDef {
     pub is_db_conditional: bool,
     pub is_cache_reset_only: bool,
     pub local_import_targets: Vec<String>,
+}
+
+impl FixtureDef {
+    #[must_use]
+    pub fn def_symbol_name(&self) -> &str {
+        if self.def_name.is_empty() {
+            &self.name
+        } else {
+            &self.def_name
+        }
+    }
 }
 
 /// Top-level class inheritance, marker, and candidate-method metadata for cross-file
@@ -147,10 +160,18 @@ pub struct ParsedPyFile {
     pub symbols: BTreeMap<String, SymbolDef>,
     /// Names referenced directly in module-level executable preamble statements.
     pub preamble_referenced_names: BTreeSet<String>,
+    /// Names referenced eagerly at module import time for taint reachability (excludes bodies of
+    /// functions decorated strictly with proven lazy wrappers such as `@pytest.fixture`,
+    /// `@pytest_asyncio.fixture`, `@pytest.mark.*`, or pure stdlib decorators, while retaining
+    /// their decorator/default/annotation header references).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub eager_taint_referenced_names: BTreeSet<String>,
     pub parse_fallback: bool,
     pub imports: Vec<ImportRef>,
     pub pytest_plugins: Vec<String>,
     pub fixtures: Vec<FixtureDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_symbols: Vec<String>,
     pub tests: Vec<TestNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<ClassHierarchyInfo>,
@@ -528,8 +549,12 @@ pub fn parse_python_file(
     for stmt in &suite {
         collect_stmt_bound_names_shallow(stmt, &mut module_bound_names);
     }
-    let (module_preamble_hash, mut symbols, preamble_referenced_names) =
-        extract_symbol_table(&suite, &provenance, &nested_rebindings);
+    let (
+        module_preamble_hash,
+        mut symbols,
+        preamble_referenced_names,
+        eager_taint_referenced_names,
+    ) = extract_symbol_table(&suite, &provenance, &nested_rebindings);
     let pure_surface = compute_pure_static_surface(&suite, config);
 
     let mut ctx = ExtractCtx {
@@ -543,6 +568,7 @@ pub fn parse_python_file(
         type_checking_imports: Vec::new(),
         pytest_plugins: Vec::new(),
         fixtures: Vec::new(),
+        hook_symbols: BTreeSet::new(),
         tests: Vec::new(),
         classes: Vec::new(),
         string_module_refs: BTreeSet::new(),
@@ -663,6 +689,27 @@ pub fn parse_python_file(
             finalize_test_node(t);
         }
     }
+    for fx in &mut ctx.fixtures {
+        let root_sym = fx.def_symbol_name().to_owned();
+        let mut seen_syms = BTreeSet::from([root_sym.clone()]);
+        let mut sym_queue = VecDeque::from([root_sym]);
+        while let Some(curr) = sym_queue.pop_front() {
+            if let Some(sdef) = symbols.get(&curr) {
+                for r in &sdef.taint_reasons {
+                    if !fx.taint_reasons.contains(r) {
+                        fx.taint_reasons.push(r.clone());
+                    }
+                }
+                for next in &sdef.referenced_names {
+                    if symbols.contains_key(next) && seen_syms.insert(next.clone()) {
+                        sym_queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        fx.taint_reasons.sort();
+        fx.taint_reasons.dedup();
+    }
 
     ParsedPyFile {
         rel_path: rel_path.to_string(),
@@ -671,10 +718,12 @@ pub fn parse_python_file(
         module_preamble_hash,
         symbols,
         preamble_referenced_names,
+        eager_taint_referenced_names,
         parse_fallback: false,
         imports: ctx.imports,
         pytest_plugins: ctx.pytest_plugins,
         fixtures: ctx.fixtures,
+        hook_symbols: ctx.hook_symbols.into_iter().collect(),
         tests: ctx.tests,
         classes: ctx.classes,
         string_module_refs: ctx.string_module_refs.into_iter().collect(),
@@ -808,14 +857,98 @@ fn decode_cp1252(bytes: &[u8]) -> Option<String> {
 
 /// Extract module-level symbol table (`def`, `async def`, `class`, pure top-level constant
 /// assignments, and pure stdlib imports) vs executable module preamble hash.
+fn is_verified_lazy_wrapper_decorator(
+    expr: &Expr,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    if is_pure_func_decorator(expr, provenance, rebindings) {
+        return true;
+    }
+    if rebindings.contains("*") {
+        return false;
+    }
+    let target = match expr {
+        Expr::Call(c) => c.func.as_ref(),
+        other => other,
+    };
+    if !provenance.is_import_available_at(target) {
+        return false;
+    }
+    let Some((module, name)) = provenance.resolve_verified_qualname(target, Some(rebindings))
+    else {
+        return false;
+    };
+    matches!(
+        (module.as_str(), name.as_str()),
+        ("pytest" | "pytest_asyncio", "fixture")
+    ) || module == "pytest.mark"
+        || module.starts_with("pytest.mark.")
+        || (module == "pytest" && (name == "mark" || name.starts_with("mark.")))
+}
+
+fn collect_func_header_eager_refs(
+    decorators: &[Expr],
+    args: &Arguments,
+    returns: Option<&Expr>,
+    type_params: &[ast::TypeParam],
+    has_future_annotations: bool,
+    out: &mut BTreeSet<String>,
+) {
+    for d in decorators {
+        collect_expr_name_refs(d, out);
+    }
+    for arg in args
+        .posonlyargs
+        .iter()
+        .chain(&args.args)
+        .chain(&args.kwonlyargs)
+    {
+        if let Some(ref def_expr) = arg.default {
+            collect_expr_name_refs(def_expr, out);
+        }
+        if !has_future_annotations && let Some(ref ann) = arg.def.annotation {
+            collect_expr_name_refs(ann, out);
+        }
+    }
+    if !has_future_annotations {
+        if let Some(ref va) = args.vararg
+            && let Some(ref ann) = va.annotation
+        {
+            collect_expr_name_refs(ann, out);
+        }
+        if let Some(ref kw) = args.kwarg
+            && let Some(ref ann) = kw.annotation
+        {
+            collect_expr_name_refs(ann, out);
+        }
+        if let Some(ret) = returns {
+            collect_expr_name_refs(ret, out);
+        }
+    }
+    for tp in type_params {
+        if let ast::TypeParam::TypeVar(tv) = tp
+            && let Some(ref b) = tv.bound
+        {
+            collect_expr_name_refs(b, out);
+        }
+    }
+}
+
 fn extract_symbol_table(
     suite: &[Stmt],
     provenance: &TopLevelProvenance,
     nested_rebindings: &BTreeSet<String>,
-) -> (String, BTreeMap<String, SymbolDef>, BTreeSet<String>) {
+) -> (
+    String,
+    BTreeMap<String, SymbolDef>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+) {
     let mut symbols: BTreeMap<String, SymbolDef> = BTreeMap::new();
     let mut preamble_indices = BTreeSet::new();
     let mut preamble_refs = BTreeSet::new();
+    let mut eager_taint_refs = BTreeSet::new();
     let mut preceding_bindings: BTreeMap<String, BoundSymbolValue> = BTreeMap::new();
     let record_preceding = |preceding: &mut BTreeMap<String, BoundSymbolValue>,
                             name: &str,
@@ -857,6 +990,22 @@ fn extract_symbol_table(
                 // Decorated functions (`@register`, `@app.route`), non-constant default args, and
                 // eager non-trivial annotations (without `from __future__ import annotations`)
                 // execute at import time -> include in the module preamble!
+                if f.decorator_list
+                    .iter()
+                    .all(|d| is_verified_lazy_wrapper_decorator(d, provenance, nested_rebindings))
+                {
+                    collect_func_header_eager_refs(
+                        &f.decorator_list,
+                        &f.args,
+                        f.returns.as_deref(),
+                        &f.type_params,
+                        has_future_annotations,
+                        &mut eager_taint_refs,
+                    );
+                } else {
+                    eager_taint_refs.extend(refs.iter().cloned());
+                    eager_taint_refs.insert(f.name.to_string());
+                }
                 if has_func_import_side_effects(
                     &f.decorator_list,
                     &f.args,
@@ -887,6 +1036,22 @@ fn extract_symbol_table(
                 let mut refs = BTreeSet::new();
                 collect_stmt_name_refs(stmt, &mut refs);
                 refs.remove(f.name.as_str());
+                if f.decorator_list
+                    .iter()
+                    .all(|d| is_verified_lazy_wrapper_decorator(d, provenance, nested_rebindings))
+                {
+                    collect_func_header_eager_refs(
+                        &f.decorator_list,
+                        &f.args,
+                        f.returns.as_deref(),
+                        &f.type_params,
+                        has_future_annotations,
+                        &mut eager_taint_refs,
+                    );
+                } else {
+                    eager_taint_refs.extend(refs.iter().cloned());
+                    eager_taint_refs.insert(f.name.to_string());
+                }
                 if has_func_import_side_effects(
                     &f.decorator_list,
                     &f.args,
@@ -929,6 +1094,7 @@ fn extract_symbol_table(
                     has_future_annotations,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
+                    eager_taint_refs.extend(refs.iter().cloned());
                     preamble_indices.insert(idx);
                 } else {
                     record_preceding(
@@ -975,6 +1141,7 @@ fn extract_symbol_table(
                     );
                     if !is_dunder_all {
                         collect_stmt_name_refs(stmt, &mut preamble_refs);
+                        collect_stmt_name_refs(stmt, &mut eager_taint_refs);
                     }
                     preamble_indices.insert(idx);
                 }
@@ -1013,6 +1180,7 @@ fn extract_symbol_table(
                             ))
                     {
                         preamble_refs.extend(refs.iter().cloned());
+                        eager_taint_refs.extend(refs.iter().cloned());
                         preamble_indices.insert(idx);
                     } else if let Some(bound_val) = opt_bound_val {
                         record_preceding(&mut preceding_bindings, n.id.as_str(), bound_val);
@@ -1026,6 +1194,7 @@ fn extract_symbol_table(
                     );
                 } else {
                     collect_stmt_name_refs(stmt, &mut preamble_refs);
+                    collect_stmt_name_refs(stmt, &mut eager_taint_refs);
                     preamble_indices.insert(idx);
                 }
             }
@@ -1127,6 +1296,7 @@ fn extract_symbol_table(
                     && !is_non_import_time_if_guard(stmt, provenance, nested_rebindings)
                 {
                     collect_stmt_name_refs(stmt, &mut preamble_refs);
+                    collect_stmt_name_refs(stmt, &mut eager_taint_refs);
                 }
                 preamble_indices.insert(idx);
             }
@@ -1165,7 +1335,7 @@ fn extract_symbol_table(
     }
     let preamble_hash = pre_hasher.finalize().to_hex().to_string();
 
-    (preamble_hash, symbols, preamble_refs)
+    (preamble_hash, symbols, preamble_refs, eager_taint_refs)
 }
 
 fn insert_or_merge_symbol(
@@ -4084,10 +4254,12 @@ fn fallback_parsed(
         module_preamble_hash: raw_hash.to_string(),
         symbols: BTreeMap::new(),
         preamble_referenced_names: BTreeSet::new(),
+        eager_taint_referenced_names: BTreeSet::new(),
         parse_fallback: true,
         imports,
         pytest_plugins: Vec::new(),
         fixtures: Vec::new(),
+        hook_symbols: Vec::new(),
         tests,
         classes: Vec::new(),
         string_module_refs: Vec::new(),
@@ -4136,6 +4308,7 @@ struct ExtractCtx<'a> {
     type_checking_imports: Vec<ImportRef>,
     pytest_plugins: Vec<String>,
     fixtures: Vec<FixtureDef>,
+    hook_symbols: BTreeSet<String>,
     tests: Vec<TestNode>,
     classes: Vec<ClassHierarchyInfo>,
     string_module_refs: BTreeSet<String>,
@@ -4781,6 +4954,7 @@ impl ExtractCtx<'_> {
         let mut markers: Vec<String> = inherited_markers.to_vec();
         let mut usefixtures: Vec<String> = inherited_usefixtures.to_vec();
         let mut fixture_meta: Option<(String, bool, Option<String>)> = None;
+        let mut has_hookimpl = false;
         let mut header_taints = Vec::new();
 
         for dec in decorators {
@@ -4788,6 +4962,15 @@ impl ExtractCtx<'_> {
             extract_usefixtures_from_expr(dec, self.provenance, &mut usefixtures);
             if let Some(meta) = extract_fixture_decorator(dec, self.provenance) {
                 fixture_meta = Some(meta);
+            }
+            let dec_target = match dec {
+                Expr::Call(c) => c.func.as_ref(),
+                other => other,
+            };
+            if dotted_expr_name(dec_target)
+                .is_some_and(|n| n == "hookimpl" || n.ends_with(".hookimpl"))
+            {
+                has_hookimpl = true;
             }
             self.visit_expr(dec, &mut header_taints);
         }
@@ -4907,6 +5090,7 @@ impl ExtractCtx<'_> {
             fn_taints.dedup();
             self.fixtures.push(FixtureDef {
                 name: explicit_name.unwrap_or_else(|| name.to_string()),
+                def_name: enclosing_sym.to_owned(),
                 scope,
                 autouse,
                 params,
@@ -4917,6 +5101,17 @@ impl ExtractCtx<'_> {
                 local_import_targets,
             });
             return;
+        }
+
+        if class_name.is_none()
+            && (name.starts_with("pytest_")
+                || has_hookimpl
+                || matches!(
+                    name.as_str(),
+                    "setup_module" | "teardown_module" | "setup_function" | "teardown_function"
+                ))
+        {
+            self.hook_symbols.insert(name.to_string());
         }
 
         let is_test_name = self.config.matches_test_function(name.as_str());
