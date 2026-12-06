@@ -79,14 +79,291 @@ pub enum SymbolFilter {
 
 impl SymbolFilter {
     pub fn merge(&mut self, other: SymbolFilter) {
-        match (&mut *self, other) {
-            (SymbolFilter::All, _) => {}
-            (_, SymbolFilter::All) => *self = SymbolFilter::All,
-            (SymbolFilter::PreambleOnly, rhs) => *self = rhs,
-            (SymbolFilter::Named(_), SymbolFilter::PreambleOnly) => {}
-            (SymbolFilter::Named(lhs), SymbolFilter::Named(rhs)) => lhs.extend(rhs),
+        let _ = self.merge_owned_changed(other);
+    }
+
+    pub(crate) fn merge_owned_changed(&mut self, other: SymbolFilter) -> bool {
+        match (self, other) {
+            (SymbolFilter::All, _) => false,
+            (lhs, SymbolFilter::All) => {
+                *lhs = SymbolFilter::All;
+                true
+            }
+            (lhs @ SymbolFilter::PreambleOnly, rhs @ SymbolFilter::Named(_)) => {
+                *lhs = rhs;
+                true
+            }
+            (SymbolFilter::PreambleOnly, SymbolFilter::PreambleOnly)
+            | (SymbolFilter::Named(_), SymbolFilter::PreambleOnly) => false,
+            (SymbolFilter::Named(lhs), SymbolFilter::Named(rhs)) => {
+                let mut changed = false;
+                for name in rhs {
+                    if lhs.insert(name) {
+                        changed = true;
+                    }
+                }
+                changed
+            }
         }
     }
+}
+
+/// Compact owned bitset for fast O(V + E) SCC reachability and taint propagation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DenseBitSet {
+    words: Vec<u64>,
+}
+
+impl DenseBitSet {
+    fn new(num_bits: usize) -> Self {
+        Self {
+            words: vec![0u64; num_bits.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, bit: usize) {
+        self.words[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    #[inline]
+    fn or_assign(&mut self, other: &Self) {
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            *dst |= src;
+        }
+    }
+
+    #[inline]
+    fn is_subset_of(&self, other: &Self) -> bool {
+        self.words
+            .iter()
+            .zip(&other.words)
+            .all(|(&a, &b)| (a & !b) == 0)
+    }
+
+    fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &word)| {
+            let mut w = word;
+            let base = wi << 6;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    None
+                } else {
+                    let tz = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    Some(base + tz)
+                }
+            })
+        })
+    }
+}
+
+/// Iterative Kosaraju SCC condensation returning `(sccs_bottom_up, state_to_scc)` so that every
+/// cross-SCC directed edge `u -> v` satisfies `state_to_scc[v] < state_to_scc[u]` (sinks first).
+fn compute_sccs_bottom_up(num_states: usize, adj: &[Vec<u32>]) -> (Vec<Vec<u32>>, Vec<u32>) {
+    let mut rev_adj: Vec<Vec<u32>> = vec![Vec::new(); num_states];
+    for (u, outs) in adj.iter().enumerate() {
+        for &v in outs {
+            rev_adj[v as usize].push(u as u32);
+        }
+    }
+
+    let mut visited = vec![false; num_states];
+    let mut finish_order: Vec<u32> = Vec::with_capacity(num_states);
+    let mut dfs_stack: Vec<(u32, usize)> = Vec::new();
+    for start in 0..num_states {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        dfs_stack.push((start as u32, 0));
+        while let Some((u, edge_idx)) = dfs_stack.last_mut() {
+            let outs = &adj[*u as usize];
+            if *edge_idx < outs.len() {
+                let v = outs[*edge_idx];
+                *edge_idx += 1;
+                if !visited[v as usize] {
+                    visited[v as usize] = true;
+                    dfs_stack.push((v, 0));
+                }
+            } else {
+                finish_order.push(*u);
+                dfs_stack.pop();
+            }
+        }
+    }
+
+    let mut assigned = vec![false; num_states];
+    let mut sccs: Vec<Vec<u32>> = Vec::new();
+    let mut rev_stack: Vec<u32> = Vec::new();
+    for &start in finish_order.iter().rev() {
+        if assigned[start as usize] {
+            continue;
+        }
+        assigned[start as usize] = true;
+        rev_stack.push(start);
+        let mut comp = Vec::new();
+        while let Some(u) = rev_stack.pop() {
+            comp.push(u);
+            for &prev in &rev_adj[u as usize] {
+                if !assigned[prev as usize] {
+                    assigned[prev as usize] = true;
+                    rev_stack.push(prev);
+                }
+            }
+        }
+        sccs.push(comp);
+    }
+
+    // Reverse source-to-sink order into sink-to-source (bottom-up) order.
+    sccs.reverse();
+    let mut state_to_scc = vec![0u32; num_states];
+    for (scc_id, comp) in sccs.iter().enumerate() {
+        for &u in comp {
+            state_to_scc[u as usize] = scc_id as u32;
+        }
+    }
+    (sccs, state_to_scc)
+}
+
+/// Reusable generation-stamped BFS scratch state avoiding repeated `O(V)` allocations.
+struct FilterVisitScratch {
+    epochs: Vec<u32>,
+    slots: Vec<(bool, bool, SymbolFilter)>,
+    epoch: u32,
+    touched: Vec<u32>,
+    queue: VecDeque<(u32, bool, SymbolFilter)>,
+}
+
+impl FilterVisitScratch {
+    fn new(num_nodes: usize) -> Self {
+        Self {
+            epochs: vec![0u32; num_nodes],
+            slots: vec![(false, false, SymbolFilter::PreambleOnly); num_nodes],
+            epoch: 0,
+            touched: Vec::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        for &nid in &self.touched {
+            self.slots[nid as usize].2 = SymbolFilter::PreambleOnly;
+        }
+        self.touched.clear();
+        self.queue.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epochs.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    /// Merge `(next_restricted, want_expand, next_filter)` into `nid`, returning `true` iff
+    /// `nid`'s merged expanded state changed and should be explored.
+    fn merge_slot(
+        &mut self,
+        nid: u32,
+        next_restricted: bool,
+        want_expand: bool,
+        next_filter: SymbolFilter,
+    ) -> bool {
+        let i = nid as usize;
+        if self.epochs[i] != self.epoch {
+            self.epochs[i] = self.epoch;
+            self.touched.push(nid);
+            self.slots[i] = (next_restricted, want_expand, next_filter);
+            return want_expand;
+        }
+        let (prev_restricted, prev_expanded, prev_filter) = &mut self.slots[i];
+        let mut changed = false;
+        if want_expand && !*prev_expanded {
+            *prev_expanded = true;
+            changed = true;
+        }
+        if *prev_restricted && !next_restricted {
+            *prev_restricted = false;
+            if *prev_expanded {
+                changed = true;
+            }
+        }
+        if prev_filter.merge_owned_changed(next_filter) && *prev_expanded {
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Zero-allocation representation of active caller symbol sets during symbol-aware BFS walks.
+enum ActiveSyms<'a> {
+    /// No symbol restriction (`SymbolFilter::All`, parse fallback, `__getattr__`, or unknown name).
+    Unrestricted,
+    /// All top-level symbols defined in `p.symbols` (e.g. `uses_unresolved_namespace`), avoiding
+    /// cloning hundreds of symbol names per BFS pop.
+    AllDefined(&'a BTreeMap<String, crate::parser::SymbolDef>),
+    /// Empty symbol set (`PreambleOnly` with zero eager references into `p.symbols`).
+    Empty,
+    /// Exact intra-file symbol closure.
+    Subset(BTreeSet<String>),
+}
+
+impl ActiveSyms<'_> {
+    #[inline]
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            ActiveSyms::Unrestricted => true,
+            ActiveSyms::AllDefined(map) => map.contains_key(name),
+            ActiveSyms::Empty => false,
+            ActiveSyms::Subset(set) => set.contains(name),
+        }
+    }
+
+    #[inline]
+    fn is_disjoint(&self, caller_syms: &BTreeSet<String>) -> bool {
+        match self {
+            ActiveSyms::Unrestricted => false,
+            ActiveSyms::AllDefined(map) => !caller_syms.iter().any(|s| map.contains_key(s)),
+            ActiveSyms::Empty => true,
+            ActiveSyms::Subset(set) => caller_syms.is_disjoint(set),
+        }
+    }
+
+    #[inline]
+    fn is_restricted(&self) -> bool {
+        !matches!(self, ActiveSyms::Unrestricted)
+    }
+}
+
+/// Precomputed bitset tables and lazy deadlock-free `OnceLock` SCC memos for static taint evaluation.
+struct StaticTaintMemo<'a> {
+    vocab: Vec<String>,
+    num_bits: usize,
+    node_py: &'a [Option<&'a ParsedPyFile>],
+    can_affect_taint: Vec<bool>,
+    node_mod_taints: Vec<Option<DenseBitSet>>,
+    node_all_sym_taints: Vec<Option<DenseBitSet>>,
+    node_preamble_taints: Vec<Option<DenseBitSet>>,
+    node_sym_taints: Vec<Option<HashMap<&'a str, DenseBitSet>>>,
+    /// Over-approximate SCC taint bitset per `(nid, restricted)` (`(nid << 1) | r`) over ALL
+    /// outgoing edges (including conftest and non-exec asset edges) for exact early pruning.
+    upper_bits: Vec<DenseBitSet>,
+    /// Maps `nid -> compact pure-node index` (`u32::MAX` for memo-barrier or unreachable nodes).
+    pure_index: Vec<u32>,
+    /// True when `nid` is reachable via a `restricted` (`DjangoSettings`) path AND can reach
+    /// a restricted-blocked edge (`!allows_restricted` or `ConftestFile`/`ConftestPlugin`) in
+    /// `can_affect_taint`, so `restricted` upper-bound pruning must use the unrestricted bound.
+    can_cross_restricted: Vec<bool>,
+    /// State `(pure_idx << 1) | (restricted as usize)` -> lazily computed exact taint bitset for `All`.
+    exact_all: Vec<std::sync::OnceLock<DenseBitSet>>,
+    /// State `(pure_idx << 1) | (restricted as usize)` -> lazily computed exact taint bitset for `PreambleOnly`.
+    exact_preamble: Vec<std::sync::OnceLock<DenseBitSet>>,
+    /// State -> bottom-up SCC id (strictly decreasing order guarantees deadlock-free `OnceLock` init).
+    state_to_scc: Vec<u32>,
 }
 
 /// Shared forward proof for selection and cache keys. A Python dependency can be both
@@ -128,8 +405,6 @@ pub(crate) struct IndexedClosure {
     pub raw_source_flags: Vec<bool>,
     pub source_introspection: bool,
     pub has_unresolved_ns: bool,
-    pub unresolved_ns_flags: Vec<bool>,
-    pub parse_fallback_flags: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1374,7 +1649,6 @@ impl DependencyGraph {
         let mut per_test_provider_files: Vec<BTreeSet<String>> = Vec::new();
         let mut per_test_fixture_targets: Vec<Vec<(String, bool)>> = Vec::new();
         let mut tests_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        let mut test_safety = Vec::new();
         let mut django_db_test_files: BTreeSet<String> = BTreeSet::new();
         let mut django_admin_test_files: BTreeSet<String> = BTreeSet::new();
         let mut django_urls_test_files: BTreeSet<String> = BTreeSet::new();
@@ -2304,10 +2578,16 @@ impl DependencyGraph {
             }
         }
 
-        // Precompute `potential_source_introspection_test_files` via multi-source reverse BFS.
+        let is_test_node: Vec<bool> = node_names
+            .iter()
+            .map(|name| tests_by_file.contains_key(name))
+            .collect();
+
+        // Precompute `potential_source_introspection_test_files` via multi-source reverse BFS,
+        // retaining `seen_si` for narrowing symbol-aware namespace/fallback closure proofs below.
         let mut potential_source_introspection_test_files: BTreeSet<String> = BTreeSet::new();
+        let mut seen_si = vec![false; num_nodes];
         {
-            let mut seen_si = vec![false; num_nodes];
             let mut q_si: VecDeque<u32> = VecDeque::new();
             for (idx, meta) in node_meta.iter().enumerate() {
                 if meta.uses_source_introspection {
@@ -2316,11 +2596,11 @@ impl DependencyGraph {
                 }
             }
             while let Some(curr_id) = q_si.pop_front() {
-                let curr_name = &node_names[curr_id as usize];
-                if tests_by_file.contains_key(curr_name) {
-                    potential_source_introspection_test_files.insert(curr_name.clone());
+                let cid = curr_id as usize;
+                if is_test_node[cid] {
+                    potential_source_introspection_test_files.insert(node_names[cid].clone());
                 }
-                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[cid] {
                     if !non_trans_asset && !seen_si[caller_id as usize] {
                         seen_si[caller_id as usize] = true;
                         q_si.push_back(caller_id);
@@ -2355,25 +2635,34 @@ impl DependencyGraph {
             }
             let reached_per_source: Vec<(&Vec<String>, Vec<u32>)> = env_sources
                 .par_iter()
-                .map(|&(src_id, keys)| {
-                    let mut seen = vec![false; num_nodes];
-                    let mut q = VecDeque::new();
-                    let mut hit_test_ids = Vec::new();
-                    seen[src_id as usize] = true;
-                    q.push_back(src_id);
-                    while let Some(curr_id) = q.pop_front() {
-                        if tests_by_file.contains_key(&node_names[curr_id as usize]) {
-                            hit_test_ids.push(curr_id);
+                .map_init(
+                    || (vec![0u32; num_nodes], 0u32, VecDeque::<u32>::new()),
+                    |(epochs, epoch, q), &(src_id, keys)| {
+                        *epoch = epoch.wrapping_add(1);
+                        if *epoch == 0 {
+                            epochs.fill(0);
+                            *epoch = 1;
                         }
-                        for &caller_id in &rev_py_env_adj[curr_id as usize] {
-                            if !seen[caller_id as usize] {
-                                seen[caller_id as usize] = true;
-                                q.push_back(caller_id);
+                        let cur_epoch = *epoch;
+                        q.clear();
+                        let mut hit_test_ids = Vec::new();
+                        epochs[src_id as usize] = cur_epoch;
+                        q.push_back(src_id);
+                        while let Some(curr_id) = q.pop_front() {
+                            let cid = curr_id as usize;
+                            if is_test_node[cid] {
+                                hit_test_ids.push(curr_id);
+                            }
+                            for &caller_id in &rev_py_env_adj[cid] {
+                                if epochs[caller_id as usize] != cur_epoch {
+                                    epochs[caller_id as usize] = cur_epoch;
+                                    q.push_back(caller_id);
+                                }
                             }
                         }
-                    }
-                    (keys, hit_test_ids)
-                })
+                        (keys, hit_test_ids)
+                    },
+                )
                 .collect();
             let is_windows = is_windows_platform_tag(&config.platform_tag);
             for (keys, hit_test_ids) in reached_per_source {
@@ -2396,92 +2685,86 @@ impl DependencyGraph {
             }
         }
 
+        let file_transitive_env_vecs: HashMap<String, Vec<String>> = file_transitive_env_keys
+            .into_iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(k, s)| (k, s.into_iter().collect()))
+            .collect();
+
         let is_windows_env = is_windows_platform_tag(&config.platform_tag);
-        for t in &tests {
-            let mut taint_reasons: BTreeSet<String> = t.taint_reasons.iter().cloned().collect();
-            let mut env_keys: BTreeSet<String> = file_transitive_env_keys
-                .get(&t.file_path)
-                .cloned()
-                .unwrap_or_default();
-
-            if let Some(dyn_idx) = dynamic {
-                let base = base_nodeid(&t.nodeid);
-                if let Some(d) = dyn_idx.by_base_nodeid.get(&base) {
-                    for r in &d.taint_reasons {
-                        taint_reasons.insert(r.clone());
-                    }
-                    for k in &d.env_vars_read {
-                        if is_sandbox_managed_env_key_for_platform(k, is_windows_env) {
-                            continue;
-                        }
-                        let norm_k = if is_windows_env {
-                            k.to_ascii_uppercase()
-                        } else {
-                            k.clone()
+        let test_safety: Vec<CacheSafety> = tests
+            .par_iter()
+            .map(|t| {
+                let dyn_entry = dynamic.and_then(|dyn_idx| {
+                    let base = base_nodeid(&t.nodeid);
+                    dyn_idx
+                        .by_base_nodeid
+                        .get(&base)
+                        .or_else(|| dyn_idx.by_test_file.get(&t.file_path))
+                });
+                let Some(d) = dyn_entry else {
+                    if !t.taint_reasons.is_empty() {
+                        return CacheSafety::TaintedAlwaysRun {
+                            reasons: t.taint_reasons.clone(),
                         };
-                        env_keys.insert(norm_k);
                     }
-                    for py_dep in &d.executed_py_files {
-                        let norm_py = normalize_rel_path(py_dep);
-                        if !norm_py.is_empty()
-                            && !py_files.contains_key(&norm_py)
-                            && !raw_hashes.contains_key(&norm_py)
-                        {
-                            taint_reasons.insert(format!("unindexed_executed_py_file:{norm_py}"));
-                        }
-                    }
-                    for asset_dep in &d.read_assets {
-                        let norm_asset = normalize_rel_path(asset_dep);
-                        if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
-                            taint_reasons.insert(format!("unindexed_read_asset:{norm_asset}"));
-                        }
-                    }
-                } else if let Some(file_d) = dyn_idx.by_test_file.get(&t.file_path) {
-                    for r in &file_d.taint_reasons {
-                        taint_reasons.insert(r.clone());
-                    }
-                    for k in &file_d.env_vars_read {
-                        if is_sandbox_managed_env_key_for_platform(k, is_windows_env) {
-                            continue;
-                        }
-                        let norm_k = if is_windows_env {
-                            k.to_ascii_uppercase()
-                        } else {
-                            k.clone()
+                    if let Some(env_vec) = file_transitive_env_vecs.get(&t.file_path) {
+                        return CacheSafety::EnvDependentCacheable {
+                            env_keys: env_vec.clone(),
                         };
-                        env_keys.insert(norm_k);
                     }
-                    for py_dep in &file_d.executed_py_files {
-                        let norm_py = normalize_rel_path(py_dep);
-                        if !norm_py.is_empty()
-                            && !py_files.contains_key(&norm_py)
-                            && !raw_hashes.contains_key(&norm_py)
-                        {
-                            taint_reasons.insert(format!("unindexed_executed_py_file:{norm_py}"));
-                        }
-                    }
-                    for asset_dep in &file_d.read_assets {
-                        let norm_asset = normalize_rel_path(asset_dep);
-                        if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
-                            taint_reasons.insert(format!("unindexed_read_asset:{norm_asset}"));
-                        }
-                    }
-                }
-            }
+                    return CacheSafety::DeterministicCacheable;
+                };
 
-            let safety = if !taint_reasons.is_empty() {
-                CacheSafety::TaintedAlwaysRun {
-                    reasons: taint_reasons.into_iter().collect(),
+                let mut taint_reasons: BTreeSet<String> = t.taint_reasons.iter().cloned().collect();
+                for r in &d.taint_reasons {
+                    taint_reasons.insert(r.clone());
                 }
-            } else if !env_keys.is_empty() {
-                CacheSafety::EnvDependentCacheable {
-                    env_keys: env_keys.into_iter().collect(),
+                for py_dep in &d.executed_py_files {
+                    let norm_py = normalize_rel_path(py_dep);
+                    if !norm_py.is_empty()
+                        && !py_files.contains_key(&norm_py)
+                        && !raw_hashes.contains_key(&norm_py)
+                    {
+                        taint_reasons.insert(format!("unindexed_executed_py_file:{norm_py}"));
+                    }
                 }
-            } else {
-                CacheSafety::DeterministicCacheable
-            };
-            test_safety.push(safety);
-        }
+                for asset_dep in &d.read_assets {
+                    let norm_asset = normalize_rel_path(asset_dep);
+                    if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
+                        taint_reasons.insert(format!("unindexed_read_asset:{norm_asset}"));
+                    }
+                }
+                if !taint_reasons.is_empty() {
+                    return CacheSafety::TaintedAlwaysRun {
+                        reasons: taint_reasons.into_iter().collect(),
+                    };
+                }
+
+                let mut env_keys: BTreeSet<String> = file_transitive_env_vecs
+                    .get(&t.file_path)
+                    .map(|v| v.iter().cloned().collect())
+                    .unwrap_or_default();
+                for k in &d.env_vars_read {
+                    if is_sandbox_managed_env_key_for_platform(k, is_windows_env) {
+                        continue;
+                    }
+                    let norm_k = if is_windows_env {
+                        k.to_ascii_uppercase()
+                    } else {
+                        k.clone()
+                    };
+                    env_keys.insert(norm_k);
+                }
+                if !env_keys.is_empty() {
+                    CacheSafety::EnvDependentCacheable {
+                        env_keys: env_keys.into_iter().collect(),
+                    }
+                } else {
+                    CacheSafety::DeterministicCacheable
+                }
+            })
+            .collect();
 
         // Modules referenced strictly inside `if TYPE_CHECKING:` with zero runtime dependents.
         let type_checking_only_files: BTreeSet<String> = type_checking_targets
@@ -2543,42 +2826,68 @@ impl DependencyGraph {
             total_ms,
         };
 
-        // Narrow candidate test files for `unresolved_namespace` / `parse_fallback` / transitive
-        // `module_taint_reasons` & `SymbolDef.taint_reasons` closure proofs via multi-source reverse BFS.
-        let mut candidate_taint_test_files: Vec<String> = Vec::new();
+        // Narrow separate candidate test cones for (a) `unresolved_namespace` / `parse_fallback`
+        // and (b) transitive static `module_taint_reasons` & `SymbolDef.taint_reasons` via
+        // multi-source reverse BFS over dense integer adjacency.
+        let mut seen_ns_fb = vec![false; num_nodes];
+        let mut candidate_ns_fb_test_ids: Vec<u32> = Vec::new();
+        let mut ns_node_ids: Vec<u32> = Vec::new();
+        let mut fb_node_ids: Vec<u32> = Vec::new();
+        let mut seen_static_taint = vec![false; num_nodes];
+        let mut candidate_static_taint_test_flags = vec![false; num_nodes];
         let mut any_static_code_taint = false;
         {
-            let mut seen_taint = vec![false; num_nodes];
-            let mut q_taint: VecDeque<u32> = VecDeque::new();
+            let mut q_ns_fb: VecDeque<u32> = VecDeque::new();
+            let mut q_st: VecDeque<u32> = VecDeque::new();
             for (idx, meta) in node_meta.iter().enumerate() {
+                if !meta.is_hub && (meta.uses_unresolved_namespace || meta.parse_fallback) {
+                    if meta.uses_unresolved_namespace {
+                        ns_node_ids.push(idx as u32);
+                    }
+                    if meta.parse_fallback {
+                        fb_node_ids.push(idx as u32);
+                    }
+                    seen_ns_fb[idx] = true;
+                    q_ns_fb.push_back(idx as u32);
+                }
                 let has_static_mod_or_sym_taint = !meta.is_hub
                     && meta.is_py
                     && py_files.get(&node_names[idx]).is_some_and(|p| {
                         !p.module_taint_reasons.is_empty()
                             || p.symbols.values().any(|s| !s.taint_reasons.is_empty())
                     });
-                any_static_code_taint |= has_static_mod_or_sym_taint;
-                if meta.uses_unresolved_namespace
-                    || meta.parse_fallback
-                    || has_static_mod_or_sym_taint
-                {
-                    seen_taint[idx] = true;
-                    q_taint.push_back(idx as u32);
+                if has_static_mod_or_sym_taint {
+                    any_static_code_taint = true;
+                    seen_static_taint[idx] = true;
+                    q_st.push_back(idx as u32);
                 }
             }
-            while let Some(curr_id) = q_taint.pop_front() {
-                let curr_name = &node_names[curr_id as usize];
-                if tests_by_file.contains_key(curr_name) {
-                    candidate_taint_test_files.push(curr_name.clone());
+            while let Some(curr_id) = q_ns_fb.pop_front() {
+                let cid = curr_id as usize;
+                if is_test_node[cid] {
+                    candidate_ns_fb_test_ids.push(curr_id);
                 }
-                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
-                    if !non_trans_asset && !seen_taint[caller_id as usize] {
-                        seen_taint[caller_id as usize] = true;
-                        q_taint.push_back(caller_id);
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[cid] {
+                    if !non_trans_asset && !seen_ns_fb[caller_id as usize] {
+                        seen_ns_fb[caller_id as usize] = true;
+                        q_ns_fb.push_back(caller_id);
                     }
                 }
             }
-            candidate_taint_test_files.sort();
+            candidate_ns_fb_test_ids.sort_unstable();
+
+            while let Some(curr_id) = q_st.pop_front() {
+                let cid = curr_id as usize;
+                if is_test_node[cid] {
+                    candidate_static_taint_test_flags[cid] = true;
+                }
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[cid] {
+                    if !non_trans_asset && !seen_static_taint[caller_id as usize] {
+                        seen_static_taint[caller_id as usize] = true;
+                        q_st.push_back(caller_id);
+                    }
+                }
+            }
         }
 
         let mut graph = Self {
@@ -2621,95 +2930,120 @@ impl DependencyGraph {
             test_reachable,
             class_ancestors,
         };
-        graph.dynamic_importer_analysis = graph.compute_unresolved_dynamic_importer_analysis(true);
-        graph.dynamic_asset_exec_analysis =
-            graph.compute_unresolved_dynamic_importer_analysis(false);
 
-        if !candidate_taint_test_files.is_empty() {
-            type ClosureNsFbPair = (BTreeSet<String>, BTreeSet<String>);
-            let closure_taints: BTreeMap<String, ClosureNsFbPair> = candidate_taint_test_files
-                .par_iter()
-                .filter_map(|tf| {
-                    let indexed =
-                        graph.dependency_closure_indexed(tf, graph.config.symbol_level_tia)?;
-                    let mut ns_files = BTreeSet::new();
-                    let mut fb_files = BTreeSet::new();
-                    for (i, &flag) in indexed.unresolved_ns_flags.iter().enumerate() {
-                        if flag && !graph.node_meta[i].is_hub {
-                            ns_files.insert(graph.node_names[i].clone());
-                        }
-                    }
-                    for (i, &flag) in indexed.parse_fallback_flags.iter().enumerate() {
-                        if flag && !graph.node_meta[i].is_hub {
-                            fb_files.insert(graph.node_names[i].clone());
-                        }
-                    }
-                    (!ns_files.is_empty() || !fb_files.is_empty())
-                        .then(|| (tf.clone(), (ns_files, fb_files)))
-                })
-                .collect();
-            for (tf, (ns_files, _)) in &closure_taints {
-                if !ns_files.is_empty() {
-                    graph
-                        .unresolved_namespace_test_files
-                        .insert(tf.clone(), ns_files.clone());
-                }
-            }
-            let candidate_set: BTreeSet<&str> = candidate_taint_test_files
+        let (
+            dyn_analysis,
+            exec_analysis,
+            file_base_reasons,
+            ns_test_files,
+            per_test_dep_taints,
+            taint_vocab,
+        ) = {
+            let node_py: Vec<Option<&ParsedPyFile>> = graph
+                .node_names
                 .iter()
-                .map(String::as_str)
+                .map(|name| graph.py_files.get(name))
                 .collect();
-            let per_test_dep_taints: Vec<BTreeSet<String>> = if any_static_code_taint {
-                graph
-                    .tests
-                    .par_iter()
-                    .enumerate()
-                    .map(|(idx, test)| {
-                        if !candidate_set.contains(test.file_path.as_str()) {
-                            return BTreeSet::new();
-                        }
-                        graph.compute_test_dep_taints(
-                            test,
-                            &per_test_active_fixtures[idx],
-                            &per_test_provider_files[idx],
-                            &per_test_fixture_targets[idx],
-                        )
-                    })
-                    .collect()
+
+            // Single-pass dense `u32` parallel reverse BFS producing both `dynamic_importer_analysis`
+            // and its strict subset `dynamic_asset_exec_analysis` without duplicate sweeps or
+            // `String`-keyed `BTreeSet` BFS walks.
+            let (dyn_analysis, exec_analysis) = graph.compute_unresolved_dynamic_importer_analyses(
+                &rev_exec_adj,
+                &is_test_node,
+                &node_py,
+            );
+
+            // Exact O(V + E) SCC-condensed `unresolved_namespace` + `parse_fallback` closure proofs.
+            let (file_base_reasons, ns_test_files) = if candidate_ns_fb_test_ids.is_empty() {
+                (vec![None; num_nodes], BTreeMap::new())
             } else {
-                vec![BTreeSet::new(); graph.tests.len()]
+                graph.compute_ns_fb_closure_taints_fast(
+                    &candidate_ns_fb_test_ids,
+                    &ns_node_ids,
+                    &fb_node_ids,
+                    &seen_ns_fb,
+                    &seen_si,
+                    &rev_exec_adj,
+                    &node_py,
+                )
             };
-            for (idx, test) in graph.tests.iter().enumerate() {
-                let ns_fb = closure_taints.get(&test.file_path);
-                let dep_taints = &per_test_dep_taints[idx];
-                if ns_fb.is_none() && dep_taints.is_empty() {
-                    continue;
+
+            // Exact SCC-memoized, deduplicated per-test static dependency taint evaluation.
+            let (per_test_dep_taints, taint_vocab) =
+                if any_static_code_taint && candidate_static_taint_test_flags.iter().any(|&f| f) {
+                    graph.compute_all_test_dep_taints_fast(
+                        &seen_static_taint,
+                        &candidate_static_taint_test_flags,
+                        &rev_exec_adj,
+                        &node_py,
+                        &per_test_active_fixtures,
+                        &per_test_provider_files,
+                        &per_test_fixture_targets,
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+
+            (
+                dyn_analysis,
+                exec_analysis,
+                file_base_reasons,
+                ns_test_files,
+                per_test_dep_taints,
+                taint_vocab,
+            )
+        };
+
+        graph.dynamic_importer_analysis = dyn_analysis;
+        graph.dynamic_asset_exec_analysis = exec_analysis;
+        graph.unresolved_namespace_test_files = ns_test_files;
+
+        let has_any_dep_taints = !per_test_dep_taints.is_empty();
+        let node_index_ref = &graph.node_index;
+        let tests_ref = &graph.tests;
+        graph
+            .test_safety
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(idx, slot)| {
+                let test = &tests_ref[idx];
+                let tf_base = node_index_ref
+                    .get(&test.file_path)
+                    .and_then(|&nid| file_base_reasons[nid as usize].as_ref());
+                let dep_bits = has_any_dep_taints
+                    .then(|| per_test_dep_taints[idx].as_ref())
+                    .flatten();
+                if tf_base.is_none() && dep_bits.is_none() {
+                    return;
                 }
-                let mut reasons: BTreeSet<String> = BTreeSet::new();
-                if let Some((ns_files, fb_files)) = ns_fb {
-                    reasons.extend(
-                        ns_files
-                            .iter()
-                            .map(|file| format!("unresolved_namespace:{file}")),
-                    );
-                    for file in fb_files {
-                        if file == &test.file_path {
-                            reasons.insert("parse_fallback".to_owned());
-                        } else {
-                            reasons.insert(format!("parse_fallback:{file}"));
-                        }
+                if dep_bits.is_none()
+                    && !matches!(slot, CacheSafety::TaintedAlwaysRun { .. })
+                    && let Some(base_reasons) = tf_base
+                {
+                    *slot = CacheSafety::TaintedAlwaysRun {
+                        reasons: base_reasons.clone(),
+                    };
+                    return;
+                }
+                let mut reasons: Vec<String> = Vec::with_capacity(
+                    tf_base.map_or(0, Vec::len) + dep_bits.map_or(0, |b| b.words.len() * 2) + 2,
+                );
+                if let Some(base_reasons) = tf_base {
+                    reasons.extend(base_reasons.iter().cloned());
+                }
+                if let Some(bits) = dep_bits {
+                    for bit in bits.iter_ones() {
+                        reasons.push(taint_vocab[bit].clone());
                     }
                 }
-                reasons.extend(dep_taints.iter().cloned());
-                if let CacheSafety::TaintedAlwaysRun { reasons: previous } = &graph.test_safety[idx]
-                {
+                if let CacheSafety::TaintedAlwaysRun { reasons: previous } = slot {
                     reasons.extend(previous.iter().cloned());
                 }
-                graph.test_safety[idx] = CacheSafety::TaintedAlwaysRun {
-                    reasons: reasons.into_iter().collect(),
-                };
-            }
-        }
+                reasons.sort();
+                reasons.dedup();
+                *slot = CacheSafety::TaintedAlwaysRun { reasons };
+            });
         graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         graph.timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         graph
@@ -2782,8 +3116,6 @@ impl DependencyGraph {
         let mut raw_source_flags = vec![false; n];
         let mut source_introspection = false;
         let mut has_unresolved_ns = false;
-        let mut unresolved_ns_flags = vec![false; n];
-        let mut parse_fallback_flags = vec![false; n];
         let mut queue: VecDeque<(u32, bool, SymbolFilter)> = VecDeque::new();
         visited[start_id as usize] = Some((false, true, SymbolFilter::All));
         queue.push_back((start_id, false, SymbolFilter::All));
@@ -2795,13 +3127,7 @@ impl DependencyGraph {
                 // Only expanded (executed) nodes can activate introspection. Reading a Python
                 // file as data must not execute the introspection calls or imports it contains.
                 source_introspection |= meta.uses_source_introspection;
-                if meta.uses_unresolved_namespace {
-                    has_unresolved_ns = true;
-                    unresolved_ns_flags[cid] = true;
-                }
-                if meta.parse_fallback {
-                    parse_fallback_flags[cid] = true;
-                }
+                has_unresolved_ns |= meta.uses_unresolved_namespace;
             }
 
             let edges = &self.fwd_adj[cid];
@@ -2921,9 +3247,7 @@ impl DependencyGraph {
                                 changed = true;
                             }
                         }
-                        let before = prev_filter.clone();
-                        prev_filter.merge(next_filter.clone());
-                        if *prev_filter != before && *prev_expanded {
+                        if prev_filter.merge_owned_changed(next_filter) && *prev_expanded {
                             changed = true;
                         }
                         changed
@@ -2941,8 +3265,6 @@ impl DependencyGraph {
             raw_source_flags,
             source_introspection,
             has_unresolved_ns,
-            unresolved_ns_flags,
-            parse_fallback_flags,
         }
     }
 
@@ -2989,95 +3311,1034 @@ impl DependencyGraph {
         SymbolFilter::Named(seeds)
     }
 
-    fn compute_test_dep_taints(
+    /// Compute exact per-test-file `unresolved_namespace` and `parse_fallback` closure proofs
+    /// using an O(V + E) bottom-up SCC bitset for `symbol_aware = false` closures and a narrowed,
+    /// early-exiting symbol-aware walk (with reusable scratch buffers) when `symbol_level_tia` is
+    /// enabled. Produces output bit-for-bit identical to running `dependency_closure_indexed` per
+    /// candidate test file.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn compute_ns_fb_closure_taints_fast(
+        &self,
+        candidate_test_ids: &[u32],
+        ns_node_ids: &[u32],
+        fb_node_ids: &[u32],
+        seen_ns_fb: &[bool],
+        seen_si: &[bool],
+        rev_exec_adj: &[Vec<(u32, bool)>],
+        node_py: &[Option<&ParsedPyFile>],
+    ) -> (Vec<Option<Vec<String>>>, BTreeMap<String, BTreeSet<String>>) {
+        let num_nodes = self.node_names.len();
+        let num_ns = ns_node_ids.len();
+        let num_fb = fb_node_ids.len();
+        let total_bits = num_ns + num_fb;
+
+        let mut ns_bit_of_node = vec![u32::MAX; num_nodes];
+        let mut ns_reason_strings: Vec<String> = Vec::with_capacity(num_ns);
+        for (bit, &nid) in ns_node_ids.iter().enumerate() {
+            ns_bit_of_node[nid as usize] = bit as u32;
+            ns_reason_strings.push(format!(
+                "unresolved_namespace:{}",
+                self.node_names[nid as usize]
+            ));
+        }
+        let mut fb_bit_of_node = vec![u32::MAX; num_nodes];
+        let mut fb_reason_strings: Vec<String> = Vec::with_capacity(num_fb);
+        for (bit, &nid) in fb_node_ids.iter().enumerate() {
+            fb_bit_of_node[nid as usize] = (num_ns + bit) as u32;
+            fb_reason_strings.push(format!("parse_fallback:{}", self.node_names[nid as usize]));
+        }
+
+        // Compact active nodes in `seen_ns_fb` to `2 * active_count` `(compact_idx, restricted)`
+        // states for exact unpruned (`symbol_aware = false`) SCC reachability.
+        let mut compact_of_node = vec![u32::MAX; num_nodes];
+        let mut active_nodes: Vec<u32> = Vec::new();
+        for (nid, &flag) in seen_ns_fb.iter().enumerate() {
+            if flag {
+                compact_of_node[nid] = active_nodes.len() as u32;
+                active_nodes.push(nid as u32);
+            }
+        }
+        let num_states = active_nodes.len() * 2;
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); num_states];
+        for (cidx, &nid_u32) in active_nodes.iter().enumerate() {
+            let cid = nid_u32 as usize;
+            let meta = &self.node_meta[cid];
+            for r in 0..2usize {
+                let restricted = r == 1;
+                let outs = &mut adj[(cidx << 1) | r];
+                for edge in &self.fwd_adj[cid] {
+                    if restricted && !meta.is_hub && !edge.allows_restricted {
+                        continue;
+                    }
+                    let next_id = edge.next_id as usize;
+                    let next_compact = compact_of_node[next_id];
+                    if next_compact == u32::MAX {
+                        continue;
+                    }
+                    let next_meta = &self.node_meta[next_id];
+                    let want_expand =
+                        !(edge.only_repo_asset && !meta.can_exec_assets && next_meta.is_py);
+                    if !want_expand {
+                        continue;
+                    }
+                    let next_r = usize::from(restricted || (!meta.is_hub && edge.only_settings));
+                    outs.push((next_compact << 1) | next_r as u32);
+                }
+            }
+        }
+
+        let (sccs, state_to_scc) = compute_sccs_bottom_up(num_states, &adj);
+        let mut scc_bits: Vec<DenseBitSet> = Vec::with_capacity(sccs.len());
+        for (scc_id, comp) in sccs.iter().enumerate() {
+            let mut bits = DenseBitSet::new(total_bits);
+            for &state in comp {
+                let nid = active_nodes[(state >> 1) as usize] as usize;
+                let nb = ns_bit_of_node[nid];
+                if nb != u32::MAX {
+                    bits.set(nb as usize);
+                }
+                let fb = fb_bit_of_node[nid];
+                if fb != u32::MAX {
+                    bits.set(fb as usize);
+                }
+                for &next_state in &adj[state as usize] {
+                    let target_scc = state_to_scc[next_state as usize] as usize;
+                    if target_scc < scc_id {
+                        bits.or_assign(&scc_bits[target_scc]);
+                    }
+                }
+            }
+            scc_bits.push(bits);
+        }
+
+        // For symbol-aware walks, also keep any node that can contribute a non-executing
+        // `SymbolFilter::All` asset edge onto a node in `seen_ns_fb | seen_si`.
+        let can_affect_ns_fb_si: Vec<bool> = if self.config.symbol_level_tia {
+            let mut mask: Vec<bool> = seen_ns_fb
+                .iter()
+                .zip(seen_si)
+                .map(|(&a, &b)| a || b)
+                .collect();
+            let mut q: VecDeque<u32> = VecDeque::new();
+            for (nid, &flag) in mask.iter().enumerate() {
+                if flag {
+                    q.push_back(nid as u32);
+                }
+            }
+            while let Some(curr_id) = q.pop_front() {
+                for &(caller_id, _non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !mask[caller_id as usize] {
+                        mask[caller_id as usize] = true;
+                        q.push_back(caller_id);
+                    }
+                }
+            }
+            mask
+        } else {
+            Vec::new()
+        };
+
+        enum SymNsFbOutcome {
+            UseUnpruned,
+            ParseFallbacksOnly(Vec<u32>),
+        }
+
+        let symbol_aware = self.config.symbol_level_tia;
+        let per_file_results: Vec<(u32, Vec<String>, BTreeSet<String>)> = candidate_test_ids
+            .par_iter()
+            .map_init(
+                || {
+                    if symbol_aware {
+                        Some(FilterVisitScratch::new(num_nodes))
+                    } else {
+                        None
+                    }
+                },
+                |scratch_opt, &tf_id| {
+                    let compact = compact_of_node[tf_id as usize];
+                    if compact == u32::MAX {
+                        return None;
+                    }
+                    let unpruned_bits = &scc_bits[state_to_scc[(compact << 1) as usize] as usize];
+                    if unpruned_bits.is_empty() {
+                        return None;
+                    }
+
+                    let use_unpruned_or_fbs = if !symbol_aware {
+                        SymNsFbOutcome::UseUnpruned
+                    } else {
+                        let scratch = scratch_opt.as_mut().expect("scratch initialized");
+                        scratch.reset();
+                        scratch.merge_slot(tf_id, false, true, SymbolFilter::All);
+                        scratch.queue.push_back((tf_id, false, SymbolFilter::All));
+                        let mut hit_unpruned = false;
+                        let mut hit_fbs: Vec<u32> = Vec::new();
+                        while let Some((curr_id, restricted, curr_filter)) =
+                            scratch.queue.pop_front()
+                        {
+                            let cid = curr_id as usize;
+                            let meta = &self.node_meta[cid];
+                            if !meta.is_hub {
+                                if meta.uses_source_introspection || meta.uses_unresolved_namespace
+                                {
+                                    hit_unpruned = true;
+                                    break;
+                                }
+                                if meta.parse_fallback {
+                                    hit_fbs.push(curr_id);
+                                }
+                            }
+                            let edges = &self.fwd_adj[cid];
+                            if edges.is_empty() {
+                                continue;
+                            }
+                            let curr_parsed = if !meta.is_hub && meta.is_py {
+                                node_py[cid]
+                            } else {
+                                None
+                            };
+                            let active_caller_syms: Option<BTreeSet<String>> =
+                                match (&curr_filter, curr_parsed) {
+                                    (SymbolFilter::Named(s), Some(p)) if !p.parse_fallback => {
+                                        if s.iter().all(|name| p.symbols.contains_key(name)) {
+                                            let mut seeds = s.clone();
+                                            for pref in &p.preamble_referenced_names {
+                                                if p.symbols.contains_key(pref) {
+                                                    seeds.insert(pref.clone());
+                                                }
+                                            }
+                                            Some(p.intra_symbol_deps(&seeds))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    (SymbolFilter::PreambleOnly, Some(p)) if !p.parse_fallback => {
+                                        let seeds: BTreeSet<String> = p
+                                            .preamble_referenced_names
+                                            .iter()
+                                            .filter(|pref| p.symbols.contains_key(*pref))
+                                            .cloned()
+                                            .collect();
+                                        Some(p.intra_symbol_deps(&seeds))
+                                    }
+                                    _ => None,
+                                };
+
+                            for edge in edges {
+                                if restricted && !meta.is_hub && !edge.allows_restricted {
+                                    continue;
+                                }
+                                let nid = edge.next_id as usize;
+                                if !can_affect_ns_fb_si[nid] {
+                                    continue;
+                                }
+                                if let (Some(active), Some(caller_syms)) =
+                                    (&active_caller_syms, &edge.caller_symbols)
+                                    && !caller_syms.is_empty()
+                                    && caller_syms.is_disjoint(active)
+                                {
+                                    continue;
+                                }
+                                let next_meta = &self.node_meta[nid];
+                                let want_expand = !(edge.only_repo_asset
+                                    && !meta.can_exec_assets
+                                    && next_meta.is_py);
+                                let next_restricted =
+                                    restricted || (!meta.is_hub && edge.only_settings);
+                                let next_filter = if let (
+                                    Some(active),
+                                    Some(curr_p),
+                                    SymbolFilter::Named(imported_names),
+                                ) =
+                                    (&active_caller_syms, curr_parsed, &edge.symbols)
+                                    && edge.caller_symbols.is_none()
+                                    && !imported_names.is_empty()
+                                    && edge.pure_import_kinds
+                                    && next_meta.is_py
+                                    && !next_meta.parse_fallback
+                                    && let Some(next_p) = node_py[nid]
+                                    && imported_names
+                                        .iter()
+                                        .all(|n| next_p.symbols.contains_key(n))
+                                    && imported_names.iter().all(|n| {
+                                        edge.local_names_for(n).iter().all(|ln| {
+                                            matches!(
+                                                curr_p.symbols.get(*ln).map(|d| d.kind),
+                                                Some(SymbolKind::ImportedName)
+                                            )
+                                        })
+                                    }) {
+                                    let used: BTreeSet<String> = imported_names
+                                        .iter()
+                                        .filter(|n| {
+                                            edge.local_names_for(n)
+                                                .iter()
+                                                .any(|ln| active.contains(*ln))
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if used.is_empty() {
+                                        SymbolFilter::PreambleOnly
+                                    } else {
+                                        SymbolFilter::Named(used)
+                                    }
+                                } else {
+                                    edge.symbols.clone()
+                                };
+
+                                if scratch.merge_slot(
+                                    edge.next_id,
+                                    next_restricted,
+                                    want_expand,
+                                    next_filter,
+                                ) {
+                                    let (r, _exp, ref f) = scratch.slots[nid];
+                                    scratch.queue.push_back((edge.next_id, r, f.clone()));
+                                }
+                            }
+                        }
+                        if hit_unpruned {
+                            SymNsFbOutcome::UseUnpruned
+                        } else {
+                            SymNsFbOutcome::ParseFallbacksOnly(hit_fbs)
+                        }
+                    };
+
+                    let mut reasons: Vec<String> = Vec::new();
+                    let mut ns_files: BTreeSet<String> = BTreeSet::new();
+                    match use_unpruned_or_fbs {
+                        SymNsFbOutcome::UseUnpruned => {
+                            for bit in unpruned_bits.iter_ones() {
+                                if bit < num_ns {
+                                    reasons.push(ns_reason_strings[bit].clone());
+                                    ns_files
+                                        .insert(self.node_names[ns_node_ids[bit] as usize].clone());
+                                } else {
+                                    let fb_idx = bit - num_ns;
+                                    if fb_node_ids[fb_idx] == tf_id {
+                                        reasons.push("parse_fallback".to_owned());
+                                    } else {
+                                        reasons.push(fb_reason_strings[fb_idx].clone());
+                                    }
+                                }
+                            }
+                        }
+                        SymNsFbOutcome::ParseFallbacksOnly(mut fbs) => {
+                            if fbs.is_empty() {
+                                return None;
+                            }
+                            fbs.sort_unstable();
+                            fbs.dedup();
+                            for nid in fbs {
+                                if nid == tf_id {
+                                    reasons.push("parse_fallback".to_owned());
+                                } else {
+                                    let fb_idx = fb_bit_of_node[nid as usize] as usize - num_ns;
+                                    reasons.push(fb_reason_strings[fb_idx].clone());
+                                }
+                            }
+                        }
+                    }
+                    if reasons.is_empty() {
+                        return None;
+                    }
+                    reasons.sort();
+                    reasons.dedup();
+                    Some((tf_id, reasons, ns_files))
+                },
+            )
+            .flatten()
+            .collect();
+
+        let mut file_base_reasons: Vec<Option<Vec<String>>> = vec![None; num_nodes];
+        let mut ns_test_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (tf_id, reasons, ns_files) in per_file_results {
+            if !ns_files.is_empty() {
+                ns_test_files.insert(self.node_names[tf_id as usize].clone(), ns_files);
+            }
+            file_base_reasons[tf_id as usize] = Some(reasons);
+        }
+        (file_base_reasons, ns_test_files)
+    }
+
+    /// Build exact bottom-up SCC taint bitset memos on pure non-conftest/non-asset-barrier nodes
+    /// and evaluate per-test static dependency taints in parallel with per-file signature
+    /// deduplication and reusable generation-stamped scratch buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_all_test_dep_taints_fast(
+        &self,
+        seen_static_taint: &[bool],
+        candidate_test_flags: &[bool],
+        rev_exec_adj: &[Vec<(u32, bool)>],
+        node_py: &[Option<&ParsedPyFile>],
+        per_test_active_fixtures: &[BTreeSet<String>],
+        per_test_provider_files: &[BTreeSet<String>],
+        per_test_fixture_targets: &[Vec<(String, bool)>],
+    ) -> (Vec<Option<DenseBitSet>>, Vec<String>) {
+        let num_nodes = self.node_names.len();
+
+        // Expand `can_affect_taint` across non-executing `.py` asset edges so an asset-read
+        // `SymbolFilter::All` merge onto an otherwise symbol-narrowed imported node is never pruned.
+        let mut can_affect_taint = seen_static_taint.to_vec();
+        {
+            let mut q: VecDeque<u32> = VecDeque::new();
+            for (nid, &flag) in can_affect_taint.iter().enumerate() {
+                if flag {
+                    q.push_back(nid as u32);
+                }
+            }
+            while let Some(curr_id) = q.pop_front() {
+                for &(caller_id, _non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !can_affect_taint[caller_id as usize] {
+                        can_affect_taint[caller_id as usize] = true;
+                        q.push_back(caller_id);
+                    }
+                }
+            }
+        }
+
+        // 1. Intern all static taint strings into a dense vocabulary.
+        let mut vocab_index: HashMap<String, usize> = HashMap::new();
+        let mut vocab: Vec<String> = Vec::new();
+        let mut intern = |reason: &str| -> usize {
+            if let Some(&id) = vocab_index.get(reason) {
+                id
+            } else {
+                let id = vocab.len();
+                vocab.push(reason.to_owned());
+                vocab_index.insert(reason.to_owned(), id);
+                id
+            }
+        };
+        for (nid, &flag) in seen_static_taint.iter().enumerate() {
+            if !flag || self.node_meta[nid].is_hub || !self.node_meta[nid].is_py {
+                continue;
+            }
+            let Some(p) = node_py[nid] else {
+                continue;
+            };
+            for r in &p.module_taint_reasons {
+                intern(r);
+            }
+            for s in p.symbols.values() {
+                for r in &s.taint_reasons {
+                    intern(r);
+                }
+            }
+        }
+        let num_bits = vocab.len();
+        if num_bits == 0 {
+            return (Vec::new(), Vec::new());
+        }
+
+        let mut node_mod_taints: Vec<Option<DenseBitSet>> = vec![None; num_nodes];
+        let mut node_all_sym_taints: Vec<Option<DenseBitSet>> = vec![None; num_nodes];
+        let mut node_preamble_taints: Vec<Option<DenseBitSet>> = vec![None; num_nodes];
+        let mut node_sym_taints: Vec<Option<HashMap<&str, DenseBitSet>>> = vec![None; num_nodes];
+        for (nid, &flag) in seen_static_taint.iter().enumerate() {
+            if !flag || self.node_meta[nid].is_hub || !self.node_meta[nid].is_py {
+                continue;
+            }
+            let Some(p) = node_py[nid] else {
+                continue;
+            };
+            let has_mod = !p.module_taint_reasons.is_empty();
+            let has_sym = p.symbols.values().any(|s| !s.taint_reasons.is_empty());
+            if !has_mod && !has_sym {
+                continue;
+            }
+            let mut mod_bits = DenseBitSet::new(num_bits);
+            for r in &p.module_taint_reasons {
+                mod_bits.set(vocab_index[r]);
+            }
+            let mut all_bits = mod_bits.clone();
+            let mut sym_map: HashMap<&str, DenseBitSet> = HashMap::new();
+            for (sym_name, s) in &p.symbols {
+                if s.taint_reasons.is_empty() {
+                    continue;
+                }
+                let mut sb = DenseBitSet::new(num_bits);
+                for r in &s.taint_reasons {
+                    let id = vocab_index[r];
+                    sb.set(id);
+                    all_bits.set(id);
+                }
+                sym_map.insert(sym_name.as_str(), sb);
+            }
+            let pre_bits = if p.parse_fallback || p.defines_module_getattr {
+                all_bits.clone()
+            } else {
+                let mut pb = mod_bits.clone();
+                if !sym_map.is_empty() {
+                    let seeds: BTreeSet<String> = p
+                        .eager_taint_referenced_names
+                        .iter()
+                        .filter(|pref| p.symbols.contains_key(*pref))
+                        .cloned()
+                        .collect();
+                    for sym in p.intra_taint_symbol_deps(&seeds) {
+                        if let Some(sb) = sym_map.get(sym.as_str()) {
+                            pb.or_assign(sb);
+                        }
+                    }
+                }
+                pb
+            };
+            if !mod_bits.is_empty() {
+                node_mod_taints[nid] = Some(mod_bits);
+            }
+            if !all_bits.is_empty() {
+                node_all_sym_taints[nid] = Some(all_bits);
+            }
+            if !pre_bits.is_empty() {
+                node_preamble_taints[nid] = Some(pre_bits);
+            }
+            if !sym_map.is_empty() {
+                node_sym_taints[nid] = Some(sym_map);
+            }
+        }
+
+        // 2. Compute sound O(V + E) over-approximate `upper_bits` across all `(nid, restricted)`
+        //    states in `can_affect_taint` (including conftest and non-exec asset edges) so both
+        //    pure and barrier walks prune finished branches and early-exit in O(1).
+        let mut upper_compact = vec![u32::MAX; num_nodes];
+        let mut upper_nodes: Vec<u32> = Vec::new();
+        for (nid, &flag) in can_affect_taint.iter().enumerate() {
+            if flag {
+                upper_compact[nid] = upper_nodes.len() as u32;
+                upper_nodes.push(nid as u32);
+            }
+        }
+        let num_upper_states = upper_nodes.len() * 2;
+        let mut upper_adj: Vec<Vec<u32>> = vec![Vec::new(); num_upper_states];
+        let mut rev_non_fixture_adj: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
+        let mut rev_all_adj: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
+        for (ucidx, &nid_u32) in upper_nodes.iter().enumerate() {
+            let cid = nid_u32 as usize;
+            let meta = &self.node_meta[cid];
+            for edge in &self.fwd_adj[cid] {
+                let nid = edge.next_id as usize;
+                let next_uc = upper_compact[nid];
+                if next_uc == u32::MAX {
+                    continue;
+                }
+                if edge.non_fixture_symbols.is_some() {
+                    rev_non_fixture_adj[nid].push(nid_u32);
+                }
+                if edge.non_fixture_symbols.is_some() || edge.has_conftest_or_plugin_kind {
+                    rev_all_adj[nid].push(nid_u32);
+                }
+                for r in 0..2usize {
+                    let restricted = r == 1;
+                    if restricted && !meta.is_hub && !edge.allows_restricted {
+                        continue;
+                    }
+                    let next_restricted = restricted || (!meta.is_hub && edge.only_settings);
+                    if edge.has_conftest_or_plugin_kind && !next_restricted {
+                        upper_adj[(ucidx << 1) | r].push(next_uc << 1);
+                    }
+                    if edge.non_fixture_symbols.is_some() {
+                        upper_adj[(ucidx << 1) | r]
+                            .push((next_uc << 1) | u32::from(next_restricted));
+                    }
+                }
+            }
+        }
+        let (u_sccs, u_state_to_scc) = compute_sccs_bottom_up(num_upper_states, &upper_adj);
+        let mut u_scc_bits: Vec<DenseBitSet> = Vec::with_capacity(u_sccs.len());
+        for (scc_id, comp) in u_sccs.iter().enumerate() {
+            let mut bits = DenseBitSet::new(num_bits);
+            for &st in comp {
+                let nid = upper_nodes[(st >> 1) as usize] as usize;
+                if let Some(ref ab) = node_all_sym_taints[nid] {
+                    bits.or_assign(ab);
+                }
+                for &nxt in &upper_adj[st as usize] {
+                    let ts = u_state_to_scc[nxt as usize] as usize;
+                    if ts < scc_id {
+                        bits.or_assign(&u_scc_bits[ts]);
+                    }
+                }
+            }
+            u_scc_bits.push(bits);
+        }
+        let mut upper_bits: Vec<DenseBitSet> = vec![DenseBitSet::new(num_bits); num_nodes * 2];
+        for (ucidx, &nid_u32) in upper_nodes.iter().enumerate() {
+            let nid = nid_u32 as usize;
+            for r in 0..2usize {
+                let sc = u_state_to_scc[(ucidx << 1) | r] as usize;
+                upper_bits[(nid << 1) | r] = u_scc_bits[sc].clone();
+            }
+        }
+
+        // 3. Mark memo barriers strictly along `non_fixture_symbols` edges so pure shortcuts run
+        //    only on cones with zero cross-branch lattice coupling:
+        //    (a) nodes reaching `ConftestFile`/`ConftestPlugin` edges (per-test `active_fx`),
+        //    (b) BOTH source and target of any non-executing `.py` asset edge (`expanded=false`
+        //        latent `SymbolFilter::All` merge with sibling narrow imports, test roots,
+        //        conftest/fixture providers, or `PreambleOnly` package-init ancestors), and
+        //    (c) nodes reachable along a `restricted` (`DjangoSettings`) path that can also reach
+        //        a restricted-blocked (`!allows_restricted` or conftest/plugin) edge (cross-branch
+        //        `(true, f1) ⊔ (false, f2) -> (false, f1 ⊔ f2)` filter merges).
+        let mut is_memo_barrier = vec![false; num_nodes];
+        let mut can_cross_restricted = vec![false; num_nodes];
+        {
+            let mut restricted_reachable = vec![false; num_nodes];
+            let mut can_reach_blocked_restricted = vec![false; num_nodes];
+            let mut q_bar: VecDeque<u32> = VecDeque::new();
+            let mut q_res: VecDeque<u32> = VecDeque::new();
+            let mut q_blk: VecDeque<u32> = VecDeque::new();
+            for &nid_u32 in &upper_nodes {
+                let cid = nid_u32 as usize;
+                let meta = &self.node_meta[cid];
+                for edge in &self.fwd_adj[cid] {
+                    let nid = edge.next_id as usize;
+                    if !can_affect_taint[nid] {
+                        continue;
+                    }
+                    let next_meta = &self.node_meta[nid];
+                    let is_latent_asset_widener = edge.non_fixture_symbols.is_some()
+                        && edge.only_repo_asset
+                        && !meta.can_exec_assets
+                        && next_meta.is_py;
+                    if (edge.has_conftest_or_plugin_kind || is_latent_asset_widener)
+                        && !is_memo_barrier[cid]
+                    {
+                        is_memo_barrier[cid] = true;
+                        q_bar.push_back(nid_u32);
+                    }
+                    if is_latent_asset_widener && !is_memo_barrier[nid] {
+                        is_memo_barrier[nid] = true;
+                        q_bar.push_back(edge.next_id);
+                    }
+                    if !meta.is_hub && edge.only_settings && !restricted_reachable[nid] {
+                        restricted_reachable[nid] = true;
+                        q_res.push_back(edge.next_id);
+                    }
+                    let edge_blocked_when_restricted = edge.has_conftest_or_plugin_kind
+                        || (!meta.is_hub
+                            && !edge.allows_restricted
+                            && edge.non_fixture_symbols.is_some());
+                    if edge_blocked_when_restricted && !can_reach_blocked_restricted[cid] {
+                        can_reach_blocked_restricted[cid] = true;
+                        q_blk.push_back(nid_u32);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_res.pop_front() {
+                let cid = curr_id as usize;
+                let meta = &self.node_meta[cid];
+                for edge in &self.fwd_adj[cid] {
+                    if !meta.is_hub && !edge.allows_restricted {
+                        continue;
+                    }
+                    let nid = edge.next_id as usize;
+                    if can_affect_taint[nid] && !restricted_reachable[nid] {
+                        restricted_reachable[nid] = true;
+                        q_res.push_back(edge.next_id);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_blk.pop_front() {
+                for &caller_id in &rev_all_adj[curr_id as usize] {
+                    let c = caller_id as usize;
+                    if !can_reach_blocked_restricted[c] {
+                        can_reach_blocked_restricted[c] = true;
+                        q_blk.push_back(caller_id);
+                    }
+                }
+            }
+            for &nid_u32 in &upper_nodes {
+                let nid = nid_u32 as usize;
+                if restricted_reachable[nid] && can_reach_blocked_restricted[nid] {
+                    can_cross_restricted[nid] = true;
+                    if !is_memo_barrier[nid] {
+                        is_memo_barrier[nid] = true;
+                        q_bar.push_back(nid_u32);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_bar.pop_front() {
+                for &caller_id in &rev_non_fixture_adj[curr_id as usize] {
+                    let c = caller_id as usize;
+                    if !is_memo_barrier[c] {
+                        is_memo_barrier[c] = true;
+                        q_bar.push_back(caller_id);
+                    }
+                }
+            }
+        }
+
+        // 4. Compact pure memoizable nodes and compute SCC order bottom-up for deadlock-free lazy
+        //    `OnceLock` initialization (avoiding eager walks of untouched intra-SCC nodes).
+        let mut pure_index = vec![u32::MAX; num_nodes];
+        let mut pure_nodes: Vec<u32> = Vec::new();
+        for &nid_u32 in &upper_nodes {
+            let nid = nid_u32 as usize;
+            if !is_memo_barrier[nid] {
+                pure_index[nid] = pure_nodes.len() as u32;
+                pure_nodes.push(nid_u32);
+            }
+        }
+        let num_pure_states = pure_nodes.len() * 2;
+        let mut pure_adj: Vec<Vec<u32>> = vec![Vec::new(); num_pure_states];
+        for (pidx, &nid_u32) in pure_nodes.iter().enumerate() {
+            let cid = nid_u32 as usize;
+            let meta = &self.node_meta[cid];
+            for r in 0..2usize {
+                let restricted = r == 1;
+                let outs = &mut pure_adj[(pidx << 1) | r];
+                for edge in &self.fwd_adj[cid] {
+                    if edge.non_fixture_symbols.is_none() {
+                        continue;
+                    }
+                    if restricted && !meta.is_hub && !edge.allows_restricted {
+                        continue;
+                    }
+                    let next_pidx = pure_index[edge.next_id as usize];
+                    if next_pidx == u32::MAX {
+                        continue;
+                    }
+                    let next_r = usize::from(restricted || (!meta.is_hub && edge.only_settings));
+                    outs.push((next_pidx << 1) | next_r as u32);
+                }
+            }
+        }
+        let (_sccs, state_to_scc) = compute_sccs_bottom_up(num_pure_states, &pure_adj);
+
+        let exact_all = (0..num_pure_states)
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        let exact_preamble = (0..num_pure_states)
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        let memo = StaticTaintMemo {
+            vocab,
+            num_bits,
+            node_py,
+            can_affect_taint,
+            node_mod_taints,
+            node_all_sym_taints,
+            node_preamble_taints,
+            node_sym_taints,
+            upper_bits,
+            pure_index,
+            can_cross_restricted,
+            exact_all,
+            exact_preamble,
+            state_to_scc,
+        };
+
+        // 5. Deduplicate tests with identical taint inputs within each candidate test file,
+        //    evaluate unique signatures in parallel with reusable scratch state, and scatter back.
+        #[derive(Hash, PartialEq, Eq)]
+        struct TestTaintSig<'a> {
+            file_id: u32,
+            class_name: Option<&'a str>,
+            root_sym: &'a str,
+            active_fx: &'a BTreeSet<String>,
+            prov_files: &'a BTreeSet<String>,
+            fx_targets: &'a [(String, bool)],
+        }
+
+        let mut unique_reps: Vec<usize> = Vec::new();
+        let mut test_to_rep: Vec<u32> = vec![u32::MAX; self.tests.len()];
+        let mut sig_map: HashMap<TestTaintSig<'_>, u32> = HashMap::new();
+        for (idx, test) in self.tests.iter().enumerate() {
+            let Some(&file_id) = self.node_index.get(&test.file_path) else {
+                continue;
+            };
+            if !candidate_test_flags[file_id as usize] {
+                continue;
+            }
+            let collapse_root = memo.node_py[file_id as usize].is_none_or(|p| {
+                p.parse_fallback || p.defines_module_getattr || p.uses_unresolved_namespace
+            });
+            let root_sym = if collapse_root {
+                ""
+            } else {
+                test.class_name.as_deref().unwrap_or(&test.symbol_name)
+            };
+            let sig = TestTaintSig {
+                file_id,
+                class_name: test.class_name.as_deref(),
+                root_sym,
+                active_fx: &per_test_active_fixtures[idx],
+                prov_files: &per_test_provider_files[idx],
+                fx_targets: &per_test_fixture_targets[idx],
+            };
+            let rep_slot = *sig_map.entry(sig).or_insert_with(|| {
+                let slot = unique_reps.len() as u32;
+                unique_reps.push(idx);
+                slot
+            });
+            test_to_rep[idx] = rep_slot;
+        }
+
+        let rep_results: Vec<Option<DenseBitSet>> = unique_reps
+            .par_iter()
+            .map_init(
+                || FilterVisitScratch::new(num_nodes),
+                |scratch, &rep_idx| {
+                    let test = &self.tests[rep_idx];
+                    let bits = self.compute_test_dep_taints_memoized(
+                        test,
+                        &per_test_active_fixtures[rep_idx],
+                        &per_test_provider_files[rep_idx],
+                        &per_test_fixture_targets[rep_idx],
+                        &memo,
+                        scratch,
+                    );
+                    (!bits.is_empty()).then_some(bits)
+                },
+            )
+            .collect();
+
+        let mut per_test: Vec<Option<DenseBitSet>> = vec![None; self.tests.len()];
+        for (idx, &rep_slot) in test_to_rep.iter().enumerate() {
+            if rep_slot != u32::MAX
+                && let Some(ref bits) = rep_results[rep_slot as usize]
+            {
+                per_test[idx] = Some(bits.clone());
+            }
+        }
+        (per_test, memo.vocab)
+    }
+
+    fn add_node_filter_taints(
+        &self,
+        nid: usize,
+        sym_filter: &SymbolFilter,
+        memo: &StaticTaintMemo<'_>,
+        out: &mut DenseBitSet,
+    ) {
+        if self.node_meta[nid].is_hub || !self.node_meta[nid].is_py {
+            return;
+        }
+        let Some(ref all_bits) = memo.node_all_sym_taints[nid] else {
+            return;
+        };
+        if all_bits.is_subset_of(out) {
+            return;
+        }
+        match sym_filter {
+            SymbolFilter::All => out.or_assign(all_bits),
+            SymbolFilter::PreambleOnly => {
+                if let Some(ref pre) = memo.node_preamble_taints[nid] {
+                    out.or_assign(pre);
+                }
+            }
+            SymbolFilter::Named(names) => {
+                let Some(p) = memo.node_py[nid] else {
+                    return;
+                };
+                if p.parse_fallback
+                    || p.defines_module_getattr
+                    || !names.iter().all(|nm| p.symbols.contains_key(nm))
+                {
+                    out.or_assign(all_bits);
+                } else {
+                    if let Some(ref mod_bits) = memo.node_mod_taints[nid] {
+                        out.or_assign(mod_bits);
+                    }
+                    if let Some(ref sym_map) = memo.node_sym_taints[nid] {
+                        let mut seeds = names.clone();
+                        for pref in &p.eager_taint_referenced_names {
+                            if p.symbols.contains_key(pref) {
+                                seeds.insert(pref.clone());
+                            }
+                        }
+                        for sym in p.intra_taint_symbol_deps(&seeds) {
+                            if let Some(sb) = sym_map.get(sym.as_str()) {
+                                out.or_assign(sb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Try to resolve an expanded node `(nid, restricted, merged_filter)` in O(1) via its sound
+    /// `upper_bits` bound or lazy deadlock-free `OnceLock` SCC memo. Returns `true` when resolved
+    /// without queueing `nid`.
+    fn try_shortcut_node(
+        &self,
+        nid: u32,
+        restricted: bool,
+        merged_filter: &SymbolFilter,
+        caller_scc: Option<u32>,
+        memo: &StaticTaintMemo<'_>,
+        out: &mut DenseBitSet,
+    ) -> bool {
+        let i = nid as usize;
+        let eff_restricted = restricted && !memo.can_cross_restricted[i];
+        if memo.upper_bits[(i << 1) | usize::from(eff_restricted)].is_subset_of(out) {
+            return true;
+        }
+        let pidx = memo.pure_index[i];
+        if pidx == u32::MAX {
+            return false;
+        }
+        let state = ((pidx as usize) << 1) | usize::from(restricted);
+        let target_scc = memo.state_to_scc[state];
+        let can_init = caller_scc.is_none_or(|cs| target_scc < cs);
+
+        let resolve_slot = |slot: &std::sync::OnceLock<DenseBitSet>,
+                            filter: SymbolFilter,
+                            out: &mut DenseBitSet|
+         -> bool {
+            if let Some(bits) = slot.get() {
+                out.or_assign(bits);
+                return true;
+            }
+            if can_init {
+                let bits = slot.get_or_init(|| {
+                    self.eval_pure_state_taints(nid, restricted, filter, target_scc, memo)
+                });
+                out.or_assign(bits);
+                return true;
+            }
+            false
+        };
+
+        match merged_filter {
+            SymbolFilter::All => resolve_slot(&memo.exact_all[state], SymbolFilter::All, out),
+            SymbolFilter::PreambleOnly => {
+                resolve_slot(&memo.exact_preamble[state], SymbolFilter::PreambleOnly, out)
+            }
+            SymbolFilter::Named(names) => {
+                if let Some(p) = memo.node_py[i]
+                    && (p.parse_fallback
+                        || p.defines_module_getattr
+                        || !names.iter().all(|nm| p.symbols.contains_key(nm)))
+                {
+                    return resolve_slot(&memo.exact_all[state], SymbolFilter::All, out);
+                }
+                if let Some(all_bits) = memo.exact_all[state].get() {
+                    if all_bits.is_subset_of(out) {
+                        return true;
+                    }
+                    if let Some(pre_bits) = memo.exact_preamble[state].get()
+                        && all_bits == pre_bits
+                    {
+                        out.or_assign(pre_bits);
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn eval_pure_state_taints(
+        &self,
+        start_id: u32,
+        start_restricted: bool,
+        start_filter: SymbolFilter,
+        own_scc: u32,
+        memo: &StaticTaintMemo<'_>,
+    ) -> DenseBitSet {
+        let mut scratch = FilterVisitScratch::new(self.node_names.len());
+        let mut out = DenseBitSet::new(memo.num_bits);
+        let upper = &memo.upper_bits[((start_id as usize) << 1) | usize::from(start_restricted)];
+        if upper.is_empty() {
+            return out;
+        }
+        scratch.reset();
+        scratch.merge_slot(start_id, start_restricted, true, start_filter.clone());
+        scratch
+            .queue
+            .push_back((start_id, start_restricted, start_filter));
+        self.drain_taint_queue(
+            None,
+            None,
+            Some(own_scc),
+            Some(upper),
+            memo,
+            &mut scratch,
+            &mut out,
+        );
+        out
+    }
+
+    fn compute_test_dep_taints_memoized(
         &self,
         test: &TestNode,
         active_fx: &BTreeSet<String>,
         prov_files: &BTreeSet<String>,
         fx_targets: &[(String, bool)],
-    ) -> BTreeSet<String> {
+        memo: &StaticTaintMemo<'_>,
+        scratch: &mut FilterVisitScratch,
+    ) -> DenseBitSet {
+        let mut out = DenseBitSet::new(memo.num_bits);
         let Some(&start_id) = self.node_index.get(&test.file_path) else {
-            return BTreeSet::new();
+            return out;
         };
-        let n = self.node_names.len();
-        let mut visited: Vec<Option<(bool, bool, SymbolFilter)>> = vec![None; n];
-        let mut queue: VecDeque<(u32, bool, SymbolFilter)> = VecDeque::new();
+        scratch.reset();
 
-        let enqueue = |visited: &mut [Option<(bool, bool, SymbolFilter)>],
-                       queue: &mut VecDeque<(u32, bool, SymbolFilter)>,
-                       nid_u32: u32,
+        let mut seed_upper = memo.upper_bits[(start_id as usize) << 1].clone();
+        for prov_path in prov_files {
+            if let Some(&pid) = self.node_index.get(prov_path) {
+                seed_upper.or_assign(&memo.upper_bits[(pid as usize) << 1]);
+            }
+        }
+        for (target_path, _) in fx_targets {
+            if let Some(&tid) = self.node_index.get(target_path) {
+                seed_upper.or_assign(&memo.upper_bits[(tid as usize) << 1]);
+            }
+        }
+        if seed_upper.is_empty() {
+            return out;
+        }
+
+        let enqueue = |scratch: &mut FilterVisitScratch,
+                       out: &mut DenseBitSet,
+                       nid: u32,
                        next_restricted: bool,
                        want_expand: bool,
                        next_filter: SymbolFilter| {
-            let nid = nid_u32 as usize;
-            let needs_visit = match &mut visited[nid] {
-                None => {
-                    visited[nid] = Some((next_restricted, want_expand, next_filter));
-                    want_expand
+            let i = nid as usize;
+            if !memo.can_affect_taint[i]
+                || memo.upper_bits[(i << 1) | usize::from(next_restricted)].is_subset_of(out)
+            {
+                return;
+            }
+            if scratch.merge_slot(nid, next_restricted, want_expand, next_filter) {
+                let (r, _exp, ref f) = scratch.slots[i];
+                if !self.try_shortcut_node(nid, r, f, None, memo, out) {
+                    scratch.queue.push_back((nid, r, f.clone()));
                 }
-                Some((prev_restricted, prev_expanded, prev_filter)) => {
-                    let mut changed = false;
-                    if want_expand && !*prev_expanded {
-                        *prev_expanded = true;
-                        changed = true;
-                    }
-                    if *prev_restricted && !next_restricted {
-                        *prev_restricted = false;
-                        if *prev_expanded {
-                            changed = true;
-                        }
-                    }
-                    let before = prev_filter.clone();
-                    prev_filter.merge(next_filter);
-                    if *prev_filter != before && *prev_expanded {
-                        changed = true;
-                    }
-                    changed
-                }
-            };
-            if needs_visit {
-                let (r, _exp, f) = visited[nid].as_ref().expect("visited set").clone();
-                queue.push_back((nid_u32, r, f));
             }
         };
 
-        let start_filter = match self.py_files.get(&test.file_path) {
+        let start_filter = match memo.node_py[start_id as usize] {
             Some(tf_parsed) if !tf_parsed.parse_fallback && !tf_parsed.defines_module_getattr => {
-                let mut seeds = match self.plugin_active_symbol_filter(
-                    tf_parsed,
-                    &test.file_path,
-                    active_fx,
-                    test,
-                ) {
-                    SymbolFilter::Named(s) => s,
-                    other => return self.collect_taints_from_filter(start_id, other),
-                };
-                let root_sym = test.class_name.as_deref().unwrap_or(&test.symbol_name);
-                if tf_parsed.symbols.contains_key(root_sym) {
-                    seeds.insert(root_sym.to_owned());
+                match self.plugin_active_symbol_filter(tf_parsed, &test.file_path, active_fx, test)
+                {
+                    SymbolFilter::Named(mut seeds) => {
+                        let root_sym = test.class_name.as_deref().unwrap_or(&test.symbol_name);
+                        if tf_parsed.symbols.contains_key(root_sym) {
+                            seeds.insert(root_sym.to_owned());
+                        }
+                        SymbolFilter::Named(seeds)
+                    }
+                    other => other,
                 }
-                SymbolFilter::Named(seeds)
             }
             _ => SymbolFilter::All,
         };
-        enqueue(
-            &mut visited,
-            &mut queue,
-            start_id,
-            false,
-            true,
-            start_filter,
-        );
+        enqueue(scratch, &mut out, start_id, false, true, start_filter);
 
         for prov_path in prov_files {
             if let Some(&pid) = self.node_index.get(prov_path) {
-                let filt = match self.py_files.get(prov_path) {
+                let filt = match memo.node_py[pid as usize] {
                     Some(prov_p) => {
                         self.plugin_active_symbol_filter(prov_p, prov_path, active_fx, test)
                     }
                     None => SymbolFilter::All,
                 };
-                enqueue(&mut visited, &mut queue, pid, false, true, filt);
+                enqueue(scratch, &mut out, pid, false, true, filt);
             }
         }
 
@@ -3088,50 +4349,99 @@ impl DependencyGraph {
                 } else {
                     SymbolFilter::All
                 };
-                enqueue(&mut visited, &mut queue, tid, false, true, filt);
+                enqueue(scratch, &mut out, tid, false, true, filt);
             }
         }
 
-        while let Some((curr_id, restricted, curr_filter)) = queue.pop_front() {
+        if !seed_upper.is_subset_of(&out) {
+            self.drain_taint_queue(
+                Some(test),
+                Some(active_fx),
+                None,
+                Some(&seed_upper),
+                memo,
+                scratch,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_taint_queue(
+        &self,
+        test_ctx: Option<&TestNode>,
+        active_fx_ctx: Option<&BTreeSet<String>>,
+        caller_scc: Option<u32>,
+        goal_upper: Option<&DenseBitSet>,
+        memo: &StaticTaintMemo<'_>,
+        scratch: &mut FilterVisitScratch,
+        out: &mut DenseBitSet,
+    ) {
+        while let Some((curr_id, restricted, curr_filter)) = scratch.queue.pop_front() {
             let cid = curr_id as usize;
+            let eff_restricted = restricted && !memo.can_cross_restricted[cid];
+            if memo.upper_bits[(cid << 1) | usize::from(eff_restricted)].is_subset_of(out) {
+                continue;
+            }
+            self.add_node_filter_taints(cid, &curr_filter, memo, out);
+            if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
+                break;
+            }
             let meta = &self.node_meta[cid];
             let edges = &self.fwd_adj[cid];
             if edges.is_empty() {
                 continue;
             }
             let curr_parsed = if !meta.is_hub && meta.is_py {
-                self.py_files.get(&self.node_names[cid])
+                memo.node_py[cid]
             } else {
                 None
             };
-            let active_caller_syms: Option<BTreeSet<String>> = match (&curr_filter, curr_parsed) {
+            let active_caller_syms: ActiveSyms<'_> = match (&curr_filter, curr_parsed) {
                 (SymbolFilter::Named(s), Some(p))
                     if !p.parse_fallback && !p.defines_module_getattr =>
                 {
                     if s.iter().all(|name| p.symbols.contains_key(name)) {
-                        let mut seeds = s.clone();
-                        for pref in &p.eager_taint_referenced_names {
-                            if p.symbols.contains_key(pref) {
-                                seeds.insert(pref.clone());
+                        if p.uses_unresolved_namespace {
+                            ActiveSyms::AllDefined(&p.symbols)
+                        } else {
+                            let mut seeds = s.clone();
+                            for pref in &p.eager_taint_referenced_names {
+                                if p.symbols.contains_key(pref) {
+                                    seeds.insert(pref.clone());
+                                }
+                            }
+                            if seeds.is_empty() {
+                                ActiveSyms::Empty
+                            } else {
+                                ActiveSyms::Subset(p.intra_taint_symbol_deps(&seeds))
                             }
                         }
-                        Some(p.intra_taint_symbol_deps(&seeds))
                     } else {
-                        None
+                        ActiveSyms::Unrestricted
                     }
                 }
                 (SymbolFilter::PreambleOnly, Some(p))
                     if !p.parse_fallback && !p.defines_module_getattr =>
                 {
-                    let seeds: BTreeSet<String> = p
-                        .eager_taint_referenced_names
-                        .iter()
-                        .filter(|pref| p.symbols.contains_key(*pref))
-                        .cloned()
-                        .collect();
-                    Some(p.intra_taint_symbol_deps(&seeds))
+                    if p.uses_unresolved_namespace {
+                        ActiveSyms::AllDefined(&p.symbols)
+                    } else {
+                        let seeds: BTreeSet<String> = p
+                            .eager_taint_referenced_names
+                            .iter()
+                            .filter(|pref| p.symbols.contains_key(*pref))
+                            .cloned()
+                            .collect();
+                        if seeds.is_empty() {
+                            ActiveSyms::Empty
+                        } else {
+                            ActiveSyms::Subset(p.intra_taint_symbol_deps(&seeds))
+                        }
+                    }
                 }
-                _ => None,
+                _ => ActiveSyms::Unrestricted,
             };
 
             for edge in edges {
@@ -3139,171 +4449,96 @@ impl DependencyGraph {
                     continue;
                 }
                 let nid = edge.next_id as usize;
+                if !memo.can_affect_taint[nid] {
+                    continue;
+                }
                 let next_meta = &self.node_meta[nid];
                 let want_expand =
                     !(edge.only_repo_asset && !meta.can_exec_assets && next_meta.is_py);
                 let next_restricted = restricted || (!meta.is_hub && edge.only_settings);
 
-                if edge.has_conftest_or_plugin_kind && !next_restricted {
+                if edge.has_conftest_or_plugin_kind
+                    && !next_restricted
+                    && !memo.upper_bits[nid << 1].is_subset_of(out)
+                    && let (Some(test), Some(active_fx)) = (test_ctx, active_fx_ctx)
+                {
                     let next_name = &self.node_names[nid];
-                    let cf_filter = match self.py_files.get(next_name) {
+                    let cf_filter = match memo.node_py[nid] {
                         Some(next_p) => {
                             self.plugin_active_symbol_filter(next_p, next_name, active_fx, test)
                         }
                         None => SymbolFilter::All,
                     };
-                    enqueue(
-                        &mut visited,
-                        &mut queue,
-                        edge.next_id,
-                        false,
-                        true,
-                        cf_filter,
-                    );
+                    if scratch.merge_slot(edge.next_id, false, true, cf_filter) {
+                        let (r, _exp, ref f) = scratch.slots[nid];
+                        if !self.try_shortcut_node(edge.next_id, r, f, caller_scc, memo, out) {
+                            scratch.queue.push_back((edge.next_id, r, f.clone()));
+                        } else if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
+                            return;
+                        }
+                    }
                 }
 
                 if let Some(ref imp_symbols) = edge.non_fixture_symbols {
-                    if let (Some(active), Some(caller_syms)) =
-                        (&active_caller_syms, &edge.non_fixture_caller_symbols)
+                    let eff_next_r = next_restricted && !memo.can_cross_restricted[nid];
+                    if memo.upper_bits[(nid << 1) | usize::from(eff_next_r)].is_subset_of(out) {
+                        continue;
+                    }
+                    if active_caller_syms.is_restricted()
+                        && let Some(ref caller_syms) = edge.non_fixture_caller_symbols
                         && !caller_syms.is_empty()
-                        && caller_syms.is_disjoint(active)
+                        && active_caller_syms.is_disjoint(caller_syms)
                     {
                         continue;
                     }
-                    let next_filter =
-                        if let (Some(active), Some(curr_p), SymbolFilter::Named(imported_names)) =
-                            (&active_caller_syms, curr_parsed, imp_symbols)
-                            && edge.non_fixture_caller_symbols.is_none()
-                            && !imported_names.is_empty()
-                            && edge.taint_pure_import_kinds
-                            && next_meta.is_py
-                            && !next_meta.parse_fallback
-                            && let Some(next_p) = self.py_files.get(&self.node_names[nid])
-                            && imported_names
-                                .iter()
-                                .all(|nm| next_p.symbols.contains_key(nm))
-                            && imported_names.iter().all(|nm| {
-                                edge.local_names_for(nm).iter().all(|ln| {
-                                    matches!(
-                                        curr_p.symbols.get(*ln).map(|d| d.kind),
-                                        Some(SymbolKind::ImportedName)
-                                    )
-                                })
+                    let next_filter = if active_caller_syms.is_restricted()
+                        && let (Some(curr_p), SymbolFilter::Named(imported_names)) =
+                            (curr_parsed, imp_symbols)
+                        && edge.non_fixture_caller_symbols.is_none()
+                        && !imported_names.is_empty()
+                        && edge.taint_pure_import_kinds
+                        && next_meta.is_py
+                        && !next_meta.parse_fallback
+                        && let Some(next_p) = memo.node_py[nid]
+                        && imported_names
+                            .iter()
+                            .all(|nm| next_p.symbols.contains_key(nm))
+                        && imported_names.iter().all(|nm| {
+                            edge.local_names_for(nm).iter().all(|ln| {
+                                matches!(
+                                    curr_p.symbols.get(*ln).map(|d| d.kind),
+                                    Some(SymbolKind::ImportedName)
+                                )
                             })
-                        {
-                            let used: BTreeSet<String> = imported_names
-                                .iter()
-                                .filter(|nm| {
-                                    edge.local_names_for(nm)
-                                        .iter()
-                                        .any(|ln| active.contains(*ln))
-                                })
-                                .cloned()
-                                .collect();
-                            if used.is_empty() {
-                                SymbolFilter::PreambleOnly
-                            } else {
-                                SymbolFilter::Named(used)
-                            }
+                        }) {
+                        let used: BTreeSet<String> = imported_names
+                            .iter()
+                            .filter(|nm| {
+                                edge.local_names_for(nm)
+                                    .iter()
+                                    .any(|ln| active_caller_syms.contains(ln))
+                            })
+                            .cloned()
+                            .collect();
+                        if used.is_empty() {
+                            SymbolFilter::PreambleOnly
                         } else {
-                            imp_symbols.clone()
-                        };
-                    enqueue(
-                        &mut visited,
-                        &mut queue,
-                        edge.next_id,
-                        next_restricted,
-                        want_expand,
-                        next_filter,
-                    );
-                }
-            }
-        }
-
-        let mut dep_taints = BTreeSet::new();
-        for (i, slot) in visited.into_iter().enumerate() {
-            let Some((_r, expanded, sym_filter)) = slot else {
-                continue;
-            };
-            if !expanded || self.node_meta[i].is_hub || !self.node_meta[i].is_py {
-                continue;
-            }
-            dep_taints.extend(self.collect_taints_from_filter(i as u32, sym_filter));
-        }
-        dep_taints
-    }
-
-    fn collect_taints_from_filter(
-        &self,
-        node_id: u32,
-        sym_filter: SymbolFilter,
-    ) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        let Some(p) = self.py_files.get(&self.node_names[node_id as usize]) else {
-            return out;
-        };
-        for r in &p.module_taint_reasons {
-            out.insert(r.clone());
-        }
-        match sym_filter {
-            SymbolFilter::All => {
-                for s in p.symbols.values() {
-                    for r in &s.taint_reasons {
-                        out.insert(r.clone());
-                    }
-                }
-            }
-            SymbolFilter::Named(names) => {
-                if p.parse_fallback
-                    || p.defines_module_getattr
-                    || !names.iter().all(|nm| p.symbols.contains_key(nm))
-                {
-                    for s in p.symbols.values() {
-                        for r in &s.taint_reasons {
-                            out.insert(r.clone());
+                            SymbolFilter::Named(used)
                         }
-                    }
-                } else {
-                    let mut seeds = names;
-                    for pref in &p.eager_taint_referenced_names {
-                        if p.symbols.contains_key(pref) {
-                            seeds.insert(pref.clone());
-                        }
-                    }
-                    for sym in p.intra_taint_symbol_deps(&seeds) {
-                        if let Some(s) = p.symbols.get(&sym) {
-                            for r in &s.taint_reasons {
-                                out.insert(r.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            SymbolFilter::PreambleOnly => {
-                if p.parse_fallback || p.defines_module_getattr {
-                    for s in p.symbols.values() {
-                        for r in &s.taint_reasons {
-                            out.insert(r.clone());
-                        }
-                    }
-                } else {
-                    let seeds: BTreeSet<String> = p
-                        .eager_taint_referenced_names
-                        .iter()
-                        .filter(|pref| p.symbols.contains_key(*pref))
-                        .cloned()
-                        .collect();
-                    for sym in p.intra_taint_symbol_deps(&seeds) {
-                        if let Some(s) = p.symbols.get(&sym) {
-                            for r in &s.taint_reasons {
-                                out.insert(r.clone());
-                            }
+                    } else {
+                        imp_symbols.clone()
+                    };
+                    if scratch.merge_slot(edge.next_id, next_restricted, want_expand, next_filter) {
+                        let (r, _exp, ref f) = scratch.slots[nid];
+                        if !self.try_shortcut_node(edge.next_id, r, f, caller_scc, memo, out) {
+                            scratch.queue.push_back((edge.next_id, r, f.clone()));
+                        } else if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
+                            return;
                         }
                     }
                 }
             }
         }
-        out
     }
 
     /// Convenience set of all reachable transitive dependency paths (file-level).
@@ -4531,22 +5766,26 @@ impl DependencyGraph {
     }
 
     /// Analyze all unexempted Python files performing unresolvable dynamic imports, dynamic file
-    /// execution (`subprocess`, `runpy`, `exec`, `eval`, etc.), or parse fallbacks, returning both
-    /// per-test triggering importers and a sorted summary of sources.
-    fn compute_unresolved_dynamic_importer_analysis(
+    /// execution (`subprocess`, `runpy`, `exec`, `eval`, etc.), or parse fallbacks in a single
+    /// parallel dense-integer pass over `rev_exec_adj`, returning both
+    /// `(all_dynamic_importers, dynamic_asset_exec_only)`.
+    fn compute_unresolved_dynamic_importer_analyses(
         &self,
-        include_dynamic_imports: bool,
-    ) -> DynamicImporterAnalysis {
-        let mut test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut sources: Vec<DynamicImportSource> = Vec::new();
-
-        for (importer, parsed) in &self.py_files {
-            let matches_kind = (include_dynamic_imports && parsed.uses_unresolvable_dynamic_import)
-                || parsed.uses_dynamic_file_exec
-                || parsed.parse_fallback;
-            if !matches_kind {
+        rev_exec_adj: &[Vec<(u32, bool)>],
+        is_test_node: &[bool],
+        node_py: &[Option<&ParsedPyFile>],
+    ) -> (DynamicImporterAnalysis, DynamicImporterAnalysis) {
+        let num_nodes = self.node_names.len();
+        let mut qualifying: Vec<(u32, bool)> = Vec::new();
+        for (nid, parsed_opt) in node_py.iter().enumerate() {
+            let Some(parsed) = parsed_opt else {
+                continue;
+            };
+            let is_asset_exec = parsed.uses_dynamic_file_exec || parsed.parse_fallback;
+            if !parsed.uses_unresolvable_dynamic_import && !is_asset_exec {
                 continue;
             }
+            let importer = &self.node_names[nid];
             let mod_name = self.path_to_module.get(importer).map(String::as_str);
             // Never allow `exempt_dynamic_imports` to suppress `parse_fallback` safety!
             if !parsed.parse_fallback
@@ -4557,36 +5796,73 @@ impl DependencyGraph {
             {
                 continue;
             }
-            if !self.has_reachable_test(importer) {
+            if !self.test_reachable[nid] {
                 continue;
             }
+            qualifying.push((nid as u32, is_asset_exec));
+        }
 
-            let mut seen: BTreeSet<String> = BTreeSet::new();
-            let mut q: VecDeque<String> = VecDeque::new();
-            seen.insert(importer.clone());
-            q.push_back(importer.clone());
-            let mut reached_tests: BTreeSet<String> = BTreeSet::new();
-            while let Some(curr) = q.pop_front() {
-                if self.tests_by_file.contains_key(&curr) {
-                    reached_tests.insert(curr.clone());
-                }
-                if let Some(deps) = self.reverse_deps.get(&curr) {
-                    for d in deps {
-                        if !self.is_non_transitive_asset_edge(d, &curr) && seen.insert(d.clone()) {
-                            q.push_back(d.clone());
+        if qualifying.is_empty() {
+            return (
+                DynamicImporterAnalysis::default(),
+                DynamicImporterAnalysis::default(),
+            );
+        }
+
+        let per_source: Vec<(u32, bool, Vec<u32>)> = qualifying
+            .par_iter()
+            .map_init(
+                || (vec![0u32; num_nodes], 0u32, VecDeque::<u32>::new()),
+                |(epochs, epoch, q), &(imp_id, is_asset_exec)| {
+                    *epoch = epoch.wrapping_add(1);
+                    if *epoch == 0 {
+                        epochs.fill(0);
+                        *epoch = 1;
+                    }
+                    let cur_epoch = *epoch;
+                    q.clear();
+                    epochs[imp_id as usize] = cur_epoch;
+                    q.push_back(imp_id);
+                    let mut reached_tests = Vec::new();
+                    while let Some(curr_id) = q.pop_front() {
+                        let cid = curr_id as usize;
+                        if is_test_node[cid] {
+                            reached_tests.push(curr_id);
+                        }
+                        for &(caller_id, non_trans_asset) in &rev_exec_adj[cid] {
+                            if !non_trans_asset && epochs[caller_id as usize] != cur_epoch {
+                                epochs[caller_id as usize] = cur_epoch;
+                                q.push_back(caller_id);
+                            }
                         }
                     }
-                }
-            }
-            if reached_tests.is_empty() {
-                continue;
-            }
+                    (imp_id, is_asset_exec, reached_tests)
+                },
+            )
+            .filter(|(_, _, reached)| !reached.is_empty())
+            .collect();
+
+        let mut all_test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut all_sources: Vec<DynamicImportSource> = Vec::with_capacity(per_source.len());
+        let mut exec_test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut exec_sources: Vec<DynamicImportSource> = Vec::new();
+
+        for (imp_id, is_asset_exec, reached_tests) in per_source {
+            let importer = &self.node_names[imp_id as usize];
+            let parsed = node_py[imp_id as usize].expect("qualifying node is Python");
             let affected_test_count = reached_tests.len();
-            for tf in reached_tests {
-                test_to_importers
-                    .entry(tf)
+            for tf_id in &reached_tests {
+                let tf_name = &self.node_names[*tf_id as usize];
+                all_test_to_importers
+                    .entry(tf_name.clone())
                     .or_default()
                     .insert(importer.clone());
+                if is_asset_exec {
+                    exec_test_to_importers
+                        .entry(tf_name.clone())
+                        .or_default()
+                        .insert(importer.clone());
+                }
             }
             let mut reasons = parsed.dynamic_import_reasons.clone();
             if reasons.is_empty() {
@@ -4598,23 +5874,37 @@ impl DependencyGraph {
                     reasons.push("dynamic_import".to_string());
                 }
             }
-            sources.push(DynamicImportSource {
+            let src = DynamicImportSource {
                 module: importer.clone(),
                 reasons,
                 affected_test_count,
+            };
+            if is_asset_exec {
+                exec_sources.push(src.clone());
+            }
+            all_sources.push(src);
+        }
+
+        let sort_sources = |sources: &mut [DynamicImportSource]| {
+            sources.sort_by(|a, b| {
+                b.affected_test_count
+                    .cmp(&a.affected_test_count)
+                    .then_with(|| a.module.cmp(&b.module))
             });
-        }
+        };
+        sort_sources(&mut all_sources);
+        sort_sources(&mut exec_sources);
 
-        sources.sort_by(|a, b| {
-            b.affected_test_count
-                .cmp(&a.affected_test_count)
-                .then_with(|| a.module.cmp(&b.module))
-        });
-
-        DynamicImporterAnalysis {
-            test_to_importers,
-            sources,
-        }
+        (
+            DynamicImporterAnalysis {
+                test_to_importers: all_test_to_importers,
+                sources: all_sources,
+            },
+            DynamicImporterAnalysis {
+                test_to_importers: exec_test_to_importers,
+                sources: exec_sources,
+            },
+        )
     }
 
     /// O(1) precomputed test-reachability lookup (`true` iff `start` is a test file or can reach

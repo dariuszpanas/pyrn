@@ -823,3 +823,512 @@ fn django_3000_file_scale_plan_and_impact_stay_subsecond_with_linear_hub_edges()
         total_edges,
     );
 }
+
+#[test]
+fn scc_memoized_taint_ns_fb_and_single_pass_dynamic_analysis_preserve_exact_edge_cases() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        ".pyrn.toml",
+        b"testpaths = [\"tests\", \"dyn_tests\"]\nexempt_dynamic_imports = [\"pkg/exempt_loader.py\"]\n".to_vec(),
+    );
+    tree.insert("manage.py", b"import django\n".to_vec());
+    tree.insert("pkg/__init__.py", Vec::new());
+
+    // Mutual-import SCC (`cyc_a <-> cyc_b <-> cyc_c`) containing one pure function and one
+    // subprocess-calling function so narrow `Named` imports stay untainted while tainted imports
+    // and `All` imports propagate exact taints across cycles.
+    tree.insert(
+        "pkg/cyc_a.py",
+        b"from pkg.cyc_b import pure_b, run_b\n\ndef pure_a():\n    return pure_b()\n\ndef run_a():\n    return run_b()\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "pkg/cyc_b.py",
+        b"from pkg.cyc_c import pure_c, run_c\n\ndef pure_b():\n    return pure_c()\n\ndef run_b():\n    return run_c()\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "pkg/cyc_c.py",
+        b"import subprocess\nfrom pkg.cyc_a import pure_a\n\ndef pure_c():\n    return 42\n\ndef run_c():\n    return subprocess.check_output(['git', '--version'])\n"
+            .to_vec(),
+    );
+
+    // Module with PEP 562 `__getattr__` widening to `All` over a lazy import of `cyc_c`.
+    tree.insert(
+        "pkg/lazy_facade.py",
+        b"def version_info():\n    from pkg.cyc_c import run_c\n    return run_c()\n\ndef __getattr__(name):\n    return name\n"
+            .to_vec(),
+    );
+
+    // Source introspection widening to a sibling `unresolved_namespace` + `parse_fallback` file.
+    tree.insert(
+        "pkg/introspect_hub.py",
+        b"import inspect\n\ndef read_doc(fn):\n    return inspect.getsource(fn)\n\ndef unused_reflect():\n    from pkg.reflect_leaf import dyn_get\n    return dyn_get(object(), 'x')\n\ndef unused_broken():\n    import pkg.broken_leaf\n    return pkg.broken_leaf\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "pkg/reflect_leaf.py",
+        b"def dyn_get(obj, attr):\n    return getattr(obj, attr)\n".to_vec(),
+    );
+    tree.insert("pkg/broken_leaf.py", b"def bad(:\n    pass\n".to_vec());
+
+    // Dynamic loader (exempted) vs dynamic loader (unexempted) vs subprocess exec (unexempted).
+    tree.insert(
+        "pkg/exempt_loader.py",
+        b"import importlib\ndef load(name):\n    return importlib.import_module(name)\n".to_vec(),
+    );
+    tree.insert(
+        "pkg/dyn_only.py",
+        b"import importlib\ndef load(name):\n    return importlib.import_module(name)\n".to_vec(),
+    );
+    tree.insert(
+        "pkg/exec_mod.py",
+        b"import subprocess\ndef ping():\n    return subprocess.run(['true'], check=False)\n"
+            .to_vec(),
+    );
+    tree.insert("data/asset.txt", b"v1\n".to_vec());
+
+    // Django settings module with static import (pure) and lazy import to a separate tainted module.
+    tree.insert(
+        "pkg/lazy_tainted.py",
+        b"import subprocess\ndef run_lazy():\n    return subprocess.check_output(['git', '--version'])\n"
+            .to_vec(),
+    );
+    tree.insert("myproj/__init__.py", Vec::new());
+    tree.insert(
+        "myproj/settings.py",
+        b"from pkg.cyc_c import pure_c\nVAL = pure_c()\n\ndef lazy_boot():\n    from pkg.lazy_tainted import run_lazy\n    return run_lazy()\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "pytest.ini",
+        b"[pytest]\nDJANGO_SETTINGS_MODULE = myproj.settings\n".to_vec(),
+    );
+
+    // Conftest fixture providing a tainted helper only when explicitly requested.
+    tree.insert(
+        "tests/conftest.py",
+        b"import pytest\nfrom pkg.cyc_a import run_a, pure_a\n\n@pytest.fixture\ndef pure_fx():\n    return pure_a()\n\n@pytest.fixture\ndef exec_fx():\n    return run_a()\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_scc_pure.py",
+        b"from pkg.cyc_a import pure_a\n\ndef test_pure_direct():\n    assert pure_a() == 42\n\ndef test_pure_fixture(pure_fx):\n    assert pure_fx == 42\n\ndef test_exec_fixture(exec_fx):\n    assert exec_fx is not None\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_scc_tainted.py",
+        b"from pkg.cyc_a import run_a\n\ndef test_run():\n    assert run_a() is not None\n"
+            .to_vec(),
+    );
+    // Non-executing `.py` asset read ONLY (not imported by `tests/conftest.py`) -> stays untainted!
+    tree.insert(
+        "tests/test_asset_read_only.py",
+        b"def test_read_source():\n    assert 'subprocess' in open('pkg/lazy_tainted.py').read()\n"
+            .to_vec(),
+    );
+    // Latent non-executing `.py` asset read combined with narrow import -> merges `All`, taints!
+    tree.insert(
+        "tests/test_asset_and_narrow.py",
+        b"from pkg.cyc_c import pure_c\n\ndef test_both():\n    _ = open('pkg/cyc_c.py').read()\n    assert pure_c() == 42\n"
+            .to_vec(),
+    );
+    // Facade with `__getattr__` taints via `All` widening + `unresolved_namespace`.
+    tree.insert(
+        "tests/test_facade.py",
+        b"from pkg.lazy_facade import version_info\n\ndef test_f():\n    assert callable(version_info)\n"
+            .to_vec(),
+    );
+    // Source introspection widens symbol-aware closure to include sibling `reflect_leaf` + `broken_leaf`.
+    tree.insert(
+        "tests/test_introspect_widens.py",
+        b"from pkg.introspect_hub import read_doc\n\ndef test_doc():\n    assert callable(read_doc)\n"
+            .to_vec(),
+    );
+    // Direct test with parse fallback uses bare `"parse_fallback"` (not `"parse_fallback:<self>"`).
+    tree.insert(
+        "tests/test_broken_self.py",
+        b"def test_s(:\n    pass\n".to_vec(),
+    );
+    // Django settings restricted path must NOT pull in `lazy_boot`'s `subprocess.check_output`.
+    tree.insert(
+        "tests/test_settings_restricted.py",
+        b"import pytest\n\n@pytest.mark.django_db\ndef test_db_only():\n    assert True\n".to_vec(),
+    );
+    // Dynamic importer vs asset exec vs exempted loader (outside `tests/conftest.py` so
+    // `pkg/cyc_c.py`'s `subprocess.check_output` does not mask the distinction).
+    tree.insert(
+        "dyn_tests/test_exempt.py",
+        b"from pkg.exempt_loader import load\ndef test_e():\n    assert callable(load)\n".to_vec(),
+    );
+    tree.insert(
+        "dyn_tests/test_dyn_only.py",
+        b"from pkg.dyn_only import load\ndef test_d():\n    assert callable(load)\n".to_vec(),
+    );
+    tree.insert(
+        "dyn_tests/test_exec_mod.py",
+        b"from pkg.exec_mod import ping\ndef test_x():\n    assert callable(ping)\n".to_vec(),
+    );
+
+    let cfg = GraphConfig::from_project(PyrnConfig::from_tree(&tree));
+    let g_strict = DependencyGraph::build(&tree, None, cfg.clone());
+    let safety_of = |g: &DependencyGraph, nid: &str| -> CacheSafety {
+        let idx = g
+            .tests
+            .iter()
+            .position(|t| t.nodeid == nid)
+            .unwrap_or_else(|| panic!("missing test {nid}"));
+        g.test_safety[idx].clone()
+    };
+
+    assert_eq!(
+        safety_of(&g_strict, "tests/test_scc_pure.py::test_pure_direct"),
+        CacheSafety::DeterministicCacheable
+    );
+    assert_eq!(
+        safety_of(&g_strict, "tests/test_scc_pure.py::test_pure_fixture"),
+        CacheSafety::DeterministicCacheable
+    );
+    assert!(matches!(
+        safety_of(&g_strict, "tests/test_scc_pure.py::test_exec_fixture"),
+        CacheSafety::TaintedAlwaysRun { reasons } if reasons == vec!["call:subprocess.check_output"]
+    ));
+    assert!(matches!(
+        safety_of(&g_strict, "tests/test_scc_tainted.py::test_run"),
+        CacheSafety::TaintedAlwaysRun { reasons } if reasons == vec!["call:subprocess.check_output"]
+    ));
+    assert_eq!(
+        safety_of(&g_strict, "tests/test_asset_read_only.py::test_read_source"),
+        CacheSafety::DeterministicCacheable
+    );
+    assert!(matches!(
+        safety_of(&g_strict, "tests/test_asset_and_narrow.py::test_both"),
+        CacheSafety::TaintedAlwaysRun { reasons } if reasons == vec!["call:subprocess.check_output"]
+    ));
+    assert!(matches!(
+        safety_of(&g_strict, "tests/test_facade.py::test_f"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.contains(&"call:subprocess.check_output".to_owned())
+    ));
+    assert!(matches!(
+        safety_of(&g_strict, "tests/test_introspect_widens.py::test_doc"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.contains(&"unresolved_namespace:pkg/reflect_leaf.py".to_owned())
+                && reasons.contains(&"parse_fallback:pkg/broken_leaf.py".to_owned())
+    ));
+    assert!(matches!(
+        safety_of(&g_strict, "tests/test_broken_self.py::test_s"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.contains(&"parse_fallback".to_owned())
+                && !reasons.iter().any(|r| r == "parse_fallback:tests/test_broken_self.py")
+    ));
+    assert_eq!(
+        safety_of(&g_strict, "tests/test_settings_restricted.py::test_db_only"),
+        CacheSafety::DeterministicCacheable
+    );
+    assert_eq!(
+        safety_of(&g_strict, "dyn_tests/test_exempt.py::test_e"),
+        CacheSafety::DeterministicCacheable
+    );
+
+    // Non-Python asset edit triggers `exec_mod` (`dynamic_asset_exec_analysis`) but NOT `dyn_only`
+    // (`importlib.import_module` only) and NOT `exempt_loader`.
+    let imp_asset = g_strict.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("data/asset.txt")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let selected_asset: BTreeSet<&str> = imp_asset
+        .impacted
+        .iter()
+        .map(|i| i.test_file.as_str())
+        .collect();
+    assert!(selected_asset.contains("dyn_tests/test_exec_mod.py"));
+    assert!(!selected_asset.contains("dyn_tests/test_dyn_only.py"));
+    assert!(!selected_asset.contains("dyn_tests/test_exempt.py"));
+
+    // Unmapped Python deletion under `MappedOnly` triggers BOTH `dyn_only` and `exec_mod`, NOT `exempt_loader`.
+    let mut mapped_proj = PyrnConfig::from_tree(&tree);
+    mapped_proj.unknown_path_policy = pyrn_core::UnknownPathPolicy::MappedOnly;
+    let g_mapped = DependencyGraph::build(&tree, None, GraphConfig::from_project(mapped_proj));
+    let imp_del_py = g_mapped.compute_impact_with_symbols(
+        &[ChangedFileSpec::deleted("pkg/removed_plugin.py")],
+        ConfidenceTier::StrictImpacted,
+    );
+    let selected_del: BTreeSet<&str> = imp_del_py
+        .impacted
+        .iter()
+        .map(|i| i.test_file.as_str())
+        .collect();
+    assert!(selected_del.contains("dyn_tests/test_dyn_only.py"));
+    assert!(selected_del.contains("dyn_tests/test_exec_mod.py"));
+    assert!(!selected_del.contains("dyn_tests/test_exempt.py"));
+
+    // Verify `symbol_level_tia = false` (`TransitiveImpacted`) uses the unpruned SCC bitset cleanly.
+    let (trans_cfg, _) = cfg.effective_for_tier(ConfidenceTier::TransitiveImpacted);
+    let g_trans = DependencyGraph::build(&tree, None, trans_cfg);
+    assert!(matches!(
+        safety_of(&g_trans, "tests/test_introspect_widens.py::test_doc"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.contains(&"unresolved_namespace:pkg/reflect_leaf.py".to_owned())
+                && reasons.contains(&"parse_fallback:pkg/broken_leaf.py".to_owned())
+    ));
+}
+
+#[test]
+fn cyclic_reflective_and_tainted_hub_scale_build_avoids_quadratic_blowup() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    tree.insert("corelib/__init__.py", b"from corelib.m00 import f00\ndef __getattr__(name):\n    return getattr(f00, name, None)\n".to_vec());
+    // 25-module strongly connected cyclic core with reflection and 1 lazy subprocess leaf.
+    for i in 0..25usize {
+        let next = (i + 1) % 25;
+        let extra = if i == 12 {
+            "\ndef version_info():\n    import subprocess\n    return subprocess.check_output(['git', '--version'])\n"
+        } else {
+            ""
+        };
+        let src = format!(
+            "from corelib.m{next:02} import f{next:02}\ndef f{i:02}(x=None):\n    return getattr(x, 'v', {i})\n{extra}"
+        );
+        tree.insert(format!("corelib/m{i:02}.py"), src.into_bytes());
+    }
+    // 120 test files * 20 tests = 2,400 test nodes all importing the cyclic core.
+    for t in 0..120usize {
+        let mut src = String::from("from corelib import f00\n\nclass TestSuite:\n");
+        for m in 0..20usize {
+            src.push_str(&format!(
+                "    def test_case_{m:02}(self):\n        assert f00() == 0\n"
+            ));
+        }
+        tree.insert(format!("tests/test_hub_{t:03}.py"), src.into_bytes());
+    }
+
+    let start = Instant::now();
+    let cfg = GraphConfig::from_project(PyrnConfig::from_tree(&tree));
+    let graph = DependencyGraph::build(&tree, None, cfg);
+    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(graph.tests.len(), 2_400);
+    assert!(
+        graph.test_safety.iter().all(|s| matches!(
+            s,
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:subprocess.check_output")
+                    && reasons.iter().any(|r| r == "unresolved_namespace:corelib/__init__.py")
+        )),
+        "all 2,400 tests must carry exact SCC taint and unresolved_namespace reasons"
+    );
+    assert!(
+        wall_ms < 5_000.0,
+        "cyclic reflective 2,400-test hub build regressed to {wall_ms:.1}ms"
+    );
+}
+
+#[test]
+fn static_taint_memo_preserves_cross_branch_asset_wideners_and_restricted_merges() {
+    let safety_of = |g: &DependencyGraph, nodeid: &str| -> CacheSafety {
+        let idx = g
+            .tests
+            .iter()
+            .position(|t| t.nodeid == nodeid)
+            .unwrap_or_else(|| panic!("missing test node {nodeid}"));
+        g.test_safety[idx].clone()
+    };
+
+    // 1. Cross-branch non-executing `.py` asset widener:
+    //    - Counterexample A: `test_asset_a.py` reads `pkg/target_y.py` as data (`expanded=false`,
+    //      `All`) AND imports pure `pkg/bridge_x.py` (`All`), which narrows `from pkg.target_y
+    //      import safe_fn`. Sibling `bridge_x` must NOT shortcut past caller's latent `All` slot
+    //      on `target_y` (which hides `tainted_fn`'s `call:subprocess.run`).
+    //    - Counterexample B: `test_self_asset.py::test_clean` (narrow root filter, zero incoming
+    //      narrow edges) imports pure `pkg/self_reader.py` (`All`), which reads
+    //      `tests/test_self_asset.py` as data; must widen `test_self_asset.py` to `All` and pick
+    //      up sibling `test_dirty`'s `call:subprocess.Popen`.
+    //    - Counterexample B2: narrow conftest fixture provider widened by a sibling module reading
+    //      the conftest file as data.
+    let mut t_asset = InMemoryTree::default();
+    t_asset.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    t_asset.insert("pkg/__init__.py", Vec::new());
+    t_asset.insert(
+        "pkg/target_y.py",
+        b"import subprocess\n\ndef safe_fn():\n    return 1\n\ndef tainted_fn():\n    return subprocess.run(['true'])\n"
+            .to_vec(),
+    );
+    t_asset.insert(
+        "pkg/bridge_x.py",
+        b"from pkg.target_y import safe_fn\n\ndef call_safe():\n    return safe_fn()\n".to_vec(),
+    );
+    t_asset.insert(
+        "tests/test_asset_a.py",
+        b"import pkg.bridge_x\n\nDATA = open('pkg/target_y.py').read()\n\ndef test_cross_branch_asset():\n    assert pkg.bridge_x.call_safe() == 1 and bool(DATA)\n"
+            .to_vec(),
+    );
+    // Warm `pkg/bridge_x` in a clean test first so its pure slot would already exist if unbarriered.
+    t_asset.insert(
+        "tests/test_00_warm_bridge.py",
+        b"import pkg.bridge_x\n\ndef test_warm():\n    assert pkg.bridge_x.call_safe() == 1\n"
+            .to_vec(),
+    );
+    t_asset.insert(
+        "pkg/self_reader.py",
+        b"def read_test():\n    return open('tests/test_self_asset.py').read()\n".to_vec(),
+    );
+    t_asset.insert(
+        "tests/test_self_asset.py",
+        b"import subprocess\nimport pkg.self_reader\n\ndef dirty_helper():\n    return subprocess.Popen(['true'])\n\ndef test_clean():\n    assert bool(pkg.self_reader.read_test())\n\ndef test_dirty():\n    return dirty_helper()\n"
+            .to_vec(),
+    );
+    t_asset.insert(
+        "pkg/cf_reader.py",
+        b"def read_cf():\n    return open('tests/sub/conftest.py').read()\n".to_vec(),
+    );
+    t_asset.insert(
+        "tests/sub/conftest.py",
+        b"import pytest, subprocess\n\ndef cf_dirty_helper():\n    return subprocess.check_call(['true'])\n\n@pytest.fixture\ndef safe_fx():\n    return 1\n\n@pytest.fixture\ndef unused_dirty_fx():\n    return cf_dirty_helper()\n"
+            .to_vec(),
+    );
+    t_asset.insert(
+        "tests/sub/test_cf_asset.py",
+        b"import pkg.cf_reader\n\ndef test_uses_safe(safe_fx):\n    assert safe_fx == 1 and bool(pkg.cf_reader.read_cf())\n"
+            .to_vec(),
+    );
+
+    let g_asset = DependencyGraph::build(
+        &t_asset,
+        None,
+        GraphConfig::from_project(PyrnConfig::from_tree(&t_asset)),
+    );
+    assert_eq!(
+        safety_of(&g_asset, "tests/test_00_warm_bridge.py::test_warm"),
+        CacheSafety::DeterministicCacheable,
+        "bridge_x alone calls only safe_fn and must stay cacheable"
+    );
+    assert!(matches!(
+        safety_of(&g_asset, "tests/test_asset_a.py::test_cross_branch_asset"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.iter().any(|r| r == "call:subprocess.run")
+    ));
+    assert!(
+        matches!(
+            safety_of(&g_asset, "tests/test_self_asset.py::test_clean"),
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:subprocess.Popen")
+        ),
+        "self_reader asset read must widen test_self_asset.py root filter to All"
+    );
+    assert!(matches!(
+        safety_of(&g_asset, "tests/sub/test_cf_asset.py::test_uses_safe"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.iter().any(|r| r == "call:subprocess.check_call")
+    ));
+
+    // 2. Cross-branch `DjangoSettings` (`restricted`) + unrestricted filter merge:
+    //    `test_cross_restricted.py` reaches `pkg/shared_y.py` restricted via settings (`Named({"a"})`,
+    //    where `a()` lazy-imports `pkg/tainted_lazy.py`, leaving `upper_bits[(shared_y, true)]` empty!)
+    //    AND unrestricted via pure `pkg/unres_x.py` (`All` -> `Named({"b"})`, clean).
+    //    Merging `(true, {"a"}) ⊔ (false, {"b"}) -> (false, {"a", "b"})` must unlock `a()`'s lazy
+    //    import, while a test reaching only `settings` (restricted) stays cacheable!
+    //    Also exercise `shared_same_bit.py` where a third unimported static symbol `c()` carries
+    //    the identical taint bit as `a()`'s lazy edge (so `upper_bits[(y,0)] == upper_bits[(y,1)]`).
+    let mut t_dj = InMemoryTree::default();
+    t_dj.insert(
+        "pytest.ini",
+        b"[pytest]\nDJANGO_SETTINGS_MODULE = myproj.settings\ntestpaths = tests\n".to_vec(),
+    );
+    t_dj.insert("manage.py", b"import django\n".to_vec());
+    t_dj.insert("myproj/__init__.py", Vec::new());
+    t_dj.insert("pkg/__init__.py", Vec::new());
+    t_dj.insert(
+        "pkg/tainted_lazy.py",
+        b"import subprocess\n\ndef run_lazy():\n    return subprocess.check_output(['true'])\n"
+            .to_vec(),
+    );
+    t_dj.insert(
+        "pkg/tainted_same_static.py",
+        b"import subprocess\n\ndef run_same_s():\n    return subprocess.run(['true'])\n".to_vec(),
+    );
+    t_dj.insert(
+        "pkg/tainted_same_lazy.py",
+        b"import subprocess\n\ndef run_same_l():\n    return subprocess.run(['true'])\n".to_vec(),
+    );
+    t_dj.insert(
+        "pkg/shared_y.py",
+        b"def a():\n    from pkg.tainted_lazy import run_lazy\n    return run_lazy()\n\ndef b():\n    return 2\n"
+            .to_vec(),
+    );
+    t_dj.insert(
+        "pkg/shared_same_bit.py",
+        b"from pkg.tainted_same_static import run_same_s\n\ndef a():\n    from pkg.tainted_same_lazy import run_same_l\n    return run_same_l()\n\ndef b():\n    return 2\n\ndef c():\n    return run_same_s()\n"
+            .to_vec(),
+    );
+    t_dj.insert(
+        "myproj/settings.py",
+        b"from pkg.shared_y import a\nfrom pkg.shared_same_bit import a as sa\nREF_A = a\nREF_SA = sa\n"
+            .to_vec(),
+    );
+    t_dj.insert(
+        "pkg/unres_x.py",
+        b"from pkg.shared_y import b\n\ndef use_b():\n    return b()\n".to_vec(),
+    );
+    t_dj.insert(
+        "pkg/unres_same.py",
+        b"from pkg.shared_same_bit import b\n\ndef use_sb():\n    return b()\n".to_vec(),
+    );
+    t_dj.insert(
+        "tests/test_00_restricted_only.py",
+        b"import pytest\n\n@pytest.mark.django_db\ndef test_settings_only():\n    assert True\n"
+            .to_vec(),
+    );
+    t_dj.insert(
+        "tests/test_01_unres_only.py",
+        b"import pkg.unres_x\nimport pkg.unres_same\n\ndef test_pure_b():\n    assert pkg.unres_x.use_b() == 2 and pkg.unres_same.use_sb() == 2\n"
+            .to_vec(),
+    );
+    t_dj.insert(
+        "tests/test_cross_restricted.py",
+        b"import pytest\nimport pkg.unres_x\n\n@pytest.mark.django_db\ndef test_merged():\n    assert pkg.unres_x.use_b() == 2\n"
+            .to_vec(),
+    );
+    t_dj.insert(
+        "tests/test_cross_same_bit.py",
+        b"import pytest\nimport pkg.unres_same\n\n@pytest.mark.django_db\ndef test_merged_same():\n    assert pkg.unres_same.use_sb() == 2\n"
+            .to_vec(),
+    );
+
+    let g_dj = DependencyGraph::build(
+        &t_dj,
+        None,
+        GraphConfig::from_project(PyrnConfig::from_tree(&t_dj)),
+    );
+    assert!(g_dj.is_django_project);
+    assert_eq!(
+        safety_of(
+            &g_dj,
+            "tests/test_00_restricted_only.py::test_settings_only"
+        ),
+        CacheSafety::DeterministicCacheable,
+        "restricted-only settings reach must keep lazy import blocked"
+    );
+    assert_eq!(
+        safety_of(&g_dj, "tests/test_01_unres_only.py::test_pure_b"),
+        CacheSafety::DeterministicCacheable,
+        "unrestricted branch selecting only b() must stay cacheable"
+    );
+    assert!(
+        matches!(
+            safety_of(&g_dj, "tests/test_cross_restricted.py::test_merged"),
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:subprocess.check_output")
+        ),
+        "cross-branch (true, {{a}}) + (false, {{b}}) must unlock a()'s lazy taint, got {:?}",
+        safety_of(&g_dj, "tests/test_cross_restricted.py::test_merged")
+    );
+    assert!(
+        matches!(
+            safety_of(&g_dj, "tests/test_cross_same_bit.py::test_merged_same"),
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:subprocess.run")
+        ),
+        "cross-branch merge with equal upper_bits must still unlock a()'s lazy taint, got {:?}",
+        safety_of(&g_dj, "tests/test_cross_same_bit.py::test_merged_same")
+    );
+}
