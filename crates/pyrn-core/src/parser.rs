@@ -2188,18 +2188,86 @@ fn fallback_split_top_level_semicolons(s: &str) -> Vec<&str> {
     parts
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallbackLexFrame {
+    PlainString {
+        delim: &'static str,
+    },
+    TemplateString {
+        delim: &'static str,
+        raw: bool,
+    },
+    ReplacementExpr {
+        brace_depth: usize,
+        paren_depth: usize,
+    },
+    FormatSpec {
+        raw: bool,
+    },
+}
+
+fn fallback_try_string_open(
+    rest: &str,
+    prev_ident: bool,
+) -> Option<(usize, &'static str, bool, bool)> {
+    let bytes = rest.as_bytes();
+    let mut p_len = 0usize;
+    if !prev_ident {
+        let is_p1 = |b: u8| matches!(b.to_ascii_lowercase(), b'r' | b'u' | b'b' | b'f' | b't');
+        let is_p2 = |a: u8, b: u8| {
+            matches!(
+                (a.to_ascii_lowercase(), b.to_ascii_lowercase()),
+                (b'r', b'b' | b'f' | b't') | (b'b' | b'f' | b't', b'r')
+            )
+        };
+        if bytes.len() >= 3 && is_p2(bytes[0], bytes[1]) && matches!(bytes[2], b'"' | b'\'') {
+            p_len = 2;
+        } else if bytes.len() >= 2 && is_p1(bytes[0]) && matches!(bytes[1], b'"' | b'\'') {
+            p_len = 1;
+        }
+    }
+    let after_prefix = &rest[p_len..];
+    let delim = if after_prefix.starts_with("\"\"\"") {
+        "\"\"\""
+    } else if after_prefix.starts_with("'''") {
+        "'''"
+    } else if after_prefix.starts_with('"') {
+        "\""
+    } else if after_prefix.starts_with('\'') {
+        "'"
+    } else {
+        return None;
+    };
+    let prefix = &rest[..p_len];
+    let is_template = prefix
+        .bytes()
+        .any(|b| matches!(b.to_ascii_lowercase(), b'f' | b't'));
+    let is_raw = prefix.bytes().any(|b| b.eq_ignore_ascii_case(&b'r'));
+    Some((p_len + delim.len(), delim, is_template, is_raw))
+}
+
+fn fallback_enclosing_template_raw(stack: &[FallbackLexFrame]) -> bool {
+    stack
+        .iter()
+        .rev()
+        .find_map(|frame| match *frame {
+            FallbackLexFrame::TemplateString { raw, .. } => Some(raw),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// Group physical lines into `(indent_cols, logical_statement)` pairs for `fallback_parsed`,
-/// stripping `#` comments, skipping triple-quoted docstrings, joining multi-line parenthesized or
-/// backslash-continued statements, and recovering cleanly if an earlier syntax error left an
-/// unclosed delimiter before a subsequent `import` / `from` / `class` / `def` statement.
+/// stripping `#` comments, skipping plain and PEP 701/750 nested-quote f-strings/t-strings,
+/// joining multi-line parenthesized or backslash-continued statements, and recovering cleanly if
+/// an earlier syntax error left an unclosed delimiter before a subsequent statement keyword.
 fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut out: Vec<(usize, String)> = Vec::new();
     let mut cur = String::new();
     let mut cur_indent: Option<usize> = None;
     let mut paren_depth: usize = 0;
-    let mut in_triple: Option<&'static str> = None;
-    let mut carried_quote: Option<char> = None;
+    let mut stack: Vec<FallbackLexFrame> = Vec::new();
 
     let flush =
         |out: &mut Vec<(usize, String)>, cur: &mut String, cur_indent: &mut Option<usize>| {
@@ -2224,88 +2292,248 @@ fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
             .map(|c| if c == '\t' { 4 } else { 1 })
             .sum();
 
-        if in_triple.is_none()
-            && carried_quote.is_none()
-            && paren_depth > 0
+        let in_multiline_string = matches!(
+            stack.last(),
+            Some(
+                FallbackLexFrame::PlainString { .. }
+                    | FallbackLexFrame::TemplateString { .. }
+                    | FallbackLexFrame::FormatSpec { .. }
+            )
+        );
+        let is_from_continuation = trimmed_start.starts_with("from ")
+            && (cur.trim_end().ends_with("yield") || cur.trim_end().ends_with("raise"));
+        if !in_multiline_string
+            && (!stack.is_empty() || paren_depth > 0)
             && !cur.trim().is_empty()
             && fallback_starts_statement_keyword(trimmed_start)
+            && !is_from_continuation
         {
-            flush(&mut out, &mut cur, &mut cur_indent);
+            stack.clear();
             paren_depth = 0;
+            flush(&mut out, &mut cur, &mut cur_indent);
         }
 
-        let mut in_quote: Option<char> = carried_quote.take();
-        let mut quote_continued = false;
+        let mut string_backslash_continued = false;
+        let mut prev_ident = false;
         let mut line_buf = String::new();
-        let mut chars = raw_line.char_indices();
+        let mut i = 0usize;
 
-        while let Some((idx, ch)) = chars.next() {
-            if let Some(delim) = in_triple {
-                if ch == '\\' {
-                    let _ = chars.next();
-                    continue;
-                }
-                if raw_line[idx..].starts_with(delim) {
-                    in_triple = None;
-                    let _ = chars.next();
-                    let _ = chars.next();
-                }
-                continue;
-            }
-
-            if let Some(q) = in_quote {
-                if ch == '\\' {
-                    if chars.next().is_none() {
-                        quote_continued = true;
-                    }
-                    continue;
-                }
-                if ch == q {
-                    in_quote = None;
-                    line_buf.push(q);
-                }
-                continue;
-            }
-
-            if raw_line[idx..].starts_with("\"\"\"") {
-                in_triple = Some("\"\"\"");
-                let _ = chars.next();
-                let _ = chars.next();
-                continue;
-            }
-            if raw_line[idx..].starts_with("'''") {
-                in_triple = Some("'''");
-                let _ = chars.next();
-                let _ = chars.next();
-                continue;
-            }
-            if ch == '#' {
+        while i < raw_line.len() {
+            let Some(ch) = raw_line[i..].chars().next() else {
                 break;
+            };
+            let ch_len = ch.len_utf8();
+
+            match stack.last_mut() {
+                None => {
+                    if let Some((adv, delim, is_template, raw)) =
+                        fallback_try_string_open(&raw_line[i..], prev_ident)
+                    {
+                        line_buf.push_str("\"\"");
+                        stack.push(if is_template {
+                            FallbackLexFrame::TemplateString { delim, raw }
+                        } else {
+                            FallbackLexFrame::PlainString { delim }
+                        });
+                        prev_ident = false;
+                        i += adv;
+                        continue;
+                    }
+                    if ch == '#' {
+                        break;
+                    }
+                    match ch {
+                        '(' | '[' | '{' => paren_depth += 1,
+                        ')' | ']' | '}' => paren_depth = paren_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    prev_ident = ch.is_alphanumeric() || ch == '_' || ch == '.';
+                    line_buf.push(ch);
+                    i += ch_len;
+                }
+                Some(&mut FallbackLexFrame::PlainString { delim }) => {
+                    if ch == '\\' {
+                        i += 1;
+                        if let Some(escaped) = raw_line[i..].chars().next() {
+                            i += escaped.len_utf8();
+                        } else if delim.len() == 1 {
+                            string_backslash_continued = true;
+                        }
+                        continue;
+                    }
+                    if raw_line[i..].starts_with(delim) {
+                        i += delim.len();
+                        stack.pop();
+                        prev_ident = false;
+                        continue;
+                    }
+                    i += ch_len;
+                }
+                Some(&mut FallbackLexFrame::TemplateString { delim, raw }) => {
+                    if ch == '\\' {
+                        if !raw && raw_line[i..].starts_with("\\N{") {
+                            i += "\\N{".len();
+                            while let Some(nc) = raw_line[i..].chars().next() {
+                                i += nc.len_utf8();
+                                if nc == '}' {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        i += 1;
+                        match raw_line[i..].chars().next() {
+                            None => {
+                                if delim.len() == 1 {
+                                    string_backslash_continued = true;
+                                }
+                            }
+                            Some(escaped) if matches!(escaped, '\\' | '"' | '\'') => {
+                                i += escaped.len_utf8();
+                            }
+                            Some(_) => {}
+                        }
+                        continue;
+                    }
+                    if raw_line[i..].starts_with(delim) {
+                        i += delim.len();
+                        stack.pop();
+                        prev_ident = false;
+                        continue;
+                    }
+                    if raw_line[i..].starts_with("{{") || raw_line[i..].starts_with("}}") {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '{' {
+                        stack.push(FallbackLexFrame::ReplacementExpr {
+                            brace_depth: 1,
+                            paren_depth: 0,
+                        });
+                        prev_ident = false;
+                        i += 1;
+                        continue;
+                    }
+                    i += ch_len;
+                }
+                Some(FallbackLexFrame::ReplacementExpr {
+                    brace_depth,
+                    paren_depth: expr_parens,
+                }) => {
+                    if let Some((adv, delim, is_template, raw)) =
+                        fallback_try_string_open(&raw_line[i..], prev_ident)
+                    {
+                        stack.push(if is_template {
+                            FallbackLexFrame::TemplateString { delim, raw }
+                        } else {
+                            FallbackLexFrame::PlainString { delim }
+                        });
+                        prev_ident = false;
+                        i += adv;
+                        continue;
+                    }
+                    if ch == '#' {
+                        break;
+                    }
+                    match ch {
+                        '(' | '[' => {
+                            *expr_parens += 1;
+                            prev_ident = false;
+                            i += 1;
+                        }
+                        ')' | ']' => {
+                            *expr_parens = expr_parens.saturating_sub(1);
+                            prev_ident = false;
+                            i += 1;
+                        }
+                        '{' => {
+                            *brace_depth += 1;
+                            prev_ident = false;
+                            i += 1;
+                        }
+                        '}' => {
+                            if *brace_depth <= 1 {
+                                stack.pop();
+                            } else {
+                                *brace_depth -= 1;
+                            }
+                            prev_ident = false;
+                            i += 1;
+                        }
+                        ':' if *brace_depth == 1
+                            && *expr_parens == 0
+                            && !raw_line[i..].starts_with(":=") =>
+                        {
+                            let raw = fallback_enclosing_template_raw(&stack);
+                            if let Some(top) = stack.last_mut() {
+                                *top = FallbackLexFrame::FormatSpec { raw };
+                            }
+                            prev_ident = false;
+                            i += 1;
+                        }
+                        _ => {
+                            prev_ident = ch.is_alphanumeric() || ch == '_' || ch == '.';
+                            i += ch_len;
+                        }
+                    }
+                }
+                Some(&mut FallbackLexFrame::FormatSpec { raw }) => {
+                    if ch == '\\' {
+                        if !raw && raw_line[i..].starts_with("\\N{") {
+                            i += "\\N{".len();
+                            while let Some(nc) = raw_line[i..].chars().next() {
+                                i += nc.len_utf8();
+                                if nc == '}' {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        i += 1;
+                        if let Some(escaped) = raw_line[i..].chars().next()
+                            && matches!(escaped, '\\' | '"' | '\'')
+                        {
+                            i += escaped.len_utf8();
+                        }
+                        continue;
+                    }
+                    if ch == '{' {
+                        stack.push(FallbackLexFrame::ReplacementExpr {
+                            brace_depth: 1,
+                            paren_depth: 0,
+                        });
+                        prev_ident = false;
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '}' {
+                        stack.pop();
+                        prev_ident = false;
+                        i += 1;
+                        continue;
+                    }
+                    i += ch_len;
+                }
             }
-            if ch == '"' || ch == '\'' {
-                in_quote = Some(ch);
-                line_buf.push(ch);
-                continue;
-            }
-            match ch {
-                '(' | '[' | '{' => paren_depth += 1,
-                ')' | ']' | '}' => paren_depth = paren_depth.saturating_sub(1),
-                _ => {}
-            }
-            line_buf.push(ch);
         }
 
-        if quote_continued {
-            carried_quote = in_quote;
+        // Unescaped newline ends an unclosed single-line string literal (syntax error recovery),
+        // while keeping multi-line `"""`/`'''` strings and PEP 701 `{ ... }` replacement fields open.
+        if !string_backslash_continued
+            && matches!(
+                stack.last(),
+                Some(
+                    FallbackLexFrame::PlainString { delim }
+                        | FallbackLexFrame::TemplateString { delim, .. }
+                ) if delim.len() == 1
+            )
+        {
+            stack.pop();
         }
 
         let code_trimmed_end = line_buf.trim_end();
         if code_trimmed_end.trim().is_empty() {
-            if in_triple.is_none()
-                && carried_quote.is_none()
-                && paren_depth == 0
-                && !cur.trim().is_empty()
-            {
+            if stack.is_empty() && paren_depth == 0 && !cur.trim().is_empty() {
                 flush(&mut out, &mut cur, &mut cur_indent);
             }
             continue;
@@ -2315,8 +2543,9 @@ fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
             cur_indent = Some(line_indent);
         }
 
-        let continued = carried_quote.is_some() || code_trimmed_end.ends_with('\\');
-        let piece = if code_trimmed_end.ends_with('\\') && carried_quote.is_none() {
+        let backslash_cont = stack.is_empty() && code_trimmed_end.ends_with('\\');
+        let continued = !stack.is_empty() || backslash_cont;
+        let piece = if backslash_cont {
             code_trimmed_end[..code_trimmed_end.len() - 1].trim()
         } else {
             code_trimmed_end.trim()
@@ -2328,7 +2557,7 @@ fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
             cur.push_str(piece);
         }
 
-        if !continued && paren_depth == 0 && in_triple.is_none() {
+        if !continued && paren_depth == 0 {
             flush(&mut out, &mut cur, &mut cur_indent);
         }
     }

@@ -4845,6 +4845,13 @@ ESCAPED_UTF8 = r"\é" + "\é; import fake_utf8"; import real_after_escaped_utf8
 EMBEDDED_TRIPLE = """embedded \"\"\" marker"""
 EMBEDDED_TRIPLE_SINGLE = '''embedded \''' marker'''
 TRAILING_ESCAPED_BACKSLASH_TRIPLE = """escaped backslash before close \\"""
+PEP701_TRIPLE = f"{ """hello; import fake_pep701_triple""" }"
+PEP701_NESTED = f"{ f'''{ {'k': """v"""} }''' }"
+PEP701_FORMAT_FILL = f'{1:"<5}' + f"{1:>{2 + 1}}"
+PEP701_MULTILINE_COMMENT = f"{
+    1 +  # comment with """ unclosed triple inside replacement field
+    2
+}"; import real_after_pep701
 
 """
 import fake_docstring_mod
@@ -4950,6 +4957,14 @@ class BillingChecks(unittest.TestCase):
         parsed
             .imports
             .iter()
+            .any(|i| i.module.is_none() && i.names.iter().any(|n| n == "real_after_pep701")),
+        "missing import after PEP 701 f-strings: {:?}",
+        parsed.imports
+    );
+    assert!(
+        parsed
+            .imports
+            .iter()
             .any(|i| i.module.is_none() && i.names.iter().any(|n| n == "real_after_semicolon")),
         "missing semicolon-separated import: {:?}",
         parsed.imports
@@ -4960,6 +4975,7 @@ class BillingChecks(unittest.TestCase):
                 n.contains("fake_docstring")
                     || n.contains("fake_in_quotes")
                     || n.contains("fake_utf8")
+                    || n.contains("fake_pep701_triple")
             }) || i
                 .module
                 .as_deref()
