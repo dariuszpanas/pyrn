@@ -75,11 +75,13 @@ async fn tia_asset_edit_and_delete_reruns_subprocess_and_parse_fallback_tests_e2
     .expect("write pyproject");
     fs::write(repo.join("data/expected.txt"), "42\n").expect("write expected.txt");
     fs::write(repo.join("src/__init__.py"), "").expect("write src init");
-    // Check `Path.exists()` (stat-only, no `open()` audit event) plus PEP 701 nested quotes so
-    // stale CAS seeding on Run 1 would hide deletion on Run 2 if `parse_fallback` were not tainted.
+    // Check `Path.exists()` (stat-only, no `open()` audit event) plus an unsupported PEP 263
+    // `iso-8859-15` header (executed natively by CPython while triggering `parse_fallback = true`
+    // in `pyrn-core`) so stale CAS seeding on Run 1 would hide deletion on Run 2 if `parse_fallback`
+    // were not tainted.
     fs::write(
         repo.join("src/modern_helper.py"),
-        "from pathlib import Path\n\ndef check_asset() -> bool:\n    _tag = f\"{'-'.join([\"x\", \"y\"])}\"\n    p = Path('data' + '/' + 'expected.txt')\n    return p.exists() and p.stat().st_size == 3\n",
+        b"# -*- coding: iso-8859-15 -*-\n# \xa4\nfrom pathlib import Path\n\ndef check_asset() -> bool:\n    _tag = f\"{'-'.join([\"x\", \"y\"])}\"\n    p = Path('data' + '/' + 'expected.txt')\n    return p.exists() and p.stat().st_size == 3\n",
     )
     .expect("write modern_helper.py");
     fs::write(

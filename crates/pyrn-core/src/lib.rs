@@ -66,5 +66,5 @@ pub use cache::{CacheStats, CachedEmptyCollectionEntry, CachedTestEntry, CasTest
 #[cfg(feature = "process")]
 pub use git_replay::{
     CommitReplayRow, ReplaySummary, git_changed_specs_against_base, git_common_dir,
-    replay_git_history,
+    git_shared_repo_identity, replay_git_history,
 };

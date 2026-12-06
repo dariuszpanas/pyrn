@@ -837,34 +837,197 @@ pub fn replay_git_history(
     })
 }
 
-/// Resolve the shared git common directory (so all git worktrees share one cache dir).
-pub fn git_common_dir(repo_root: &Path) -> Option<std::path::PathBuf> {
+fn strip_windows_verbatim_prefix(path: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.len() >= 2
+            && rest.as_bytes()[1] == b':'
+        {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn canonicalize_existing_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.is_dir() {
+        return None;
+    }
+    Some(strip_windows_verbatim_prefix(&canon))
+}
+
+fn is_plausible_git_common_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && (dir.join("HEAD").is_file() || dir.join("objects").is_dir() || dir.join("refs").is_dir())
+}
+
+fn resolve_commondir_from_gitdir(gitdir: &Path) -> Option<std::path::PathBuf> {
+    let commondir_file = gitdir.join("commondir");
+    let raw_common = if commondir_file.is_file() {
+        let bytes = std::fs::read(&commondir_file).ok()?;
+        if bytes.len() > 8192 {
+            return None;
+        }
+        let text = std::str::from_utf8(&bytes)
+            .ok()?
+            .trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            return None;
+        }
+        let rel = std::path::PathBuf::from(text);
+        if rel.is_absolute() {
+            rel
+        } else {
+            gitdir.join(rel)
+        }
+    } else {
+        gitdir.to_path_buf()
+    };
+    let canon = canonicalize_existing_dir(&raw_common)?;
+    is_plausible_git_common_dir(&canon).then_some(canon)
+}
+
+/// Fast pure-Rust `.git` directory / `gitdir:` worktree gitfile resolver (`gitrepository-layout(5)`).
+/// Returns `(Some((canonical_common_dir, subdir_prefix)), true)` when resolved directly from disk,
+/// `(None, true)` when an ancestor `.git` entry exists and requires `git rev-parse` fallback, or
+/// `(None, false)` when no `.git` entry exists in any ancestor (avoiding subprocess spawns on non-Git paths).
+fn resolve_git_shared_identity_fast(
+    repo_root: &Path,
+) -> (Option<(std::path::PathBuf, String)>, bool) {
+    let Ok(canon_start_raw) = std::fs::canonicalize(repo_root) else {
+        return (None, false);
+    };
+    let canon_start = strip_windows_verbatim_prefix(&canon_start_raw);
+    if !canon_start.is_dir() {
+        return (None, false);
+    }
+
+    let mut cur: &Path = &canon_start;
+    loop {
+        let dot_git = cur.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            let prefix = canon_start
+                .strip_prefix(cur)
+                .ok()
+                .map(|rel| normalize_rel_path(&rel.to_string_lossy()))
+                .unwrap_or_default();
+            if meta.is_dir() {
+                if let Some(common) = resolve_commondir_from_gitdir(&dot_git) {
+                    return (Some((common, prefix)), true);
+                }
+                return (None, true);
+            }
+            if meta.is_file() {
+                if let Ok(bytes) = std::fs::read(&dot_git)
+                    && bytes.len() <= 8192
+                    && let Ok(text) = std::str::from_utf8(&bytes)
+                    && let Some(raw_gitdir) = text
+                        .trim_end_matches(['\r', '\n'])
+                        .strip_prefix("gitdir:")
+                        .map(|s| s.trim_start_matches([' ', '\t']))
+                    && !raw_gitdir.is_empty()
+                {
+                    let gitdir_path = std::path::PathBuf::from(raw_gitdir);
+                    let resolved_gitdir = if gitdir_path.is_absolute() {
+                        gitdir_path
+                    } else {
+                        cur.join(gitdir_path)
+                    };
+                    if let Some(common) = resolve_commondir_from_gitdir(&resolved_gitdir) {
+                        return (Some((common, prefix)), true);
+                    }
+                }
+                return (None, true);
+            }
+            return (None, true);
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+
+    (None, false)
+}
+
+/// Resolve `(canonical_git_common_dir, normalized_repo_subdir_prefix)` for a Git repository or
+/// linked `git worktree` so sibling worktrees share one content-addressed cache bucket while
+/// monorepo subdirectories remain partitioned cleanly.
+pub fn git_shared_repo_identity(repo_root: &Path) -> Option<(std::path::PathBuf, String)> {
+    let (fast, saw_dot_git) = resolve_git_shared_identity_fast(repo_root);
+    if fast.is_some() {
+        return fast;
+    }
+    if !saw_dot_git {
+        return None;
+    }
+
+    let compat_root = strip_windows_verbatim_prefix(repo_root);
     let out = Command::new("git")
         .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--git-common-dir"])
+        .arg(&compat_root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "rev-parse",
+            "--git-common-dir",
+            "--show-prefix",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let raw_common = lines.next()?.trim_end_matches('\r');
+    if raw_common.is_empty() {
         return None;
     }
-    let p = std::path::PathBuf::from(&raw);
-    if p.is_absolute() {
-        Some(p)
+    let raw_prefix = lines.next().unwrap_or("").trim_end_matches('\r');
+    let p = std::path::PathBuf::from(raw_common);
+    let joined = if p.is_absolute() {
+        p
     } else {
-        Some(repo_root.join(p))
-    }
+        compat_root.join(p)
+    };
+    let canon_common = canonicalize_existing_dir(&joined)?;
+    Some((canon_common, normalize_rel_path(raw_prefix)))
+}
+
+/// Resolve the canonicalized shared Git common directory (so all Git worktrees share one cache dir).
+pub fn git_common_dir(repo_root: &Path) -> Option<std::path::PathBuf> {
+    git_shared_repo_identity(repo_root).map(|(common, _)| common)
 }
 
 fn git_repo_prefix(repo_root: &Path) -> String {
+    if let Some((_, prefix)) = git_shared_repo_identity(repo_root) {
+        return prefix;
+    }
+    let compat_root = strip_windows_verbatim_prefix(repo_root);
     let Ok(out) = Command::new("git")
         .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--show-prefix"])
+        .arg(&compat_root)
+        .args(["-c", "core.quotepath=false", "rev-parse", "--show-prefix"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
         .output()
     else {
         return String::new();

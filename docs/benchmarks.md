@@ -45,7 +45,7 @@ file-backed SQLite databases:
 
 ## Pure-Rust symbol-level TIA (30-commit Git replay)
 
-`pyrn-core` parses and hashes the entire 279-test-file repository in pure Rust (`rustpython-parser`
+`pyrn-core` parses and hashes the entire 279-test-file repository in pure Rust (`ruff_python_parser`
 + `rayon`) in **~130 ms** (`~104 ms` parse/hash + `~26 ms` dependency graph build).
 
 Across 30 real non-merge commits:

@@ -4660,11 +4660,12 @@ fn non_python_asset_edits_and_deletions_select_subprocess_and_parse_fallback_cal
         b"from pathlib import Path\ndef read_val(rel: str) -> str:\n    return Path(rel).read_text().strip()\n"
             .to_vec(),
     );
-    // Python 3.12 PEP 701 nested-quote f-string triggers `parse_fallback` on rustpython-parser 0.4,
-    // combined with a multi-line parenthesized `from ... import (...)`.
+    // An unsupported PEP 263 coding cookie with a non-ASCII comment byte (`iso-8859-15` `0xA4`)
+    // triggers conservative `parse_fallback`, combined with PEP 701 nested quotes and a multi-line
+    // parenthesized `from ... import (...)`.
     base.insert(
         "src/modern_helper.py",
-        b"from src.subpkg import (\n    inner_read,\n)\n\ndef read_expected() -> str:\n    _tag = f\"{'-'.join([\"a\", \"b\"])}\"\n    return inner_read.read_val('data' + '/' + 'expected.txt')\n"
+        b"# -*- coding: iso-8859-15 -*-\n# \xa4\nfrom src.subpkg import (\n    inner_read,\n)\n\ndef read_expected() -> str:\n    _tag = f\"{'-'.join([\"a\", \"b\"])}\"\n    return inner_read.read_val('data' + '/' + 'expected.txt')\n"
             .to_vec(),
     );
     base.insert(
@@ -4690,7 +4691,7 @@ fn non_python_asset_edits_and_deletions_select_subprocess_and_parse_fallback_cal
     let g = DependencyGraph::build(&base, None, GraphConfig::default());
     assert!(
         g.py_files["src/modern_helper.py"].parse_fallback,
-        "PEP 701 nested double-quote f-string must trigger parse_fallback on legacy parser"
+        "unsupported PEP 263 iso-8859-15 header must trigger parse_fallback"
     );
 
     // Transitive `parse_fallback` dependency must mark `tests/test_reader_modern.py` as
@@ -4837,7 +4838,9 @@ fn fallback_parsed_extracts_multiline_imports_async_defs_classes_and_type_params
     use pyrn_core::config::PyrnConfig;
     use pyrn_core::parser::parse_python_file;
 
-    let src = r#"# Trigger parse_fallback via Python 3.13 PEP 696 type parameter default:
+    let mut src = b"# -*- coding: iso-8859-15 -*-\n# \xa4\n".to_vec();
+    src.extend_from_slice(
+        r#"# Exercise fallback_parsed across PEP 695/696 generics and PEP 701 f-strings:
 def helper_generic[T = str](val: T) -> T:
     return val
 
@@ -4892,11 +4895,12 @@ class BillingChecks(unittest.TestCase):
     def test_case_method(self):
         self.assertTrue(True)
 "#
-    .as_bytes();
+        .as_bytes(),
+    );
 
     let parsed = parse_python_file(
         "pkg/sub/test_fb.py",
-        src,
+        &src,
         "raw-digest-placeholder",
         &PyrnConfig::default(),
     );

@@ -19,3 +19,4 @@ mod session_completion_tests;
 mod supervisor_isolation_tests;
 mod tia_asset_exec_tests;
 mod worker_parity_tests;
+mod worktree_cas_tests;
