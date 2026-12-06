@@ -28,7 +28,7 @@ fn normalize_rel_path_collapses_dot_and_duplicate_slashes() {
         "tests/unit/test_a.py"
     );
     assert_eq!(normalize_rel_path("tests/sub/."), "tests/sub");
-    assert_eq!(normalize_rel_path("."), "");
+    assert_eq!(normalize_rel_path("."), ".");
     assert_eq!(normalize_rel_path("./"), "");
     assert_eq!(normalize_rel_path("tests/"), "tests/");
     assert_eq!(

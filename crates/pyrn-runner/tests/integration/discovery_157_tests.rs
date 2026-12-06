@@ -372,6 +372,7 @@ def pytest_collect_file(file_path, parent):
         fs::write(root.join("tests/test_doc.txt"), ">>> 3 * 7\n21\n").unwrap();
         fs::write(root.join("tests/notes.txt"), ">>> 1 / 0\n").unwrap();
         fs::write(root.join("tests/guide.rst"), ">>> 'py' + 'rn'\n'pyrn'\n").unwrap();
+        fs::write(root.join("tests/.hidden_guide.rst"), ">>> 10 + 5\n15\n").unwrap();
 
         let default_files = discover_test_files(root, &[], None, &cfg).unwrap();
         let default_rels: Vec<&str> = default_files.iter().map(|f| f.rel_path.as_str()).collect();
@@ -411,7 +412,7 @@ def pytest_collect_file(file_path, parent):
         )
         .unwrap();
         let rst_rels: Vec<&str> = rst_files.iter().map(|f| f.rel_path.as_str()).collect();
-        assert_eq!(rst_rels, vec!["tests/guide.rst"]);
+        assert_eq!(rst_rels, vec!["tests/.hidden_guide.rst", "tests/guide.rst"]);
 
         let rep_default = execute_cold_run(&RunConfig {
             project_root: root.to_path_buf(),
@@ -434,7 +435,7 @@ def pytest_collect_file(file_path, parent):
         .await
         .expect("run *.rst doctest");
         assert_eq!(rep_rst.exit_code, 0, "rep_rst: {rep_rst:?}");
-        assert_eq!(rep_rst.passed, 1);
+        assert_eq!(rep_rst.passed, 2);
     }
 }
 
@@ -519,9 +520,11 @@ async fn cycle_safe_symlinks_and_explicit_gitignored_dir_targets() {
             "def test_from_ext(): assert True\n",
         )
         .unwrap();
-        // Self-referential directory cycle inside `ext_suite`!
+        // Self-referential directory cycle inside `ext_suite`, plus two sibling directory
+        // symlinks (`tests/linked_suite` and `tests/linked_suite_b`) targeting the same suite!
         let has_dir_links = try_symlink_dir(&ext_suite, &ext_suite.join("cycle_back"))
-            && try_symlink_dir(&ext_suite, &root.join("tests/linked_suite"));
+            && try_symlink_dir(&ext_suite, &root.join("tests/linked_suite"))
+            && try_symlink_dir(&ext_suite, &root.join("tests/linked_suite_b"));
         let ext_single = ext.path().join("single_case.py");
         fs::write(&ext_single, "def test_ext_single(): assert True\n").unwrap();
         let has_file_links =
@@ -541,7 +544,11 @@ async fn cycle_safe_symlinks_and_explicit_gitignored_dir_targets() {
             let rels: Vec<&str> = discovered.iter().map(|f| f.rel_path.as_str()).collect();
             assert!(
                 rels.contains(&"tests/linked_suite/test_ext.py"),
-                "expected symlinked suite test in {rels:?}"
+                "expected first symlinked suite test in {rels:?}"
+            );
+            assert!(
+                rels.contains(&"tests/linked_suite_b/test_ext.py"),
+                "expected sibling symlinked suite test in {rels:?}"
             );
             assert!(
                 !rels.iter().any(|r| r.contains("cycle_back/cycle_back")),

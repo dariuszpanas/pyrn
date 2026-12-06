@@ -13798,7 +13798,7 @@ fn resolve_effective_conftest_module_scope<'a>(
 }
 
 fn matches_doctest_globs(rel_posix: &str, file_name: &str, globs: &[String]) -> bool {
-    if globs.is_empty() || file_name.is_empty() || file_name.starts_with('.') {
+    if globs.is_empty() || file_name.is_empty() {
         return false;
     }
     globs.iter().any(|pat| {
@@ -13903,13 +13903,31 @@ pub(crate) fn collect_matching_test_paths(
                         && norm_tp != "."
                         && (target_rel == norm_tp || target_rel.starts_with(&format!("{norm_tp}/")))
                 });
-            let mut visited_canon_dirs: HashSet<PathBuf> = HashSet::new();
-            visited_canon_dirs.insert(deref_canon);
+            let mut initial_ancestors = Vec::<PathBuf>::new();
+            initial_ancestors.push(root_canon.to_path_buf());
+            if let Ok(rel_from_root) = lexical_path.strip_prefix(root_canon) {
+                let mut cur_ancestor = root_canon.to_path_buf();
+                for comp in rel_from_root.components() {
+                    if let std::path::Component::Normal(seg) = comp {
+                        cur_ancestor.push(seg);
+                        let c = clean_canonical_path(
+                            fs::canonicalize(&cur_ancestor)
+                                .unwrap_or_else(|_| cur_ancestor.clone()),
+                        );
+                        if !initial_ancestors.contains(&c) {
+                            initial_ancestors.push(c);
+                        }
+                    }
+                }
+            } else if !initial_ancestors.contains(&deref_canon) {
+                initial_ancestors.push(deref_canon);
+            }
             let explicit_root_abs = is_explicit_dir.then(|| lexical_path.clone());
             let initial_root_abs = lexical_path.clone();
-            let mut dir_queue: Vec<(PathBuf, String)> = vec![(lexical_path, target_rel.clone())];
+            let mut dir_queue: Vec<(PathBuf, String, Vec<PathBuf>)> =
+                vec![(lexical_path, target_rel.clone(), initial_ancestors)];
 
-            while let Some((walk_root, rel_prefix)) = dir_queue.pop() {
+            while let Some((walk_root, rel_prefix, walk_ancestors)) = dir_queue.pop() {
                 let allow_collection_root =
                     (is_configured_testpath || is_explicit_dir) && walk_root == initial_root_abs;
                 for entry in WalkDir::new(&walk_root)
@@ -13997,7 +14015,7 @@ pub(crate) fn collect_matching_test_paths(
                                 (Some(gi), Some(exp_abs)) => {
                                     gi.is_ignored_below_explicit_dir(entry.path(), exp_abs, true)
                                 }
-                                (Some(gi), None) => gi.is_ignored(e.path(), true),
+                                (Some(gi), None) => gi.is_ignored(entry.path(), true),
                                 (None, _) => false,
                             };
                             if gi_blocked {
@@ -14007,8 +14025,27 @@ pub(crate) fn collect_matching_test_paths(
                                 fs::canonicalize(entry.path())
                                     .unwrap_or_else(|_| entry.path().to_path_buf()),
                             );
-                            if visited_canon_dirs.insert(target_canon) {
-                                dir_queue.push((entry.path().to_path_buf(), rel));
+                            let mut branch_ancestors = walk_ancestors.clone();
+                            if let Some(parent_path) = entry.path().parent()
+                                && let Ok(sub_rel) = parent_path.strip_prefix(&walk_root)
+                            {
+                                let mut cur_sub = walk_root.clone();
+                                for comp in sub_rel.components() {
+                                    if let std::path::Component::Normal(seg) = comp {
+                                        cur_sub.push(seg);
+                                        let c = clean_canonical_path(
+                                            fs::canonicalize(&cur_sub)
+                                                .unwrap_or_else(|_| cur_sub.clone()),
+                                        );
+                                        if !branch_ancestors.contains(&c) {
+                                            branch_ancestors.push(c);
+                                        }
+                                    }
+                                }
+                            }
+                            if !branch_ancestors.contains(&target_canon) {
+                                branch_ancestors.push(target_canon);
+                                dir_queue.push((entry.path().to_path_buf(), rel, branch_ancestors));
                             }
                             continue;
                         }
