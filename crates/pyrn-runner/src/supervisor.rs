@@ -11,7 +11,8 @@
 use crate::discovery::{
     DiscoveredFile, DiscoveryEnv, DiscoveryOptions, collect_file_conftest_scopes,
     compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
-    discover_test_files_with_options_and_env, merge_explicit_allowlists, normalize_ignore_entries,
+    discover_test_files_with_config_root_and_env, merge_explicit_allowlists,
+    normalize_ignore_entries,
 };
 use crate::isolation::{
     CacheLayout, CoverageReportKind, SELECTIVE_PYCACHE_BOOTSTRAP_PY, WorkerSandbox,
@@ -736,6 +737,12 @@ fn build_worker_boot_json(
                 .then(|| anchor.to_string_lossy().into_owned())
         }
     };
+    let trusted_config_root = spec
+        .config_file
+        .as_ref()
+        .and_then(|p| p.parent())
+        .filter(|dir| crate::is_trusted_ephemeral_config_dir(dir))
+        .map(|dir| dir.to_string_lossy().into_owned());
     json!({
         "host": spec.host,
         "port": spec.port,
@@ -744,6 +751,7 @@ fn build_worker_boot_json(
         "lane": lane.as_str(),
         "project_root": spec.project_root.to_string_lossy(),
         "config_file": spec.config_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "trusted_config_root": trusted_config_root,
         "conftest_seed_dir": effective_seed,
         "markers": spec.markers,
         "sqlite_template_path": spec.sqlite_template_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -1220,6 +1228,26 @@ pub async fn execute_cold_run_with_exclusions(
     Box::pin(execute_cold_run_inner(
         cfg,
         exclude_nodeids_by_file,
+        None,
+        None,
+        true,
+        None,
+    ))
+    .await
+}
+
+/// Execute a cold one-shot test run using an explicit authoritative `PyrnConfig` (e.g. from `--base`).
+pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
+) -> Result<RunReport> {
+    Box::pin(execute_cold_run_inner(
+        cfg,
+        exclude_nodeids_by_file,
+        auth_pyrn_cfg,
+        auth_base_cfg_dir,
         true,
         None,
     ))
@@ -1232,11 +1260,15 @@ pub async fn execute_cold_run_with_exclusions(
 pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
 ) -> Result<(RunReport, bool)> {
     let mut streamed_live = false;
     let report = Box::pin(execute_cold_run_inner(
         cfg,
         exclude_nodeids_by_file,
+        auth_pyrn_cfg,
+        auth_base_cfg_dir,
         false,
         Some(&mut streamed_live),
     ))
@@ -1247,6 +1279,8 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
 async fn execute_cold_run_inner(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
@@ -1258,7 +1292,10 @@ async fn execute_cold_run_inner(
     let effective_cov_sysmon = cfg.coverage_enabled();
 
     let t_disc = Instant::now();
-    let mut pyrn_cfg = PyrnConfig::load_from_dir(&cfg.project_root);
+    let mut pyrn_cfg = match auth_pyrn_cfg {
+        Some(auth) => auth.clone(),
+        None => PyrnConfig::try_load_from_dir(&cfg.project_root)?,
+    };
     let norm_ignores = normalize_ignore_entries(&cfg.project_root, &cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &cfg.ignore_globs);
     let merged_env = build_merged_normalized_env(&cfg.env_overrides);
@@ -1275,8 +1312,9 @@ async fn execute_cold_run_inner(
         crate::env_fp::env_get(&merged_env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
             .is_some_and(|v| !v.is_empty());
     let env_pythonpath = crate::env_fp::env_get(&merged_env, "PYTHONPATH").map(str::to_owned);
-    let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
+    let (discovered_files, resolved_targets) = discover_test_files_with_config_root_and_env(
         &cfg.project_root,
+        auth_base_cfg_dir,
         &cfg.targets,
         cfg.markers.as_deref(),
         &pyrn_cfg,
@@ -1511,7 +1549,14 @@ async fn execute_cold_run_inner(
                 .as_deref()
                 .and_then(|raw| extract_config_file_from_addopts(raw, &cfg.project_root))
         })
-        .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
+        .or_else(|| match auth_base_cfg_dir {
+            Some(base_dir) => PyrnConfig::detect_pytest_config_in_dir(base_dir).or_else(|| {
+                let stub = base_dir.join("pytest.ini");
+                let _ = std::fs::write(&stub, b"[pytest]\n");
+                Some(stub)
+            }),
+            None => PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root),
+        });
 
     let cov_shard_dir = if effective_cov_sysmon {
         let sandbox_root = prepare_short_sandbox_root()?;
@@ -1533,6 +1578,10 @@ async fn execute_cold_run_inner(
         None
     };
 
+    let spawn_config_is_trusted_base = config_file
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(crate::is_trusted_ephemeral_config_dir);
     let spawn_spec = WorkerSpawnSpec {
         project_root: cfg.project_root.clone(),
         python_exe: effective_python_exe.clone(),
@@ -1558,13 +1607,62 @@ async fn execute_cold_run_inner(
             .unwrap_or_default(),
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
-        extra_pytest_args: crate::discovery::effective_worker_pytest_args_with_env(
-            &cfg.project_root,
-            &pyrn_cfg,
-            cfg.config_file.as_deref(),
-            &cfg.extra_pytest_args,
-            env_addopts.as_deref(),
-        ),
+        extra_pytest_args: {
+            let mut worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
+                auth_base_cfg_dir.unwrap_or(&cfg.project_root),
+                &pyrn_cfg,
+                cfg.config_file.as_deref(),
+                &cfg.extra_pytest_args,
+                env_addopts.as_deref(),
+            );
+            if spawn_config_is_trusted_base && let Some(base_dir) = auth_base_cfg_dir {
+                let quote_ini_items = |items: &[String]| -> String {
+                    items
+                        .iter()
+                        .map(|s| {
+                            if s.chars().any(char::is_whitespace) {
+                                format!("\"{s}\"")
+                            } else {
+                                s.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let effective_worker = crate::discovery::resolve_effective_discovery_for_root(
+                    base_dir,
+                    &pyrn_cfg,
+                    cfg.config_file.as_deref(),
+                    &cfg.extra_pytest_args,
+                    env_addopts.as_deref(),
+                );
+                worker_extra_args.push("-o".to_owned());
+                worker_extra_args.push(format!(
+                    "python_files={}",
+                    quote_ini_items(&effective_worker.config.python_files)
+                ));
+                worker_extra_args.push("-o".to_owned());
+                worker_extra_args.push(format!(
+                    "python_classes={}",
+                    quote_ini_items(&effective_worker.config.python_classes)
+                ));
+                worker_extra_args.push("-o".to_owned());
+                worker_extra_args.push(format!(
+                    "python_functions={}",
+                    quote_ini_items(&effective_worker.config.python_functions)
+                ));
+                worker_extra_args.push("-o".to_owned());
+                worker_extra_args.push(format!(
+                    "pythonpath={}",
+                    quote_ini_items(&effective_worker.extra_pythonpath)
+                ));
+                crate::rebase_pythonpath_overrides_to_project_root(
+                    &mut worker_extra_args,
+                    &cfg.project_root,
+                );
+            }
+            worker_extra_args
+        },
         env_addopts_forwarded: true,
         env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,

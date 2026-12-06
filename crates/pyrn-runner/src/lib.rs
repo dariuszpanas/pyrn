@@ -83,7 +83,8 @@ use pyrn_core::cache::{CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::dynamic::{DynamicTraceIndex, base_nodeid};
 use pyrn_core::git_replay::{
-    git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+    GitBaseConfigSnapshot, git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+    load_git_base_config_snapshot,
 };
 use pyrn_core::graph::{
     ChangedFileSpec, DependencyGraph, EdgeKind, GraphConfig, ImpactResult,
@@ -324,10 +325,27 @@ pub async fn execute_unified_run_with_env(
     let orig_client_markers = run_cfg.markers.clone();
     let orig_client_config_file = run_cfg.config_file.clone();
     let orig_client_extra_args = run_cfg.extra_pytest_args.clone();
+    let mut base_config_tree_opt: Option<InMemoryTree> = None;
+    let mut preloaded_auth_pyrn_cfg: Option<PyrnConfig> = None;
+    if opts.tia
+        && let Some(base) = opts.base_ref.as_deref()
+    {
+        match load_git_base_config_snapshot(&project_root, base)? {
+            GitBaseConfigSnapshot::Commit(bt) => {
+                let auth_cfg = PyrnConfig::try_from_tree(&bt)?;
+                base_config_tree_opt = Some(bt);
+                preloaded_auth_pyrn_cfg = Some(auth_cfg);
+            }
+            GitBaseConfigSnapshot::EmptyTree | GitBaseConfigSnapshot::UnresolvableBase(_) => {}
+        }
+    }
+    let has_auth_base_cfg = base_config_tree_opt.is_some();
+    let use_daemon = opts.daemon && !has_auth_base_cfg;
+
     // Resolve inherited daemon defaults (`-m`, `-c`, `-- <extra_pytest_args>`, and active
     // `daemon_runtime_env_fp`) before discovery and every CAS lookup. Older daemons cannot
     // attest to this contract, so they remain executable without CAS.
-    let (daemon_marker_contract, daemon_startup_contract, daemon_status_rt_fp) = if opts.daemon
+    let (daemon_marker_contract, daemon_startup_contract, daemon_status_rt_fp) = if use_daemon
         && (opts.cache || opts.tia)
     {
         match daemon_status(
@@ -430,6 +448,7 @@ pub async fn execute_unified_run_with_env(
         ),
         None => None,
     };
+    let cand_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
     let resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
@@ -454,7 +473,8 @@ pub async fn execute_unified_run_with_env(
             }
             (rep, false)
         } else {
-            supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, None).await?
+            supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, None, None, None)
+                .await?
         };
 
         normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, false);
@@ -547,7 +567,8 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
-    let mut pyrn_cfg = PyrnConfig::load_from_dir(&project_root);
+    let raw_auth_base_cfg = preloaded_auth_pyrn_cfg.clone();
+    let mut pyrn_cfg = preloaded_auth_pyrn_cfg.unwrap_or_else(|| cand_pyrn_cfg.clone());
     let norm_ignores = normalize_ignore_entries(&project_root, &run_cfg.ignore);
     pyrn_cfg.extend_ignores(&norm_ignores, &run_cfg.ignore_globs);
     let norm_tia_exclude = normalize_ignore_entries(&project_root, &opts.tia_exclude);
@@ -575,12 +596,27 @@ pub async fn execute_unified_run_with_env(
     };
     let effective_interp_env = env_map.clone();
 
+    let env_addopts = env_fp::env_get(&env_map, "PYTEST_ADDOPTS");
+    let ephemeral_base_dir = if let Some(ref bt) = base_config_tree_opt
+        && !has_explicit_pytest_config_arg(
+            run_cfg.config_file.as_deref(),
+            &run_cfg.extra_pytest_args,
+            env_addopts,
+        ) {
+        Some(EphemeralConfigDir::from_tree(&layout.runtime_dir, bt)?)
+    } else {
+        None
+    };
+    let discovery_cfg_root = ephemeral_base_dir
+        .as_ref()
+        .map_or(project_root.as_path(), EphemeralConfigDir::path);
+
     let effective_discovery = discovery::resolve_effective_discovery_for_root(
-        &project_root,
+        discovery_cfg_root,
         &pyrn_cfg,
         run_cfg.config_file.as_deref(),
         &run_cfg.extra_pytest_args,
-        env_fp::env_get(&env_map, "PYTEST_ADDOPTS"),
+        env_addopts,
     );
     pyrn_cfg = effective_discovery.config.clone();
 
@@ -598,12 +634,36 @@ pub async fn execute_unified_run_with_env(
         &effective_discovery,
     );
     if effective_root_targets.len() == 1 && effective_root_targets[0] == "." {
-        graph_pyrn_cfg.testpaths.clear();
+        graph_pyrn_cfg.testpaths = vec![".".to_owned()];
     } else if effective_discovery.explicit_testpaths
         && graph_pyrn_cfg.testpaths.len() == 1
         && graph_pyrn_cfg.testpaths[0] == "tests"
     {
         graph_pyrn_cfg.testpaths[0] = "tests/".to_owned();
+    }
+    if !resolved_targets.is_empty() {
+        let target_roots = discovery::resolve_effective_discovery_targets(
+            &project_root,
+            &resolved_targets,
+            &effective_discovery,
+        );
+        for tr in target_roots {
+            if tr == "." {
+                if !graph_pyrn_cfg.testpaths.iter().any(|tp| tp == ".") {
+                    graph_pyrn_cfg.testpaths.push(".".to_owned());
+                }
+                continue;
+            }
+            let p = Path::new(&tr);
+            let rel = if p.is_absolute() {
+                env_fp::strip_prefix_portable(p, &project_root).unwrap_or_default()
+            } else {
+                normalize_rel_path(&tr)
+            };
+            if !rel.is_empty() && !graph_pyrn_cfg.testpaths.contains(&rel) {
+                graph_pyrn_cfg.testpaths.push(rel);
+            }
+        }
     }
 
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
@@ -857,14 +917,18 @@ pub async fn execute_unified_run_with_env(
     // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
     // CAS reads and seeding) when the interpreter environment or explicit config cannot be
     // fingerprinted soundly.
+    let auth_cfg_digest =
+        compute_authoritative_config_digest(base_config_tree_opt.as_ref().unwrap_or(&tree));
+    let auth_base_dir_for_fp = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
     let runtime_fp_opt = if opts.cache
         && !run_cfg.collect_only
-        && (!opts.daemon || daemon_startup_contract.is_some())
+        && (!use_daemon || daemon_startup_contract.is_some())
     {
         let indexed_repo_files: BTreeSet<String> =
             tree.paths().iter().map(|p| normalize_rel_path(p)).collect();
-        let computed = compute_runtime_env_fingerprint(
+        let computed = compute_runtime_env_fingerprint_with_auth_base(
             &project_root,
+            auth_base_dir_for_fp,
             &run_cfg.python_exe,
             run_cfg.config_file.as_deref(),
             &run_cfg.extra_pytest_args,
@@ -911,6 +975,7 @@ pub async fn execute_unified_run_with_env(
         compute_cas_env_fingerprint(
             &graph.env_fingerprint,
             runtime_fp,
+            &auth_cfg_digest,
             run_cfg.markers.as_deref(),
             run_cfg.keyword.as_deref(),
         )
@@ -921,6 +986,8 @@ pub async fn execute_unified_run_with_env(
         }
         compute_collection_env_fingerprint(
             &project_root,
+            auth_base_dir_for_fp,
+            base_config_tree_opt.as_ref(),
             &tree,
             &graph,
             &pyrn_cfg,
@@ -1180,7 +1247,7 @@ pub async fn execute_unified_run_with_env(
     // advertised `daemon_runtime_env_fp` does not match the client's computed runtime fingerprint
     // (for example, first run after environment/flag change or mismatched daemon runtime).
     if files_to_run.is_empty()
-        && opts.daemon
+        && use_daemon
         && !selected_files.is_empty()
         && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
             daemon_status_rt_fp.as_deref() != Some(client_rt_fp.as_str())
@@ -1201,7 +1268,7 @@ pub async fn execute_unified_run_with_env(
     let emit_ndjson_after = run_cfg.ndjson;
     let mut streamed_live_ndjson = false;
     let mut report = if files_to_run.is_empty() {
-        let mode_label = if opts.daemon {
+        let mode_label = if use_daemon {
             "warm-daemon+cas"
         } else {
             "cold+cas"
@@ -1222,7 +1289,7 @@ pub async fn execute_unified_run_with_env(
         rep.empty_collection_cached = empty_cached_count;
         rep.tia_parse_ms = tia_parse_ms;
         rep.tia_graph_ms = tia_graph_ms;
-        if opts.daemon {
+        if use_daemon {
             rep.daemon_marker_selection = daemon_marker_contract.clone();
             rep.daemon_startup_contract = daemon_startup_contract.clone();
             rep.daemon_runtime_env_fp = daemon_status_rt_fp.clone();
@@ -1232,7 +1299,7 @@ pub async fn execute_unified_run_with_env(
         rep
     } else {
         let mut exec_cfg = run_cfg.clone();
-        if opts.daemon {
+        if use_daemon {
             // Send raw client overrides so the daemon merges its startup `-m`, `-c`, and `--`
             // defaults once and attests the effective contract back on `RunReport`.
             exec_cfg.markers = orig_client_markers.clone();
@@ -1241,7 +1308,7 @@ pub async fn execute_unified_run_with_env(
         }
         // On cold runs, pass the exact resolved absolute interpreter path and environment
         // overrides that were fingerprinted so worker execution always matches the CAS key.
-        if !opts.daemon {
+        if !use_daemon {
             if let Some((ref interp_fp, _)) = runtime_fp_opt {
                 exec_cfg.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
             }
@@ -1313,11 +1380,12 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.trace = true;
         }
         let can_stream_cold_live =
-            emit_ndjson_after && !opts.daemon && cached_count == 0 && empty_cached_count == 0;
+            emit_ndjson_after && !use_daemon && cached_count == 0 && empty_cached_count == 0;
         exec_cfg.ndjson = can_stream_cold_live;
 
+        let auth_base_dir_arg = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
         let exclude_arg = (!exclude_by_file.is_empty()).then_some(&exclude_by_file);
-        let mut rep = if opts.daemon {
+        let mut rep = if use_daemon {
             let r = execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?;
             verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
             verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
@@ -1326,13 +1394,23 @@ pub async fn execute_unified_run_with_env(
             }
             r
         } else if can_stream_cold_live {
-            let (r, streamed) =
-                supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, exclude_arg)
-                    .await?;
+            let (r, streamed) = supervisor::execute_cold_run_with_exclusions_defer_finish(
+                &exec_cfg,
+                exclude_arg,
+                raw_auth_base_cfg.as_ref(),
+                auth_base_dir_arg,
+            )
+            .await?;
             streamed_live_ndjson = streamed;
             r
         } else {
-            execute_cold_run_with_exclusions(&exec_cfg, exclude_arg).await?
+            supervisor::execute_cold_run_with_exclusions_and_auth_config(
+                &exec_cfg,
+                exclude_arg,
+                raw_auth_base_cfg.as_ref(),
+                auth_base_dir_arg,
+            )
+            .await?
         };
 
         // Fail-closed dynamic-plugin or daemon-runtime-fingerprint mismatch fallback: if any
@@ -1340,7 +1418,7 @@ pub async fn execute_unified_run_with_env(
         // daemon's executed `daemon_runtime_env_fp` differed from the client CAS fingerprint)
         // while CAS or empty-collection hits skipped or excluded tests, re-run all selected files
         // cleanly without cache exclusions and merge preserving Pass 1 failures.
-        let daemon_rt_fp_mismatch = opts.daemon
+        let daemon_rt_fp_mismatch = use_daemon
             && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
                 rep.daemon_runtime_env_fp.as_deref() != Some(client_rt_fp.as_str())
             });
@@ -1362,13 +1440,19 @@ pub async fn execute_unified_run_with_env(
                 .collect();
             fallback_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.clone();
 
-            let pass2 = if opts.daemon {
+            let pass2 = if use_daemon {
                 let r = execute_via_daemon_with_exclusions(&fallback_cfg, None).await?;
                 verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
                 verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
                 r
             } else {
-                execute_cold_run_with_exclusions(&fallback_cfg, None).await?
+                supervisor::execute_cold_run_with_exclusions_and_auth_config(
+                    &fallback_cfg,
+                    None,
+                    raw_auth_base_cfg.as_ref(),
+                    auth_base_dir_arg,
+                )
+                .await?
             };
             let had_dyn_plugin = rep.dynamic_plugin_registered || pass2.dynamic_plugin_registered;
             rep = merge_fallback_run_reports(rep, pass2, run_cfg.reruns);
@@ -1437,6 +1521,12 @@ pub async fn execute_unified_run_with_env(
 
     let mut effective_opt_cfg = run_cfg.clone();
     effective_opt_cfg.env_overrides = combined_overrides.clone();
+    if let Some(ref eph) = ephemeral_base_dir {
+        effective_opt_cfg.config_file = Some(
+            PyrnConfig::detect_pytest_config_in_dir(eph.path())
+                .unwrap_or_else(|| eph.path().join("pytest.ini")),
+        );
+    }
     normalize_report_exit_code_and_errors(
         &mut report,
         &resolved_targets,
@@ -1475,7 +1565,7 @@ pub async fn execute_unified_run_with_env(
             .iter()
             .any(|reason| reason.contains("daemon_untraced_imports"))
     });
-    let daemon_traced_from_boot = if opts.daemon {
+    let daemon_traced_from_boot = if use_daemon {
         !daemon_has_untraced_taint
             && !daemon_untraced_marker_matches(&layout, &project_root, &run_cfg).await
     } else {
@@ -1491,7 +1581,7 @@ pub async fn execute_unified_run_with_env(
             "pyrn warning: skipping CAS seeding (fail-closed) because PEP 669 `sys.monitoring` was unavailable in the Python worker runtime (Python >= 3.12 with a free monitoring tool ID is required)."
         );
     }
-    let daemon_env_matches = if opts.daemon {
+    let daemon_env_matches = if use_daemon {
         daemon_traced_from_boot
             && daemon_marker_contract.is_some()
             && daemon_startup_contract.is_some()
@@ -1762,6 +1852,7 @@ pub async fn execute_unified_run_with_env(
                     let tier_cas_env_fp = compute_cas_env_fingerprint(
                         &tier_graph.env_fingerprint,
                         client_rt_fp,
+                        &auth_cfg_digest,
                         run_cfg.markers.as_deref(),
                         run_cfg.keyword.as_deref(),
                     );
@@ -1821,7 +1912,7 @@ pub async fn execute_unified_run_with_env(
         cas_opt.as_mut(),
         collection_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
-    ) && !opts.daemon
+    ) && !use_daemon
         && !sysmon_unavailable_in_worker
         && !run_cfg.collect_only
         && !run_cfg.last_failed
@@ -1896,11 +1987,14 @@ pub async fn execute_unified_run_with_env(
                     let tier_cas_env_fp = compute_cas_env_fingerprint(
                         &tier_graph.env_fingerprint,
                         client_rt_fp,
+                        &auth_cfg_digest,
                         run_cfg.markers.as_deref(),
                         run_cfg.keyword.as_deref(),
                     );
                     let Some(tier_coll_env_fp) = compute_collection_env_fingerprint(
                         &project_root,
+                        auth_base_dir_for_fp,
+                        base_config_tree_opt.as_ref(),
                         &tree,
                         tier_graph,
                         &pyrn_cfg,
@@ -1983,6 +2077,141 @@ pub async fn execute_unified_run_with_env(
         resource_budget,
         cas_reads_bypassed,
     })
+}
+
+fn trusted_ephemeral_config_dirs() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>>
+{
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub(crate) fn is_trusted_ephemeral_config_dir(dir: &Path) -> bool {
+    let canon = clean_canonical_path(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    trusted_ephemeral_config_dirs()
+        .lock()
+        .is_ok_and(|set| set.contains(&canon))
+}
+
+pub(crate) fn rebase_pythonpath_overrides_to_project_root(
+    args: &mut [String],
+    project_root: &Path,
+) {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--" {
+            break;
+        }
+        if args[i] == "-o" || args[i] == "--override-ini" {
+            if let Some(spec) = args.get(i + 1).cloned()
+                && let Some(rebased) = rebase_override_ini_pythonpath_spec(&spec, project_root)
+            {
+                args[i + 1] = rebased;
+            }
+            i += 2;
+            continue;
+        } else if let Some(spec) = args[i].strip_prefix("-o=") {
+            if let Some(rebased) = rebase_override_ini_pythonpath_spec(spec, project_root) {
+                args[i] = format!("-o={rebased}");
+            }
+        } else if let Some(spec) = args[i].strip_prefix("--override-ini=") {
+            if let Some(rebased) = rebase_override_ini_pythonpath_spec(spec, project_root) {
+                args[i] = format!("--override-ini={rebased}");
+            }
+        } else if args[i].starts_with("-o") && !args[i].starts_with("--") && args[i].len() > 2 {
+            let spec = &args[i][2..];
+            if let Some(rebased) = rebase_override_ini_pythonpath_spec(spec, project_root) {
+                args[i] = format!("-o{rebased}");
+            }
+        }
+        i += 1;
+    }
+}
+
+fn rebase_override_ini_pythonpath_spec(spec: &str, project_root: &Path) -> Option<String> {
+    let (k, v) = spec.split_once('=')?;
+    if !k.trim().eq_ignore_ascii_case("pythonpath") {
+        return None;
+    }
+    let rebased_entries: Vec<String> = discovery::split_shell_tokens(v)
+        .into_iter()
+        .filter(|tok| !tok.is_empty())
+        .map(|entry| {
+            let candidate = Path::new(&entry);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                project_root.join(candidate)
+            };
+            let s = full.to_string_lossy().replace('\\', "/");
+            if s.chars().any(char::is_whitespace) {
+                format!("\"{s}\"")
+            } else {
+                s
+            }
+        })
+        .collect();
+    Some(format!("pythonpath={}", rebased_entries.join(" ")))
+}
+
+struct EphemeralConfigDir {
+    dir: PathBuf,
+    canon: PathBuf,
+}
+
+impl EphemeralConfigDir {
+    fn from_tree(parent: &Path, tree: &InMemoryTree) -> Result<Self> {
+        let mut entropy = [0u8; 8];
+        let _ = getrandom::fill(&mut entropy);
+        let mut hex = String::with_capacity(16);
+        for b in entropy {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let dir = parent.join(format!("base-cfg-{hex}"));
+        fs::create_dir_all(&dir)?;
+        for rel in tree.paths() {
+            if let Some(bytes) = tree.get(rel) {
+                if let Some(sub) = Path::new(rel)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(dir.join(sub))?;
+                }
+                fs::write(dir.join(rel), bytes)?;
+            }
+        }
+        let canon = clean_canonical_path(fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()));
+        if let Ok(mut set) = trusted_ephemeral_config_dirs().lock() {
+            set.insert(canon.clone());
+        }
+        Ok(Self { dir, canon })
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for EphemeralConfigDir {
+    fn drop(&mut self) {
+        if let Ok(mut set) = trusted_ephemeral_config_dirs().lock() {
+            set.remove(&self.canon);
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn has_explicit_pytest_config_arg(
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+) -> bool {
+    if config_file.is_some() || discovery::has_explicit_config_file_arg(extra_pytest_args) {
+        return true;
+    }
+    env_addopts
+        .is_some_and(|s| discovery::has_explicit_config_file_arg(&discovery::split_shell_tokens(s)))
 }
 
 fn lower_tiers_to_dual_seed(effective_tier: ConfidenceTier) -> &'static [ConfidenceTier] {
@@ -2185,8 +2414,27 @@ fn scan_pytest_arg_slice_for_configs(
 /// or `-o pythonpath=...` overrides.
 /// Returns `(false, None)` (fail closed) if a referenced config file cannot be read, if `--rootdir`
 /// or `addopts` alter config/`pythonpath` resolution, or if `pythonpath` syntax cannot be parsed.
+#[cfg(test)]
 fn hash_explicit_pytest_configs(
     project_root: &Path,
+    config_file: Option<&Path>,
+    env_addopts_tokens: &[String],
+    extra_pytest_args: &[String],
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+) -> (bool, Option<String>) {
+    hash_explicit_pytest_configs_with_auth_base(
+        project_root,
+        None,
+        config_file,
+        env_addopts_tokens,
+        extra_pytest_args,
+        indexed_repo_py_files,
+    )
+}
+
+fn hash_explicit_pytest_configs_with_auth_base(
+    project_root: &Path,
+    auth_base_cfg_dir: Option<&Path>,
     config_file: Option<&Path>,
     env_addopts_tokens: &[String],
     extra_pytest_args: &[String],
@@ -2262,8 +2510,17 @@ fn hash_explicit_pytest_configs(
     // Even without an explicit `-c`, an auto-detected pytest config (`pytest.toml`, `.pytest.toml`,
     // `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`) may declare
     // `pythonpath = .venv/src/dep` or a gitignored/excluded directory outside `InMemoryTree`.
+    // When `--tia --base` materializes an authoritative base-config snapshot (`auth_base_cfg_dir`),
+    // inspect that snapshot while stripping `auto_detect_canon` and resolving relative `pythonpath`
+    // entries against `project_canon` so random temp-dir names never perturb CAS keys.
     if explicit_cfg_paths.is_empty() {
-        let Some(auto_cfg_opt) = detect_effective_pytest_config(&project_canon) else {
+        let auto_detect_canon = match auth_base_cfg_dir {
+            Some(base_dir) => clean_canonical_path(
+                fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf()),
+            ),
+            None => project_canon.clone(),
+        };
+        let Some(auto_cfg_opt) = detect_effective_pytest_config(&auto_detect_canon) else {
             return (false, None);
         };
         if let Some(auto_cfg) = auto_cfg_opt {
@@ -2271,7 +2528,11 @@ fn hash_explicit_pytest_configs(
             let Ok(bytes) = fs::read(&auto_cfg) else {
                 return (false, None);
             };
-            let cfg_dir = auto_cfg.parent().unwrap_or(&project_canon).to_path_buf();
+            let cfg_dir = if auth_base_cfg_dir.is_some() {
+                project_canon.clone()
+            } else {
+                auto_cfg.parent().unwrap_or(&project_canon).to_path_buf()
+            };
             effective_cfg_dir = Some(cfg_dir.clone());
             let text = String::from_utf8_lossy(&bytes);
             let Some(entries) = parse_pytest_config_pythonpath(&auto_cfg, &text) else {
@@ -2281,7 +2542,7 @@ fn hash_explicit_pytest_configs(
                 let p = PathBuf::from(&entry);
                 resolved_pythonpaths.push(if p.is_absolute() { p } else { cfg_dir.join(p) });
             }
-            if let Some(rel) = env_fp::strip_prefix_portable(&auto_cfg, &project_canon) {
+            if let Some(rel) = env_fp::strip_prefix_portable(&auto_cfg, &auto_detect_canon) {
                 hasher.update(b"loc:auto\0");
                 hasher.update(&(rel.len() as u64).to_le_bytes());
                 hasher.update(rel.as_bytes());
@@ -2301,6 +2562,7 @@ fn hash_explicit_pytest_configs(
         let Some(entries) = split_simple_ini_pythonpath(&raw_val) else {
             return (false, None);
         };
+        resolved_pythonpaths.clear();
         for entry in entries {
             let p = PathBuf::from(&entry);
             resolved_pythonpaths.push(if p.is_absolute() {
@@ -2407,14 +2669,27 @@ fn detect_effective_pytest_config(project_canon: &Path) -> Option<Option<PathBuf
     Some(fallback_pyproject)
 }
 
+fn ini_section_header_name(line: &str) -> Option<&str> {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let header = trimmed
+        .split(['#', ';'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end();
+    header
+        .ends_with(']')
+        .then(|| header[1..header.len() - 1].trim())
+}
+
 fn ini_has_section(text: &str, target_lower: &str) -> bool {
     text.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with('[')
-            && trimmed.ends_with(']')
-            && trimmed[1..trimmed.len() - 1]
-                .trim()
-                .eq_ignore_ascii_case(target_lower)
+        ini_section_header_name(line).is_some_and(|sec| sec.eq_ignore_ascii_case(target_lower))
     })
 }
 
@@ -2497,8 +2772,8 @@ fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
             i += 1;
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+        if let Some(sec_raw) = ini_section_header_name(line) {
+            let sec = sec_raw.to_ascii_lowercase();
             in_pytest_section = sec == "pytest" || sec == "tool:pytest";
             i += 1;
             continue;
@@ -2512,6 +2787,9 @@ fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
             let is_pythonpath = key.eq_ignore_ascii_case("pythonpath");
             let is_addopts = key.eq_ignore_ascii_case("addopts");
             if is_pythonpath || is_addopts {
+                // Match pytest's `iniconfig` parser (which preserves inline `#` and `;` tokens on
+                // option values while skipping full-line comments) so CAS fingerprints hash every
+                // directory that pytest actually adds to `sys.path`.
                 let mut combined = line[sep_idx + 1..].trim().to_owned();
                 i += 1;
                 while i < lines.len() {
@@ -2523,7 +2801,9 @@ fn parse_ini_pythonpath(text: &str) -> Option<Vec<String>> {
                     if cont.starts_with(' ') || cont.starts_with('\t') {
                         let ct = cont.trim();
                         if !ct.starts_with('#') && !ct.starts_with(';') {
-                            combined.push(' ');
+                            if !combined.is_empty() {
+                                combined.push(' ');
+                            }
                             combined.push_str(ct);
                         }
                         i += 1;
@@ -2621,9 +2901,30 @@ pub(crate) fn compute_runtime_env_fingerprint(
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
 ) -> Option<(InterpreterEnvFingerprint, String)> {
-    let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
-    let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs(
+    compute_runtime_env_fingerprint_with_auth_base(
         project_root,
+        None,
+        python_exe,
+        config_file,
+        extra_pytest_args,
+        env_map,
+        indexed_repo_py_files,
+    )
+}
+
+fn compute_runtime_env_fingerprint_with_auth_base(
+    project_root: &Path,
+    auth_base_cfg_dir: Option<&Path>,
+    python_exe: &str,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_map: &BTreeMap<String, String>,
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+) -> Option<(InterpreterEnvFingerprint, String)> {
+    let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
+    let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs_with_auth_base(
+        project_root,
+        auth_base_cfg_dir,
         config_file,
         &env_addopts_tokens,
         extra_pytest_args,
@@ -2665,9 +2966,30 @@ pub(crate) fn compute_runtime_env_fingerprint(
     Some((interp_fp, rt_fp))
 }
 
+fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"pyrn.auth-root-cfg.v1\0");
+    for rel in pyrn_core::AUTHORITATIVE_CONFIG_PATHS {
+        h.update(&(rel.len() as u64).to_le_bytes());
+        h.update(rel.as_bytes());
+        match cfg_tree.get(rel) {
+            Some(bytes) => {
+                h.update(&[1u8]);
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
 fn compute_cas_env_fingerprint(
     base_env_fp: &str,
     runtime_env_fp: &str,
+    auth_cfg_digest: &str,
     markers: Option<&str>,
     keyword: Option<&str>,
 ) -> String {
@@ -2676,12 +2998,14 @@ fn compute_cas_env_fingerprint(
         hasher.update(&(data.len() as u64).to_le_bytes());
         hasher.update(data);
     };
-    write_lp(&mut h, b"pyrn.cas-env.v3");
+    write_lp(&mut h, b"pyrn.cas-env.v4");
     // Invalidate passes/empty-collection records created before completion hooks
     // were finalized and excluded from caching, before attempting any lookup.
     write_lp(&mut h, b"pyrn.session-completion.v1");
     write_lp(&mut h, base_env_fp.as_bytes());
     write_lp(&mut h, runtime_env_fp.as_bytes());
+    write_lp(&mut h, b"auth_cfg");
+    write_lp(&mut h, auth_cfg_digest.as_bytes());
     match markers {
         Some(m) => {
             write_lp(&mut h, b"m:set");
@@ -3390,8 +3714,8 @@ fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
             i += 1;
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+        if let Some(sec_raw) = ini_section_header_name(line) {
+            let sec = sec_raw.to_ascii_lowercase();
             in_pytest_section = sec == "pytest" || sec == "tool:pytest";
             i += 1;
             continue;
@@ -3413,7 +3737,9 @@ fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
                 if cont.starts_with(' ') || cont.starts_with('\t') {
                     let ct = cont.trim();
                     if !ct.starts_with('#') && !ct.starts_with(';') {
-                        combined.push(' ');
+                        if !combined.is_empty() {
+                            combined.push(' ');
+                        }
                         combined.push_str(ct);
                     }
                     i += 1;
@@ -3930,10 +4256,7 @@ fn dir_has_any_pytest_config(dir: &Path) -> bool {
         let Ok(text) = fs::read_to_string(&tox) else {
             return true;
         };
-        if text
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("[pytest]"))
-        {
+        if ini_has_section(&text, "pytest") {
             return true;
         }
     }
@@ -3942,10 +4265,7 @@ fn dir_has_any_pytest_config(dir: &Path) -> bool {
         let Ok(text) = fs::read_to_string(&setup) else {
             return true;
         };
-        if text
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("[tool:pytest]"))
-        {
+        if ini_has_section(&text, "tool:pytest") {
             return true;
         }
     }
@@ -3976,6 +4296,8 @@ fn pyproject_has_native_pytest9_table(project_canon: &Path) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn compute_collection_env_fingerprint(
     project_root: &Path,
+    auth_base_cfg_dir: Option<&Path>,
+    auth_base_cfg_tree: Option<&InMemoryTree>,
     tree: &InMemoryTree,
     graph: &DependencyGraph,
     pyrn_cfg: &PyrnConfig,
@@ -3993,21 +4315,26 @@ fn compute_collection_env_fingerprint(
         return None;
     }
     let project_canon = clean_canonical_path(fs::canonicalize(project_root).ok()?);
+    let cfg_root_canon = match auth_base_cfg_dir {
+        Some(d) => clean_canonical_path(fs::canonicalize(d).ok()?),
+        None => project_canon.clone(),
+    };
+    let cfg_tree = auth_base_cfg_tree.unwrap_or(tree);
     // Fail closed when pytest 9 native TOML config tables/files are active until PyrnConfig
     // parses their `python_files`/`python_classes`/`python_functions` options directly, or when
     // the active root pytest config is unindexed (e.g. gitignored), or when no root config is
     // present and an ancestor directory above `project_canon` supplies an inherited pytest config.
-    if project_canon.join("pytest.toml").is_file()
-        || project_canon.join(".pytest.toml").is_file()
-        || pyproject_has_native_pytest9_table(&project_canon)
+    if cfg_root_canon.join("pytest.toml").is_file()
+        || cfg_root_canon.join(".pytest.toml").is_file()
+        || pyproject_has_native_pytest9_table(&cfg_root_canon)
     {
         return None;
     }
     match pyrn_cfg.pytest_config_source.as_deref() {
         Some(cfg_rel) => {
-            tree.get(cfg_rel)?;
+            cfg_tree.get(cfg_rel)?;
             let cfg_addopts = discovery::sanitize_pytest_addopts_tokens(
-                &extract_config_addopts_tokens(&project_canon.join(cfg_rel)),
+                &extract_config_addopts_tokens(&cfg_root_canon.join(cfg_rel)),
                 false,
             );
             if extra_args_disallow_collection_empty_cache(&cfg_addopts) {
@@ -4015,10 +4342,11 @@ fn compute_collection_env_fingerprint(
             }
         }
         None => {
-            if project_canon
-                .ancestors()
-                .skip(1)
-                .any(dir_has_any_pytest_config)
+            if auth_base_cfg_dir.is_none()
+                && project_canon
+                    .ancestors()
+                    .skip(1)
+                    .any(dir_has_any_pytest_config)
             {
                 return None;
             }
@@ -5135,5 +5463,36 @@ mod cas_config_tests {
         ];
         let full = collect_executed_full_files(&complete, &resolved, &run_cfg, None, None);
         assert!(full.contains("tests/test_early_exit.py"));
+    }
+
+    #[test]
+    fn ini_iniconfig_parity_hashes_trailing_pythonpath_tokens_after_hash_and_header_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let ext_dep = tmp.path().join("ext_dep");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::create_dir_all(&ext_dep).unwrap();
+        fs::write(proj.join("src/mod_a.py"), "X = 1\n").unwrap();
+        fs::write(ext_dep.join("ext_mod.py"), "Y = 1\n").unwrap();
+        let ext_s = ext_dep.to_string_lossy().replace('\\', "/");
+        fs::write(
+            proj.join("tox.ini"),
+            format!("[pytest] # inline header comment\npythonpath = src # {ext_s}\n"),
+        )
+        .unwrap();
+
+        let (ok1, h1) = hash_explicit_pytest_configs(&proj, None, &[], &[], None);
+        assert!(ok1 && h1.is_some());
+        assert!(dir_has_any_pytest_config(&proj));
+
+        // Modifying Python code inside `ext_dep` after `#` MUST invalidate the CAS config hash
+        // because pytest's `iniconfig` preserves `#` and `ext_dep` in `pythonpath`.
+        fs::write(ext_dep.join("ext_mod.py"), "Y = 2\n").unwrap();
+        let (ok2, h2) = hash_explicit_pytest_configs(&proj, None, &[], &[], None);
+        assert!(ok2 && h2.is_some());
+        assert_ne!(
+            h1, h2,
+            "editing external pythonpath directory after `#` in INI must invalidate CAS fingerprint"
+        );
     }
 }

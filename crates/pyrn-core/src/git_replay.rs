@@ -20,7 +20,7 @@ use crate::graph::{
 };
 use crate::parser::{ChangedSymbols, diff_python_symbols, parse_python_file};
 use crate::receipt::ConfidenceTier;
-use crate::tree::{DOMAIN_RAW_BLOB, blake3_domain_hex, normalize_rel_path};
+use crate::tree::{DOMAIN_RAW_BLOB, InMemoryTree, blake3_domain_hex, normalize_rel_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitReplayRow {
@@ -200,6 +200,256 @@ fn any_path_was_gitlink_at_base(
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .any(|line| line.starts_with("160000 commit "))
+}
+
+/// Root configuration files consulted by [`PyrnConfig`] and test discovery.
+pub const AUTHORITATIVE_CONFIG_PATHS: &[&str] = &[
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+    "pyrn.toml",
+    ".pyrn.toml",
+];
+
+/// Snapshot of root configuration blobs read from a resolved Git base revision.
+#[derive(Debug, Clone)]
+pub enum GitBaseConfigSnapshot {
+    /// Non-empty base commit; holds whichever of [`AUTHORITATIVE_CONFIG_PATHS`] existed at base.
+    Commit(InMemoryTree),
+    /// Resolved base commit (or monorepo subdirectory) had an empty tree at base.
+    EmptyTree,
+    /// `base_ref` itself could not be resolved (e.g. non-git archive or missing shallow-clone ref).
+    UnresolvableBase(String),
+}
+
+/// Read authoritative root configuration blobs at `base_ref` (via `git merge-base <base_ref> HEAD`
+/// when `base_ref != "HEAD"`) in a single read-only `git cat-file --batch` call.
+pub fn load_git_base_config_snapshot(
+    repo_root: &Path,
+    base_ref: &str,
+) -> Result<GitBaseConfigSnapshot> {
+    let resolved_base = match resolve_git_base_ref(repo_root, base_ref) {
+        Ok(sha) => sha,
+        Err(err) => return Ok(GitBaseConfigSnapshot::UnresolvableBase(err.to_string())),
+    };
+    let git_prefix = git_repo_prefix(repo_root);
+    let tree_spec = if git_prefix.is_empty() {
+        format!("{resolved_base}^{{tree}}")
+    } else {
+        let trimmed = git_prefix.trim_end_matches('/');
+        format!("{resolved_base}:{trimmed}")
+    };
+    let tree_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", &tree_spec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .with_context(|| format!("failed to inspect base tree {tree_spec}"))?;
+    if !tree_out.status.success() {
+        return Ok(GitBaseConfigSnapshot::EmptyTree);
+    }
+    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+    if tree_sha == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        || tree_sha == "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+    {
+        return Ok(GitBaseConfigSnapshot::EmptyTree);
+    }
+    let ls_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-tree", "--full-tree", "-z", &tree_sha])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .with_context(|| format!("failed to list base tree {tree_sha}"))?;
+    if !ls_out.status.success() {
+        anyhow::bail!(
+            "git ls-tree failed for {tree_sha}: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        );
+    }
+    let mut root_modes: BTreeMap<String, String> = BTreeMap::new();
+    for entry in ls_out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        if let Some(tab_idx) = entry.iter().position(|&b| b == b'\t') {
+            let meta = String::from_utf8_lossy(&entry[..tab_idx]);
+            let name = String::from_utf8_lossy(&entry[tab_idx + 1..]);
+            if let Some(mode) = meta.split_whitespace().next() {
+                root_modes.insert(name.into_owned(), mode.to_owned());
+            }
+        }
+    }
+
+    let mut regular_paths: Vec<&str> = Vec::new();
+    let mut regular_specs: Vec<String> = Vec::new();
+    let mut symlink_paths: Vec<&str> = Vec::new();
+    for &p in AUTHORITATIVE_CONFIG_PATHS {
+        match root_modes.get(p).map(String::as_str) {
+            Some("100644" | "100755") => {
+                regular_paths.push(p);
+                regular_specs.push(format!("{resolved_base}:{git_prefix}{p}"));
+            }
+            Some("120000") => {
+                symlink_paths.push(p);
+            }
+            _ => {}
+        }
+    }
+
+    let mut tree = InMemoryTree::default();
+    if !regular_specs.is_empty() {
+        let blobs = git_cat_file_batch_strict(repo_root, &regular_specs)?;
+        for (path, blob_opt) in regular_paths.into_iter().zip(blobs) {
+            if let Some(bytes) = blob_opt {
+                tree.insert(path, bytes);
+            }
+        }
+    }
+    for path in symlink_paths {
+        let start_git_rel = format!("{git_prefix}{path}");
+        if let Some(bytes) =
+            resolve_git_symlink_config_blob(repo_root, &resolved_base, &start_git_rel)?
+        {
+            tree.insert(path, bytes);
+        }
+    }
+    Ok(GitBaseConfigSnapshot::Commit(tree))
+}
+
+/// Look up the Git tree-entry mode (`100644`, `100755`, `120000`, `040000`, `160000`) of the
+/// repository-root-relative path `git_rel` at `resolved_base`, or `None` when no entry exists.
+fn git_tree_entry_mode(
+    repo_root: &Path,
+    resolved_base: &str,
+    git_rel: &str,
+) -> Result<Option<String>> {
+    let ls_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-tree", "--full-tree", "-z", resolved_base, "--", git_rel])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .with_context(|| format!("failed to inspect base tree entry {git_rel}"))?;
+    if !ls_out.status.success() {
+        anyhow::bail!(
+            "git ls-tree failed for {git_rel}: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        );
+    }
+    for entry in ls_out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        if let Some(tab_idx) = entry.iter().position(|&b| b == b'\t') {
+            let name = String::from_utf8_lossy(&entry[tab_idx + 1..]);
+            if name == git_rel {
+                let meta = String::from_utf8_lossy(&entry[..tab_idx]);
+                return Ok(meta.split_whitespace().next().map(str::to_owned));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve a symlinked authoritative configuration file at `resolved_base`, following Git
+/// symlinks (`120000`) in EVERY path component (including symlinked parent directories such as
+/// `pytest.ini -> config_alias/pytest.ini` with `config_alias -> config`). Returns `Ok(None)` only
+/// for genuinely dangling targets, and errors on escapes, cycles, or excessive hops so callers
+/// never silently fall back to candidate-controlled configuration.
+fn resolve_git_symlink_config_blob(
+    repo_root: &Path,
+    resolved_base: &str,
+    start_git_rel: &str,
+) -> Result<Option<Vec<u8>>> {
+    const MAX_SYMLINK_HOPS: usize = 16;
+    let mut parts: Vec<String> = start_git_rel
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_owned)
+        .collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut hops = 0usize;
+
+    'restart: loop {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        if !visited.insert(parts.join("/")) {
+            anyhow::bail!(
+                "symlink cycle detected resolving authoritative config '{start_git_rel}'"
+            );
+        }
+        for idx in 0..parts.len() {
+            let prefix = parts[..=idx].join("/");
+            let is_last = idx + 1 == parts.len();
+            match git_tree_entry_mode(repo_root, resolved_base, &prefix)?.as_deref() {
+                None => return Ok(None),
+                Some("040000") if !is_last => {}
+                Some("100644" | "100755") if is_last => {
+                    let blob_spec = format!("{resolved_base}:{prefix}");
+                    let mut resolved = git_cat_file_batch_strict(repo_root, &[blob_spec])?;
+                    return Ok(resolved.pop().flatten());
+                }
+                Some("120000") => {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        anyhow::bail!(
+                            "symlink hop limit exceeded resolving authoritative config '{start_git_rel}'"
+                        );
+                    }
+                    let link_spec = format!("{resolved_base}:{prefix}");
+                    let mut blobs = git_cat_file_batch_strict(repo_root, &[link_spec])?;
+                    let Some(Some(target_bytes)) = blobs.pop() else {
+                        anyhow::bail!("unreadable symlink '{prefix}' in authoritative config path");
+                    };
+                    let target_raw = std::str::from_utf8(&target_bytes)
+                        .with_context(|| {
+                            format!("non-UTF-8 symlink target for authoritative config {prefix}")
+                        })?
+                        .trim_end_matches(['\r', '\n']);
+                    if target_raw.is_empty() || target_raw.contains('\0') {
+                        anyhow::bail!(
+                            "invalid empty/NUL symlink target for authoritative config {prefix}"
+                        );
+                    }
+                    let target_norm = target_raw.replace('\\', "/");
+                    if target_norm.starts_with('/')
+                        || target_norm.as_bytes().get(1).is_some_and(|&b| b == b':')
+                    {
+                        anyhow::bail!(
+                            "authoritative config symlink '{prefix}' points outside repository ('{target_raw}')"
+                        );
+                    }
+                    // Splice the link target relative to the link's parent directory, then append
+                    // the remaining unresolved components and restart resolution from the root.
+                    let mut next: Vec<String> = parts[..idx].to_vec();
+                    for seg in target_norm.split('/') {
+                        if seg.is_empty() || seg == "." {
+                            continue;
+                        }
+                        if seg == ".." {
+                            if next.pop().is_none() {
+                                anyhow::bail!(
+                                    "authoritative config symlink '{prefix}' escapes repository root ('{target_raw}')"
+                                );
+                            }
+                        } else {
+                            next.push(seg.to_owned());
+                        }
+                    }
+                    next.extend(parts[idx + 1..].iter().cloned());
+                    parts = next;
+                    continue 'restart;
+                }
+                // Submodule gitlinks, files used as directories, or directories at the leaf.
+                Some(_) => return Ok(None),
+            }
+        }
+        return Ok(None);
+    }
 }
 
 /// Inspect whether any of `paths` indicated Django at `base_ref` (via `merge-base` when
@@ -1017,9 +1267,22 @@ pub fn git_common_dir(repo_root: &Path) -> Option<std::path::PathBuf> {
 }
 
 fn git_repo_prefix(repo_root: &Path) -> String {
-    if let Some((_, prefix)) = git_shared_repo_identity(repo_root) {
-        return prefix;
+    // Callers join this prefix directly with repo-relative paths (`{prefix}{path}`), so always
+    // return `""` at the repository root or a `/`-terminated subdirectory prefix (`pkg/`),
+    // matching `git rev-parse --show-prefix` regardless of which resolver produced it.
+    let raw = match git_shared_repo_identity(repo_root) {
+        Some((_, prefix)) => prefix,
+        None => git_repo_prefix_via_rev_parse(repo_root),
+    };
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        String::new()
+    } else {
+        format!("{trimmed}/")
     }
+}
+
+fn git_repo_prefix_via_rev_parse(repo_root: &Path) -> String {
     let compat_root = strip_windows_verbatim_prefix(repo_root);
     let Ok(out) = Command::new("git")
         .arg("-C")

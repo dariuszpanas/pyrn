@@ -17,7 +17,8 @@ use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum, error
 use clap_complete::Shell;
 use presentation::{RichOutput, TracebackStyle};
 use pyrn_core::git_replay::{
-    git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+    GitBaseConfigSnapshot, git_changed_specs_with_base_signals, git_paths_indicated_django_at_base,
+    load_git_base_config_snapshot,
 };
 use pyrn_core::graph::is_django_synthetic_path_for_tree;
 use pyrn_core::{
@@ -1321,7 +1322,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         false
     };
 
-    let mut outcome = execute_unified_run(&opts).await?;
+    let mut outcome = Box::pin(execute_unified_run(&opts)).await?;
     let is_last_failed_none_skip = had_no_prior_failures
         || (args.last_failed
             && args.lfnf == LfnfArg::None
@@ -1459,7 +1460,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
 
     let tree = InMemoryTree::load_from_fs(&project_root)
         .with_context(|| format!("load repo snapshot '{}'", project_root.display()))?;
-    let cfg = PyrnConfig::from_tree(&tree);
+    let cand_cfg = PyrnConfig::try_from_tree(&tree)?;
 
     let dynamic = match args.trace_in {
         Some(ref p) => Some(
@@ -1475,6 +1476,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut authoritative_config: Option<PyrnConfig> = None;
     let mut trusted_is_django_project = false;
     let explicit_changed: Option<Vec<ChangedFileSpec>> = if !changed_files.is_empty() {
         let specs: Vec<ChangedFileSpec> = changed_files
@@ -1492,7 +1494,18 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
             .iter()
             .any(|s| is_django_synthetic_path_for_tree(&s.path, tree.paths()));
         if let Some(base) = args.base.as_deref() {
-            match git_paths_indicated_django_at_base(&project_root, base, &changed_files, &cfg) {
+            let eff_cfg = match load_git_base_config_snapshot(&project_root, base)? {
+                GitBaseConfigSnapshot::Commit(bt) => {
+                    let auth = PyrnConfig::try_from_tree(&bt)?;
+                    authoritative_config = Some(auth.clone());
+                    auth
+                }
+                GitBaseConfigSnapshot::EmptyTree | GitBaseConfigSnapshot::UnresolvableBase(_) => {
+                    cand_cfg.clone()
+                }
+            };
+            match git_paths_indicated_django_at_base(&project_root, base, &changed_files, &eff_cfg)
+            {
                 Ok(true) => trusted_is_django_project = true,
                 Ok(false) => {}
                 Err(_) if has_django_semantic_change => trusted_is_django_project = true,
@@ -1503,7 +1516,16 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         }
         Some(specs)
     } else if let Some(ref base_ref) = args.base {
-        let diff = git_changed_specs_with_base_signals(&project_root, base_ref, &cfg)?;
+        let eff_cfg = match load_git_base_config_snapshot(&project_root, base_ref)? {
+            GitBaseConfigSnapshot::Commit(bt) => {
+                let auth = PyrnConfig::try_from_tree(&bt)?;
+                authoritative_config = Some(auth.clone());
+                auth
+            }
+            GitBaseConfigSnapshot::EmptyTree => cand_cfg.clone(),
+            GitBaseConfigSnapshot::UnresolvableBase(msg) => anyhow::bail!("{msg}"),
+        };
+        let diff = git_changed_specs_with_base_signals(&project_root, base_ref, &eff_cfg)?;
         trusted_is_django_project = diff.base_indicated_django;
         Some(diff.specs)
     } else {
@@ -1524,6 +1546,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
             &args.exempt_dynamic_import,
         ),
         include_cache_keys: false,
+        authoritative_config,
         ..PlanOptions::default()
     };
     if let Ok(dsm) = std::env::var("DJANGO_SETTINGS_MODULE")
@@ -1587,6 +1610,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
             extra_pytest_args,
         } => {
             let project_root = resolve_repo_root(&repo)?;
+            let _ = PyrnConfig::try_load_from_dir(&project_root)?;
             let python_exe = resolve_python_exe(&project_root, python.as_deref());
             let role = SlotRole::parse(&role)?;
             let workers = parse_workers(&workers)?;
@@ -1842,7 +1866,7 @@ fn cmd_config(args: ConfigArgs, plain: bool) -> Result<i32> {
             json: as_json,
         } => {
             let project_root = resolve_repo_root(&repo)?;
-            let cfg = PyrnConfig::load_from_dir(&project_root);
+            let cfg = PyrnConfig::try_load_from_dir(&project_root)?;
             let sources = describe_config_sources(&project_root, &cfg);
             if as_json {
                 println!(
@@ -1876,7 +1900,7 @@ fn cmd_config(args: ConfigArgs, plain: bool) -> Result<i32> {
                     target.display()
                 );
             }
-            let existing = PyrnConfig::load_from_dir(&project_root);
+            let existing = PyrnConfig::try_load_from_dir(&project_root)?;
             let testpaths = if existing.testpaths.is_empty() {
                 vec!["tests".to_owned()]
             } else {
@@ -2044,7 +2068,7 @@ fn cmd_replay_git(args: ReplayGitArgs, plain: bool) -> Result<i32> {
 
     let tree = InMemoryTree::load_from_fs(&project_root)
         .with_context(|| format!("load repo snapshot '{}'", project_root.display()))?;
-    let cfg = PyrnConfig::from_tree(&tree);
+    let cfg = PyrnConfig::try_from_tree(&tree)?;
 
     let dynamic = match args.trace_in {
         Some(ref p) => Some(
@@ -2076,7 +2100,7 @@ fn cmd_replay_git(args: ReplayGitArgs, plain: bool) -> Result<i32> {
 async fn run_cli(cli: Cli) -> Result<i32> {
     let plain = cli.plain;
     match cli.command {
-        Commands::Run(args) => cmd_run(*args, plain).await,
+        Commands::Run(args) => Box::pin(cmd_run(*args, plain)).await,
         Commands::PrePush(args) => {
             let Some(run_args) = pre_push::run_arguments(args)? else {
                 return Ok(0);
@@ -2085,7 +2109,9 @@ async fn run_cli(cli: Cli) -> Result<i32> {
             let Commands::Run(args) = parsed.command else {
                 unreachable!("pre-push builds a run invocation")
             };
-            cmd_run(*args, plain).await
+            // Heap-allocate the large `cmd_run` state machine so debug builds never overflow the
+            // 1 MiB Windows main-thread stack that `#[tokio::main]` polls on.
+            Box::pin(cmd_run(*args, plain)).await
         }
         Commands::Plan(args) => cmd_plan(args, plain),
         Commands::Daemon(args) => cmd_daemon(args).await,

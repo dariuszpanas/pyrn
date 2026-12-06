@@ -422,7 +422,8 @@ fn action_rejects_stale_reports_on_missing_target_malformed_config_startup_and_i
         "stale report files must be cleared when invocation produces no reports"
     );
 
-    // 2. Malformed `.pyrn.toml` configuration (under `--tia`) must NOT publish stale reports.
+    // 2. Malformed `.pyrn.toml` configuration (under `--tia` with `allow-partial-cov` so the
+    //    partial-coverage guard does not mask config parsing) must exit 2 and NOT publish stale reports.
     seed_stale_reports(&out_dir);
     fs::write(repo.join(".pyrn.toml"), "invalid = [unclosed\n").unwrap();
     let bad_cfg_res = harness
@@ -433,6 +434,7 @@ fn action_rejects_stale_reports_on_missing_target_malformed_config_startup_and_i
             &gh_summary,
             &[
                 ("PYRN_INPUT_TIA", "true"),
+                ("PYRN_INPUT_ALLOW_PARTIAL_COV", "true"),
                 ("PYRN_INPUT_CHANGED", "mod_ok.py"),
                 ("PYRN_INPUT_RECEIPT_OUT", &receipt_s),
                 ("PYRN_INPUT_JUNITXML", &junit_s),
@@ -444,12 +446,29 @@ fn action_rejects_stale_reports_on_missing_target_malformed_config_startup_and_i
         .output()
         .expect("malformed config run");
     let _ = fs::remove_file(repo.join(".pyrn.toml"));
-    assert_ne!(bad_cfg_res.status.code(), Some(0));
-    let bad_cfg_code = bad_cfg_res.status.code().unwrap().to_string();
+    assert_eq!(
+        bad_cfg_res.status.code(),
+        Some(2),
+        "malformed .pyrn.toml must exit 2, stderr={}",
+        String::from_utf8_lossy(&bad_cfg_res.stderr)
+    );
+    let bad_cfg_stderr = String::from_utf8_lossy(&bad_cfg_res.stderr);
+    assert!(
+        bad_cfg_stderr.contains("invalid pyrn configuration"),
+        "expected invalid pyrn configuration diagnostic on stderr, got: {bad_cfg_stderr}"
+    );
     assert_no_stale_outputs(
         &parse_github_output(&gh_out),
         &fs::read_to_string(&gh_summary).unwrap(),
-        &bad_cfg_code,
+        "2",
+    );
+    assert!(
+        !receipt.exists()
+            && !junit.exists()
+            && !trace.exists()
+            && !cov.exists()
+            && !json_out.exists(),
+        "stale report files must be cleared on malformed .pyrn.toml"
     );
 
     // 2b. Early input validation failure (malformed quoting in `targets`) must NOT publish stale reports.

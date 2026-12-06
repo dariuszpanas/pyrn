@@ -193,6 +193,7 @@ unknown_path_policy = "full"
         "`extra_tia_exclude`",
         "`extra_exempt_dynamic_imports`",
         "`include_cache_keys`",
+        "`authoritative_config`",
     ] {
         assert!(
             embedding_doc.contains(field),
