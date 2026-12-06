@@ -407,6 +407,7 @@ def _is_benign_external_path(
     root_lower: str,
     benign_prefixes: tuple[str, ...],
     non_benign_prefixes: tuple[str, ...] = (),
+    root_norm_prefix: tuple[str, str] | None = None,
 ) -> bool:
     if not isinstance(path_like, (str, os.PathLike)):
         return True
@@ -440,8 +441,11 @@ def _is_benign_external_path(
     for nb_pref in non_benign_prefixes:
         if norm.startswith(nb_pref) or norm == nb_pref.rstrip(os.sep):
             return False
-    root_norm = os.path.normcase(os.path.normpath(root_str.rstrip("\\/")))
-    root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+    if root_norm_prefix is not None:
+        root_norm, root_prefix = root_norm_prefix
+    else:
+        root_norm = os.path.normcase(os.path.normpath(root_str.rstrip("\\/")))
+        root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
     if norm == root_norm or norm.startswith(root_prefix):
         return True
     for pref in benign_prefixes:
@@ -489,6 +493,7 @@ def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
 
 
 _WORKER_SELF_FILE = os.path.normcase(os.path.normpath(os.path.abspath(__file__)))
+_CALLER_CACHE_MISS: Any = object()
 
 
 def _repo_caller_rel(
@@ -498,6 +503,7 @@ def _repo_caller_rel(
     real_root_lower: str = "",
     raw_root_str: str = "",
     raw_root_lower: str = "",
+    caller_cache: dict[str, str | None] | None = None,
 ) -> str | None:
     """Return the repo-relative path of the innermost repo frame, or None for pytest/importlib internals."""
     try:
@@ -513,13 +519,35 @@ def _repo_caller_rel(
             if fname.startswith("<frozen importlib") or fname.startswith("<frozen zipimport"):
                 return None
             if not fname.startswith("<"):
-                norm_f = os.path.normcase(os.path.normpath(fname))
-                if norm_f != _WORKER_SELF_FILE:
-                    rel, _ = _normalize_trace_repo_rel(
-                        fname, root_str, root_lower, rr_str, rr_lower, raw_root_str, raw_root_lower
-                    )
-                    if rel is not None:
-                        return rel
+                cached = (
+                    caller_cache.get(fname, _CALLER_CACHE_MISS)
+                    if caller_cache is not None
+                    else _CALLER_CACHE_MISS
+                )
+                if cached is _CALLER_CACHE_MISS:
+                    norm_f = os.path.normcase(os.path.normpath(fname))
+                    if norm_f == _WORKER_SELF_FILE:
+                        cached = ""
+                    else:
+                        rel, _ = _normalize_trace_repo_rel(
+                            fname,
+                            root_str,
+                            root_lower,
+                            rr_str,
+                            rr_lower,
+                            raw_root_str,
+                            raw_root_lower,
+                        )
+                        cached = rel
+                    if (
+                        caller_cache is not None
+                        and os.path.isabs(fname)
+                        and len(caller_cache) < 16384
+                    ):
+                        caller_cache[fname] = cached
+                if cached != "":
+                    if cached is not None:
+                        return cached
                     mod_name = frame.f_globals.get("__name__", "") if frame.f_globals else ""
                     if isinstance(mod_name, str) and (
                         mod_name == "_pytest"
@@ -601,6 +629,15 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
 
     if event == "open":
         path_arg = args[0] if args else None
+        if not isinstance(path_arg, (str, os.PathLike)):
+            return
+        if isinstance(path_arg, str) and (
+            not path_arg
+            or path_arg.startswith("<")
+            or path_arg.endswith(".pyc")
+            or (sys.platform == "win32" and len(path_arg) >= 4 and path_arg[-4:].lower() == ".pyc")
+        ):
+            return
         mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
         if "w" not in mode and "x" not in mode and "a" not in mode:
             if cap is not None:
@@ -624,10 +661,12 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     tracer.root_lower,
                     tracer.benign_external_prefixes,
                     tracer.non_benign_venv_src_prefixes,
+                    tracer._root_norm_prefix,
                 ):
                     cap.taint_reasons.add("dynamic:external_file_read")
             elif col_cap is not None:
-                caller_rel = _repo_caller_rel(
+                rel, is_symlink = _normalize_trace_repo_rel(
+                    path_arg,
                     tracer.root_str,
                     tracer.root_lower,
                     tracer.real_root_str,
@@ -635,34 +674,48 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     tracer.raw_root_str,
                     tracer.raw_root_lower,
                 )
-                if caller_rel is not None:
-                    rel, is_symlink = _normalize_trace_repo_rel(
-                        path_arg,
+                if rel is not None:
+                    if rel.endswith(".pyc"):
+                        return
+                    caller_rel = _repo_caller_rel(
                         tracer.root_str,
                         tracer.root_lower,
                         tracer.real_root_str,
                         tracer.real_root_lower,
                         tracer.raw_root_str,
                         tracer.raw_root_lower,
+                        tracer._caller_filename_cache,
                     )
-                    if rel is not None:
-                        if not rel.endswith(".pyc"):
-                            col_cap.read_assets.add(rel)
-                            tracer.record_import_asset(caller_rel, rel)
-                            if is_symlink:
-                                col_cap.taint_reasons.add("dynamic:symlink_read")
-                                tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
-                    elif not _is_benign_external_path(
-                        path_arg,
+                    if caller_rel is not None:
+                        col_cap.read_assets.add(rel)
+                        tracer.record_import_asset(caller_rel, rel)
+                        if is_symlink:
+                            col_cap.taint_reasons.add("dynamic:symlink_read")
+                            tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+                elif not _is_benign_external_path(
+                    path_arg,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.benign_external_prefixes,
+                    tracer.non_benign_venv_src_prefixes,
+                    tracer._root_norm_prefix,
+                ):
+                    caller_rel = _repo_caller_rel(
                         tracer.root_str,
                         tracer.root_lower,
-                        tracer.benign_external_prefixes,
-                        tracer.non_benign_venv_src_prefixes,
-                    ):
+                        tracer.real_root_str,
+                        tracer.real_root_lower,
+                        tracer.raw_root_str,
+                        tracer.raw_root_lower,
+                        tracer._caller_filename_cache,
+                    )
+                    if caller_rel is not None:
                         col_cap.taint_reasons.add("dynamic:external_file_read")
                         tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
     elif event in ("os.listdir", "os.scandir"):
         path_arg = args[0] if (args and args[0] is not None) else "."
+        if not isinstance(path_arg, (str, os.PathLike)):
+            return
         if cap is not None:
             rel, is_symlink = _normalize_trace_repo_rel(
                 path_arg,
@@ -679,26 +732,27 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 if is_symlink:
                     cap.taint_reasons.add("dynamic:symlink_read")
         elif col_cap is not None:
-            caller_rel = _repo_caller_rel(
+            rel, is_symlink = _normalize_trace_repo_rel(
+                path_arg,
                 tracer.root_str,
                 tracer.root_lower,
                 tracer.real_root_str,
                 tracer.real_root_lower,
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
+                allow_root=True,
             )
-            if caller_rel is not None:
-                rel, is_symlink = _normalize_trace_repo_rel(
-                    path_arg,
+            if rel is not None:
+                caller_rel = _repo_caller_rel(
                     tracer.root_str,
                     tracer.root_lower,
                     tracer.real_root_str,
                     tracer.real_root_lower,
                     tracer.raw_root_str,
                     tracer.raw_root_lower,
-                    allow_root=True,
+                    tracer._caller_filename_cache,
                 )
-                if rel is not None:
+                if caller_rel is not None:
                     col_cap.listed_dirs.add(rel)
                     tracer.record_import_dir(caller_rel, rel)
                     if is_symlink:
@@ -729,6 +783,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 tracer.real_root_lower,
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
+                tracer._caller_filename_cache,
             )
             if caller_rel is not None:
                 col_cap.taint_reasons.add("dynamic:subprocess.Popen")
@@ -761,6 +816,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 tracer.real_root_lower,
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
+                tracer._caller_filename_cache,
             )
             if caller_rel is not None:
                 col_cap.taint_reasons.add("dynamic:socket.connect")
@@ -859,6 +915,7 @@ def _install_environ_read_proxy() -> None:
                 tracer.real_root_lower,
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
+                tracer._caller_filename_cache,
             )
             if caller_rel is not None:
                 col_cap.taint_reasons.add(reason)
@@ -880,6 +937,7 @@ def _install_environ_read_proxy() -> None:
                 tracer.real_root_lower,
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
+                tracer._caller_filename_cache,
             )
             if caller_rel is not None:
                 col_cap.env_vars_read.add(norm_key)
@@ -1001,6 +1059,12 @@ class _WorkerTracer:
         self._fired_repo_codes: dict[int, Any] = {}
         self.backend = "none"
         self._filename_cache: dict[str, tuple[str | None, bool]] = {}
+        self._caller_filename_cache: dict[str, str | None] = {}
+        _rn = os.path.normcase(os.path.normpath(self.root_str.rstrip("\\/")))
+        self._root_norm_prefix: tuple[str, str] = (
+            _rn,
+            _rn if _rn.endswith(os.sep) else _rn + os.sep,
+        )
         self._installed = False
 
     @property
@@ -1185,6 +1249,7 @@ class _WorkerTracer:
     def on_invalidate(self, changed_paths: list[str]) -> None:
         """Drop stale per-file import captures and reloaded repo code objects on daemon invalidation."""
         self._filename_cache.clear()
+        self._caller_filename_cache.clear()
         changed_rels: set[str] = set()
         for raw_p in changed_paths:
             cand = raw_p if os.path.isabs(raw_p) else str(self.root / raw_p)
@@ -5305,8 +5370,13 @@ def main() -> int:
                     os.environ["PYTEST_ADDOPTS"] = shlex.join(kept_env_tokens)
                     restored_env_addopts = True
 
+    capture_boot_trace: bool = bool(cfg.get("capture_boot_trace", True))
     devnull_out = _DevNullStream()
-    tracer.begin_boot_capture()
+    if capture_boot_trace:
+        tracer.begin_boot_capture()
+    else:
+        # Fail closed if a traced unit is ever sent to a worker booted without boot capture.
+        tracer.untraced_imports_occurred = True
     try:
         with contextlib.redirect_stdout(devnull_out):
             py_config = _prepareconfig(pytest_args, plugins=[worker_plugin])
@@ -5321,7 +5391,8 @@ def main() -> int:
                     with contextlib.suppress(Exception):
                         py_config.pluginmanager._getconftestmodules(Path(seed_path))
     finally:
-        tracer.end_boot_capture()
+        if capture_boot_trace:
+            tracer.end_boot_capture()
         if restored_env_addopts:
             os.environ["PYTEST_ADDOPTS"] = orig_env_addopts  # type: ignore[assignment]
 

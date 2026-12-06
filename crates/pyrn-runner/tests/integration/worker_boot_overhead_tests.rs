@@ -1,0 +1,490 @@
+//! Regression tests for worker boot overhead optimizations (P1–P4, Refs #194):
+//! - P1: Gate `tracer.begin_boot_capture()` OFF on non-tracing one-shot cold runs while keeping
+//!   it strictly ON for `--trace`/`--cache` cold runs and warm `--daemon` workers, failing closed
+//!   with `dynamic:daemon_untraced_imports` if an untraced-boot worker ever receives `trace=true`,
+//!   plus `_audit_hook` `.pyc` skip, path-first filtering, and `_caller_filename_cache`.
+//! - P4: Parallel `prune_racy_external_pycs` via `rayon` (`>= 16` candidates) preserving
+//!   `.pyrn-worker-pyc/` and parallel `cmd.spawn()` for pools of `>= 4` workers.
+
+use pyrn_runner::daemon::{
+    DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon, serve_daemon,
+};
+use pyrn_runner::isolation::{
+    CacheLayout, generate_auth_token, invalidate_stale_pycache, prepare_pycache_prefix,
+    short_sandbox_root,
+};
+use pyrn_runner::protocol::{
+    CoverageFilterOptions, DaemonResponse, ResourceLane, SlotRole, WorkerCommand, WorkerEvent,
+};
+use pyrn_runner::supervisor::{RunConfig, WorkerSpawnSpec, execute_cold_run, spawn_worker};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+fn test_python() -> Option<String> {
+    if let Ok(python) = std::env::var("PYRN_TEST_PYTHON")
+        && !python.trim().is_empty()
+    {
+        return Some(python);
+    }
+    ["python", "python3"]
+        .into_iter()
+        .find(|python| {
+            std::process::Command::new(python)
+                .args(["-c", "import pytest"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .map(str::to_owned)
+}
+
+fn write_timestamp_pyc(path: &Path, embedded_src_mtime: u32) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create pyc parent");
+    }
+    let mut bytes = Vec::with_capacity(20);
+    bytes.extend_from_slice(&[0xCB, 0x0D, 0x0D, 0x0A]); // synthetic magic
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // timestamp-based PEP 552
+    bytes.extend_from_slice(&embedded_src_mtime.to_le_bytes());
+    bytes.extend_from_slice(&42u32.to_le_bytes()); // source size
+    bytes.extend_from_slice(b"body");
+    fs::write(path, bytes).expect("write synthetic pyc");
+}
+
+#[tokio::test]
+async fn cold_run_gates_boot_capture_off_when_untraced_and_on_when_traced() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let ext_secret = tmp.path().join("outside_secret.txt");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("boot_asset.txt"), "hello\n").unwrap();
+    fs::write(&ext_secret, "secret\n").unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        format!(
+            concat!(
+                "import os, pathlib\n",
+                "_ROOT = pathlib.Path(__file__).resolve().parent.parent\n",
+                "_ = os.environ.get('PYRN_BOOT_PROBE_ENV', 'default')\n",
+                "_ = (_ROOT / 'boot_asset.txt').read_text(encoding='utf-8')\n",
+                "if os.environ.get('PYRN_BOOT_READ_EXT') == '1':\n",
+                "    _ = pathlib.Path({ext:?}).read_text(encoding='utf-8')\n",
+            ),
+            ext = ext_secret.to_string_lossy().as_ref()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_gate.py"),
+        concat!(
+            "import os, sys\n",
+            "def test_check_hooks():\n",
+            "    main_mod = sys.modules['__main__']\n",
+            "    expect = os.environ.get('PYRN_EXPECT_BOOT_HOOK') == '1'\n",
+            "    assert main_mod._AUDIT_HOOK_INSTALLED is expect, main_mod._AUDIT_HOOK_INSTALLED\n",
+            "    assert main_mod._ENVIRON_HOOK_INSTALLED is expect, main_mod._ENVIRON_HOOK_INSTALLED\n",
+            "    if expect:\n",
+            "        tracer = main_mod._ACTIVE_TRACER\n",
+            "        assert tracer is not None\n",
+            "        assert len(tracer._caller_filename_cache) > 0\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Plain cold run (`trace = false`): boot audit + environ hooks stay uninstalled.
+    let mut untraced_env = BTreeMap::new();
+    untraced_env.insert("PYRN_EXPECT_BOOT_HOOK".to_owned(), "0".to_owned());
+    let untraced_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        cache_dir: Some(cache.clone()),
+        workers: Some(1),
+        trace: false,
+        env_overrides: untraced_env,
+        ..RunConfig::default()
+    };
+    let untraced_rep = execute_cold_run(&untraced_cfg).await.expect("untraced run");
+    assert_eq!(untraced_rep.exit_code, 0, "{:?}", untraced_rep.results);
+    assert_eq!(untraced_rep.passed, 1);
+
+    // 2. Traced cold run (`trace = true`): boot audit + environ hooks capture conftest reads.
+    let mut traced_env = BTreeMap::new();
+    traced_env.insert("PYRN_EXPECT_BOOT_HOOK".to_owned(), "1".to_owned());
+    traced_env.insert("PYRN_BOOT_PROBE_ENV".to_owned(), "val".to_owned());
+    traced_env.insert("PYRN_BOOT_READ_EXT".to_owned(), "1".to_owned());
+    let traced_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python,
+        cache_dir: Some(cache),
+        workers: Some(1),
+        trace: true,
+        env_overrides: traced_env,
+        ..RunConfig::default()
+    };
+    let traced_rep = execute_cold_run(&traced_cfg).await.expect("traced run");
+    assert_eq!(traced_rep.exit_code, 0, "{:?}", traced_rep.results);
+    assert_eq!(traced_rep.passed, 1);
+    let trace = traced_rep
+        .traces
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_check_hooks"))
+        .expect("captured test trace");
+    assert!(
+        trace
+            .env_vars_read
+            .iter()
+            .any(|k| k == "PYRN_BOOT_PROBE_ENV"),
+        "expected boot env var read: {:?}",
+        trace.env_vars_read
+    );
+    assert!(
+        trace.read_assets.iter().any(|a| a == "boot_asset.txt"),
+        "expected boot asset read: {:?}",
+        trace.read_assets
+    );
+    assert!(
+        trace.read_assets.iter().all(|a| !a.ends_with(".pyc")),
+        "unexpected .pyc in read_assets: {:?}",
+        trace.read_assets
+    );
+    assert!(
+        trace
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:external_file_read"),
+        "expected boot external file taint: {:?}",
+        trace.taint_reasons
+    );
+    assert!(
+        trace
+            .taint_reasons
+            .iter()
+            .all(|r| r != "dynamic:daemon_untraced_imports"),
+        "traced cold boot must not taint as untraced: {:?}",
+        trace.taint_reasons
+    );
+}
+
+#[tokio::test]
+async fn untraced_boot_fails_closed_if_later_sent_traced_unit() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_simple.py"),
+        "def test_ok():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Agent, &repo, &python, "")
+        .expect("cache layout");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let listener = Arc::new(Mutex::new(listener));
+    let spec = WorkerSpawnSpec {
+        project_root: repo.clone(),
+        python_exe: python,
+        worker_script: layout.worker_script,
+        config_file: None,
+        conftest_seed_dir: None,
+        extra_conftest_seeds: Vec::new(),
+        markers: None,
+        sqlite_template_path: None,
+        sandbox_parent: short_sandbox_root(),
+        cov_shard_dir: None,
+        cov_sysmon: false,
+        cov_branch: false,
+        cov_source: Vec::new(),
+        cov_include: Vec::new(),
+        cov_omit: Vec::new(),
+        cov_config: None,
+        pure_autouse_guards: Vec::new(),
+        pure_collection_hooks: Vec::new(),
+        pure_static_collection_files: Vec::new(),
+        tainted_markers: Vec::new(),
+        tainted_fixtures: Vec::new(),
+        extra_pytest_args: Vec::new(),
+        env_addopts_forwarded: false,
+        capture_boot_trace: false,
+        env_overrides: BTreeMap::new(),
+        passthrough_stdout: false,
+        host: "127.0.0.1".to_owned(),
+        port,
+        auth_token: generate_auth_token(),
+    };
+
+    let mut worker = spawn_worker(&spec, &listener, 0, ResourceLane::Hermetic, 0)
+        .await
+        .expect("spawn worker");
+    let cmd = WorkerCommand::RunUnit {
+        unit_id: "u0001".to_owned(),
+        paths: vec!["tests/test_simple.py".to_owned()],
+        markers: None,
+        keyword: None,
+        shard_index: 0,
+        shard_total: 1,
+        explicit_nodeids: None,
+        exclude_nodeids: None,
+        fast_path: false,
+        changed_paths: Vec::new(),
+        trace: true,
+        trace_granularity: "file".to_owned(),
+        trace_symbols: false,
+        cov_data_file: None,
+        cov_filters: Box::new(CoverageFilterOptions::default()),
+        maxfail: None,
+        collect_only: false,
+        speculative_custom_paths: None,
+    };
+    let line = serde_json::to_string(&cmd).unwrap() + "\n";
+    worker.writer.write_all(line.as_bytes()).await.unwrap();
+    worker.writer.flush().await.unwrap();
+
+    let mut saw_taint = false;
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        let n = worker.reader.read_line(&mut buf).await.unwrap();
+        assert!(n > 0, "worker closed before unit_done");
+        let ev: WorkerEvent = serde_json::from_str(buf.trim()).unwrap();
+        match ev {
+            WorkerEvent::TestResult { trace, .. } => {
+                let tr = trace.expect("expected trace on traced RunUnit");
+                if tr
+                    .taint_reasons
+                    .iter()
+                    .any(|r| r == "dynamic:daemon_untraced_imports")
+                {
+                    saw_taint = true;
+                }
+            }
+            WorkerEvent::UnitDone { .. } => break,
+            _ => {}
+        }
+    }
+    let shut = serde_json::to_string(&WorkerCommand::Shutdown).unwrap() + "\n";
+    let _ = worker.writer.write_all(shut.as_bytes()).await;
+    let _ = worker.writer.flush().await;
+    let _ = worker.child.wait().await;
+    assert!(
+        saw_taint,
+        "worker booted with capture_boot_trace=false must fail closed on trace=true"
+    );
+}
+
+#[test]
+fn parallel_external_pyc_prune_handles_large_batch_and_skips_worker_pyc_cache() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let prefix = tmp.path().join("pycache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(&prefix).unwrap();
+    fs::write(repo.join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let old_src_mtime = now_secs.saturating_sub(3600);
+    let racy_src_mtime = now_secs;
+
+    // 24 installed-env `.pyc` files (>= 16 triggers the rayon parallel evaluation path):
+    // 12 non-racy (kept) + 12 racy (unlinked).
+    let ext_dir = prefix.join("ext/lib/site-packages");
+    let mut kept_paths = Vec::new();
+    let mut racy_paths = Vec::new();
+    for i in 0..12 {
+        let kp = ext_dir.join(format!("safe_{i}.cpython-312.pyc"));
+        write_timestamp_pyc(&kp, old_src_mtime);
+        kept_paths.push(kp);
+
+        let rp = ext_dir.join(format!("racy_{i}.cpython-312.pyc"));
+        write_timestamp_pyc(&rp, racy_src_mtime);
+        racy_paths.push(rp);
+    }
+
+    // Worker bytecode cache under `.pyrn-worker-pyc` must never be pruned by external scan.
+    let worker_pyc = prefix.join(".pyrn-worker-pyc/pyrn_worker_0123456789abcdef.magic.opt-0.pyc");
+    write_timestamp_pyc(&worker_pyc, racy_src_mtime);
+
+    let unlinked_first = invalidate_stale_pycache(&prefix, &repo);
+    assert_eq!(unlinked_first, 12, "expected exactly 12 racy pycs unlinked");
+    for kp in &kept_paths {
+        assert!(kp.is_file(), "safe pyc unexpectedly removed: {kp:?}");
+    }
+    for rp in &racy_paths {
+        assert!(!rp.exists(), "racy pyc was not removed: {rp:?}");
+    }
+    assert!(
+        worker_pyc.is_file(),
+        ".pyrn-worker-pyc entry must be preserved"
+    );
+
+    // Second pass hits ext_safe_v1.json stat fast path.
+    let unlinked_second = invalidate_stale_pycache(&prefix, &repo);
+    assert_eq!(unlinked_second, 0);
+    let manifest_raw = fs::read_to_string(prefix.join(".pyrn-manifests/ext_safe_v1.json"))
+        .expect("ext_safe_v1.json written");
+    let manifest: BTreeMap<String, (u64, u32)> = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest.len(), 12);
+}
+
+#[tokio::test]
+async fn parallel_worker_spawn_launches_four_workers_cleanly_and_caches_worker_pyc() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    for i in 0..4 {
+        fs::write(
+            repo.join(format!("tests/test_p{i}.py")),
+            format!("def test_ok_{i}():\n    assert {i} >= 0\n"),
+        )
+        .unwrap();
+    }
+
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        cache_dir: Some(cache.clone()),
+        workers: Some(4),
+        trace: false,
+        ..RunConfig::default()
+    };
+    // Run 1 (populates worker .pyc) and Run 2 (exercises cached worker .pyc load across 4 workers).
+    for attempt in 1..=2 {
+        let rep = execute_cold_run(&cfg).await.expect("4-worker cold run");
+        assert_eq!(rep.exit_code, 0, "attempt {attempt}: {:?}", rep.results);
+        assert_eq!(rep.passed, 4, "attempt {attempt}");
+        assert_eq!(rep.worker_restarts, 0, "attempt {attempt}");
+    }
+
+    // Repo must stay completely free of `.pyc` files.
+    let repo_has_pyc = walkdir::WalkDir::new(&repo)
+        .into_iter()
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "pyc"));
+    assert!(!repo_has_pyc, "no .pyc allowed inside repo");
+
+    // Verify no stale `.tmp.*` worker bytecode files were left behind in cache dir.
+    let _ = prepare_pycache_prefix(&python, &repo);
+    let cache_has_tmp_pyc = walkdir::WalkDir::new(&cache)
+        .into_iter()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.contains(".pyc.tmp."))
+        });
+    assert!(!cache_has_tmp_pyc, "leaked worker .pyc.tmp.* in cache");
+}
+
+#[tokio::test]
+async fn warm_daemon_keeps_boot_capture_active_for_traced_runs() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("daemon_boot.txt"), "seed\n").unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "import os, pathlib\n\
+         _ = os.environ.get('PYRN_DAEMON_BOOT_KEY', 'fallback')\n\
+         _ = (pathlib.Path(__file__).resolve().parent.parent / 'daemon_boot.txt').read_text(encoding='utf-8')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_d.py"),
+        "def test_daemon_ok():\n    assert True\n",
+    )
+    .unwrap();
+
+    let serve_cfg = DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        config_file: None,
+        markers: None,
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let handle = tokio::spawn(async move { serve_daemon(serve_cfg).await });
+
+    let mut ready = false;
+    for _ in 0..120 {
+        if matches!(
+            daemon_status(&repo, &python, SlotRole::Agent, Some(&cache)).await,
+            Ok(DaemonResponse::Status { .. })
+        ) {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "warm daemon failed to start");
+
+    let run_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        workers: Some(1),
+        trace: true,
+        ..RunConfig::default()
+    };
+    let rep = execute_via_daemon(&run_cfg).await;
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+
+    let rep = rep.expect("traced daemon run");
+    assert_eq!(rep.exit_code, 0, "{:?}", rep.results);
+    let trace = rep
+        .traces
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_daemon_ok"))
+        .expect("daemon trace");
+    assert!(
+        trace
+            .env_vars_read
+            .iter()
+            .any(|k| k == "PYRN_DAEMON_BOOT_KEY"),
+        "expected warm daemon boot env read: {:?}",
+        trace.env_vars_read
+    );
+    assert!(
+        trace.read_assets.iter().any(|a| a == "daemon_boot.txt"),
+        "expected warm daemon boot asset read: {:?}",
+        trace.read_assets
+    );
+    assert!(
+        trace
+            .taint_reasons
+            .iter()
+            .all(|r| r != "dynamic:daemon_untraced_imports"),
+        "warm daemon must capture boot trace: {:?}",
+        trace.taint_reasons
+    );
+}

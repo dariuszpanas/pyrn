@@ -378,13 +378,13 @@ def _pyrn_boot():
             sys.pycache_prefix = prev
     def _in_repo_pyc_fresh_readonly(src_path, pyc_path):
         try:
-            st_pyc = os.stat(pyc_path)
-            st_src = os.stat(src_path)
             with open(pyc_path, "rb") as _pf:
                 hdr = _pf.read(16)
+                if len(hdr) < 16 or hdr[:4] != _magic:
+                    return False
+                st_pyc = os.fstat(_pf.fileno())
+            st_src = os.stat(src_path)
         except OSError:
-            return False
-        if len(hdr) < 16 or hdr[:4] != _magic:
             return False
         bitfield = int.from_bytes(hdr[4:8], "little")
         if (bitfield & 1) != 0:
@@ -403,26 +403,158 @@ def _pyrn_boot():
         if src_size != (st_src.st_size & 0xFFFFFFFF):
             return False
         return (int(st_pyc.st_mtime) - int(st_src.st_mtime)) > 2
+    _cfs_cache = {}
+    _cfs_kw_cache = {}
     def _cfs(path, *args, **kwargs):
+        _cacheable = sys.pycache_prefix == _prefix and isinstance(path, str) and os.path.isabs(path)
+        _kw_key = None
+        if _cacheable:
+            if not args and not kwargs:
+                _hit = _cfs_cache.get(path)
+                if _hit is not None:
+                    return _hit
+            elif not args and len(kwargs) == 1 and "optimization" in kwargs:
+                _opt = kwargs["optimization"]
+                if _opt is None or isinstance(_opt, (int, str)):
+                    _kw_key = (path, type(_opt), _opt)
+                    _hit = _cfs_kw_cache.get(_kw_key)
+                    if _hit is not None:
+                        return _hit
+                else:
+                    _cacheable = False
+            else:
+                _cacheable = False
         ap = os.path.normcase(os.path.abspath(path))
-        if _in_repo_bases_t and any(ap.startswith(_b) for _b in _in_repo_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
+        if _in_repo_bases_t and ap.startswith(_in_repo_bases_t) and not (_src_t and ap.startswith(_src_t)):
             classic = _classic_path(path, args, kwargs)
-            if _in_repo_pyc_fresh_readonly(path, classic):
-                return classic
-            return _orig(path, *args, **kwargs)
+            res = classic if _in_repo_pyc_fresh_readonly(path, classic) else _orig(path, *args, **kwargs)
+            if _cacheable:
+                if _kw_key is None:
+                    if len(_cfs_cache) < 16384:
+                        _cfs_cache[path] = res
+                elif len(_cfs_kw_cache) < 16384:
+                    _cfs_kw_cache[_kw_key] = res
+            return res
         for _rn, _rs in _roots_t:
             if ap == _rn or ap.startswith(_rs):
                 return _orig(path, *args, **kwargs)
-        if any(ap.startswith(_b) for _b in _ext_bases_t) and not any(ap.startswith(_e) for _e in _src_t):
+        if _ext_bases_t and ap.startswith(_ext_bases_t) and not (_src_t and ap.startswith(_src_t)):
             classic = _classic_path(path, args, kwargs)
-            if os.path.isfile(classic):
-                return classic
+            res = classic if os.path.isfile(classic) else _orig(path, *args, **kwargs)
+            if _cacheable:
+                if _kw_key is None:
+                    if len(_cfs_cache) < 16384:
+                        _cfs_cache[path] = res
+                elif len(_cfs_kw_cache) < 16384:
+                    _cfs_kw_cache[_kw_key] = res
+            return res
         return _orig(path, *args, **kwargs)
     _cfs.__wrapped__ = _orig
     _ibe.cache_from_source = _cfs
-    with open(_script, "rb") as _f:
+    import _imp, marshal as _marshal, stat as _stat
+    _abs_script = os.path.abspath(_script)
+    _st_src = os.stat(_abs_script)
+    with open(_abs_script, "rb") as _f:
         _src = _f.read()
-    return _script, compile(_src, _script, "exec")
+    _hash_key = int.from_bytes(_magic, "little")
+    _hdr_expected = (
+        _magic
+        + int(_st_src.st_size).to_bytes(8, "little")
+        + int(_st_src.st_mtime_ns & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little")
+        + _imp.source_hash(_hash_key, _src)
+    )
+    _hlen = len(_hdr_expected)
+    _total_hdr = _hlen + 12
+    _uid = os.getuid() if hasattr(os, "getuid") else None
+    def _is_private_dir(_d):
+        try:
+            _sd = os.lstat(_d)
+        except OSError:
+            return False
+        if not _stat.S_ISDIR(_sd.st_mode):
+            return False
+        return _uid is None or (_sd.st_uid == _uid and (_sd.st_mode & 0o077) == 0)
+    _use_prefix_dir = _is_in_roots(os.path.normcase(_sdir)) or not _is_private_dir(_sdir)
+    _pyc_dir = os.path.join(_prefix, ".pyrn-worker-pyc") if _use_prefix_dir else _sdir
+    _stem = os.path.splitext(os.path.basename(_abs_script))[0]
+    _path_tag = (
+        "." + _imp.source_hash(_hash_key, _script.encode("utf-8", "surrogateescape")).hex()
+        if _use_prefix_dir
+        else ""
+    )
+    _pyc_path = os.path.join(
+        _pyc_dir, f"{_stem}{_path_tag}.{_magic.hex()}.opt-{sys.flags.optimize}.pyc"
+    )
+    _code = None
+    _rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        if _is_private_dir(_pyc_dir):
+            _rfd = os.open(_pyc_path, _rflags)
+            try:
+                _sp = os.fstat(_rfd)
+                _ok_file = _stat.S_ISREG(_sp.st_mode) and (
+                    _uid is None or (_sp.st_uid == _uid and (_sp.st_mode & 0o077) == 0)
+                )
+                if _ok_file and _sp.st_size >= _total_hdr:
+                    with os.fdopen(_rfd, "rb") as _pf:
+                        _rfd = -1
+                        _blob = _pf.read()
+                    if len(_blob) >= _total_hdr and _blob[:_hlen] == _hdr_expected:
+                        _plen = int.from_bytes(_blob[_hlen:_hlen + 4], "little")
+                        _phash = _blob[_hlen + 4:_total_hdr]
+                        _payload = _blob[_total_hdr:]
+                        if len(_payload) == _plen and _imp.source_hash(_hash_key, _payload) == _phash:
+                            _cand_code = _marshal.loads(_payload)
+                            if (
+                                isinstance(_cand_code, type(_pyrn_boot.__code__))
+                                and _cand_code.co_filename == _script
+                            ):
+                                _code = _cand_code
+            finally:
+                if _rfd >= 0:
+                    os.close(_rfd)
+    except Exception:
+        _code = None
+    if _code is None:
+        _code = compile(_src, _script, "exec")
+        if not sys.dont_write_bytecode:
+            try:
+                if _use_prefix_dir and not os.path.exists(_pyc_dir) and _is_private_dir(_prefix):
+                    os.makedirs(_pyc_dir, mode=0o700, exist_ok=True)
+                if _is_private_dir(_pyc_dir):
+                    _payload = _marshal.dumps(_code)
+                    _out = (
+                        _hdr_expected
+                        + len(_payload).to_bytes(4, "little")
+                        + _imp.source_hash(_hash_key, _payload)
+                        + _payload
+                    )
+                    _tmp = f"{_pyc_path}.tmp.{os.getpid()}.{id(_code)}"
+                    _wflags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_BINARY", 0)
+                    )
+                    _wfd = os.open(_tmp, _wflags, 0o600)
+                    try:
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(_wfd, 0o600)
+                        with os.fdopen(_wfd, "wb") as _wf:
+                            _wfd = -1
+                            _wf.write(_out)
+                        os.replace(_tmp, _pyc_path)
+                    except BaseException:
+                        if _wfd >= 0:
+                            os.close(_wfd)
+                        try:
+                            os.unlink(_tmp)
+                        except OSError:
+                            pass
+            except Exception:
+                pass
+    return _script, _code
 __file__, _pyrn_code = _pyrn_boot()
 del _pyrn_boot
 exec(globals().pop("_pyrn_code"), globals())
@@ -1250,37 +1382,23 @@ fn push_in_repo_mirror_paths(
     }
 }
 
-/// Inspect one `.pyc` entry inside `pycache_prefix`, unlinking it if racily written or recording
-/// its `(mtime_secs, mtime_nanos)` stamp in `next_safe` when verified non-racy.
-fn inspect_and_prune_pyc_entry(
-    pycache_prefix: &Path,
-    entry: &walkdir::DirEntry,
+enum PycPruneOutcome {
+    Safe(String, (u64, u32)),
+    Unlinked,
+    Skip,
+}
+
+/// Evaluate one candidate `.pyc` file outside the manifest-tracked repo tree, unlinking it when
+/// racily written or returning its verified `(mtime_secs, mtime_nanos)` stamp.
+fn evaluate_external_pyc_candidate(
+    path: &Path,
+    rel: String,
+    stamp: (u64, u32),
     prev_safe: &BTreeMap<String, (u64, u32)>,
-    next_safe: &mut BTreeMap<String, (u64, u32)>,
     in_repo_skipped: bool,
-) -> usize {
-    if !entry.file_type().is_file() {
-        return 0;
-    }
-    let path = entry.path();
-    if !path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc"))
-    {
-        return 0;
-    }
-    let Ok(rel_p) = path.strip_prefix(pycache_prefix) else {
-        return 0;
-    };
-    let rel = rel_p.to_string_lossy().replace('\\', "/");
-    let Ok(meta) = entry.metadata() else {
-        return 0;
-    };
-    let stamp = file_mtime_parts(&meta);
+) -> PycPruneOutcome {
     if prev_safe.get(&rel) == Some(&stamp) {
-        next_safe.insert(rel, stamp);
-        return 0;
+        return PycPruneOutcome::Safe(rel, stamp);
     }
     let racy_secs = if !in_repo_skipped && is_installed_env_mirror_rel(&rel) {
         PYCACHE_EXT_RACY_SECS
@@ -1290,12 +1408,45 @@ fn inspect_and_prune_pyc_entry(
     if is_pyc_racily_written(path, stamp.0, racy_secs) {
         let rm_target = to_long_fs_path(path);
         if fs::remove_file(&rm_target).is_ok() {
-            return 1;
+            return PycPruneOutcome::Unlinked;
         }
-        return 0;
+        return PycPruneOutcome::Skip;
     }
-    next_safe.insert(rel, stamp);
-    0
+    PycPruneOutcome::Safe(rel, stamp)
+}
+
+fn collect_external_pyc_candidate(
+    pycache_prefix: &Path,
+    entry: &walkdir::DirEntry,
+    in_repo_skipped: bool,
+    by_rel: &mut BTreeMap<String, (PathBuf, (u64, u32), bool)>,
+) {
+    if !entry.file_type().is_file() {
+        return;
+    }
+    let path = entry.path();
+    if !path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc"))
+    {
+        return;
+    }
+    let Ok(rel_p) = path.strip_prefix(pycache_prefix) else {
+        return;
+    };
+    let rel = rel_p.to_string_lossy().replace('\\', "/");
+    let Ok(meta) = entry.metadata() else {
+        return;
+    };
+    let stamp = file_mtime_parts(&meta);
+    by_rel
+        .entry(rel)
+        .and_modify(|existing| {
+            // Preserve the stricter `PYCACHE_LOCAL_RACY_SECS` policy if a path ever overlaps.
+            existing.2 |= in_repo_skipped;
+        })
+        .or_insert_with(|| (path.to_path_buf(), stamp, in_repo_skipped));
 }
 
 /// Prune racily-written `.pyc` files outside the manifest-tracked repository tree (external
@@ -1304,12 +1455,15 @@ fn inspect_and_prune_pyc_entry(
 /// while leaving manifest-tracked repository `.pyc` files warm.
 ///
 /// Verified non-racy `.pyc` files are recorded in `.pyrn-manifests/ext_safe_v1.json` so subsequent
-/// warm runs skip header reads in O(files) stat-only time.
+/// warm runs skip header reads in O(files) stat-only time. Cold header inspection runs in parallel
+/// via `rayon` once at least 16 unique candidate `.pyc` files are present.
 fn prune_racy_external_pycs(
     pycache_prefix: &Path,
     skip_mirror_roots: &[PathBuf],
     extra_mirror_roots: &[PathBuf],
 ) -> usize {
+    use rayon::prelude::*;
+
     let manifest_dir = pycache_prefix.join(".pyrn-manifests");
     let safe_path = manifest_dir.join("ext_safe_v1.json");
     let prev_safe: BTreeMap<String, (u64, u32)> = fs::read_to_string(&safe_path)
@@ -1317,8 +1471,7 @@ fn prune_racy_external_pycs(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
-    let mut next_safe: BTreeMap<String, (u64, u32)> = BTreeMap::new();
-    let mut unlinked = 0usize;
+    let mut by_rel: BTreeMap<String, (PathBuf, (u64, u32), bool)> = BTreeMap::new();
 
     let walker = WalkDir::new(pycache_prefix).follow_links(false).into_iter();
     for entry in walker.filter_entry(|e| {
@@ -1330,7 +1483,7 @@ fn prune_racy_external_pycs(
             if e.depth() == 1
                 && e.file_name()
                     .to_str()
-                    .is_some_and(|n| n == ".pyrn-manifests")
+                    .is_some_and(|n| matches!(n, ".pyrn-manifests" | ".pyrn-worker-pyc"))
             {
                 return false;
             }
@@ -1346,8 +1499,7 @@ fn prune_racy_external_pycs(
         let Ok(entry) = entry else {
             continue;
         };
-        unlinked +=
-            inspect_and_prune_pyc_entry(pycache_prefix, &entry, &prev_safe, &mut next_safe, false);
+        collect_external_pyc_candidate(pycache_prefix, &entry, false, &mut by_rel);
     }
 
     // Also prune skipped in-repo subtrees (e.g. `.venv`, `venv`, `site-packages`, root build
@@ -1360,13 +1512,39 @@ fn prune_racy_external_pycs(
             let Ok(entry) = entry else {
                 continue;
             };
-            unlinked += inspect_and_prune_pyc_entry(
-                pycache_prefix,
-                &entry,
-                &prev_safe,
-                &mut next_safe,
-                true,
-            );
+            collect_external_pyc_candidate(pycache_prefix, &entry, true, &mut by_rel);
+        }
+    }
+
+    let candidates: Vec<(String, PathBuf, (u64, u32), bool)> = by_rel
+        .into_iter()
+        .map(|(rel, (path, stamp, skipped))| (rel, path, stamp, skipped))
+        .collect();
+    let outcomes: Vec<PycPruneOutcome> = if candidates.len() >= 16 {
+        candidates
+            .into_par_iter()
+            .map(|(rel, path, stamp, skipped)| {
+                evaluate_external_pyc_candidate(&path, rel, stamp, &prev_safe, skipped)
+            })
+            .collect()
+    } else {
+        candidates
+            .into_iter()
+            .map(|(rel, path, stamp, skipped)| {
+                evaluate_external_pyc_candidate(&path, rel, stamp, &prev_safe, skipped)
+            })
+            .collect()
+    };
+
+    let mut next_safe: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut unlinked = 0usize;
+    for outcome in outcomes {
+        match outcome {
+            PycPruneOutcome::Safe(rel, stamp) => {
+                next_safe.insert(rel, stamp);
+            }
+            PycPruneOutcome::Unlinked => unlinked += 1,
+            PycPruneOutcome::Skip => {}
         }
     }
 
@@ -3976,6 +4154,292 @@ finally:
             .arg(&cov_file)
             .output()
             .expect("run selective pycache signature harness");
+        assert!(
+            out.status.success(),
+            "harness failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn selective_pycache_caches_worker_bytecode_and_memoizes_readonly_cfs() {
+        let python = std::env::var("PYRN_TEST_PYTHON")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .chain(["python".to_owned(), "python3".to_owned()])
+            .find(|cand| {
+                std::process::Command::new(cand)
+                    .args(["-c", "import sys; assert sys.version_info >= (3, 9)"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+        let Some(python) = python else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let boot_file = tmp.path().join("boot.py");
+        let harness = tmp.path().join("harness.py");
+        fs::write(&boot_file, SELECTIVE_PYCACHE_BOOTSTRAP_PY).expect("write boot snippet");
+
+        let harness_src = r#"
+import builtins
+import importlib._bootstrap_external as ibe
+import os
+import pathlib
+import stat
+import sys
+
+root = pathlib.Path(sys.argv[1])
+boot_src = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+
+repo = root / "repo"
+venv = repo / ".venv"
+venv_src = venv / "src" / "editable_pkg"
+ext = root / "ext_prefix"
+outside = root / "outside"
+prefix = root / "pycache_prefix"
+script_dir = root / "worker_dir"
+
+for d in (
+    repo,
+    venv / "lib" / "site-packages" / "__pycache__",
+    venv_src / "__pycache__",
+    ext / "lib" / "__pycache__",
+    outside,
+    prefix,
+    script_dir,
+):
+    d.mkdir(parents=True, exist_ok=True)
+if hasattr(os, "chmod"):
+    for d in (prefix, script_dir):
+        os.chmod(d, 0o700)
+
+script = script_dir / "pyrn_worker_0123456789abcdef.py"
+script.write_text("RESULT = 'v111'\nCO_FILE = __file__\n", encoding="utf-8")
+
+orig_compile = builtins.compile
+compile_calls = []
+
+def counting_compile(source, filename, mode, *a, **kw):
+    if os.path.abspath(str(filename)) == os.path.abspath(str(script)):
+        compile_calls.append(filename)
+    return orig_compile(source, filename, mode, *a, **kw)
+
+orig_cfs = ibe.cache_from_source
+orig_prefix = sys.prefix
+orig_base_prefix = sys.base_prefix
+orig_pycache = sys.pycache_prefix
+orig_argv = list(sys.argv)
+orig_sys_path = list(sys.path)
+orig_env = os.environ.get("PYTHONPYCACHEPREFIX")
+orig_dwb = sys.dont_write_bytecode
+
+def run_boot(target_script):
+    ns = {"__name__": "__main__"}
+    sys.argv = ["<boot>", str(prefix), str(repo), str(target_script)]
+    exec(boot_src, ns)
+    return ns
+
+try:
+    builtins.compile = counting_compile
+    sys.dont_write_bytecode = False
+
+    # 1. Cold boot compiles and atomically writes .pyc with 0600 on POSIX.
+    ns1 = run_boot(script)
+    assert ns1["RESULT"] == "v111"
+    assert ns1["CO_FILE"] == str(script)
+    assert len(compile_calls) == 1
+    pycs = sorted(script_dir.glob("pyrn_worker_0123456789abcdef.*.pyc"))
+    assert len(pycs) == 1, f"expected 1 worker pyc, got {pycs}"
+    assert not list(script_dir.glob("*.tmp.*")), "leaked temp pyc file"
+    pyc_path = pycs[0]
+    if hasattr(os, "getuid"):
+        assert (stat.S_IMODE(os.lstat(pyc_path).st_mode) & 0o077) == 0
+
+    # 2. Warm boot loads cached .pyc without calling compile().
+    ibe.cache_from_source = orig_cfs
+    ns2 = run_boot(script)
+    assert ns2["RESULT"] == "v111"
+    assert ns2["CO_FILE"] == str(script)
+    assert len(compile_calls) == 1, f"expected cache hit without compile, got {compile_calls}"
+
+    # 3. Same-size edit with pinned exact mtime_ns invalidates via source_hash.
+    st_before = os.stat(script)
+    script.write_text("RESULT = 'v222'\nCO_FILE = __file__\n", encoding="utf-8")
+    os.utime(script, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    assert os.stat(script).st_size == st_before.st_size
+    assert os.stat(script).st_mtime_ns == st_before.st_mtime_ns
+    ibe.cache_from_source = orig_cfs
+    ns3 = run_boot(script)
+    assert ns3["RESULT"] == "v222"
+    assert len(compile_calls) == 2
+
+    # 4. Corrupt payload bytes are rejected before marshal.loads and fall back safely.
+    raw = bytearray(pyc_path.read_bytes())
+    raw[-1] ^= 0xFF
+    pyc_path.write_bytes(bytes(raw))
+    ibe.cache_from_source = orig_cfs
+    ns4 = run_boot(script)
+    assert ns4["RESULT"] == "v222"
+    assert len(compile_calls) == 3
+
+    # 5. Wrong magic header falls back safely and heals the cache.
+    raw2 = bytearray(pyc_path.read_bytes())
+    raw2[0] ^= 0xAA
+    pyc_path.write_bytes(bytes(raw2))
+    ibe.cache_from_source = orig_cfs
+    ns5 = run_boot(script)
+    assert ns5["RESULT"] == "v222"
+    assert len(compile_calls) == 4
+    ibe.cache_from_source = orig_cfs
+    ns5b = run_boot(script)
+    assert ns5b["RESULT"] == "v222"
+    assert len(compile_calls) == 4, "healed pyc should hit on retry"
+
+    # 6. POSIX: world-readable 0644 pyc or symlink is rejected and recompiled safely.
+    if hasattr(os, "getuid"):
+        os.chmod(pyc_path, 0o644)
+        ibe.cache_from_source = orig_cfs
+        ns6 = run_boot(script)
+        assert ns6["RESULT"] == "v222"
+        assert len(compile_calls) == 5
+        assert (stat.S_IMODE(os.lstat(pyc_path).st_mode) & 0o077) == 0
+
+        decoy = root / "decoy.pyc"
+        decoy.write_bytes(pyc_path.read_bytes())
+        pyc_path.unlink()
+        os.symlink(decoy, pyc_path)
+        ibe.cache_from_source = orig_cfs
+        ns6b = run_boot(script)
+        assert ns6b["RESULT"] == "v222"
+        assert len(compile_calls) == 6
+        assert not pyc_path.is_symlink()
+
+    # 7. Script inside repo writes .pyc strictly under prefix/.pyrn-worker-pyc (0 .pyc in repo).
+    in_repo_script = repo / "in_repo_worker.py"
+    in_repo_script.write_text("IN_REPO = 42\n", encoding="utf-8")
+    ibe.cache_from_source = orig_cfs
+    ns7 = run_boot(in_repo_script)
+    assert ns7["IN_REPO"] == 42
+    assert not list(repo.rglob("*.pyc")), "must never write .pyc inside repo"
+    assert list((prefix / ".pyrn-worker-pyc").glob("in_repo_worker.*.pyc"))
+
+    # 8. dont_write_bytecode skips writing a new .pyc.
+    no_bc_dir = root / "no_bc_dir"
+    no_bc_dir.mkdir()
+    if hasattr(os, "chmod"):
+        os.chmod(no_bc_dir, 0o700)
+    no_bc_script = no_bc_dir / "pyrn_worker_nobc.py"
+    no_bc_script.write_text("NOBC = True\n", encoding="utf-8")
+    sys.dont_write_bytecode = True
+    ibe.cache_from_source = orig_cfs
+    ns8 = run_boot(no_bc_script)
+    assert ns8["NOBC"] is True
+    assert not list(no_bc_dir.glob("*.pyc"))
+    sys.dont_write_bytecode = False
+
+    # 9. P3: _cfs dict memoization caches read-only venv/stdlib only and respects dynamic overrides.
+    repo_mod = repo / "mod.py"
+    fresh_mod = venv / "lib" / "site-packages" / "fresh.py"
+    editable_mod = venv_src / "edit.py"
+    cached_mod = ext / "lib" / "cached.py"
+    outside_mod = outside / "other.py"
+    for p in (repo_mod, fresh_mod, editable_mod, cached_mod, outside_mod):
+        p.write_text("X = 1\n", encoding="utf-8")
+
+    fresh_st = os.stat(fresh_mod)
+    fresh_pyc = fresh_mod.parent / "__pycache__" / "fresh.t.pyc"
+    fresh_pyc.write_bytes(
+        ibe.MAGIC_NUMBER
+        + (0).to_bytes(4, "little")
+        + (int(fresh_st.st_mtime) & 0xFFFFFFFF).to_bytes(4, "little")
+        + (fresh_st.st_size & 0xFFFFFFFF).to_bytes(4, "little")
+    )
+    os.utime(fresh_pyc, (fresh_st.st_mtime + 10, fresh_st.st_mtime + 10))
+    cached_pyc = cached_mod.parent / "__pycache__" / "cached.t.pyc"
+    cached_pyc.write_bytes(b"pyc")
+
+    orig_calls = []
+    def stub_orig(path, *, optimization=None):
+        orig_calls.append((path, sys.pycache_prefix, type(optimization).__name__, optimization))
+        sp = pathlib.Path(path)
+        suf = "" if optimization in (None, "", 0) else f".opt-{optimization}"
+        if isinstance(optimization, bool):
+            suf = f".opt-bool-{int(optimization)}"
+        name = f"{sp.stem}.t{suf}.pyc"
+        if sys.pycache_prefix is None:
+            return str(sp.parent / "__pycache__" / name)
+        return str(pathlib.Path(sys.pycache_prefix) / sp.parent.name / name)
+
+    ibe.cache_from_source = stub_orig
+    sys.prefix = str(venv)
+    sys.base_prefix = str(ext)
+    run_boot(script)
+    cfs = ibe.cache_from_source
+
+    orig_calls.clear()
+    assert cfs(str(cached_mod)) == str(cached_pyc)
+    assert cfs(str(cached_mod)) == str(cached_pyc)
+    assert cfs(str(cached_mod)) == str(cached_pyc)
+    assert len(orig_calls) == 1, f"expected cached_mod memoized, got {orig_calls}"
+
+    orig_calls.clear()
+    assert cfs(str(fresh_mod)) == str(fresh_pyc)
+    assert cfs(str(fresh_mod)) == str(fresh_pyc)
+    assert len(orig_calls) == 1, f"expected fresh_mod memoized, got {orig_calls}"
+
+    # optimization int vs bool keys stay distinct (False != 0).
+    orig_calls.clear()
+    r_zero = cfs(str(cached_mod), optimization=0)
+    r_false = cfs(str(cached_mod), optimization=False)
+    assert r_zero != r_false, f"bool vs int optimization collided: {r_zero!r} == {r_false!r}"
+    assert cfs(str(cached_mod), optimization=0) == r_zero
+    assert cfs(str(cached_mod), optimization=False) == r_false
+    assert len(orig_calls) == 3  # 1 classic for 0 (exists), 1 classic + 1 prefixed for False (missing)
+
+    # Mutating sys.pycache_prefix bypasses cache.
+    orig_calls.clear()
+    sys.pycache_prefix = None
+    _ = cfs(str(cached_mod))
+    assert len(orig_calls) == 1
+    sys.pycache_prefix = str(prefix)
+
+    # Mutable repo, editable <venv>/src, and outside paths are NEVER cached.
+    for uncached_target in (repo_mod, editable_mod, outside_mod):
+        orig_calls.clear()
+        cfs(str(uncached_target))
+        cfs(str(uncached_target))
+        assert len(orig_calls) == 2, f"{uncached_target} should not be cached: {orig_calls}"
+finally:
+    builtins.compile = orig_compile
+    ibe.cache_from_source = orig_cfs
+    sys.prefix = orig_prefix
+    sys.base_prefix = orig_base_prefix
+    sys.pycache_prefix = orig_pycache
+    sys.argv = orig_argv
+    sys.path[:] = orig_sys_path
+    sys.dont_write_bytecode = orig_dwb
+    if orig_env is None:
+        os.environ.pop("PYTHONPYCACHEPREFIX", None)
+    else:
+        os.environ["PYTHONPYCACHEPREFIX"] = orig_env
+"#;
+        fs::write(&harness, harness_src).expect("write harness");
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let out = std::process::Command::new(&python)
+            .arg(&harness)
+            .arg(&work_dir)
+            .arg(&boot_file)
+            .output()
+            .expect("run worker bytecode cache & cfs memoization harness");
         assert!(
             out.status.success(),
             "harness failed ({}):\nstdout:\n{}\nstderr:\n{}",

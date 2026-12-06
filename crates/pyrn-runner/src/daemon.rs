@@ -963,6 +963,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: initial_worker_args,
         env_addopts_forwarded: true,
+        capture_boot_trace: true,
         env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),
