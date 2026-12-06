@@ -686,6 +686,177 @@ fn resolve_repo_root(repo: &Path) -> Result<PathBuf> {
     Ok(clean_canonical_path(canonical))
 }
 
+fn normalize_fs_compare_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let unified = resolved.to_string_lossy().replace('\\', "/");
+    let trimmed = if unified.len() > 1 {
+        unified.trim_end_matches('/').to_owned()
+    } else {
+        unified
+    };
+    if cfg!(windows) {
+        trimmed
+            .strip_prefix("//?/")
+            .unwrap_or(&trimmed)
+            .to_ascii_lowercase()
+    } else {
+        trimmed
+    }
+}
+
+fn path_is_inside_or_equal(candidate: &Path, ancestor: &Path) -> bool {
+    let cand_norm = normalize_fs_compare_path(candidate);
+    let ancestor_norm = normalize_fs_compare_path(ancestor);
+    cand_norm == ancestor_norm
+        || cand_norm
+            .strip_prefix(&ancestor_norm)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn site_packages_dir_has_pytest(sp: &Path) -> bool {
+    if sp.join("pytest").is_dir() || sp.join("_pytest").is_dir() || sp.join("pytest.py").is_file() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(sp) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        if (lower.starts_with("pytest-") && lower.ends_with(".dist-info"))
+            || lower == "pytest.egg-link"
+        {
+            return true;
+        }
+        if lower.ends_with(".pth")
+            && let Ok(content) = fs::read_to_string(entry.path())
+            && content
+                .to_ascii_lowercase()
+                .lines()
+                .any(|l| l.contains("pytest"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn venv_has_pytest(venv_root: &Path) -> bool {
+    let win_sp = venv_root.join("Lib").join("site-packages");
+    if win_sp.is_dir() && site_packages_dir_has_pytest(&win_sp) {
+        return true;
+    }
+    for lib_name in ["lib", "lib64"] {
+        let lib_dir = venv_root.join(lib_name);
+        let Ok(entries) = fs::read_dir(&lib_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else {
+                continue;
+            };
+            let lower = s.to_ascii_lowercase();
+            if lower.starts_with("python") || lower.starts_with("pypy") {
+                for sp_name in ["site-packages", "dist-packages"] {
+                    let sp = entry.path().join(sp_name);
+                    if sp.is_dir() && site_packages_dir_has_pytest(&sp) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn venv_is_isolated_tool_or_hook(venv_root: &Path, project_root: &Path) -> bool {
+    // Never skip a virtualenv located inside the target repository itself.
+    if path_is_inside_or_equal(venv_root, project_root) {
+        return false;
+    }
+    if let Some(pc_home) = std::env::var_os("PRE_COMMIT_HOME").filter(|v| !v.is_empty())
+        && path_is_inside_or_equal(venv_root, Path::new(&pc_home))
+    {
+        return true;
+    }
+    if venv_root.join("uv-receipt.toml").is_file() || venv_root.join("pipx_metadata.json").is_file()
+    {
+        return true;
+    }
+    let norm = normalize_fs_compare_path(venv_root);
+    if norm.contains("/pre-commit/")
+        || norm.contains("/pre_commit/")
+        || norm.contains("/uv/tools/")
+        || norm.contains("/pipx/venvs/")
+        || norm.contains("/uv/cache/")
+        || norm.contains("/uv-cache/")
+    {
+        return true;
+    }
+    if let Some(launcher_prefix) =
+        std::env::var_os("PYRN_LAUNCHER_PREFIX").filter(|v| !v.is_empty())
+        && normalize_fs_compare_path(Path::new(&launcher_prefix)) == norm
+        && let Some(leaf) = venv_root.file_name().and_then(|s| s.to_str())
+        && leaf.to_ascii_lowercase().starts_with("py_env-")
+    {
+        return true;
+    }
+    false
+}
+
+fn find_venv_python_binary(venv_root: &Path) -> Option<PathBuf> {
+    for rel in [
+        Path::new("Scripts").join("python.exe"),
+        Path::new("bin").join("python"),
+        Path::new("bin").join("python3"),
+    ] {
+        let cand = venv_root.join(rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn is_windows_store_app_exec_alias(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if !norm.contains("/microsoft/windowsapps/") {
+        return false;
+    }
+    fs::symlink_metadata(path).is_ok_and(|m| m.len() == 0)
+}
+
+fn find_python_on_path_skipping_venv(skip_venv: &Path) -> Option<PathBuf> {
+    let path_os = std::env::var_os("PATH")?;
+    let names: &[&str] = if cfg!(windows) {
+        &["python.exe", "python3.exe", "python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    for dir in std::env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() || path_is_inside_or_equal(&dir, skip_venv) {
+            continue;
+        }
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() && !is_windows_store_app_exec_alias(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_python_exe(project_root: &Path, explicit: Option<&str>) -> String {
     if let Some(py) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         // Resolve explicit relative `--python` paths (containing a path separator) into an
@@ -721,16 +892,26 @@ fn resolve_python_exe(project_root: &Path, explicit: Option<&str>) -> String {
             return cand.to_string_lossy().into_owned();
         }
     }
-    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+    if let Some(uv_proj_env) = std::env::var_os("UV_PROJECT_ENVIRONMENT").filter(|v| !v.is_empty())
+    {
+        let raw_uv = PathBuf::from(uv_proj_env);
+        let resolved_uv = if raw_uv.is_absolute() {
+            raw_uv
+        } else {
+            project_root.join(raw_uv)
+        };
+        if let Some(cand) = find_venv_python_binary(&resolved_uv) {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(venv) = std::env::var_os("VIRTUAL_ENV").filter(|v| !v.is_empty()) {
         let base = PathBuf::from(venv);
-        for rel in [
-            Path::new("Scripts").join("python.exe"),
-            Path::new("bin").join("python"),
-        ] {
-            let cand = base.join(rel);
-            if cand.is_file() {
-                return cand.to_string_lossy().into_owned();
+        if venv_is_isolated_tool_or_hook(&base, project_root) && !venv_has_pytest(&base) {
+            if let Some(found) = find_python_on_path_skipping_venv(&base) {
+                return found.to_string_lossy().into_owned();
             }
+        } else if let Some(cand) = find_venv_python_binary(&base) {
+            return cand.to_string_lossy().into_owned();
         }
     }
     if cfg!(windows) {
@@ -1010,6 +1191,14 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         }
     }
 
+    let empty_exit_code = args
+        .no_tests_exit_code
+        .map(i32::from)
+        .or_else(|| args.fail_on_empty.then_some(5))
+        .filter(|&c| c != 0);
+    let defer_ndjson = args.ndjson
+        && (empty_exit_code.is_some() || (args.last_failed && args.lfnf == LfnfArg::None));
+
     let opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: project_root.clone(),
@@ -1034,7 +1223,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             fast_path: !args.no_fast_path,
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
-            ndjson: args.ndjson,
+            ndjson: args.ndjson && !defer_ndjson,
             live_progress: !passthrough_stdout
                 && detect_live_progress_enabled(plain, args.json, args.ndjson),
             passthrough_stdout,
@@ -1071,27 +1260,48 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         exempt_dynamic_imports: args.exempt_dynamic_import,
     };
 
-    let empty_exit_code = args
-        .no_tests_exit_code
-        .map(i32::from)
-        .or_else(|| args.fail_on_empty.then_some(5))
-        .filter(|&c| c != 0);
+    let had_no_prior_failures = if args.last_failed && args.lfnf == LfnfArg::None {
+        CacheLayout::prepare(
+            opts.run.cache_dir.as_deref(),
+            role,
+            &project_root,
+            &opts.run.python_exe,
+            "",
+        )
+        .map(|layout| {
+            pyrn_runner::LastFailedStore::load_existing(&layout.last_failed_path, &project_root)
+                .is_empty()
+        })
+        .unwrap_or(false)
+    } else {
+        false
+    };
 
     let mut outcome = execute_unified_run(&opts).await?;
+    let is_last_failed_none_skip = had_no_prior_failures
+        || (args.last_failed
+            && args.lfnf == LfnfArg::None
+            && outcome.report.worker_limit_reason == "last_failed_none");
     let is_tia_zero_impact = tia_enabled
-        && outcome
-            .impact
-            .as_ref()
-            .is_some_and(|i| i.impacted.is_empty());
+        && outcome.impact.as_ref().is_some_and(|i| {
+            i.impacted.is_empty()
+                && i.effective_tier != ConfidenceTier::FullVerified
+                && i.total_test_files > 0
+        });
     let is_empty_selection = outcome.report.exit_code == 0
         && outcome.report.total_collected == 0
         && outcome.report.tests_cached == 0
-        && outcome.report.collection_errors.is_empty();
+        && outcome.report.collection_errors.is_empty()
+        && !is_last_failed_none_skip;
     if let Some(code) = empty_exit_code
         && is_empty_selection
         && !is_tia_zero_impact
     {
         outcome.report.exit_code = code;
+        outcome.report.verdict = ExecVerdict::Failed;
+    }
+    if defer_ndjson {
+        pyrn_runner::emit_ndjson_from_report(&outcome.report, &project_root);
     }
 
     let (receipt, receipt_bytes) = build_compact_receipt(&outcome.report, &outcome.env_fingerprint);
@@ -1167,11 +1377,17 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&envelope)?);
     } else if !args.ndjson {
         let mut out = RichOutput::new(false, plain);
+        let effective_verbose = if args.quiet { 0 } else { args.verbose };
         if args.collect_only {
-            out.render_collect_only(&outcome.report, is_tia_zero_impact);
+            out.render_collect_only(
+                &outcome.report,
+                is_tia_zero_impact,
+                args.show_failures,
+                effective_verbose,
+                args.tb,
+            );
         } else {
             let effective_top_slow = args.top_slow.unwrap_or(if args.quiet { 0 } else { 5 });
-            let effective_verbose = if args.quiet { 0 } else { args.verbose };
             out.render_run_report(
                 &outcome.report,
                 outcome.cache_seeded,
@@ -2389,7 +2605,7 @@ mod tests {
             "cargo-build"
         );
         assert_eq!(
-            self_manage::detect_install_owner(Path::new("/usr/local/bin/pyrn")).0,
+            self_manage::detect_install_owner(Path::new("/opt/pyrn-standalone/bin/pyrn")).0,
             "standalone"
         );
     }
@@ -2499,7 +2715,7 @@ mod tests {
             "tests/test_a.py::test_two[p1]".to_owned(),
         ];
         let mut co_out = RichOutput::new(false, true);
-        co_out.render_collect_only(&co_report, false);
+        co_out.render_collect_only(&co_report, false, 20, 0, TracebackStyle::Auto);
         let co_s = co_out.finish();
         assert!(co_s.contains("tests/test_a.py::test_one"));
         assert!(co_s.contains("tests/test_a.py::test_two[p1]"));

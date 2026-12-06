@@ -47,6 +47,9 @@ pub enum UpdateAction {
     /// Download the Unix standalone installer into a private temporary directory,
     /// verify acquisition and completeness, and execute it with `sh`.
     UnixStandaloneInstaller { url: String },
+    /// Download the Windows standalone installer into a private temporary directory,
+    /// verify acquisition, completeness, and PowerShell AST syntax, and execute it with `-File`.
+    WindowsStandaloneInstaller { url: String },
 }
 
 /// Concrete execution and environment plan for `pyrn self update`.
@@ -105,6 +108,9 @@ pub enum InstallOwnerKind {
     PythonEnv {
         reason: String,
     },
+    External {
+        reason: String,
+    },
 }
 
 /// Process working-directory and virtual-environment hints used to detect externally located
@@ -114,11 +120,22 @@ pub struct RuntimeContext {
     pub cwd: Option<PathBuf>,
     pub virtual_env: Option<PathBuf>,
     pub uv_project_environment: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
 }
 
 impl RuntimeContext {
     #[must_use]
     pub fn from_env() -> Self {
+        let home_dir = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                if cfg!(windows) {
+                    env::var_os("USERPROFILE").filter(|v| !v.is_empty())
+                } else {
+                    None
+                }
+            })
+            .map(PathBuf::from);
         Self {
             cwd: env::current_dir().ok(),
             virtual_env: env::var_os("VIRTUAL_ENV")
@@ -127,6 +144,7 @@ impl RuntimeContext {
             uv_project_environment: env::var_os("UV_PROJECT_ENVIRONMENT")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            home_dir,
         }
     }
 }
@@ -153,6 +171,7 @@ impl DetectedInstall {
             InstallOwnerKind::Uvx => "uvx",
             InstallOwnerKind::Pip { .. } => "pip",
             InstallOwnerKind::PythonEnv { .. } => "python-env",
+            InstallOwnerKind::External { .. } => "external",
         }
     }
 }
@@ -301,10 +320,10 @@ fn path_is_descendant(
 
     if is_windows {
         let child_norm = normalize_comparison_path(&resolved_child, true);
-        let anc_norm = normalize_comparison_path(&resolved_ancestor, true);
-        child_norm == anc_norm
+        let ancestor_norm = normalize_comparison_path(&resolved_ancestor, true);
+        child_norm == ancestor_norm
             || child_norm
-                .strip_prefix(&anc_norm)
+                .strip_prefix(&ancestor_norm)
                 .is_some_and(|rest| rest.starts_with('/'))
     } else {
         resolved_child.starts_with(&resolved_ancestor)
@@ -1597,11 +1616,35 @@ pub fn detect_install_with_context(
         };
     }
 
-    let hint = if is_windows {
-        format!("irm {INSTALL_PS1_URL} | iex")
-    } else {
-        unix_standalone_update_hint(INSTALL_SH_URL)
-    };
+    let hint = standalone_status_update_hint(exe, ctx.home_dir.as_deref(), is_windows);
+
+    // When `exe` exists on disk (all real `env::current_exe()` invocations and on-disk installs),
+    // verify `.pyrn-native-receipt` in `exe.parent()` so externally managed binaries (Homebrew,
+    // apt/pacman/Nix, Scoop, `cargo install --root`, or manual copies) are never misclassified as
+    // `"standalone"` or overwritten automatically.
+    if fs::symlink_metadata(exe).is_ok() {
+        return match verify_standalone_receipt(exe, is_windows) {
+            Ok(_version) => DetectedInstall {
+                exe: clean_exe,
+                kind: InstallOwnerKind::Standalone,
+                update_hint: hint,
+            },
+            Err(reason) => {
+                let dir_disp = exe
+                    .parent()
+                    .map(|p| clean_display_path(p, is_windows))
+                    .unwrap_or_else(|| clean_display_path(exe, is_windows));
+                DetectedInstall {
+                    exe: clean_exe,
+                    kind: InstallOwnerKind::External { reason },
+                    update_hint: format!(
+                        "update pyrn using the package manager or installer that manages {dir_disp} (or install a receipt-verified standalone copy with `{hint}`)"
+                    ),
+                }
+            }
+        };
+    }
+
     DetectedInstall {
         exe: clean_exe,
         kind: InstallOwnerKind::Standalone,
@@ -1770,11 +1813,260 @@ fn unix_standalone_update_hint(url: &str) -> String {
     )
 }
 
+fn windows_standalone_update_hint(url: &str) -> String {
+    format!(
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$tmp = Join-Path ([IO.Path]::GetTempPath()) ('pyrn-install.' + [Guid]::NewGuid() + '.ps1'); try {{ curl.exe -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 -o $tmp {url}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; if ((Get-Item -LiteralPath $tmp).Length -le 0) {{ exit 1 }}; & $tmp }} finally {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}\""
+    )
+}
+
+fn standalone_status_update_hint(exe: &Path, home_dir: Option<&Path>, is_windows: bool) -> String {
+    let base = if is_windows {
+        windows_standalone_update_hint(INSTALL_PS1_URL)
+    } else {
+        unix_standalone_update_hint(INSTALL_SH_URL)
+    };
+    let Some(install_dir_os) = standalone_install_dir(exe, is_windows) else {
+        return base;
+    };
+    let install_dir_path = PathBuf::from(&install_dir_os);
+    let is_default_home_local_bin = home_dir.is_some_and(|home| {
+        let default_dir = home.join(".local").join("bin");
+        same_executable_path(&install_dir_path, &default_dir, is_windows)
+    });
+    if is_default_home_local_bin {
+        return base;
+    }
+    let dir_str = install_dir_os.to_string_lossy();
+    if is_windows {
+        format!(
+            "$env:PYRN_INSTALL_DIR={}; {base}",
+            ps_single_quote(&dir_str)
+        )
+    } else {
+        format!("PYRN_INSTALL_DIR={} {base}", posix_arg(&dir_str))
+    }
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*chunk);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn sha256_hex_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut total_bytes: u64 = 0;
+    let mut tail = [0u8; 64];
+    let mut tail_len = 0usize;
+    let mut io_buf = [0u8; 65536];
+
+    loop {
+        let n = reader.read(&mut io_buf)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.wrapping_add(n as u64);
+        let mut slice = &io_buf[..n];
+        if tail_len > 0 {
+            let need = 64 - tail_len;
+            if slice.len() >= need {
+                tail[tail_len..64].copy_from_slice(&slice[..need]);
+                sha256_compress(&mut state, &tail);
+                tail_len = 0;
+                slice = &slice[need..];
+            } else {
+                tail[tail_len..tail_len + slice.len()].copy_from_slice(slice);
+                tail_len += slice.len();
+                slice = &[];
+            }
+        }
+        let (blocks, rem) = slice.as_chunks::<64>();
+        for block in blocks {
+            sha256_compress(&mut state, block);
+        }
+        if !rem.is_empty() {
+            tail[..rem.len()].copy_from_slice(rem);
+            tail_len = rem.len();
+        }
+    }
+
+    tail[tail_len] = 0x80;
+    tail_len += 1;
+    if tail_len > 56 {
+        tail[tail_len..64].fill(0);
+        sha256_compress(&mut state, &tail);
+        tail_len = 0;
+    }
+    tail[tail_len..56].fill(0);
+    let total_bits = total_bytes.wrapping_mul(8);
+    tail[56..64].copy_from_slice(&total_bits.to_be_bytes());
+    sha256_compress(&mut state, &tail);
+
+    let mut hex = String::with_capacity(64);
+    use std::fmt::Write as _;
+    for word in state {
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    Ok(hex)
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let file = fs::File::open(path)?;
+    sha256_hex_reader(file)
+}
+
+fn verify_standalone_receipt(exe: &Path, is_windows: bool) -> std::result::Result<String, String> {
+    let exe_meta = fs::symlink_metadata(exe).map_err(|e| {
+        format!(
+            "cannot inspect executable {}: {e}",
+            clean_display_path(exe, is_windows)
+        )
+    })?;
+    if exe_meta.file_type().is_symlink() || !exe_meta.file_type().is_file() {
+        return Err("executable is a symbolic link or not a regular file".to_owned());
+    }
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "executable has no parent directory".to_owned())?;
+    let receipt_path = dir.join(".pyrn-native-receipt");
+    let rec_meta = match fs::symlink_metadata(&receipt_path) {
+        Ok(m) => m,
+        Err(_) => {
+            return Err(format!(
+                "no standalone install receipt (.pyrn-native-receipt) was found in {}",
+                clean_display_path(dir, is_windows)
+            ));
+        }
+    };
+    if rec_meta.file_type().is_symlink() || !rec_meta.file_type().is_file() || rec_meta.len() > 256
+    {
+        return Err(format!(
+            "standalone install receipt at {} is invalid or linked",
+            clean_display_path(&receipt_path, is_windows)
+        ));
+    }
+    let raw_bytes = fs::read(&receipt_path).map_err(|e| {
+        format!(
+            "cannot read standalone install receipt {}: {e}",
+            clean_display_path(&receipt_path, is_windows)
+        )
+    })?;
+    let raw = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| "standalone install receipt is not valid UTF-8".to_owned())?;
+    if !raw.ends_with('\n') {
+        return Err("standalone install receipt is truncated".to_owned());
+    }
+    let lines: Vec<&str> = raw
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    if lines.len() != 2 {
+        return Err("standalone install receipt has unexpected line count".to_owned());
+    }
+    let Some(ver) = lines[0].strip_prefix("pyrn-native-install-v1 ") else {
+        return Err("standalone install receipt has unrecognized header".to_owned());
+    };
+    if !is_final_release_version(ver) {
+        return Err("standalone install receipt has invalid release version".to_owned());
+    }
+    let Some((expected_sha, recorded_name)) = lines[1].split_once("  ") else {
+        return Err("standalone install receipt is missing checksum entry".to_owned());
+    };
+    if expected_sha.len() != 64
+        || !expected_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err("standalone install receipt has invalid SHA-256 digest".to_owned());
+    }
+    let Some(exe_name) = exe.file_name().and_then(OsStr::to_str) else {
+        return Err("executable file name is not valid UTF-8".to_owned());
+    };
+    let names_match = if is_windows {
+        recorded_name.eq_ignore_ascii_case(exe_name)
+    } else {
+        recorded_name == exe_name
+    };
+    if !names_match {
+        return Err(format!(
+            "standalone install receipt targets '{recorded_name}', not '{exe_name}'"
+        ));
+    }
+    let actual_sha = sha256_file(exe).map_err(|e| {
+        format!(
+            "cannot compute SHA-256 of {}: {e}",
+            clean_display_path(exe, is_windows)
+        )
+    })?;
+    if actual_sha != expected_sha {
+        return Err(
+            "installed executable does not match .pyrn-native-receipt SHA-256 digest".to_owned(),
+        );
+    }
+    Ok(ver.to_owned())
+}
+
 struct TempInstallerDir(PathBuf);
 
 impl TempInstallerDir {
-    fn script_path(&self) -> PathBuf {
-        self.0.join("install.sh")
+    fn script_path(&self, file_name: &str) -> PathBuf {
+        self.0.join(file_name)
     }
 }
 
@@ -1898,13 +2190,67 @@ fn validate_unix_installer_bytes(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn validate_windows_installer_bytes(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        bail!("downloaded standalone installer is empty");
+    }
+    if bytes.len() > MAX_INSTALLER_SCRIPT_BYTES {
+        bail!(
+            "downloaded standalone installer exceeds maximum allowed size ({MAX_INSTALLER_SCRIPT_BYTES} bytes)"
+        );
+    }
+    if bytes.contains(&0) {
+        bail!("downloaded standalone installer contains NUL bytes (corrupted or binary content)");
+    }
+    let raw_text =
+        std::str::from_utf8(bytes).context("downloaded standalone installer is not valid UTF-8")?;
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        bail!("downloaded standalone installer contains only whitespace");
+    }
+    let prefix: String = trimmed
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if prefix.starts_with("<!doctype")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<?xml")
+        || prefix.starts_with("<head")
+    {
+        bail!(
+            "downloaded standalone installer looks like an HTML/XML error page, not a PowerShell script"
+        );
+    }
+    let has_executable_line = text.lines().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
+    if !has_executable_line {
+        bail!("downloaded standalone installer contains no executable PowerShell commands");
+    }
+    let looks_like_pyrn_installer = text.contains("function Install-PythonPyrn")
+        || text.contains("# Install the standalone pyrn release executable");
+    if looks_like_pyrn_installer
+        && (!text.contains("function Install-PythonPyrn")
+            || !text.contains("function Resolve-LatestVersion")
+            || !text.lines().any(|line| line.trim() == "} @args"))
+    {
+        bail!(
+            "downloaded standalone installer appears incomplete or truncated (missing required completeness markers or '}} @args' invocation)"
+        );
+    }
+    Ok(())
+}
+
 fn run_unix_standalone_installer(
     url: &str,
     env_pairs: &[(String, OsString)],
     update_hint: &str,
 ) -> Result<()> {
     let temp_dir = create_private_temp_installer_dir()?;
-    let script_path = temp_dir.script_path();
+    let script_path = temp_dir.script_path("install.sh");
     create_private_temp_installer_file(&script_path)?;
 
     let mut dl_cmd = Command::new("curl");
@@ -2009,6 +2355,9 @@ fn run_unix_standalone_installer(
     for key in LAUNCHER_ENV_KEYS {
         exec_cmd.env_remove(key);
     }
+    if !env_pairs.iter().any(|(k, _)| k == "PYRN_VERSION") {
+        exec_cmd.env("PYRN_CURRENT_VERSION", env!("CARGO_PKG_VERSION"));
+    }
     for (key, val) in env_pairs {
         exec_cmd.env(key, val);
     }
@@ -2026,6 +2375,386 @@ fn run_unix_standalone_installer(
     }
 
     Ok(())
+}
+
+fn resolve_program_on_path(program: &str) -> PathBuf {
+    if let Some(path_os) = env::var_os("PATH") {
+        let candidates: Vec<String> = if cfg!(windows) && !program.ends_with(".exe") {
+            vec![format!("{program}.exe"), program.to_owned()]
+        } else {
+            vec![program.to_owned()]
+        };
+        for dir in env::split_paths(&path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for name in &candidates {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+    PathBuf::from(program)
+}
+
+fn run_windows_standalone_installer(
+    url: &str,
+    env_pairs: &[(String, OsString)],
+    update_hint: &str,
+) -> Result<()> {
+    let temp_dir = create_private_temp_installer_dir()?;
+    let script_path = temp_dir.script_path("install.ps1");
+    create_private_temp_installer_file(&script_path)?;
+
+    let mut dl_cmd = Command::new(resolve_program_on_path("curl"));
+    dl_cmd
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "120",
+            "--output",
+        ])
+        .arg(&script_path)
+        .arg(url);
+    for key in LAUNCHER_ENV_KEYS {
+        dl_cmd.env_remove(key);
+    }
+
+    match dl_cmd.status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            bail!(
+                "failed to download standalone installer from {url} (`curl` exited with status {status})"
+            );
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            // Fallback to HTTPS-pinned System.Net.Http.HttpClient if curl.exe is absent on PATH.
+            let mut ps_dl = Command::new("powershell");
+            ps_dl
+                .env_remove("PSModulePath")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Net.Http; \
+                     $u = [Uri]$env:PYRN_DL_URL; if ($u.Scheme -ne 'https' -or $u.UserInfo) { throw 'HTTPS URL required' }; \
+                     $h = [Net.Http.HttpClientHandler]::new(); $h.AllowAutoRedirect = $false; \
+                     $c = [Net.Http.HttpClient]::new($h); $cts = [Threading.CancellationTokenSource]::new(120000); \
+                     try { \
+                       for ($r = 0; $r -le 5; $r++) { \
+                         $resp = $c.GetAsync($u, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cts.Token).GetAwaiter().GetResult(); \
+                         try { \
+                           $code = [int]$resp.StatusCode; \
+                           if ($code -in 301,302,303,307,308) { \
+                             if (!$resp.Headers.Location) { throw 'Redirect missing Location' }; \
+                             $u = [Uri]::new($u, $resp.Headers.Location); \
+                             if ($u.Scheme -ne 'https' -or $u.UserInfo) { throw 'Unsafe redirect scheme' }; \
+                             continue \
+                           }; \
+                           if ($code -ne 200) { throw \"HTTP $code\" }; \
+                           $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult(); \
+                           [IO.File]::WriteAllBytes($env:PYRN_STAGE_PS1, $bytes); \
+                           exit 0 \
+                         } finally { $resp.Dispose() } \
+                       }; \
+                       throw 'Too many redirects' \
+                     } finally { $cts.Dispose(); $c.Dispose() }",
+                ])
+                .env("PYRN_DL_URL", url)
+                .env("PYRN_STAGE_PS1", &script_path);
+            for key in LAUNCHER_ENV_KEYS {
+                ps_dl.env_remove(key);
+            }
+            match ps_dl.status() {
+                Ok(st) if st.success() => {}
+                Ok(st) => {
+                    bail!(
+                        "failed to download standalone installer from {url} (`curl` was not found on PATH and PowerShell HTTPS fallback exited with status {st}); update manually: {update_hint}"
+                    );
+                }
+                Err(ps_err) if ps_err.kind() == ErrorKind::NotFound => {
+                    bail!(
+                        "cannot download standalone installer from {url} because neither `curl` nor `powershell` was found on PATH; update manually: {update_hint}"
+                    );
+                }
+                Err(ps_err) => {
+                    return Err(ps_err)
+                        .with_context(|| format!("invoke powershell to download {url}"));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("invoke curl to download {url}"));
+        }
+    }
+
+    let meta = fs::symlink_metadata(&script_path).with_context(|| {
+        format!(
+            "inspect downloaded standalone installer at {}",
+            script_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!("downloaded standalone installer path is not a regular file");
+    }
+    if meta.len() == 0 {
+        bail!("downloaded standalone installer from {url} is empty");
+    }
+    if meta.len() > MAX_INSTALLER_SCRIPT_BYTES as u64 {
+        bail!(
+            "downloaded standalone installer from {url} exceeds maximum allowed size ({MAX_INSTALLER_SCRIPT_BYTES} bytes)"
+        );
+    }
+    let bytes = fs::read(&script_path).with_context(|| {
+        format!(
+            "read downloaded standalone installer at {}",
+            script_path.display()
+        )
+    })?;
+    validate_windows_installer_bytes(&bytes)?;
+
+    let mut syntax_cmd = Command::new("powershell");
+    syntax_cmd
+        .env_remove("PSModulePath")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$tokens = $null; $errors = $null; \
+             [void][System.Management.Automation.Language.Parser]::ParseFile($env:PYRN_STAGE_PS1, [ref]$tokens, [ref]$errors); \
+             if ($errors -and $errors.Count -gt 0) { foreach ($e in $errors) { [Console]::Error.WriteLine($e.ToString()) }; exit 1 }",
+        ])
+        .env("PYRN_STAGE_PS1", &script_path);
+    for key in LAUNCHER_ENV_KEYS {
+        syntax_cmd.env_remove(key);
+    }
+    let syntax_out = match syntax_cmd.output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!(
+                "cannot verify standalone installer because `powershell` was not found on PATH; update manually: {update_hint}"
+            );
+        }
+        Err(err) => {
+            return Err(err).context("invoke powershell parser to verify downloaded installer");
+        }
+    };
+    if !syntax_out.status.success() {
+        let detail = String::from_utf8_lossy(&syntax_out.stderr)
+            .trim()
+            .to_owned();
+        if detail.is_empty() {
+            bail!(
+                "downloaded standalone installer from {url} is incomplete or invalid PowerShell (parser exited with status {})",
+                syntax_out.status
+            );
+        }
+        bail!(
+            "downloaded standalone installer from {url} is incomplete or invalid PowerShell (parser exited with status {}): {detail}",
+            syntax_out.status
+        );
+    }
+
+    let mut exec_cmd = Command::new("powershell");
+    exec_cmd
+        .env_remove("PSModulePath")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script_path);
+    for key in LAUNCHER_ENV_KEYS {
+        exec_cmd.env_remove(key);
+    }
+    if !env_pairs.iter().any(|(k, _)| k == "PYRN_VERSION") {
+        exec_cmd.env("PYRN_CURRENT_VERSION", env!("CARGO_PKG_VERSION"));
+    }
+    for (key, val) in env_pairs {
+        exec_cmd.env(key, val);
+    }
+    let exec_status = match exec_cmd.status() {
+        Ok(status) => status,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!(
+                "cannot run standalone installer because `powershell` was not found on PATH; update manually: {update_hint}"
+            );
+        }
+        Err(err) => return Err(err).context("invoke powershell to execute downloaded installer"),
+    };
+    if !exec_status.success() {
+        bail!("standalone installer from {url} exited with status {exec_status}");
+    }
+
+    Ok(())
+}
+
+struct ParkedExecutables {
+    entries: Vec<(PathBuf, PathBuf)>,
+    reconciled: bool,
+}
+
+impl ParkedExecutables {
+    fn park_for_install(detected: &DetectedInstall, launcher: Option<&LauncherMetadata>) -> Self {
+        let targets = collect_self_update_lock_targets(detected, launcher);
+        let temp_park_dir = env::temp_dir().join("pyrn-self-update-parked");
+        let _ = fs::create_dir_all(&temp_park_dir);
+        prune_parked_files_in_dir(&temp_park_dir);
+
+        let fallback_anchor = match &detected.kind {
+            InstallOwnerKind::UvTool(Some(info)) => Some(info.tool_dir.clone()),
+            InstallOwnerKind::Pip { .. } | InstallOwnerKind::UvVenv { .. } => {
+                extract_wheel_site_packages(&detected.exe)
+                    .and_then(|sp| resolve_wheel_env_root(&sp, launcher, true))
+            }
+            _ => None,
+        };
+        if let Some(ref anchor) = fallback_anchor {
+            prune_parked_files_in_dir(anchor);
+        }
+
+        let pid = std::process::id();
+        let mut entries = Vec::new();
+        for orig in targets {
+            let Ok(meta) = fs::symlink_metadata(&orig) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            if let Some(parent) = orig.parent() {
+                prune_parked_files_in_dir(parent);
+            }
+            let seq = TEMP_INSTALLER_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stem = orig.file_stem().and_then(OsStr::to_str).unwrap_or("pyrn");
+            let parked_leaf = format!(".{stem}.pyrn-old.{pid}.{seq}.exe");
+            let primary_dest = temp_park_dir.join(&parked_leaf);
+            if fs::rename(&orig, &primary_dest).is_ok() {
+                entries.push((orig, primary_dest));
+                continue;
+            }
+            let fallback_dir = fallback_anchor.as_deref().or_else(|| orig.parent());
+            if let Some(dir) = fallback_dir {
+                let fallback_dest = dir.join(&parked_leaf);
+                if fs::rename(&orig, &fallback_dest).is_ok() {
+                    entries.push((orig, fallback_dest));
+                }
+            }
+        }
+
+        Self {
+            entries,
+            reconciled: false,
+        }
+    }
+
+    fn reconcile(&mut self) {
+        if self.reconciled {
+            return;
+        }
+        self.reconciled = true;
+        for (orig, parked) in self.entries.iter().rev() {
+            if orig.exists() {
+                let _ = fs::remove_file(parked);
+            } else {
+                let _ = fs::rename(parked, orig);
+            }
+        }
+    }
+}
+
+impl Drop for ParkedExecutables {
+    fn drop(&mut self) {
+        self.reconcile();
+    }
+}
+
+fn collect_self_update_lock_targets(
+    detected: &DetectedInstall,
+    launcher: Option<&LauncherMetadata>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    match &detected.kind {
+        InstallOwnerKind::Cargo => {
+            candidates.push(detected.exe.clone());
+        }
+        InstallOwnerKind::Pip { python } | InstallOwnerKind::UvVenv { python } => {
+            candidates.push(detected.exe.clone());
+            if let Some(scripts_dir) = python.parent() {
+                candidates.push(scripts_dir.join("pyrn.exe"));
+            }
+            if let Some(sp) = extract_wheel_site_packages(&detected.exe)
+                && let Some(env_root) = resolve_wheel_env_root(&sp, launcher, true)
+            {
+                candidates.push(env_root.join("Scripts").join("pyrn.exe"));
+            }
+        }
+        InstallOwnerKind::UvTool(tool_opt) => {
+            candidates.push(detected.exe.clone());
+            if let Some(info) = tool_opt {
+                candidates.push(info.tool_dir.join("pyrn").join("Scripts").join("pyrn.exe"));
+                if let Some(ref bin_dir) = info.tool_bin_dir {
+                    candidates.push(bin_dir.join("pyrn.exe"));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for cand in candidates {
+        if !unique
+            .iter()
+            .any(|existing| same_executable_path(existing, &cand, true))
+        {
+            unique.push(cand);
+        }
+    }
+    unique
+}
+
+fn is_parked_self_update_exe_name(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".pyrn-old.") && name.ends_with(".exe")
+}
+
+fn prune_parked_files_in_dir(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if !is_parked_self_update_exe_name(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn build_standalone_update_plan(
@@ -2047,20 +2776,13 @@ fn build_standalone_update_plan(
     }
     let env_prefix = format_env_prefix(&env_pairs, is_windows);
     if is_windows {
-        let ps_cmd = format!("irm {INSTALL_PS1_URL} | iex");
+        let ps_hint = windows_standalone_update_hint(INSTALL_PS1_URL);
         Ok(UpdatePlan {
-            action: UpdateAction::Command {
-                program: "powershell".to_owned(),
-                args: vec![
-                    "-NoProfile".to_owned(),
-                    "-ExecutionPolicy".to_owned(),
-                    "Bypass".to_owned(),
-                    "-Command".to_owned(),
-                    ps_cmd.clone(),
-                ],
+            action: UpdateAction::WindowsStandaloneInstaller {
+                url: INSTALL_PS1_URL.to_owned(),
             },
             env: env_pairs,
-            display: format!("{env_prefix}{ps_cmd}"),
+            display: format!("{env_prefix}{ps_hint}"),
         })
     } else {
         let sh_hint = unix_standalone_update_hint(INSTALL_SH_URL);
@@ -2255,7 +2977,7 @@ pub fn build_update_plan_for_install(
                 "cannot self-update an ephemeral uvx environment in place; re-run with `{cmd}` or install persistently with `uv tool install pyrn`"
             );
         }
-        InstallOwnerKind::PythonEnv { reason } => {
+        InstallOwnerKind::PythonEnv { reason } | InstallOwnerKind::External { reason } => {
             bail!(
                 "cannot automatically self-update pyrn at {} because {reason}; {}",
                 clean_display_path(&detected.exe, is_windows),
@@ -2305,17 +3027,13 @@ pub fn build_update_plan(
             kind: InstallOwnerKind::Uvx,
             update_hint: "uvx --refresh pyrn@latest".to_owned(),
         },
-        "pip" | "uv-venv" | "uv-project" | "python-env" => {
+        "pip" | "uv-venv" | "uv-project" | "python-env" | "external" => {
             detect_install_for_platform(exe, None, is_windows)
         }
         _ => DetectedInstall {
             exe: exe.to_path_buf(),
             kind: InstallOwnerKind::Standalone,
-            update_hint: if is_windows {
-                format!("irm {INSTALL_PS1_URL} | iex")
-            } else {
-                unix_standalone_update_hint(INSTALL_SH_URL)
-            },
+            update_hint: standalone_status_update_hint(exe, None, is_windows),
         },
     };
     build_update_plan_for_install(&detected, version, is_windows)
@@ -2332,6 +3050,9 @@ pub fn inspect_self_status() -> Result<SelfStatus> {
         && let Some(parent) = exe.parent()
     {
         let _ = prune_stale_install_backups(parent);
+    }
+    if cfg!(windows) {
+        let _ = prune_parked_files_in_dir(&env::temp_dir().join("pyrn-self-update-parked"));
     }
     let clean_exe = clean_path_for_platform(&exe, cfg!(windows));
     Ok(SelfStatus {
@@ -2363,6 +3084,14 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
 
     match &plan.action {
         UpdateAction::Command { program, args } => {
+            let mut parked = if cfg!(windows) {
+                Some(ParkedExecutables::park_for_install(
+                    &detected,
+                    launcher.as_ref(),
+                ))
+            } else {
+                None
+            };
             let mut cmd = Command::new(program);
             cmd.args(args);
             for key in LAUNCHER_ENV_KEYS {
@@ -2376,7 +3105,11 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
             for (key, val) in &plan.env {
                 cmd.env(key, val);
             }
-            let st = match cmd.status() {
+            let st_res = cmd.status();
+            if let Some(ref mut guard) = parked {
+                guard.reconcile();
+            }
+            let st = match st_res {
                 Ok(status) => status,
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     bail!(
@@ -2396,6 +3129,9 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
         }
         UpdateAction::UnixStandaloneInstaller { url } => {
             run_unix_standalone_installer(url, &plan.env, &detected.update_hint)?;
+        }
+        UpdateAction::WindowsStandaloneInstaller { url } => {
+            run_windows_standalone_installer(url, &plan.env, &detected.update_hint)?;
         }
     }
 
@@ -2430,16 +3166,20 @@ mod tests {
             .expect("build windows standalone plan");
         assert_eq!(
             plan.action,
-            UpdateAction::Command {
-                program: "powershell".to_owned(),
-                args: vec![
-                    "-NoProfile".to_owned(),
-                    "-ExecutionPolicy".to_owned(),
-                    "Bypass".to_owned(),
-                    "-Command".to_owned(),
-                    "irm https://dariuszpanas.github.io/pyrn/install.ps1 | iex".to_owned(),
-                ],
+            UpdateAction::WindowsStandaloneInstaller {
+                url: INSTALL_PS1_URL.to_owned(),
             }
+        );
+        assert!(
+            !plan.display.contains("| iex"),
+            "Windows standalone update plan must not pipe irm directly into iex: {}",
+            plan.display
+        );
+        assert!(
+            plan.display
+                .starts_with(r"PYRN_INSTALL_DIR=C:\tools\pyrn-bin PYRN_VERSION=0.2.3 "),
+            "unexpected Windows display prefix: {}",
+            plan.display
         );
         assert_eq!(
             plan.env,
@@ -2494,9 +3234,32 @@ mod tests {
         let detected = detect_install_for_platform(exe, None, false);
         assert_eq!(detected.owner(), "standalone");
         assert!(
+            detected
+                .update_hint
+                .starts_with("PYRN_INSTALL_DIR=/opt/custom/bin "),
+            "non-default standalone dir must include PYRN_INSTALL_DIR in update_hint: {}",
+            detected.update_hint
+        );
+        assert!(
             !detected.update_hint.contains("| sh") && !detected.update_hint.contains("pipefail"),
             "Unix standalone update hint must download before executing without pipefail: {}",
             detected.update_hint
+        );
+
+        let default_ctx = RuntimeContext {
+            home_dir: Some(PathBuf::from("/home/u")),
+            ..RuntimeContext::default()
+        };
+        let default_det = detect_install_with_context(
+            Path::new("/home/u/.local/bin/pyrn"),
+            None,
+            &default_ctx,
+            false,
+        );
+        assert!(
+            !default_det.update_hint.contains("PYRN_INSTALL_DIR="),
+            "default ~/.local/bin standalone install should omit redundant PYRN_INSTALL_DIR: {}",
+            default_det.update_hint
         );
     }
 
@@ -2785,7 +3548,16 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_launcher_metadata_is_ignored() {
+    fn mismatched_launcher_metadata_is_ignored_and_receipt_controls_standalone_vs_external() {
+        assert_eq!(
+            sha256_hex_reader(&b""[..]).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex_reader(&b"abc"[..]).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("standalone").join("pyrn");
         let other = dir.path().join("other").join("pyrn");
@@ -2800,8 +3572,28 @@ mod tests {
             prefix: Some(PathBuf::from("/fake/venv")),
             installer: Some("pip".to_owned()),
         };
+
+        // Without `.pyrn-native-receipt`, an on-disk binary outside wheel/cargo/uv-tool paths is
+        // classified as `"external"` and declined by `self update`.
+        let unverified = detect_install_for_platform(&exe, Some(&stale), false);
+        assert_eq!(unverified.owner(), "external");
+        assert!(build_update_plan_for_install(&unverified, None, false).is_err());
+
+        // With a valid `.pyrn-native-receipt`, the binary is classified as `"standalone"`.
+        let sha = sha256_file(&exe).unwrap();
+        let receipt_path = exe.parent().unwrap().join(".pyrn-native-receipt");
+        fs::write(
+            &receipt_path,
+            format!("pyrn-native-install-v1 0.4.0\n{sha}  pyrn\n"),
+        )
+        .unwrap();
         let detected = detect_install_for_platform(&exe, Some(&stale), false);
         assert_eq!(detected.owner(), "standalone");
+
+        // Tampering with the binary invalidates the receipt and reclassifies as `"external"`.
+        fs::write(&exe, b"modified").unwrap();
+        let tampered = detect_install_for_platform(&exe, None, false);
+        assert_eq!(tampered.owner(), "external");
     }
 
     #[test]
@@ -2857,6 +3649,7 @@ mod tests {
             cwd: Some(proj.clone()),
             virtual_env: Some(ext_venv.clone()),
             uv_project_environment: None,
+            home_dir: None,
         };
         let det_active = detect_install_with_context(&exe, None, &active_ctx, cfg!(windows));
         assert_eq!(det_active.owner(), "uv-project");
@@ -2873,6 +3666,7 @@ mod tests {
             cwd: Some(proj.clone()),
             virtual_env: None,
             uv_project_environment: Some(ext_venv.clone()),
+            home_dir: None,
         };
         let det_proj_env = detect_install_with_context(&exe, None, &proj_env_ctx, cfg!(windows));
         assert_eq!(det_proj_env.owner(), "uv-project");
@@ -2884,6 +3678,7 @@ mod tests {
             cwd: Some(subdir),
             virtual_env: None,
             uv_project_environment: Some(PathBuf::from("../external-venv")),
+            home_dir: None,
         };
         let det_rel_proj_env =
             detect_install_with_context(&exe, None, &rel_proj_env_ctx, cfg!(windows));
@@ -2895,6 +3690,7 @@ mod tests {
             cwd: Some(unrelated_proj),
             virtual_env: Some(ext_venv.clone()),
             uv_project_environment: None,
+            home_dir: None,
         };
         let det_unrelated = detect_install_with_context(&exe, None, &unrelated_ctx, cfg!(windows));
         assert_eq!(det_unrelated.owner(), "uv-venv");
@@ -3102,11 +3898,84 @@ mod tests {
     }
 
     #[test]
+    fn validate_windows_installer_bytes_rejects_empty_corrupt_and_truncated_scripts() {
+        assert!(validate_windows_installer_bytes(b"").is_err());
+        assert!(validate_windows_installer_bytes(b"   \n\t\r\n  ").is_err());
+        assert!(validate_windows_installer_bytes(b"# comment only\r\n").is_err());
+        assert!(validate_windows_installer_bytes(b"\x00\x01\x02").is_err());
+        assert!(validate_windows_installer_bytes(&[0xff, 0xfe]).is_err());
+        assert!(
+            validate_windows_installer_bytes(b"<!DOCTYPE html><html><body>502</body></html>")
+                .is_err()
+        );
+        let oversized = vec![b'a'; MAX_INSTALLER_SCRIPT_BYTES + 1];
+        assert!(validate_windows_installer_bytes(&oversized).is_err());
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let real_install_ps1 = fs::read_to_string(repo_root.join("docs").join("install.ps1"))
+            .expect("read docs/install.ps1");
+        validate_windows_installer_bytes(real_install_ps1.as_bytes())
+            .expect("complete docs/install.ps1 must validate");
+
+        let lines: Vec<&str> = real_install_ps1.lines().collect();
+        for cut in [1usize, 2, 10, 50, 150, 260, lines.len().saturating_sub(1)] {
+            let truncated = lines[..cut].join("\n");
+            assert!(
+                validate_windows_installer_bytes(truncated.as_bytes()).is_err(),
+                "truncated docs/install.ps1 prefix ({cut} lines) must be rejected"
+            );
+        }
+
+        validate_windows_installer_bytes(
+            b"$ErrorActionPreference = 'Stop'\r\nWrite-Output 'ok'\r\n",
+        )
+        .expect("minimal valid PowerShell script must pass");
+    }
+
+    #[test]
+    fn parked_executables_restores_on_noop_and_removes_when_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("cargo-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("pyrn.exe");
+        fs::write(&exe, b"old-binary").unwrap();
+
+        let detected = DetectedInstall {
+            exe: exe.clone(),
+            kind: InstallOwnerKind::Cargo,
+            update_hint: String::new(),
+        };
+
+        // 1. No-op updater leaves `exe` absent during execution -> reconcile restores `exe`.
+        {
+            let mut guard = ParkedExecutables::park_for_install(&detected, None);
+            assert!(
+                !exe.exists(),
+                "running exe must be moved out of target path"
+            );
+            guard.reconcile();
+        }
+        assert_eq!(fs::read(&exe).unwrap(), b"old-binary");
+
+        // 2. Updater writes a replacement `exe` -> reconcile keeps replacement and deletes parked copy.
+        {
+            let mut guard = ParkedExecutables::park_for_install(&detected, None);
+            assert!(!exe.exists());
+            fs::write(&exe, b"new-binary").unwrap();
+            guard.reconcile();
+        }
+        assert_eq!(fs::read(&exe).unwrap(), b"new-binary");
+    }
+
+    #[test]
     fn private_temp_installer_dir_cleans_up_on_drop() {
         let dir_path;
         {
             let guard = create_private_temp_installer_dir().expect("create private temp dir");
-            let script = guard.script_path();
+            let script = guard.script_path("install.sh");
             create_private_temp_installer_file(&script).expect("create private installer file");
             assert!(guard.0.is_dir());
             assert!(script.is_file());

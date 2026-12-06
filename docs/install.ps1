@@ -107,6 +107,27 @@
         } finally { $sha.Dispose() }
     }
 
+    function Test-SemVerLess([string]$left, [string]$right) {
+        $lp = $left.Split('.')
+        $rp = $right.Split('.')
+        for ($idx = 0; $idx -lt 3; $idx++) {
+            $lv = [int]$lp[$idx]
+            $rv = [int]$rp[$idx]
+            if ($lv -lt $rv) { return $true }
+            if ($lv -gt $rv) { return $false }
+        }
+        return $false
+    }
+
+    function Normalize-PathEntry([string]$entry) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { return '' }
+        $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+        if ($expanded -match '\A[A-Za-z]:[/\\]\z') {
+            return ($expanded.Substring(0, 2) + '\').ToLowerInvariant()
+        }
+        return $expanded.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+    }
+
     function Remove-StaleInstallDirs([string]$installDir, [string]$currentTmp) {
         $guidDirPattern = '\A\.pyrn-install\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z'
         foreach ($entry in [IO.Directory]::EnumerateDirectories($installDir, '.pyrn-install.*')) {
@@ -151,6 +172,7 @@
         }
     }
     if ($version -and $version -cnotmatch "\A$versionPattern\z") { throw 'PYRN_VERSION must be a final X.Y.Z release' }
+    $explicitVersion = [bool]$version
     if ($method -ceq 'python') { Install-PythonPyrn; return }
     if ($method -cnotin 'auto', 'native') { throw 'Unknown PYRN_INSTALL_METHOD' }
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'Use install.sh on Linux and macOS' }
@@ -196,6 +218,11 @@
         if (!$release) {
             $release = Resolve-LatestVersion $base
             if (!$release) { throw 'Cannot identify the latest release; specify -Version X.Y.Z or select -Python' }
+        }
+        if (-not $explicitVersion -and $env:PYRN_CURRENT_VERSION -and $env:PYRN_CURRENT_VERSION -cmatch "\A$versionPattern\z") {
+            if (Test-SemVerLess $release $env:PYRN_CURRENT_VERSION) {
+                throw "Refusing to downgrade pyrn from $($env:PYRN_CURRENT_VERSION) to $release; specify -Version $release to downgrade explicitly"
+            }
         }
         $asset = "pyrn-$release-$arch-pc-windows-msvc.zip"
         $manifestName = "pyrn-v$release-sha256.txt"
@@ -250,6 +277,10 @@
             $record = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($receipt))
             if ($record -cnotmatch "\Apyrn-native-install-v1 $versionPattern\n([0-9a-f]{64})  pyrn\.exe\n\z") { throw 'Invalid install receipt' }
             if ((Get-Sha256Hex $dest) -cne $Matches[4]) { throw 'Installed executable or receipt has changed' }
+            $previousVersion = ($record.Split([char]10)[0] -replace '\Apyrn-native-install-v1 ', '')
+            if (-not $explicitVersion -and (Test-SemVerLess $release $previousVersion)) {
+                throw "Refusing to downgrade pyrn from $previousVersion to $release; specify -Version $release to downgrade explicitly"
+            }
         }
 
         [IO.File]::WriteAllText($stagedReceipt, "pyrn-native-install-v1 $release`n$actualBin  pyrn.exe`n", [Text.Encoding]::ASCII)
@@ -269,10 +300,31 @@
         Write-Output "Installed pyrn $release at $dest"
         if ($env:PYRN_NO_MODIFY_PATH -ne '1') {
             try {
-                $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-                if ($dir -notin ($userPath -split ';')) {
-                    [Environment]::SetEnvironmentVariable('Path', ("$dir;$userPath").TrimEnd(';'), 'User')
-                    Write-Output 'Open a new terminal to use pyrn.'
+                $regSubKey = if ($env:PYRN_TEST_USER_ENV_REG_SUBKEY) { $env:PYRN_TEST_USER_ENV_REG_SUBKEY } else { 'Environment' }
+                $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($regSubKey)
+                try {
+                    if (!$envKey) { throw 'Unable to open user Environment registry key' }
+                    $rawUserPath = [string]$envKey.GetValue(
+                        'Path',
+                        '',
+                        [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+                    )
+                    $normTarget = Normalize-PathEntry $dir
+                    $alreadyPresent = $false
+                    foreach ($seg in ($rawUserPath -split ';')) {
+                        if ((Normalize-PathEntry $seg) -ceq $normTarget) {
+                            $alreadyPresent = $true
+                            break
+                        }
+                    }
+                    if (-not $alreadyPresent) {
+                        $trimmedExisting = $rawUserPath.TrimEnd(';')
+                        $updatedPath = if ([string]::IsNullOrEmpty($trimmedExisting)) { $dir } else { "$dir;$trimmedExisting" }
+                        $envKey.SetValue('Path', $updatedPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                        Write-Output 'Open a new terminal to use pyrn.'
+                    }
+                } finally {
+                    if ($envKey) { $envKey.Dispose() }
                 }
             } catch {
                 [Console]::Error.WriteLine('Could not update your user PATH. Add the installation directory to PATH manually.')

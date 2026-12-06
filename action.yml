@@ -35,6 +35,10 @@ inputs:
     description: Pytest keyword expression (-k) for run
     required: false
     default: ""
+  deselect:
+    description: Optional newline-separated pytest nodeids to deselect (--deselect; for run)
+    required: false
+    default: ""
   config-file:
     description: Explicit pytest configuration file (-c) for run
     required: false
@@ -108,7 +112,7 @@ inputs:
     required: false
     default: "false"
   no-cov:
-    description: Disable coverage capture even when configured in pyproject.toml / pytest.ini (--no-cov; true/false)
+    description: Disable coverage capture even when cov-* inputs are also specified (--no-cov; true/false)
     required: false
     default: "false"
   tia:
@@ -121,6 +125,14 @@ inputs:
     default: ""
   changed:
     description: Explicit comma- or newline-separated repository-relative changed paths for TIA
+    required: false
+    default: ""
+  tia-exclude:
+    description: Optional newline-separated paths or globs excluded from triggering TIA selection (--tia-exclude; for run and plan)
+    required: false
+    default: ""
+  exempt-dynamic-import:
+    description: Optional newline-separated module paths, dotted names, or globs exempted from dynamic_import_suspect fan-out (--exempt-dynamic-import; for run and plan)
     required: false
     default: ""
   trace:
@@ -417,9 +429,20 @@ runs:
             if command -v unzip >/dev/null 2>&1; then
               unzip -o -q "${STAGE_DIR}/${ARCHIVE_NAME}" "$BIN_NAME" -d "$STAGE_DIR"
             else
-              PY_ZIP="$(command -v python3 || command -v python || true)"
+              PY_ZIP=""
+              IFS=':' read -r -a _zip_path_dirs <<< "${PATH:-}"
+              for _zdir in "${_zip_path_dirs[@]}"; do
+                [[ -z "$_zdir" ]] && continue
+                for _zname in python3 python3.exe python python.exe; do
+                  _zcand="${_zdir%/}/${_zname}"
+                  if [[ -f "$_zcand" ]] && "$_zcand" -I -S -c pass >/dev/null 2>&1; then
+                    PY_ZIP="$_zcand"
+                    break 2
+                  fi
+                done
+              done
               if [[ -z "$PY_ZIP" ]]; then
-                printf '::error title=pyrn action::Neither unzip nor python3/python is available to extract %s\n' "$ARCHIVE_NAME" >&2
+                printf '::error title=pyrn action::Neither unzip nor a working python3/python interpreter is available to extract %s\n' "$ARCHIVE_NAME" >&2
                 exit 2
               fi
               "$PY_ZIP" -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); z.extract(sys.argv[2], sys.argv[3])' "${STAGE_DIR}/${ARCHIVE_NAME}" "$BIN_NAME" "$STAGE_DIR"
@@ -449,6 +472,7 @@ runs:
         PYRN_INPUT_TIER: ${{ inputs.tier }}
         PYRN_INPUT_MARKERS: ${{ inputs.markers }}
         PYRN_INPUT_KEYWORD: ${{ inputs.keyword }}
+        PYRN_INPUT_DESELECT: ${{ inputs.deselect }}
         PYRN_INPUT_CONFIG_FILE: ${{ inputs.config-file }}
         PYRN_INPUT_IGNORE: ${{ inputs.ignore }}
         PYRN_INPUT_IGNORE_GLOB: ${{ inputs.ignore-glob }}
@@ -471,6 +495,8 @@ runs:
         PYRN_INPUT_TIA: ${{ inputs.tia }}
         PYRN_INPUT_BASE: ${{ inputs.base }}
         PYRN_INPUT_CHANGED: ${{ inputs.changed }}
+        PYRN_INPUT_TIA_EXCLUDE: ${{ inputs.tia-exclude }}
+        PYRN_INPUT_EXEMPT_DYNAMIC_IMPORT: ${{ inputs.exempt-dynamic-import }}
         PYRN_INPUT_TRACE: ${{ inputs.trace }}
         PYRN_INPUT_TRACE_OUT: ${{ inputs.trace-out }}
         PYRN_INPUT_TRACE_IN: ${{ inputs.trace-in }}
@@ -526,14 +552,101 @@ runs:
           fi
         }
 
+        to_shell_path() {
+          local clean
+          clean="$(strip_cr "$1")"
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -u "$clean"
+          else
+            printf '%s' "$clean"
+          fi
+        }
+
+        is_abs_path() {
+          case "$1" in
+            /*|[A-Za-z]:/*|[A-Za-z]:\\*) return 0 ;;
+            *) return 1 ;;
+          esac
+        }
+
+        probe_python_file() {
+          local cand_shell="$1"
+          [[ -n "$cand_shell" && -f "$cand_shell" ]] || return 1
+          "$cand_shell" -I -S -c pass >/dev/null 2>&1 || return 1
+          printf '%s' "$cand_shell"
+          return 0
+        }
+
+        resolve_action_python() {
+          local explicit="$1"
+          local repo_raw="$2"
+          local repo_shell
+          repo_shell="$(to_shell_path "$repo_raw")"
+          repo_shell="${repo_shell%/}"
+          [[ -z "$repo_shell" ]] && repo_shell="."
+
+          if [[ -n "$explicit" ]]; then
+            if [[ "$explicit" == */* || "$explicit" == *\\* ]]; then
+              if ! is_abs_path "$explicit" && [[ "$repo_shell" != "." ]]; then
+                if probe_python_file "${repo_shell}/$(to_shell_path "$explicit")"; then
+                  return 0
+                fi
+              fi
+              if probe_python_file "$(to_shell_path "$explicit")"; then
+                return 0
+              fi
+            else
+              local explicit_cmd
+              explicit_cmd="$(command -v "$explicit" 2>/dev/null || true)"
+              if [[ -n "$explicit_cmd" ]] && probe_python_file "$explicit_cmd"; then
+                return 0
+              fi
+            fi
+          fi
+
+          local rel
+          for rel in \
+            ".venv/Scripts/python.exe" \
+            ".venv/bin/python" \
+            ".venv/bin/python3" \
+            "venv/Scripts/python.exe" \
+            "venv/bin/python" \
+            "venv/bin/python3"; do
+            if probe_python_file "${repo_shell}/${rel}"; then
+              return 0
+            fi
+          done
+
+          if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+            local venv_shell
+            venv_shell="$(to_shell_path "$VIRTUAL_ENV")"
+            venv_shell="${venv_shell%/}"
+            for rel in "Scripts/python.exe" "bin/python" "bin/python3"; do
+              if probe_python_file "${venv_shell}/${rel}"; then
+                return 0
+              fi
+            done
+          fi
+
+          local IFS=':'
+          local dir name
+          for dir in ${PATH:-}; do
+            [[ -z "$dir" ]] && continue
+            for name in python3 python3.exe python python.exe; do
+              if probe_python_file "${dir%/}/${name}"; then
+                return 0
+              fi
+            done
+          done
+
+          printf ''
+          return 0
+        }
+
         PYRN_INPUT_COMMAND="$(strip_cr "${PYRN_INPUT_COMMAND:-run}")"
         PYRN_INPUT_REPO="$(strip_cr "${PYRN_INPUT_REPO:-.}")"
         PYRN_INPUT_PYTHON="$(strip_cr "${PYRN_INPUT_PYTHON:-}")"
-        if [[ -n "$PYRN_INPUT_PYTHON" && -x "$PYRN_INPUT_PYTHON" ]]; then
-          PY_EXE="$PYRN_INPUT_PYTHON"
-        else
-          PY_EXE="$(command -v python3 || command -v python || true)"
-        fi
+        PY_EXE="$(resolve_action_python "$PYRN_INPUT_PYTHON" "$PYRN_INPUT_REPO")"
         PYRN_INPUT_WORKERS="$(strip_cr "${PYRN_INPUT_WORKERS:-auto}")"
         PYRN_INPUT_ROLE="$(strip_cr "${PYRN_INPUT_ROLE:-verify}")"
         PYRN_INPUT_TIER="$(strip_cr "${PYRN_INPUT_TIER:-strict}")"
@@ -552,16 +665,23 @@ runs:
         PYRN_INPUT_CAPTURE="$(strip_cr "${PYRN_INPUT_CAPTURE:-}")"
         PYRN_INPUT_LAST_FAILED_NO_FAILURES="$(strip_cr "${PYRN_INPUT_LAST_FAILED_NO_FAILURES:-}")"
         PYRN_INPUT_SHOW_FAILURES="$(strip_cr "${PYRN_INPUT_SHOW_FAILURES:-}")"
-
-        to_shell_path() {
-          local clean
-          clean="$(strip_cr "$1")"
-          if command -v cygpath >/dev/null 2>&1; then
-            cygpath -u "$clean"
-          else
-            printf '%s' "$clean"
-          fi
-        }
+        : "${PYRN_INPUT_MARKERS:=}" "${PYRN_INPUT_KEYWORD:=}" "${PYRN_INPUT_DESELECT:=}"
+        : "${PYRN_INPUT_IGNORE:=}" "${PYRN_INPUT_IGNORE_GLOB:=}" "${PYRN_INPUT_COLLECT_ONLY:=false}"
+        : "${PYRN_INPUT_FAIL_ON_EMPTY:=false}" "${PYRN_INPUT_NO_TESTS_EXIT_CODE:=}" "${PYRN_INPUT_TARGETS:=}"
+        : "${PYRN_INPUT_COV_SYSMON:=false}" "${PYRN_INPUT_COV_BRANCH:=false}" "${PYRN_INPUT_COV_APPEND:=false}"
+        : "${PYRN_INPUT_COV_SOURCE:=}" "${PYRN_INPUT_COV_INCLUDE:=}" "${PYRN_INPUT_COV_OMIT:=}"
+        : "${PYRN_INPUT_COV_REPORT:=}" "${PYRN_INPUT_COV_FAIL_UNDER:=}" "${PYRN_INPUT_ALLOW_PARTIAL_COV:=false}"
+        : "${PYRN_INPUT_NO_COV:=false}" "${PYRN_INPUT_TIA:=false}" "${PYRN_INPUT_CHANGED:=}"
+        : "${PYRN_INPUT_TIA_EXCLUDE:=}" "${PYRN_INPUT_EXEMPT_DYNAMIC_IMPORT:=}" "${PYRN_INPUT_TRACE:=false}"
+        : "${PYRN_INPUT_TRACE_SYMBOLS:=false}" "${PYRN_INPUT_CACHE:=false}" "${PYRN_INPUT_RERUNS:=0}"
+        : "${PYRN_INPUT_EXITFIRST:=false}" "${PYRN_INPUT_MAXFAIL:=}" "${PYRN_INPUT_LAST_FAILED:=false}"
+        : "${PYRN_INPUT_FAILED_FIRST:=false}" "${PYRN_INPUT_TEST_TIMEOUT:=60}" "${PYRN_INPUT_METRICS_KV:=true}"
+        : "${PYRN_INPUT_METRICS_PREFIX:=}" "${PYRN_INPUT_JUNIT_SUITE_NAME:=}" "${PYRN_INPUT_PLAIN:=false}"
+        : "${PYRN_INPUT_TB:=}" "${PYRN_INPUT_VERBOSE:=}" "${PYRN_INPUT_QUIET:=false}" "${PYRN_INPUT_NO_CAPTURE:=false}"
+        : "${PYRN_INPUT_OVERRIDE_INI:=}" "${PYRN_INPUT_PYTHONWARNINGS:=}" "${PYRN_INPUT_TOP_SLOW:=}"
+        : "${PYRN_INPUT_NO_FAST_PATH:=false}" "${PYRN_INPUT_NO_SHARD_HEAVY:=false}"
+        : "${PYRN_INPUT_NO_SQLITE_TEMPLATE:=false}" "${PYRN_INPUT_ALL_FILES:=false}"
+        : "${PYRN_INPUT_EXTRA_ARGS:=}" "${PYRN_INPUT_STEP_SUMMARY:=true}"
 
         STAGE_BASE="$(to_shell_path "${RUNNER_TEMP:-/tmp}")"
         mkdir -p "$STAGE_BASE"
@@ -570,13 +690,6 @@ runs:
           rm -rf "$INV_STAGE_DIR"
         }
         trap cleanup_stage EXIT
-
-        is_abs_path() {
-          case "$1" in
-            /*|[A-Za-z]:/*|[A-Za-z]:\\*) return 0 ;;
-            *) return 1 ;;
-          esac
-        }
 
         resolve_cov_dest() {
           local raw="$1"
@@ -677,9 +790,29 @@ runs:
         COV_PRE_SIG=""
         TRACE_ALIASES_IN=0
 
+        COV_ACTIVE=0
+        if [[ "${PYRN_INPUT_NO_COV:-false}" != "true" ]] && [[ \
+          "${PYRN_INPUT_COV_SYSMON:-false}" == "true" || \
+          "${PYRN_INPUT_COV_BRANCH:-false}" == "true" || \
+          "${PYRN_INPUT_COV_APPEND:-false}" == "true" || \
+          -n "$PYRN_INPUT_COV_OUT" || \
+          -n "${PYRN_INPUT_COV_SOURCE:-}" || \
+          -n "${PYRN_INPUT_COV_INCLUDE:-}" || \
+          -n "${PYRN_INPUT_COV_OMIT:-}" || \
+          -n "$PYRN_INPUT_COV_CONFIG" || \
+          -n "${PYRN_INPUT_COV_REPORT:-}" || \
+          -n "${PYRN_INPUT_COV_FAIL_UNDER:-}" \
+        ]]; then
+          COV_ACTIVE=1
+        fi
+        EFFECTIVE_COV_OUT="$PYRN_INPUT_COV_OUT"
+        if [[ -z "$EFFECTIVE_COV_OUT" && "$COV_ACTIVE" -eq 1 && -n "${COVERAGE_FILE:-}" ]]; then
+          EFFECTIVE_COV_OUT="$(strip_cr "$COVERAGE_FILE")"
+        fi
+
         if [[ "$PYRN_INPUT_COMMAND" == "run" ]]; then
-          if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then
-            COV_DEST="$(resolve_cov_dest "$PYRN_INPUT_COV_OUT")"
+          if [[ -n "$EFFECTIVE_COV_OUT" ]]; then
+            COV_DEST="$(resolve_cov_dest "$EFFECTIVE_COV_OUT")"
           fi
           if [[ -n "$PYRN_INPUT_TRACE_OUT" && -n "$PYRN_INPUT_TRACE_IN" ]] && paths_refer_to_same_file "$PYRN_INPUT_TRACE_OUT" "$PYRN_INPUT_TRACE_IN"; then
             TRACE_ALIASES_IN=1
@@ -767,6 +900,13 @@ runs:
             if [[ -n "$PYRN_INPUT_PYTHON" ]]; then CMD+=(--python "$(to_native_path "$PYRN_INPUT_PYTHON")"); fi
             if [[ -n "$PYRN_INPUT_MARKERS" ]]; then CMD+=(-m "$(strip_cr "$PYRN_INPUT_MARKERS")"); fi
             if [[ -n "$PYRN_INPUT_KEYWORD" ]]; then CMD+=(-k "$(strip_cr "$PYRN_INPUT_KEYWORD")"); fi
+            if [[ -n "${PYRN_INPUT_DESELECT:-}" ]]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [[ -z "$line" ]] && continue
+                CMD+=(--deselect "$line")
+              done <<< "$PYRN_INPUT_DESELECT"
+            fi
             if [[ -n "$PYRN_INPUT_CONFIG_FILE" ]]; then CMD+=(-c "$(to_native_path "$PYRN_INPUT_CONFIG_FILE")"); fi
             if [[ -n "$PYRN_INPUT_IGNORE" ]]; then
               while IFS= read -r line; do
@@ -789,7 +929,7 @@ runs:
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
             if [[ "$PYRN_INPUT_COV_BRANCH" == "true" ]]; then CMD+=(--cov-branch); fi
             if [[ "${PYRN_INPUT_COV_APPEND:-false}" == "true" ]]; then CMD+=(--cov-append); fi
-            if [[ -n "$PYRN_INPUT_COV_OUT" ]]; then
+            if [[ -n "$EFFECTIVE_COV_OUT" ]]; then
               STAGE_COV="${INV_STAGE_DIR}/coverage.db"
               COV_DEST_SHELL="$(to_shell_path "$COV_DEST")"
               if [[ "${PYRN_INPUT_COV_APPEND:-false}" == "true" && "${PYRN_INPUT_NO_COV:-false}" != "true" && -f "$COV_DEST_SHELL" ]]; then
@@ -839,6 +979,20 @@ runs:
                 [[ -z "$line" ]] && continue
                 CMD+=(--changed "$line")
               done <<< "$PYRN_INPUT_CHANGED"
+            fi
+            if [[ -n "${PYRN_INPUT_TIA_EXCLUDE:-}" ]]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [[ -z "$line" ]] && continue
+                CMD+=(--tia-exclude "$line")
+              done <<< "$PYRN_INPUT_TIA_EXCLUDE"
+            fi
+            if [[ -n "${PYRN_INPUT_EXEMPT_DYNAMIC_IMPORT:-}" ]]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [[ -z "$line" ]] && continue
+                CMD+=(--exempt-dynamic-import "$line")
+              done <<< "$PYRN_INPUT_EXEMPT_DYNAMIC_IMPORT"
             fi
             if [[ "$PYRN_INPUT_TRACE" == "true" ]]; then CMD+=(--trace); fi
             if [[ -n "$PYRN_INPUT_TRACE_OUT" ]]; then
@@ -1022,6 +1176,20 @@ runs:
                 CMD+=(--changed "$line")
               done <<< "$PYRN_INPUT_CHANGED"
             fi
+            if [[ -n "${PYRN_INPUT_TIA_EXCLUDE:-}" ]]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [[ -z "$line" ]] && continue
+                CMD+=(--tia-exclude "$line")
+              done <<< "$PYRN_INPUT_TIA_EXCLUDE"
+            fi
+            if [[ -n "${PYRN_INPUT_EXEMPT_DYNAMIC_IMPORT:-}" ]]; then
+              while IFS= read -r line; do
+                line="${line%$'\r'}"
+                [[ -z "$line" ]] && continue
+                CMD+=(--exempt-dynamic-import "$line")
+              done <<< "$PYRN_INPUT_EXEMPT_DYNAMIC_IMPORT"
+            fi
             if [[ -n "$PYRN_INPUT_TRACE_IN" ]]; then CMD+=(--trace-in "$(to_native_path "$PYRN_INPUT_TRACE_IN")"); fi
             if [[ -n "$PYRN_INPUT_IGNORE" ]]; then
               while IFS= read -r line; do
@@ -1105,7 +1273,7 @@ runs:
                     json.dump(data, fh, indent=2)
         except Exception:
             pass
-        ' "$(to_native_path "$STAGE_JSON")" "$(to_native_path "$INV_STAGE_DIR")" "$(if [[ -n "$COV_PATH_OUT" ]]; then to_native_path "$COV_PATH_OUT"; fi)"
+        ' "$(to_native_path "$STAGE_JSON")" "$(to_native_path "$INV_STAGE_DIR")" "$(if [[ -n "$COV_PATH_OUT" ]]; then to_native_path "$COV_PATH_OUT"; fi)" || true
           fi
           publish_staged_file "$STAGE_JSON" "$PYRN_INPUT_JSON_OUT"
         fi
@@ -1116,6 +1284,49 @@ runs:
           JUNIT_PATH_OUT="$PYRN_INPUT_JUNITXML"
         fi
         printf 'junitxml-path=%s\n' "$JUNIT_PATH_OUT" >> "$GITHUB_OUTPUT"
+
+        parse_receipt_awk() {
+          LC_ALL=C awk '
+            { buf = buf " " $0 }
+            function get_str(key,    pat, s) {
+              pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+              if (match(buf, pat)) {
+                s = substr(buf, RSTART, RLENGTH)
+                sub(/^"[^"]*"[[:space:]]*:[[:space:]]*"/, "", s)
+                sub(/"$/, "", s)
+                return s
+              }
+              return ""
+            }
+            function get_int(key,    pat, s) {
+              pat = "\"" key "\"[[:space:]]*:[[:space:]]*[0-9]+"
+              if (match(buf, pat)) {
+                s = substr(buf, RSTART, RLENGTH)
+                sub(/^"[^"]*"[[:space:]]*:[[:space:]]*/, "", s)
+                return s + 0
+              }
+              return 0
+            }
+            END {
+              verdict = get_str("verdict")
+              if (verdict != "") {
+                total = get_int("tests_total")
+                cached = get_int("tests_cached")
+                executed = total - cached
+                if (executed < 0) executed = 0
+                fp = get_int("fast_path_tests")
+                fp_pct = (executed > 0) ? sprintf("%.1f", (fp / executed) * 100.0) : "0.0"
+                printf "VERDICT=%s\n", verdict
+                printf "PASSED=%d\n", get_int("tests_passed")
+                printf "FAILED=%d\n", get_int("tests_failed")
+                printf "CACHED=%d\n", cached
+                printf "SKIPPED=%d\n", get_int("tests_skipped")
+                printf "WALL_MS=%d\n", get_int("wall_ms")
+                printf "FP_PCT=%s\n", fp_pct
+              }
+            }
+          ' "$1" 2>/dev/null || true
+        }
 
         VERDICT="" PASSED="" FAILED="" CACHED="" SKIPPED="" WALL_MS="" FP_PCT=""
         RECEIPT_PATH_OUT=""
@@ -1155,7 +1366,21 @@ runs:
                 print(f"{k}={clean}")
         except Exception:
             pass
-        ' "$(to_native_path "$STAGE_RECEIPT")")
+        ' "$(to_native_path "$STAGE_RECEIPT")" || true)
+          fi
+          if [[ -z "$VERDICT" ]]; then
+            while IFS='=' read -r k v; do
+              v="${v%$'\r'}"
+              case "$k" in
+                VERDICT) VERDICT="$v" ;;
+                PASSED)  PASSED="$v" ;;
+                FAILED)  FAILED="$v" ;;
+                CACHED)  CACHED="$v" ;;
+                SKIPPED) SKIPPED="$v" ;;
+                WALL_MS) WALL_MS="$v" ;;
+                FP_PCT)  FP_PCT="$v" ;;
+              esac
+            done < <(parse_receipt_awk "$(to_shell_path "$STAGE_RECEIPT")")
           fi
           if [[ -n "$PYRN_INPUT_RECEIPT_OUT" ]]; then
             publish_staged_file "$STAGE_RECEIPT" "$PYRN_INPUT_RECEIPT_OUT"

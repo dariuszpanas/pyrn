@@ -182,8 +182,8 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--tia-exclude <PATH_OR_GLOB>` | — | — | empty | Exclude changed or deleted paths/globs from TIA impact triggering (repeatable; merged with `.pyrn.toml` `[tia].tia_exclude`). |
 | `--exempt-dynamic-import <MODULE_OR_PATH>` | — | — | empty | Exempt a module path, dotted module name, or glob from speculative `dynamic_import_suspect` fan-out (repeatable; merged with `.pyrn.toml` `[tia].exempt_dynamic_imports`). |
 | `--collect-only` | `--co` | — | `false` | Collect exact pytest nodeids inside workers (honoring `conftest.py`, `-m`, `-k`, and parametrization) without executing any test bodies. |
-| `--fail-on-empty` | — | — | `false` | Exit with pytest exit code `5` (or `--no-tests-exit-code`) when a non-TIA run collects 0 tests and serves 0 cache hits. Legitimate 0-impact `--tia` runs continue to exit `0`. |
-| `--no-tests-exit-code <CODE>` | — | — | unset (`5` with `--fail-on-empty`) | Custom exit code returned when a non-TIA run collects 0 tests and serves 0 cache hits (`0` disables). |
+| `--fail-on-empty` | — | — | `false` | Exit with pytest exit code `5` (or `--no-tests-exit-code`) and set `verdict` to `failed` across receipts, JSON, and NDJSON when a non-TIA run (or `full`-tier / 0-test-file TIA run) collects 0 tests and serves 0 cache hits. Legitimate 0-impact `--tia` runs and `--lf --lfnf none` runs with no prior failures continue to exit `0`. |
+| `--no-tests-exit-code <CODE>` | — | — | unset (`5` with `--fail-on-empty`) | Custom exit code returned (with `verdict: "failed"`) when an unexempted run collects 0 tests and serves 0 cache hits (`0` disables). |
 | `--config-file <PATH>` | `-c` | — | auto (`pytest.toml` / `.pytest.toml` / `pytest.ini` / `.pytest.ini` / `pyproject.toml` / `tox.ini` / `setup.cfg`) | Explicit pytest configuration file passed to discovery and workers (takes precedence over `PYTEST_ADDOPTS`). |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base directory for CAS DB, daemon state, timing history, and SQLite templates. |
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |
@@ -197,7 +197,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite `:memory:` and file-backed migration template cloning. |
 | `--top-slow <N>` | `--durations` | — | `5` (`0` under `-q`) | Number of slowest tests and files shown in human diagnostics (`0` disables slow diagnostics). |
 | `--show-failures <N>` | — | — | `20` | Maximum failure/fault/flake entries printed in human diagnostics. |
-| `--tb <STYLE>` | — | — | `auto` | Failure traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
+| `--tb <STYLE>` | — | — | `auto` | Failure and collection-error traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
 | `--verbose` | `-v` / `-vv` | — | `0` | Increase output verbosity: `-v` prints per-test outcome lines (`PASSED`, `FAILED`, `SKIPPED`, `XFAIL`, `FLAKY`, `CACHED`); `-vv` also disables traceback and captured-output truncation under `--tb=auto`. |
 | `--quiet` | `-q` | — | `false` | Decrease output verbosity (suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
 | `--no-capture` | `-s` | — | `false` | Disable pytest stdout/stderr capture (`-s` / `--capture=no`) and stream live worker stdout in human mode (suppressed under `--json` / `--ndjson`). Supported in both cold and `--daemon` runs. |
@@ -408,7 +408,7 @@ pyrn config init --repo . [--force] [--json]
 
 ## `pyrn self`
 
-Inspect the current `pyrn` installation or upgrade in place through the detected installation channel (`standalone`, `uv-tool`, `uv-venv`, `pip`, or `cargo`). Environments that should not be mutated in place (`uv-project`, `uvx`, `python-env`, and local `cargo-build` binaries) report their detected owner in `pyrn self status` and decline automatic updates with an environment-specific instruction.
+Inspect the current `pyrn` installation or upgrade in place through the detected installation channel (`standalone` verified via `.pyrn-native-receipt`, `uv-tool`, `uv-venv`, `pip`, or `cargo`), staging Windows standalone updates and mapped `.exe` replacements safely and refusing silent version downgrades unless `--version` is explicitly requested. Environments that should not be mutated in place (`uv-project`, `uvx`, `python-env`, unowned `external` binaries lacking `.pyrn-native-receipt`, and local `cargo-build` binaries) report their detected owner in `pyrn self status` and decline automatic updates with an environment-specific instruction.
 
 ```sh
 pyrn self status [--json]
