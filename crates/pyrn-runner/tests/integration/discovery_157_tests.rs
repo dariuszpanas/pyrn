@@ -606,6 +606,35 @@ async fn cycle_safe_symlinks_and_explicit_gitignored_dir_targets() {
                 !rels.iter().any(|r| r.contains("cycle_back/cycle_back")),
                 "symlink cycle must be broken cleanly: {rels:?}"
             );
+
+            // `..` after a directory symlink must follow filesystem semantics
+            // (`link -> other/nested`, `link/../test_x.py` == `other/test_x.py`), never
+            // lexically collapse to the unrelated root-level `test_x.py`.
+            fs::create_dir_all(root.join("other/nested")).unwrap();
+            fs::write(root.join("other/test_x.py"), "def test_x(): assert False\n").unwrap();
+            fs::write(root.join("test_x.py"), "def test_x(): assert True\n").unwrap();
+            if try_symlink_dir(&root.join("other/nested"), &root.join("link")) {
+                let resolved = resolve_targets(root, &["link/../test_x.py".to_owned()])
+                    .expect("resolve parent segment after dir symlink");
+                // POSIX resolves `..` after following the symlink (`other/test_x.py`), whereas
+                // Win32 path normalization collapses `..` lexically first (`test_x.py`); the
+                // resolved target must always match the file the OS actually opens.
+                let root_canon = fs::canonicalize(root).unwrap();
+                let os_target = fs::canonicalize(root.join("link").join("..").join("test_x.py"))
+                    .expect("canonicalize os target");
+                let expected = os_target
+                    .strip_prefix(&root_canon)
+                    .expect("os target inside root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                #[cfg(unix)]
+                assert_eq!(expected, "other/test_x.py");
+                assert_eq!(
+                    resolved.file_targets,
+                    vec![expected],
+                    "parent segment after symlink must resolve via filesystem semantics"
+                );
+            }
         }
 
         if has_file_links {
