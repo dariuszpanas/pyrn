@@ -620,32 +620,34 @@ pub async fn execute_unified_run_with_env(
         &effective_discovery,
     );
     if effective_root_targets.len() == 1 && effective_root_targets[0] == "." {
-        graph_pyrn_cfg.testpaths.clear();
+        graph_pyrn_cfg.testpaths = vec![".".to_owned()];
     } else if effective_discovery.explicit_testpaths
         && graph_pyrn_cfg.testpaths.len() == 1
         && graph_pyrn_cfg.testpaths[0] == "tests"
     {
         graph_pyrn_cfg.testpaths[0] = "tests/".to_owned();
     }
-    if !resolved_targets.is_empty() && !graph_pyrn_cfg.testpaths.is_empty() {
+    if !resolved_targets.is_empty() {
         let target_roots = discovery::resolve_effective_discovery_targets(
             &project_root,
             &resolved_targets,
             &effective_discovery,
         );
-        if target_roots.iter().any(|t| t == ".") {
-            graph_pyrn_cfg.testpaths.clear();
-        } else {
-            for tr in target_roots {
-                let p = Path::new(&tr);
-                let rel = if p.is_absolute() {
-                    env_fp::strip_prefix_portable(p, &project_root).unwrap_or_default()
-                } else {
-                    normalize_rel_path(&tr)
-                };
-                if !rel.is_empty() && !graph_pyrn_cfg.testpaths.contains(&rel) {
-                    graph_pyrn_cfg.testpaths.push(rel);
+        for tr in target_roots {
+            if tr == "." {
+                if !graph_pyrn_cfg.testpaths.iter().any(|tp| tp == ".") {
+                    graph_pyrn_cfg.testpaths.push(".".to_owned());
                 }
+                continue;
+            }
+            let p = Path::new(&tr);
+            let rel = if p.is_absolute() {
+                env_fp::strip_prefix_portable(p, &project_root).unwrap_or_default()
+            } else {
+                normalize_rel_path(&tr)
+            };
+            if !rel.is_empty() && !graph_pyrn_cfg.testpaths.contains(&rel) {
+                graph_pyrn_cfg.testpaths.push(rel);
             }
         }
     }

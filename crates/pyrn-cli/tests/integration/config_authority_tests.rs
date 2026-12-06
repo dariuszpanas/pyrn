@@ -1101,4 +1101,52 @@ fn explicit_testpaths_build_tests_and_package_build_target_discover_and_run_on_d
         Some(2),
         "expected both tests/test_unit.py and integration/test_integ.py to pass: {ini_json}"
     );
+
+    // 4. Explicit excluded directory target (`_darcs`) in a repo WITHOUT configured `testpaths`
+    //    must still register `_darcs` in `DependencyGraph` so `pyrn run _darcs --tia --changed
+    //    _darcs/conftest.py` builds fixture edges and selects `_darcs/test_darcs_tia.py`.
+    let darcs_repo = tempfile::tempdir().unwrap();
+    fs::create_dir_all(darcs_repo.path().join("_darcs")).unwrap();
+    fs::write(
+        darcs_repo.path().join("_darcs/conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef darcs_val():\n    return 7\n",
+    )
+    .unwrap();
+    fs::write(
+        darcs_repo.path().join("_darcs/test_darcs_tia.py"),
+        "def test_uses_darcs_fixture(darcs_val):\n    assert darcs_val == 7\n",
+    )
+    .unwrap();
+    let darcs_tia_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            darcs_repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--changed",
+            "_darcs/conftest.py",
+            "-w",
+            "1",
+            "--json",
+            "_darcs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        darcs_tia_run.status.code(),
+        Some(0),
+        "expected `pyrn run _darcs --tia --changed _darcs/conftest.py` to select and pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&darcs_tia_run.stdout),
+        String::from_utf8_lossy(&darcs_tia_run.stderr)
+    );
+    let darcs_tia_json: serde_json::Value = serde_json::from_slice(&darcs_tia_run.stdout).unwrap();
+    assert_eq!(
+        darcs_tia_json["receipt"]["tests_passed"].as_u64(),
+        Some(1),
+        "expected _darcs/test_darcs_tia.py to be selected via conftest fixture edge and pass: {darcs_tia_json}"
+    );
 }
