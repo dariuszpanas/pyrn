@@ -911,6 +911,84 @@ def pytest_configure(config) -> _register_dynamic():
         "startup hook with non-benign return annotation must fail closed to 1 shard"
     );
 
+    // Also verify a startup hook delegating configuration to an imported helper inside
+    // `pytest_configure` (`from custom_startup_setup import configure; configure(config)`) fails
+    // closed and pins sharding to 1 worker so `shared_mod_fx` runs once per module.
+    let helper_fx_log = tmp.path().join("helper_mod_fx_runs.log");
+    let helper_fx_log_json =
+        serde_json::to_string(&helper_fx_log.to_string_lossy().into_owned()).unwrap();
+    fs::write(
+        site_packages.join("custom_startup_setup.py"),
+        format!(
+            r#"from pathlib import Path
+import os
+
+HELPER_FX_LOG = Path({helper_fx_log_json})
+
+def configure(config):
+    config.addinivalue_line("usefixtures", "helper_mod_fx")
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        site_packages.join("custom_startup_plug.py"),
+        format!(
+            r#"from pathlib import Path
+import os
+import pytest
+
+HELPER_FX_LOG = Path({helper_fx_log_json})
+
+@pytest.fixture(scope="module")
+def helper_mod_fx():
+    with HELPER_FX_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{{os.getpid()}}\n")
+    return "helper_shared"
+
+def pytest_configure(config):
+    from custom_startup_setup import configure
+    configure(config)
+"#
+        ),
+    )
+    .unwrap();
+    let rep_helper = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_django_heavy.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        sqlite_template: false,
+        role: SlotRole::Verify,
+        cache_dir: Some(tmp.path().join("cache_helper_startup")),
+        env_overrides: env_overrides.clone(),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with delegated startup hook helper");
+    assert_eq!((rep_helper.exit_code, rep_helper.passed), (0, 48));
+    let helper_workers: BTreeSet<&str> = rep_helper
+        .results
+        .iter()
+        .map(|r| r.worker_id.as_str())
+        .collect();
+    assert_eq!(
+        helper_workers.len(),
+        1,
+        "startup hook delegating to imported helper must fail closed to 1 shard, got {helper_workers:?}"
+    );
+    let helper_fx_invocations = fs::read_to_string(&helper_fx_log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        helper_fx_invocations, 1,
+        "module-scoped fixture added via delegated startup helper must execute once"
+    );
+
     // 6. When a project overrides `django_db_setup` with `scope="module"` in `conftest.py`, the
     //    `db -> _django_db_helper -> django_db_setup` dependency chain in `pytest-django`'s
     //    summary must mark `db` (and `_django_db_marker`) module-stateful so `test_django_heavy.py`
