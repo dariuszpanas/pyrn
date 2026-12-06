@@ -4,23 +4,26 @@ use pyrn_core::{
 };
 
 #[test]
-fn ini_inline_comments_stripped_across_options_continuations_headers_and_quotes() {
+fn ini_iniconfig_parity_strips_header_and_full_line_comments_while_preserving_value_tokens() {
     let mut tree = InMemoryTree::default();
     tree.insert(
         "pytest.ini",
         concat!(
             "[pytest] # inline comment on section header\n",
+            "# full-line hash comment\n",
+            "; full-line semicolon comment\n",
             "testpaths =\n",
-            "    tests  # unit tests\n",
-            "    specs ; integration specs\n",
+            "    # indented comment inside multiline value\n",
+            "    ; indented semicolon comment inside multiline value\n",
+            "    tests # integration\n",
             "    \"dir # hash\"\n",
-            "pythonpath = src ; package root\n",
-            "python_files = test_*.py *_spec.py # custom suffix\n",
-            "python_classes = Test* Spec* ; class prefixes\n",
-            "python_functions = test_* check_* # function prefixes\n",
-            "norecursedirs = custom_skip ; custom dir\n",
+            "pythonpath = src # extra_src\n",
+            "python_files = test_*.py *_spec.py\n",
+            "python_classes = Test* Spec*\n",
+            "python_functions = test_* check*\n",
+            "norecursedirs = custom_skip\n",
             "DJANGO_SETTINGS_MODULE = myproj.settings.test # settings mod\n",
-            "addopts = -W ignore::DeprecationWarning;extra --url=http://localhost/#frag -k \"a \\\" # b\" # trailing\n",
+            "addopts = -W ignore::DeprecationWarning;extra --url=http://localhost/#frag --ds=myproj.settings.cli\n",
         )
         .as_bytes()
         .to_vec(),
@@ -28,15 +31,21 @@ fn ini_inline_comments_stripped_across_options_continuations_headers_and_quotes(
 
     let cfg = PyrnConfig::from_tree(&tree);
     assert_eq!(cfg.pytest_config_source.as_deref(), Some("pytest.ini"));
+    // Match pytest's `iniconfig` parser: inline `#` and `;` tokens on option values are preserved
+    // rather than truncating trailing paths such as `integration` in `testpaths = tests # integration`.
     assert_eq!(
         cfg.testpaths,
         vec![
             "tests".to_owned(),
-            "specs".to_owned(),
+            "#".to_owned(),
+            "integration".to_owned(),
             "dir # hash".to_owned(),
         ]
     );
-    assert_eq!(cfg.source_roots, vec!["src".to_owned()]);
+    assert_eq!(
+        cfg.source_roots,
+        vec!["src".to_owned(), "#".to_owned(), "extra_src".to_owned(),]
+    );
     assert_eq!(
         cfg.python_files,
         vec!["test_*.py".to_owned(), "*_spec.py".to_owned()]
@@ -47,29 +56,33 @@ fn ini_inline_comments_stripped_across_options_continuations_headers_and_quotes(
     );
     assert_eq!(
         cfg.python_functions,
-        vec!["test_*".to_owned(), "check_*".to_owned()]
+        vec!["test_*".to_owned(), "check*".to_owned()]
     );
     assert_eq!(cfg.norecursedirs, vec!["custom_skip".to_owned()]);
     assert_eq!(
         cfg.django_settings_module.as_deref(),
-        Some("myproj.settings.test")
+        Some("myproj.settings.cli")
     );
 
-    // Also verify `setup.cfg` `[tool:pytest] ; header comment` with `:` delimiter and `;` inline comments.
+    // Also verify `setup.cfg` `[tool:pytest] ; header comment` with `:` delimiter and `;` inline tokens.
     let mut setup_tree = InMemoryTree::default();
     setup_tree.insert(
         "setup.cfg",
         concat!(
             "[tool:pytest] ; setup section comment\n",
-            "testpaths: suites ; suite dir\n",
-            "python_classes: Verify* # verify classes\n",
+            "  ; indented comment line\n",
+            "testpaths: suites ; e2e\n",
+            "python_classes: Verify*\n",
         )
         .as_bytes()
         .to_vec(),
     );
     let setup_cfg = PyrnConfig::from_tree(&setup_tree);
     assert_eq!(setup_cfg.pytest_config_source.as_deref(), Some("setup.cfg"));
-    assert_eq!(setup_cfg.testpaths, vec!["suites".to_owned()]);
+    assert_eq!(
+        setup_cfg.testpaths,
+        vec!["suites".to_owned(), ";".to_owned(), "e2e".to_owned()]
+    );
     assert_eq!(setup_cfg.python_classes, vec!["Verify*".to_owned()]);
 }
 

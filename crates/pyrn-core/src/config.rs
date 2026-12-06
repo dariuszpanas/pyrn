@@ -1364,12 +1364,11 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             && line_ws.starts_with(opt_ws)
             && let Some(val) = entries.get_mut(key)
         {
-            let cont = strip_unquoted_ini_comment(trimmed).trim();
-            if !cont.is_empty() {
+            if !trimmed.is_empty() {
                 if !val.is_empty() {
                     val.push('\n');
                 }
-                val.push_str(cont);
+                val.push_str(trimmed);
             }
             continue;
         }
@@ -1379,8 +1378,7 @@ fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String
             .filter(|&i| !trimmed[..i].trim().is_empty());
         if let Some(idx) = split_idx {
             let key = trimmed[..idx].trim().to_ascii_lowercase();
-            let raw_val = trimmed[idx + 1..].trim();
-            let val = strip_unquoted_ini_comment(raw_val).trim().to_owned();
+            let val = trimmed[idx + 1..].trim().to_owned();
             entries.insert(key.clone(), val);
             active_key = Some((key, line_ws));
         } else {
@@ -1472,12 +1470,12 @@ fn clean_ini_scalar(raw: &str) -> Option<String> {
 }
 
 fn split_ini_addopts(raw: &str) -> Vec<String> {
-    let stripped: Vec<&str> = raw
+    let lines: Vec<&str> = raw
         .lines()
-        .map(strip_unquoted_ini_comment)
-        .filter(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
         .collect();
-    split_ini_list(&stripped.join(" "))
+    split_ini_list(&lines.join(" "))
 }
 
 fn extract_django_settings_from_env_lines<'a, I>(lines: I) -> Option<String>

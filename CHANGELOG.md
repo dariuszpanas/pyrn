@@ -52,10 +52,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   `TaintedAlwaysRun`) when `config_errors` is non-empty; load authoritative configuration blobs from
   the resolved Git merge-base under `--base` (`plan`, `run --tia`, worker initialization, and CAS
   environment fingerprints) while preserving `--fail-on-empty` when `total_test_files == 0` or
-  `FullVerified` triggers; strip unquoted `#` and `;` inline comments across INI parsers; and
-  default `PyrnConfig.norecursedirs` to pytest's standard defaults (`["*.egg", ".*", "_darcs",
-  "build", "CVS", "dist", "node_modules", "venv", "{arch}"]`) while honoring explicit empty
-  overrides (`#156`).
+  `FullVerified` triggers; match pytest `iniconfig` comment handling across INI parsers (stripping
+  inline `#` and `;` comments on `[section]` headers and full-line/indented comment lines while
+  preserving inline value tokens); and default `PyrnConfig.norecursedirs` to pytest's standard
+  defaults (`["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]`)
+  while honoring explicit empty overrides and configured `testpaths` roots (`#156`).
 - Synchronize `docs/`, `examples/`, `CHANGELOG.md`, and `docs/changelog.md`, add `fetch-depth: 0`
   to GitHub Action TIA + CAS workflows, convert raw `[!NOTE]` markers to Zensical admonitions,
   expand `scripts/check_docs.py` to audit `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md` parity,

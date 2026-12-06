@@ -976,36 +976,6 @@ fn split_ini_values(raw: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn strip_unquoted_ini_comment_runner(line: &str) -> &str {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut prev_ws = true;
-    for (idx, ch) in line.char_indices() {
-        match quote {
-            Some(q) => {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == q {
-                    quote = None;
-                }
-            }
-            None if ch == '"' || ch == '\'' => {
-                quote = Some(ch);
-                prev_ws = false;
-            }
-            None if (ch == '#' || ch == ';') && prev_ws => {
-                return line[..idx].trim_end();
-            }
-            None => {
-                prev_ws = ch.is_whitespace();
-            }
-        }
-    }
-    line.trim_end()
-}
-
 fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMap<String, String>> {
     let mut in_section = false;
     let mut found = false;
@@ -1038,22 +1008,20 @@ fn parse_ini_section_entries(text: &str, target_section: &str) -> Option<BTreeMa
         }
         let is_continuation = raw_line.starts_with(' ') || raw_line.starts_with('\t');
         if is_continuation && let Some(ref key) = current_key {
-            let cont = strip_unquoted_ini_comment_runner(trimmed).trim();
-            if !cont.is_empty()
+            if !trimmed.is_empty()
                 && let Some(existing) = entries.get_mut(key)
             {
                 if !existing.is_empty() {
                     existing.push(' ');
                 }
-                existing.push_str(cont);
+                existing.push_str(trimmed);
             }
             continue;
         }
         let sep_pos = raw_line.find('=').or_else(|| raw_line.find(':'));
         if let Some(pos) = sep_pos {
             let key = raw_line[..pos].trim().to_ascii_lowercase();
-            let raw_val = raw_line[pos + 1..].trim();
-            let val = strip_unquoted_ini_comment_runner(raw_val).trim().to_owned();
+            let val = raw_line[pos + 1..].trim().to_owned();
             if !key.is_empty() {
                 entries.insert(key.clone(), val);
                 current_key = Some(key);

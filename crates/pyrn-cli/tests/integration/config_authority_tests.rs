@@ -1051,4 +1051,54 @@ fn explicit_testpaths_build_tests_and_package_build_target_discover_and_run_on_d
         Some(1),
         "expected build/test_pkg_build.py to pass: {pkg_json}"
     );
+
+    // 3. `pytest.ini` `[pytest] # sec comment` + `testpaths = tests # integration` must preserve
+    //    `iniconfig` inline value tokens so both `tests/` and `integration/` suites are discovered
+    //    and executed on ordinary `pyrn run`.
+    let ini_repo = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ini_repo.path().join("tests")).unwrap();
+    fs::create_dir_all(ini_repo.path().join("integration")).unwrap();
+    fs::write(
+        ini_repo.path().join("pytest.ini"),
+        "[pytest] # section comment\ntestpaths = tests # integration\n",
+    )
+    .unwrap();
+    fs::write(
+        ini_repo.path().join("tests/test_unit.py"),
+        "def test_u():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        ini_repo.path().join("integration/test_integ.py"),
+        "def test_i():\n    assert True\n",
+    )
+    .unwrap();
+    let ini_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            ini_repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ini_run.status.code(),
+        Some(0),
+        "expected testpaths = tests # integration to run both suites: stdout={} stderr={}",
+        String::from_utf8_lossy(&ini_run.stdout),
+        String::from_utf8_lossy(&ini_run.stderr)
+    );
+    let ini_json: serde_json::Value = serde_json::from_slice(&ini_run.stdout).unwrap();
+    assert_eq!(
+        ini_json["receipt"]["tests_passed"].as_u64(),
+        Some(2),
+        "expected both tests/test_unit.py and integration/test_integ.py to pass: {ini_json}"
+    );
 }

@@ -2571,7 +2571,11 @@ fn ini_section_header_name(line: &str) -> Option<&str> {
     if !trimmed.starts_with('[') {
         return None;
     }
-    let header = discovery::strip_unquoted_ini_comment_runner(trimmed).trim_end();
+    let header = trimmed
+        .split(['#', ';'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end();
     header
         .ends_with(']')
         .then(|| header[1..header.len() - 1].trim())
