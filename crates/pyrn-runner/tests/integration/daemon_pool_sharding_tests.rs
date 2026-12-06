@@ -989,6 +989,72 @@ def pytest_configure(config):
         "module-scoped fixture added via delegated startup helper must execute once"
     );
 
+    // Also verify a startup hook calling a module-shadowed builtin (`def list(config): ...`,
+    // defined even AFTER `def pytest_configure`) that mutates `config.getini("usefixtures")`
+    // fails closed to 1 shard so `shadow_mod_fx` executes once per module.
+    let shadow_fx_log = tmp.path().join("shadow_mod_fx_runs.log");
+    let shadow_fx_log_json =
+        serde_json::to_string(&shadow_fx_log.to_string_lossy().into_owned()).unwrap();
+    fs::write(
+        site_packages.join("custom_startup_plug.py"),
+        format!(
+            r#"from pathlib import Path
+import os
+import pytest
+
+SHADOW_FX_LOG = Path({shadow_fx_log_json})
+
+@pytest.fixture(scope="module")
+def shadow_mod_fx():
+    with SHADOW_FX_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{{os.getpid()}}\n")
+    return "shadow_shared"
+
+def pytest_configure(config):
+    list(config)
+
+def list(config):
+    config.getini("usefixtures").append("shadow_mod_fx")
+"#
+        ),
+    )
+    .unwrap();
+    let rep_shadow = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_django_heavy.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        sqlite_template: false,
+        role: SlotRole::Verify,
+        cache_dir: Some(tmp.path().join("cache_shadow_startup")),
+        env_overrides: env_overrides.clone(),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with shadowed builtin startup helper");
+    assert_eq!((rep_shadow.exit_code, rep_shadow.passed), (0, 48));
+    let shadow_workers: BTreeSet<&str> = rep_shadow
+        .results
+        .iter()
+        .map(|r| r.worker_id.as_str())
+        .collect();
+    assert_eq!(
+        shadow_workers.len(),
+        1,
+        "startup hook calling module-shadowed builtin must fail closed to 1 shard, got {shadow_workers:?}"
+    );
+    let shadow_fx_invocations = fs::read_to_string(&shadow_fx_log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        shadow_fx_invocations, 1,
+        "module-scoped fixture added via module-shadowed builtin helper must execute once"
+    );
+
     // 6. When a project overrides `django_db_setup` with `scope="module"` in `conftest.py`, the
     //    `db -> _django_db_helper -> django_db_setup` dependency chain in `pytest-django`'s
     //    summary must mark `db` (and `_django_db_marker`) module-stateful so `test_django_heavy.py`

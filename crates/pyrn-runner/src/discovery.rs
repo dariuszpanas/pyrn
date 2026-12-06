@@ -7304,6 +7304,112 @@ struct ActiveSiteStartupHook {
     option_group_vars: HashSet<String>,
 }
 
+struct SitePluginModuleScope<'a> {
+    module_imports: &'a HashMap<String, (usize, String)>,
+    stdlib_modules: &'a HashSet<String>,
+    safe_stdlib_callables: &'a HashSet<String>,
+    module_bound_names: &'a HashSet<String>,
+    module_binding_counts: &'a HashMap<String, usize>,
+}
+
+fn collect_site_plugin_module_bindings(
+    content: &str,
+) -> Option<(HashSet<String>, HashMap<String, usize>)> {
+    let parsed = pyrn_core::parse_python_file(
+        "site_plugin.py",
+        content.as_bytes(),
+        "",
+        &PyrnConfig::default(),
+    );
+    if parsed.parse_fallback
+        || parsed
+            .top_level_runtime_imports
+            .iter()
+            .any(|imp| imp.is_wildcard)
+    {
+        return None;
+    }
+    let mut bound_names: HashSet<String> = parsed
+        .module_bound_names
+        .into_iter()
+        .chain(parsed.top_level_runtime_bound_names)
+        .chain(parsed.symbols.into_keys())
+        .collect();
+    let mut binding_counts: HashMap<String, usize> = HashMap::new();
+    let mut record_bound = |name: String| {
+        *binding_counts.entry(name.clone()).or_insert(0) += 1;
+        bound_names.insert(name);
+    };
+
+    let logical_lines = split_python_logical_lines(content);
+    let mut tc_tracker = TypeCheckingTracker::default();
+    let mut fn_or_cls_indent: Option<usize> = None;
+    for (indent, stmt) in logical_lines {
+        let code = stmt.trim();
+        if code.is_empty() || tc_tracker.should_skip(indent, code) {
+            continue;
+        }
+        if let Some(skip_i) = fn_or_cls_indent {
+            if indent > skip_i {
+                continue;
+            }
+            fn_or_cls_indent = None;
+        }
+        if code.starts_with('@') {
+            continue;
+        }
+        if code.starts_with("def ") || code.starts_with("async def ") {
+            if let Some(fn_name) = extract_def_name(code) {
+                record_bound(fn_name.to_owned());
+            }
+            if extract_def_inline_suite(code).is_none() {
+                fn_or_cls_indent = Some(indent);
+            }
+            continue;
+        }
+        if code.starts_with("class ") {
+            if let Some((cls_name, _)) = parse_class_header(code) {
+                record_bound(cls_name);
+            }
+            if extract_header_inline_suite(code).is_none() {
+                fn_or_cls_indent = Some(indent);
+            }
+            continue;
+        }
+        for part in module_level_simple_stmts(code) {
+            let p = part.trim();
+            if p.starts_with("import ") {
+                for (alias, _) in parse_import_stmt_aliases(p) {
+                    record_bound(alias);
+                }
+                continue;
+            }
+            if let Some((_, _, items)) = parse_from_import_stmt(p) {
+                match items {
+                    ParsedFromImportItems::Wildcard => return None,
+                    ParsedFromImportItems::Named(pairs) => {
+                        for (_, alias) in pairs {
+                            record_bound(alias);
+                        }
+                    }
+                }
+                continue;
+            }
+            let chain = split_top_level_assign_chain(p);
+            if chain.len() >= 2 {
+                for raw_t in &chain[..chain.len() - 1] {
+                    if let Some((names, _)) = collect_pure_assign_target_and_ann(raw_t) {
+                        for n in names {
+                            record_bound(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((bound_names, binding_counts))
+}
+
 fn build_site_startup_hook_state(
     indent: usize,
     fn_name: &str,
@@ -7513,9 +7619,7 @@ fn expr_has_augmented_assign_outside_quotes(expr: &str) -> bool {
 fn site_plugin_expr_has_unverified_call(
     expr: &str,
     hook: &ActiveSiteStartupHook,
-    module_imports: &HashMap<String, (usize, String)>,
-    stdlib_modules: &HashSet<String>,
-    safe_stdlib_callables: &HashSet<String>,
+    mod_scope: &SitePluginModuleScope<'_>,
 ) -> bool {
     if !expr.contains('(') {
         return false;
@@ -7575,6 +7679,11 @@ fn site_plugin_expr_has_unverified_call(
         let Some(call_inner) = extract_balanced_paren_inner(expr, i) else {
             return true;
         };
+        if !hook.primary_param.is_empty()
+            && contains_ident_outside_strings(call_inner, &hook.primary_param)
+        {
+            return true;
+        }
         let before_callee = prefix.strip_suffix(callee).unwrap_or("").trim_end();
         if let Some(dot_prefix) = before_callee.strip_suffix('.') {
             if hook.hook_name == "pytest_addoption"
@@ -7594,7 +7703,8 @@ fn site_plugin_expr_has_unverified_call(
             let allowed = match hook.hook_name.as_str() {
                 "pytest_configure" => {
                     rest == "addinivalue_line"
-                        || matches!(rest, "getoption" | "getini")
+                        || rest == "getoption"
+                        || (rest == "getini" && is_benign_addini_call(call_inner))
                         || matches!(
                             rest,
                             "pluginmanager.has_plugin"
@@ -7627,8 +7737,9 @@ fn site_plugin_expr_has_unverified_call(
             return true;
         }
         if let Some((root, rest)) = callee.split_once('.') {
-            if stdlib_modules.contains(root)
-                && let Some((0, orig_mod)) = module_imports.get(root)
+            if mod_scope.stdlib_modules.contains(root)
+                && mod_scope.module_binding_counts.get(root).copied() == Some(1)
+                && let Some((0, orig_mod)) = mod_scope.module_imports.get(root)
                 && (is_pure_stdlib_module_call(orig_mod, rest)
                     || (orig_mod == "warnings"
                         && matches!(rest, "filterwarnings" | "simplefilter" | "warn")))
@@ -7637,22 +7748,25 @@ fn site_plugin_expr_has_unverified_call(
             }
             return true;
         }
-        if matches!(
-            callee,
-            "bool"
-                | "int"
-                | "float"
-                | "str"
-                | "bytes"
-                | "len"
-                | "tuple"
-                | "list"
-                | "dict"
-                | "set"
-                | "frozenset"
-                | "any"
-                | "all"
-        ) || safe_stdlib_callables.contains(callee)
+        if (!mod_scope.module_bound_names.contains(callee)
+            && matches!(
+                callee,
+                "bool"
+                    | "int"
+                    | "float"
+                    | "str"
+                    | "bytes"
+                    | "len"
+                    | "tuple"
+                    | "list"
+                    | "dict"
+                    | "set"
+                    | "frozenset"
+                    | "any"
+                    | "all"
+            ))
+            || (mod_scope.safe_stdlib_callables.contains(callee)
+                && mod_scope.module_binding_counts.get(callee).copied() == Some(1))
         {
             continue;
         }
@@ -7669,9 +7783,7 @@ fn site_plugin_startup_stmt_is_dynamic(
     dynamic_import_aliases: &HashSet<String>,
     importlib_aliases: &HashSet<String>,
     dynamic_exec_aliases: &HashSet<String>,
-    module_imports: &HashMap<String, (usize, String)>,
-    stdlib_modules: &HashSet<String>,
-    safe_stdlib_callables: &HashSet<String>,
+    mod_scope: &SitePluginModuleScope<'_>,
 ) -> bool {
     let trimmed = code.trim();
     if trimmed.is_empty() {
@@ -7702,15 +7814,7 @@ fn site_plugin_startup_stmt_is_dynamic(
             return true;
         };
         let cond = after_kw[..colon_pos].trim();
-        if cond.is_empty()
-            || site_plugin_expr_has_unverified_call(
-                cond,
-                hook,
-                module_imports,
-                stdlib_modules,
-                safe_stdlib_callables,
-            )
-        {
+        if cond.is_empty() || site_plugin_expr_has_unverified_call(cond, hook, mod_scope) {
             return true;
         }
         let inline_suite = after_kw[colon_pos + 1..].trim();
@@ -7722,9 +7826,7 @@ fn site_plugin_startup_stmt_is_dynamic(
                 dynamic_import_aliases,
                 importlib_aliases,
                 dynamic_exec_aliases,
-                module_imports,
-                stdlib_modules,
-                safe_stdlib_callables,
+                mod_scope,
             );
         }
         return false;
@@ -7744,9 +7846,7 @@ fn site_plugin_startup_stmt_is_dynamic(
             dynamic_import_aliases,
             importlib_aliases,
             dynamic_exec_aliases,
-            module_imports,
-            stdlib_modules,
-            safe_stdlib_callables,
+            mod_scope,
         );
     }
 
@@ -7789,13 +7889,7 @@ fn site_plugin_startup_stmt_is_dynamic(
             return true;
         }
         if let Some(ret_expr) = part.strip_prefix("return ") {
-            if site_plugin_expr_has_unverified_call(
-                ret_expr,
-                hook,
-                module_imports,
-                stdlib_modules,
-                safe_stdlib_callables,
-            ) {
+            if site_plugin_expr_has_unverified_call(ret_expr, hook, mod_scope) {
                 return true;
             }
             continue;
@@ -7807,13 +7901,7 @@ fn site_plugin_startup_stmt_is_dynamic(
         if chain.len() == 2 {
             let raw_lhs = chain[0].trim();
             let rhs = chain[1].trim();
-            if site_plugin_expr_has_unverified_call(
-                rhs,
-                hook,
-                module_imports,
-                stdlib_modules,
-                safe_stdlib_callables,
-            ) {
+            if site_plugin_expr_has_unverified_call(rhs, hook, mod_scope) {
                 return true;
             }
             if !hook.primary_param.is_empty()
@@ -7851,13 +7939,7 @@ fn site_plugin_startup_stmt_is_dynamic(
             }
             if !future_annotations
                 && let Some(ann) = opt_ann
-                && site_plugin_expr_has_unverified_call(
-                    ann,
-                    hook,
-                    module_imports,
-                    stdlib_modules,
-                    safe_stdlib_callables,
-                )
+                && site_plugin_expr_has_unverified_call(ann, hook, mod_scope)
             {
                 return true;
             }
@@ -7887,15 +7969,7 @@ fn site_plugin_startup_stmt_is_dynamic(
             }
             continue;
         }
-        if !part.contains('(')
-            || site_plugin_expr_has_unverified_call(
-                part,
-                hook,
-                module_imports,
-                stdlib_modules,
-                safe_stdlib_callables,
-            )
-        {
+        if !part.contains('(') || site_plugin_expr_has_unverified_call(part, hook, mod_scope) {
             return true;
         }
     }
@@ -8033,6 +8107,16 @@ fn scan_module_level_fixture_bindings(
     site_plugin_mode: bool,
     summary: &mut ConftestFixtureSummary,
 ) {
+    let (site_module_bound_names, site_module_binding_counts) = if site_plugin_mode {
+        let Some(pair) = collect_site_plugin_module_bindings(content) else {
+            summary.dynamic_module_scope = true;
+            summary.has_unresolved_wildcard_or_plugin = true;
+            return;
+        };
+        pair
+    } else {
+        (HashSet::new(), HashMap::new())
+    };
     let fixture_def_names: HashSet<String> = summary
         .defs
         .iter()
@@ -8085,19 +8169,26 @@ fn scan_module_level_fixture_bindings(
         if let Some(ref mut hook_state) = in_site_startup_hook {
             if indent <= hook_state.indent {
                 in_site_startup_hook = None;
-            } else if site_plugin_startup_stmt_is_dynamic(
-                code,
-                hook_state,
-                future_annotations,
-                &dynamic_import_aliases,
-                &importlib_aliases,
-                &dynamic_exec_aliases,
-                &module_imports,
-                &stdlib_modules,
-                &safe_stdlib_callables,
-            ) {
-                summary.dynamic_module_scope = true;
-                summary.has_unresolved_wildcard_or_plugin = true;
+            } else {
+                let mod_scope = SitePluginModuleScope {
+                    module_imports: &module_imports,
+                    stdlib_modules: &stdlib_modules,
+                    safe_stdlib_callables: &safe_stdlib_callables,
+                    module_bound_names: &site_module_bound_names,
+                    module_binding_counts: &site_module_binding_counts,
+                };
+                if site_plugin_startup_stmt_is_dynamic(
+                    code,
+                    hook_state,
+                    future_annotations,
+                    &dynamic_import_aliases,
+                    &importlib_aliases,
+                    &dynamic_exec_aliases,
+                    &mod_scope,
+                ) {
+                    summary.dynamic_module_scope = true;
+                    summary.has_unresolved_wildcard_or_plugin = true;
+                }
             }
         }
 
@@ -8129,6 +8220,20 @@ fn scan_module_level_fixture_bindings(
                         || active_decorators
                             .iter()
                             .all(|d| is_benign_site_plugin_hook_decorator(d));
+                    let mod_scope = SitePluginModuleScope {
+                        module_imports: &module_imports,
+                        stdlib_modules: &stdlib_modules,
+                        safe_stdlib_callables: &safe_stdlib_callables,
+                        module_bound_names: &site_module_bound_names,
+                        module_binding_counts: &site_module_binding_counts,
+                    };
+                    let header_hook = ActiveSiteStartupHook {
+                        indent,
+                        hook_name: String::new(),
+                        primary_param: String::new(),
+                        shadowed_locals: HashSet::new(),
+                        option_group_vars: HashSet::new(),
+                    };
                     let maybe_hook_state = split_def_header_parts(code).and_then(
                         |(_, type_params, params_clean, ret_ann)| {
                             let hdr_clean = !def_header_exprs_have_call(
@@ -8137,14 +8242,10 @@ fn scan_module_level_fixture_bindings(
                                 ret_ann,
                                 future_annotations,
                                 |expr| {
-                                    expr_has_non_benign_call(
+                                    site_plugin_expr_has_unverified_call(
                                         expr,
-                                        &stdlib_modules,
-                                        &stdlib_symbols,
-                                        &pytest_modules,
-                                        &pytest_benign_symbols,
-                                        &summary.known_non_fixture_values,
-                                        &fixture_bindings,
+                                        &header_hook,
+                                        &mod_scope,
                                     )
                                 },
                             );
@@ -8164,9 +8265,7 @@ fn scan_module_level_fixture_bindings(
                                 &dynamic_import_aliases,
                                 &importlib_aliases,
                                 &dynamic_exec_aliases,
-                                &module_imports,
-                                &stdlib_modules,
-                                &safe_stdlib_callables,
+                                &mod_scope,
                             ) {
                                 summary.dynamic_module_scope = true;
                                 summary.has_unresolved_wildcard_or_plugin = true;
