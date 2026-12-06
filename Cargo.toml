@@ -45,6 +45,12 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
 # Compile bundled SQLite at -O2 in dev/test builds so WAL benchmarks & tests
 # reflect realistic engine performance rather than unoptimized -O0 C code.
 [profile.dev.package.libsqlite3-sys]

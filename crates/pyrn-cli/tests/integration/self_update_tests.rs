@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Integration tests for `pyrn self status|update` and the Windows standalone installer (`docs/install.ps1`).
 
 use std::fs;

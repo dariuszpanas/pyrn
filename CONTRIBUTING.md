@@ -26,9 +26,9 @@ cargo check -p pyrn-core --no-default-features --locked
 cargo clippy -p pyrn-core --no-default-features --all-targets --locked -- -D warnings
 cargo test -p pyrn-core --no-default-features --locked
 
-# 2. Full workspace lint and release test suite
+# 2. Full workspace lint and test suite
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --release --locked
+cargo test --workspace --locked
 
 # 3. Documentation strict build and link/anchor audit
 uvx --from "zensical>=0.0.20" zensical build --strict --clean

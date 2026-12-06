@@ -9,6 +9,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Speed up workspace test builds and Windows CI by configuring `rust-lld.exe` in
+  `.cargo/config.toml`, setting `debug = "line-tables-only"` on `[profile.dev]` and
+  `[profile.test]`, consolidating crate integration suites into single `tests/integration/main.rs`
+  harnesses, unifying Cargo shell environments in `.github/workflows/ci.yml` while keeping
+  `[profile.release]` ThinLTO for wheel binaries, and excluding build/temp directories from
+  Windows Defender (`#164`).
 - Pin all repository YAGA actions to the verified v0.7.1 release commit, replacing the
   v0.7.0 pins and unreleased receipt compatibility fix.
 
