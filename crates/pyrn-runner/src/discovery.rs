@@ -7099,6 +7099,17 @@ fn resolve_single_module_attr_binding(
 
 fn is_benign_site_plugin_hook_decorator(dec: &str) -> bool {
     let trimmed = dec.trim().strip_prefix('@').unwrap_or("").trim();
+    if trimmed.contains("specname") {
+        return false;
+    }
+    if let Some(open) = trimmed.find('(') {
+        let Some(inner) = extract_balanced_paren_inner(trimmed, open) else {
+            return false;
+        };
+        if !trimmed[open + 1 + inner.len() + 1..].trim().is_empty() || inner.contains('(') {
+            return false;
+        }
+    }
     let callee = trimmed.split('(').next().unwrap_or(trimmed).trim();
     matches!(
         callee,
@@ -7119,6 +7130,172 @@ fn is_site_plugin_startup_hook_name(name: &str) -> bool {
     is_conftest_startup_hook_name(name) || name == "pytest_addoption"
 }
 
+fn contains_suspicious_addinivalue_line(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"addinivalue_line";
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_idx = i + needle.len();
+            let after_ok = after_idx >= bytes.len()
+                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
+            if before_ok && after_ok {
+                let after_ident = code[after_idx..].trim_start();
+                if !after_ident.starts_with('(') {
+                    return true;
+                }
+                let open_idx = code.len() - after_ident.len();
+                let Some(inner) = extract_balanced_paren_inner(code, open_idx) else {
+                    return true;
+                };
+                let args = split_top_level_args(inner);
+                if args.is_empty() || args.iter().any(|a| a.trim_start().starts_with('*')) {
+                    return true;
+                }
+                let mut name_arg: Option<&str> = None;
+                for (idx, raw_arg) in args.iter().enumerate() {
+                    if let Some((kw, val)) = find_top_level_assign(raw_arg) {
+                        if kw.trim() == "name" {
+                            name_arg = Some(val.trim());
+                            break;
+                        }
+                    } else if idx == 0 {
+                        name_arg = Some(raw_arg.trim());
+                    }
+                }
+                let Some(raw_key_expr) = name_arg else {
+                    return true;
+                };
+                let unparen_key = strip_balanced_outer_parens(raw_key_expr);
+                let Some((ini_key, has_backslash, rest)) =
+                    consume_plain_string_literal(unparen_key)
+                else {
+                    return true;
+                };
+                if has_backslash || !rest.trim().is_empty() {
+                    return true;
+                }
+                let key_norm = ini_key.trim().to_ascii_lowercase();
+                if matches!(
+                    key_norm.as_str(),
+                    "usefixtures" | "addopts" | "pytest_plugins"
+                ) {
+                    return true;
+                }
+            }
+            i = after_idx;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_non_readonly_inicfg_access(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"inicfg";
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_idx = i + needle.len();
+            let after_ok = after_idx >= bytes.len()
+                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
+            if before_ok && after_ok {
+                let after_ident = code[after_idx..].trim_start();
+                if !after_ident.starts_with(".get(") {
+                    return true;
+                }
+            }
+            i = after_idx;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn site_plugin_config_mutation_is_dynamic(code: &str) -> bool {
+    contains_suspicious_addinivalue_line(code)
+        || contains_token_outside_strings(code, "usefixtures")
+        || contains_token_outside_strings(code, "_inicache")
+        || contains_token_outside_strings(code, "override_ini")
+        || contains_non_readonly_inicfg_access(code)
+}
+
 fn site_plugin_startup_stmt_is_dynamic(
     code: &str,
     dynamic_import_aliases: &HashSet<String>,
@@ -7130,8 +7307,122 @@ fn site_plugin_startup_stmt_is_dynamic(
         dynamic_import_aliases,
         importlib_aliases,
         dynamic_exec_aliases,
-    ) || contains_token_outside_strings(code, "usefixtures")
-        || contains_token_outside_strings(code, "_inicache")
+    ) || site_plugin_config_mutation_is_dynamic(code)
+}
+
+fn extract_balanced_bracket_inner(code: &str, open_idx: usize) -> Option<&str> {
+    let after = &code[open_idx + 1..];
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (rel, ch) in after.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' | '(' | '{' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after[..rel]);
+                }
+            }
+            ')' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_def_header_parts(code: &str) -> Option<(&str, &str, &str, Option<&str>)> {
+    let colon_idx = find_top_level_colon(code)?;
+    let header_part = &code[..colon_idx];
+    let after_kw = header_part
+        .strip_prefix("def ")
+        .or_else(|| header_part.strip_prefix("async def "))?
+        .trim_start();
+    let name_len = after_kw
+        .find(|c: char| !is_py_ident_char(c))
+        .unwrap_or(after_kw.len());
+    let fn_name = &after_kw[..name_len];
+    if !is_valid_py_ident(fn_name) {
+        return None;
+    }
+    let mut rest = after_kw[name_len..].trim_start();
+    let type_params_inner = if rest.starts_with('[') {
+        let inner = extract_balanced_bracket_inner(rest, 0)?;
+        rest = rest[1 + inner.len() + 1..].trim_start();
+        inner
+    } else {
+        ""
+    };
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let params_inner = extract_balanced_paren_inner(rest, 0)?;
+    let after_params = rest[1 + params_inner.len() + 1..].trim();
+    let ret_ann = if after_params.is_empty() {
+        None
+    } else {
+        let arrow_rest = after_params.strip_prefix("->")?;
+        let trimmed = arrow_rest.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(trimmed)
+    };
+    Some((fn_name, type_params_inner, params_inner, ret_ann))
+}
+
+fn def_header_exprs_have_call<F>(
+    type_params_inner: &str,
+    params_inner: &str,
+    ret_ann: Option<&str>,
+    future_annotations: bool,
+    mut has_bad_call: F,
+) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    if !type_params_inner.is_empty() && has_bad_call(type_params_inner) {
+        return true;
+    }
+    for raw_param in split_top_level_args(params_inner) {
+        let param = raw_param.trim();
+        if param.is_empty() || param == "/" || param == "*" {
+            continue;
+        }
+        let (decl, default_opt) = match find_top_level_assign(param) {
+            Some((l, r)) => (l, Some(r)),
+            None => (param, None),
+        };
+        if let Some(def_expr) = default_opt
+            && has_bad_call(def_expr)
+        {
+            return true;
+        }
+        if !future_annotations
+            && let Some((_pname, ann)) = decl.split_once(':')
+            && has_bad_call(ann)
+        {
+            return true;
+        }
+    }
+    if !future_annotations
+        && let Some(ret) = ret_ann
+        && has_bad_call(ret)
+    {
+        return true;
+    }
+    false
 }
 
 /// Shared module-scope fixture/plugin/binding scanner used by both `parse_module_fixtures_recursive`
@@ -7169,6 +7460,7 @@ fn scan_module_level_fixture_bindings(
     let mut dynamic_exec_aliases: HashSet<String> = HashSet::new();
     let mut in_pytest_configure: Option<(usize, String)> = None;
     let mut in_site_startup_hook: Option<usize> = None;
+    let mut future_annotations = false;
     let mut pending_decorator_indent: Option<usize> = None;
     let mut pending_decorators: Vec<String> = Vec::new();
 
@@ -7180,7 +7472,9 @@ fn scan_module_level_fixture_bindings(
         // `pluginmanager.register(...)` (and `import_plugin`/`consider_*` or aliasing
         // `config.pluginmanager` into a helper variable) can appear inside `pytest_configure`
         // or any helper/hook body, so detect it everywhere outside `if TYPE_CHECKING:`.
-        if contains_pluginmanager_register(code) || contains_non_readonly_pluginmanager_access(code)
+        if contains_pluginmanager_register(code)
+            || contains_non_readonly_pluginmanager_access(code)
+            || (site_plugin_mode && site_plugin_config_mutation_is_dynamic(code))
         {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
@@ -7237,28 +7531,28 @@ fn scan_module_level_fixture_bindings(
                         || active_decorators
                             .iter()
                             .all(|d| is_benign_site_plugin_hook_decorator(d));
-                    let header_part = find_top_level_colon(code)
-                        .map(|idx| &code[..idx])
-                        .unwrap_or(code);
-                    let params_clean = header_part
-                        .find('(')
-                        .and_then(|open| {
-                            header_part
-                                .rfind(')')
-                                .filter(|&close| close >= open)
-                                .map(|close| &header_part[open + 1..close])
-                        })
-                        .unwrap_or("");
-                    let defaults_ok = !expr_has_non_benign_call(
-                        params_clean,
-                        &stdlib_modules,
-                        &stdlib_symbols,
-                        &pytest_modules,
-                        &pytest_benign_symbols,
-                        &summary.known_non_fixture_values,
-                        &fixture_bindings,
+                    let header_ok = split_def_header_parts(code).is_some_and(
+                        |(_, type_params, params_clean, ret_ann)| {
+                            !def_header_exprs_have_call(
+                                type_params,
+                                params_clean,
+                                ret_ann,
+                                future_annotations,
+                                |expr| {
+                                    expr_has_non_benign_call(
+                                        expr,
+                                        &stdlib_modules,
+                                        &stdlib_symbols,
+                                        &pytest_modules,
+                                        &pytest_benign_symbols,
+                                        &summary.known_non_fixture_values,
+                                        &fixture_bindings,
+                                    )
+                                },
+                            )
+                        },
                     );
-                    if decs_ok && defaults_ok {
+                    if decs_ok && header_ok {
                         if let Some(inline_suite) = extract_def_inline_suite(code) {
                             if site_plugin_startup_stmt_is_dynamic(
                                 inline_suite,
@@ -7376,6 +7670,12 @@ fn scan_module_level_fixture_bindings(
                 }
                 if dots == 0 {
                     let top_pkg = mod_name.split('.').next().unwrap_or("");
+                    if mod_name == "__future__"
+                        && let ParsedFromImportItems::Named(ref pairs) = items
+                        && pairs.iter().any(|(orig, _)| orig == "annotations")
+                    {
+                        future_annotations = true;
+                    }
                     if top_pkg == "importlib" {
                         if let ParsedFromImportItems::Named(pairs) = items {
                             for (orig, alias) in pairs {
@@ -9866,20 +10166,22 @@ fn conftest_expr_has_side_effect_call(
     false
 }
 
-fn collect_pure_assign_target_idents(raw_target: &str) -> Option<Vec<String>> {
-    let clean = strip_balanced_outer_brackets(raw_target.trim());
-    if clean.is_empty() {
+fn collect_pure_assign_target_and_ann(raw_target: &str) -> Option<(Vec<String>, Option<&str>)> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    // Annotated single-target `NAME: Ann`.
-    if let Some((lhs, _ann)) = clean.split_once(':') {
-        if clean.contains(',') {
-            return None;
-        }
+    // Annotated single-target `NAME: Ann` (Python syntax forbids parenthesizing or tuple-chaining `AnnAssign`).
+    if let Some((lhs, ann)) = trimmed.split_once(':') {
         let ident = lhs.trim();
-        if is_valid_py_ident(ident) {
-            return Some(vec![ident.to_owned()]);
+        let ann_trim = ann.trim();
+        if is_valid_py_ident(ident) && !ann_trim.is_empty() {
+            return Some((vec![ident.to_owned()], Some(ann_trim)));
         }
+        return None;
+    }
+    let clean = strip_balanced_outer_brackets(trimmed);
+    if clean.is_empty() || clean.contains(':') {
         return None;
     }
     let items = split_top_level_args(clean);
@@ -9894,7 +10196,245 @@ fn collect_pure_assign_target_idents(raw_target: &str) -> Option<Vec<String>> {
         }
         names.push(inner.to_owned());
     }
-    Some(names)
+    Some((names, None))
+}
+
+fn is_pure_builtin_conftest_base(base: &str) -> bool {
+    matches!(
+        base,
+        "object"
+            | "Exception"
+            | "BaseException"
+            | "ValueError"
+            | "RuntimeError"
+            | "TypeError"
+            | "KeyError"
+            | "LookupError"
+            | "OSError"
+            | "IOError"
+            | "AssertionError"
+            | "AttributeError"
+            | "dict"
+            | "list"
+            | "tuple"
+            | "set"
+            | "frozenset"
+            | "int"
+            | "str"
+            | "bytes"
+            | "float"
+    )
+}
+
+fn is_pure_stdlib_conftest_base(mod_name: &str, sym_name: &str) -> bool {
+    matches!(
+        (mod_name, sym_name),
+        ("enum", "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag")
+            | (
+                "typing" | "typing_extensions",
+                "Protocol" | "TypedDict" | "NamedTuple" | "Generic"
+            )
+            | ("abc", "ABC")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_pure_conftest_class_header(
+    code: &str,
+    future_annotations: bool,
+    pure_module_aliases: &HashMap<String, String>,
+    pure_callable_symbols: &HashSet<String>,
+    pure_base_symbols: &HashSet<String>,
+    abc_meta_symbols: &HashSet<String>,
+    pure_local_classes: &HashSet<String>,
+    pytest_modules: &HashSet<String>,
+    pure_local_values: &BTreeSet<String>,
+    fixture_bindings: &FixtureDecoratorBindings,
+) -> Option<String> {
+    let rest = code.strip_prefix("class ")?.trim_start();
+    let colon_pos = find_top_level_colon(rest)?;
+    let header = rest[..colon_pos].trim();
+    let name_len = header
+        .find(|c: char| !is_py_ident_char(c))
+        .unwrap_or(header.len());
+    let cls_name = &header[..name_len];
+    if !is_valid_py_ident(cls_name) || cls_name.starts_with("pytest_") {
+        return None;
+    }
+    let mut after_name = header[name_len..].trim_start();
+    if after_name.starts_with('[') {
+        let type_params = extract_balanced_bracket_inner(after_name, 0)?;
+        if conftest_expr_has_side_effect_call(
+            type_params,
+            pure_module_aliases,
+            pure_callable_symbols,
+            pytest_modules,
+            pure_local_values,
+            fixture_bindings,
+        ) {
+            return None;
+        }
+        after_name = after_name[1 + type_params.len() + 1..].trim_start();
+    }
+    if after_name.is_empty() {
+        return Some(cls_name.to_owned());
+    }
+    if !after_name.starts_with('(') {
+        return None;
+    }
+    let bases_raw = extract_balanced_paren_inner(after_name, 0)?;
+    if !after_name[1 + bases_raw.len() + 1..].trim().is_empty() {
+        return None;
+    }
+    if conftest_expr_has_side_effect_call(
+        bases_raw,
+        pure_module_aliases,
+        pure_callable_symbols,
+        pytest_modules,
+        pure_local_values,
+        fixture_bindings,
+    ) {
+        return None;
+    }
+    for raw_arg in split_top_level_args(bases_raw) {
+        let arg = raw_arg.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if arg.starts_with('*') {
+            return None;
+        }
+        if let Some((kw, val)) = find_top_level_assign(arg) {
+            if kw.trim() != "metaclass" {
+                return None;
+            }
+            let meta = val.trim();
+            let is_abc_meta = abc_meta_symbols.contains(meta)
+                || meta.split_once('.').is_some_and(|(m_alias, attr)| {
+                    attr == "ABCMeta"
+                        && pure_module_aliases.get(m_alias).is_some_and(|m| m == "abc")
+                });
+            if !is_abc_meta {
+                return None;
+            }
+            continue;
+        }
+        let base_name = if let Some(br_open) = arg.find('[') {
+            let sub_inner = extract_balanced_bracket_inner(arg, br_open)?;
+            if !arg[br_open + 1 + sub_inner.len() + 1..].trim().is_empty() {
+                return None;
+            }
+            if !future_annotations
+                && conftest_expr_has_side_effect_call(
+                    sub_inner,
+                    pure_module_aliases,
+                    pure_callable_symbols,
+                    pytest_modules,
+                    pure_local_values,
+                    fixture_bindings,
+                )
+            {
+                return None;
+            }
+            arg[..br_open].trim()
+        } else {
+            arg
+        };
+        if !is_simple_dotted_ident(base_name) {
+            return None;
+        }
+        let base_ok = is_pure_builtin_conftest_base(base_name)
+            || pure_base_symbols.contains(base_name)
+            || pure_local_classes.contains(base_name)
+            || base_name.split_once('.').is_some_and(|(m_alias, attr)| {
+                pure_module_aliases
+                    .get(m_alias)
+                    .is_some_and(|orig_mod| is_pure_stdlib_conftest_base(orig_mod, attr))
+            });
+        if !base_ok {
+            return None;
+        }
+    }
+    Some(cls_name.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_pure_conftest_class_simple_stmt(
+    part: &str,
+    future_annotations: bool,
+    pure_module_aliases: &HashMap<String, String>,
+    pure_callable_symbols: &HashSet<String>,
+    pytest_modules: &HashSet<String>,
+    pure_local_values: &BTreeSet<String>,
+    fixture_bindings: &FixtureDecoratorBindings,
+) -> bool {
+    let p = part.trim();
+    if matches!(p, "" | "pass" | "...")
+        || consume_plain_string_concat(p).is_some_and(|r| r.trim().is_empty())
+    {
+        return true;
+    }
+    let chain = split_top_level_assign_chain(p);
+    if chain.len() == 1 {
+        if let Some((names, Some(ann))) = collect_pure_assign_target_and_ann(p)
+            && !names.iter().any(|n| {
+                matches!(
+                    n.as_str(),
+                    "__init_subclass__" | "__set_name__" | "__metaclass__"
+                )
+            })
+            && (future_annotations
+                || !conftest_expr_has_side_effect_call(
+                    ann,
+                    pure_module_aliases,
+                    pure_callable_symbols,
+                    pytest_modules,
+                    pure_local_values,
+                    fixture_bindings,
+                ))
+        {
+            return true;
+        }
+        return false;
+    }
+    for raw_t in &chain[..chain.len() - 1] {
+        let Some((names, opt_ann)) = collect_pure_assign_target_and_ann(raw_t) else {
+            return false;
+        };
+        if opt_ann.is_some() && chain.len() != 2 {
+            return false;
+        }
+        if names.iter().any(|n| {
+            matches!(
+                n.as_str(),
+                "__init_subclass__" | "__set_name__" | "__metaclass__"
+            )
+        }) {
+            return false;
+        }
+        if !future_annotations
+            && let Some(ann) = opt_ann
+            && conftest_expr_has_side_effect_call(
+                ann,
+                pure_module_aliases,
+                pure_callable_symbols,
+                pytest_modules,
+                pure_local_values,
+                fixture_bindings,
+            )
+        {
+            return false;
+        }
+    }
+    let rhs = chain[chain.len() - 1].trim();
+    !conftest_expr_has_side_effect_call(
+        rhs,
+        pure_module_aliases,
+        pure_callable_symbols,
+        pytest_modules,
+        pure_local_values,
+        fixture_bindings,
+    )
 }
 
 fn is_pure_conftest_func_decorator(
@@ -10068,11 +10608,15 @@ fn is_pure_conftest_or_helper_recursive(
         let mut fixture_bindings = FixtureDecoratorBindings::default();
         let mut pure_module_aliases: HashMap<String, String> = HashMap::new();
         let mut pure_callable_symbols: HashSet<String> = HashSet::new();
+        let mut pure_base_symbols: HashSet<String> = HashSet::new();
+        let mut abc_meta_symbols: HashSet<String> = HashSet::new();
+        let mut pure_local_classes: HashSet<String> = HashSet::new();
         let mut pytest_modules: HashSet<String> = HashSet::new();
         let mut pure_local_values: BTreeSet<String> = BTreeSet::new();
+        let mut future_annotations = false;
         let mut pending_decorator_indent: Option<usize> = None;
         let mut pending_decorators: Vec<String> = Vec::new();
-        let mut in_class_indent: Option<usize> = None;
+        let mut in_class_indent: Option<(usize, String)> = None;
         let mut in_class_method_indent: Option<usize> = None;
 
         for (indent, stmt) in logical_lines {
@@ -10081,8 +10625,9 @@ fn is_pure_conftest_or_helper_recursive(
                 continue;
             }
 
-            if let Some(cls_indent) = in_class_indent {
+            if let Some((cls_indent, ref active_cls_name)) = in_class_indent {
                 if indent <= cls_indent {
+                    pure_local_classes.insert(active_cls_name.clone());
                     in_class_indent = None;
                     in_class_method_indent = None;
                 } else {
@@ -10100,25 +10645,32 @@ fn is_pure_conftest_or_helper_recursive(
                         continue;
                     }
                     if code.starts_with("def ") || code.starts_with("async def ") {
-                        let header_part = find_top_level_colon(code)
-                            .map(|idx| &code[..idx])
-                            .unwrap_or(code);
-                        let params_clean = header_part
-                            .find('(')
-                            .and_then(|open| {
-                                header_part
-                                    .rfind(')')
-                                    .filter(|&close| close >= open)
-                                    .map(|close| &header_part[open + 1..close])
-                            })
-                            .unwrap_or("");
-                        if conftest_expr_has_side_effect_call(
+                        let Some((m_name, type_params, params_clean, ret_ann)) =
+                            split_def_header_parts(code)
+                        else {
+                            return false;
+                        };
+                        if matches!(
+                            m_name,
+                            "__init_subclass__" | "__set_name__" | "__class_getitem__"
+                        ) {
+                            return false;
+                        }
+                        if def_header_exprs_have_call(
+                            type_params,
                             params_clean,
-                            &pure_module_aliases,
-                            &pure_callable_symbols,
-                            &pytest_modules,
-                            &pure_local_values,
-                            &fixture_bindings,
+                            ret_ann,
+                            future_annotations,
+                            |expr| {
+                                conftest_expr_has_side_effect_call(
+                                    expr,
+                                    &pure_module_aliases,
+                                    &pure_callable_symbols,
+                                    &pytest_modules,
+                                    &pure_local_values,
+                                    &fixture_bindings,
+                                )
+                            },
                         ) {
                             return false;
                         }
@@ -10127,25 +10679,23 @@ fn is_pure_conftest_or_helper_recursive(
                         }
                         continue;
                     }
+                    if code.starts_with("class ")
+                        || code.starts_with("if ")
+                        || code.starts_with("for ")
+                        || code.starts_with("async for ")
+                        || code.starts_with("while ")
+                        || code.starts_with("with ")
+                        || code.starts_with("async with ")
+                        || code.starts_with("try:")
+                        || code.starts_with("try ")
+                        || code.starts_with("match ")
+                    {
+                        return false;
+                    }
                     for part in module_level_simple_stmts(code) {
-                        if matches!(part, "pass" | "...")
-                            || consume_plain_string_concat(part)
-                                .is_some_and(|r| r.trim().is_empty())
-                        {
-                            continue;
-                        }
-                        let chain = split_top_level_assign_chain(part);
-                        if chain.len() < 2 {
-                            return false;
-                        }
-                        for raw_t in &chain[..chain.len() - 1] {
-                            if collect_pure_assign_target_idents(raw_t).is_none() {
-                                return false;
-                            }
-                        }
-                        let rhs = chain[chain.len() - 1].trim();
-                        if conftest_expr_has_side_effect_call(
-                            rhs,
+                        if !is_pure_conftest_class_simple_stmt(
+                            part,
+                            future_annotations,
                             &pure_module_aliases,
                             &pure_callable_symbols,
                             &pytest_modules,
@@ -10159,16 +10709,17 @@ fn is_pure_conftest_or_helper_recursive(
                 }
             }
 
+            if !scope_tracker.step(indent, code) {
+                continue;
+            }
+
             let active_decorators = if code.starts_with('@') {
                 if pending_decorator_indent != Some(indent) {
                     pending_decorators.clear();
                 }
                 pending_decorator_indent = Some(indent);
                 pending_decorators.push(code.to_owned());
-                if indent == 0 {
-                    continue;
-                }
-                Vec::new()
+                continue;
             } else if pending_decorator_indent.is_some_and(|d| indent <= d) {
                 let matched = pending_decorator_indent == Some(indent);
                 pending_decorator_indent = None;
@@ -10177,10 +10728,6 @@ fn is_pure_conftest_or_helper_recursive(
             } else {
                 Vec::new()
             };
-
-            if !scope_tracker.step(indent, code) {
-                continue;
-            }
 
             if code.starts_with("if ") {
                 let cond = code
@@ -10209,7 +10756,9 @@ fn is_pure_conftest_or_helper_recursive(
             }
 
             if code.starts_with("def ") || code.starts_with("async def ") {
-                let Some(fn_name) = extract_def_name(code) else {
+                let Some((fn_name, type_params, params_clean, ret_ann)) =
+                    split_def_header_parts(code)
+                else {
                     return false;
                 };
                 if fn_name.starts_with("pytest_") || matches!(fn_name, "__getattr__" | "__dir__") {
@@ -10227,25 +10776,21 @@ fn is_pure_conftest_or_helper_recursive(
                 }) {
                     return false;
                 }
-                let header_part = find_top_level_colon(code)
-                    .map(|idx| &code[..idx])
-                    .unwrap_or(code);
-                let params_clean = header_part
-                    .find('(')
-                    .and_then(|open| {
-                        header_part
-                            .rfind(')')
-                            .filter(|&close| close >= open)
-                            .map(|close| &header_part[open + 1..close])
-                    })
-                    .unwrap_or("");
-                if conftest_expr_has_side_effect_call(
+                if def_header_exprs_have_call(
+                    type_params,
                     params_clean,
-                    &pure_module_aliases,
-                    &pure_callable_symbols,
-                    &pytest_modules,
-                    &pure_local_values,
-                    &fixture_bindings,
+                    ret_ann,
+                    future_annotations,
+                    |expr| {
+                        conftest_expr_has_side_effect_call(
+                            expr,
+                            &pure_module_aliases,
+                            &pure_callable_symbols,
+                            &pytest_modules,
+                            &pure_local_values,
+                            &fixture_bindings,
+                        )
+                    },
                 ) {
                     return false;
                 }
@@ -10265,41 +10810,37 @@ fn is_pure_conftest_or_helper_recursive(
                 }) {
                     return false;
                 }
-                let Some((cls_name, bases)) = parse_class_header(code) else {
+                let Some(cls_name) = validate_pure_conftest_class_header(
+                    code,
+                    future_annotations,
+                    &pure_module_aliases,
+                    &pure_callable_symbols,
+                    &pure_base_symbols,
+                    &abc_meta_symbols,
+                    &pure_local_classes,
+                    &pytest_modules,
+                    &pure_local_values,
+                    &fixture_bindings,
+                ) else {
                     return false;
                 };
-                if cls_name.starts_with("pytest_")
-                    || bases.iter().any(|b| b.starts_with("__metaclass__:"))
-                {
-                    return false;
-                }
                 if let Some(inline_suite) = extract_header_inline_suite(code) {
                     for part in split_top_level_semicolons(inline_suite) {
-                        let p = part.trim();
-                        if matches!(p, "" | "pass" | "...")
-                            || consume_plain_string_concat(p).is_some_and(|r| r.trim().is_empty())
-                        {
-                            continue;
-                        }
-                        let chain = split_top_level_assign_chain(p);
-                        if chain.len() < 2
-                            || chain[..chain.len() - 1]
-                                .iter()
-                                .any(|t| collect_pure_assign_target_idents(t).is_none())
-                            || conftest_expr_has_side_effect_call(
-                                chain[chain.len() - 1].trim(),
-                                &pure_module_aliases,
-                                &pure_callable_symbols,
-                                &pytest_modules,
-                                &pure_local_values,
-                                &fixture_bindings,
-                            )
-                        {
+                        if !is_pure_conftest_class_simple_stmt(
+                            part,
+                            future_annotations,
+                            &pure_module_aliases,
+                            &pure_callable_symbols,
+                            &pytest_modules,
+                            &pure_local_values,
+                            &fixture_bindings,
+                        ) {
                             return false;
                         }
                     }
+                    pure_local_classes.insert(cls_name);
                 } else {
-                    in_class_indent = Some(indent);
+                    in_class_indent = Some((indent, cls_name));
                 }
                 continue;
             }
@@ -10358,6 +10899,12 @@ fn is_pure_conftest_or_helper_recursive(
                     if dots == 0 && is_monkeypatching_module_root(top_pkg) {
                         return false;
                     }
+                    if dots == 0 && mod_name == "__future__" {
+                        if pairs.iter().any(|(orig, _)| orig == "annotations") {
+                            future_annotations = true;
+                        }
+                        continue;
+                    }
                     for (orig, alias) in &pairs {
                         if orig.starts_with("pytest_")
                             || alias.starts_with("pytest_")
@@ -10368,6 +10915,12 @@ fn is_pure_conftest_or_helper_recursive(
                             )
                         {
                             return false;
+                        }
+                        if dots == 0 && is_pure_stdlib_conftest_base(&mod_name, orig) {
+                            pure_base_symbols.insert(alias.clone());
+                        }
+                        if dots == 0 && mod_name == "abc" && orig == "ABCMeta" {
+                            abc_meta_symbols.insert(alias.clone());
                         }
                         if dots == 0 && is_pure_stdlib_module_call(&mod_name, orig) {
                             pure_callable_symbols.insert(alias.clone());
@@ -10441,17 +10994,17 @@ fn is_pure_conftest_or_helper_recursive(
                 let chain = split_top_level_assign_chain(p);
                 if chain.len() == 1 {
                     // Bare type annotation `NAME: Ann` (no `=`).
-                    if let Some((lhs, ann)) = p.split_once(':')
-                        && is_valid_py_ident(lhs.trim())
-                        && !lhs.trim().starts_with("pytest_")
-                        && !conftest_expr_has_side_effect_call(
-                            ann,
-                            &pure_module_aliases,
-                            &pure_callable_symbols,
-                            &pytest_modules,
-                            &pure_local_values,
-                            &fixture_bindings,
-                        )
+                    if let Some((names, Some(ann))) = collect_pure_assign_target_and_ann(p)
+                        && !names.iter().any(|n| n.starts_with("pytest_"))
+                        && (future_annotations
+                            || !conftest_expr_has_side_effect_call(
+                                ann,
+                                &pure_module_aliases,
+                                &pure_callable_symbols,
+                                &pytest_modules,
+                                &pure_local_values,
+                                &fixture_bindings,
+                            ))
                     {
                         continue;
                     }
@@ -10460,10 +11013,26 @@ fn is_pure_conftest_or_helper_recursive(
 
                 let mut bound_names = Vec::new();
                 for raw_t in &chain[..chain.len() - 1] {
-                    let Some(names) = collect_pure_assign_target_idents(raw_t) else {
+                    let Some((names, opt_ann)) = collect_pure_assign_target_and_ann(raw_t) else {
                         return false;
                     };
+                    if opt_ann.is_some() && chain.len() != 2 {
+                        return false;
+                    }
                     if names.iter().any(|n| n.starts_with("pytest_")) {
+                        return false;
+                    }
+                    if !future_annotations
+                        && let Some(ann) = opt_ann
+                        && conftest_expr_has_side_effect_call(
+                            ann,
+                            &pure_module_aliases,
+                            &pure_callable_symbols,
+                            &pytest_modules,
+                            &pure_local_values,
+                            &fixture_bindings,
+                        )
+                    {
                         return false;
                     }
                     bound_names.extend(names);
@@ -10485,7 +11054,7 @@ fn is_pure_conftest_or_helper_recursive(
                 }
             }
         }
-        true
+        pending_decorators.is_empty()
     })();
 
     active_stack.remove(&canon);

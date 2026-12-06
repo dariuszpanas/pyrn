@@ -697,13 +697,13 @@ def pytest_configure(config):
 
     let rep = execute_cold_run(&RunConfig {
         project_root: repo.clone(),
-        python_exe: python,
+        python_exe: python.clone(),
         workers: Some(4),
         shard_heavy: true,
         sqlite_template: false,
         role: SlotRole::Verify,
-        cache_dir: Some(cache),
-        env_overrides,
+        cache_dir: Some(cache.clone()),
+        env_overrides: env_overrides.clone(),
         test_timeout_secs: 30,
         ..RunConfig::default()
     })
@@ -735,6 +735,112 @@ def pytest_configure(config):
         "TransactionTestCase file must remain unsharded on 1 worker, got {txn_workers:?}"
     );
     assert!(has_stateful_class(&repo.join("tests/test_txn_stateful.py")));
+
+    // 5. Regression for runtime `addinivalue_line("usefixtures", ...)` and eager return-annotation
+    //    calls in `site-packages` startup hooks: when `custom_startup_plug.py` injects a
+    //    module-scoped fixture via `config.addinivalue_line("usefixtures", "shared_mod_fx")` (or
+    //    mutates `override_ini` / return-annotation side-effect calls), discovery MUST fail closed
+    //    and pin `test_django_heavy.py` to 1 worker so `shared_mod_fx` runs once per module.
+    let mod_fx_log = tmp.path().join("mod_fx_runs.log");
+    let mod_fx_log_json =
+        serde_json::to_string(&mod_fx_log.to_string_lossy().into_owned()).unwrap();
+    fs::write(
+        site_packages.join("custom_startup_plug.py"),
+        format!(
+            r#"from pathlib import Path
+import os
+import pytest
+
+MOD_FX_LOG = Path({mod_fx_log_json})
+
+@pytest.fixture(scope="module")
+def shared_mod_fx():
+    with MOD_FX_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"{{os.getpid()}}\n")
+    return "shared"
+
+def pytest_configure(config):
+    config.addinivalue_line("usefixtures", "shared_mod_fx")
+"#
+        ),
+    )
+    .unwrap();
+
+    let rep_pinned = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/test_django_heavy.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        sqlite_template: false,
+        role: SlotRole::Verify,
+        cache_dir: Some(tmp.path().join("cache_pinned")),
+        env_overrides: env_overrides.clone(),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with addinivalue_line usefixtures");
+    assert_eq!((rep_pinned.exit_code, rep_pinned.passed), (0, 48));
+    let pinned_workers: BTreeSet<&str> = rep_pinned
+        .results
+        .iter()
+        .map(|r| r.worker_id.as_str())
+        .collect();
+    assert_eq!(
+        pinned_workers.len(),
+        1,
+        "addinivalue_line(\"usefixtures\", ...) in installed plugin must pin file to 1 shard, got {pinned_workers:?}"
+    );
+    let fx_invocations = fs::read_to_string(&mod_fx_log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        fx_invocations, 1,
+        "module-scoped fixture added via addinivalue_line(\"usefixtures\", ...) must execute once"
+    );
+
+    // Also verify a startup hook with a non-benign return annotation (`-> side_effect()`) fails closed.
+    fs::write(
+        site_packages.join("custom_startup_plug.py"),
+        r#"import pytest
+
+def _register_dynamic():
+    return None
+
+def pytest_configure(config) -> _register_dynamic():
+    config.addinivalue_line("markers", "custom_startup: custom marker")
+"#,
+    )
+    .unwrap();
+    let rep_ret_ann = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python,
+        targets: vec!["tests/test_django_heavy.py".to_owned()],
+        workers: Some(4),
+        shard_heavy: true,
+        sqlite_template: false,
+        role: SlotRole::Verify,
+        cache_dir: Some(tmp.path().join("cache_ret_ann")),
+        env_overrides,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with dynamic startup hook return annotation");
+    assert_eq!((rep_ret_ann.exit_code, rep_ret_ann.passed), (0, 48));
+    let ret_ann_workers: BTreeSet<&str> = rep_ret_ann
+        .results
+        .iter()
+        .map(|r| r.worker_id.as_str())
+        .collect();
+    assert_eq!(
+        ret_ann_workers.len(),
+        1,
+        "startup hook with non-benign return annotation must fail closed to 1 shard"
+    );
 }
 
 #[tokio::test]
@@ -1031,4 +1137,79 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
         ),
         "plain/raw string literals and Path(\"...\") constants must stay pure-fixture isolated"
     );
+
+    // Verify class base expressions, unknown base classes, class kwargs, `__init_subclass__`, and
+    // eager return / `AnnAssign` annotations fail closed, while pure local/stdlib classes and
+    // PEP 563 `from __future__ import annotations` annotations remain pure-fixture isolated.
+    let impure_conftest_cases = [
+        (
+            "class base call expression",
+            "import pytest\ndef make_base():\n    return object\nclass Helper(make_base()):\n    pass\n@pytest.fixture\ndef sample():\n    return Helper()\n",
+        ),
+        (
+            "unknown imported base class with potential __init_subclass__",
+            "from unittest.mock import MagicMock\nimport pytest\nclass Helper(MagicMock):\n    pass\n@pytest.fixture\ndef sample():\n    return Helper\n",
+        ),
+        (
+            "class keyword argument to __init_subclass__",
+            "import pytest\nclass Helper(object, register=True):\n    pass\n@pytest.fixture\ndef sample():\n    return 1\n",
+        ),
+        (
+            "local class defining __init_subclass__",
+            "import pytest\nclass Base:\n    def __init_subclass__(cls):\n        pass\nclass Child(Base):\n    pass\n@pytest.fixture\ndef sample():\n    return Child\n",
+        ),
+        (
+            "module-level initialized AnnAssign with side-effect annotation",
+            "import pytest\ndef side_effect():\n    return int\nX: side_effect() = 1\n@pytest.fixture\ndef sample():\n    return X\n",
+        ),
+        (
+            "class-body initialized AnnAssign with side-effect annotation",
+            "import pytest\ndef side_effect():\n    return int\nclass Helper:\n    x: side_effect() = 1\n@pytest.fixture\ndef sample():\n    return Helper.x\n",
+        ),
+        (
+            "function return annotation with side-effect call",
+            "import pytest\ndef side_effect():\n    return int\n@pytest.fixture\ndef sample() -> side_effect():\n    return 1\n",
+        ),
+        (
+            "class method return annotation with side-effect call",
+            "import pytest\ndef side_effect():\n    return int\nclass Helper:\n    def val(self) -> side_effect():\n        return 1\n@pytest.fixture\ndef sample():\n    return Helper()\n",
+        ),
+        (
+            "eager parameter default under from __future__ import annotations",
+            "from __future__ import annotations\nimport pytest\ndef side_effect():\n    return 1\n@pytest.fixture\ndef sample(x: side_effect() = side_effect()):\n    return x\n",
+        ),
+    ];
+    for (label, src) in impure_conftest_cases {
+        fs::write(&fstr_conftest, src).unwrap();
+        assert!(
+            !is_pure_fixture_subdir_conftest(
+                &canon_repo,
+                &clean_canonical_path(fs::canonicalize(&fstr_conftest).unwrap()),
+                &[],
+            ),
+            "{label} must fail closed as non-isolated"
+        );
+    }
+
+    let pure_conftest_cases = [
+        (
+            "pure dataclass, Enum, and local base class",
+            "from dataclasses import dataclass\nfrom enum import Enum\nimport pytest\n\nclass Mode(Enum):\n    FAST = 'fast'\n\nclass BaseCfg:\n    timeout: int = 5\n\n@dataclass\nclass SubCfg(BaseCfg):\n    host: str = 'localhost'\n\n@pytest.fixture\ndef sample() -> SubCfg:\n    return SubCfg()\n",
+        ),
+        (
+            "PEP 563 deferred annotations without eager defaults",
+            "from __future__ import annotations\nimport pytest\n\ndef deferred_type():\n    return int\n\nX: deferred_type() = 1\n\n@pytest.fixture\ndef sample() -> deferred_type():\n    return X\n",
+        ),
+    ];
+    for (label, src) in pure_conftest_cases {
+        fs::write(&fstr_conftest, src).unwrap();
+        assert!(
+            is_pure_fixture_subdir_conftest(
+                &canon_repo,
+                &clean_canonical_path(fs::canonicalize(&fstr_conftest).unwrap()),
+                &[],
+            ),
+            "{label} must remain pure-fixture isolated"
+        );
+    }
 }
