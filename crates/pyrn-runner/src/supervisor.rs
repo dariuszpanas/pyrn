@@ -418,10 +418,11 @@ pub struct WorkerSpawnSpec {
     pub auth_token: String,
 }
 
-/// Internal sentinel value in `WorkerSpawnSpec::env_overrides` instructing `build_worker_command`
-/// to unset an inherited environment variable (`cmd.env_remove(k)`). Contains NUL bytes so it can
-/// never collide with any valid OS environment variable value.
-pub(crate) const ENV_REMOVE_SENTINEL: &str = "\0__PYRN_UNSET__\0";
+/// Sentinel value in [`RunConfig::env_overrides`] / [`WorkerSpawnSpec::env_overrides`] instructing
+/// worker spawning and CAS environment resolution to unset an inherited environment variable
+/// (`cmd.env_remove(k)`). Contains NUL bytes so it can never collide with any valid OS environment
+/// variable value.
+pub const ENV_REMOVE_SENTINEL: &str = "\0__PYRN_UNSET__\0";
 
 fn env_override_lookup<'a>(overrides: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     overrides.iter().find_map(|(k, v)| {

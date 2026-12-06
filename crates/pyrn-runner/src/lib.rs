@@ -73,9 +73,9 @@ pub use scheduler::{
     AffinityWorkQueue, LastFailedStore, TimingHistory, WorkUnit, plan_worker_split,
 };
 pub use supervisor::{
-    LiveWorker, RunConfig, WorkerSpawnSpec, compute_verdict, emit_stream, empty_report,
-    execute_cold_run, execute_cold_run_with_exclusions, execute_on_pool, find_conftest_seed_dir,
-    spawn_worker, spawn_worker_pool,
+    ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, WorkerSpawnSpec, compute_verdict, emit_stream,
+    empty_report, execute_cold_run, execute_cold_run_with_exclusions, execute_on_pool,
+    find_conftest_seed_dir, spawn_worker, spawn_worker_pool,
 };
 
 use anyhow::{Context, Result, bail};
@@ -1173,7 +1173,14 @@ pub async fn execute_unified_run_with_env(
         }
     };
 
-    normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, opts.tia);
+    let mut effective_opt_cfg = run_cfg.clone();
+    effective_opt_cfg.env_overrides = combined_overrides.clone();
+    normalize_report_exit_code_and_errors(
+        &mut report,
+        &resolved_targets,
+        &effective_opt_cfg,
+        opts.tia,
+    );
     if emit_ndjson_after {
         if streamed_live_ndjson {
             emit_ndjson_run_finished(&report);
@@ -1192,10 +1199,11 @@ pub async fn execute_unified_run_with_env(
     let mut cached_lower_tier_graphs_no_dyn: BTreeMap<&'static str, DependencyGraph> =
         BTreeMap::new();
     let total_run_failures = report.failed + report.errors + report.timed_out + report.crashed;
+    let effective_option_tokens = collect_effective_pytest_option_tokens(&effective_opt_cfg);
     let maxfail_aborted = run_cfg
         .maxfail
         .is_some_and(|m| m > 0 && total_run_failures >= m)
-        || (total_run_failures > 0 && extra_args_have_maxfail(&run_cfg.extra_pytest_args));
+        || (total_run_failures > 0 && extra_args_have_maxfail(&effective_option_tokens));
     let has_session_teardown_error = report
         .results
         .iter()
@@ -1232,7 +1240,7 @@ pub async fn execute_unified_run_with_env(
     let executed_full_files = collect_executed_full_files(
         &report,
         &resolved_targets,
-        &run_cfg,
+        &effective_opt_cfg,
         Some(&exclude_by_file),
         Some(&cached_base_nodeids),
     );
@@ -1756,6 +1764,13 @@ fn merge_env_override(
         #[cfg(windows)]
         {
             merged.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+        }
+        if v == supervisor::ENV_REMOVE_SENTINEL {
+            merged.remove(k);
+            continue;
+        }
+        #[cfg(windows)]
+        {
             merged.insert(k.to_ascii_uppercase(), v.clone());
         }
         merged.insert(k.clone(), v.clone());
@@ -1763,40 +1778,45 @@ fn merge_env_override(
     merged
 }
 
-/// Read and hash any explicit pytest config file specified via `run_cfg.config_file` or `-c`
-/// inside `extra_pytest_args`, AND validate/content-hash any `pythonpath` search-path entries
-/// configured in explicit configs, auto-detected pytest configs, or `-o pythonpath=...` overrides.
-/// Returns `(false, None)` (fail closed) if a referenced config file cannot be read, if `--rootdir`
-/// or `addopts` alter config/`pythonpath` resolution, or if `pythonpath` syntax cannot be parsed.
-fn hash_explicit_pytest_configs(
-    project_root: &Path,
+fn sanitized_env_addopts_tokens(
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
-    indexed_repo_py_files: Option<&BTreeSet<String>>,
-) -> (bool, Option<String>) {
-    let mut explicit_cfg_paths: Vec<PathBuf> = Vec::new();
-    let mut override_pythonpaths: Vec<String> = Vec::new();
-    if let Some(p) = config_file {
-        explicit_cfg_paths.push(p.to_path_buf());
-    }
+    env_map: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let Some(raw_env) = env_fp::env_get(env_map, "PYTEST_ADDOPTS")
+        .filter(|v| *v != supervisor::ENV_REMOVE_SENTINEL)
+    else {
+        return Vec::new();
+    };
+    let env_tokens = discovery::split_shell_tokens(raw_env);
+    let strip_cfg =
+        config_file.is_some() || discovery::has_explicit_config_file_arg(extra_pytest_args);
+    discovery::sanitize_pytest_addopts_tokens(&env_tokens, strip_cfg)
+}
+
+fn scan_pytest_arg_slice_for_configs(
+    args: &[String],
+    explicit_cfg_paths: &mut Vec<PathBuf>,
+    override_pythonpaths: &mut Vec<String>,
+) -> bool {
     let mut idx = 0usize;
-    while idx < extra_pytest_args.len() {
-        let arg = &extra_pytest_args[idx];
+    while idx < args.len() {
+        let arg = &args[idx];
         if arg == "--" {
             break;
         }
         if arg == "--rootdir" || arg.starts_with("--rootdir=") {
             // `--rootdir` changes pytest's config discovery and relative `pythonpath` base;
             // fail closed rather than fingerprinting the wrong search paths.
-            return (false, None);
+            return false;
         }
         if arg == "-c" || arg == "--config-file" {
-            if let Some(next) = extra_pytest_args.get(idx + 1) {
+            if let Some(next) = args.get(idx + 1) {
                 explicit_cfg_paths.push(PathBuf::from(next));
                 idx += 2;
                 continue;
             }
-            return (false, None);
+            return false;
         } else if let Some(rest) = arg.strip_prefix("-c=") {
             explicit_cfg_paths.push(PathBuf::from(rest));
         } else if let Some(rest) = arg.strip_prefix("--config-file=") {
@@ -1806,9 +1826,9 @@ fn hash_explicit_pytest_configs(
         {
             explicit_cfg_paths.push(PathBuf::from(rest));
         } else if arg == "-o" || arg == "--override-ini" {
-            if let Some(next) = extra_pytest_args.get(idx + 1) {
+            if let Some(next) = args.get(idx + 1) {
                 let Some(maybe_pp) = parse_override_ini_spec(next) else {
-                    return (false, None);
+                    return false;
                 };
                 if let Some(val) = maybe_pp {
                     override_pythonpaths.push(val);
@@ -1816,20 +1836,52 @@ fn hash_explicit_pytest_configs(
                 idx += 2;
                 continue;
             }
-            return (false, None);
+            return false;
         } else if let Some(rest) = arg
             .strip_prefix("-o=")
             .or_else(|| arg.strip_prefix("--override-ini="))
             .or_else(|| arg.strip_prefix("-o").filter(|r| !r.is_empty()))
         {
             let Some(maybe_pp) = parse_override_ini_spec(rest) else {
-                return (false, None);
+                return false;
             };
             if let Some(val) = maybe_pp {
                 override_pythonpaths.push(val);
             }
         }
         idx += 1;
+    }
+    true
+}
+
+/// Read and hash any explicit pytest config file specified via `run_cfg.config_file` or `-c`
+/// inside sanitized `PYTEST_ADDOPTS` / `extra_pytest_args`, AND validate/content-hash any
+/// `pythonpath` search-path entries configured in explicit configs, auto-detected pytest configs,
+/// or `-o pythonpath=...` overrides.
+/// Returns `(false, None)` (fail closed) if a referenced config file cannot be read, if `--rootdir`
+/// or `addopts` alter config/`pythonpath` resolution, or if `pythonpath` syntax cannot be parsed.
+fn hash_explicit_pytest_configs(
+    project_root: &Path,
+    config_file: Option<&Path>,
+    env_addopts_tokens: &[String],
+    extra_pytest_args: &[String],
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+) -> (bool, Option<String>) {
+    let mut explicit_cfg_paths: Vec<PathBuf> = Vec::new();
+    let mut override_pythonpaths: Vec<String> = Vec::new();
+    if let Some(p) = config_file {
+        explicit_cfg_paths.push(p.to_path_buf());
+    }
+    if !scan_pytest_arg_slice_for_configs(
+        env_addopts_tokens,
+        &mut explicit_cfg_paths,
+        &mut override_pythonpaths,
+    ) || !scan_pytest_arg_slice_for_configs(
+        extra_pytest_args,
+        &mut explicit_cfg_paths,
+        &mut override_pythonpaths,
+    ) {
+        return (false, None);
     }
 
     let project_canon = clean_canonical_path(
@@ -2244,9 +2296,11 @@ pub(crate) fn compute_runtime_env_fingerprint(
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
 ) -> Option<(InterpreterEnvFingerprint, String)> {
+    let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
     let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs(
         project_root,
         config_file,
+        &env_addopts_tokens,
         extra_pytest_args,
         indexed_repo_py_files,
     );
@@ -2264,7 +2318,7 @@ pub(crate) fn compute_runtime_env_fingerprint(
         hasher.update(&(data.len() as u64).to_le_bytes());
         hasher.update(data);
     };
-    write_lp(&mut h, b"pyrn.runtime-env.v1");
+    write_lp(&mut h, b"pyrn.runtime-env.v2");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {
@@ -2272,6 +2326,11 @@ pub(crate) fn compute_runtime_env_fingerprint(
             write_lp(&mut h, ch.as_bytes());
         }
         None => write_lp(&mut h, b"cfg:none"),
+    }
+    write_lp(&mut h, b"env_addopts");
+    h.update(&(env_addopts_tokens.len() as u64).to_le_bytes());
+    for tok in &env_addopts_tokens {
+        write_lp(&mut h, tok.as_bytes());
     }
     h.update(&(extra_pytest_args.len() as u64).to_le_bytes());
     for arg in extra_pytest_args {
@@ -2696,9 +2755,11 @@ fn extract_config_addopts_tokens(path: &Path) -> Vec<String> {
 }
 
 fn collect_effective_pytest_option_tokens(run_cfg: &RunConfig) -> Vec<String> {
-    let env_addopts = env_fp::env_get(&run_cfg.env_overrides, "PYTEST_ADDOPTS")
-        .map(str::to_owned)
-        .or_else(|| std::env::var("PYTEST_ADDOPTS").ok());
+    let env_addopts = match env_fp::env_get(&run_cfg.env_overrides, "PYTEST_ADDOPTS") {
+        Some(v) if v == supervisor::ENV_REMOVE_SENTINEL => None,
+        Some(v) => Some(v.to_owned()),
+        None => std::env::var("PYTEST_ADDOPTS").ok(),
+    };
     let env_tokens = env_addopts
         .as_deref()
         .map(split_addopts_tokens)
@@ -3153,7 +3214,11 @@ fn compute_collection_env_fingerprint(
     env_map: &BTreeMap<String, String>,
     selected_files: &BTreeSet<String>,
 ) -> Option<String> {
-    if config_file.is_some() || extra_args_disallow_collection_empty_cache(extra_pytest_args) {
+    let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
+    if config_file.is_some()
+        || extra_args_disallow_collection_empty_cache(&env_addopts_tokens)
+        || extra_args_disallow_collection_empty_cache(extra_pytest_args)
+    {
         return None;
     }
     let project_canon = clean_canonical_path(fs::canonicalize(project_root).ok()?);
@@ -3170,6 +3235,13 @@ fn compute_collection_env_fingerprint(
     match pyrn_cfg.pytest_config_source.as_deref() {
         Some(cfg_rel) => {
             tree.get(cfg_rel)?;
+            let cfg_addopts = discovery::sanitize_pytest_addopts_tokens(
+                &extract_config_addopts_tokens(&project_canon.join(cfg_rel)),
+                false,
+            );
+            if extra_args_disallow_collection_empty_cache(&cfg_addopts) {
+                return None;
+            }
         }
         None => {
             if project_canon
@@ -3712,11 +3784,11 @@ mod cas_config_tests {
         fs::write(wt2.join("dir_a/custom.ini"), ini_body).unwrap();
 
         let (ok_a, hash_a) =
-            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_a/custom.ini")), &[], None);
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_a/custom.ini")), &[], &[], None);
         let (ok_b, hash_b) =
-            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_b/custom.ini")), &[], None);
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("dir_b/custom.ini")), &[], &[], None);
         let (ok_wt2, hash_wt2) =
-            hash_explicit_pytest_configs(&wt2, Some(Path::new("dir_a/custom.ini")), &[], None);
+            hash_explicit_pytest_configs(&wt2, Some(Path::new("dir_a/custom.ini")), &[], &[], None);
 
         assert!(ok_a && ok_b && ok_wt2);
         assert_ne!(
@@ -3738,10 +3810,10 @@ mod cas_config_tests {
         )
         .unwrap();
         let (ok_v1, h_v1) =
-            hash_explicit_pytest_configs(&wt1, Some(Path::new("pytest.ini")), &[], None);
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("pytest.ini")), &[], &[], None);
         fs::write(venv_dep.join("mod.py"), "X = 2\n").unwrap();
         let (ok_v2, h_v2) =
-            hash_explicit_pytest_configs(&wt1, Some(Path::new("pytest.ini")), &[], None);
+            hash_explicit_pytest_configs(&wt1, Some(Path::new("pytest.ini")), &[], &[], None);
         assert!(ok_v1 && ok_v2);
         assert_ne!(
             h_v1, h_v2,
@@ -3752,10 +3824,10 @@ mod cas_config_tests {
         fs::write(ext_a.join("lib/helper.py"), "V = 1\n").unwrap();
         fs::write(ext_a.join("pp.ini"), "[pytest]\npythonpath = lib\n").unwrap();
         let (ok_ep1, h_ep1) =
-            hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("pp.ini")), &[], None);
+            hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("pp.ini")), &[], &[], None);
         fs::write(ext_a.join("lib/helper.py"), "V = 2\n").unwrap();
         let (ok_ep2, h_ep2) =
-            hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("pp.ini")), &[], None);
+            hash_explicit_pytest_configs(&wt1, Some(&ext_a.join("pp.ini")), &[], &[], None);
         assert!(ok_ep1 && ok_ep2);
         assert_ne!(
             h_ep1, h_ep2,
@@ -3769,7 +3841,7 @@ mod cas_config_tests {
         )
         .unwrap();
         let (ok_bad, h_bad) =
-            hash_explicit_pytest_configs(&wt1, Some(&ext_b.join("bad.ini")), &[], None);
+            hash_explicit_pytest_configs(&wt1, Some(&ext_b.join("bad.ini")), &[], &[], None);
         assert!(!ok_bad && h_bad.is_none());
 
         // External config with `-o pythonpath=lib` resolves relative override against config dir.
@@ -3779,14 +3851,24 @@ mod cas_config_tests {
         fs::write(ext_o.join("lib/helper.py"), "OV = 1\n").unwrap();
         let args_o = vec!["-o".to_owned(), "pythonpath=lib".to_owned()];
         let (ok_o1, h_o1) =
-            hash_explicit_pytest_configs(&wt1, Some(&ext_o.join("plain.ini")), &args_o, None);
+            hash_explicit_pytest_configs(&wt1, Some(&ext_o.join("plain.ini")), &[], &args_o, None);
         fs::write(ext_o.join("lib/helper.py"), "OV = 2\n").unwrap();
         let (ok_o2, h_o2) =
-            hash_explicit_pytest_configs(&wt1, Some(&ext_o.join("plain.ini")), &args_o, None);
+            hash_explicit_pytest_configs(&wt1, Some(&ext_o.join("plain.ini")), &[], &args_o, None);
         assert!(ok_o1 && ok_o2);
         assert_ne!(
             h_o1, h_o2,
             "-o pythonpath=lib with external -c must resolve against the selected config directory"
+        );
+
+        // `PYTEST_ADDOPTS` `--` delimiter must NOT mask `--rootdir` or `-c` in `extra_pytest_args`.
+        let env_delim = vec!["--".to_owned(), "pos_target".to_owned()];
+        let args_rootdir = vec!["--rootdir".to_owned(), wt1.display().to_string()];
+        let (ok_masked, h_masked) =
+            hash_explicit_pytest_configs(&wt1, None, &env_delim, &args_rootdir, None);
+        assert!(
+            !ok_masked && h_masked.is_none(),
+            "-- delimiter in PYTEST_ADDOPTS must not mask --rootdir in extra_pytest_args"
         );
 
         // Quoted TOML key `"pythonpath"` and dotted TOML `tool.pytest.ini_options.pythonpath`
@@ -3800,9 +3882,9 @@ mod cas_config_tests {
             "[tool.pytest.ini_options]\n\"pythonpath\" = [\".venv/src/qdep\"]\n",
         )
         .unwrap();
-        let (ok_q1, h_q1) = hash_explicit_pytest_configs(&wt_toml, None, &[], None);
+        let (ok_q1, h_q1) = hash_explicit_pytest_configs(&wt_toml, None, &[], &[], None);
         fs::write(wt_toml.join(".venv/src/qdep/m.py"), "Q = 2\n").unwrap();
-        let (ok_q2, h_q2) = hash_explicit_pytest_configs(&wt_toml, None, &[], None);
+        let (ok_q2, h_q2) = hash_explicit_pytest_configs(&wt_toml, None, &[], &[], None);
         assert!(ok_q1 && ok_q2);
         assert_ne!(
             h_q1, h_q2,
@@ -3815,9 +3897,9 @@ mod cas_config_tests {
             "tool.pytest.ini_options.pythonpath = [\"build\"]\n",
         )
         .unwrap();
-        let (ok_d1, h_d1) = hash_explicit_pytest_configs(&wt_toml, None, &[], None);
+        let (ok_d1, h_d1) = hash_explicit_pytest_configs(&wt_toml, None, &[], &[], None);
         fs::write(wt_toml.join("build/helper.py"), "B = 2\n").unwrap();
-        let (ok_d2, h_d2) = hash_explicit_pytest_configs(&wt_toml, None, &[], None);
+        let (ok_d2, h_d2) = hash_explicit_pytest_configs(&wt_toml, None, &[], &[], None);
         assert!(ok_d1 && ok_d2);
         assert_ne!(
             h_d1, h_d2,
@@ -3829,10 +3911,10 @@ mod cas_config_tests {
         let wt_pt = tmp.path().join("wt_pytest_toml");
         fs::create_dir_all(&wt_pt).unwrap();
         fs::write(wt_pt.join("pytest.toml"), "[pytest]\naddopts = [\"-v\"]\n").unwrap();
-        let (ok_pt1, h_pt1) = hash_explicit_pytest_configs(&wt_pt, None, &[], None);
+        let (ok_pt1, h_pt1) = hash_explicit_pytest_configs(&wt_pt, None, &[], &[], None);
         let fp_pt1 = scan_repo_fingerprint(&wt_pt, &PyrnConfig::default());
         fs::write(wt_pt.join("pytest.toml"), "[pytest]\naddopts = [\"-q\"]\n").unwrap();
-        let (ok_pt2, h_pt2) = hash_explicit_pytest_configs(&wt_pt, None, &[], None);
+        let (ok_pt2, h_pt2) = hash_explicit_pytest_configs(&wt_pt, None, &[], &[], None);
         let fp_pt2 = scan_repo_fingerprint(&wt_pt, &PyrnConfig::default());
         assert!(ok_pt1 && ok_pt2);
         assert_ne!(
@@ -3981,10 +4063,10 @@ mod cas_config_tests {
         std::os::unix::fs::symlink(ext.join("custom.ini"), proj.join("linked.ini")).unwrap();
 
         let (ok1, h1) =
-            hash_explicit_pytest_configs(&proj, Some(Path::new("linked.ini")), &[], None);
+            hash_explicit_pytest_configs(&proj, Some(Path::new("linked.ini")), &[], &[], None);
         fs::write(proj.join("lib/helper.py"), "P = 2\n").unwrap();
         let (ok2, h2) =
-            hash_explicit_pytest_configs(&proj, Some(Path::new("linked.ini")), &[], None);
+            hash_explicit_pytest_configs(&proj, Some(Path::new("linked.ini")), &[], &[], None);
         assert!(ok1 && ok2);
         assert_ne!(
             h1, h2,
