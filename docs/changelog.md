@@ -31,8 +31,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Expand transitive `fixture_queue` to a fixed point alongside DB-conditional `autouse` seeding
   before evaluating Django category traits and per-test `tainted_fixtures`, retain traced
   `fixtures` and `markers` in `AggregatedDynamicDeps`, fail closed (`autouse = true`) on
-  non-literal `autouse=...` / `*args` / `**kwargs` in `@pytest.fixture`, recognize
-  `@pytest_asyncio.fixture` (and aliased `*.fixture`) and `from pytest import mark`, verify
+  non-literal `autouse=...` / `*args` / `**kwargs` in `@pytest.fixture`, recognize proven
+  `@pytest_asyncio.fixture` / `@pytest_trio.fixture` (and aliased pytest imports) and `from pytest import mark`, verify
   negative DB-absence polarity with zero pre-guard side effects on DB-conditional fixture
   early-return guards, rank `module_to_path` by `source_roots` precedence (wiring shadowed
   collisions fail-closed), propagate static `module_taint_reasons` / symbol / fixture taints and

@@ -897,6 +897,13 @@ fn decode_cp1252(bytes: &[u8]) -> Option<String> {
     Some(out)
 }
 
+fn is_proven_pytest_fixture_module(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "pytest" | "_pytest.fixtures" | "pytest_asyncio" | "pytest_trio"
+    )
+}
+
 /// Extract module-level symbol table (`def`, `async def`, `class`, pure top-level constant
 /// assignments, and pure stdlib imports) vs executable module preamble hash.
 fn is_verified_lazy_wrapper_decorator(
@@ -921,10 +928,8 @@ fn is_verified_lazy_wrapper_decorator(
     else {
         return false;
     };
-    matches!(
-        (module.as_str(), name.as_str()),
-        ("pytest" | "pytest_asyncio", "fixture")
-    ) || module == "pytest.mark"
+    (name == "fixture" && is_proven_pytest_fixture_module(&module))
+        || module == "pytest.mark"
         || module.starts_with("pytest.mark.")
         || (module == "pytest" && (name == "mark" || name.starts_with("mark.")))
 }
@@ -992,7 +997,7 @@ fn is_verified_fixture_only_decorator(
     provenance.is_import_available_at(target)
         && matches!(
             provenance.resolve_verified_qualname(target, Some(rebindings)),
-            Some((ref m, ref n)) if matches!((m.as_str(), n.as_str()), ("pytest" | "pytest_asyncio", "fixture"))
+            Some((ref m, ref n)) if n == "fixture" && is_proven_pytest_fixture_module(m)
         )
 }
 
@@ -5196,7 +5201,9 @@ impl ExtractCtx<'_> {
         for dec in decorators {
             extract_markers_from_expr(dec, self.provenance, &mut markers);
             extract_usefixtures_from_expr(dec, self.provenance, &mut usefixtures);
-            if let Some(meta) = extract_fixture_decorator(dec, self.provenance) {
+            if let Some(meta) =
+                extract_fixture_decorator(dec, self.provenance, self.nested_rebindings)
+            {
                 fixture_meta = Some(meta);
             }
             let dec_target = match dec {
@@ -5234,6 +5241,9 @@ impl ExtractCtx<'_> {
                 || is_explicit_pure_guard);
 
         let filter_conftest_local_imports = self.is_conftest
+            && decorators.iter().all(|d| {
+                is_verified_lazy_wrapper_decorator(d, self.provenance, self.nested_rebindings)
+            })
             && fixture_meta
                 .as_ref()
                 .map(|(_, autouse, _)| !autouse || is_db_conditional || is_cache_reset_only)
@@ -7806,48 +7816,35 @@ fn extract_usefixtures_from_expr(expr: &Expr, prov: &TopLevelProvenance, out: &m
     }
 }
 
-fn is_fixture_decorator_target(target: &Expr, prov: &TopLevelProvenance) -> bool {
-    if let Some((mod_name, attr)) = prov.resolve_verified_qualname(target, None) {
-        return attr == "fixture"
-            && (mod_name == "pytest"
-                || mod_name == "pytest_asyncio"
-                || mod_name == "pytest_trio"
-                || mod_name.starts_with("pytest_")
-                || mod_name.ends_with("_pytest")
-                || prov.imports.contains_key(
-                    dotted_expr_name(target)
-                        .unwrap_or_default()
-                        .split('.')
-                        .next()
-                        .unwrap_or(""),
-                ));
-    }
-    let Some(name) = dotted_expr_name(target) else {
-        return false;
-    };
-    let head = name.split('.').next().unwrap_or(&name);
-    if prov.binding_counts.contains_key(head) && !prov.imports.contains_key(head) {
+fn is_fixture_decorator_target(
+    target: &Expr,
+    prov: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    if rebindings.contains("*") || !prov.is_import_available_at(target) {
         return false;
     }
-    name == "pytest.fixture"
-        || name == "pytest_asyncio.fixture"
-        || name == "fixture"
-        || name.ends_with(".fixture")
+    matches!(
+        prov.resolve_verified_qualname(target, Some(rebindings)),
+        Some((ref mod_name, ref attr))
+            if attr == "fixture" && is_proven_pytest_fixture_module(mod_name)
+    )
 }
 
 fn extract_fixture_decorator(
     expr: &Expr,
     prov: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
 ) -> Option<(String, bool, Option<String>)> {
     match expr {
         Expr::Attribute(_) | Expr::Name(_) => {
-            if is_fixture_decorator_target(expr, prov) {
+            if is_fixture_decorator_target(expr, prov, rebindings) {
                 return Some(("function".to_string(), false, None));
             }
             None
         }
         Expr::Call(c) => {
-            if !is_fixture_decorator_target(&c.func, prov) {
+            if !is_fixture_decorator_target(&c.func, prov, rebindings) {
                 return None;
             }
             let mut scope = "function".to_string();

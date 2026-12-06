@@ -466,6 +466,50 @@ fn smart_fixture_scoped_fails_closed_on_dynamic_autouse_async_fixtures_and_pre_g
         assert_eq!(plan.selected_files, vec!["tests/sub/test_async.py"]);
     }
 
+    // 2b. Unrelated imported decorators named `fixture` (`from src.bootstrap import fixture` or
+    //     stacked unknown decorators alongside `@pytest.fixture`) are NOT treated as pytest
+    //     fixtures and retain their dependency edges under `SmartFixtureScoped`.
+    for (label, conftest_src) in [
+        (
+            "non-pytest from-imported fixture decorator",
+            "from src.bootstrap import fixture\n\n@fixture\ndef _boot():\n    import src.data\n",
+        ),
+        (
+            "stacked eager decorator alongside @pytest.fixture",
+            "import pytest\nfrom src.bootstrap import eager_run\n\n@eager_run\n@pytest.fixture\ndef _boot():\n    import src.data\n",
+        ),
+    ] {
+        let mut base = InMemoryTree::default();
+        base.insert("src/__init__.py", Vec::new());
+        base.insert(
+            "src/bootstrap.py",
+            b"def fixture(fn):\n    fn()\n    return fn\n\ndef eager_run(fn):\n    fn()\n    return fn\n"
+                .to_vec(),
+        );
+        base.insert("src/data.py", b"DATA = 1\n".to_vec());
+        base.insert("tests/sub/conftest.py", conftest_src.as_bytes().to_vec());
+        base.insert(
+            "tests/sub/test_consumer.py",
+            b"def test_c():\n    assert True\n".to_vec(),
+        );
+        let mut after = base.clone();
+        after.insert("src/data.py", b"DATA = 2\n".to_vec());
+        let plan = plan_python_tests(Some(&base), &after, None, &PlanOptions::default());
+        assert_eq!(
+            plan.impact.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "{label}: expected StrictImpacted"
+        );
+        assert_selects_and_invalidates(
+            label,
+            &base,
+            &after,
+            None,
+            "tests/sub/test_consumer.py",
+            "tests/sub/test_consumer.py::test_c",
+        );
+    }
+
     // 3. `is_db_conditional_fixture_body`: pre-guard imports, positive/inverted DB polarity
     //    (`if request.node.get_closest_marker("django_db"): return`), double negation, and
     //    unused `markers` bindings with unrelated `if` conditions MUST all fail closed (`false`)
