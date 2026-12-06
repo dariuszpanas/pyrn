@@ -4643,3 +4643,325 @@ fn dynamic_import_diagnostics_exemptions_exclusions_and_safe_deletions_work() {
         sub_plan.impact.dynamic_import_sources
     );
 }
+
+#[test]
+fn non_python_asset_edits_and_deletions_select_subprocess_and_parse_fallback_callers() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"asset-exec-fallback\"\n[tool.pytest.ini_options]\npythonpath = [\".\"]\ntestpaths = [\"tests\"]\n".to_vec(),
+    );
+    base.insert("data/expected.txt", b"42".to_vec());
+    base.insert("README.md", b"version=42\n".to_vec());
+    base.insert("src/__init__.py", Vec::new());
+    base.insert("src/subpkg/__init__.py", Vec::new());
+    base.insert(
+        "src/subpkg/inner_read.py",
+        b"from pathlib import Path\ndef read_val(rel: str) -> str:\n    return Path(rel).read_text().strip()\n"
+            .to_vec(),
+    );
+    // Python 3.12 PEP 701 nested-quote f-string triggers `parse_fallback` on rustpython-parser 0.4,
+    // combined with a multi-line parenthesized `from ... import (...)`.
+    base.insert(
+        "src/modern_helper.py",
+        b"from src.subpkg import (\n    inner_read,\n)\n\ndef read_expected() -> str:\n    _tag = f\"{'-'.join([\"a\", \"b\"])}\"\n    return inner_read.read_val('data' + '/' + 'expected.txt')\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_reader_ok.py",
+        b"from pathlib import Path\ndef test_len():\n    assert len(Path('data/expected.txt').read_text().strip()) == 2\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_subprocess.py",
+        b"import subprocess, sys\ndef test_subproc():\n    subprocess.run([sys.executable, '-c', \"assert open('data/expected.txt').read().strip() == '42'\"], check=True)\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_reader_modern.py",
+        b"from src.modern_helper import read_expected\ndef test_modern():\n    assert read_expected() == '42'\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_unrelated.py",
+        b"def test_pure():\n    assert 1 + 1 == 2\n".to_vec(),
+    );
+
+    let g = DependencyGraph::build(&base, None, GraphConfig::default());
+    assert!(
+        g.py_files["src/modern_helper.py"].parse_fallback,
+        "PEP 701 nested double-quote f-string must trigger parse_fallback on legacy parser"
+    );
+
+    // Transitive `parse_fallback` dependency must mark `tests/test_reader_modern.py` as
+    // `TaintedAlwaysRun` so stale passing CAS results can never hide asset/env changes.
+    let keys: BTreeMap<String, _> = g
+        .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+        .into_iter()
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    match &keys["tests/test_reader_modern.py::test_modern"].safety {
+        CacheSafety::TaintedAlwaysRun { reasons } => {
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| r == "parse_fallback:src/modern_helper.py"),
+                "expected parse_fallback:src/modern_helper.py taint, got {reasons:?}"
+            );
+        }
+        other => panic!("expected TaintedAlwaysRun for test_modern, got {other:?}"),
+    }
+
+    // Multi-line parenthesized import inside `src/modern_helper.py` must be extracted by
+    // `fallback_parsed` so editing `src/subpkg/inner_read.py` selects `tests/test_reader_modern.py`.
+    let mut sub_edit = base.clone();
+    sub_edit.insert(
+        "src/subpkg/inner_read.py",
+        b"from pathlib import Path\ndef read_val(rel: str) -> str:\n    return Path(rel).read_text()\n"
+            .to_vec(),
+    );
+    let sub_plan = plan_python_tests(Some(&base), &sub_edit, None, &PlanOptions::default());
+    assert_eq!(
+        sub_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(
+        sub_plan
+            .selected_files
+            .contains(&"tests/test_reader_modern.py".to_owned()),
+        "editing multi-line imported module of parse_fallback helper must select test_reader_modern.py: {:?}",
+        sub_plan.selected_files
+    );
+
+    // 1. Modifying `data/expected.txt` (even when `test_reader_ok.py` sets `matched_any = true`
+    //    and suppresses `FullVerified`) MUST select `test_reader_ok.py`, `test_reader_modern.py`,
+    //    and `test_subprocess.py`, while skipping `test_unrelated.py`.
+    let mut asset_edit = base.clone();
+    asset_edit.insert("data/expected.txt", b"99".to_vec());
+    let edit_plan = plan_python_tests(Some(&base), &asset_edit, None, &PlanOptions::default());
+    assert_eq!(
+        edit_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        edit_plan.selected_files,
+        vec![
+            "tests/test_reader_modern.py".to_owned(),
+            "tests/test_reader_ok.py".to_owned(),
+            "tests/test_subprocess.py".to_owned(),
+        ]
+    );
+    assert!(
+        edit_plan
+            .impact
+            .dynamic_import_sources
+            .iter()
+            .any(|s| s.module == "src/modern_helper.py"
+                && s.reasons.iter().any(|r| r == "parse_fallback")),
+        "expected src/modern_helper.py in dynamic_import_sources: {:?}",
+        edit_plan.impact.dynamic_import_sources
+    );
+    assert!(
+        edit_plan
+            .impact
+            .dynamic_import_sources
+            .iter()
+            .any(|s| s.module == "tests/test_subprocess.py"),
+        "expected tests/test_subprocess.py in dynamic_import_sources: {:?}",
+        edit_plan.impact.dynamic_import_sources
+    );
+
+    // 2. Deleting `data/expected.txt` MUST also select all three readers under `StrictImpacted`.
+    let mut asset_del = base.clone();
+    asset_del.remove("data/expected.txt");
+    let del_plan = plan_python_tests(Some(&base), &asset_del, None, &PlanOptions::default());
+    assert_eq!(
+        del_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert_eq!(
+        del_plan.selected_files,
+        vec![
+            "tests/test_reader_modern.py".to_owned(),
+            "tests/test_reader_ok.py".to_owned(),
+            "tests/test_subprocess.py".to_owned(),
+        ]
+    );
+
+    // 3. Modifying or deleting `README.md` (which otherwise hits `is_known_unreferenced_safe_file`)
+    //    MUST still select subprocess and `parse_fallback` tests rather than silently returning 0 tests.
+    let mut doc_edit = base.clone();
+    doc_edit.insert("README.md", b"version=99\n".to_vec());
+    let doc_plan = plan_python_tests(Some(&base), &doc_edit, None, &PlanOptions::default());
+    assert_eq!(
+        doc_plan.selected_files,
+        vec![
+            "tests/test_reader_modern.py".to_owned(),
+            "tests/test_subprocess.py".to_owned(),
+        ]
+    );
+
+    let mut doc_del = base.clone();
+    doc_del.remove("README.md");
+    let doc_del_plan = plan_python_tests(Some(&base), &doc_del, None, &PlanOptions::default());
+    assert_eq!(
+        doc_del_plan.selected_files,
+        vec![
+            "tests/test_reader_modern.py".to_owned(),
+            "tests/test_subprocess.py".to_owned(),
+        ]
+    );
+
+    // 4. `exempt_dynamic_imports` can exempt `uses_dynamic_file_exec` (`tests/test_subprocess.py`),
+    //    yet MUST NEVER suppress `parse_fallback` (`src/modern_helper.py`)!
+    let exempt_opts = PlanOptions {
+        extra_exempt_dynamic_imports: vec![
+            "tests/test_subprocess.py".to_owned(),
+            "src/modern_helper.py".to_owned(),
+        ],
+        ..PlanOptions::default()
+    };
+    let exempt_plan = plan_python_tests(Some(&base), &asset_edit, None, &exempt_opts);
+    assert_eq!(
+        exempt_plan.selected_files,
+        vec![
+            "tests/test_reader_modern.py".to_owned(),
+            "tests/test_reader_ok.py".to_owned(),
+        ],
+        "exempt_dynamic_imports must never suppress parse_fallback safety"
+    );
+}
+
+#[test]
+fn fallback_parsed_extracts_multiline_imports_async_defs_classes_and_type_params() {
+    use pyrn_core::config::PyrnConfig;
+    use pyrn_core::parser::parse_python_file;
+
+    let src = br#"# Trigger parse_fallback via Python 3.13 PEP 696 type parameter default:
+def helper_generic[T = str](val: T) -> T:
+    return val
+
+"""
+import fake_docstring_mod
+from fake_docstring_pkg import nope
+def test_fake_in_docstring():
+    pass
+"""
+
+from pkg.alpha import (
+    one,
+    two as alias_two,  # inline comment inside parens
+)
+from pkg.beta import(three, four)
+from ..gamma import (
+    rel_a,
+)
+import delta.mod as d_mod, \
+    epsilon.mod
+
+LABEL = "a; import fake_in_quotes"; import real_after_semicolon
+
+async def test_top_async():
+    assert True
+
+def test_generic[T = int](val: T):
+    def test_nested_ignored():
+        pass
+    assert val is not None
+
+class TestModernSuite[T = str]:
+    def test_sync_method(self):
+        assert True
+
+    async def test_async_method(self):
+        assert True
+
+class BillingChecks(unittest.TestCase):
+    def test_case_method(self):
+        self.assertTrue(True)
+"#;
+
+    let parsed = parse_python_file(
+        "pkg/sub/test_fb.py",
+        src,
+        "raw-digest-placeholder",
+        &PyrnConfig::default(),
+    );
+    assert!(
+        parsed.parse_fallback,
+        "PEP 696 `[T = str]` must hit fallback_parsed"
+    );
+
+    let has_from = |m: Option<&str>, lvl: usize, expected: &[&str]| {
+        parsed.imports.iter().any(|imp| {
+            imp.module.as_deref() == m
+                && imp.level == lvl
+                && expected.iter().all(|e| imp.names.iter().any(|n| n == e))
+        })
+    };
+    assert!(
+        has_from(Some("pkg.alpha"), 0, &["one", "two"]),
+        "missing multi-line from pkg.alpha import: {:?}",
+        parsed.imports
+    );
+    assert!(
+        parsed
+            .imports
+            .iter()
+            .any(|i| i.module.as_deref() == Some("pkg.alpha")
+                && i.aliases
+                    .get("two")
+                    .is_some_and(|v| v == &vec!["alias_two".to_owned()])),
+        "missing `two as alias_two` alias in fallback imports: {:?}",
+        parsed.imports
+    );
+    assert!(
+        has_from(Some("pkg.beta"), 0, &["three", "four"]),
+        "missing no-space `from pkg.beta import(three, four)`: {:?}",
+        parsed.imports
+    );
+    assert!(
+        has_from(Some("gamma"), 2, &["rel_a"]),
+        "missing multi-line relative import `from ..gamma import (rel_a)`: {:?}",
+        parsed.imports
+    );
+    assert!(
+        parsed.imports.iter().any(|i| i.module.is_none()
+            && i.names.iter().any(|n| n == "delta.mod")
+            && i.names.iter().any(|n| n == "epsilon.mod")),
+        "missing backslash-continued import: {:?}",
+        parsed.imports
+    );
+    assert!(
+        parsed
+            .imports
+            .iter()
+            .any(|i| i.module.is_none() && i.names.iter().any(|n| n == "real_after_semicolon")),
+        "missing semicolon-separated import: {:?}",
+        parsed.imports
+    );
+    assert!(
+        !parsed.imports.iter().any(|i| {
+            i.names
+                .iter()
+                .any(|n| n.contains("fake_docstring") || n.contains("fake_in_quotes"))
+                || i.module
+                    .as_deref()
+                    .is_some_and(|m| m.contains("fake_docstring"))
+        }),
+        "docstring or quoted text must not leak into fallback imports: {:?}",
+        parsed.imports
+    );
+
+    let nodeids: Vec<&str> = parsed.tests.iter().map(|t| t.nodeid.as_str()).collect();
+    assert_eq!(
+        nodeids,
+        vec![
+            "pkg/sub/test_fb.py::test_top_async",
+            "pkg/sub/test_fb.py::test_generic",
+            "pkg/sub/test_fb.py::TestModernSuite::test_sync_method",
+            "pkg/sub/test_fb.py::TestModernSuite::test_async_method",
+            "pkg/sub/test_fb.py::BillingChecks::test_case_method",
+        ]
+    );
+}
