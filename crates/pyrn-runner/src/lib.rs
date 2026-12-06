@@ -1996,7 +1996,24 @@ pub async fn execute_unified_run_with_env(
     })
 }
 
-struct EphemeralConfigDir(PathBuf);
+fn trusted_ephemeral_config_dirs() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>>
+{
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub(crate) fn is_trusted_ephemeral_config_dir(dir: &Path) -> bool {
+    let canon = clean_canonical_path(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    trusted_ephemeral_config_dirs()
+        .lock()
+        .is_ok_and(|set| set.contains(&canon))
+}
+
+struct EphemeralConfigDir {
+    dir: PathBuf,
+    canon: PathBuf,
+}
 
 impl EphemeralConfigDir {
     fn from_tree(parent: &Path, tree: &InMemoryTree) -> Result<Self> {
@@ -2020,17 +2037,24 @@ impl EphemeralConfigDir {
                 fs::write(dir.join(rel), bytes)?;
             }
         }
-        Ok(Self(dir))
+        let canon = clean_canonical_path(fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()));
+        if let Ok(mut set) = trusted_ephemeral_config_dirs().lock() {
+            set.insert(canon.clone());
+        }
+        Ok(Self { dir, canon })
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.dir
     }
 }
 
 impl Drop for EphemeralConfigDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Ok(mut set) = trusted_ephemeral_config_dirs().lock() {
+            set.remove(&self.canon);
+        }
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 

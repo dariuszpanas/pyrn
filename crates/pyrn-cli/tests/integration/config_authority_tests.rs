@@ -650,4 +650,66 @@ fn base_ref_authority_isolates_cas_across_different_base_configs_and_hits_same_b
         Some(1),
         "expected repeated --tia --cache --base base-ignore run to hit CAS deterministically: {hit_json}"
     );
+
+    // 4. Empty-collection caching (`-m slow` deselecting `test_emits_warning`) under `--tia --cache --base`:
+    //    `pyrn_worker.py` must recognize `trusted_config_root` so Run 1 seeds `collection_empty_cache`
+    //    and Run 2 short-circuits with `limiting_factor == "all_cached"` (0 workers booted).
+    let seed_empty_coll = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--cache",
+            "--base",
+            "base-ignore",
+            "-m",
+            "slow",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(seed_empty_coll.status.code(), Some(0));
+
+    let hit_empty_coll = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "--tia",
+            "--cache",
+            "--base",
+            "base-ignore",
+            "-m",
+            "slow",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(hit_empty_coll.status.code(), Some(0));
+    let seed_empty_json: serde_json::Value =
+        serde_json::from_slice(&seed_empty_coll.stdout).unwrap();
+    let seed_summary = seed_empty_json["receipt"]["summary"].as_str().unwrap_or("");
+    assert!(
+        !seed_summary.contains("workers=0(all_cached)"),
+        "first -m slow run must collect via worker before seeding: {seed_summary}"
+    );
+    let hit_empty_json: serde_json::Value = serde_json::from_slice(&hit_empty_coll.stdout).unwrap();
+    let hit_summary = hit_empty_json["receipt"]["summary"].as_str().unwrap_or("");
+    assert!(
+        hit_summary.contains("workers=0(all_cached)"),
+        "expected second --tia --cache --base -m slow run to hit collection_empty_cache: {hit_empty_json}"
+    );
 }

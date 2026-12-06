@@ -710,6 +710,12 @@ fn build_worker_boot_json(
                 .then(|| anchor.to_string_lossy().into_owned())
         }
     };
+    let trusted_config_root = spec
+        .config_file
+        .as_ref()
+        .and_then(|p| p.parent())
+        .filter(|dir| crate::is_trusted_ephemeral_config_dir(dir))
+        .map(|dir| dir.to_string_lossy().into_owned());
     json!({
         "host": spec.host,
         "port": spec.port,
@@ -718,6 +724,7 @@ fn build_worker_boot_json(
         "lane": lane.as_str(),
         "project_root": spec.project_root.to_string_lossy(),
         "config_file": spec.config_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "trusted_config_root": trusted_config_root,
         "conftest_seed_dir": effective_seed,
         "markers": spec.markers,
         "sqlite_template_path": spec.sqlite_template_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
