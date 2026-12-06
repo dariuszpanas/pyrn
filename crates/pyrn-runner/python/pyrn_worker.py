@@ -1695,6 +1695,17 @@ def _try_create_atomic_lock_file(lock_path: Path) -> bool:
             tmp_lock.unlink()
 
 
+def _is_nonempty_sqlite_file(path: Path) -> bool:
+    """Single-`stat` existence and non-empty check immune to concurrent eviction TOCTOU."""
+    import stat as stat_mod
+
+    try:
+        st = path.stat()
+        return bool(stat_mod.S_ISREG(st.st_mode) and st.st_size > 0)
+    except OSError:
+        return False
+
+
 def _acquire_sqlite_template_lock(tpl_path: Path, timeout_s: float = 30.0) -> Path | None:
     """Coordinate single-flight template construction across parallel workers."""
     lock_path = tpl_path.with_suffix(".lock")
@@ -1702,11 +1713,8 @@ def _acquire_sqlite_template_lock(tpl_path: Path, timeout_s: float = 30.0) -> Pa
         tpl_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        try:
-            if tpl_path.is_file() and tpl_path.stat().st_size > 0:
-                return None
-        except OSError:
-            pass
+        if _is_nonempty_sqlite_file(tpl_path):
+            return None
         try:
             if _try_create_atomic_lock_file(lock_path):
                 return lock_path
@@ -2171,28 +2179,41 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             return create_without_template()
 
         def try_clone_from_template() -> str | None:
-            if not (tpl.is_file() and tpl.stat().st_size > 0):
-                return None
             try:
+                if not _is_nonempty_sqlite_file(tpl):
+                    return None
                 with _without_active_tracer():
                     if is_mem:
-                        self._create_test_db(verbosity, autoclobber, keepdb)
-                        self.connection.close()
-                        dj_settings.DATABASES[self.connection.alias]["NAME"] = test_database_name
-                        self.connection.settings_dict["NAME"] = test_database_name
-                        self.connection.ensure_connection()
-
+                        # Open `tpl` before mutating `self.connection` so concurrent eviction
+                        # either keeps the open inode alive (POSIX) or aborts cleanly (Windows).
                         src_conn = sqlite3.connect(f"file:{tpl.as_posix()}?mode=ro", uri=True)
                         try:
+                            self._create_test_db(verbosity, autoclobber, keepdb)
+                            self.connection.close()
+                            dj_settings.DATABASES[self.connection.alias]["NAME"] = (
+                                test_database_name
+                            )
+                            self.connection.settings_dict["NAME"] = test_database_name
+                            self.connection.ensure_connection()
                             src_conn.backup(self.connection.connection)
                         finally:
                             src_conn.close()
                     else:
                         target_path = Path(str(test_database_name))
-                        self.connection.close()
                         target_path.parent.mkdir(parents=True, exist_ok=True)
-                        _remove_sqlite_sidecars(target_path)
-                        shutil.copyfile(tpl, target_path)
+                        tmp_dst = target_path.with_name(
+                            f"{target_path.name}.clone.{os.getpid()}.{time.time_ns()}"
+                        )
+                        try:
+                            shutil.copyfile(tpl, tmp_dst)
+                            if not _is_nonempty_sqlite_file(tmp_dst):
+                                raise OSError("copied SQLite template was empty")
+                            self.connection.close()
+                            _remove_sqlite_sidecars(target_path)
+                            os.replace(tmp_dst, target_path)
+                        finally:
+                            with contextlib.suppress(OSError):
+                                tmp_dst.unlink()
                         dj_settings.DATABASES[self.connection.alias]["NAME"] = test_database_name
                         self.connection.settings_dict["NAME"] = test_database_name
                         self.connection.ensure_connection()
@@ -2330,14 +2351,24 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
         t0 = time.perf_counter()
 
         def try_clone_migrate_template() -> bool:
-            if not (tpl_migrate.is_file() and tpl_migrate.stat().st_size > 0):
-                return False
             try:
+                if not _is_nonempty_sqlite_file(tpl_migrate):
+                    return False
                 with _without_active_tracer():
-                    conn.close()
                     db_path.parent.mkdir(parents=True, exist_ok=True)
-                    _remove_sqlite_sidecars(db_path)
-                    shutil.copyfile(tpl_migrate, db_path)
+                    tmp_dst = db_path.with_name(
+                        f"{db_path.name}.clone.{os.getpid()}.{time.time_ns()}"
+                    )
+                    try:
+                        shutil.copyfile(tpl_migrate, tmp_dst)
+                        if not _is_nonempty_sqlite_file(tmp_dst):
+                            raise OSError("copied migrate SQLite template was empty")
+                        conn.close()
+                        _remove_sqlite_sidecars(db_path)
+                        os.replace(tmp_dst, db_path)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            tmp_dst.unlink()
                     with contextlib.suppress(OSError):
                         os.utime(tpl_migrate, None)
                 _clear_contenttype_cache()
@@ -2381,7 +2412,7 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
                             _snapshot_sqlite_connection(src_conn, tpl_migrate)
                         finally:
                             src_conn.close()
-                    if tpl_migrate.is_file():
+                    if _is_nonempty_sqlite_file(tpl_migrate):
                         _cleanup_stale_sqlite_templates(template_path, keep_path=tpl_migrate)
             except Exception:
                 pass
@@ -2437,7 +2468,7 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
                     mem_src.close()
             elif reset_source is not None:
                 reset_source.backup(conn.connection)
-            elif tpl.is_file() and tpl.stat().st_size > 0:
+            elif _is_nonempty_sqlite_file(tpl):
                 src_conn = sqlite3.connect(f"file:{tpl.as_posix()}?mode=ro", uri=True)
                 try:
                     src_conn.backup(conn.connection)
