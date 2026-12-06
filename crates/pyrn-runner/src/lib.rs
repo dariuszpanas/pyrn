@@ -695,19 +695,15 @@ pub async fn execute_unified_run_with_env(
         && !run_cfg.collect_only
         && (!opts.daemon || daemon_marker_contract.is_some())
     {
-        let indexed_repo_py_files: BTreeSet<String> = tree
-            .paths()
-            .iter()
-            .filter(|p| p.ends_with(".py"))
-            .map(|p| normalize_rel_path(p))
-            .collect();
+        let indexed_repo_files: BTreeSet<String> =
+            tree.paths().iter().map(|p| normalize_rel_path(p)).collect();
         let computed = compute_runtime_env_fingerprint(
             &project_root,
             &run_cfg.python_exe,
             run_cfg.config_file.as_deref(),
             &run_cfg.extra_pytest_args,
             &effective_interp_env,
-            Some(&indexed_repo_py_files),
+            Some(&indexed_repo_files),
         );
         if computed.is_none() {
             eprintln!(
@@ -3453,22 +3449,49 @@ fn compute_collection_env_fingerprint(
         }
         if let Some(parsed) = graph.py_files.get(dep) {
             for k in &parsed.env_vars_read {
-                hook_env_keys.insert(k.clone());
+                if cfg!(windows) {
+                    hook_env_keys.insert(k.to_ascii_uppercase());
+                } else {
+                    hook_env_keys.insert(k.clone());
+                }
             }
         }
     }
 
     let mut hashed_env_keys: BTreeSet<String> = BTreeSet::new();
-    for (k, v) in env_map {
-        if pyrn_cfg
+    if cfg!(windows) {
+        let mut win_env_upper: BTreeMap<String, &str> = BTreeMap::new();
+        for (k, v) in env_map {
+            win_env_upper.insert(k.to_ascii_uppercase(), v.as_str());
+        }
+        let upper_prefixes: Vec<String> = pyrn_cfg
             .env_allowlist_prefixes
             .iter()
-            .any(|pref| k.starts_with(pref))
-        {
-            hashed_env_keys.insert(k.clone());
-            write_lp(&mut h, b"env_allow");
-            write_lp(&mut h, k.as_bytes());
-            write_lp(&mut h, v.as_bytes());
+            .map(|p| p.to_ascii_uppercase())
+            .collect();
+        for (upper_k, &v) in &win_env_upper {
+            if upper_prefixes
+                .iter()
+                .any(|pref| upper_k.starts_with(pref.as_str()))
+            {
+                hashed_env_keys.insert(upper_k.clone());
+                write_lp(&mut h, b"env_allow");
+                write_lp(&mut h, upper_k.as_bytes());
+                write_lp(&mut h, v.as_bytes());
+            }
+        }
+    } else {
+        for (k, v) in env_map {
+            if pyrn_cfg
+                .env_allowlist_prefixes
+                .iter()
+                .any(|pref| k.starts_with(pref))
+            {
+                hashed_env_keys.insert(k.clone());
+                write_lp(&mut h, b"env_allow");
+                write_lp(&mut h, k.as_bytes());
+                write_lp(&mut h, v.as_bytes());
+            }
         }
     }
     for k in hook_env_keys {

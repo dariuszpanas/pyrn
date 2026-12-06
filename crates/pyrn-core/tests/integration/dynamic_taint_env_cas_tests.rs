@@ -1,0 +1,335 @@
+//! Regression tests for issue #154 in `pyrn-core`:
+//! - Platform-aware Windows case-insensitive environment key & allowlist-prefix folding across
+//!   `DependencyGraph`, `compute_all_cache_keys`, `compute_cache_keys_for_files`,
+//!   `compute_file_collection_keys`, and `plan_python_tests` (while keeping POSIX case-sensitive).
+//! - Preservation of `SymbolKind::Constant`, `SymbolKind::Class`, and re-exported `ImportedName`
+//!   invalidation on `DynamicTracePy` edges under `--trace-symbols` while keeping uncalled
+//!   `SymbolKind::Function` pruning intact.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use pyrn_core::{
+    CacheSafety, ChangedFileSpec, ChangedSymbols, ConfidenceTier, DependencyGraph,
+    DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, GraphConfig, InMemoryTree, PlanOptions,
+    TRACE_SCHEMA_VERSION_V2, plan_python_tests,
+};
+
+#[test]
+fn windows_env_folding_normalizes_reads_allowlist_prefixes_and_sandbox_keys_without_perturbing_posix()
+ {
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        ".pyrn.toml",
+        br#"
+testpaths = ["tests"]
+[tia]
+env_allowlist_prefixes = ["myapp_"]
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "src/__init__.py",
+        b"import os\nPKG_ENV = os.getenv('pkg_init_flag')\n".to_vec(),
+    );
+    tree.insert(
+        "src/cfg.py",
+        b"import os\nVAL = os.getenv('my_var')\nSANDBOX_TMP = os.getenv('tmp')\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_cfg.py",
+        b"from src.cfg import VAL\n\ndef test_val():\n    assert VAL is None or isinstance(VAL, str)\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_empty.py",
+        b"from src.cfg import VAL\n\nHELPER = VAL\n".to_vec(),
+    );
+
+    // 1. Windows target (`platform_tag = "windows-x86_64"`):
+    let win_cfg = GraphConfig {
+        platform_tag: "windows-x86_64".to_owned(),
+        ..GraphConfig::default()
+    };
+    let g_win = DependencyGraph::build(&tree, None, win_cfg);
+
+    let mut env_upper = BTreeMap::new();
+    env_upper.insert("MY_VAR".to_owned(), "alpha".to_owned());
+    env_upper.insert("MYAPP_FEATURE".to_owned(), "enabled".to_owned());
+    env_upper.insert("TMP".to_owned(), "C:/Temp/sandbox_1".to_owned());
+
+    let mut env_mixed = BTreeMap::new();
+    env_mixed.insert("My_Var".to_owned(), "alpha".to_owned());
+    env_mixed.insert("MyApp_Feature".to_owned(), "enabled".to_owned());
+    env_mixed.insert("tmp".to_owned(), "C:/Temp/sandbox_2".to_owned());
+
+    let keys_upper = g_win.compute_all_cache_keys(&env_upper, ConfidenceTier::StrictImpacted);
+    let keys_mixed = g_win.compute_all_cache_keys(&env_mixed, ConfidenceTier::StrictImpacted);
+    assert_eq!(keys_upper.len(), 1);
+    assert_eq!(
+        keys_upper[0].cache_key, keys_mixed[0].cache_key,
+        "Windows mixed-case and uppercase env maps + different TMP sandbox dirs must produce identical test cache keys"
+    );
+    assert!(
+        matches!(
+            &keys_upper[0].safety,
+            CacheSafety::EnvDependentCacheable { env_keys }
+                if env_keys == &vec!["MY_VAR".to_owned(), "PKG_INIT_FLAG".to_owned()]
+        ),
+        "Windows safety must canonicalize env_keys to uppercase and strip lowercase 'tmp': {:?}",
+        keys_upper[0].safety
+    );
+
+    // Changing `MY_VAR` (read via lowercase `os.getenv('my_var')`) MUST invalidate test & collection keys!
+    let mut env_changed_var = env_upper.clone();
+    env_changed_var.insert("MY_VAR".to_owned(), "beta".to_owned());
+    let keys_changed_var =
+        g_win.compute_all_cache_keys(&env_changed_var, ConfidenceTier::StrictImpacted);
+    assert_ne!(
+        keys_upper[0].cache_key, keys_changed_var[0].cache_key,
+        "changing MY_VAR on Windows must invalidate os.getenv('my_var') test cache key"
+    );
+
+    // Changing `MYAPP_FEATURE` (matched against lowercase `env_allowlist_prefixes = ["myapp_"]`) MUST invalidate!
+    let mut env_changed_allow = env_upper.clone();
+    env_changed_allow.insert("MYAPP_FEATURE".to_owned(), "disabled".to_owned());
+    let keys_changed_allow =
+        g_win.compute_all_cache_keys(&env_changed_allow, ConfidenceTier::StrictImpacted);
+    assert_ne!(
+        keys_upper[0].cache_key, keys_changed_allow[0].cache_key,
+        "changing MYAPP_FEATURE on Windows must match lowercase allowlist prefix 'myapp_'"
+    );
+
+    // Verify `compute_file_collection_key_for_path` has identical Windows case-folding guarantees!
+    let col_upper = g_win.compute_file_collection_key_for_path(
+        "tests/test_empty.py",
+        &env_upper,
+        ConfidenceTier::StrictImpacted,
+    );
+    let col_mixed = g_win.compute_file_collection_key_for_path(
+        "tests/test_empty.py",
+        &env_mixed,
+        ConfidenceTier::StrictImpacted,
+    );
+    let col_changed_var = g_win.compute_file_collection_key_for_path(
+        "tests/test_empty.py",
+        &env_changed_var,
+        ConfidenceTier::StrictImpacted,
+    );
+    let col_changed_allow = g_win.compute_file_collection_key_for_path(
+        "tests/test_empty.py",
+        &env_changed_allow,
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(col_upper.cache_key, col_mixed.cache_key);
+    assert_ne!(col_upper.cache_key, col_changed_var.cache_key);
+    assert_ne!(col_upper.cache_key, col_changed_allow.cache_key);
+
+    // Verify `plan_python_tests` (used by `cmd_plan` with raw `std::env::vars()`) matches too!
+    let plan_upper = plan_python_tests(
+        Some(&tree),
+        &tree,
+        None,
+        &PlanOptions {
+            platform_tag: "windows-x86_64".to_owned(),
+            env_values: env_upper.clone(),
+            ..PlanOptions::default()
+        },
+    );
+    let plan_mixed = plan_python_tests(
+        Some(&tree),
+        &tree,
+        None,
+        &PlanOptions {
+            platform_tag: "windows-x86_64".to_owned(),
+            env_values: env_mixed,
+            ..PlanOptions::default()
+        },
+    );
+    assert_eq!(
+        plan_upper.cache_keys[0].cache_key,
+        plan_mixed.cache_keys[0].cache_key
+    );
+
+    // 2. POSIX target (`platform_tag = "linux-x86_64"`): exact case sensitivity MUST be preserved!
+    let linux_cfg = GraphConfig {
+        platform_tag: "linux-x86_64".to_owned(),
+        ..GraphConfig::default()
+    };
+    let g_linux = DependencyGraph::build(&tree, None, linux_cfg);
+    let k_linux_upper = g_linux.compute_all_cache_keys(&env_upper, ConfidenceTier::StrictImpacted);
+    let mut env_linux_upper2 = env_upper.clone();
+    env_linux_upper2.insert("MY_VAR".to_owned(), "different".to_owned());
+    let k_linux_upper2 =
+        g_linux.compute_all_cache_keys(&env_linux_upper2, ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        k_linux_upper[0].cache_key, k_linux_upper2[0].cache_key,
+        "on POSIX, uppercase MY_VAR must NOT collide with lowercase os.getenv('my_var')"
+    );
+    let mut env_linux_exact = env_upper.clone();
+    env_linux_exact.insert("my_var".to_owned(), "set_lowercase".to_owned());
+    let k_linux_exact =
+        g_linux.compute_all_cache_keys(&env_linux_exact, ConfidenceTier::StrictImpacted);
+    assert_ne!(
+        k_linux_upper[0].cache_key, k_linux_exact[0].cache_key,
+        "on POSIX, exact lowercase 'my_var' must invalidate os.getenv('my_var')"
+    );
+}
+
+#[test]
+fn dynamic_trace_py_preserves_constants_class_attrs_and_reexports_under_symbol_traces() {
+    let make_tree = |tax_src: &[u8], sub_src: &[u8]| -> InMemoryTree {
+        let mut t = InMemoryTree::default();
+        t.insert(
+            ".pyrn.toml",
+            br#"
+testpaths = ["tests"]
+[tia]
+exempt_dynamic_imports = ["tests/test_tax.py"]
+"#
+            .to_vec(),
+        );
+        t.insert("plugins/__init__.py", Vec::new());
+        t.insert("plugins/sub.py", sub_src.to_vec());
+        t.insert("plugins/tax.py", tax_src.to_vec());
+        t.insert(
+            "tests/test_tax.py",
+            b"import importlib\n\ndef test_tax():\n    m = importlib.import_module('plugins.' + 'tax')\n    assert m.helper() > 0\n"
+                .to_vec(),
+        );
+        t
+    };
+
+    let base_sub = b"BONUS = 10\n";
+    let base_tax = b"from plugins.sub import BONUS\n\nTAX_RATE = 20\n\nclass Limits:\n    MAX = 3\n\ndef helper():\n    return 1\n\ndef unused_fn():\n    return 0\n";
+    let base_tree = make_tree(base_tax, base_sub);
+
+    // PEP 669 `PY_START` under `--trace-symbols` records ONLY `plugins/tax.py::helper` (and
+    // `<module>`, which starts with `<`); it never fires on reading `TAX_RATE`, `Limits.MAX`, or `BONUS`.
+    let dyn_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        schema_version: TRACE_SCHEMA_VERSION_V2,
+        python_version: "3.12.8".to_owned(),
+        monitoring_backend: "sys.monitoring".to_owned(),
+        total_wall_ms: 5.0,
+        file_shared: BTreeMap::new(),
+        tests: vec![DynamicTestTrace {
+            nodeid: "tests/test_tax.py::test_tax".to_owned(),
+            file_path: "tests/test_tax.py".to_owned(),
+            executed_py_files: vec![
+                "tests/test_tax.py".to_owned(),
+                "plugins/tax.py".to_owned(),
+                "plugins/sub.py".to_owned(),
+            ],
+            executed_symbols: vec![
+                "tests/test_tax.py::test_tax".to_owned(),
+                "plugins/tax.py::helper".to_owned(),
+            ],
+            read_assets: Vec::new(),
+            listed_dirs: Vec::new(),
+            env_vars_read: BTreeSet::new(),
+            taint_reasons: Vec::new(),
+            fixtures: Vec::new(),
+            markers: Vec::new(),
+            duration_ms: 1.0,
+            outcome: "passed".to_owned(),
+        }],
+    });
+
+    let g_base = DependencyGraph::build(&base_tree, Some(&dyn_idx), GraphConfig::default());
+    let k_base = g_base.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+
+    // 1. Editing uncalled `unused_fn` (`SymbolKind::Function`) MUST still be pruned!
+    let unused_edit_tax = b"from plugins.sub import BONUS\n\nTAX_RATE = 20\n\nclass Limits:\n    MAX = 3\n\ndef helper():\n    return 1\n\ndef unused_fn():\n    return 999\n";
+    let tree_unused = make_tree(unused_edit_tax, base_sub);
+    let g_unused = DependencyGraph::build(&tree_unused, Some(&dyn_idx), GraphConfig::default());
+    let imp_unused = g_unused.compute_impact_with_symbols(
+        &[ChangedFileSpec::with_symbols(
+            "plugins/tax.py",
+            ChangedSymbols::Some {
+                names: ["unused_fn".to_owned()].into_iter().collect(),
+            },
+        )],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert!(
+        imp_unused.impacted.is_empty(),
+        "uncalled Function symbol on DynamicTracePy edge should still be pruned, got {:?}",
+        imp_unused.impacted
+    );
+    let k_unused =
+        g_unused.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+    assert_eq!(
+        k_base[0].cache_key, k_unused[0].cache_key,
+        "uncalled Function edit must preserve CAS cache key under --trace-symbols"
+    );
+
+    // 2. Editing `TAX_RATE` (`SymbolKind::Constant`) MUST select `test_tax.py` and invalidate CAS!
+    let const_edit_tax = b"from plugins.sub import BONUS\n\nTAX_RATE = 25\n\nclass Limits:\n    MAX = 3\n\ndef helper():\n    return 1\n\ndef unused_fn():\n    return 0\n";
+    let tree_const = make_tree(const_edit_tax, base_sub);
+    let g_const = DependencyGraph::build(&tree_const, Some(&dyn_idx), GraphConfig::default());
+    let imp_const = g_const.compute_impact_with_symbols(
+        &[ChangedFileSpec::with_symbols(
+            "plugins/tax.py",
+            ChangedSymbols::Some {
+                names: ["TAX_RATE".to_owned()].into_iter().collect(),
+            },
+        )],
+        ConfidenceTier::StrictImpacted,
+    );
+    let const_selected: BTreeSet<&str> = imp_const
+        .impacted
+        .iter()
+        .map(|i| i.test_file.as_str())
+        .collect();
+    assert!(
+        const_selected.contains("tests/test_tax.py"),
+        "SymbolKind::Constant edit on DynamicTracePy target must select test_tax.py"
+    );
+    let k_const = g_const.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+    assert_ne!(
+        k_base[0].cache_key, k_const[0].cache_key,
+        "SymbolKind::Constant edit on DynamicTracePy target must invalidate CAS cache key"
+    );
+
+    // 3. Editing `Limits.MAX` (`SymbolKind::Class`) MUST select `test_tax.py` and invalidate CAS!
+    let cls_edit_tax = b"from plugins.sub import BONUS\n\nTAX_RATE = 20\n\nclass Limits:\n    MAX = 99\n\ndef helper():\n    return 1\n\ndef unused_fn():\n    return 0\n";
+    let tree_cls = make_tree(cls_edit_tax, base_sub);
+    let g_cls = DependencyGraph::build(&tree_cls, Some(&dyn_idx), GraphConfig::default());
+    let imp_cls = g_cls.compute_impact_with_symbols(
+        &[ChangedFileSpec::with_symbols(
+            "plugins/tax.py",
+            ChangedSymbols::Some {
+                names: ["Limits".to_owned()].into_iter().collect(),
+            },
+        )],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(imp_cls.impacted.len(), 1);
+    assert_eq!(imp_cls.impacted[0].test_file, "tests/test_tax.py");
+    let k_cls = g_cls.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+    assert_ne!(
+        k_base[0].cache_key, k_cls[0].cache_key,
+        "SymbolKind::Class edit on DynamicTracePy target must invalidate CAS cache key"
+    );
+
+    // 4. Editing `BONUS` in `plugins/sub.py` (re-exported via `ImportedName` in `plugins/tax.py`)
+    //    MUST select `test_tax.py` and invalidate CAS!
+    let tree_reexport = make_tree(base_tax, b"BONUS = 999\n");
+    let g_reexport = DependencyGraph::build(&tree_reexport, Some(&dyn_idx), GraphConfig::default());
+    let imp_reexport = g_reexport.compute_impact_with_symbols(
+        &[ChangedFileSpec::with_symbols(
+            "plugins/sub.py",
+            ChangedSymbols::Some {
+                names: ["BONUS".to_owned()].into_iter().collect(),
+            },
+        )],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(imp_reexport.impacted.len(), 1);
+    assert_eq!(imp_reexport.impacted[0].test_file, "tests/test_tax.py");
+    let k_reexport =
+        g_reexport.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+    assert_ne!(
+        k_base[0].cache_key, k_reexport[0].cache_key,
+        "re-exported ImportedName edit on DynamicTracePy target must invalidate CAS cache key"
+    );
+}

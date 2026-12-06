@@ -345,6 +345,104 @@ def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
     return norm_f.startswith(_STDLIB_DIR_NORM) or norm_f.startswith(_STDLIB_DIR_REAL_NORM)
 
 
+_PLUGIN_SELF_FILE = os.path.normcase(os.path.normpath(os.path.abspath(__file__)))
+
+
+def _looks_like_test_rel(rel_path: str) -> bool:
+    base = rel_path.rsplit("/", 1)[-1]
+    return base.startswith("test_") or base.endswith("_test.py")
+
+
+def _repo_caller_rel(
+    root_str: str,
+    root_lower: str,
+    real_root_str: str = "",
+    real_root_lower: str = "",
+    raw_root_str: str = "",
+    raw_root_lower: str = "",
+) -> str | None:
+    """Return the repo-relative path of the innermost repo frame, or None for pytest/importlib internals."""
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        return None
+    rr_str = real_root_str or root_str
+    rr_lower = real_root_lower or root_lower
+    depth = 0
+    while frame is not None and depth < 32:
+        fname = frame.f_code.co_filename
+        if fname:
+            if fname.startswith("<frozen importlib") or fname.startswith("<frozen zipimport"):
+                return None
+            if not fname.startswith("<"):
+                norm_f = os.path.normcase(os.path.normpath(fname))
+                if norm_f != _PLUGIN_SELF_FILE:
+                    rel, _ = _normalize_trace_repo_rel(
+                        fname,
+                        root_str,
+                        root_lower,
+                        rr_str,
+                        rr_lower,
+                        raw_root_str,
+                        raw_root_lower,
+                    )
+                    if rel is not None:
+                        return rel
+                    mod_name = frame.f_globals.get("__name__", "") if frame.f_globals else ""
+                    if isinstance(mod_name, str) and (
+                        mod_name == "_pytest"
+                        or mod_name.startswith("_pytest.")
+                        or mod_name == "pluggy"
+                        or mod_name.startswith("pluggy.")
+                        or mod_name == "iniconfig"
+                        or mod_name.startswith("iniconfig.")
+                    ):
+                        return None
+        frame = frame.f_back
+        depth += 1
+    return None
+
+
+def _is_internal_environ_snapshot_frame() -> bool:
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        return False
+    depth = 0
+    while frame is not None and depth < 8:
+        fname = frame.f_code.co_filename
+        if fname and not fname.startswith("<"):
+            norm_f = os.path.normcase(os.path.normpath(fname))
+            if norm_f == _PLUGIN_SELF_FILE:
+                return True
+        if (
+            frame.f_code.co_name in ("_patch_dict", "_unpatch_dict")
+            and isinstance(frame.f_globals, dict)
+            and frame.f_globals.get("__name__") == "unittest.mock"
+        ):
+            return True
+        frame = frame.f_back
+        depth += 1
+    return False
+
+
+def _decode_environ_trace_key(key: Any) -> tuple[str | None, bool]:
+    if isinstance(key, str):
+        cand = key.upper() if sys.platform == "win32" else key
+        try:
+            cand.encode("utf-8")
+            return cand, False
+        except UnicodeEncodeError:
+            return None, True
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            cand = bytes(key).decode("utf-8")
+            return (cand.upper() if sys.platform == "win32" else cand), False
+        except UnicodeDecodeError:
+            return None, True
+    return None, False
+
+
 @dataclass
 class _ActiveTestCapture:
     nodeid: str
@@ -362,6 +460,16 @@ class _ActiveTestCapture:
     outcome: str = "unknown"
 
 
+class _CollectionCapture:
+    __slots__ = ("read_assets", "listed_dirs", "env_vars_read", "taint_reasons")
+
+    def __init__(self) -> None:
+        self.read_assets: set[str] = set()
+        self.listed_dirs: set[str] = set()
+        self.env_vars_read: set[str] = set()
+        self.taint_reasons: set[str] = set()
+
+
 _ACTIVE_TRACER: _PyrnTracer | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
@@ -372,58 +480,17 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     if tracer is None or event not in _AUDIT_EVENTS:
         return
     cap = tracer.active
-    if cap is None:
+    col_cap = tracer.collect_cap if cap is None else None
+    if cap is None and col_cap is None:
         return
 
     if event == "open":
         path_arg = args[0] if args else None
         mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
         if "w" not in mode and "x" not in mode and "a" not in mode:
-            rel, is_symlink = _normalize_trace_repo_rel(
-                path_arg,
-                tracer.root_str,
-                tracer.root_lower,
-                tracer.real_root_str,
-                tracer.real_root_lower,
-                tracer.raw_root_str,
-                tracer.raw_root_lower,
-            )
-            if rel is not None:
-                if not rel.endswith(".pyc"):
-                    cap.read_assets.add(rel)
-                    if is_symlink:
-                        cap.taint_reasons.add("dynamic:symlink_read")
-            elif not _is_benign_external_path(
-                path_arg,
-                tracer.root_str,
-                tracer.root_lower,
-                tracer.benign_external_prefixes,
-                tracer.non_benign_venv_src_prefixes,
-            ):
-                cap.taint_reasons.add("dynamic:external_file_read")
-    elif event in ("os.listdir", "os.scandir"):
-        path_arg = args[0] if (args and args[0] is not None) else "."
-        rel, is_symlink = _normalize_trace_repo_rel(
-            path_arg,
-            tracer.root_str,
-            tracer.root_lower,
-            tracer.real_root_str,
-            tracer.real_root_lower,
-            tracer.raw_root_str,
-            tracer.raw_root_lower,
-            allow_root=True,
-        )
-        if rel is not None:
-            cap.listed_dirs.add(rel)
-            if is_symlink:
-                cap.taint_reasons.add("dynamic:symlink_read")
-    elif event == "subprocess.Popen":
-        cap.taint_reasons.add("dynamic:subprocess.Popen")
-        argv = args[1] if len(args) > 1 else ()
-        if isinstance(argv, (list, tuple)):
-            for part in argv:
-                rel, _ = _normalize_trace_repo_rel(
-                    part,
+            if cap is not None:
+                rel, is_symlink = _normalize_trace_repo_rel(
+                    path_arg,
                     tracer.root_str,
                     tracer.root_lower,
                     tracer.real_root_str,
@@ -432,10 +499,157 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     tracer.raw_root_lower,
                 )
                 if rel is not None:
-                    cap.read_assets.add(rel)
+                    if not rel.endswith(".pyc"):
+                        cap.read_assets.add(rel)
+                        if is_symlink:
+                            cap.taint_reasons.add("dynamic:symlink_read")
+                elif not _is_benign_external_path(
+                    path_arg,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.benign_external_prefixes,
+                    tracer.non_benign_venv_src_prefixes,
+                ):
+                    cap.taint_reasons.add("dynamic:external_file_read")
+            elif col_cap is not None:
+                caller_rel = _repo_caller_rel(
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                    tracer.raw_root_str,
+                    tracer.raw_root_lower,
+                )
+                if caller_rel is not None:
+                    rel, is_symlink = _normalize_trace_repo_rel(
+                        path_arg,
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.real_root_str,
+                        tracer.real_root_lower,
+                        tracer.raw_root_str,
+                        tracer.raw_root_lower,
+                    )
+                    if rel is not None:
+                        if not rel.endswith(".pyc"):
+                            col_cap.read_assets.add(rel)
+                            tracer.record_import_asset(caller_rel, rel)
+                            if is_symlink:
+                                col_cap.taint_reasons.add("dynamic:symlink_read")
+                                tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+                    elif not _is_benign_external_path(
+                        path_arg,
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.benign_external_prefixes,
+                        tracer.non_benign_venv_src_prefixes,
+                    ):
+                        col_cap.taint_reasons.add("dynamic:external_file_read")
+                        tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
+    elif event in ("os.listdir", "os.scandir"):
+        path_arg = args[0] if (args and args[0] is not None) else "."
+        if cap is not None:
+            rel, is_symlink = _normalize_trace_repo_rel(
+                path_arg,
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+                allow_root=True,
+            )
+            if rel is not None:
+                cap.listed_dirs.add(rel)
+                if is_symlink:
+                    cap.taint_reasons.add("dynamic:symlink_read")
+        elif col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                rel, is_symlink = _normalize_trace_repo_rel(
+                    path_arg,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                    tracer.raw_root_str,
+                    tracer.raw_root_lower,
+                    allow_root=True,
+                )
+                if rel is not None:
+                    col_cap.listed_dirs.add(rel)
+                    tracer.record_import_dir(caller_rel, rel)
+                    if is_symlink:
+                        col_cap.taint_reasons.add("dynamic:symlink_read")
+                        tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+    elif event == "subprocess.Popen":
+        if cap is not None:
+            cap.taint_reasons.add("dynamic:subprocess.Popen")
+            argv = args[1] if len(args) > 1 else ()
+            if isinstance(argv, (list, tuple)):
+                for part in argv:
+                    rel, _ = _normalize_trace_repo_rel(
+                        part,
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.real_root_str,
+                        tracer.real_root_lower,
+                        tracer.raw_root_str,
+                        tracer.raw_root_lower,
+                    )
+                    if rel is not None:
+                        cap.read_assets.add(rel)
+        elif col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                col_cap.taint_reasons.add("dynamic:subprocess.Popen")
+                tracer.record_import_taint(caller_rel, "dynamic:subprocess.Popen")
+                argv = args[1] if len(args) > 1 else ()
+                if isinstance(argv, (list, tuple)):
+                    for part in argv:
+                        rel, _ = _normalize_trace_repo_rel(
+                            part,
+                            tracer.root_str,
+                            tracer.root_lower,
+                            tracer.real_root_str,
+                            tracer.real_root_lower,
+                            tracer.raw_root_str,
+                            tracer.raw_root_lower,
+                        )
+                        if rel is not None:
+                            col_cap.read_assets.add(rel)
+                            tracer.record_import_asset(caller_rel, rel)
     elif event == "socket.connect":
-        if not _is_stdlib_socketpair_connect(args):
+        if _is_stdlib_socketpair_connect(args):
+            return
+        if cap is not None:
             cap.taint_reasons.add("dynamic:socket.connect")
+        elif col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                col_cap.taint_reasons.add("dynamic:socket.connect")
+                tracer.record_import_taint(caller_rel, "dynamic:socket.connect")
 
 
 def _install_environ_read_proxy() -> None:
@@ -443,28 +657,104 @@ def _install_environ_read_proxy() -> None:
     if _ENVIRON_HOOK_INSTALLED:
         return
     environ_cls = type(os.environ)
+    environ_b = getattr(os, "environb", None)
     orig = environ_cls.__getitem__
+    orig_iter = environ_cls.__iter__
+    orig_copy = environ_cls.copy
+
+    def _is_target_env(obj: Any) -> bool:
+        return obj is os.environ or (environ_b is not None and obj is environ_b)
+
+    def _record_taint(tracer: _PyrnTracer, reason: str) -> None:
+        cap = tracer.active
+        if cap is not None:
+            cap.taint_reasons.add(reason)
+            return
+        col_cap = tracer.collect_cap
+        if col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                col_cap.taint_reasons.add(reason)
+                tracer.record_import_taint(caller_rel, reason)
+
+    def _record_key(tracer: _PyrnTracer, norm_key: str) -> None:
+        if norm_key in _IGNORED_TRACE_ENV_KEYS:
+            return
+        cap = tracer.active
+        if cap is not None:
+            cap.env_vars_read.add(norm_key)
+            return
+        col_cap = tracer.collect_cap
+        if col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                col_cap.env_vars_read.add(norm_key)
+                tracer.record_import_env(caller_rel, norm_key)
 
     def _traced_getitem(self: Any, key: Any) -> Any:
         tracer = _ACTIVE_TRACER
-        if tracer is None or self is not os.environ:
+        if tracer is None or not _is_target_env(self):
             return orig(self, key)
-        cap = tracer.active
-        if cap is None:
+        if tracer.active is None and tracer.collect_cap is None:
+            return orig(self, key)
+        if _is_internal_environ_snapshot_frame():
             return orig(self, key)
 
-        norm_key = (key.upper() if sys.platform == "win32" else key) if isinstance(key, str) else None
+        norm_key, non_utf8_taint = _decode_environ_trace_key(key)
         try:
             val = orig(self, key)
         except KeyError:
-            if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-                cap.env_vars_read.add(norm_key)
+            if non_utf8_taint:
+                _record_taint(tracer, "dynamic:environ_bytes")
+            elif norm_key is not None:
+                _record_key(tracer, norm_key)
             raise
-        if norm_key is not None and norm_key not in _IGNORED_TRACE_ENV_KEYS:
-            cap.env_vars_read.add(norm_key)
+        if non_utf8_taint:
+            _record_taint(tracer, "dynamic:environ_bytes")
+        elif norm_key is not None:
+            _record_key(tracer, norm_key)
         return val
 
+    def _traced_iter(self: Any) -> Any:
+        tracer = _ACTIVE_TRACER
+        if (
+            tracer is not None
+            and _is_target_env(self)
+            and (tracer.active is not None or tracer.collect_cap is not None)
+            and not _is_internal_environ_snapshot_frame()
+        ):
+            _record_taint(tracer, "dynamic:environ_iter")
+        return orig_iter(self)
+
+    def _traced_copy(self: Any) -> Any:
+        tracer = _ACTIVE_TRACER
+        if (
+            tracer is not None
+            and _is_target_env(self)
+            and (tracer.active is not None or tracer.collect_cap is not None)
+            and not _is_internal_environ_snapshot_frame()
+        ):
+            _record_taint(tracer, "dynamic:environ_iter")
+            return {k: orig(self, k) for k in orig_iter(self)}
+        return orig_copy(self)
+
     environ_cls.__getitem__ = _traced_getitem  # type: ignore[method-assign]
+    environ_cls.__iter__ = _traced_iter  # type: ignore[method-assign]
+    environ_cls.copy = _traced_copy  # type: ignore[method-assign]
     _ENVIRON_HOOK_INSTALLED = True
 
 
@@ -504,6 +794,11 @@ class _PyrnTracer:
         self.tainted_markers = tainted_markers
         self.tainted_fixtures = tainted_fixtures
         self.active: _ActiveTestCapture | None = None
+        self.collect_cap: _CollectionCapture | None = _CollectionCapture()
+        self._import_env_by_file: dict[str, set[str]] = {}
+        self._import_assets_by_file: dict[str, set[str]] = {}
+        self._import_dirs_by_file: dict[str, set[str]] = {}
+        self._import_taints_by_file: dict[str, set[str]] = {}
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
@@ -520,6 +815,32 @@ class _PyrnTracer:
         self.restart_count = 0
         self._filename_cache: dict[str, tuple[str | None, bool]] = {}
         self._installed = False
+
+    def record_import_env(self, caller_rel: str, key: str) -> None:
+        self._import_env_by_file.setdefault(caller_rel, set()).add(key)
+
+    def record_import_asset(self, caller_rel: str, rel: str) -> None:
+        self._import_assets_by_file.setdefault(caller_rel, set()).add(rel)
+
+    def record_import_dir(self, caller_rel: str, rel: str) -> None:
+        self._import_dirs_by_file.setdefault(caller_rel, set()).add(rel)
+
+    def record_import_taint(self, caller_rel: str, reason: str) -> None:
+        self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
+
+    def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
+        for src_rel, env_keys in self._import_env_by_file.items():
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+                cap.env_vars_read.update(env_keys)
+        for src_rel, assets in self._import_assets_by_file.items():
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+                cap.read_assets.update(assets)
+        for src_rel, dirs in self._import_dirs_by_file.items():
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+                cap.listed_dirs.update(dirs)
+        for src_rel, taints in self._import_taints_by_file.items():
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+                cap.taint_reasons.update(taints)
 
     def _rel_cached(self, filename: str) -> tuple[str | None, bool]:
         cached = self._filename_cache.get(filename)
@@ -584,6 +905,8 @@ class _PyrnTracer:
         if not self._installed:
             return
         self._installed = False
+        self.active = None
+        self.collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
         if hasattr(sys, "monitoring"):
@@ -718,6 +1041,7 @@ class _PyrnTracer:
         self.active = None
         if cap is None:
             return
+        self._merge_collection_capture(cap)
         cap.duration_ms = (time.perf_counter_ns() - cap.start_ns) / 1_000_000.0
         cap.outcome = outcome
         exec_py = (
