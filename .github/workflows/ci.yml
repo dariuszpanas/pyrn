@@ -168,17 +168,6 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked
 
-      - name: Verify Python 3.11 and 3.13 worker compatibility
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          for pyver in 3.11 3.13; do
-            uv venv ".ci-venv-${pyver}" --python "${pyver}"
-            uv pip install --python ".ci-venv-${pyver}" pytest coverage
-            PYRN_TEST_PYTHON="$(pwd)/.ci-venv-${pyver}/bin/python" \
-              cargo test -p pyrn-runner --test integration daemon_lf_reruns_py311_tests --locked
-          done
-
       - name: Run Django SQLite template regressions
         shell: bash
         run: |
@@ -195,6 +184,30 @@ jobs:
       - name: Build release binary
         shell: bash
         run: cargo build --release --locked -p pyrn-cli
+
+      - name: Verify Python 3.11 and 3.13 worker compatibility
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          uv venv .ci-venv-3.11 --python 3.11
+          uv pip install --python .ci-venv-3.11 pytest coverage
+          PY311="${PWD}/.ci-venv-3.11/bin/python"
+          ./target/release/pyrn doctor --repo . --python "$PY311"
+          for test_name in \
+            python_311_guards_default_coverage_core_and_fails_closed_without_sys_monitoring \
+            reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_error \
+            live_cold_ndjson_reconciles_flaky_crashed_and_timed_out_events \
+            boot_listener_isolates_stalled_invalid_and_oversized_pre_auth_probes; do
+            PYRN_TEST_PYTHON="$PY311" \
+              cargo test -p pyrn-runner --test integration "$test_name" --locked
+          done
+
+          uv venv .ci-venv-3.13 --python 3.13
+          uv pip install --python .ci-venv-3.13 pytest coverage
+          PY313="${PWD}/.ci-venv-3.13/bin/python"
+          ./target/release/pyrn doctor --repo . --python "$PY313"
+          PYRN_TEST_PYTHON="$PY313" \
+            cargo test -p pyrn-runner --test integration daemon_lf_reruns_py311_tests --locked
 
       - name: Build and smoke-test zero-dependency Python wheel
         shell: bash

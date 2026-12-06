@@ -1501,14 +1501,29 @@ async fn python_311_guards_default_coverage_core_and_fails_closed_without_sys_mo
         out1.cache_seeded, 0,
         "CAS seeding must fail closed when sys.monitoring is unavailable: {out1:?}"
     );
-    assert!(
-        out1.report.traces.iter().any(|tr| tr
-            .taint_reasons
-            .iter()
-            .any(|r| r == "dynamic:sys_monitoring_unavailable")),
-        "expected `dynamic:sys_monitoring_unavailable` taint in worker trace: {:?}",
-        out1.report.traces
-    );
+    let base_has_sysmon = std::process::Command::new(&python)
+        .args([
+            "-I",
+            "-c",
+            "import sys; raise SystemExit(0 if hasattr(sys, 'monitoring') else 1)",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if base_has_sysmon {
+        assert!(
+            out1.report.traces.iter().any(|tr| tr
+                .taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:sys_monitoring_unavailable")),
+            "expected `dynamic:sys_monitoring_unavailable` taint in worker trace: {:?}",
+            out1.report.traces
+        );
+    } else {
+        assert!(
+            out1.cas_reads_bypassed && out1.report.traces.is_empty(),
+            "Python < 3.12 host preflight must bypass CAS reads/tracing fail-closed: {out1:?}"
+        );
+    }
 
     let out2 = execute_unified_run_with_env(&run_opts, Some(&env_overrides))
         .await
