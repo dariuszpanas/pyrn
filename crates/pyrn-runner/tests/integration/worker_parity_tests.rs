@@ -1858,3 +1858,657 @@ async fn xdist_group_marker_registered_under_strict_markers_only_when_xdist_supp
     );
     assert_eq!(rep_dedup.passed, 3);
 }
+
+#[tokio::test]
+async fn warm_daemon_unwinds_orphaned_monkeypatch_without_disturbing_session_fixture() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let pid_file = tmp.path().join("pid.txt");
+    fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .expect("write pyproject");
+    fs::write(
+        repo.join("app_state.py"),
+        "SETTINGS = 'default'\nSESSION_FLAG = 'unset'\nEXTRA = {'k': 'orig'}\n",
+    )
+    .expect("write app_state");
+    fs::write(
+        repo.join("conftest.py"),
+        r#"import sys
+from pathlib import Path
+import pytest
+
+ROOT = str(Path(__file__).parent)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import app_state
+
+@pytest.fixture(scope="session", autouse=True)
+def _session_patch():
+    mp = pytest.MonkeyPatch()
+    mp.setattr(app_state, "SESSION_FLAG", "active")
+    yield mp
+    mp.undo()
+"#,
+    )
+    .expect("write conftest");
+    let pid_lit = serde_json::to_string(&pid_file.to_string_lossy()).unwrap();
+    fs::write(
+        repo.join("tests/test_leaked_mp.py"),
+        format!(
+            r#"import os
+import sys
+import unittest
+from pathlib import Path
+from _pytest.monkeypatch import MonkeyPatch
+import app_state
+
+
+class TestLeakedMonkeyPatch(unittest.TestCase):
+    def setUp(self):
+        self.mp = MonkeyPatch()
+
+    def test_1_sees_clean_defaults_and_live_session_flag(self):
+        Path({pid_lit}).write_text(str(os.getpid()), encoding="utf-8")
+        assert app_state.SETTINGS == "default"
+        assert app_state.SESSION_FLAG == "active"
+        assert app_state.EXTRA == {{"k": "orig"}}
+        assert "LEAKED_ENV_VAR" not in os.environ
+        assert "/nonexistent-leaked-entry" not in sys.path
+
+    def test_2_stacked_and_interleaved_leaks_without_undo(self):
+        mp_a = MonkeyPatch()
+        mp_b = MonkeyPatch()
+        mp_a.setattr(app_state, "SETTINGS", "v1")
+        mp_b.setattr(app_state, "SETTINGS", "v2")
+        mp_a.setattr(app_state, "SETTINGS", "v3")
+        self.mp.setattr(app_state, "SESSION_FLAG", "overridden-by-test")
+        self.mp.setitem(app_state.EXTRA, "k", "mutated")
+        self.mp.setenv("LEAKED_ENV_VAR", "1")
+        self.mp.syspath_prepend("/nonexistent-leaked-entry")
+        # raising=False no-op must not leave dangling undo errors
+        self.mp.delattr(app_state, "MISSING_ATTR", raising=False)
+        self.mp.delitem(app_state.EXTRA, "missing", raising=False)
+        assert app_state.SETTINGS == "v3"
+        assert app_state.SESSION_FLAG == "overridden-by-test"
+
+    def test_3_last_item_also_leaks(self):
+        self.mp.setattr(app_state, "SETTINGS", "v4-last")
+        assert app_state.SETTINGS == "v4-last"
+"#
+        ),
+    )
+    .expect("write test_leaked_mp");
+
+    let cfg = pyrn_runner::daemon::DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let handle = tokio::spawn(async move {
+        pyrn_runner::daemon::serve_daemon(cfg)
+            .await
+            .expect("serve daemon");
+    });
+    let mut ready = false;
+    for _ in 0..120 {
+        if let Ok(pyrn_runner::protocol::DaemonResponse::Status { workers_total, .. }) =
+            pyrn_runner::daemon::daemon_status(&repo, &python, SlotRole::Agent, Some(&cache)).await
+            && workers_total > 0
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ready, "daemon did not become ready");
+
+    let mut first_pid = String::new();
+    for run_idx in 1..=3 {
+        let rep = pyrn_runner::daemon::execute_via_daemon(&RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: vec!["tests/test_leaked_mp.py".to_owned()],
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("daemon run");
+        assert_eq!(rep.exit_code, 0, "run {run_idx} failed: {rep:?}");
+        assert_eq!(rep.passed, 3, "run {run_idx}: {rep:?}");
+        assert_eq!(
+            rep.pool_ready_ms, 0,
+            "run {run_idx} must stay warm: {rep:?}"
+        );
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        if run_idx == 1 {
+            first_pid = pid;
+        } else {
+            assert_eq!(pid, first_pid, "run {run_idx} must reuse same warm worker");
+        }
+    }
+
+    pyrn_runner::daemon::daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache))
+        .await
+        .expect("stop daemon");
+    tokio::time::timeout(std::time::Duration::from_secs(20), handle)
+        .await
+        .expect("daemon join")
+        .expect("daemon task");
+}
+
+#[tokio::test]
+async fn warm_daemon_resets_django_locmem_urls_signals_and_test_modules_preserving_external_cache()
+{
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let worker_script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/pyrn_worker.py");
+
+    // 1. Always-on unit probe covering `_reset_django_runtime_state` with synthetic Django modules
+    //    so CI without `django` installed still verifies LocMemCache-only clearing, external cache
+    //    safety, URL/ContentType/Site/mail/translation/template resets, model & signal pruning,
+    //    and conftest-referenced module protection.
+    let probe_repo = tmp.path().join("probe_repo");
+    fs::create_dir_all(probe_repo.join("tests")).unwrap();
+    let probe_test_a = probe_repo.join("tests/test_alpha.py");
+    let probe_test_protected = probe_repo.join("tests/test_protected.py");
+    let probe_test_nomodel = probe_repo.join("tests/test_nomodel.py");
+    fs::write(&probe_test_a, "FLAG = False\n").unwrap();
+    fs::write(&probe_test_protected, "SHARED = 1\n").unwrap();
+    fs::write(&probe_test_nomodel, "X = 1\n").unwrap();
+
+    let probe_py = r#"
+import functools, importlib.util, os, sys, types, weakref
+from types import SimpleNamespace
+from _pytest.monkeypatch import MonkeyPatch
+
+worker_path, repo_dir, test_a_path, test_prot_path, test_nomodel_path = sys.argv[1:6]
+spec = importlib.util.spec_from_file_location("pyrn_worker_dj_probe", worker_path)
+pw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pw)
+
+events = []
+
+class LocMemCache:
+    def __init__(self, name):
+        self.name = name
+        self.data = {"k": "v"}
+    def clear(self):
+        self.data.clear()
+        events.append(f"clear:{self.name}")
+
+class FakeRedisCache:
+    def __init__(self):
+        self.cleared = False
+    def clear(self):
+        self.cleared = True
+        events.append("clear:redis")
+
+loc = LocMemCache("default")
+ext = FakeRedisCache()
+
+dj = types.ModuleType("django")
+dj_conf = types.ModuleType("django.conf")
+dj_conf.settings = SimpleNamespace(configured=True)
+dj_cache = types.ModuleType("django.core.cache")
+class _Caches:
+    def all(self, initialized_only=False):
+        assert initialized_only is True
+        return [loc, ext]
+dj_cache.caches = _Caches()
+dj_locmem = types.ModuleType("django.core.cache.backends.locmem")
+dj_locmem.LocMemCache = LocMemCache
+dj_urls = types.ModuleType("django.urls")
+dj_urls.clear_url_caches = lambda: events.append("clear_url_caches")
+dj_urls.set_urlconf = lambda v: events.append(f"set_urlconf:{v}")
+dj_urls.set_script_prefix = lambda v: events.append(f"set_script_prefix:{v}")
+dj_ct = types.ModuleType("django.contrib.contenttypes.models")
+dj_ct.ContentType = SimpleNamespace(objects=SimpleNamespace(clear_cache=lambda: events.append("ct_clear")))
+dj_sites = types.ModuleType("django.contrib.sites.models")
+dj_sites.Site = SimpleNamespace(objects=SimpleNamespace(clear_cache=lambda: events.append("site_clear")))
+dj_mail = types.ModuleType("django.core.mail")
+dj_mail.outbox = ["msg1"]
+dj_trans = types.ModuleType("django.utils.translation")
+dj_trans.deactivate_all = lambda: events.append("trans_deactivate")
+dj_tpl = types.ModuleType("django.template")
+dj_tpl.engines = SimpleNamespace(
+    _engines={"django": SimpleNamespace(engine=SimpleNamespace(template_loaders=[SimpleNamespace(reset=lambda: events.append("tpl_reset"))]))}
+)
+
+class _ModelA:
+    __module__ = "tests.test_alpha"
+class _ThroughA:
+    __module__ = "tests.other"
+    _meta = SimpleNamespace(auto_created=_ModelA)
+class _KeepModel:
+    __module__ = "app.models"
+
+def _wrap_apply_next(fn):
+    def apply_next_model(model):
+        return fn(model)
+    apply_next_model.__module__ = "django.apps.registry"
+    apply_next_model.func = fn
+    return apply_next_model
+
+def _resolve_related(model, related, field=None):
+    pass
+_resolve_related.__module__ = "django.db.models.fields.related"
+
+def _cb_nomodel(model):
+    pass
+_cb_nomodel.__module__ = "tests.test_nomodel"
+
+op_fk_arg = _wrap_apply_next(
+    functools.partial(functools.partial(_resolve_related, field=SimpleNamespace(model=_ModelA)), _ModelA)
+)
+op_fk_kw_only = _wrap_apply_next(
+    functools.partial(_resolve_related, field=SimpleNamespace(model=_ModelA))
+)
+op_keep = _wrap_apply_next(
+    functools.partial(_resolve_related, _KeepModel, field=SimpleNamespace(model=_KeepModel))
+)
+op_nomodel = _wrap_apply_next(_cb_nomodel)
+
+dj_apps = types.ModuleType("django.apps")
+dj_apps.apps = SimpleNamespace(
+    ready=True,
+    all_models={"tests": {"modela": _ModelA, "througha": _ThroughA, "keep": _KeepModel}},
+    _pending_operations={
+        ("other", "missing"): [op_fk_arg, op_fk_kw_only, op_keep],
+        ("other", "nomodel_target"): [op_nomodel],
+    },
+    clear_cache=lambda: events.append("apps_clear_cache"),
+)
+dj_admin = types.ModuleType("django.contrib.admin")
+dj_admin.site = SimpleNamespace(_registry={_ModelA: object(), _KeepModel: object()})
+
+def _recv_alpha(): pass
+_recv_alpha.__module__ = "tests.test_alpha"
+def _recv_keep(): pass
+_recv_keep.__module__ = "app.signals"
+sig_cache = weakref.WeakKeyDictionary()
+sig_cache[_KeepModel] = ([_recv_alpha, _recv_keep], [])
+assert not isinstance(sig_cache, dict)
+dj_sigs = types.ModuleType("django.db.models.signals")
+dj_sigs.post_save = SimpleNamespace(
+    receivers=[((1, id(_ModelA)), _recv_keep, False), ((2, id(_KeepModel)), _recv_alpha, False), ((3, 0), _recv_keep, False)],
+    sender_receivers_cache=sig_cache,
+    lock=None,
+)
+
+# Verify interleaved local mp1 + class-stored cls.mp2 unwind in strict global LIFO once evicted.
+tracker = pw._MonkeyPatchLeakTracker()
+tracker.install()
+shared_box = SimpleNamespace(val="orig")
+def _leak_local_mp():
+    mp1 = MonkeyPatch()
+    mp1.setattr(shared_box, "val", "v1")
+_leak_local_mp()
+
+pkg_tests = types.ModuleType("tests")
+mod_a = types.ModuleType("tests.test_alpha")
+mod_a.__file__ = test_a_path
+class _HolderA:
+    pass
+_HolderA.__module__ = "tests.test_alpha"
+_HolderA.mp = MonkeyPatch()
+_HolderA.mp.setattr(shared_box, "val", "v2")
+mod_a._HolderA = _HolderA
+del _HolderA
+mod_p = types.ModuleType("tests.test_protected")
+mod_p.__file__ = test_prot_path
+mod_nm = types.ModuleType("tests.test_nomodel")
+mod_nm.__file__ = test_nomodel_path
+pkg_tests.test_alpha = mod_a
+pkg_tests.test_protected = mod_p
+pkg_tests.test_nomodel = mod_nm
+conftest_mod = types.ModuleType("tests.conftest")
+conftest_mod.ref = mod_p
+
+for name, m in [
+    ("django", dj),
+    ("django.conf", dj_conf),
+    ("django.core.cache", dj_cache),
+    ("django.core.cache.backends.locmem", dj_locmem),
+    ("django.urls", dj_urls),
+    ("django.contrib.contenttypes.models", dj_ct),
+    ("django.contrib.sites.models", dj_sites),
+    ("django.core.mail", dj_mail),
+    ("django.utils.translation", dj_trans),
+    ("django.template", dj_tpl),
+    ("django.apps", dj_apps),
+    ("django.contrib.admin", dj_admin),
+    ("django.db.models.signals", dj_sigs),
+    ("tests", pkg_tests),
+    ("tests.test_alpha", mod_a),
+    ("tests.test_protected", mod_p),
+    ("tests.test_nomodel", mod_nm),
+]:
+    sys.modules[name] = m
+del mod_a, mod_nm, m
+
+pm = SimpleNamespace(_conftest_plugins={conftest_mod}, get_plugins=lambda: [conftest_mod])
+sess = SimpleNamespace(
+    config=SimpleNamespace(pluginmanager=pm),
+    _setupstate=SimpleNamespace(stack={}),
+    _collection_cache={"k": "v"},
+)
+root_s = os.path.realpath(repo_dir) + os.sep
+evicted_1 = pw._reset_django_runtime_state(
+    {"tests.test_alpha", "tests.test_protected"},
+    frozenset(),
+    sess,
+    {},
+    root_s,
+    root_s.lower(),
+    mp_tracker=tracker,
+)
+assert evicted_1 is True
+assert shared_box.val == "orig", f"expected global LIFO unwind to 'orig', got {shared_box.val!r}"
+assert "tests.test_alpha" not in sys.modules
+assert not hasattr(pkg_tests, "test_alpha")
+assert "tests.test_protected" in sys.modules, "conftest-referenced module must not be evicted"
+assert list(dj_apps.apps.all_models["tests"].keys()) == ["keep"]
+assert _ModelA not in dj_admin.site._registry and _KeepModel in dj_admin.site._registry
+assert dj_apps.apps._pending_operations == {
+    ("other", "missing"): [op_keep],
+    ("other", "nomodel_target"): [op_nomodel],
+}, f"unexpected pending_ops: {dj_apps.apps._pending_operations}"
+assert len(dj_sigs.post_save.receivers) == 1 and dj_sigs.post_save.receivers[0][0] == (3, 0)
+assert len(dj_sigs.post_save.sender_receivers_cache) == 0, "WeakKeyDictionary receiver cache must be cleared"
+assert loc.data == {}
+assert ext.cleared is False, "non-LocMemCache backend must never be cleared"
+assert dj_mail.outbox == []
+assert sess._collection_cache == {}
+for expected in (
+    "apps_clear_cache",
+    "clear:default",
+    "clear_url_caches",
+    "set_urlconf:None",
+    "set_script_prefix:/",
+    "ct_clear",
+    "site_clear",
+    "trans_deactivate",
+    "tpl_reset",
+):
+    assert expected in events, f"missing {expected} in {events}"
+
+# Model-less evicted module still prunes its lazy_model_operation callback even with removed_models empty.
+evicted_2 = pw._reset_django_runtime_state(
+    {"tests.test_nomodel"},
+    frozenset(),
+    sess,
+    {},
+    root_s,
+    root_s.lower(),
+)
+assert evicted_2 is True
+assert dj_apps.apps._pending_operations == {("other", "missing"): [op_keep]}
+
+# Protected-only invocation reports evicted=False.
+assert pw._reset_django_runtime_state(
+    {"tests.test_protected"},
+    frozenset(),
+    sess,
+    {},
+    root_s,
+    root_s.lower(),
+) is False
+print("DJ_PROBE_OK")
+"#;
+    let probe_out = Command::new(&python)
+        .args(["-c", probe_py])
+        .arg(&worker_script)
+        .arg(&probe_repo)
+        .arg(&probe_test_a)
+        .arg(&probe_test_protected)
+        .arg(&probe_test_nomodel)
+        .output()
+        .expect("run django probe");
+    assert!(
+        probe_out.status.success(),
+        "probe failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&probe_out.stdout),
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&probe_out.stdout).contains("DJ_PROBE_OK"));
+
+    // 2. End-to-end live warm worker run when real `django` is installed: covers mutated module
+    //    global, exhausted module-level generator, mutated class attr, LocMemCache leak, and
+    //    re-importing a test-local `models.Model` under `-W error::RuntimeWarning`.
+    let has_django = Command::new(&python)
+        .args(["-c", "import django"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_django {
+        return;
+    }
+
+    let dj_repo = tmp.path().join("dj_repo");
+    fs::create_dir_all(dj_repo.join("tests")).unwrap();
+    fs::write(dj_repo.join("tests/__init__.py"), "").unwrap();
+    fs::write(
+        dj_repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nfilterwarnings = [\"error::RuntimeWarning\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dj_repo.join("shared_state.py"),
+        "VAL = 'orig'\nCLS_VAL = 'orig'\nMOD_VAL = 'orig'\nSIGNAL_HITS = 0\n",
+    )
+    .unwrap();
+    fs::write(
+        dj_repo.join("tests/conftest.py"),
+        r#"import sys
+from pathlib import Path
+import django
+from django.apps import apps
+from django.conf import settings
+
+ROOT = str(Path(__file__).parent.parent)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+def _retained_lazy_cb(model):
+    pass
+
+def pytest_configure(config):
+    if not settings.configured:
+        settings.configure(
+            SECRET_KEY="test-only",
+            DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+            CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+            INSTALLED_APPS=["django.contrib.contenttypes", "tests"],
+            ROOT_URLCONF="tests.urls",
+        )
+        django.setup()
+        apps.lazy_model_operation(_retained_lazy_cb, ("missing_app", "ghost"))
+"#,
+    )
+    .unwrap();
+    fs::write(dj_repo.join("tests/urls.py"), "urlpatterns = []\n").unwrap();
+    fs::write(
+        dj_repo.join("tests/test_repeat_state.py"),
+        r#"import unittest
+from _pytest.monkeypatch import MonkeyPatch
+from django.apps import apps
+from django.contrib.contenttypes.models import ContentType
+from django.core.cache import cache
+from django.db import models
+from django.db.models.signals import post_save
+import shared_state
+
+assert shared_state.MOD_VAL == "orig", f"leaked MOD_VAL={shared_state.MOD_VAL!r}"
+MOD_MP = MonkeyPatch()
+MOD_MP.setattr(shared_state, "MOD_VAL", "mutated-by-module")
+
+STR_CALLED = False
+GEN_ITEMS = [(x for x in (1, 2, 3))]
+
+class LocalThrottle:
+    pass
+
+class RepeatModel(models.Model):
+    name = models.CharField(max_length=20)
+    ghost = models.ForeignKey("missing_app.Ghost", on_delete=models.CASCADE, null=True)
+    class Meta:
+        app_label = "tests"
+
+def _test_lazy_cb(model):
+    pass
+
+apps.lazy_model_operation(_test_lazy_cb, ("missing_app", "ghost"))
+
+def _leaked_nonweak_receiver(sender, **kwargs):
+    shared_state.SIGNAL_HITS += 1
+
+def test_module_global_generator_class_attr_signals_lazy_ops_and_locmem():
+    global STR_CALLED
+    assert STR_CALLED is False
+    STR_CALLED = True
+    assert list(GEN_ITEMS[0]) == [1, 2, 3]
+    assert not hasattr(LocalThrottle, "called")
+    LocalThrottle.called = True
+    assert cache.get("throttle_key") is None
+    cache.set("throttle_key", 1, timeout=60)
+
+    # Real ModelSignal.sender_receivers_cache (WeakKeyDictionary) must drop prior non-weak receiver.
+    live_before = post_save._live_receivers(ContentType)
+    sync_before = live_before[0] if isinstance(live_before, tuple) else live_before
+    assert not any(
+        getattr(fn, "__name__", None) == "_leaked_nonweak_receiver" for fn in sync_before
+    ), f"stale cached receiver: {live_before}"
+    hits_before = shared_state.SIGNAL_HITS
+    post_save.connect(_leaked_nonweak_receiver, sender=ContentType, weak=False)
+    live_after = post_save._live_receivers(ContentType)
+    sync_after = live_after[0] if isinstance(live_after, tuple) else live_after
+    assert any(
+        getattr(fn, "__name__", None) == "_leaked_nonweak_receiver" for fn in sync_after
+    )
+    post_save.send(sender=ContentType, instance=None, created=False)
+    assert shared_state.SIGNAL_HITS == hits_before + 1, (
+        f"expected exactly 1 signal hit, got {shared_state.SIGNAL_HITS - hits_before}"
+    )
+
+    # Real Apps.lazy_model_operation + ForeignKey lazy ops must not accumulate across runs,
+    # while the conftest-registered op stays intact (1 conftest + 1 RepeatModel FK + 1 _test_lazy_cb).
+    pending = apps._pending_operations.get(("missing_app", "ghost"), [])
+    assert len(pending) == 3, f"expected 3 pending ops (no stale accumulation), got {len(pending)}"
+
+    # Interleaved local MonkeyPatch followed by setUpClass-stored MonkeyPatch below.
+    assert shared_state.VAL == "orig", f"leaked VAL={shared_state.VAL!r}"
+    mp_local = MonkeyPatch()
+    mp_local.setattr(shared_state, "VAL", "v1-local")
+
+
+class TestSetUpClassMonkeyPatchLeak(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        assert shared_state.CLS_VAL == "orig", f"leaked CLS_VAL={shared_state.CLS_VAL!r}"
+        cls.mp = MonkeyPatch()
+        cls.mp.setattr(shared_state, "CLS_VAL", "mutated-by-setupclass")
+        cls.mp.setattr(shared_state, "VAL", "v2-setupclass")
+
+    def test_class_leak_active_during_run(self):
+        assert shared_state.CLS_VAL == "mutated-by-setupclass"
+        assert shared_state.VAL == "v2-setupclass"
+"#,
+    )
+    .unwrap();
+
+    let dj_cache = tmp.path().join("dj_cache");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let cfg_json = serde_json::json!({
+        "host": "127.0.0.1",
+        "port": port,
+        "auth_token": "tok-dj",
+        "worker_id": "w0-sqlite_django",
+        "lane": "sqlite_django",
+        "project_root": dj_repo.to_string_lossy(),
+        "config_file": dj_repo.join("pyproject.toml").to_string_lossy(),
+        "conftest_seed_dir": dj_repo.join("tests/conftest.py").to_string_lossy(),
+        "extra_pytest_args": ["-p", "no:django"],
+    })
+    .to_string();
+    let mut child = Command::new(&python)
+        .arg(&worker_script)
+        .arg(&cfg_json)
+        .env("PYRN_CACHE_DIR", &dj_cache)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn django worker");
+    let (stream, _) = listener.accept().expect("accept");
+    let mut writer = stream.try_clone().expect("clone");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("hello");
+
+    for run_idx in 1..=3 {
+        let cmd = serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": format!("r{run_idx}"),
+            "paths": ["tests/test_repeat_state.py"],
+        });
+        writeln!(writer, "{cmd}").unwrap();
+        writer.flush().unwrap();
+        let mut passed = 0usize;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "worker exited early on run {run_idx}");
+            let ev: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            match ev["event"].as_str() {
+                Some("test_result") => {
+                    assert_eq!(
+                        ev["outcome"].as_str(),
+                        Some("passed"),
+                        "run {run_idx} failed: {ev}"
+                    );
+                    passed += 1;
+                }
+                Some("unit_collect_error") => panic!("run {run_idx} collect error: {ev}"),
+                Some("unit_done") => break,
+                _ => {}
+            }
+        }
+        assert_eq!(passed, 2, "run {run_idx}");
+        writeln!(
+            writer,
+            "{}",
+            serde_json::json!({"cmd": "invalidate", "changed_paths": []})
+        )
+        .unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"invalidated\""), "got: {line}");
+    }
+    writeln!(writer, "{}", serde_json::json!({"cmd": "shutdown"})).unwrap();
+    writer.flush().unwrap();
+    let status = child.wait().expect("wait worker");
+    assert!(status.success(), "worker exited with {status:?}");
+}
