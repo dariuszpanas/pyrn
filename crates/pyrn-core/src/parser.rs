@@ -521,7 +521,7 @@ pub fn parse_python_file(
         explicit_module_refs: BTreeSet::new(),
         pkgutil_package_refs: BTreeSet::new(),
         current_enclosing_symbol: None,
-        active_class_rebindings: BTreeSet::new(),
+        in_class_body: false,
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
         env_vars_read: BTreeSet::new(),
@@ -767,6 +767,9 @@ fn extract_symbol_table(
             preceding.insert(name.to_owned(), stored);
         }
     };
+    let annotations_rebound = provenance.binding_counts.contains_key("__annotations__")
+        || nested_rebindings.contains("__annotations__")
+        || nested_rebindings.contains("*");
     let has_future_annotations = suite.iter().any(|s| {
         matches!(
             s,
@@ -879,6 +882,7 @@ fn extract_symbol_table(
                 if a.targets.len() == 1 && matches!(a.targets.first(), Some(Expr::Name(_))) =>
             {
                 if let Some(Expr::Name(n)) = a.targets.first()
+                    && n.id.as_str() != "__annotations__"
                     && let Some(bound_val) = eval_pure_constant_expr(
                         &a.value,
                         provenance,
@@ -931,6 +935,8 @@ fn extract_symbol_table(
                     // Parenthesized names do not populate __annotations__; retain that
                     // distinction in the preamble even for users of other module exports.
                     if !a.simple
+                        || annotations_rebound
+                        || n.id.as_str() == "__annotations__"
                         || (!has_future_annotations
                             && !is_pure_eager_annotation(
                                 &a.annotation,
@@ -1177,20 +1183,6 @@ impl PureValue {
             Self::Tuple { hashable, .. } => hashable,
             Self::List(_) | Self::Set | Self::Dict => false,
         }
-    }
-
-    fn is_scalar_format_safe(self) -> bool {
-        matches!(
-            self,
-            // Require bounded `Int { exact: Some(_), .. }` (`i64`, <= 19 decimal digits) so huge
-            // `Int` values cannot exceed Python's `int_max_str_digits` limit, and exclude `Bytes`
-            // because `f"{b'...'}"` emits `BytesWarning` (raising under `-bb` / `-W error`).
-            Self::Int { exact: Some(_), .. }
-                | Self::Float(_)
-                | Self::Complex(_)
-                | Self::Str(Some(_))
-                | Self::UnitHashable
-        )
     }
 }
 
@@ -1672,39 +1664,6 @@ fn eval_pure_constant_expr(
             }
             Some(BoundSymbolValue::Pure(PureValue::Dict))
         }
-        Expr::JoinedStr(j) => {
-            let mut total_len = 0usize;
-            for seg in &j.values {
-                match seg {
-                    Expr::Constant(c) => {
-                        let Constant::Str(ref s) = c.value else {
-                            return None;
-                        };
-                        total_len = total_len.checked_add(s.len())?;
-                    }
-                    Expr::FormattedValue(fv) if fv.format_spec.is_none() => {
-                        let BoundSymbolValue::Pure(pv) =
-                            eval_pure_constant_expr(&fv.value, provenance, preceding, rebindings)?
-                        else {
-                            return None;
-                        };
-                        if !pv.is_scalar_format_safe() {
-                            return None;
-                        }
-                        let seg_bound = match pv {
-                            PureValue::Str(len) => len?.saturating_mul(4).saturating_add(4),
-                            _ => 64,
-                        };
-                        total_len = total_len.checked_add(seg_bound)?;
-                    }
-                    _ => return None,
-                }
-                if total_len > MAX_PURE_SEQ_LEN {
-                    return None;
-                }
-            }
-            Some(BoundSymbolValue::Pure(PureValue::Str(Some(total_len))))
-        }
         Expr::Call(call) => {
             if rebindings.contains("*") {
                 return None;
@@ -2100,15 +2059,16 @@ fn has_class_import_side_effects(
                 true
             }
             Stmt::FunctionDef(f) => {
-                let pure = !has_func_import_side_effects(
-                    &f.decorator_list,
-                    &f.args,
-                    f.returns.as_deref(),
-                    has_future_annotations,
-                    provenance,
-                    &class_preceding,
-                    &class_rebindings,
-                );
+                let pure = !is_reserved_class_dunder_method(f.name.as_str())
+                    && !has_func_import_side_effects(
+                        &f.decorator_list,
+                        &f.args,
+                        f.returns.as_deref(),
+                        has_future_annotations,
+                        provenance,
+                        &class_preceding,
+                        &class_rebindings,
+                    );
                 if pure {
                     record_class_preceding(
                         &mut class_preceding,
@@ -2119,15 +2079,16 @@ fn has_class_import_side_effects(
                 pure
             }
             Stmt::AsyncFunctionDef(f) => {
-                let pure = !has_func_import_side_effects(
-                    &f.decorator_list,
-                    &f.args,
-                    f.returns.as_deref(),
-                    has_future_annotations,
-                    provenance,
-                    &class_preceding,
-                    &class_rebindings,
-                );
+                let pure = !is_reserved_class_dunder_method(f.name.as_str())
+                    && !has_func_import_side_effects(
+                        &f.decorator_list,
+                        &f.args,
+                        f.returns.as_deref(),
+                        has_future_annotations,
+                        provenance,
+                        &class_preceding,
+                        &class_rebindings,
+                    );
                 if pure {
                     record_class_preceding(
                         &mut class_preceding,
@@ -2138,9 +2099,13 @@ fn has_class_import_side_effects(
                 pure
             }
             Stmt::Assign(a) => {
-                // Require `BoundSymbolValue::Pure` (never `Opaque`) on class attributes because
-                // `type.__new__` invokes PEP 487 `__set_name__(cls, attr)` on arbitrary objects.
-                if a.targets.iter().all(|t| matches!(t, Expr::Name(_)))
+                // Require `BoundSymbolValue::Pure` (never `Opaque`) on non-dunder class attributes
+                // because `type.__new__` invokes PEP 487 `__set_name__(cls, attr)` on arbitrary
+                // objects and validates special dunder entries (`__slots__`, `__qualname__`,
+                // `__classcell__`, `__annotations__`, etc.) at class creation time.
+                if a.targets
+                    .iter()
+                    .all(|t| matches!(t, Expr::Name(n) if !is_dunder_name(n.id.as_str())))
                     && let Some(BoundSymbolValue::Pure(pv)) = eval_pure_constant_expr(
                         &a.value,
                         provenance,
@@ -2164,13 +2129,15 @@ fn has_class_import_side_effects(
             }
             Stmt::AnnAssign(a) => match a.target.as_ref() {
                 Expr::Name(n)
-                    if has_future_annotations
-                        || is_pure_eager_annotation(
-                            &a.annotation,
-                            provenance,
-                            &class_preceding,
-                            &class_rebindings,
-                        ) =>
+                    if a.simple
+                        && !is_dunder_name(n.id.as_str())
+                        && (has_future_annotations
+                            || is_pure_eager_annotation(
+                                &a.annotation,
+                                provenance,
+                                &class_preceding,
+                                &class_rebindings,
+                            )) =>
                 {
                     match a.value.as_deref() {
                         Some(val) => {
@@ -2196,14 +2163,15 @@ fn has_class_import_side_effects(
                 _ => false,
             },
             Stmt::ClassDef(nested) => {
-                let pure = !has_class_import_side_effects(
-                    nested,
-                    provenance,
-                    module_preceding,
-                    module_rebindings,
-                    &class_rebindings,
-                    has_future_annotations,
-                );
+                let pure = !is_dunder_name(nested.name.as_str())
+                    && !has_class_import_side_effects(
+                        nested,
+                        provenance,
+                        module_preceding,
+                        module_rebindings,
+                        &class_rebindings,
+                        has_future_annotations,
+                    );
                 if pure {
                     record_class_preceding(
                         &mut class_preceding,
@@ -2221,6 +2189,27 @@ fn has_class_import_side_effects(
         }
     }
     false
+}
+
+fn is_dunder_name(name: &str) -> bool {
+    name.starts_with("__") && name.ends_with("__")
+}
+
+/// Dunder names validated by `type.__new__` or class-body annotation setup even when bound via
+/// `def` / `async def` (`TypeError` on `__slots__`, `__qualname__`, `__classcell__`,
+/// `__annotations__`, or PEP 649/695/3.13+ class metadata).
+fn is_reserved_class_dunder_method(name: &str) -> bool {
+    matches!(
+        name,
+        "__slots__"
+            | "__qualname__"
+            | "__classcell__"
+            | "__annotations__"
+            | "__annotate__"
+            | "__type_params__"
+            | "__firstlineno__"
+            | "__static_attributes__"
+    )
 }
 
 /// True for top-level `if` guards whose body NEVER executes when a module is imported:
@@ -4083,7 +4072,7 @@ struct ExtractCtx<'a> {
     explicit_module_refs: BTreeSet<(String, Option<String>)>,
     pkgutil_package_refs: BTreeSet<String>,
     current_enclosing_symbol: Option<String>,
-    active_class_rebindings: BTreeSet<String>,
+    in_class_body: bool,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
     env_vars_read: BTreeSet<String>,
@@ -4587,8 +4576,7 @@ impl ExtractCtx<'_> {
         // Class-level statements, method decorators, and method headers execute eagerly when the
         // module is imported (`is_local = false`, `current_enclosing_symbol = None`). Only method
         // bodies execute lazily under `Some(c.name)`.
-        let prev_class_rebindings = std::mem::take(&mut self.active_class_rebindings);
-        collect_class_scope_rebindings(&c.body, &mut self.active_class_rebindings);
+        let prev_in_class_body = std::mem::replace(&mut self.in_class_body, true);
         let prev_mod_aliases = self.loader_module_aliases.clone();
         let prev_fn_aliases = self.loader_fn_aliases.clone();
         for body_stmt in &c.body {
@@ -4636,7 +4624,7 @@ impl ExtractCtx<'_> {
         }
         self.loader_module_aliases = prev_mod_aliases;
         self.loader_fn_aliases = prev_fn_aliases;
-        self.active_class_rebindings = prev_class_rebindings;
+        self.in_class_body = prev_in_class_body;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4967,8 +4955,7 @@ impl ExtractCtx<'_> {
                 for b in &c.bases {
                     self.visit_expr(b, taints);
                 }
-                let prev_class_rebindings = self.active_class_rebindings.clone();
-                collect_class_scope_rebindings(&c.body, &mut self.active_class_rebindings);
+                let prev_in_class_body = std::mem::replace(&mut self.in_class_body, true);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
                 for s in &c.body {
@@ -4984,7 +4971,7 @@ impl ExtractCtx<'_> {
                 }
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
-                self.active_class_rebindings = prev_class_rebindings;
+                self.in_class_body = prev_in_class_body;
             }
             Stmt::Return(r) => {
                 if let Some(v) = &r.value {
@@ -5114,17 +5101,10 @@ impl ExtractCtx<'_> {
                 self.visit_expr(&i.test, taints);
                 // Only treat `if TYPE_CHECKING:` / `if <typing_alias>.TYPE_CHECKING:` as
                 // non-executing when provenance proves it comes from unmodified `typing` or
-                // `typing_extensions` at module/class scope (never locally rebound or custom attribute).
-                let class_shadows_tc = match i.test.as_ref() {
-                    Expr::Name(n) => self.active_class_rebindings.contains(n.id.as_str()),
-                    Expr::Attribute(a) => match a.value.as_ref() {
-                        Expr::Name(n) => self.active_class_rebindings.contains(n.id.as_str()),
-                        _ => true,
-                    },
-                    _ => true,
-                };
+                // `typing_extensions` strictly at module scope (never inside a function or class
+                // body, where locals or metaclass `__prepare__` mappings can inject bindings).
                 let is_type_checking = !is_local
-                    && !class_shadows_tc
+                    && !self.in_class_body
                     && is_strictly_verified_type_checking(
                         &i.test,
                         self.provenance,
