@@ -955,6 +955,12 @@ impl LaunchedProcess {
         }
     }
 
+    fn child_mut(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("LaunchedProcess child taken at most once")
+    }
+
     fn take_child(mut self) -> Child {
         self.child
             .take()
@@ -986,45 +992,58 @@ async fn kill_launched_workers(launched: &mut [LaunchedWorker]) {
     }
 }
 
-fn launch_worker_processes(
+type SpawnedWorkerSlot = (
+    usize,
+    ResourceLane,
+    String,
+    u32,
+    LaunchedProcess,
+    WorkerSandbox,
+);
+
+fn spawn_single_worker_slot(
+    spec: &WorkerSpawnSpec,
+    slot_index: usize,
+    lane: ResourceLane,
+    pycache_prefix: Option<PathBuf>,
+    use_selective_pycache: bool,
+) -> Result<SpawnedWorkerSlot> {
+    let worker_id = format!("w{slot_index}-{}", lane.as_str());
+    let sandbox = WorkerSandbox::create_with_pycache(
+        &spec.sandbox_parent,
+        slot_index,
+        &worker_id,
+        spec.cov_shard_dir.as_deref(),
+        pycache_prefix,
+    )?;
+    let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox);
+    let mut cmd = build_worker_command(spec, &sandbox, &cfg_json, use_selective_pycache);
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("spawn Python worker {worker_id}"))?;
+    let pid = child.id().unwrap_or(0);
+    // Wrap immediately in `LaunchedProcess` so any early return or unwind kills the whole
+    // worker process tree (`kill_process_tree_best_effort`) rather than only the direct child.
+    let proc = LaunchedProcess::new(pid, child);
+    Ok((slot_index, lane, worker_id, pid, proc, sandbox))
+}
+
+fn launch_worker_processes_with<F>(
     spec: &WorkerSpawnSpec,
     lanes: &[ResourceLane],
-) -> Result<Vec<LaunchedWorker>> {
+    spawn_slot: F,
+) -> Result<Vec<LaunchedWorker>>
+where
+    F: Fn(usize, ResourceLane) -> Result<SpawnedWorkerSlot> + Sync,
+{
     let expected_count = lanes.len();
-    let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
-    if let Some(ref prefix) = pycache_prefix {
-        let _ = invalidate_stale_pycache(prefix, &spec.project_root);
-    }
-    let use_selective_pycache = pycache_prefix.is_some()
-        && should_use_selective_pycache_bootstrap(&spec.python_exe, &spec.project_root);
-
-    let spawn_slot = |slot_index: usize,
-                      lane: ResourceLane|
-     -> Result<(usize, ResourceLane, String, u32, Child, WorkerSandbox)> {
-        let worker_id = format!("w{slot_index}-{}", lane.as_str());
-        let sandbox = WorkerSandbox::create_with_pycache(
-            &spec.sandbox_parent,
-            slot_index,
-            &worker_id,
-            spec.cov_shard_dir.as_deref(),
-            pycache_prefix.clone(),
-        )?;
-        let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox);
-        let mut cmd = build_worker_command(spec, &sandbox, &cfg_json, use_selective_pycache);
-
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("spawn Python worker {worker_id}"))?;
-        let pid = child.id().unwrap_or(0);
-        Ok((slot_index, lane, worker_id, pid, child, sandbox))
-    };
-
     let raw_spawned = if expected_count >= 4
         && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
     {
         let next_idx = AtomicUsize::new(0);
         let thread_count = expected_count.min(8);
-        let slots: Vec<std::sync::Mutex<Option<Result<_>>>> = (0..expected_count)
+        let slots: Vec<std::sync::Mutex<Option<Result<SpawnedWorkerSlot>>>> = (0..expected_count)
             .map(|_| std::sync::Mutex::new(None))
             .collect();
         std::thread::scope(|scope| {
@@ -1066,19 +1085,41 @@ fn launch_worker_processes(
     };
 
     let mut launched = Vec::with_capacity(expected_count);
-    for (slot_index, lane, worker_id, pid, mut child, sandbox) in raw_spawned {
-        let stderr = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
+    for (slot_index, lane, worker_id, pid, mut proc, sandbox) in raw_spawned {
+        let stderr = attach_pipe_drainers(proc.child_mut(), spec.passthrough_stdout);
         launched.push(LaunchedWorker {
             slot_index,
             lane,
             worker_id,
             pid,
-            proc: LaunchedProcess::new(pid, child),
+            proc,
             sandbox,
             stderr,
         });
     }
     Ok(launched)
+}
+
+fn launch_worker_processes(
+    spec: &WorkerSpawnSpec,
+    lanes: &[ResourceLane],
+) -> Result<Vec<LaunchedWorker>> {
+    let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
+    if let Some(ref prefix) = pycache_prefix {
+        let _ = invalidate_stale_pycache(prefix, &spec.project_root);
+    }
+    let use_selective_pycache = pycache_prefix.is_some()
+        && should_use_selective_pycache_bootstrap(&spec.python_exe, &spec.project_root);
+
+    launch_worker_processes_with(spec, lanes, |slot_index, lane| {
+        spawn_single_worker_slot(
+            spec,
+            slot_index,
+            lane,
+            pycache_prefix.clone(),
+            use_selective_pycache,
+        )
+    })
 }
 
 /// Spawn a full pool of workers concurrently and pair each connection by `worker_id` + `auth_token`.
@@ -5138,6 +5179,211 @@ mod tests {
             test_pid_is_alive(worker_pid),
             test_pid_is_alive(grandchild_pid)
         );
+    }
+
+    fn force_kill_test_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    struct PidCleanupGuard(Vec<u32>);
+
+    impl Drop for PidCleanupGuard {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                if test_pid_is_alive(pid) {
+                    force_kill_test_pid(pid);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_worker_pool_spawn_failure_kills_worker_and_grandchild_trees() {
+        let python = std::env::var("PYRN_TEST_PYTHON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .chain(["python".to_owned(), "python3".to_owned()])
+            .find(|cand| {
+                std::process::Command::new(cand)
+                    .args(["-c", "import sys; assert sys.version_info >= (3, 9)"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+        let Some(python) = python else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let pid_dir = tmp.path().join("pids");
+        let worker_dir = tmp.path().join("worker_dir");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::create_dir_all(&worker_dir).unwrap();
+        let script = worker_dir.join("spawn_grandchild_worker.py");
+        fs::write(
+            &script,
+            concat!(
+                "import json, os, pathlib, subprocess, sys, time\n",
+                "cfg = json.loads(sys.argv[1])\n",
+                "wid = cfg['worker_id']\n",
+                "slot = wid.split('-', 1)[0]\n",
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n",
+                "out = pathlib.Path(os.environ['PYRN_GC_PID_DIR']) / f'{slot}.pid'\n",
+                "tmp_out = out.with_suffix('.tmp')\n",
+                "tmp_out.write_text(f'{os.getpid()},{gc.pid}', encoding='utf-8')\n",
+                "os.replace(tmp_out, out)\n",
+                "time.sleep(60)\n",
+            ),
+        )
+        .unwrap();
+
+        // Exercise both the sequential fallback (`lanes=2`, fail at slot 1) and the parallel
+        // scoped-thread pool (`lanes=4`, fail at slot 1 so both `ordered` [slot 0] and remaining
+        // `slots` [slots 2, 3] must run `LaunchedProcess::drop`).
+        for (case_name, lane_count, fail_slot, gc_slots) in [
+            ("sequential", 2usize, 1usize, vec![0usize]),
+            ("parallel", 4usize, 1usize, vec![0usize, 2usize, 3usize]),
+        ] {
+            let case_pid_dir = pid_dir.join(case_name);
+            let sandbox_parent = tmp.path().join(format!("sb_{case_name}"));
+            fs::create_dir_all(&case_pid_dir).unwrap();
+            let mut env_overrides = BTreeMap::new();
+            env_overrides.insert(
+                "PYRN_GC_PID_DIR".to_owned(),
+                case_pid_dir.to_string_lossy().into_owned(),
+            );
+            let spec = WorkerSpawnSpec {
+                project_root: repo.clone(),
+                python_exe: python.clone(),
+                worker_script: script.clone(),
+                config_file: None,
+                conftest_seed_dir: None,
+                extra_conftest_seeds: Vec::new(),
+                markers: None,
+                sqlite_template_path: None,
+                sandbox_parent: sandbox_parent.clone(),
+                cov_shard_dir: None,
+                cov_sysmon: false,
+                cov_branch: false,
+                cov_source: Vec::new(),
+                cov_include: Vec::new(),
+                cov_omit: Vec::new(),
+                cov_config: None,
+                pure_autouse_guards: Vec::new(),
+                pure_collection_hooks: Vec::new(),
+                pure_static_collection_files: Vec::new(),
+                tainted_markers: Vec::new(),
+                tainted_fixtures: Vec::new(),
+                extra_pytest_args: Vec::new(),
+                env_addopts_forwarded: false,
+                capture_boot_trace: false,
+                env_overrides,
+                passthrough_stdout: false,
+                host: "127.0.0.1".to_owned(),
+                port: 1,
+                auth_token: "test-token".to_owned(),
+            };
+            let lanes = vec![ResourceLane::Hermetic; lane_count];
+            let recorded_pids = std::sync::Mutex::new(Vec::<(usize, u32, u32, u32)>::new());
+
+            let res = launch_worker_processes_with(&spec, &lanes, |slot_index, lane| {
+                if slot_index == fail_slot {
+                    anyhow::bail!("injected {case_name} spawn failure on slot {slot_index}");
+                }
+                let spawned = spawn_single_worker_slot(&spec, slot_index, lane, None, false)?;
+                if gc_slots.contains(&slot_index) {
+                    let pid_file = case_pid_dir.join(format!("w{slot_index}.pid"));
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    let raw = loop {
+                        if let Ok(text) = fs::read_to_string(&pid_file)
+                            && text.contains(',')
+                        {
+                            break text;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "{case_name}: timed out waiting for slot {slot_index} grandchild pid"
+                        );
+                        std::thread::sleep(Duration::from_millis(25));
+                    };
+                    let mut parts = raw.trim().split(',');
+                    let py_pid: u32 = parts.next().unwrap().parse().expect("py pid");
+                    let gc_pid: u32 = parts.next().unwrap().parse().expect("grandchild pid");
+                    recorded_pids
+                        .lock()
+                        .unwrap()
+                        .push((slot_index, spawned.3, py_pid, gc_pid));
+                }
+                Ok(spawned)
+            });
+
+            let pids = recorded_pids.into_inner().unwrap();
+            let _cleanup = PidCleanupGuard(
+                pids.iter()
+                    .flat_map(|&(_, child_pid, py_pid, gc_pid)| [gc_pid, py_pid, child_pid])
+                    .collect(),
+            );
+            assert!(
+                res.is_err(),
+                "{case_name}: expected partial spawn failure error"
+            );
+            assert_eq!(pids.len(), gc_slots.len(), "{case_name}: missing pid logs");
+
+            for (slot_index, child_pid, py_pid, gc_pid) in pids {
+                let mut all_dead = false;
+                for _ in 0..80 {
+                    if !test_pid_is_alive(child_pid)
+                        && !test_pid_is_alive(py_pid)
+                        && !test_pid_is_alive(gc_pid)
+                    {
+                        all_dead = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(
+                    all_dead,
+                    "{case_name} slot {slot_index}: expected worker/grandchild terminated \
+                     (child={child_pid} alive={}, py={py_pid} alive={}, gc={gc_pid} alive={})",
+                    test_pid_is_alive(child_pid),
+                    test_pid_is_alive(py_pid),
+                    test_pid_is_alive(gc_pid),
+                );
+            }
+
+            let leftover_sandboxes: Vec<_> = fs::read_dir(&sandbox_parent)
+                .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).collect())
+                .unwrap_or_default();
+            assert!(
+                leftover_sandboxes.is_empty(),
+                "{case_name}: leaked sandboxes on partial spawn failure: {leftover_sandboxes:?}"
+            );
+        }
     }
 
     #[test]

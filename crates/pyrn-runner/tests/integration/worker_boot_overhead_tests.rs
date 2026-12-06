@@ -18,7 +18,9 @@ use pyrn_runner::isolation::{
 use pyrn_runner::protocol::{
     CoverageFilterOptions, DaemonResponse, ResourceLane, SlotRole, WorkerCommand, WorkerEvent,
 };
-use pyrn_runner::supervisor::{RunConfig, WorkerSpawnSpec, execute_cold_run, spawn_worker};
+use pyrn_runner::supervisor::{
+    RunConfig, WorkerSpawnSpec, execute_cold_run, spawn_worker, spawn_worker_pool,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -627,4 +629,228 @@ async fn in_repo_venv_reload_never_overwrites_classic_pyc() {
         .await
         .expect("cold run with in-repo venv");
     assert_eq!(rep.exit_code, 0, "{:?}", rep.results);
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let pid_s = pid.to_string();
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .any(|tok| tok == pid_s)
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+fn force_kill_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+struct TestPidGuard(Vec<u32>);
+
+impl Drop for TestPidGuard {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            if pid_is_alive(pid) {
+                force_kill_pid(pid);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn spawn_worker_pool_failure_kills_grandchild_and_cleans_sandboxes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let worker_dir = tmp.path().join("worker_dir");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&worker_dir).unwrap();
+
+    let listener = Arc::new(Mutex::new(
+        TcpListener::bind("127.0.0.1:0").await.expect("bind"),
+    ));
+    let port = listener.lock().await.local_addr().unwrap().port();
+    let missing_py = tmp.path().join("nonexistent-pyrn-python-exe");
+
+    // 1. Failing spawn cleans up created sandboxes in both sequential (2) and parallel (4) pools.
+    for (name, count) in [("seq", 2usize), ("par", 4usize)] {
+        let sb_parent = tmp.path().join(format!("sb_missing_{name}"));
+        let spec = WorkerSpawnSpec {
+            project_root: repo.clone(),
+            python_exe: missing_py.to_string_lossy().into_owned(),
+            worker_script: worker_dir.join("noop.py"),
+            config_file: None,
+            conftest_seed_dir: None,
+            extra_conftest_seeds: Vec::new(),
+            markers: None,
+            sqlite_template_path: None,
+            sandbox_parent: sb_parent.clone(),
+            cov_shard_dir: None,
+            cov_sysmon: false,
+            cov_branch: false,
+            cov_source: Vec::new(),
+            cov_include: Vec::new(),
+            cov_omit: Vec::new(),
+            cov_config: None,
+            pure_autouse_guards: Vec::new(),
+            pure_collection_hooks: Vec::new(),
+            pure_static_collection_files: Vec::new(),
+            tainted_markers: Vec::new(),
+            tainted_fixtures: Vec::new(),
+            extra_pytest_args: Vec::new(),
+            env_addopts_forwarded: false,
+            capture_boot_trace: false,
+            env_overrides: BTreeMap::new(),
+            passthrough_stdout: false,
+            host: "127.0.0.1".to_owned(),
+            port,
+            auth_token: generate_auth_token(),
+        };
+        let lanes = vec![ResourceLane::Hermetic; count];
+        let err = spawn_worker_pool(&spec, &listener, &lanes).await;
+        assert!(err.is_err(), "{name}: expected spawn error");
+        let leftovers: Vec<_> = fs::read_dir(&sb_parent)
+            .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "{name}: leaked sandboxes on spawn error: {leftovers:?}"
+        );
+    }
+
+    // 2. Parallel pool (4 workers) kills earlier worker + grandchild when a sibling fails boot.
+    let pid_file = tmp.path().join("slot0_gc.pid");
+    let script = worker_dir.join("pool_fail_worker.py");
+    fs::write(
+        &script,
+        concat!(
+            "import json, os, pathlib, subprocess, sys, time\n",
+            "wid = json.loads(sys.argv[1])['worker_id']\n",
+            "pf = pathlib.Path(os.environ['PYRN_POOL_GC_PID'])\n",
+            "if wid.startswith('w0-'):\n",
+            "    gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n",
+            "    tmp_pf = pf.with_suffix('.tmp')\n",
+            "    tmp_pf.write_text(f'{os.getpid()},{gc.pid}', encoding='utf-8')\n",
+            "    os.replace(tmp_pf, pf)\n",
+            "    time.sleep(60)\n",
+            "elif wid.startswith('w1-'):\n",
+            "    deadline = time.monotonic() + 15.0\n",
+            "    while not pf.is_file() and time.monotonic() < deadline:\n",
+            "        time.sleep(0.025)\n",
+            "    sys.exit(17)\n",
+            "else:\n",
+            "    time.sleep(60)\n",
+        ),
+    )
+    .unwrap();
+
+    let sb_parent = tmp.path().join("sb_pool_fail");
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert(
+        "PYRN_POOL_GC_PID".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+    );
+    let spec = WorkerSpawnSpec {
+        project_root: repo,
+        python_exe: python,
+        worker_script: script,
+        config_file: None,
+        conftest_seed_dir: None,
+        extra_conftest_seeds: Vec::new(),
+        markers: None,
+        sqlite_template_path: None,
+        sandbox_parent: sb_parent.clone(),
+        cov_shard_dir: None,
+        cov_sysmon: false,
+        cov_branch: false,
+        cov_source: Vec::new(),
+        cov_include: Vec::new(),
+        cov_omit: Vec::new(),
+        cov_config: None,
+        pure_autouse_guards: Vec::new(),
+        pure_collection_hooks: Vec::new(),
+        pure_static_collection_files: Vec::new(),
+        tainted_markers: Vec::new(),
+        tainted_fixtures: Vec::new(),
+        extra_pytest_args: Vec::new(),
+        env_addopts_forwarded: false,
+        capture_boot_trace: false,
+        env_overrides,
+        passthrough_stdout: false,
+        host: "127.0.0.1".to_owned(),
+        port,
+        auth_token: generate_auth_token(),
+    };
+    let lanes = vec![ResourceLane::Hermetic; 4];
+    let res = spawn_worker_pool(&spec, &listener, &lanes).await;
+    let raw = fs::read_to_string(&pid_file).expect("slot 0 should have written grandchild pid");
+    let mut parts = raw.trim().split(',');
+    let worker_pid: u32 = parts.next().unwrap().parse().expect("worker pid");
+    let grandchild_pid: u32 = parts.next().unwrap().parse().expect("grandchild pid");
+    let _guard = TestPidGuard(vec![grandchild_pid, worker_pid]);
+    assert!(res.is_err(), "expected pool failure when w1 exits early");
+
+    let mut both_dead = false;
+    for _ in 0..80 {
+        if !pid_is_alive(worker_pid) && !pid_is_alive(grandchild_pid) {
+            both_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        both_dead,
+        "worker ({worker_pid}, alive={}) and grandchild ({grandchild_pid}, alive={}) must die",
+        pid_is_alive(worker_pid),
+        pid_is_alive(grandchild_pid),
+    );
+    let leftovers: Vec<_> = fs::read_dir(&sb_parent)
+        .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "leaked sandboxes on parallel pool failure: {leftovers:?}"
+    );
 }
