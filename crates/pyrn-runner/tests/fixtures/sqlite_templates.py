@@ -73,6 +73,25 @@ if scenario == "create":
     create(False)
     fresh_database()
     create(True)
+    # Simulate concurrent eviction between `is_file()` and `stat()` during clone lookup:
+    # `FileNotFoundError` must be treated as a clean cache miss rather than escaping.
+    orig_path_stat = Path.stat
+    evicted_once = [False]
+    def _evicting_stat(self_path, *a, **kw):
+        if not evicted_once[0] and "_v3_create_" in self_path.name and self_path.suffix == ".sqlite3":
+            evicted_once[0] = True
+            self_path.unlink(missing_ok=True)
+            raise FileNotFoundError(str(self_path))
+        return orig_path_stat(self_path, *a, **kw)
+    fresh_database()
+    Path.stat = _evicting_stat
+    try:
+        create(False)
+    finally:
+        Path.stat = orig_path_stat
+    assert evicted_once[0]
+    fresh_database()
+    create(True)
     settings.SCHEMA_LABEL = "changed"
     fresh_database()
     create(False)
@@ -301,6 +320,27 @@ elif scenario == "migrate":
         call_command("migrate", verbosity=0)
         assert stats["db_template_hits"] - before == int(expected_hit), stats
         assert marker_values() == [("initial_initial",)]
+    # Concurrent eviction during `try_clone_migrate_template` must fall back cleanly to migration.
+    import shutil
+    orig_copyfile = shutil.copyfile
+    evicted_mig = [False]
+    def _evicting_copyfile(src, dst, *a, **kw):
+        if not evicted_mig[0] and "_v3_migrate_" in Path(src).name:
+            evicted_mig[0] = True
+            Path(src).unlink(missing_ok=True)
+            raise FileNotFoundError(str(src))
+        return orig_copyfile(src, dst, *a, **kw)
+    conn.close()
+    Path(conn.settings_dict["NAME"]).unlink(missing_ok=True)
+    before = stats["db_template_hits"]
+    shutil.copyfile = _evicting_copyfile
+    try:
+        call_command("migrate", verbosity=0)
+    finally:
+        shutil.copyfile = orig_copyfile
+    assert evicted_mig[0]
+    assert stats["db_template_hits"] == before
+    assert marker_values() == [("initial_initial",)]
     settings.SCHEMA_LABEL = "changed"
     conn.close()
     Path(conn.settings_dict["NAME"]).unlink()
