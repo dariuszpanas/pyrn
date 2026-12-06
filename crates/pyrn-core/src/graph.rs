@@ -742,8 +742,10 @@ impl DependencyGraph {
             "abc",
             "contextlib",
             "functools",
+            "_pytest",
             "pytest",
             "pytest_asyncio",
+            "pytest_trio",
             "typing",
             "typing_extensions",
         ];
@@ -783,6 +785,9 @@ impl DependencyGraph {
                     .extend(parsed.symbols.keys().cloned());
                 parsed.has_pure_static_collection_surface = false;
                 parsed.has_pure_static_import_surface = false;
+                for imp in &mut parsed.imports {
+                    imp.in_fixture_scope_filtered = false;
+                }
             }
         }
 
