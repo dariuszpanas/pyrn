@@ -1359,4 +1359,29 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
         ),
         "impure enclosing package __init__.py must fail closed"
     );
+
+    // 4) Packaged subtree (`tests/__init__.py` + `tests/sub_a/__init__.py`) with a pure
+    //    subtree-local `tests/sub_a/local_mod.py` MUST NOT shadow an impure root `local_mod.py`
+    //    when `conftest.py` executes `import local_mod`!
+    fs::write(repo.join("tests/__init__.py"), "").unwrap();
+    fs::write(repo.join("tests/sub_a/__init__.py"), "").unwrap();
+    fs::write(repo.join("tests/sub_a/local_mod.py"), "PURE = 1\n").unwrap();
+    fs::write(
+        repo.join("local_mod.py"),
+        "import os\nos.environ['ROOT_LOCAL_MOD_LEAK'] = '1'\n",
+    )
+    .unwrap();
+    fs::write(
+        &fstr_conftest,
+        "import local_mod\nimport pytest\n@pytest.fixture\ndef sample():\n    return 1\n",
+    )
+    .unwrap();
+    assert!(
+        !is_pure_fixture_subdir_conftest(
+            &canon_repo,
+            &clean_canonical_path(fs::canonicalize(&fstr_conftest).unwrap()),
+            &[],
+        ),
+        "packaged subtree local_mod.py must not shadow impure repository-root local_mod.py"
+    );
 }

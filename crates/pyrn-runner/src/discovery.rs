@@ -10704,32 +10704,78 @@ fn resolve_module_and_package_inits_in_repo(
         return None;
     }
 
-    let mut search_roots: Vec<PathBuf> = Vec::new();
-    let mut ancestor_dir = current_file.parent();
-    while let Some(dir) = ancestor_dir {
-        search_roots.push(dir.to_path_buf());
-        if dir == root_canon || !crate::isolation::path_is_within(dir, root_canon) {
+    // Compute pytest's `resolve_package_path` import root for `current_file`: walk upward from
+    // `current_file.parent()` while `dir != root_canon && dir.join("__init__.py").is_file()`.
+    let mut pytest_import_root = current_file.parent().map(Path::to_path_buf);
+    let mut packaged_ancestors: Vec<PathBuf> = Vec::new();
+    while let Some(ref dir) = pytest_import_root {
+        if dir == root_canon
+            || !crate::isolation::path_is_within(dir, root_canon)
+            || !dir.join("__init__.py").is_file()
+        {
             break;
         }
-        ancestor_dir = dir.parent();
+        packaged_ancestors.push(dir.clone());
+        pytest_import_root = dir.parent().map(Path::to_path_buf);
     }
-    if !search_roots.iter().any(|p| p == root_canon) {
-        search_roots.push(root_canon.to_path_buf());
+
+    let mut primary_roots: Vec<PathBuf> = Vec::new();
+    let push_unique = |vec: &mut Vec<PathBuf>, p: PathBuf| {
+        if !vec.iter().any(|existing| existing == &p) {
+            vec.push(p);
+        }
+    };
+    if let Some(imp_root) = pytest_import_root {
+        push_unique(&mut primary_roots, imp_root);
     }
+    push_unique(&mut primary_roots, root_canon.to_path_buf());
     for entry in pythonpath {
         let p = Path::new(entry);
-        search_roots.push(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            root_canon.join(p)
-        });
+        push_unique(
+            &mut primary_roots,
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root_canon.join(p)
+            },
+        );
     }
-    search_roots.push(root_canon.join("src"));
-    search_roots.push(root_canon.join("tests"));
+    push_unique(&mut primary_roots, root_canon.join("src"));
+    push_unique(&mut primary_roots, root_canon.join("tests"));
 
-    for base in search_roots {
-        if let Some(found) = probe_with_inits(&base, module_name, Vec::new()) {
-            return Some(found);
+    // Union ALL matches across `primary_roots` so ambiguous helper resolutions across pytest
+    // `--import-mode` / `PYTHONPATH` configurations require every candidate module and parent
+    // `__init__.py` chain to be pure rather than masking a side-effecting root helper behind a
+    // packaged subtree sibling.
+    let mut combined: Vec<PathBuf> = Vec::new();
+    for base in &primary_roots {
+        if let Some(found) = probe_with_inits(base, module_name, Vec::new()) {
+            for p in found {
+                push_unique(&mut combined, p);
+            }
+        }
+    }
+    if !combined.is_empty() {
+        for dir in &packaged_ancestors {
+            if let Some(found) = probe_with_inits(dir, module_name, Vec::new()) {
+                for p in found {
+                    push_unique(&mut combined, p);
+                }
+            }
+        }
+        return Some(combined);
+    }
+    let top_pkg = module_name.split('.').next().unwrap_or("");
+    if is_safe_unresolved_conftest_import_root(top_pkg) {
+        for dir in &packaged_ancestors {
+            if let Some(found) = probe_with_inits(dir, module_name, Vec::new()) {
+                for p in found {
+                    push_unique(&mut combined, p);
+                }
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
         }
     }
     None
