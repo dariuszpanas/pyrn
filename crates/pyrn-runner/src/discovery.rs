@@ -10776,6 +10776,8 @@ pub fn project_needs_django_sqlite_template(
     for cfg_name in [
         "pytest.ini",
         ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
         "pyproject.toml",
         "tox.ini",
         "setup.cfg",
@@ -10799,12 +10801,68 @@ pub fn project_needs_django_sqlite_template(
     false
 }
 
+fn is_sqlite_template_relevant_rel(rel: &str) -> bool {
+    if rel.ends_with(".pyc")
+        || rel.ends_with(".pyo")
+        || rel.starts_with("__pycache__/")
+        || rel.contains("/__pycache__/")
+    {
+        return false;
+    }
+    let in_migrations_dir = rel.starts_with("migrations/") || rel.contains("/migrations/");
+    if in_migrations_dir {
+        return true;
+    }
+    let in_fixtures_dir = rel.starts_with("fixtures/") || rel.contains("/fixtures/");
+    if in_fixtures_dir
+        && (rel.ends_with(".json")
+            || rel.ends_with(".yaml")
+            || rel.ends_with(".yml")
+            || rel.ends_with(".xml")
+            || rel.ends_with(".sql"))
+    {
+        return true;
+    }
+    let in_models_dir = rel.starts_with("models/") || rel.contains("/models/");
+    if in_models_dir && rel.ends_with(".py") {
+        return true;
+    }
+    if rel == "models.py"
+        || rel.ends_with("/models.py")
+        || rel == "apps.py"
+        || rel.ends_with("/apps.py")
+    {
+        return true;
+    }
+    let in_settings_dir = rel.starts_with("settings/") || rel.contains("/settings/");
+    if in_settings_dir || rel.ends_with("settings.py") {
+        return true;
+    }
+    rel.ends_with("conftest.py")
+        || rel.ends_with("pyproject.toml")
+        || matches!(
+            rel,
+            "pytest.ini"
+                | ".pytest.ini"
+                | "pytest.toml"
+                | ".pytest.toml"
+                | "tox.ini"
+                | "setup.cfg"
+                | "pyrn.toml"
+                | ".pyrn.toml"
+        )
+        || rel.ends_with("/pytest.toml")
+        || rel.ends_with("/.pytest.toml")
+        || rel.ends_with("/pyrn.toml")
+        || rel.ends_with(".pyrn.toml")
+}
+
 /// Compute deterministic BLAKE3 fingerprint of Django migrations, models, settings, and conftest
 /// to safely key both `:memory:` and file-backed SQLite template snapshots.
 #[must_use]
 pub fn compute_migrations_hash(project_root: &Path, python_exe: &str) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"pyrn.sqlite-template.v2\0");
+    hasher.update(b"pyrn.sqlite-template.v3\0");
     hasher.update(python_exe.as_bytes());
     hasher.update(b"\0");
 
@@ -10814,24 +10872,15 @@ pub fn compute_migrations_hash(project_root: &Path, python_exe: &str) -> String 
         .filter_entry(|e| !should_skip_walk_dir(project_root, e))
         .flatten()
     {
-        if !entry.file_type().is_file() {
+        let is_file = entry.file_type().is_file()
+            || (entry.file_type().is_symlink()
+                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()));
+        if !is_file {
             continue;
         }
         let path = entry.path();
         let rel = to_rel_posix(project_root, path);
-        let relevant = rel.contains("/migrations/") && rel.ends_with(".py")
-            || rel.ends_with("/models.py")
-            || rel.ends_with("conftest.py")
-            || rel.ends_with("pyproject.toml")
-            || rel == "pytest.ini"
-            || rel == ".pytest.ini"
-            || rel == "tox.ini"
-            || rel == "setup.cfg"
-            || rel == "pyrn.toml"
-            || rel.ends_with("/pyrn.toml")
-            || rel.ends_with(".pyrn.toml")
-            || rel.ends_with("settings.py");
-        if relevant {
+        if is_sqlite_template_relevant_rel(&rel) {
             files.push((rel, path.to_path_buf()));
         }
     }

@@ -228,3 +228,653 @@ async fn opposing_routers_preserve_memory_alias_schemas_cold_and_warm() {
 async fn opposing_routers_preserve_file_alias_schemas_cold_and_warm() {
     alias_matrix("file").await;
 }
+
+#[test]
+fn compute_migrations_hash_covers_models_packages_sql_root_settings_and_pytest_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Verify `project_needs_django_sqlite_template` detects pytest 9 `pytest.toml` / `.pytest.toml`.
+    assert!(!pyrn_runner::discovery::project_needs_django_sqlite_template(root, None));
+    fs::write(
+        root.join("pytest.toml"),
+        "[pytest]\nDJANGO_SETTINGS_MODULE = \"config.settings.test\"\n",
+    )
+    .unwrap();
+    assert!(pyrn_runner::discovery::project_needs_django_sqlite_template(root, None));
+    fs::remove_file(root.join("pytest.toml")).unwrap();
+    fs::write(
+        root.join(".pytest.toml"),
+        "[pytest]\naddopts = [\"-p\", \"pytest_django\"]\n",
+    )
+    .unwrap();
+    assert!(pyrn_runner::discovery::project_needs_django_sqlite_template(root, None));
+
+    let write_rel = |rel: &str, content: &str| {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    };
+
+    write_rel("models.py", "V = 1\n");
+    write_rel("apps.py", "APP = 1\n");
+    write_rel("migrations/0001_initial.py", "M = 1\n");
+    write_rel("migrations/0002_raw.sql", "CREATE VIEW v AS SELECT 1;\n");
+    write_rel("shop/apps.py", "SHOP_APP = 1\n");
+    write_rel("shop/models/__init__.py", "from .item import Item\n");
+    write_rel("shop/models/item.py", "class Item:\n    sku = 1\n");
+    write_rel("shop/migrations/0001_initial.py", "SM = 1\n");
+    write_rel("shop/migrations/0002_triggers.sql", "SELECT 1;\n");
+    write_rel("shop/fixtures/seed.json", "[{\"pk\": 1}]\n");
+    write_rel("config/settings/__init__.py", "");
+    write_rel("config/settings/base.py", "DEBUG = False\n");
+    write_rel("config/settings/test.py", "from .base import *\n");
+    write_rel(
+        "pytest.toml",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = \"config.settings.test\"\n",
+    );
+    write_rel(
+        "tests/test_unrelated.py",
+        "def test_ok():\n    assert True\n",
+    );
+
+    let mut prev = pyrn_runner::compute_migrations_hash(root, "python3");
+
+    // Unrelated test edits must NOT invalidate the SQLite template hash.
+    write_rel(
+        "tests/test_unrelated.py",
+        "def test_ok():\n    assert 1 + 1 == 2\n",
+    );
+    assert_eq!(
+        pyrn_runner::compute_migrations_hash(root, "python3"),
+        prev,
+        "unrelated test edits should not invalidate compute_migrations_hash"
+    );
+
+    // Every schema/settings/config input from #153 must change `compute_migrations_hash`.
+    for (rel, updated) in [
+        ("shop/models/item.py", "class Item:\n    sku = 2\n"),
+        ("shop/models/__init__.py", "from .item import Item  # v2\n"),
+        ("shop/apps.py", "SHOP_APP = 2\n"),
+        ("shop/migrations/0002_triggers.sql", "SELECT 2;\n"),
+        ("shop/fixtures/seed.json", "[{\"pk\": 2}]\n"),
+        ("models.py", "V = 2\n"),
+        ("apps.py", "APP = 2\n"),
+        ("migrations/0001_initial.py", "M = 2\n"),
+        ("migrations/0002_raw.sql", "CREATE VIEW v AS SELECT 2;\n"),
+        ("config/settings/base.py", "DEBUG = True\n"),
+        (
+            "config/settings/test.py",
+            "from .base import *\nEXTRA = 1\n",
+        ),
+        (
+            "pytest.toml",
+            "[pytest]\nDJANGO_SETTINGS_MODULE = \"config.settings.base\"\n",
+        ),
+        (
+            ".pytest.toml",
+            "[pytest]\naddopts = [\"-p\", \"pytest_django\", \"-q\"]\n",
+        ),
+    ] {
+        write_rel(rel, updated);
+        let next = pyrn_runner::compute_migrations_hash(root, "python3");
+        assert_ne!(
+            next, prev,
+            "editing '{rel}' must change compute_migrations_hash"
+        );
+        prev = next;
+    }
+}
+
+#[tokio::test]
+async fn multi_worker_cold_and_repeat_runs_clone_sqlite_templates_under_warnings_as_errors() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let mig_log = log_dir.path().join("migrations.log");
+
+    let write_rel = |rel: &str, content: &str| {
+        let p = repo.path().join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    };
+
+    write_rel(
+        "pytest.toml",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = \"config.settings.test\"\n",
+    );
+    write_rel("config/__init__.py", "");
+    write_rel("config/settings/__init__.py", "");
+    write_rel(
+        "config/settings/base.py",
+        &format!(
+            r#"import datetime
+import decimal
+import re
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+SECRET_KEY = "test-secret"
+INSTALLED_APPS = [
+    "django.contrib.contenttypes",
+    "shop.apps.ShopConfig",
+]
+DATABASES = {{
+    "default": {{
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(BASE_DIR / "db.sqlite3"),
+    }}
+}}
+MESSAGE_TAGS = {{40: "danger", 20: "info"}}
+SESSION_TTL = datetime.timedelta(minutes=15)
+ALLOWED_SCOPES = frozenset({{"read", "write"}})
+FEATURE_SET = {{"alpha", "beta"}}
+PRICE_CAP = decimal.Decimal("99.95")
+API_PATTERN = re.compile(r"^/api/v1/")
+RAW_MAGIC = b"pyrn-v3"
+MIGRATION_LOG_FILE = Path({mig_log_str:?})
+"#,
+            mig_log_str = mig_log.to_string_lossy().as_ref()
+        ),
+    );
+    write_rel("config/settings/test.py", "from .base import *\n");
+    write_rel("shop/__init__.py", "");
+    write_rel(
+        "shop/apps.py",
+        r#"from django.apps import AppConfig
+from django.conf import settings
+from django.db.models.signals import post_migrate
+
+def _on_post_migrate(sender, using, **kwargs):
+    if sender.label == "shop":
+        with open(settings.MIGRATION_LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"migrated:{using}\n")
+
+class ShopConfig(AppConfig):
+    name = "shop"
+    default_auto_field = "django.db.models.BigAutoField"
+
+    def ready(self):
+        post_migrate.connect(_on_post_migrate, weak=False)
+"#,
+    );
+    write_rel("shop/models/__init__.py", "from .item import Item\n");
+    write_rel(
+        "shop/models/item.py",
+        r#"from django.db import models
+
+class Item(models.Model):
+    title = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "shop"
+"#,
+    );
+    write_rel("shop/migrations/__init__.py", "");
+    write_rel(
+        "shop/migrations/0001_initial.py",
+        r#"from pathlib import Path
+from django.db import migrations, models
+
+SQL_PATH = Path(__file__).with_name("0001_seed.sql")
+
+def _run_sql_seed(apps, schema_editor):
+    sql = SQL_PATH.read_text(encoding="utf-8")
+    with schema_editor.connection.cursor() as cur:
+        cur.execute(sql)
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = []
+    operations = [
+        migrations.CreateModel(
+            name="Item",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False)),
+                ("title", models.CharField(max_length=64)),
+            ],
+        ),
+        migrations.RunPython(_run_sql_seed),
+    ]
+"#,
+    );
+    write_rel(
+        "shop/migrations/0001_seed.sql",
+        "INSERT INTO shop_item (title) VALUES ('seeded-v1');\n",
+    );
+
+    for idx in 0..4 {
+        write_rel(
+            &format!("tests/test_worker_{idx}.py"),
+            &format!(
+                r#"import os
+import time
+import pytest
+from shop.models import Item
+
+@pytest.mark.django_db
+def test_seeded_schema_{idx}():
+    time.sleep(0.08)
+    titles = list(Item.objects.values_list("title", flat=True))
+    assert titles == ["seeded-v1"]
+    Item.objects.create(title="ephemeral-{idx}")
+    assert os.environ.get("PYRN_WORKER_ID")
+"#
+            ),
+        );
+    }
+
+    let config = RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.path().to_path_buf()),
+        sqlite_template: true,
+        test_timeout_secs: 30,
+        extra_pytest_args: vec!["-W".to_owned(), "error".to_owned()],
+        ..RunConfig::default()
+    };
+
+    // Cold Run 1 with 2 parallel workers: Worker 0 builds once; Worker 1 clones via `.lock`.
+    let run1 = execute_cold_run(&config).await.unwrap();
+    assert_eq!(run1.exit_code, 0, "run1 failed: {run1:?}");
+    assert_eq!(run1.passed, 4, "run1 passed count: {run1:?}");
+    assert!(
+        run1.db_template_hits >= 1,
+        "expected sibling worker template clone hit on 2-worker cold run, got {run1:?}"
+    );
+    let mig_lines_1 = fs::read_to_string(&mig_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        mig_lines_1, 1,
+        "expected exactly 1 real migration execution across 2 workers, got {mig_lines_1}"
+    );
+
+    // Cold Run 2 with fresh WorkerSandboxes (`TMPDIR`, `PYRN_PORT_START`, `PYRN_WORKER_ID`):
+    // BOTH workers must hit the persisted SQLite template with 0 new migrations!
+    let run2 = execute_cold_run(&config).await.unwrap();
+    assert_eq!(run2.exit_code, 0, "run2 failed: {run2:?}");
+    assert_eq!(run2.passed, 4, "run2 passed count: {run2:?}");
+    assert!(
+        run2.db_template_hits >= 2,
+        "expected both workers to hit cached template on repeat cold run, got {run2:?}"
+    );
+    let mig_lines_2 = fs::read_to_string(&mig_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        mig_lines_2, 1,
+        "repeat cold run should perform 0 real migrations, got {mig_lines_2}"
+    );
+
+    // Editing raw `.sql` migration asset must invalidate the template and seed v2 data.
+    write_rel(
+        "shop/migrations/0001_seed.sql",
+        "INSERT INTO shop_item (title) VALUES ('seeded-v2');\n",
+    );
+    for idx in 0..4 {
+        write_rel(
+            &format!("tests/test_worker_{idx}.py"),
+            &format!(
+                r#"import time
+import pytest
+from shop.models import Item
+
+@pytest.mark.django_db
+def test_seeded_schema_{idx}():
+    time.sleep(0.08)
+    assert list(Item.objects.values_list("title", flat=True)) == ["seeded-v2"]
+"#
+            ),
+        );
+    }
+
+    let run3 = execute_cold_run(&config).await.unwrap();
+    assert_eq!(run3.exit_code, 0, "run3 after .sql edit failed: {run3:?}");
+    assert_eq!(run3.passed, 4, "run3 passed count: {run3:?}");
+    assert!(
+        run3.db_template_hits >= 1,
+        "expected sibling worker clone hit after .sql invalidation rebuild, got {run3:?}"
+    );
+    let mig_lines_3 = fs::read_to_string(&mig_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        mig_lines_3, 2,
+        "editing .sql migration asset must trigger exactly 1 fresh template migration"
+    );
+}
+
+#[tokio::test]
+async fn multi_worker_file_backed_test_name_and_per_test_migrate_share_templates() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+
+    let write_rel = |rel: &str, content: &str| {
+        let p = repo.path().join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    };
+
+    write_rel(
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\n",
+    );
+    write_rel(
+        "settings.py",
+        r#"import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+SECRET_KEY = "test"
+INSTALLED_APPS = ["django.contrib.contenttypes"]
+WORKER_TMP = Path(os.environ.get("TMPDIR") or os.environ.get("TEMP") or str(BASE_DIR))
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(BASE_DIR / "live.sqlite3"),
+        "TEST": {
+            "NAME": str(WORKER_TMP / "per_worker_test.sqlite3"),
+        },
+    }
+}
+"#,
+    );
+
+    for idx in 0..4 {
+        write_rel(
+            &format!("tests/test_file_clone_{idx}.py"),
+            &format!(
+                r#"import time
+import pytest
+from django.core.management import call_command
+from django.db import connections
+
+@pytest.mark.django_db
+def test_per_worker_file_db_{idx}():
+    time.sleep(0.08)
+    assert "django_content_type" in connections["default"].introspection.table_names()
+
+def test_per_test_owned_migrate_{idx}(tmp_path, django_db_blocker):
+    time.sleep(0.05)
+    owned_db = tmp_path / "owned_{idx}.sqlite3"
+    with django_db_blocker.unblock():
+        conn = connections["default"]
+        prev_conn_name = conn.settings_dict["NAME"]
+        prev_settings_name = conn.settings_dict.get("NAME")
+        conn.close()
+        conn.settings_dict["NAME"] = str(owned_db)
+        try:
+            call_command("migrate", verbosity=0)
+            assert "django_content_type" in conn.introspection.table_names()
+        finally:
+            conn.close()
+            conn.settings_dict["NAME"] = prev_conn_name
+            _ = prev_settings_name
+"#
+            ),
+        );
+    }
+
+    let config = RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.path().to_path_buf()),
+        sqlite_template: true,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    };
+
+    // Run 1 (2 workers, 4 `create_test_db` worker-file setups across 2 workers + 4 per-test `migrate` calls):
+    // 1 `create` miss + 1 `create` hit, and 1 `migrate` miss + 3 `migrate` hits => >= 4 hits!
+    let run1 = execute_cold_run(&config).await.unwrap();
+    assert_eq!(run1.exit_code, 0, "run1 failed: {run1:?}");
+    assert_eq!(run1.passed, 8, "run1 passed: {run1:?}");
+    assert!(
+        run1.db_template_hits >= 4,
+        "expected cross-worker file TEST.NAME + per-test migrate hits >= 4, got {run1:?}"
+    );
+
+    // Run 2: all 2 workers + all 4 per-test `migrate` calls hit cached templates => >= 6 hits!
+    let run2 = execute_cold_run(&config).await.unwrap();
+    assert_eq!(run2.exit_code, 0, "run2 failed: {run2:?}");
+    assert_eq!(run2.passed, 8, "run2 passed: {run2:?}");
+    assert!(
+        run2.db_template_hits >= 6,
+        "expected repeat cold run to hit both create and migrate templates (>= 6), got {run2:?}"
+    );
+}
+
+#[tokio::test]
+async fn nomigrations_model_schema_edits_invalidate_templates_and_bound_sidecars() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+
+    let write_rel = |rel: &str, content: &str| {
+        let p = repo.path().join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    };
+
+    write_rel(
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\n",
+    );
+    write_rel(
+        "settings.py",
+        r#"from pathlib import Path
+BASE_DIR = Path(__file__).resolve().parent
+SECRET_KEY = "test"
+INSTALLED_APPS = ["django.contrib.contenttypes", "catalog"]
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": ":memory:",
+    }
+}
+"#,
+    );
+    write_rel("catalog/__init__.py", "");
+    write_rel(
+        "catalog/models/__init__.py",
+        "from .product import Product\n",
+    );
+    write_rel(
+        "catalog/models/product.py",
+        r#"from django.db import models
+
+class Product(models.Model):
+    name = models.CharField(max_length=64)
+
+    class Meta:
+        app_label = "catalog"
+"#,
+    );
+
+    for idx in 0..2 {
+        write_rel(
+            &format!("tests/test_nomig_{idx}.py"),
+            &format!(
+                r#"import time
+import pytest
+from catalog.models import Product
+
+@pytest.mark.django_db
+def test_syncdb_v1_{idx}():
+    time.sleep(0.08)
+    p = Product.objects.create(name="widget-{idx}")
+    assert p.name == "widget-{idx}"
+"#
+            ),
+        );
+    }
+
+    let config = RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python.clone(),
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.path().to_path_buf()),
+        sqlite_template: true,
+        test_timeout_secs: 30,
+        extra_pytest_args: vec!["--nomigrations".to_owned()],
+        ..RunConfig::default()
+    };
+
+    let run1 = execute_cold_run(&config).await.unwrap();
+    assert_eq!(run1.exit_code, 0, "nomigrations run1 failed: {run1:?}");
+    assert_eq!(run1.passed, 2);
+    assert!(
+        run1.db_template_hits >= 1,
+        "expected --nomigrations multi-worker template hit on run1, got {run1:?}"
+    );
+
+    let run2 = execute_cold_run(&config).await.unwrap();
+    assert_eq!(run2.exit_code, 0, "nomigrations run2 failed: {run2:?}");
+    assert!(
+        run2.db_template_hits >= 2,
+        "expected --nomigrations repeat cold run hits >= 2, got {run2:?}"
+    );
+
+    // Plant > 8 stale `_v3_create_` snapshots plus orphaned `.meta.json` and `.lock` sidecars
+    // inside the runtime cache directory before triggering a schema-invalidating model edit.
+    let mig_hash = pyrn_runner::compute_migrations_hash(repo.path(), &python);
+    let layout = pyrn_runner::CacheLayout::prepare(
+        Some(cache.path()),
+        SlotRole::Agent,
+        repo.path(),
+        &python,
+        &mig_hash,
+    )
+    .unwrap();
+    let rt_dir = &layout.runtime_dir;
+    for i in 0..12u32 {
+        let hex64 = format!("{i:064x}");
+        let snap = rt_dir.join(format!(
+            "sqlite_template_v3_old{i:02}_v3_create_{hex64}.sqlite3"
+        ));
+        fs::write(&snap, b"stale-sqlite").unwrap();
+        fs::write(snap.with_extension("meta.json"), b"{}").unwrap();
+        fs::write(snap.with_extension("lock"), b"stale-lock").unwrap();
+    }
+    let orphan_meta = rt_dir.join(format!(
+        "sqlite_template_v3_orphan_v3_create_{}.meta.json",
+        "a".repeat(64)
+    ));
+    let orphan_lock = rt_dir.join(format!(
+        "sqlite_template_v3_orphan_v3_create_{}.lock",
+        "b".repeat(64)
+    ));
+    fs::write(&orphan_meta, b"{}").unwrap();
+    fs::write(&orphan_lock, br#"{"pid": 99999999, "created_ns": 1}"#).unwrap();
+
+    // Edit `catalog/models/product.py` (no migration files exist; `--nomigrations` syncdb schema).
+    write_rel(
+        "catalog/models/product.py",
+        r#"from django.db import models
+
+class Product(models.Model):
+    name = models.CharField(max_length=64)
+    sku = models.CharField(max_length=32, default="SKU-DEFAULT")
+
+    class Meta:
+        app_label = "catalog"
+"#,
+    );
+    for idx in 0..2 {
+        write_rel(
+            &format!("tests/test_nomig_{idx}.py"),
+            &format!(
+                r#"import time
+import pytest
+from catalog.models import Product
+
+@pytest.mark.django_db
+def test_syncdb_v2_{idx}():
+    time.sleep(0.08)
+    p = Product.objects.create(name="widget-{idx}", sku="SKU-{idx}")
+    assert p.sku == "SKU-{idx}"
+"#
+            ),
+        );
+    }
+
+    let run3 = execute_cold_run(&config).await.unwrap();
+    assert_eq!(
+        run3.exit_code, 0,
+        "nomigrations run3 after model column addition failed: {run3:?}"
+    );
+    assert_eq!(run3.passed, 2);
+    assert!(
+        run3.db_template_hits >= 1,
+        "expected sibling worker clone hit after nomigrations model edit, got {run3:?}"
+    );
+
+    // Verify stale `_v3_*.sqlite3` snapshots were bounded to <= 8 and orphaned sidecars were swept!
+    let remaining_sqlite: Vec<_> = fs::read_dir(rt_dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("sqlite_template_v3_") && name.ends_with(".sqlite3"))
+        .collect();
+    assert!(
+        !remaining_sqlite.is_empty() && remaining_sqlite.len() <= 8,
+        "expected bounded sqlite template snapshots (1..=8), found {}: {remaining_sqlite:?}",
+        remaining_sqlite.len()
+    );
+    assert!(
+        !orphan_meta.exists(),
+        "orphaned .meta.json sidecar should have been swept"
+    );
+    assert!(
+        !orphan_lock.exists(),
+        "orphaned .lock sidecar should have been swept"
+    );
+    let remaining_locks: Vec<_> = fs::read_dir(rt_dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("sqlite_template_v3_") && name.ends_with(".lock"))
+        .collect();
+    assert!(
+        remaining_locks.is_empty(),
+        "expected zero stale or orphaned .lock sidecars after run completion, found {remaining_locks:?}"
+    );
+    let remaining_metas: Vec<_> = fs::read_dir(rt_dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("sqlite_template_v3_") && name.ends_with(".meta.json"))
+        .collect();
+    for meta_name in &remaining_metas {
+        let expected_sqlite = meta_name.trim_end_matches(".meta.json").to_owned() + ".sqlite3";
+        assert!(
+            remaining_sqlite.contains(&expected_sqlite),
+            "every retained .meta.json must belong to a retained .sqlite3 snapshot, got orphan {meta_name}"
+        );
+    }
+}

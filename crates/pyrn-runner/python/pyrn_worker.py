@@ -1284,6 +1284,547 @@ def _looks_like_test_rel(rel_path: str) -> bool:
 # SQLite template cloning (both `:memory:` AND file-backed fresh SQLite DBs)
 # ---------------------------------------------------------------------------
 
+_MAX_SQLITE_TEMPLATES = 8
+_SQLITE_LOCK_STALE_NS = 60 * 1_000_000_000
+_SQLITE_TEMPLATE_IGNORED_ENV_KEYS = _IGNORED_TRACE_ENV_KEYS | frozenset(
+    {
+        "PYTEST_XDIST_WORKER",
+        "PYTEST_XDIST_WORKER_COUNT",
+        "PYTEST_XDIST_TESTRUNUID",
+        "PYTHONDONTWRITEBYTECODE",
+        "FORCE_COLOR",
+        "CLICOLOR_FORCE",
+    }
+)
+_EXTERNAL_APP_SCHEMA_DIGEST_CACHE: dict[str, str] = {}
+
+
+@contextlib.contextmanager
+def _without_active_tracer() -> Any:
+    """Temporarily suspend `_ACTIVE_TRACER` so internal template inspection leaves traces clean."""
+    global _ACTIVE_TRACER
+    saved = _ACTIVE_TRACER
+    _ACTIVE_TRACER = None
+    try:
+        yield
+    finally:
+        _ACTIVE_TRACER = saved
+
+
+def _untraced_env_get(key: str) -> str | None:
+    env_getitem = _ORIG_ENVIRON_GETITEM or type(os.environ).__getitem__
+    try:
+        return env_getitem(os.environ, key)
+    except KeyError:
+        return None
+
+
+def _normalize_sqlite_worker_str(raw: str, worker_tmp_prefixes: tuple[str, ...]) -> str:
+    """Normalize per-worker sandbox directory segments while preserving non-worker path differences."""
+    import re
+
+    out = raw
+    is_win = sys.platform == "win32"
+    out_cmp = out.lower() if is_win else out
+    for pref in worker_tmp_prefixes:
+        pref_cmp = pref.lower() if is_win else pref
+        if out_cmp == pref_cmp:
+            out = "<pyrn-worker-tmp>"
+            break
+        sep_slash = pref_cmp + "/"
+        sep_back = pref_cmp + "\\"
+        if out_cmp.startswith(sep_slash):
+            out = "<pyrn-worker-tmp>/" + out[len(sep_slash) :].replace("\\", "/")
+            break
+        if out_cmp.startswith(sep_back):
+            out = "<pyrn-worker-tmp>/" + out[len(sep_back) :].replace("\\", "/")
+            break
+    if "w" in out and "-" in out:
+        replaced = re.sub(
+            r"(^|[/\\])w\d+-[0-9a-fA-F]{4,32}(?=[/\\]|$)",
+            r"\1<pyrn-worker-sandbox>",
+            out,
+        )
+        if replaced != out:
+            out = replaced.replace("\\", "/")
+    return out
+
+
+def _collect_worker_tmp_prefixes() -> tuple[str, ...]:
+    """Return active per-worker sandbox temp roots when running inside a `pyrn` worker."""
+    worker_id = _untraced_env_get("PYRN_WORKER_ID") or _untraced_env_get("RUNNER_PROTO_WORKER_ID")
+    if not worker_id:
+        return ()
+    prefixes: list[str] = []
+    for env_key in ("TMPDIR", "TEMP", "TMP"):
+        raw = _untraced_env_get(env_key)
+        if not raw:
+            continue
+        for cand in (raw, os.path.abspath(raw), os.path.realpath(raw)):
+            trimmed = cand.rstrip("\\/")
+            if trimmed and trimmed not in prefixes:
+                prefixes.append(trimmed)
+    # Match longest prefix first so nested paths never partially match a shorter alias.
+    prefixes.sort(key=len, reverse=True)
+    return tuple(prefixes)
+
+
+def _replace_worker_id_in_leaf(path_str: str, worker_id: str) -> str:
+    if not worker_id or worker_id not in path_str:
+        return path_str
+    import re
+
+    norm_sep = path_str.replace("\\", "/")
+    parent_part, sep, leaf = norm_sep.rpartition("/")
+    new_leaf = re.sub(
+        rf"(?<![0-9A-Za-z]){re.escape(worker_id)}(?![0-9A-Za-z])",
+        "<pyrn-worker-id>",
+        leaf,
+    )
+    if new_leaf == leaf:
+        return path_str
+    return f"{parent_part}{sep}{new_leaf}" if sep else new_leaf
+
+
+def _normalize_db_target_name(
+    raw_name: Any,
+    worker_tmp_prefixes: tuple[str, ...],
+    worker_id: str,
+    *,
+    is_migrate_hook: bool,
+) -> Any:
+    if is_migrate_hook:
+        return "<sqlite-migrate-file>"
+    if isinstance(raw_name, os.PathLike):
+        raw_str = os.fsdecode(raw_name)
+        norm = _replace_worker_id_in_leaf(
+            _normalize_sqlite_worker_str(raw_str, worker_tmp_prefixes), worker_id
+        )
+        return Path(norm) if norm != raw_str else raw_name
+    if isinstance(raw_name, str):
+        norm = _replace_worker_id_in_leaf(
+            _normalize_sqlite_worker_str(raw_name, worker_tmp_prefixes), worker_id
+        )
+        return norm
+    return raw_name
+
+
+def _sqlite_effective_db_identity(
+    conn: Any,
+    worker_tmp_prefixes: tuple[str, ...],
+    *,
+    test_database_name: Any = None,
+    migrate_options: Any = None,
+) -> dict[str, Any]:
+    """Build normalized `DATABASES['default']` identity preserving non-worker DB differences."""
+    is_migrate_hook = migrate_options is not None
+    worker_id = (
+        _untraced_env_get("PYRN_WORKER_ID") or _untraced_env_get("RUNNER_PROTO_WORKER_ID") or ""
+    )
+    raw_conn_name = conn.settings_dict.get("NAME")
+    db_settings = dict(conn.settings_dict)
+    effective_name = test_database_name if test_database_name is not None else raw_conn_name
+    db_settings["NAME"] = _normalize_db_target_name(
+        effective_name,
+        worker_tmp_prefixes,
+        worker_id,
+        is_migrate_hook=is_migrate_hook,
+    )
+    raw_test_cfg = db_settings.get("TEST")
+    if isinstance(raw_test_cfg, dict):
+        test_cfg = dict(raw_test_cfg)
+        if "NAME" in test_cfg and test_cfg["NAME"] is not None:
+            same_as_migrate_target = is_migrate_hook and str(test_cfg["NAME"]) == str(raw_conn_name)
+            test_cfg["NAME"] = _normalize_db_target_name(
+                test_cfg["NAME"],
+                worker_tmp_prefixes,
+                worker_id,
+                is_migrate_hook=same_as_migrate_target,
+            )
+        db_settings["TEST"] = test_cfg
+    return db_settings
+
+
+def _hash_schema_tree_files(
+    base_dir: Path,
+    *,
+    allowed_suffixes: tuple[str, ...] | None = None,
+) -> list[tuple[str, str]]:
+    """Deterministically hash schema-relevant files under `base_dir` as `(rel_posix, blake2b_hex)`."""
+    import hashlib
+
+    if not base_dir.is_dir():
+        return []
+    collected: list[tuple[str, Path]] = []
+    _SKIP_SCHEMA_DIRS = frozenset(
+        {"__pycache__", "venv", "env", "node_modules", "site-packages", "build", "dist", "target"}
+    )
+    for root_dir, dirnames, filenames in os.walk(base_dir):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _SKIP_SCHEMA_DIRS and not d.startswith(".")
+        )
+        for fname in sorted(filenames):
+            if fname.endswith((".pyc", ".pyo")):
+                continue
+            if allowed_suffixes is not None and not fname.lower().endswith(allowed_suffixes):
+                continue
+            fpath = Path(root_dir) / fname
+            try:
+                rel = fpath.relative_to(base_dir).as_posix()
+            except ValueError:
+                rel = fname
+            collected.append((rel, fpath))
+    collected.sort(key=lambda item: item[0])
+    digests: list[tuple[str, str]] = []
+    for rel, fpath in collected:
+        try:
+            data = fpath.read_bytes()
+        except OSError:
+            continue
+        digests.append((rel, hashlib.blake2b(data, digest_size=20).hexdigest()))
+    return digests
+
+
+def _hash_single_app_schema(app_dir: Path) -> str:
+    import hashlib
+
+    h = hashlib.blake2b(digest_size=24)
+    for top_py in ("apps.py", "models.py"):
+        candidate = app_dir / top_py
+        if candidate.is_file():
+            with contextlib.suppress(OSError):
+                h.update(top_py.encode("utf-8") + b"\0")
+                h.update(hashlib.blake2b(candidate.read_bytes(), digest_size=20).digest())
+                h.update(b"\0")
+    for sub_name, suffixes in (
+        ("models", (".py",)),
+        ("migrations", None),
+        ("fixtures", (".json", ".yaml", ".yml", ".xml", ".sql")),
+    ):
+        for rel, file_hex in _hash_schema_tree_files(
+            app_dir / sub_name, allowed_suffixes=suffixes
+        ):
+            h.update(f"{sub_name}/{rel}\0{file_hex}\0".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _is_immutable_site_packages_app(app_dir_str: str, settings_obj: Any) -> bool:
+    norm = os.path.normcase(os.path.normpath(os.path.abspath(app_dir_str)))
+    tokens = (f"{os.sep}site-packages{os.sep}", f"{os.sep}dist-packages{os.sep}")
+    if not any(tok in (norm + os.sep) for tok in tokens):
+        return False
+    for local_root in (os.getcwd(), getattr(settings_obj, "BASE_DIR", None)):
+        if not local_root:
+            continue
+        with contextlib.suppress(Exception):
+            root_norm = os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(local_root))))
+            root_pref = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+            if norm == root_norm or norm.startswith(root_pref):
+                return False
+    return True
+
+
+def _compute_migrations_digest(settings_obj: Any) -> str:
+    """Hash installed Django apps' `models.py`, `models/*.py`, `apps.py`, `migrations/*`, and fixtures."""
+    import hashlib
+    import importlib.util
+    from django.apps import apps
+
+    h = hashlib.blake2b(b"pyrn.django-schema.v1\0", digest_size=32)
+    if apps.ready:
+        for app_cfg in sorted(apps.get_app_configs(), key=lambda a: a.label):
+            auto_field = str(getattr(app_cfg, "default_auto_field", "") or "")
+            h.update(f"app:{app_cfg.label}\0{app_cfg.name}\0{auto_field}\0".encode("utf-8"))
+            app_path = getattr(app_cfg, "path", None)
+            if isinstance(app_path, str) and app_path:
+                abs_app = os.path.abspath(app_path)
+                if _is_immutable_site_packages_app(abs_app, settings_obj):
+                    cached = _EXTERNAL_APP_SCHEMA_DIGEST_CACHE.get(abs_app)
+                    if cached is None:
+                        cached = _hash_single_app_schema(Path(abs_app))
+                        _EXTERNAL_APP_SCHEMA_DIGEST_CACHE[abs_app] = cached
+                    app_digest = cached
+                else:
+                    app_digest = _hash_single_app_schema(Path(abs_app))
+                h.update(f"dir:{app_digest}\0".encode("utf-8"))
+            models_mod = getattr(app_cfg, "models_module", None)
+            mod_file = getattr(models_mod, "__file__", None) if models_mod is not None else None
+            if isinstance(mod_file, str) and mod_file and os.path.isfile(mod_file):
+                if not (
+                    isinstance(app_path, str)
+                    and app_path
+                    and _is_under_dir(os.path.abspath(mod_file), os.path.abspath(app_path))
+                ):
+                    with contextlib.suppress(OSError):
+                        f_hex = hashlib.blake2b(Path(mod_file).read_bytes(), digest_size=20).hexdigest()
+                        h.update(f"ext_models:{f_hex}\0".encode("utf-8"))
+
+    mig_mods = getattr(settings_obj, "MIGRATION_MODULES", None)
+    if isinstance(mig_mods, dict):
+        for label, target_mod in sorted(mig_mods.items(), key=lambda kv: str(kv[0])):
+            if isinstance(target_mod, str) and target_mod:
+                with contextlib.suppress(Exception):
+                    spec = importlib.util.find_spec(target_mod)
+                    if spec is not None:
+                        if spec.submodule_search_locations:
+                            for loc in sorted(spec.submodule_search_locations):
+                                for rel, f_hex in _hash_schema_tree_files(Path(loc)):
+                                    h.update(f"mig_override:{label}:{rel}\0{f_hex}\0".encode("utf-8"))
+                        elif spec.origin and os.path.isfile(spec.origin):
+                            f_hex = hashlib.blake2b(
+                                Path(spec.origin).read_bytes(), digest_size=20
+                            ).hexdigest()
+                            h.update(f"mig_override_file:{label}\0{f_hex}\0".encode("utf-8"))
+
+    dsm = _untraced_env_get("DJANGO_SETTINGS_MODULE") or getattr(
+        settings_obj, "SETTINGS_MODULE", None
+    )
+    if isinstance(dsm, str) and dsm:
+        mod = sys.modules.get(dsm)
+        mod_file = getattr(mod, "__file__", None) if mod is not None else None
+        if isinstance(mod_file, str) and mod_file and os.path.isfile(mod_file):
+            mod_path = Path(mod_file).resolve()
+            cwd_resolved = Path(os.getcwd()).resolve()
+            is_settings_pkg = (
+                mod_path.parent != cwd_resolved
+                and (mod_path.parent / "__init__.py").is_file()
+                and (mod_path.name == "__init__.py" or mod_path.parent.name == "settings")
+            )
+            if is_settings_pkg:
+                for rel, f_hex in _hash_schema_tree_files(
+                    mod_path.parent, allowed_suffixes=(".py", ".toml", ".ini", ".cfg", ".json", ".yaml", ".yml")
+                ):
+                    h.update(f"settings_pkg:{rel}\0{f_hex}\0".encode("utf-8"))
+            else:
+                with contextlib.suppress(OSError):
+                    f_hex = hashlib.blake2b(mod_path.read_bytes(), digest_size=20).hexdigest()
+                    h.update(f"settings_file:{f_hex}\0".encode("utf-8"))
+
+    return h.hexdigest()
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = k32.OpenProcess(0x00100000, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == 5
+            try:
+                return bool(k32.WaitForSingleObject(handle, 0) == 0x00000102)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_active_sqlite_template_lock(lock_path: Path) -> bool:
+    """Return True iff `lock_path` is held by a live builder process within the freshness window."""
+    try:
+        raw = lock_path.read_bytes()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    try:
+        meta = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(meta, dict):
+        return False
+    pid = meta.get("pid")
+    created_ns = meta.get("created_ns")
+    if type(pid) is not int or type(created_ns) is not int:
+        return False
+    age_ns = time.time_ns() - created_ns
+    if age_ns > _SQLITE_LOCK_STALE_NS:
+        return False
+    return _is_pid_alive(pid)
+
+
+def _try_create_atomic_lock_file(lock_path: Path) -> bool:
+    payload = json.dumps({"pid": os.getpid(), "created_ns": time.time_ns()}).encode("utf-8")
+    tmp_lock = lock_path.with_name(f"{lock_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+    try:
+        fd = os.open(str(tmp_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_lock, lock_path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            # Fallback for filesystems without hardlink support (e.g. FAT/exFAT).
+            try:
+                fd2 = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    os.write(fd2, payload)
+                finally:
+                    os.close(fd2)
+                return True
+            except FileExistsError:
+                return False
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_lock.unlink()
+
+
+def _acquire_sqlite_template_lock(tpl_path: Path, timeout_s: float = 30.0) -> Path | None:
+    """Coordinate single-flight template construction across parallel workers."""
+    lock_path = tpl_path.with_suffix(".lock")
+    with contextlib.suppress(OSError):
+        tpl_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if tpl_path.is_file() and tpl_path.stat().st_size > 0:
+                return None
+        except OSError:
+            pass
+        try:
+            if _try_create_atomic_lock_file(lock_path):
+                return lock_path
+        except OSError:
+            return None
+        if not _is_active_sqlite_template_lock(lock_path):
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
+            continue
+        time.sleep(0.015)
+    return None
+
+
+def _sqlite_template_family_prefix(template_path: str | Path) -> str:
+    stem = Path(template_path).stem
+    if stem.startswith("sqlite_template_v3_"):
+        return "sqlite_template_v3_"
+    return f"{stem}_v3_"
+
+
+def _unlink_template_and_sidecars(sqlite_file: Path) -> None:
+    stem_base = sqlite_file.with_suffix("")
+    candidates = (
+        sqlite_file,
+        Path(f"{sqlite_file}-wal"),
+        Path(f"{sqlite_file}-shm"),
+        Path(f"{sqlite_file}-journal"),
+        Path(f"{sqlite_file}.meta.json"),
+        Path(f"{sqlite_file}.lock"),
+        Path(f"{stem_base}.meta.json"),
+        Path(f"{stem_base}.lock"),
+    )
+    for cand in candidates:
+        with contextlib.suppress(OSError):
+            cand.unlink()
+
+
+def _cleanup_stale_sqlite_templates(
+    template_path: str | Path,
+    *,
+    keep_path: Path | None = None,
+    max_keep: int = _MAX_SQLITE_TEMPLATES,
+) -> None:
+    """Bound `_v3_*.sqlite3` snapshots on disk and sweep orphaned `.meta.json`/`.lock` sidecars."""
+    base = Path(template_path)
+    parent = base.parent
+    if not parent.is_dir():
+        return
+    family_prefix = _sqlite_template_family_prefix(base)
+    max_keep = max(1, int(max_keep))
+    keep_resolved = None
+    if keep_path is not None:
+        with contextlib.suppress(OSError):
+            keep_resolved = os.path.normcase(os.path.abspath(str(keep_path)))
+
+    snapshots: list[tuple[int, Path, str]] = []
+    other_entries: list[tuple[str, Path]] = []
+    try:
+        with os.scandir(parent) as it:
+            for entry in it:
+                name = entry.name
+                if not name.startswith(family_prefix):
+                    continue
+                entry_path = Path(entry.path)
+                if (
+                    name.endswith(".sqlite3")
+                    and ("_v3_create_" in name or "_v3_migrate_" in name)
+                ):
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    norm_p = os.path.normcase(os.path.abspath(str(entry_path)))
+                    snapshots.append((st.st_mtime_ns, entry_path, norm_p))
+                else:
+                    other_entries.append((name, entry_path))
+    except OSError:
+        return
+
+    snapshots.sort(key=lambda item: item[0], reverse=True)
+    kept_norms: set[str] = set()
+    if keep_resolved is not None:
+        kept_norms.add(keep_resolved)
+    for _, snap_path, norm_p in snapshots:
+        if norm_p in kept_norms:
+            continue
+        if len(kept_norms) < max_keep:
+            kept_norms.add(norm_p)
+        else:
+            _unlink_template_and_sidecars(snap_path)
+
+    now_ns = time.time_ns()
+    for name, sidecar_path in other_entries:
+        owner_sqlite: Path | None = None
+        if name.endswith(".sqlite3.meta.json"):
+            owner_sqlite = Path(str(sidecar_path)[: -len(".meta.json")])
+        elif name.endswith(".meta.json"):
+            owner_sqlite = Path(str(sidecar_path)[: -len(".meta.json")] + ".sqlite3")
+        elif name.endswith(".sqlite3.lock"):
+            owner_sqlite = Path(str(sidecar_path)[: -len(".lock")])
+        elif name.endswith(".lock"):
+            owner_sqlite = Path(str(sidecar_path)[: -len(".lock")] + ".sqlite3")
+        elif name.endswith((".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal")):
+            for suf in ("-wal", "-shm", "-journal"):
+                if name.endswith(f".sqlite3{suf}"):
+                    owner_sqlite = Path(str(sidecar_path)[: -len(suf)])
+                    break
+        elif ".tmp." in name:
+            with contextlib.suppress(OSError):
+                st = sidecar_path.stat()
+                if now_ns - st.st_mtime_ns > _SQLITE_LOCK_STALE_NS:
+                    sidecar_path.unlink()
+            continue
+
+        if owner_sqlite is None:
+            continue
+        if name.endswith(".lock"):
+            if not _is_active_sqlite_template_lock(sidecar_path):
+                with contextlib.suppress(OSError):
+                    sidecar_path.unlink()
+            continue
+        owner_norm = os.path.normcase(os.path.abspath(str(owner_sqlite)))
+        if owner_norm in kept_norms and owner_sqlite.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            sidecar_path.unlink()
+
+
 def _snapshot_sqlite_connection(src_conn: Any, tpl_path: Path) -> None:
     """Atomically snapshot an open SQLite connection into `tpl_path`."""
     import sqlite3
@@ -1344,7 +1885,7 @@ def _clear_contenttype_cache() -> None:
         ContentType.objects.clear_cache()
 
 
-def _qualified_sqlite_template(
+def _sqlite_template_key(
     template_path: str,
     conn: Any,
     *,
@@ -1358,62 +1899,145 @@ def _qualified_sqlite_template(
     Only the digest is persisted; settings and environment values stay in memory.
     """
     try:
-        import hashlib
-        import django
-        from django.conf import settings
-        from django.db import connections, router
+        with _without_active_tracer():
+            import datetime
+            import decimal
+            import hashlib
+            import re
+            import warnings
+            import django
+            from django.conf import settings
+            from django.db import connections, router
 
-        if (
-            not template_path
-            or conn.alias != "default"
-            or set(settings.DATABASES) != {"default"}
-            or set(connections.settings) != {"default"}
-            or settings.DATABASE_ROUTERS
-            or router.routers
-            or conn.settings_dict.get("ENGINE") != "django.db.backends.sqlite3"
-            or conn.settings_dict.get("TEST", {}).get("MIRROR")
-        ):
-            return None
+            if (
+                not template_path
+                or conn.alias != "default"
+                or set(settings.DATABASES) != {"default"}
+                or set(connections.settings) != {"default"}
+                or settings.DATABASE_ROUTERS
+                or router.routers
+                or conn.settings_dict.get("ENGINE") != "django.db.backends.sqlite3"
+                or conn.settings_dict.get("TEST", {}).get("MIRROR")
+            ):
+                return None
 
-        def stable_value(value: Any) -> Any:
-            if value is None or type(value) in (str, int, float, bool):
-                return [type(value).__name__, value]
-            if isinstance(value, os.PathLike):
-                return ["path", os.fsdecode(value)]
-            if type(value) in (list, tuple):
-                return [type(value).__name__, [stable_value(item) for item in value]]
-            if type(value) is dict and all(type(key) is str for key in value):
-                return ["dict", {key: stable_value(item) for key, item in value.items()}]
-            raise TypeError("setting has no stable template identity")
+            worker_tmp_prefixes = _collect_worker_tmp_prefixes()
 
-        db_settings = dict(conn.settings_dict)
-        if test_database_name is not None:
-            # Django changes NAME to this value before executing test migrations.
-            db_settings["NAME"] = test_database_name
-        settings_values = {
-            name: getattr(settings, name) for name in dir(settings) if name.isupper()
-        }
-        settings_values["DATABASES"] = {"default": db_settings}
-        # Internal cache fingerprinting is not a test environment read. Use the
-        # tracer's saved getter so hashing cannot copy every value into its trace.
-        env_getitem = _ORIG_ENVIRON_GETITEM or type(os.environ).__getitem__
-        environment = {key: env_getitem(os.environ, key) for key in os.environ}
-        identity = {
-            "version": 3,
-            "django": django.get_version(),
-            "python": sys.version,
-            "alias": conn.alias,
-            "settings": stable_value(settings_values),
-            "environment": environment,
-            "migrate_options": stable_value(migrate_options),
-        }
-        payload = json.dumps(identity, sort_keys=True, allow_nan=False).encode("utf-8")
-        digest = hashlib.blake2b(payload, digest_size=32).hexdigest()
-        base = Path(template_path)
-        kind = "create" if migrate_options is None else "migrate"
-        return base.with_name(f"{base.stem}_v3_{kind}_{digest}.sqlite3")
+            def stable_value(value: Any) -> Any:
+                val_type = type(value)
+                if value is None or val_type in (int, float, bool):
+                    return [val_type.__name__, value]
+                if val_type is str:
+                    return ["str", _normalize_sqlite_worker_str(value, worker_tmp_prefixes)]
+                if val_type is bytes:
+                    return ["bytes", value.hex()]
+                if isinstance(value, os.PathLike):
+                    return [
+                        "path",
+                        _normalize_sqlite_worker_str(os.fsdecode(value), worker_tmp_prefixes),
+                    ]
+                if val_type is datetime.timedelta:
+                    return [
+                        "timedelta",
+                        [value.days, value.seconds, value.microseconds],
+                    ]
+                if val_type is decimal.Decimal:
+                    dec_t = value.as_tuple()
+                    return [
+                        "Decimal",
+                        [dec_t.sign, list(dec_t.digits), dec_t.exponent],
+                    ]
+                if val_type is re.Pattern:
+                    pat_repr = (
+                        ["bytes", value.pattern.hex()]
+                        if isinstance(value.pattern, bytes)
+                        else [
+                            "str",
+                            _normalize_sqlite_worker_str(value.pattern, worker_tmp_prefixes),
+                        ]
+                    )
+                    return ["Pattern", pat_repr, int(value.flags)]
+                if val_type in (list, tuple):
+                    return [val_type.__name__, [stable_value(item) for item in value]]
+                if val_type in (set, frozenset):
+                    encoded_items = []
+                    for item in value:
+                        sv = stable_value(item)
+                        encoded_items.append(
+                            (
+                                json.dumps(
+                                    sv, sort_keys=True, separators=(",", ":"), allow_nan=False
+                                ),
+                                sv,
+                            )
+                        )
+                    encoded_items.sort(key=lambda pair: pair[0])
+                    return [val_type.__name__, [pair[1] for pair in encoded_items]]
+                if val_type is dict and all(type(key) in (str, int, bool) for key in value):
+                    encoded_pairs = []
+                    for key, item in value.items():
+                        sk = stable_value(key)
+                        sv = stable_value(item)
+                        encoded_pairs.append(
+                            (
+                                json.dumps(
+                                    sk, sort_keys=True, separators=(",", ":"), allow_nan=False
+                                ),
+                                [sk, sv],
+                            )
+                        )
+                    encoded_pairs.sort(key=lambda pair: pair[0])
+                    return ["dict", [pair[1] for pair in encoded_pairs]]
+                if (
+                    getattr(val_type, "__module__", "") == "pytest_django.fixtures"
+                    and val_type.__name__ == "DisableMigrations"
+                ):
+                    return ["DisableMigrations", "pytest_django"]
+                raise TypeError("setting has no stable template identity")
+
+            db_settings = _sqlite_effective_db_identity(
+                conn,
+                worker_tmp_prefixes,
+                test_database_name=test_database_name,
+                migrate_options=migrate_options,
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", (DeprecationWarning, PendingDeprecationWarning))
+                settings_values = {
+                    name: getattr(settings, name)
+                    for name in dir(settings)
+                    if name.isupper()
+                }
+            settings_values["DATABASES"] = {"default": db_settings}
+            # Internal cache fingerprinting is not a test environment read. Use the
+            # tracer's saved getter and exclude per-worker/per-test volatile env vars.
+            env_getitem = _ORIG_ENVIRON_GETITEM or type(os.environ).__getitem__
+            environment = {
+                key: env_getitem(os.environ, key)
+                for key in os.environ
+                if key not in _SQLITE_TEMPLATE_IGNORED_ENV_KEYS
+            }
+            schema_digest = _compute_migrations_digest(settings)
+            identity = {
+                "version": 3,
+                "django": django.get_version(),
+                "python": sys.version,
+                "alias": conn.alias,
+                "schema_digest": schema_digest,
+                "settings": stable_value(settings_values),
+                "environment": environment,
+                "migrate_options": stable_value(migrate_options),
+            }
+            payload = json.dumps(identity, sort_keys=True, allow_nan=False).encode("utf-8")
+            digest = hashlib.blake2b(payload, digest_size=32).hexdigest()
+            base = Path(template_path)
+            kind = "create" if migrate_options is None else "migrate"
+            return base.with_name(f"{base.stem}_v3_{kind}_{digest}.sqlite3")
     except Exception:
         return None
+
+
+_qualified_sqlite_template = _sqlite_template_key
 
 
 def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> None:
@@ -1478,30 +2102,36 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
         )
         if tpl is None:
             return create_without_template()
-        if tpl.is_file() and tpl.stat().st_size > 0:
+
+        def try_clone_from_template() -> str | None:
+            if not (tpl.is_file() and tpl.stat().st_size > 0):
+                return None
             try:
-                if is_mem:
-                    self._create_test_db(verbosity, autoclobber, keepdb)
-                    self.connection.close()
-                    dj_settings.DATABASES[self.connection.alias]["NAME"] = test_database_name
-                    self.connection.settings_dict["NAME"] = test_database_name
-                    self.connection.ensure_connection()
+                with _without_active_tracer():
+                    if is_mem:
+                        self._create_test_db(verbosity, autoclobber, keepdb)
+                        self.connection.close()
+                        dj_settings.DATABASES[self.connection.alias]["NAME"] = test_database_name
+                        self.connection.settings_dict["NAME"] = test_database_name
+                        self.connection.ensure_connection()
 
-                    src_conn = sqlite3.connect(f"file:{tpl.as_posix()}?mode=ro", uri=True)
-                    try:
-                        src_conn.backup(self.connection.connection)
-                    finally:
-                        src_conn.close()
-                else:
-                    target_path = Path(str(test_database_name))
-                    self.connection.close()
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    _remove_sqlite_sidecars(target_path)
-                    shutil.copyfile(tpl, target_path)
-                    dj_settings.DATABASES[self.connection.alias]["NAME"] = test_database_name
-                    self.connection.settings_dict["NAME"] = test_database_name
-                    self.connection.ensure_connection()
+                        src_conn = sqlite3.connect(f"file:{tpl.as_posix()}?mode=ro", uri=True)
+                        try:
+                            src_conn.backup(self.connection.connection)
+                        finally:
+                            src_conn.close()
+                    else:
+                        target_path = Path(str(test_database_name))
+                        self.connection.close()
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        _remove_sqlite_sidecars(target_path)
+                        shutil.copyfile(tpl, target_path)
+                        dj_settings.DATABASES[self.connection.alias]["NAME"] = test_database_name
+                        self.connection.settings_dict["NAME"] = test_database_name
+                        self.connection.ensure_connection()
 
+                    with contextlib.suppress(OSError):
+                        os.utime(tpl, None)
                 _clear_contenttype_cache()
                 if serialize:
                     self.connection._test_serialized_contents = self.serialize_db_to_string()
@@ -1513,23 +2143,40 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
                 return test_database_name
             except Exception:
                 # Fail safe: fall back to full original migration creation.
+                return None
+
+        cloned = try_clone_from_template()
+        if cloned is not None:
+            return cloned
+
+        with _without_active_tracer():
+            held_lock = _acquire_sqlite_template_lock(tpl)
+        try:
+            cloned = try_clone_from_template()
+            if cloned is not None:
+                return cloned
+
+            result = create_without_template()
+
+            stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
+            stats["db_template_hit"] = False
+
+            # Save snapshot atomically for subsequent workers and future runs.
+            try:
+                self.connection.ensure_connection()
+                if tpl == _qualified_sqlite_template(template_path, self.connection):
+                    with _without_active_tracer():
+                        _snapshot_sqlite_connection(self.connection.connection, tpl)
+                        _cleanup_stale_sqlite_templates(template_path, keep_path=tpl)
+                    self.connection._pyrn_sqlite_snapshot = (tpl, self.connection.connection)
+            except Exception:
                 pass
 
-        result = create_without_template()
-
-        stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
-        stats["db_template_hit"] = False
-
-        # Save snapshot atomically for subsequent workers and future runs.
-        try:
-            self.connection.ensure_connection()
-            if tpl == _qualified_sqlite_template(template_path, self.connection):
-                _snapshot_sqlite_connection(self.connection.connection, tpl)
-                self.connection._pyrn_sqlite_snapshot = (tpl, self.connection.connection)
-        except Exception:
-            pass
-
-        return result
+            return result
+        finally:
+            if held_lock is not None:
+                with _without_active_tracer(), contextlib.suppress(OSError):
+                    held_lock.unlink()
 
     BaseDatabaseCreation.create_test_db = _patched_create_test_db  # type: ignore[method-assign]
     BaseDatabaseCreation._pyrn_patched = True  # type: ignore[attr-defined]
@@ -1576,7 +2223,9 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             return original_migrate_handle(self, *args, **options)
 
         db_path = Path(db_name)
-        if not _is_empty_sqlite_file(db_path, conn):
+        with _without_active_tracer():
+            is_empty = _is_empty_sqlite_file(db_path, conn)
+        if not is_empty:
             return original_migrate_handle(self, *args, **options)
 
         tpl_migrate = _qualified_sqlite_template(
@@ -1586,47 +2235,69 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             return original_migrate_handle(self, *args, **options)
 
         t0 = time.perf_counter()
-        if tpl_migrate.is_file() and tpl_migrate.stat().st_size > 0:
+
+        def try_clone_migrate_template() -> bool:
+            if not (tpl_migrate.is_file() and tpl_migrate.stat().st_size > 0):
+                return False
             try:
-                conn.close()
-                db_path.parent.mkdir(parents=True, exist_ok=True)
-                _remove_sqlite_sidecars(db_path)
-                shutil.copyfile(tpl_migrate, db_path)
+                with _without_active_tracer():
+                    conn.close()
+                    db_path.parent.mkdir(parents=True, exist_ok=True)
+                    _remove_sqlite_sidecars(db_path)
+                    shutil.copyfile(tpl_migrate, db_path)
+                    with contextlib.suppress(OSError):
+                        os.utime(tpl_migrate, None)
                 _clear_contenttype_cache()
                 stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
                 stats["db_template_hit"] = True
                 stats["db_template_hits"] += 1
-                return None
+                return True
             except Exception:
                 # Fail safe: run original migration cleanly.
+                return False
+
+        if try_clone_migrate_template():
+            return None
+
+        with _without_active_tracer():
+            held_lock = _acquire_sqlite_template_lock(tpl_migrate)
+        try:
+            if try_clone_migrate_template():
+                return None
+
+            in_template_build[0] = True
+            try:
+                res = original_migrate_handle(self, *args, **options)
+            finally:
+                in_template_build[0] = False
+
+            stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
+
+            # Atomically snapshot the freshly migrated file-backed SQLite DB.
+            try:
+                if tpl_migrate != _qualified_sqlite_template(
+                    template_path, conn, migrate_options=options
+                ):
+                    return res
+                with _without_active_tracer():
+                    if getattr(conn, "connection", None) is not None:
+                        _snapshot_sqlite_connection(conn.connection, tpl_migrate)
+                    elif db_path.is_file():
+                        src_conn = sqlite3.connect(str(db_path))
+                        try:
+                            _snapshot_sqlite_connection(src_conn, tpl_migrate)
+                        finally:
+                            src_conn.close()
+                    if tpl_migrate.is_file():
+                        _cleanup_stale_sqlite_templates(template_path, keep_path=tpl_migrate)
+            except Exception:
                 pass
 
-        in_template_build[0] = True
-        try:
-            res = original_migrate_handle(self, *args, **options)
+            return res
         finally:
-            in_template_build[0] = False
-
-        stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
-
-        # Atomically snapshot the freshly migrated file-backed SQLite DB.
-        try:
-            if tpl_migrate != _qualified_sqlite_template(
-                template_path, conn, migrate_options=options
-            ):
-                return res
-            if getattr(conn, "connection", None) is not None:
-                _snapshot_sqlite_connection(conn.connection, tpl_migrate)
-            elif db_path.is_file():
-                src_conn = sqlite3.connect(str(db_path))
-                try:
-                    _snapshot_sqlite_connection(src_conn, tpl_migrate)
-                finally:
-                    src_conn.close()
-        except Exception:
-            pass
-
-        return res
+            if held_lock is not None:
+                with _without_active_tracer(), contextlib.suppress(OSError):
+                    held_lock.unlink()
 
     MigrateCommand.handle = _patched_migrate_handle  # type: ignore[method-assign]
     MigrateCommand._pyrn_patched = True  # type: ignore[attr-defined]
@@ -1657,13 +2328,14 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
             return
         if conn.connection is None:
             return
-        with contextlib.suppress(Exception):
-            conn.connection.rollback()
-        src_conn = sqlite3.connect(f"file:{tpl.as_posix()}?mode=ro", uri=True)
-        try:
-            src_conn.backup(conn.connection)
-        finally:
-            src_conn.close()
+        with _without_active_tracer():
+            with contextlib.suppress(Exception):
+                conn.connection.rollback()
+            src_conn = sqlite3.connect(f"file:{tpl.as_posix()}?mode=ro", uri=True)
+            try:
+                src_conn.backup(conn.connection)
+            finally:
+                src_conn.close()
         _clear_contenttype_cache()
     except Exception:
         pass

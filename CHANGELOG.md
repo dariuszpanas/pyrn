@@ -21,6 +21,17 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Restore cross-worker, repeat-cold-run, and per-test `migrate` SQLite template reuse by excluding
+  `WorkerSandbox` volatile environment variables and `PYTEST_CURRENT_TEST`, normalizing per-worker
+  sandbox/worker-ID database paths and empty `migrate` target filenames, coordinating parallel cold
+  template builds via atomic `.lock` single-flight guards, preserving an in-memory reset source on
+  live `:memory:` connections across snapshot eviction, supporting `set`, `frozenset`, `timedelta`,
+  `Decimal`, `re.Pattern`, `bytes`, `int`/`str`/`bool`-keyed dicts, and `pytest-django`
+  `--nomigrations` settings while suppressing Django deprecation warnings under `-W error`,
+  broadening Rust and worker schema digests (`models/` packages, `apps.py`, `.sql` and fixture
+  assets, root `models.py`/`migrations/`, split `settings/` packages, and
+  `pytest.toml`/`.pytest.toml`), and bounding stale `_v3_create_*`/`_v3_migrate_*` snapshots and
+  orphaned `.meta.json`/`.lock` sidecars (`#153`).
 - Resolve `DJANGO_SETTINGS_MODULE` (from `GraphConfig`, `PlanOptions`, environment values, and
   pytest configuration files) with its package `__init__.py` ancestors and settings-package
   submodules into `django_conf_files`, hash the effective settings module in
