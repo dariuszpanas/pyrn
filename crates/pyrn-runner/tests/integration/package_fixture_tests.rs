@@ -981,3 +981,389 @@ def plain_pkg_fix():
         "each worker must set up the fixture at most once: {plain_2w_events:?}"
     );
 }
+
+#[test]
+fn ordinary_pytest_configure_and_session_plugins_do_not_collapse_package_files() {
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path();
+
+    // Helper script with a `__main__` guard that calls a non-stdlib function: importing from it
+    // must not taint package fixture ownership.
+    write_repo_file(repo, "scripts/__init__.py", "");
+    write_repo_file(
+        repo,
+        "scripts/require_env.py",
+        r#"def require_env() -> None:
+    pass
+
+if __name__ == "__main__":
+    require_env()
+"#,
+    );
+    // Global plugin loaded via `pytest_plugins`: even if it defines a `scope="package"` fixture,
+    // `pytest_cmdline_main`, `pytest_configure`, and `pytest.StashKey()`, pytest attaches non-
+    // conftest plugin fixtures to `Session`, not to `Package("tests")`.
+    write_repo_file(
+        repo,
+        "scripts/taxonomy_plugin.py",
+        r#"import pytest
+
+_STATE_KEY: pytest.StashKey[object] = pytest.StashKey()
+
+def pytest_cmdline_main(config):
+    return None
+
+def pytest_configure(config):
+    config.stash[_STATE_KEY] = {"ok": True}
+
+@pytest.fixture(scope="package", autouse=True)
+def plugin_session_scoped_pkg_fixture():
+    yield "session-lifetime"
+"#,
+    );
+
+    // Package `tests/__init__.py` + Django-style `tests/conftest.py` with `settings.configure`,
+    // `django.setup()`, non-conftest named `pluginmanager.register`, `pytest.StashKey()`,
+    // `pytest_plugins`, and `from django.conf import settings`.
+    write_repo_file(repo, "tests/__init__.py", "");
+    write_repo_file(repo, "tests/unit/__init__.py", "");
+    write_repo_file(
+        repo,
+        "tests/conftest.py",
+        r#"import os
+import pytest
+from django.conf import settings
+from scripts.require_env import require_env
+
+pytest_plugins = ("scripts.taxonomy_plugin",)
+_LOCK_KEY: pytest.StashKey[object] = pytest.StashKey()
+
+class _OrderingPlugin:
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, config, items):
+        return None
+
+def pytest_configure(config: object) -> None:
+    if isinstance(config, pytest.Config):
+        config.addinivalue_line("markers", "tooling: tooling checks")
+        if not config.pluginmanager.has_plugin("custom_ordering"):
+            config.pluginmanager.register(
+                _OrderingPlugin(),
+                name="custom_ordering",
+            )
+    if not settings.configured and not os.environ.get("DJANGO_SETTINGS_MODULE"):
+        settings.configure(DEBUG=True)
+    import django
+    django.setup()
+
+@pytest.fixture(autouse=True)
+def _reset_caches():
+    return None
+"#,
+    );
+
+    // Include string-literal `"settings.md"`, `settings` fixture param, and `require_env` import
+    // to confirm none of those trigger spurious `package_fixture_roots`.
+    write_repo_file(
+        repo,
+        "tests/unit/test_alpha.py",
+        "DOC = 'reference/settings.md'\ndef test_alpha():\n    assert DOC.endswith('settings.md')\n",
+    );
+    write_repo_file(
+        repo,
+        "tests/unit/test_beta.py",
+        "def test_beta(settings):\n    assert settings is not None\n",
+    );
+    write_repo_file(
+        repo,
+        "tests/unit/test_gamma.py",
+        "from scripts.require_env import require_env\ndef test_gamma():\n    require_env()\n",
+    );
+
+    let (discovered, _) = discover_test_files_with_options(
+        repo,
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover");
+    assert_eq!(discovered.len(), 3, "discovered: {discovered:?}");
+    for f in &discovered {
+        assert!(
+            f.package_fixture_roots.is_empty(),
+            "{} must not collapse into a package root: {:?}",
+            f.rel_path,
+            f.package_fixture_roots
+        );
+        // Intra-file sharding must still stay conservatively disabled for dynamic `pytest_configure`.
+        assert!(
+            f.has_module_fixture,
+            "{} must keep has_module_fixture=true (intra-file sharding pinned)",
+            f.rel_path
+        );
+    }
+
+    let (_queue, hermetic_units, sqlite_units) =
+        AffinityWorkQueue::build(&discovered, &TimingHistory::default(), 4, false, None, None);
+    assert_eq!(
+        hermetic_units + sqlite_units,
+        3,
+        "expected 3 separate parallel WorkUnits, got hermetic={hermetic_units} sqlite={sqlite_units}"
+    );
+}
+
+#[test]
+fn decorated_and_default_none_pytest_configure_stay_parallel_while_risky_constructs_fail_closed() {
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path();
+
+    let parallel_cases: &[(&str, &str)] = &[
+        (
+            "hookimpl_ok",
+            "import pytest\n\n@pytest.hookimpl(tryfirst=True)\ndef pytest_configure(config=None):\n    x = 1 + 1\n",
+        ),
+        (
+            "positional_pm_name",
+            "class _P: pass\ndef pytest_configure(config):\n    config.pluginmanager.register(_P(), 'named_plugin')\n",
+        ),
+        (
+            "kw_reordered_pm_name",
+            "class _P: pass\ndef pytest_configure(config):\n    config.pluginmanager.register(name='named_plugin', plugin=_P())\n",
+        ),
+        (
+            "ext_import_unrequested",
+            "from some_ext_pkg import ext_symbol\n\ndef pytest_configure(config):\n    ext_symbol.configure()\n",
+        ),
+    ];
+
+    let fail_closed_cases: &[(&str, &str)] = &[
+        (
+            "real_pkg_autouse",
+            "import pytest\n\n@pytest.fixture(scope='package', autouse=True)\ndef pkg_auto():\n    yield 1\n",
+        ),
+        (
+            "dynamic_scope",
+            "import pytest\n\ndef _pick(fixture_name, config):\n    return 'package'\n\n@pytest.fixture(scope=_pick, autouse=True)\ndef dyn_fx():\n    yield 1\n",
+        ),
+        (
+            "unresolved_wildcard",
+            "from missing_external_fixtures import *\n",
+        ),
+        (
+            "configure_globals_mutation",
+            "def pytest_configure(config):\n    globals()['dyn'] = object()\n",
+        ),
+        (
+            "decorated_configure_globals",
+            "import pytest\n\n@pytest.hookimpl(tryfirst=True)\ndef pytest_configure(config):\n    globals()['dyn'] = object()\n",
+        ),
+        (
+            "configure_inline_setattr",
+            "import sys\ndef pytest_configure(config): setattr(sys.modules[__name__], 'dyn', 1)\n",
+        ),
+        (
+            "pm_consider_conftest",
+            "def pytest_configure(config):\n    config.pluginmanager.consider_conftest(object(), 'tests/pm_consider_conftest/conftest.py')\n",
+        ),
+        (
+            "pm_register_conftest_name",
+            "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='tests/pm_register_conftest_name/conftest.py')\n",
+        ),
+        (
+            "pm_register_conftest_name_upper",
+            "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='tests/CONFTEST.PY')\n",
+        ),
+        (
+            "pm_register_escaped_name",
+            "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='tests/conftest\\x2epy')\n",
+        ),
+        (
+            "pm_register_missing_name",
+            "def pytest_configure(config):\n    config.pluginmanager.register(object())\n",
+        ),
+        (
+            "pm_register_dynamic_name",
+            "def pytest_configure(config):\n    n = 'dyn'\n    config.pluginmanager.register(object(), name=n)\n",
+        ),
+        (
+            "pm_aliased",
+            "def pytest_configure(config):\n    pm = config.pluginmanager\n    pm.import_plugin('extra')\n",
+        ),
+        (
+            "direct_fixturemanager",
+            "def pytest_configure(config):\n    _ = config._fixturemanager\n",
+        ),
+        (
+            "usefixtures_with_pkg_fixture",
+            "import pytest\n\n@pytest.fixture(scope='package')\ndef opt_pkg():\n    yield 1\n\ndef pytest_configure(config):\n    config.addinivalue_line('usefixtures', 'opt_pkg')\n",
+        ),
+        (
+            "dynamic_configure_with_pkg_fixture",
+            "import pytest\nfrom ext_setup import init_cfg\n\n@pytest.fixture(scope='package')\ndef opt_pkg():\n    yield 1\n\ndef pytest_configure(config):\n    init_cfg(config)\n",
+        ),
+        (
+            "usefixtures_with_unresolved_import",
+            "from ext_pkg import maybe_pkg\n\ndef pytest_configure(config):\n    config.addinivalue_line('usefixtures', 'maybe_pkg')\n",
+        ),
+        (
+            "custom_decorator_on_configure",
+            "def wrap(fn):\n    return fn\n\n@wrap\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "default_call_on_configure",
+            "def evil():\n    return None\n\ndef pytest_configure(config=evil()):\n    pass\n",
+        ),
+        (
+            "module_getattr",
+            "def __getattr__(name):\n    raise AttributeError(name)\n",
+        ),
+        (
+            "module_opaque_factory",
+            "def make_fx():\n    return None\n\nguard = make_fx()\n",
+        ),
+        (
+            "main_guard_else_branch",
+            "if __name__ == '__main__':\n    pass\nelse:\n    globals()['dyn'] = 1\n",
+        ),
+        (
+            "shadowed_dunder_name_main_guard",
+            "__name__ = '__main__'\nif __name__ == '__main__':\n    globals()['dyn'] = 1\n",
+        ),
+    ];
+
+    for (name, conftest_src) in parallel_cases.iter().chain(fail_closed_cases.iter()) {
+        write_repo_file(repo, &format!("tests/{name}/__init__.py"), "");
+        write_repo_file(repo, &format!("tests/{name}/conftest.py"), conftest_src);
+        write_repo_file(
+            repo,
+            &format!("tests/{name}/test_a.py"),
+            "NOTE = 'ext_symbol.md'\ndef test_a():\n    assert NOTE\n",
+        );
+        write_repo_file(
+            repo,
+            &format!("tests/{name}/test_b.py"),
+            "def test_b():\n    assert True\n",
+        );
+    }
+    // In `ext_import_unrequested`, add a third file that explicitly requests `ext_symbol` as a
+    // fixture param: ONLY explicit requesters should bind to `tests/ext_import_unrequested`.
+    write_repo_file(
+        repo,
+        "tests/ext_import_unrequested/test_req.py",
+        "def test_req(ext_symbol):\n    assert ext_symbol is not None\n",
+    );
+
+    let (discovered, _) = discover_test_files_with_options(
+        repo,
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover");
+    let find = |rel: &str| {
+        discovered
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    };
+
+    for (name, _) in parallel_cases {
+        for leaf in ["test_a.py", "test_b.py"] {
+            let rel = format!("tests/{name}/{leaf}");
+            assert!(
+                find(&rel).package_fixture_roots.is_empty(),
+                "parallel case `{rel}` unexpectedly got package_fixture_roots={:?}",
+                find(&rel).package_fixture_roots
+            );
+        }
+    }
+    assert_eq!(
+        find("tests/ext_import_unrequested/test_req.py").package_fixture_roots,
+        vec!["tests/ext_import_unrequested".to_owned()],
+        "explicit fixture request for unresolved external import must still fail closed"
+    );
+
+    for (name, _) in fail_closed_cases {
+        let expected = vec![format!("tests/{name}")];
+        for leaf in ["test_a.py", "test_b.py"] {
+            let rel = format!("tests/{name}/{leaf}");
+            assert_eq!(
+                find(&rel).package_fixture_roots,
+                expected,
+                "fail-closed case `{rel}` must retain package_fixture_roots={expected:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_pytest_configure_package_runs_files_in_parallel_across_workers() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+
+    write_repo_file(&repo, "tests/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/conftest.py",
+        r#"import pytest
+
+_KEY: pytest.StashKey[bool] = pytest.StashKey()
+
+class _NoopPlugin:
+    def pytest_collection_modifyitems(self, items):
+        return None
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "unit: unit test")
+    if not config.pluginmanager.has_plugin("noop_ordering"):
+        config.pluginmanager.register(_NoopPlugin(), name="noop_ordering")
+    config.stash[_KEY] = True
+"#,
+    );
+    for leaf in ["a", "b", "c"] {
+        write_repo_file(
+            &repo,
+            &format!("tests/test_{leaf}.py"),
+            &format!("import time\ndef test_{leaf}():\n    time.sleep(0.05)\n    assert True\n"),
+        );
+    }
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let cfg = RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(3),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+
+    let rep = execute_cold_run(&cfg).await.expect("parallel cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 3);
+    assert_eq!(
+        rep.workers_requested, 3,
+        "expected 3 workers requested, report: {rep:?}"
+    );
+    assert_ne!(
+        rep.worker_limit_reason, "scheduled_units",
+        "must not collapse to scheduled_units limit, report: {rep:?}"
+    );
+    assert_eq!(
+        rep.worker_stats.len(),
+        3,
+        "expected 3 active workers spawned, report: {rep:?}"
+    );
+    let distinct_workers: BTreeSet<&str> =
+        rep.results.iter().map(|r| r.worker_id.as_str()).collect();
+    assert!(
+        distinct_workers.len() >= 2,
+        "expected files to run across multiple workers, got {distinct_workers:?}"
+    );
+}
