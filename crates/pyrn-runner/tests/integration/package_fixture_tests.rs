@@ -1132,12 +1132,40 @@ fn decorated_and_default_none_pytest_configure_stay_parallel_while_risky_constru
             "class _P: pass\ndef pytest_configure(config):\n    config.pluginmanager.register(name='named_plugin', plugin=_P())\n",
         ),
         (
-            "ext_import_unrequested",
-            "from some_ext_pkg import ext_symbol\n\ndef pytest_configure(config):\n    ext_symbol.configure()\n",
+            "known_ext_frameworks",
+            "from django.conf import settings\nfrom dj_database_url import parse\nfrom rest_framework.test import APIClient\nfrom pydantic import BaseModel\nfrom fastapi import FastAPI\nfrom starlette.testclient import TestClient\nfrom sqlalchemy import create_engine\n\ndef pytest_configure(config):\n    settings.configure(DEBUG=True)\n",
         ),
     ];
 
     let fail_closed_cases: &[(&str, &str)] = &[
+        (
+            "unresolved_named_import_with_configure",
+            "from shared_fixtures import package_resource\n\ndef pytest_configure(config):\n    x = 1\n",
+        ),
+        (
+            "unresolved_named_import_plain",
+            "from shared_fixtures import package_resource\n",
+        ),
+        (
+            "sqlalchemy_testing_submodule",
+            "from sqlalchemy.testing.fixtures import TestBase\n",
+        ),
+        (
+            "sqlalchemy_testing_attr",
+            "from sqlalchemy import testing\n",
+        ),
+        (
+            "unresolved_pytest_plugins",
+            "pytest_plugins = ('missing_ext_plugin',)\n",
+        ),
+        (
+            "dynamic_pytest_plugins",
+            "def _plugs():\n    return ()\npytest_plugins = _plugs()\n",
+        ),
+        (
+            "mutated_pytest_plugins",
+            "pytest_plugins = []\npytest_plugins.append('extra_plug')\n",
+        ),
         (
             "real_pkg_autouse",
             "import pytest\n\n@pytest.fixture(scope='package', autouse=True)\ndef pkg_auto():\n    yield 1\n",
@@ -1238,7 +1266,7 @@ fn decorated_and_default_none_pytest_configure_stay_parallel_while_risky_constru
         write_repo_file(
             repo,
             &format!("tests/{name}/test_a.py"),
-            "NOTE = 'ext_symbol.md'\ndef test_a():\n    assert NOTE\n",
+            "def test_a():\n    assert True\n",
         );
         write_repo_file(
             repo,
@@ -1246,13 +1274,6 @@ fn decorated_and_default_none_pytest_configure_stay_parallel_while_risky_constru
             "def test_b():\n    assert True\n",
         );
     }
-    // In `ext_import_unrequested`, add a third file that explicitly requests `ext_symbol` as a
-    // fixture param: ONLY explicit requesters should bind to `tests/ext_import_unrequested`.
-    write_repo_file(
-        repo,
-        "tests/ext_import_unrequested/test_req.py",
-        "def test_req(ext_symbol):\n    assert ext_symbol is not None\n",
-    );
 
     let (discovered, _) = discover_test_files_with_options(
         repo,
@@ -1279,11 +1300,6 @@ fn decorated_and_default_none_pytest_configure_stay_parallel_while_risky_constru
             );
         }
     }
-    assert_eq!(
-        find("tests/ext_import_unrequested/test_req.py").package_fixture_roots,
-        vec!["tests/ext_import_unrequested".to_owned()],
-        "explicit fixture request for unresolved external import must still fail closed"
-    );
 
     for (name, _) in fail_closed_cases {
         let expected = vec![format!("tests/{name}")];
@@ -1366,4 +1382,245 @@ def pytest_configure(config):
         distinct_workers.len() >= 2,
         "expected files to run across multiple workers, got {distinct_workers:?}"
     );
+}
+
+#[test]
+fn pytest_plugins_conftest_registration_and_in_repo_shadow_imports_fail_closed() {
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path();
+
+    write_repo_file(repo, "plugs/__init__.py", "");
+    write_repo_file(
+        repo,
+        "plugs/reg_conftest.py",
+        r#"class Extras:
+    pass
+
+def register_extras(config):
+    config.pluginmanager.register(Extras(), name="tests/direct_reg/conftest.py")
+
+def pytest_configure(config):
+    register_extras(config)
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/consider_cf.py",
+        r#"def pytest_configure(config):
+    config.pluginmanager.consider_conftest(object(), "tests/consider_cf/conftest.py")
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/transitive_reg.py",
+        "pytest_plugins = ('plugs.reg_conftest',)\n",
+    );
+    // Plugin with its own session-scoped `scope="package"` fixture, local opaque factory, and
+    // non-conftest named registration must NOT collapse package directories.
+    write_repo_file(
+        repo,
+        "plugs/safe_session.py",
+        r#"import pytest
+
+def _make_local():
+    return object()
+
+LOCAL_OBJ = _make_local()
+
+class _Helper:
+    pass
+
+def pytest_configure(config):
+    config.pluginmanager.register(_Helper(), name="safe_session_helper")
+
+@pytest.fixture(scope="package", autouse=True)
+def session_pkg():
+    yield 1
+"#,
+    );
+    // Mixed in-repo helper: imports an unresolved external symbol alongside a clean plain `def`.
+    write_repo_file(
+        repo,
+        "plugs/mixed_helper.py",
+        r#"from shared_fixtures import package_resource
+
+def clean_helper() -> int:
+    return 42
+"#,
+    );
+
+    for (name, conftest_src) in [
+        ("direct_reg", "pytest_plugins = ('plugs.reg_conftest',)\n"),
+        ("consider_cf", "pytest_plugins = ('plugs.consider_cf',)\n"),
+        (
+            "transitive_reg",
+            "pytest_plugins = ('plugs.transitive_reg',)\n",
+        ),
+        (
+            "helper_import_reg",
+            "from plugs.reg_conftest import register_extras\n\ndef pytest_configure(config):\n    register_extras(config)\n",
+        ),
+        (
+            "helper_attr_reg",
+            "import plugs.reg_conftest as rc\nreg = rc.register_extras\n\ndef pytest_configure(config):\n    reg(config)\n",
+        ),
+        (
+            "reexported_unresolved",
+            "from plugs.mixed_helper import package_resource\n",
+        ),
+        ("safe_session", "pytest_plugins = ('plugs.safe_session',)\n"),
+        (
+            "clean_from_mixed",
+            "from plugs.mixed_helper import clean_helper\n",
+        ),
+    ] {
+        write_repo_file(repo, &format!("tests/{name}/__init__.py"), "");
+        write_repo_file(repo, &format!("tests/{name}/conftest.py"), conftest_src);
+        write_repo_file(
+            repo,
+            &format!("tests/{name}/test_a.py"),
+            "def test_a():\n    assert True\n",
+        );
+        write_repo_file(
+            repo,
+            &format!("tests/{name}/test_b.py"),
+            "def test_b():\n    assert True\n",
+        );
+    }
+
+    let (discovered, _) = discover_test_files_with_options(
+        repo,
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover");
+    let find = |rel: &str| {
+        discovered
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    };
+
+    for name in [
+        "direct_reg",
+        "consider_cf",
+        "transitive_reg",
+        "helper_import_reg",
+        "helper_attr_reg",
+        "reexported_unresolved",
+    ] {
+        let expected = vec![format!("tests/{name}")];
+        assert_eq!(
+            find(&format!("tests/{name}/test_a.py")).package_fixture_roots,
+            expected,
+            "`{name}` must preserve fail-closed package ownership"
+        );
+        assert_eq!(
+            find(&format!("tests/{name}/test_b.py")).package_fixture_roots,
+            expected,
+            "`{name}` must preserve fail-closed package ownership"
+        );
+    }
+    for name in ["safe_session", "clean_from_mixed"] {
+        assert!(
+            find(&format!("tests/{name}/test_a.py"))
+                .package_fixture_roots
+                .is_empty(),
+            "`{name}` must stay parallel across files"
+        );
+    }
+
+    // Root `conftest.py` loading a `pytest_plugins` module that registers a `conftest.py` plugin
+    // must protect enclosing child `Package` directories even without a child `conftest.py`.
+    let tmp_root = tempfile::tempdir().expect("temp root conftest repo");
+    let root_repo = tmp_root.path();
+    write_repo_file(
+        root_repo,
+        "root_plug.py",
+        r#"def pytest_configure(config):
+    config.pluginmanager.register(object(), name="tests/conftest.py")
+"#,
+    );
+    write_repo_file(
+        root_repo,
+        "conftest.py",
+        "pytest_plugins = ('root_plug',)\n",
+    );
+    write_repo_file(root_repo, "tests/__init__.py", "");
+    write_repo_file(
+        root_repo,
+        "tests/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        root_repo,
+        "tests/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+    let (root_disc, _) = discover_test_files_with_options(
+        root_repo,
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover root_repo");
+    assert_eq!(root_disc.len(), 2);
+    for f in &root_disc {
+        assert_eq!(
+            f.package_fixture_roots,
+            vec!["tests".to_owned()],
+            "root conftest plugin registration must fail closed on child package: {f:?}"
+        );
+    }
+
+    // An in-repo module shadowing a known external framework name (e.g. `rest_framework/test.py`)
+    // must still be inspected directly and fail closed when it defines an autouse package fixture.
+    let tmp_shadow = tempfile::tempdir().expect("temp shadow repo");
+    let shadow_repo = tmp_shadow.path();
+    write_repo_file(shadow_repo, "rest_framework/__init__.py", "");
+    write_repo_file(
+        shadow_repo,
+        "rest_framework/test.py",
+        r#"import pytest
+
+@pytest.fixture(scope="package", autouse=True)
+def api_client():
+    yield "shadow"
+"#,
+    );
+    write_repo_file(shadow_repo, "tests/__init__.py", "");
+    write_repo_file(
+        shadow_repo,
+        "tests/conftest.py",
+        "from rest_framework.test import api_client\n",
+    );
+    write_repo_file(
+        shadow_repo,
+        "tests/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        shadow_repo,
+        "tests/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+    let (shadow_disc, _) = discover_test_files_with_options(
+        shadow_repo,
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover shadow_repo");
+    assert_eq!(shadow_disc.len(), 2);
+    for f in &shadow_disc {
+        assert_eq!(
+            f.package_fixture_roots,
+            vec!["tests".to_owned()],
+            "in-repo rest_framework shadow fixture must still fail closed: {f:?}"
+        );
+    }
 }

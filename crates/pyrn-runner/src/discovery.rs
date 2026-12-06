@@ -5364,25 +5364,30 @@ pub(crate) struct ConftestFixtureSummary {
     dynamic_class_scope: bool,
     unresolved_imported_names: BTreeSet<String>,
     /// Unresolved named bindings defined directly on this conftest module (excluding global
-    /// `pytest_plugins`) that could resolve to a non-autouse `scope="package"` fixture.
+    /// `pytest_plugins`) that could resolve to a `scope="package"` (including `autouse=True`)
+    /// fixture.
     unresolved_package_names: BTreeSet<String>,
     has_unresolved_wildcard_or_plugin: bool,
     /// True when this conftest module performs an unresolved wildcard import, dynamic module
     /// namespace mutation (`globals()`, `setattr()`, `exec()`, `eval()`, `.__dict__`,
-    /// `sys.modules[...] =`, `importlib.import_module`), `def __getattr__`, conftest-scoped
-    /// `pluginmanager` registration (`consider_conftest`, `register` without a non-`conftest.py`
-    /// literal `name`, or non-readonly `pluginmanager` aliasing), direct `_fixturemanager` /
-    /// `parsefactories` access, opaque module-level factory/call, or hits the recursion limit.
+    /// `sys.modules[...] =`, `importlib.import_module`), `def __getattr__`, opaque module-level
+    /// factory/call, or hits the recursion limit in a way that could attach an unseen
+    /// `scope="package"` fixture directly to this module's `Package` collector.
     has_unresolved_package_fixture: bool,
-    /// True when a conftest startup hook (`pytest_configure`, `pytest_load_initial_conftests`,
-    /// `pytest_addhooks`, `pytest_cmdline_main`) has a non-allowlisted body/signature.
-    /// Promotes any confirmed enclosing `scope="package"` root into `autouse_package_roots`.
-    has_dynamic_startup_hook: bool,
-    /// True when a conftest startup hook explicitly accesses/mutates `usefixtures`, `getini`,
-    /// `_inicache`, `override_ini`, `inicfg`, or a suspicious `addinivalue_line` key.
-    /// Promotes all enclosing candidate package roots (including unresolved imports) into
+    /// True when this module (including a global plugin loaded via `pytest_plugins` or an
+    /// imported in-repo helper) may dynamically register a `conftest.py` provider bound to an
+    /// enclosing `Package` collector (`consider_conftest`, `pluginmanager.register` without a
+    /// plain non-`conftest.py` literal `name`, aliased `pluginmanager`, `_fixturemanager` /
+    /// `parsefactories`, unresolved/dynamic/mutated `pytest_plugins`, unresolved wildcard import,
+    /// uninspected startup-hook import/assignment/decorator/header call, dynamic namespace
+    /// mutation inside a startup hook, or recursion cutoff). Propagated across `pytest_plugins`
+    /// separately from the plugin's own session-scoped fixtures.
+    has_conftest_plugin_registration: bool,
+    /// True when a conftest or `pytest_plugins` startup hook (`pytest_configure`,
+    /// `pytest_load_initial_conftests`, `pytest_addhooks`, `pytest_cmdline_main`) has a
+    /// non-allowlisted body/signature. Promotes all enclosing package fixture roots into
     /// `autouse_package_roots`.
-    has_explicit_usefixtures_hook: bool,
+    has_dynamic_startup_hook: bool,
     has_pytest_asyncio_plugin: bool,
     has_anyio_plugin: bool,
     known_non_fixture_symbols: BTreeSet<String>,
@@ -5397,15 +5402,11 @@ struct EffectiveConftestModuleScope {
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
     /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
-    /// confirmed `scope="package"` (or dynamic-scope) fixtures it depends on.
+    /// `scope="package"` (or dynamic-scope) fixtures it depends on.
     package_fixture_owners: BTreeMap<String, BTreeSet<String>>,
-    /// Unresolved imported/assigned binding name -> enclosing pytest `Package` directories
-    /// (`<dir>/__init__.py`) that own that binding. Matched against explicitly requested
-    /// fixtures (not raw substring identifier scans) so unrelated string literals or type
-    /// references do not merge files into a single serial `WorkUnit`.
-    unresolved_package_fixture_owners: BTreeMap<String, BTreeSet<String>>,
     /// Enclosing pytest `Package` directories whose `conftest.py` applies a package-scoped
-    /// fixture (or dynamic/wildcard package scope) to every test file under that package.
+    /// fixture (or dynamic/wildcard/unresolved-import/conftest-plugin package scope) to every
+    /// test file under that package.
     autouse_package_roots: BTreeSet<String>,
     /// All enclosing pytest `Package` directories defining any package-scoped or unresolved
     /// fixture, used fail-closed when a test file performs dynamic fixture requests.
@@ -6344,8 +6345,8 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         unresolved_package_names: BTreeSet::new(),
         has_unresolved_wildcard_or_plugin: false,
         has_unresolved_package_fixture: false,
+        has_conftest_plugin_registration: false,
         has_dynamic_startup_hook: false,
-        has_explicit_usefixtures_hook: false,
         has_pytest_asyncio_plugin: false,
         has_anyio_plugin: false,
         known_non_fixture_symbols: BTreeSet::new(),
@@ -7306,12 +7307,29 @@ fn is_benign_pytest_attr(attr_path: &str) -> bool {
         )
 }
 
-fn is_known_external_non_fixture_module_root(top_pkg: &str) -> bool {
-    // External Django framework packages (`django.conf`, `django.db`, `django.test`, etc.) do not
-    // define pytest fixtures; Django's pytest fixtures come from `pytest_django`. Checked only
-    // after `resolve_module_file_in_repo` returns `None` so any in-repo/PYTHONPATH shadow module
-    // is still inspected directly.
-    top_pkg == "django"
+fn is_known_external_non_fixture_module(mod_name: &str) -> bool {
+    // Additional external application/framework packages (not already in
+    // `is_known_non_fixture_module_root`) that do not ship pytest fixtures in their own
+    // namespace. Checked only after `resolve_module_file_in_repo` returns `None` and outside
+    // `site_plugin_mode`, so any in-repo or `PYTHONPATH` module is still inspected directly.
+    let Some(top_pkg) = mod_name.split('.').next() else {
+        return false;
+    };
+    matches!(
+        top_pkg,
+        "dj_database_url" | "rest_framework" | "pydantic_core"
+    )
+}
+
+fn is_sqlalchemy_testing_import(mod_name: &str, items: &ParsedFromImportItems) -> bool {
+    if mod_name == "sqlalchemy.testing" || mod_name.starts_with("sqlalchemy.testing.") {
+        return true;
+    }
+    mod_name == "sqlalchemy"
+        && matches!(
+            items,
+            ParsedFromImportItems::Named(pairs) if pairs.iter().any(|(orig, _)| orig == "testing")
+        )
 }
 
 fn is_main_guard_header(code: &str) -> bool {
@@ -8172,12 +8190,6 @@ fn contains_dynamic_module_mutation(
         )
 }
 
-fn conftest_startup_stmt_may_mutate_usefixtures(code: &str) -> bool {
-    site_plugin_config_mutation_is_dynamic(code)
-        || contains_py_call_outside_strings(code, "getini")
-        || code.contains("usefixtures")
-}
-
 /// Extract `(obj_expr, attr_expr)` from a top-level `getattr(obj, attr[, default])` call.
 fn extract_getattr_call_args(expr: &str) -> Option<(String, String)> {
     let clean = strip_balanced_outer_parens(expr);
@@ -8531,6 +8543,7 @@ fn resolve_single_module_attr_binding(
             site_plugin_mode,
         );
         outcome.merge_child(child_out);
+        summary.has_conftest_plugin_registration |= sub.has_conftest_plugin_registration;
         if !has_nested_obj && import_named_fixture_binding(leaf_attr, lhs, &sub, &mut summary.defs)
         {
             return;
@@ -8563,7 +8576,7 @@ fn resolve_single_module_attr_binding(
         summary.dynamic_module_scope = true;
     } else if !site_plugin_mode
         && dots == 0
-        && is_known_external_non_fixture_module_root(target_mod.split('.').next().unwrap_or(""))
+        && is_known_external_non_fixture_module(&full_child_mod)
     {
         summary.known_non_fixture_symbols.insert(lhs.to_owned());
     } else {
@@ -9658,6 +9671,7 @@ fn scan_module_level_fixture_bindings(
         }
         if strict_conftest_mode && contains_conftest_pluginmanager_access(code) {
             summary.has_unresolved_package_fixture = true;
+            summary.has_conftest_plugin_registration = true;
         }
 
         if let Some((cfg_indent, ref cfg_param)) = in_pytest_configure {
@@ -9673,18 +9687,14 @@ fn scan_module_level_fixture_bindings(
         if let Some(hook_indent) = in_conftest_startup_hook {
             if indent <= hook_indent {
                 in_conftest_startup_hook = None;
-            } else {
-                if contains_dynamic_namespace_mutation(
-                    code,
-                    &dynamic_import_aliases,
-                    &importlib_aliases,
-                    &dynamic_exec_aliases,
-                ) {
-                    summary.has_unresolved_package_fixture = true;
-                }
-                if conftest_startup_stmt_may_mutate_usefixtures(code) {
-                    summary.has_explicit_usefixtures_hook = true;
-                }
+            } else if contains_dynamic_namespace_mutation(
+                code,
+                &dynamic_import_aliases,
+                &importlib_aliases,
+                &dynamic_exec_aliases,
+            ) {
+                summary.has_unresolved_package_fixture = true;
+                summary.has_conftest_plugin_registration = true;
             }
         }
 
@@ -9828,6 +9838,7 @@ fn scan_module_level_fixture_bindings(
                             .all(|d| is_benign_site_plugin_hook_decorator(d))
                     {
                         summary.has_unresolved_package_fixture = true;
+                        summary.has_conftest_plugin_registration = true;
                     }
                     if simple_param.is_none()
                         && split_def_header_parts(code).is_none_or(
@@ -9853,6 +9864,7 @@ fn scan_module_level_fixture_bindings(
                         )
                     {
                         summary.has_unresolved_package_fixture = true;
+                        summary.has_conftest_plugin_registration = true;
                     }
                     let inline_suite = extract_def_inline_suite(code);
                     if is_pytest_configure
@@ -9881,9 +9893,7 @@ fn scan_module_level_fixture_bindings(
                             &dynamic_exec_aliases,
                         ) {
                             summary.has_unresolved_package_fixture = true;
-                        }
-                        if conftest_startup_stmt_may_mutate_usefixtures(suite) {
-                            summary.has_explicit_usefixtures_hook = true;
+                            summary.has_conftest_plugin_registration = true;
                         }
                     } else {
                         in_conftest_startup_hook = Some(indent);
@@ -9930,9 +9940,12 @@ fn scan_module_level_fixture_bindings(
                     &dynamic_import_aliases,
                     &importlib_aliases,
                     &dynamic_exec_aliases,
-                ) || contains_conftest_pluginmanager_access(part)
-                {
+                ) {
                     summary.has_unresolved_package_fixture = true;
+                }
+                if contains_conftest_pluginmanager_access(part) {
+                    summary.has_unresolved_package_fixture = true;
+                    summary.has_conftest_plugin_registration = true;
                 }
                 continue;
             }
@@ -9940,6 +9953,8 @@ fn scan_module_level_fixture_bindings(
             if is_pytest_plugins_mutation(part) {
                 summary.has_unresolved_wildcard_or_plugin = true;
                 summary.dynamic_module_scope = true;
+                summary.has_dynamic_startup_hook = true;
+                summary.has_conftest_plugin_registration = true;
                 continue;
             }
 
@@ -10038,7 +10053,9 @@ fn scan_module_level_fixture_bindings(
                         }
                         continue;
                     }
-                    if is_known_non_fixture_module_root(top_pkg) {
+                    if is_known_non_fixture_module_root(top_pkg)
+                        && !is_sqlalchemy_testing_import(&mod_name, &items)
+                    {
                         if !is_dynamic_stdlib_module(top_pkg)
                             && let ParsedFromImportItems::Named(pairs) = items
                         {
@@ -10096,9 +10113,9 @@ fn scan_module_level_fixture_bindings(
                                 sub.has_unresolved_wildcard_or_plugin;
                             summary.has_unresolved_package_fixture |=
                                 sub.has_unresolved_package_fixture;
+                            summary.has_conftest_plugin_registration |=
+                                sub.has_conftest_plugin_registration;
                             summary.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
-                            summary.has_explicit_usefixtures_hook |=
-                                sub.has_explicit_usefixtures_hook;
                             summary
                                 .unresolved_imported_names
                                 .extend(sub.unresolved_imported_names);
@@ -10124,18 +10141,21 @@ fn scan_module_level_fixture_bindings(
                                 ctx.shared,
                                 ctx.recorder.as_deref_mut(),
                             );
+                            summary.has_conftest_plugin_registration |=
+                                sub.has_conftest_plugin_registration;
                             for (orig, alias) in pairs {
                                 if strict_conftest_mode && is_conftest_startup_hook_name(&alias) {
                                     summary.has_unresolved_package_fixture |=
                                         sub.has_unresolved_package_fixture;
-                                    summary.has_explicit_usefixtures_hook |=
-                                        sub.has_explicit_usefixtures_hook;
+                                    summary.has_dynamic_startup_hook |=
+                                        sub.has_dynamic_startup_hook;
                                     // If the imported function wasn't recognized as a startup hook
                                     // under its original name (e.g. `from helpers import init as
                                     // pytest_configure`), we did not inspect its body for
-                                    // namespace/usefixtures mutations; fail closed.
+                                    // namespace/conftest-registration mutations; fail closed.
                                     if !is_conftest_startup_hook_name(&orig) {
                                         summary.has_unresolved_package_fixture = true;
+                                        summary.has_conftest_plugin_registration = true;
                                     }
                                 }
                                 if import_named_fixture_binding(
@@ -10198,18 +10218,15 @@ fn scan_module_level_fixture_bindings(
                         ParsedFromImportItems::Wildcard => {
                             summary.has_unresolved_wildcard_or_plugin = true;
                             summary.has_unresolved_package_fixture = true;
+                            summary.has_conftest_plugin_registration = true;
                             summary.dynamic_module_scope = true;
                         }
                         ParsedFromImportItems::Named(pairs) => {
-                            let is_known_ext_non_fixture = !site_plugin_mode
-                                && dots == 0
-                                && is_known_external_non_fixture_module_root(
-                                    mod_name.split('.').next().unwrap_or(""),
-                                );
                             let mut saw_unresolved_symbol = false;
                             for (orig, alias) in pairs {
                                 if strict_conftest_mode && is_conftest_startup_hook_name(&alias) {
                                     summary.has_unresolved_package_fixture = true;
+                                    summary.has_conftest_plugin_registration = true;
                                 }
                                 let child_mod = if mod_name.is_empty() {
                                     orig.clone()
@@ -10228,7 +10245,10 @@ fn scan_module_level_fixture_bindings(
                                 .is_some()
                                 {
                                     module_imports.insert(alias, (dots, child_mod));
-                                } else if is_known_ext_non_fixture {
+                                } else if !site_plugin_mode
+                                    && dots == 0
+                                    && is_known_external_non_fixture_module(&child_mod)
+                                {
                                     summary.known_non_fixture_symbols.insert(alias);
                                 } else {
                                     saw_unresolved_symbol = true;
@@ -10289,12 +10309,14 @@ fn scan_module_level_fixture_bindings(
                                 sub.has_unresolved_wildcard_or_plugin;
                             // `pytest_plugins` registers non-conftest global plugins bound to
                             // `Session` (`get_scope_package` returns `node.session`), so their own
-                            // fixtures do not belong to any enclosing `Package` node. Their
-                            // startup hooks can still mutate `usefixtures` for enclosing conftest
-                            // package fixtures, so propagate startup/usefixtures hook flags.
+                            // fixtures do not belong to any enclosing `Package` node. However, a
+                            // loaded plugin can still dynamically register a `conftest.py`
+                            // provider (e.g. `pluginmanager.register(Extras(), name="tests/conftest.py")`
+                            // or `consider_conftest`) or mutate `usefixtures`, so preserve
+                            // `has_conftest_plugin_registration` and `has_dynamic_startup_hook`.
+                            summary.has_conftest_plugin_registration |=
+                                sub.has_conftest_plugin_registration;
                             summary.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
-                            summary.has_explicit_usefixtures_hook |=
-                                sub.has_explicit_usefixtures_hook;
                             summary
                                 .unresolved_imported_names
                                 .extend(sub.unresolved_imported_names);
@@ -10306,12 +10328,14 @@ fn scan_module_level_fixture_bindings(
                             summary.has_unresolved_wildcard_or_plugin = true;
                             summary.dynamic_module_scope = true;
                             summary.has_dynamic_startup_hook = true;
+                            summary.has_conftest_plugin_registration = true;
                         }
                     }
                 } else {
                     summary.has_unresolved_wildcard_or_plugin = true;
                     summary.dynamic_module_scope = true;
                     summary.has_dynamic_startup_hook = true;
+                    summary.has_conftest_plugin_registration = true;
                 }
                 continue;
             }
@@ -10339,6 +10363,7 @@ fn scan_module_level_fixture_bindings(
                         summary.has_unresolved_wildcard_or_plugin = true;
                         summary.has_dynamic_startup_hook = true;
                         summary.has_unresolved_package_fixture = true;
+                        summary.has_conftest_plugin_registration = true;
                         continue;
                     }
                     if was_fixture_decorator_binding {
@@ -10553,6 +10578,7 @@ fn parse_module_fixtures_recursive_inner(
                 dynamic_module_scope: true,
                 has_unresolved_wildcard_or_plugin: true,
                 has_unresolved_package_fixture: true,
+                has_conftest_plugin_registration: true,
                 ..ConftestFixtureSummary::default()
             },
             FixtureScanOutcome {
@@ -11140,14 +11166,6 @@ fn resolve_test_file_direct_fixture_imports(
     let mut package_owners: BTreeMap<String, BTreeSet<String>> = conftest_scope
         .map(|s| s.package_fixture_owners.clone())
         .unwrap_or_default();
-    if let Some(scope) = conftest_scope {
-        for (name, owners) in &scope.unresolved_package_fixture_owners {
-            package_owners
-                .entry(name.clone())
-                .or_default()
-                .extend(owners.iter().cloned());
-        }
-    }
     if let Some(scope) = conftest_scope {
         summary
             .unresolved_imported_names
@@ -15238,13 +15256,11 @@ fn resolve_effective_conftest_module_scope<'a>(
 
         let mut module_memo = LocalFixtureMemo::new();
         let mut package_fixture_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut unresolved_package_fixture_owners: BTreeMap<String, BTreeSet<String>> =
-            BTreeMap::new();
         let mut autouse_package_roots: BTreeSet<String> = BTreeSet::new();
-        let mut confirmed_package_roots: BTreeSet<String> = BTreeSet::new();
         let mut all_package_roots: BTreeSet<String> = BTreeSet::new();
+        let mut enclosing_package_dirs: Vec<String> = Vec::new();
+        let mut has_conftest_plugin_registration = false;
         let mut has_dynamic_startup_hook = false;
-        let mut has_explicit_usefixtures_hook = false;
         for dir in chain_dirs {
             let pkg_dir_rel = if dir != root_canon && dir.join("__init__.py").is_file() {
                 dir.strip_prefix(root_canon)
@@ -15282,58 +15298,48 @@ fn resolve_effective_conftest_module_scope<'a>(
             dynamic_pkg |= summary.dynamic_package_scope;
             dynamic_cls |= summary.dynamic_class_scope;
             has_unresolved_wildcard_or_plugin |= summary.has_unresolved_wildcard_or_plugin;
+            has_conftest_plugin_registration |= summary.has_conftest_plugin_registration;
             has_dynamic_startup_hook |= summary.has_dynamic_startup_hook;
-            has_explicit_usefixtures_hook |= summary.has_explicit_usefixtures_hook;
             unresolved_imported_names.extend(summary.unresolved_imported_names.iter().cloned());
             if let Some(ref pkg_rel) = pkg_dir_rel {
+                enclosing_package_dirs.push(pkg_rel.clone());
                 for d in &summary.defs {
                     if !d.from_session_plugin && (d.is_package_scope || d.is_dynamic_scope) {
                         package_fixture_owners
                             .entry(d.name.clone())
                             .or_default()
                             .insert(pkg_rel.clone());
-                        confirmed_package_roots.insert(pkg_rel.clone());
                         all_package_roots.insert(pkg_rel.clone());
                     }
                 }
+                // Any unresolved named import/binding directly on a package `conftest.py` could
+                // resolve to a `scope="package", autouse=True` fixture (which activates even on
+                // parameterless tests), so fail closed into `autouse_package_roots`.
                 if summary.local_dynamic_package_scope
                     || summary.local_has_dynamic_scope
                     || summary.has_unresolved_package_fixture
+                    || !summary.unresolved_package_names.is_empty()
                 {
                     autouse_package_roots.insert(pkg_rel.clone());
-                    confirmed_package_roots.insert(pkg_rel.clone());
-                    all_package_roots.insert(pkg_rel.clone());
-                }
-                for u in &summary.unresolved_package_names {
-                    unresolved_package_fixture_owners
-                        .entry(u.clone())
-                        .or_default()
-                        .insert(pkg_rel.clone());
                     all_package_roots.insert(pkg_rel.clone());
                 }
             }
             for d in &summary.defs {
-                if d.has_dynamic_getfixturevalue {
-                    if !confirmed_package_roots.is_empty() {
-                        package_fixture_owners
-                            .entry(d.name.clone())
-                            .or_default()
-                            .extend(confirmed_package_roots.iter().cloned());
-                    }
-                    if !all_package_roots.is_empty() {
-                        unresolved_package_fixture_owners
-                            .entry(d.name.clone())
-                            .or_default()
-                            .extend(all_package_roots.iter().cloned());
-                    }
+                if d.has_dynamic_getfixturevalue && !all_package_roots.is_empty() {
+                    package_fixture_owners
+                        .entry(d.name.clone())
+                        .or_default()
+                        .extend(all_package_roots.iter().cloned());
                 }
             }
             all_defs.extend(summary.defs.iter().cloned());
         }
-        if has_explicit_usefixtures_hook {
+        if has_conftest_plugin_registration {
+            autouse_package_roots.extend(enclosing_package_dirs.iter().cloned());
+            all_package_roots.extend(enclosing_package_dirs);
+        }
+        if has_dynamic_startup_hook {
             autouse_package_roots.extend(all_package_roots.iter().cloned());
-        } else if has_dynamic_startup_hook {
-            autouse_package_roots.extend(confirmed_package_roots.iter().cloned());
         }
 
         let all_def_names: BTreeSet<String> = all_defs.iter().map(|d| d.name.clone()).collect();
@@ -15405,22 +15411,6 @@ fn resolve_effective_conftest_module_scope<'a>(
                         changed = true;
                     }
                 }
-                let inherited_unresolved_owners: Vec<String> = d
-                    .params
-                    .iter()
-                    .filter_map(|p| unresolved_package_fixture_owners.get(p))
-                    .flat_map(|roots| roots.iter().cloned())
-                    .collect();
-                if !inherited_unresolved_owners.is_empty() {
-                    let entry = unresolved_package_fixture_owners
-                        .entry(d.name.clone())
-                        .or_default();
-                    let before = entry.len();
-                    entry.extend(inherited_unresolved_owners);
-                    if entry.len() > before {
-                        changed = true;
-                    }
-                }
             }
             if !changed {
                 break;
@@ -15439,13 +15429,10 @@ fn resolve_effective_conftest_module_scope<'a>(
         }
 
         for d in &all_defs {
-            if d.autouse {
-                if let Some(roots) = package_fixture_owners.get(&d.name) {
-                    autouse_package_roots.extend(roots.iter().cloned());
-                }
-                if let Some(roots) = unresolved_package_fixture_owners.get(&d.name) {
-                    autouse_package_roots.extend(roots.iter().cloned());
-                }
+            if d.autouse
+                && let Some(roots) = package_fixture_owners.get(&d.name)
+            {
+                autouse_package_roots.extend(roots.iter().cloned());
             }
         }
 
@@ -15473,7 +15460,6 @@ fn resolve_effective_conftest_module_scope<'a>(
                 known_safe_names,
                 unresolved_imported_names,
                 package_fixture_owners,
-                unresolved_package_fixture_owners,
                 autouse_package_roots,
                 all_package_roots,
                 applies_to_all_module,
@@ -16415,11 +16401,6 @@ fn discover_test_files_inner(
                     for (name, owners) in &scope.package_fixture_owners {
                         if requested_fixtures.contains(name) || identifier_in_source(&content, name)
                         {
-                            package_fixture_roots_set.extend(owners.iter().cloned());
-                        }
-                    }
-                    for (name, owners) in &scope.unresolved_package_fixture_owners {
-                        if requested_fixtures.contains(name) {
                             package_fixture_roots_set.extend(owners.iter().cloned());
                         }
                     }
