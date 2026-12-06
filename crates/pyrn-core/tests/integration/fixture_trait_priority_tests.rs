@@ -1089,3 +1089,114 @@ def test_uses_remote(remote_runner):
         );
     }
 }
+
+#[test]
+fn class_owned_autouse_and_named_fixtures_scope_strictly_to_owning_classes_and_subclasses() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        ".pyrn.toml",
+        b"tainted_fixtures = [\"live_server\"]\n".to_vec(),
+    );
+    base.insert("tests/__init__.py", Vec::new());
+    base.insert(
+        "tests/conftest.py",
+        br#"import pytest
+
+@pytest.fixture
+def live_server():
+    return "http://127.0.0.1:8001"
+
+@pytest.fixture
+def helper():
+    return "pure-conftest-helper"
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_class_scope.py",
+        br#"import socket
+import pytest
+
+def _open_live_sock():
+    return socket.create_connection(("example.com", 443))
+
+def test_module_pure():
+    assert 1 + 1 == 2
+
+def test_module_with_helper(helper):
+    assert helper == "pure-conftest-helper"
+
+class TestSiblingPure:
+    def test_sib(self, helper):
+        assert helper == "pure-conftest-helper"
+
+class TestLive:
+    @pytest.fixture(autouse=True)
+    def _server(self, live_server):
+        return live_server
+
+    @pytest.fixture
+    def helper(self):
+        return _open_live_sock()
+
+    def test_live(self):
+        assert True
+
+class TestSubLive(TestLive):
+    def test_sub_live(self):
+        assert True
+"#
+        .to_vec(),
+    );
+    base.insert(
+        "tests/test_cross_sub.py",
+        br#"from tests.test_class_scope import TestLive
+
+def test_unrelated_in_cross_file():
+    assert True
+
+class TestCrossSub(TestLive):
+    def test_cross(self):
+        assert True
+"#
+        .to_vec(),
+    );
+
+    for tier in [
+        ConfidenceTier::StrictImpacted,
+        ConfidenceTier::TransitiveImpacted,
+        ConfidenceTier::FullVerified,
+    ] {
+        for pure_nodeid in [
+            "tests/test_class_scope.py::test_module_pure",
+            "tests/test_class_scope.py::test_module_with_helper",
+            "tests/test_class_scope.py::TestSiblingPure::test_sib",
+            "tests/test_cross_sub.py::test_unrelated_in_cross_file",
+        ] {
+            let rec = cache_key_record(&base, None, pure_nodeid, tier);
+            assert_eq!(
+                rec.safety,
+                CacheSafety::DeterministicCacheable,
+                "class-owned TestLive fixtures must not leak to {pure_nodeid} under {tier:?}, got {:?}",
+                rec.safety
+            );
+        }
+
+        for live_nodeid in [
+            "tests/test_class_scope.py::TestLive::test_live",
+            "tests/test_class_scope.py::TestSubLive::test_sub_live",
+            "tests/test_cross_sub.py::TestCrossSub::test_cross",
+        ] {
+            let rec = cache_key_record(&base, None, live_nodeid, tier);
+            assert!(
+                matches!(
+                    &rec.safety,
+                    CacheSafety::TaintedAlwaysRun { reasons }
+                        if reasons.iter().any(|r| r == "fixture:live_server")
+                ),
+                "expected class-owned _server(live_server) taint on {live_nodeid} under {tier:?}, got {:?}",
+                rec.safety
+            );
+        }
+    }
+}
