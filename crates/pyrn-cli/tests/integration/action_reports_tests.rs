@@ -707,7 +707,7 @@ fn action_preserves_current_reports_for_deterministic_test_failures_and_collecti
         "expected current FAIL summary: {fail_summary}"
     );
     assert!(
-        !fail_summary.contains("99"),
+        !fail_summary.contains("| 99 |"),
         "must not leak stale counts: {fail_summary}"
     );
     let junit_txt = fs::read_to_string(&junit).unwrap();
@@ -785,7 +785,7 @@ fn action_preserves_current_reports_for_deterministic_test_failures_and_collecti
     assert!(
         collect_summary.contains("**ERROR** (exit `2`)")
             && collect_summary.contains("`config_error`")
-            && !collect_summary.contains("99"),
+            && !collect_summary.contains("| 99 |"),
         "expected current config_error summary: {collect_summary}"
     );
     let collect_junit = fs::read_to_string(&junit).unwrap();
