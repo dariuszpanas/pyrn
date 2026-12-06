@@ -1611,13 +1611,23 @@ def _is_pid_alive(pid: int) -> bool:
             import ctypes
 
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            handle = k32.OpenProcess(0x00100000, False, int(pid))
+            open_proc = k32.OpenProcess
+            open_proc.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            open_proc.restype = ctypes.c_void_p
+            wait_obj = k32.WaitForSingleObject
+            wait_obj.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            wait_obj.restype = ctypes.c_uint32
+            close_h = k32.CloseHandle
+            close_h.argtypes = [ctypes.c_void_p]
+            close_h.restype = ctypes.c_int
+
+            handle = open_proc(0x00100000, 0, int(pid))
             if not handle:
                 return ctypes.get_last_error() == 5
             try:
-                return bool(k32.WaitForSingleObject(handle, 0) == 0x00000102)
+                return bool(wait_obj(handle, 0) == 0x00000102)
             finally:
-                k32.CloseHandle(handle)
+                close_h(handle)
         except Exception:
             return False
     try:
@@ -1734,25 +1744,45 @@ def _unlink_template_and_sidecars(sqlite_file: Path) -> None:
             cand.unlink()
 
 
+def _active_local_sqlite_snapshot_norms() -> set[str]:
+    """Return normalized template paths referenced by live in-process Django connections."""
+    protected: set[str] = set()
+    with contextlib.suppress(Exception):
+        from django.db import connections
+
+        try:
+            active_conns = connections.all(initialized_only=True)
+        except TypeError:
+            active_conns = connections.all()
+        for dj_conn in active_conns:
+            snap = getattr(dj_conn, "_pyrn_sqlite_snapshot", None)
+            if isinstance(snap, tuple) and snap:
+                tpl_ref = snap[0]
+                if isinstance(tpl_ref, (str, os.PathLike)):
+                    protected.add(os.path.normcase(os.path.abspath(os.fspath(tpl_ref))))
+    return protected
+
+
 def _cleanup_stale_sqlite_templates(
     template_path: str | Path,
     *,
     keep_path: Path | None = None,
     max_keep: int = _MAX_SQLITE_TEMPLATES,
 ) -> None:
-    """Bound `_v3_*.sqlite3` snapshots on disk and sweep orphaned `.meta.json`/`.lock` sidecars."""
+    """Bound `_v3_create_*` and `_v3_migrate_*` snapshots and sweep orphaned sidecars."""
     base = Path(template_path)
     parent = base.parent
     if not parent.is_dir():
         return
     family_prefix = _sqlite_template_family_prefix(base)
     max_keep = max(1, int(max_keep))
-    keep_resolved = None
+    protected_norms = _active_local_sqlite_snapshot_norms()
     if keep_path is not None:
         with contextlib.suppress(OSError):
-            keep_resolved = os.path.normcase(os.path.abspath(str(keep_path)))
+            protected_norms.add(os.path.normcase(os.path.abspath(str(keep_path))))
 
-    snapshots: list[tuple[int, Path, str]] = []
+    create_snapshots: list[tuple[int, Path, str]] = []
+    migrate_snapshots: list[tuple[int, Path, str]] = []
     other_entries: list[tuple[str, Path]] = []
     try:
         with os.scandir(parent) as it:
@@ -1761,32 +1791,38 @@ def _cleanup_stale_sqlite_templates(
                 if not name.startswith(family_prefix):
                     continue
                 entry_path = Path(entry.path)
-                if (
-                    name.endswith(".sqlite3")
-                    and ("_v3_create_" in name or "_v3_migrate_" in name)
-                ):
+                if name.endswith(".sqlite3") and "_v3_create_" in name:
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
                     norm_p = os.path.normcase(os.path.abspath(str(entry_path)))
-                    snapshots.append((st.st_mtime_ns, entry_path, norm_p))
+                    create_snapshots.append((st.st_mtime_ns, entry_path, norm_p))
+                elif name.endswith(".sqlite3") and "_v3_migrate_" in name:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    norm_p = os.path.normcase(os.path.abspath(str(entry_path)))
+                    migrate_snapshots.append((st.st_mtime_ns, entry_path, norm_p))
                 else:
                     other_entries.append((name, entry_path))
     except OSError:
         return
 
-    snapshots.sort(key=lambda item: item[0], reverse=True)
-    kept_norms: set[str] = set()
-    if keep_resolved is not None:
-        kept_norms.add(keep_resolved)
-    for _, snap_path, norm_p in snapshots:
-        if norm_p in kept_norms:
-            continue
-        if len(kept_norms) < max_keep:
-            kept_norms.add(norm_p)
-        else:
-            _unlink_template_and_sidecars(snap_path)
+    kept_norms: set[str] = set(protected_norms)
+    for bucket in (create_snapshots, migrate_snapshots):
+        bucket.sort(key=lambda item: item[0], reverse=True)
+        bucket_kept: set[str] = {norm_p for _, _, norm_p in bucket if norm_p in protected_norms}
+        for _, snap_path, norm_p in bucket:
+            if norm_p in bucket_kept:
+                kept_norms.add(norm_p)
+                continue
+            if len(bucket_kept) < max_keep:
+                bucket_kept.add(norm_p)
+                kept_norms.add(norm_p)
+            else:
+                _unlink_template_and_sidecars(snap_path)
 
     now_ns = time.time_ns()
     for name, sidecar_path in other_entries:
@@ -1823,6 +1859,36 @@ def _cleanup_stale_sqlite_templates(
             continue
         with contextlib.suppress(OSError):
             sidecar_path.unlink()
+
+
+def _capture_in_memory_reset_source(raw_conn: Any) -> Any:
+    """Capture an independent in-memory reset image so disk eviction never breaks resets."""
+    import sqlite3
+
+    if raw_conn is None:
+        return None
+    if hasattr(raw_conn, "serialize"):
+        with contextlib.suppress(Exception):
+            return raw_conn.serialize()
+    mem_conn: Any = None
+    try:
+        mem_conn = sqlite3.connect(":memory:")
+        raw_conn.backup(mem_conn)
+        return mem_conn
+    except Exception:
+        if mem_conn is not None:
+            with contextlib.suppress(Exception):
+                mem_conn.close()
+        return None
+
+
+def _close_active_sqlite_snapshot(dj_conn: Any) -> None:
+    snap = dj_conn.__dict__.pop("_pyrn_sqlite_snapshot", None)
+    if isinstance(snap, tuple) and len(snap) >= 3:
+        reset_source = snap[2]
+        if reset_source is not None and not isinstance(reset_source, (bytes, bytearray)):
+            with contextlib.suppress(Exception):
+                reset_source.close()
 
 
 def _snapshot_sqlite_connection(src_conn: Any, tpl_path: Path) -> None:
@@ -1989,7 +2055,7 @@ def _sqlite_template_key(
                     encoded_pairs.sort(key=lambda pair: pair[0])
                     return ["dict", [pair[1] for pair in encoded_pairs]]
                 if (
-                    getattr(val_type, "__module__", "") == "pytest_django.fixtures"
+                    getattr(val_type, "__module__", "").startswith("pytest_django.")
                     and val_type.__name__ == "DisableMigrations"
                 ):
                     return ["DisableMigrations", "pytest_django"]
@@ -2059,6 +2125,7 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
 
     in_template_build = [False]
     original_create_test_db = BaseDatabaseCreation.create_test_db
+    original_destroy_test_db = getattr(BaseDatabaseCreation, "destroy_test_db", None)
 
     def _patched_create_test_db(
         self: Any,
@@ -2083,7 +2150,7 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             finally:
                 in_template_build[0] = previous_build
 
-        self.connection.__dict__.pop("_pyrn_sqlite_snapshot", None)
+        _close_active_sqlite_snapshot(self.connection)
         if self.connection.vendor != "sqlite" or keepdb:
             return create_without_template()
 
@@ -2139,7 +2206,14 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
                 stats["db_setup_ms"] += (time.perf_counter() - t0) * 1000.0
                 stats["db_template_hit"] = True
                 stats["db_template_hits"] += 1
-                self.connection._pyrn_sqlite_snapshot = (tpl, self.connection.connection)
+                reset_src = (
+                    _capture_in_memory_reset_source(self.connection.connection) if is_mem else None
+                )
+                self.connection._pyrn_sqlite_snapshot = (
+                    tpl,
+                    self.connection.connection,
+                    reset_src,
+                )
                 return test_database_name
             except Exception:
                 # Fail safe: fall back to full original migration creation.
@@ -2165,10 +2239,19 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             try:
                 self.connection.ensure_connection()
                 if tpl == _qualified_sqlite_template(template_path, self.connection):
+                    reset_src = (
+                        _capture_in_memory_reset_source(self.connection.connection)
+                        if is_mem
+                        else None
+                    )
+                    self.connection._pyrn_sqlite_snapshot = (
+                        tpl,
+                        self.connection.connection,
+                        reset_src,
+                    )
                     with _without_active_tracer():
                         _snapshot_sqlite_connection(self.connection.connection, tpl)
                         _cleanup_stale_sqlite_templates(template_path, keep_path=tpl)
-                    self.connection._pyrn_sqlite_snapshot = (tpl, self.connection.connection)
             except Exception:
                 pass
 
@@ -2177,6 +2260,16 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             if held_lock is not None:
                 with _without_active_tracer(), contextlib.suppress(OSError):
                     held_lock.unlink()
+
+    if callable(original_destroy_test_db):
+
+        def _patched_destroy_test_db(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return original_destroy_test_db(self, *args, **kwargs)
+            finally:
+                _close_active_sqlite_snapshot(self.connection)
+
+        BaseDatabaseCreation.destroy_test_db = _patched_destroy_test_db  # type: ignore[method-assign]
 
     BaseDatabaseCreation.create_test_db = _patched_create_test_db  # type: ignore[method-assign]
     BaseDatabaseCreation._pyrn_patched = True  # type: ignore[attr-defined]
@@ -2313,12 +2406,13 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
         snapshot = getattr(conn, "_pyrn_sqlite_snapshot", None)
         if snapshot is None:
             return
-        tpl, live_connection = snapshot
+        if len(snapshot) >= 3:
+            tpl, live_connection, reset_source = snapshot[0], snapshot[1], snapshot[2]
+        else:
+            tpl, live_connection, reset_source = snapshot[0], snapshot[1], None
         if (
             conn.connection is not live_connection
             or tpl != _qualified_sqlite_template(template_path, conn)
-            or not tpl.is_file()
-            or tpl.stat().st_size == 0
         ):
             return
         if conn.vendor != "sqlite":
@@ -2329,13 +2423,28 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
         if conn.connection is None:
             return
         with _without_active_tracer():
+            if tpl.is_file():
+                with contextlib.suppress(OSError):
+                    os.utime(tpl, None)
             with contextlib.suppress(Exception):
                 conn.connection.rollback()
-            src_conn = sqlite3.connect(f"file:{tpl.as_posix()}?mode=ro", uri=True)
-            try:
-                src_conn.backup(conn.connection)
-            finally:
-                src_conn.close()
+            if isinstance(reset_source, (bytes, bytearray)):
+                mem_src = sqlite3.connect(":memory:")
+                try:
+                    mem_src.deserialize(reset_source)
+                    mem_src.backup(conn.connection)
+                finally:
+                    mem_src.close()
+            elif reset_source is not None:
+                reset_source.backup(conn.connection)
+            elif tpl.is_file() and tpl.stat().st_size > 0:
+                src_conn = sqlite3.connect(f"file:{tpl.as_posix()}?mode=ro", uri=True)
+                try:
+                    src_conn.backup(conn.connection)
+                finally:
+                    src_conn.close()
+            else:
+                return
         _clear_contenttype_cache()
     except Exception:
         pass
