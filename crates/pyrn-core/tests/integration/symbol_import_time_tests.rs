@@ -363,6 +363,92 @@ fn top_level_and_class_declaration_order_invalidates_tia_and_cas() {
 }
 
 #[test]
+fn unbounded_bigint_formatting_float_coercion_and_nested_class_scope_leaks_invalidate_tia_and_cas()
+{
+    // 1. Huge hex literal in f-string exceeding Python's 4300 decimal-digit conversion limit
+    //    (`ValueError` at import time).
+    let ok_hex = format!("0x{}", "f".repeat(3500));
+    let bad_hex = format!("0x{}", "f".repeat(3600));
+    // 2. Huge integer (> f64::MAX ~ 1.8e308) mixed with `float` or `complex` (`OverflowError`).
+    let huge_int = format!("0x{}", "f".repeat(300));
+
+    let cases = [
+        (
+            "f-string int_max_str_digits overflow",
+            format!("TEXT = f'{{{ok_hex}}}'\ndef other():\n    return 1\n"),
+            format!("TEXT = f'{{{bad_hex}}}'\ndef other():\n    return 2\n"),
+        ),
+        (
+            "bigint + float OverflowError",
+            "VAL = 10 + 1.0\ndef other():\n    return 1\n".to_owned(),
+            format!("VAL = {huge_int} + 1.0\ndef other():\n    return 2\n"),
+        ),
+        (
+            "bigint * float OverflowError",
+            "VAL = 10 * 1.0\ndef other():\n    return 1\n".to_owned(),
+            format!("VAL = {huge_int} * 1.0\ndef other():\n    return 2\n"),
+        ),
+        (
+            "bigint // float OverflowError",
+            "VAL = 10 // 1.0\ndef other():\n    return 1\n".to_owned(),
+            format!("VAL = {huge_int} // 1.0\ndef other():\n    return 2\n"),
+        ),
+        (
+            "bigint + complex OverflowError",
+            "VAL = 10 + 1j\ndef other():\n    return 1\n".to_owned(),
+            format!("VAL = {huge_int} + 1j\ndef other():\n    return 2\n"),
+        ),
+        (
+            "nested class cannot read outer class attribute (NameError)",
+            "class Outer:\n    A = 1\n    class Inner:\n        B = 1\ndef other():\n    return 1\n"
+                .to_owned(),
+            "class Outer:\n    A = 1\n    class Inner:\n        B = A\ndef other():\n    return 2\n"
+                .to_owned(),
+        ),
+        (
+            "nested class resolves module binding rather than outer class shadow (TypeError)",
+            "A = 1\nclass Outer:\n    A = 1\n    class Inner:\n        B = A + 1\ndef other():\n    return 1\n"
+                .to_owned(),
+            "A = 'str'\nclass Outer:\n    A = 1\n    class Inner:\n        B = A + 1\ndef other():\n    return 2\n"
+                .to_owned(),
+        ),
+        (
+            "nested class base expression still observes outer class shadow",
+            "SEEN = []\nclass CustomBase:\n    def __init_subclass__(cls):\n        SEEN.append('v1')\nclass Outer:\n    Exception = CustomBase\n    class Inner(Exception):\n        pass\ndef other():\n    return 1\n"
+                .to_owned(),
+            "SEEN = []\nclass CustomBase:\n    def __init_subclass__(cls):\n        SEEN.append('v2')\nclass Outer:\n    Exception = CustomBase\n    class Inner(Exception):\n        pass\ndef other():\n    return 2\n"
+                .to_owned(),
+        ),
+    ];
+
+    for (label, before_body, after_body) in cases {
+        let mut before = InMemoryTree::default();
+        before.insert(
+            "mod.py",
+            format!("{before_body}def unrelated():\n    return 42\n").into_bytes(),
+        );
+        before.insert(
+            "tests/test_u.py",
+            b"from mod import unrelated\ndef test_u():\n    assert unrelated() == 42\n".to_vec(),
+        );
+
+        let mut after = before.clone();
+        after.insert(
+            "mod.py",
+            format!("{after_body}def unrelated():\n    return 42\n").into_bytes(),
+        );
+
+        assert_selects_and_invalidates_all_tiers(
+            label,
+            &before,
+            &after,
+            "tests/test_u.py",
+            "tests/test_u.py::test_u",
+        );
+    }
+}
+
+#[test]
 fn eager_class_body_method_decorator_and_default_arg_imports_invalidate_tia_and_cas() {
     let hub_variants = [
         (
