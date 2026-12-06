@@ -610,8 +610,14 @@ pub fn replay_git_history(
                                 let raw_before = blake3_domain_hex(DOMAIN_RAW_BLOB, before);
                                 let raw_after = blake3_domain_hex(DOMAIN_RAW_BLOB, after);
                                 let p_before = parse_python_file(f, before, &raw_before, proj_cfg);
-                                let p_after = parse_python_file(f, after, &raw_after, proj_cfg);
-                                diff_python_symbols(&p_before, &p_after)
+                                if let Some(cached_after) =
+                                    graph.py_files.get(f).filter(|p| p.raw_hash == raw_after)
+                                {
+                                    diff_python_symbols(&p_before, cached_after)
+                                } else {
+                                    let p_after = parse_python_file(f, after, &raw_after, proj_cfg);
+                                    diff_python_symbols(&p_before, &p_after)
+                                }
                             }
                         }
                         _ => ChangedSymbols::All,

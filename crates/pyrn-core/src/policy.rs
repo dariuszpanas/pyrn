@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{PyrnConfig, is_non_test_config_edit};
@@ -16,7 +17,7 @@ use crate::dynamic::DynamicTraceIndex;
 use crate::graph::{ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
 pub use crate::graph::{is_django_synthetic_deleted_path, is_django_synthetic_path_for_tree};
 use crate::key::TestCacheKeyRecord;
-use crate::parser::{diff_python_symbols, parse_python_file};
+use crate::parser::{ParsedPyFile, diff_python_symbols, parse_python_file};
 use crate::receipt::{CompactReceipt, ConfidenceTier, ExecVerdict, RunMetrics, SlotRole};
 use crate::tree::{DOMAIN_RAW_BLOB, TreeSource, blake3_domain_hex};
 
@@ -44,6 +45,9 @@ pub struct PlanOptions {
     /// Extra module paths, dotted names, or globs exempted from `dynamic_import_suspect` fan-out
     /// (merged with `.pyrn.toml` `exempt_dynamic_imports`).
     pub extra_exempt_dynamic_imports: Vec<String>,
+    /// Whether `plan_python_tests` should compute full-suite `pyrn.test-key.v2` cache keys
+    /// (`true` by default; `cmd_plan` sets `false` when per-test cache key digests are unused).
+    pub include_cache_keys: bool,
 }
 
 impl Default for PlanOptions {
@@ -61,6 +65,7 @@ impl Default for PlanOptions {
             trusted_is_django_project: false,
             extra_tia_exclude: Vec::new(),
             extra_exempt_dynamic_imports: Vec::new(),
+            include_cache_keys: true,
         }
     }
 }
@@ -88,48 +93,61 @@ pub fn diff_trees_with_symbols(
     candidate_tree: &dyn TreeSource,
     config: &PyrnConfig,
 ) -> Vec<ChangedFileSpec> {
-    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    diff_trees_with_symbols_cached(base_tree, candidate_tree, config, None)
+}
+
+fn diff_trees_with_symbols_cached(
+    base_tree: &dyn TreeSource,
+    candidate_tree: &dyn TreeSource,
+    config: &PyrnConfig,
+    candidate_parsed: Option<&BTreeMap<String, ParsedPyFile>>,
+) -> Vec<ChangedFileSpec> {
+    let mut path_set: BTreeSet<&str> = BTreeSet::new();
     for p in base_tree.paths() {
-        all_paths.insert(p.as_str());
+        path_set.insert(p.as_str());
     }
     for p in candidate_tree.paths() {
-        all_paths.insert(p.as_str());
+        path_set.insert(p.as_str());
     }
+    let all_paths: Vec<&str> = path_set.into_iter().collect();
 
-    let mut specs = Vec::new();
-    for path in all_paths {
-        match (base_tree.get(path), candidate_tree.get(path)) {
-            (Some(b), Some(c)) if b == c => continue,
-            (Some(b), Some(c)) if path.ends_with(".py") => {
-                let raw_b = blake3_domain_hex(DOMAIN_RAW_BLOB, b);
-                let raw_c = blake3_domain_hex(DOMAIN_RAW_BLOB, c);
-                let parsed_b = parse_python_file(path, b, &raw_b, config);
-                let parsed_c = parse_python_file(path, c, &raw_c, config);
-                let syms = diff_python_symbols(&parsed_b, &parsed_c);
-                specs.push(ChangedFileSpec::with_symbols(path, syms));
-            }
-            (Some(b), Some(c)) if is_non_test_config_edit(path, b, c, config) => {
-                specs.push(ChangedFileSpec::with_symbols(
-                    path,
-                    crate::parser::ChangedSymbols::NonGlobalAssetOnly,
-                ));
-            }
-            (Some(_), Some(_)) => {
-                specs.push(ChangedFileSpec::all(path));
-            }
-            // One or both sides may hold a streaming digest (oversized non-Python asset) or be absent.
-            _ => match (
-                base_tree.raw_blob_hash(path),
-                candidate_tree.raw_blob_hash(path),
-            ) {
-                (Some(bh), Some(ch)) if bh == ch => continue,
-                (Some(_), None) => specs.push(ChangedFileSpec::deleted(path)),
-                (None, None) => continue,
-                _ => specs.push(ChangedFileSpec::all(path)),
+    all_paths
+        .into_par_iter()
+        .filter_map(
+            |path| match (base_tree.get(path), candidate_tree.get(path)) {
+                (Some(b), Some(c)) if b == c => None,
+                (Some(b), Some(c)) if path.ends_with(".py") => {
+                    let raw_b = blake3_domain_hex(DOMAIN_RAW_BLOB, b);
+                    let parsed_b = parse_python_file(path, b, &raw_b, config);
+                    let syms = if let Some(cached_c) = candidate_parsed.and_then(|m| m.get(path)) {
+                        diff_python_symbols(&parsed_b, cached_c)
+                    } else {
+                        let raw_c = blake3_domain_hex(DOMAIN_RAW_BLOB, c);
+                        let parsed_c = parse_python_file(path, c, &raw_c, config);
+                        diff_python_symbols(&parsed_b, &parsed_c)
+                    };
+                    Some(ChangedFileSpec::with_symbols(path, syms))
+                }
+                (Some(b), Some(c)) if is_non_test_config_edit(path, b, c, config) => {
+                    Some(ChangedFileSpec::with_symbols(
+                        path,
+                        crate::parser::ChangedSymbols::NonGlobalAssetOnly,
+                    ))
+                }
+                (Some(_), Some(_)) => Some(ChangedFileSpec::all(path)),
+                // One or both sides may hold a streaming digest (oversized non-Python asset) or be absent.
+                _ => match (
+                    base_tree.raw_blob_hash(path),
+                    candidate_tree.raw_blob_hash(path),
+                ) {
+                    (Some(bh), Some(ch)) if bh == ch => None,
+                    (Some(_), None) => Some(ChangedFileSpec::deleted(path)),
+                    (None, None) => None,
+                    _ => Some(ChangedFileSpec::all(path)),
+                },
             },
-        }
-    }
-    specs
+        )
+        .collect()
 }
 
 /// Pure in-memory zero-checkout test planning entrypoint for library embedders
@@ -178,7 +196,12 @@ pub fn plan_python_tests(
     let changed_specs = match &opts.explicit_changed {
         Some(explicit) => explicit.clone(),
         None => match base_tree {
-            Some(bt) => diff_trees_with_symbols(bt, candidate_tree, &auth_project),
+            Some(bt) => diff_trees_with_symbols_cached(
+                bt,
+                candidate_tree,
+                &auth_project,
+                Some(&graph.py_files),
+            ),
             None => Vec::new(),
         },
     };
@@ -203,7 +226,11 @@ pub fn plan_python_tests(
         .map(|t| t.nodeid.clone())
         .collect();
 
-    let cache_keys = graph.compute_all_cache_keys(&opts.env_values, opts.tier);
+    let cache_keys = if opts.include_cache_keys {
+        graph.compute_all_cache_keys(&opts.env_values, opts.tier)
+    } else {
+        Vec::new()
+    };
 
     let metrics = RunMetrics {
         tests_total: impact.total_test_nodes as i64,

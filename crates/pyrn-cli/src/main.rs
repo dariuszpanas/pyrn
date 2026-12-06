@@ -1263,6 +1263,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
             &project_root,
             &args.exempt_dynamic_import,
         ),
+        include_cache_keys: false,
         ..PlanOptions::default()
     };
     if let Ok(dsm) = std::env::var("DJANGO_SETTINGS_MODULE")
@@ -1290,7 +1291,11 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
             "impact": plan.impact,
             "selected_files": plan.selected_files,
             "selected_nodeids_count": plan.selected_nodeids.len(),
-            "cache_keys_count": plan.cache_keys.len(),
+            "cache_keys_count": if opts.include_cache_keys {
+                plan.cache_keys.len()
+            } else {
+                plan.impact.total_test_nodes
+            },
             "metrics_kv": plan.metrics.to_kv_line(&args.metrics_prefix),
             "receipt": plan.receipt,
             "receipt_bytes": receipt_bytes.len(),

@@ -9,6 +9,14 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Eliminate Cartesian `O(T * M)` Django semantic edges via `O(T + M)` virtual category hub nodes
+  (`__pyrn_django_hub__:*`), precompute multi-source reverse BFS reachability, transitive
+  `env_vars_read`, `unresolved_namespace` / `parse_fallback` taint candidates, and dynamic importer
+  analyses over dense integer node indices in `DependencyGraph::build`, add file-scoped
+  `DependencyGraph::compute_cache_keys_for_files` and `PlanOptions::include_cache_keys` so `pyrn plan`
+  and incremental `--tia --cache` runs skip redundant full-suite closure sweeps, and parallelize
+  `tree_is_django_project` (with ASCII byte pre-filtering) and `diff_trees_with_symbols` (reusing
+  parsed candidate ASTs across `plan_python_tests` and `replay_git_history`) (`#151`).
 - Speed up workspace test builds and Windows CI by configuring `rust-lld.exe` in
   `.cargo/config.toml`, setting `debug = "line-tables-only"` on `[profile.dev]` and
   `[profile.test]`, consolidating crate integration suites into single `tests/integration/main.rs`

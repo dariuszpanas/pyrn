@@ -653,11 +653,14 @@ pub async fn execute_unified_run_with_env(
         (None, files)
     };
 
-    // 2. Compute BLAKE3 cache keys across selected test nodes.
+    // 2. Compute BLAKE3 cache keys strictly across selected test files (avoiding full-suite
+    //    closure walks during incremental `--tia --cache` runs).
     let effective_tier = impact_opt
         .as_ref()
         .map_or(run_cfg.tier, |i| i.effective_tier);
-    let all_key_records = graph.compute_all_cache_keys(&env_map, effective_tier);
+    let selected_file_set: BTreeSet<String> = selected_files.iter().cloned().collect();
+    let all_key_records =
+        graph.compute_cache_keys_for_files(&selected_file_set, &env_map, effective_tier);
 
     let selected_key_records: Vec<TestCacheKeyRecord> = all_key_records
         .into_iter()
@@ -1314,7 +1317,15 @@ pub async fn execute_unified_run_with_env(
             if graph_inputs_changed {
                 let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
                 let updated_graph = DependencyGraph::build(&tree, Some(&dynamic_idx), re_cfg);
-                let updated_keys = updated_graph.compute_all_cache_keys(&env_map, effective_tier);
+                let tracked_files: BTreeSet<String> = key_by_base_nodeid
+                    .values()
+                    .map(|rec| rec.file_path.clone())
+                    .collect();
+                let updated_keys = updated_graph.compute_cache_keys_for_files(
+                    &tracked_files,
+                    &env_map,
+                    effective_tier,
+                );
                 for rec in updated_keys {
                     if key_by_base_nodeid.contains_key(&rec.nodeid) {
                         key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
@@ -1419,6 +1430,10 @@ pub async fn execute_unified_run_with_env(
                     .iter()
                     .map(|(nid, _)| nid.as_str())
                     .collect();
+                let eligible_files: BTreeSet<String> = eligible_families
+                    .iter()
+                    .filter_map(|(nid, _)| nid.split("::").next().map(normalize_rel_path))
+                    .collect();
                 let current_graph = updated_graph_opt.as_ref().unwrap_or(&graph);
                 let dynamic_ref = (!dynamic_idx.is_empty()).then_some(&dynamic_idx);
 
@@ -1457,7 +1472,7 @@ pub async fn execute_unified_run_with_env(
                         run_cfg.keyword.as_deref(),
                     );
                     let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_graph
-                        .compute_all_cache_keys(&env_map, lower_tier)
+                        .compute_cache_keys_for_files(&eligible_files, &env_map, lower_tier)
                         .into_iter()
                         .filter(|rec| eligible_set.contains(rec.nodeid.as_str()))
                         .map(|rec| (rec.nodeid.clone(), rec))
@@ -3424,6 +3439,9 @@ fn compute_collection_env_fingerprint(
 
     let mut hook_env_keys: BTreeSet<String> = BTreeSet::new();
     for dep in &hook_closure {
+        if pyrn_core::is_virtual_hub_node(dep) {
+            continue;
+        }
         write_lp(&mut h, b"hook_dep");
         write_lp(&mut h, dep.as_bytes());
         if let Some(raw_h) = graph.raw_hashes.get(dep) {

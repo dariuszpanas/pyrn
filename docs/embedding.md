@@ -12,7 +12,7 @@ All AST parsing, symbol-level diffing, dependency graph construction, BLAKE3 cac
 
 | Feature | Cargo definition | Extra dependencies | Unlocked APIs |
 | --- | --- | --- | --- |
-| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `rustpython-parser`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph`, `plan_python_tests`, `DynamicTraceIndex::from_json_str`, `TestCacheKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
+| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `rustpython-parser`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph` (`compute_all_cache_keys`, `compute_cache_keys_for_files`), `plan_python_tests`, `DynamicTraceIndex::from_json_str`, `TestCacheKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
 | `fs` | `["dep:ignore"]` | `ignore` | `InMemoryTree::load_from_fs`, `FsTreeSource` alias, `PyrnConfig::load_from_dir`, `PyrnConfig::try_load_from_dir`, `DynamicTraceIndex::load_json` |
 | `cache` | `["dep:rusqlite"]` | `rusqlite` (bundled SQLite) | `cache` module: `CasTestCache`, `CachedTestEntry`, `CacheStats` |
 | `process` | `[]` | None (`std::process::Command`) | `git_replay` module: `git_changed_specs_against_base`, `replay_git_history`, `git_common_dir`, `CommitReplayRow`, `ReplaySummary` |
@@ -126,7 +126,7 @@ pub fn plan_python_tests(
 Key soundness invariants:
 
 1. **Policy authority**: `plan_python_tests` reads `PyrnConfig` (`pyproject.toml`, `.pyrn.toml`, `pyrn.toml`) from `base_tree` whenever `base_tree` is `Some` and non-empty (falling back to `candidate_tree` only when `base_tree` is `None` or empty, such as an initial empty-repo commit). A candidate patch cannot edit `.pyrn.toml` to disable `unknown_path_policy = "full"` or remove `extra_full_triggers` on its own PR.
-2. **Zero-checkout symbol diffing**: When `opts.explicit_changed` is `None` and `base_tree` is `Some(bt)`, `plan_python_tests` calls `diff_trees_with_symbols(bt, candidate_tree, &auth_project)` to compute exact `ChangedSymbols::{None, Some, All}` diffs purely in memory.
+2. **Zero-checkout parallel symbol diffing**: When `opts.explicit_changed` is `None` and `base_tree` is `Some(bt)`, `plan_python_tests` diffs `bt` against `candidate_tree` in parallel across Rayon worker threads (reusing `candidate_tree` ASTs already parsed by `DependencyGraph::build`) to compute exact `ChangedSymbols::{None, Some, All, Deleted, NonGlobalAssetOnly}` specs purely in memory.
 3. **Fail-closed default**: When both `base_tree` and `opts.explicit_changed` are `None`, `plan_python_tests` conservatively selects the entire suite (`ConfidenceTier::FullVerified`).
 
 ### `PlanOptions` fields
@@ -140,6 +140,14 @@ Key soundness invariants:
 | `django_settings_module` | `String` | `"default"` |
 | `env_values` | `BTreeMap<String, String>` | Empty |
 | `explicit_changed` | `Option<Vec<ChangedFileSpec>>` | `None` (diff `base_tree` vs `candidate_tree`) |
+| `extra_ignore` | `Vec<String>` | Empty |
+| `extra_ignore_globs` | `Vec<String>` | Empty |
+| `trusted_is_django_project` | `bool` | `false` (also auto-detected from `base_tree`) |
+| `extra_tia_exclude` | `Vec<String>` | Empty |
+| `extra_exempt_dynamic_imports` | `Vec<String>` | Empty |
+| `include_cache_keys` | `bool` | `true` (`false` skips full-suite `cache_keys` hashing when only selection/receipts are needed) |
+
+For incremental execution harnesses that build `DependencyGraph` directly and only need `pyrn.test-key.v2` digests for selected files, call `graph.compute_cache_keys_for_files(&selected_files, &env_values, tier)` instead of `graph.compute_all_cache_keys(&env_values, tier)`.
 
 ### `TestPlan` fields
 
@@ -150,7 +158,7 @@ Key soundness invariants:
 | `impact` | `ImpactResult` | Effective tier, fallback reasons, `symbol_pruned_edges`, `reduction_pct`, and per-file `impacted` reasons. |
 | `selected_files` | `Vec<String>` | Sorted repo-relative test file paths to execute. |
 | `selected_nodeids` | `Vec<String>` | Static test nodeids belonging to `selected_files`. |
-| `cache_keys` | `Vec<TestCacheKeyRecord>` | 64-hex `pyrn.test-key.v2` cache keys and `CacheSafety` per discovered test node. |
+| `cache_keys` | `Vec<TestCacheKeyRecord>` | 64-hex `pyrn.test-key.v2` cache keys and `CacheSafety` per discovered test node (empty when `opts.include_cache_keys == false`). |
 | `metrics` | `RunMetrics` | Ready for `.to_kv_line(prefix)` / `.to_kv_lines(prefix)`. |
 | `receipt` | `CompactReceipt` | Bounded `pyrn.receipt.v1` receipt (`receipt.to_bounded_json().len() <= MAX_RECEIPT_BYTES`). |
 | `parse_and_hash_ms` | `f64` | Parallel Rust AST parse + BLAKE3 time (ms). |
@@ -212,6 +220,7 @@ unknown_path_policy = "full"
         django_settings_module: "default".to_owned(),
         env_values: BTreeMap::new(),
         explicit_changed: None,
+        ..PlanOptions::default()
     };
 
     let plan = plan_python_tests(Some(&base), &candidate, dynamic.as_ref(), &opts);
