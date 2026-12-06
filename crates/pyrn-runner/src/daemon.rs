@@ -992,6 +992,7 @@ async fn handle_daemon_connection(
                 cov_report,
                 cov_fail_under,
                 report_outputs,
+                speculative_custom_files,
             } = *run_overrides;
 
             let mut rt = runtime.lock().await;
@@ -1045,6 +1046,7 @@ async fn handle_daemon_connection(
                 cov_report,
                 cov_fail_under,
                 report_outputs,
+                speculative_custom_files,
             };
 
             match Box::pin(execute_daemon_run_locked(&mut rt, run_params)).await {
@@ -1135,6 +1137,7 @@ struct DaemonRunParams {
     cov_report: Vec<String>,
     cov_fail_under: Option<f64>,
     report_outputs: Vec<String>,
+    speculative_custom_files: Option<BTreeSet<String>>,
 }
 
 fn record_generated_coverage_outputs(
@@ -1340,8 +1343,13 @@ async fn execute_daemon_run_locked(
     let priority_files = (params.failed_first && !last_failed_store.is_empty())
         .then(|| last_failed_store.failed_files());
 
-    let (files, nodeid_filters_by_file) = resolved_targets
+    let (mut files, nodeid_filters_by_file) = resolved_targets
         .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
+    if let Some(ref spec_override) = params.speculative_custom_files {
+        for f in &mut files {
+            f.speculative_custom_file = spec_override.contains(&f.rel_path);
+        }
+    }
     let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
     let build_empty_cov_append_report = |rt: &DaemonRuntime, discovery_ms: u64| -> RunReport {
@@ -1690,6 +1698,7 @@ async fn execute_daemon_run_locked(
         explicit_nodeids_by_file: params.explicit_nodeids_by_file,
         pure_static_collection_files: None,
         priority_empty_candidates: None,
+        speculative_custom_files: params.speculative_custom_files,
     };
 
     for w in &mut rt.pool {
@@ -2194,6 +2203,7 @@ async fn execute_via_daemon_inner(
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
+            speculative_custom_files: cfg.speculative_custom_files.clone(),
         }),
     })
     .await?;

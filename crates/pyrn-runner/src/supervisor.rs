@@ -159,6 +159,9 @@ pub struct RunConfig {
     /// Optional subset of pure-static files likely to collect 0 items under the active selector,
     /// scheduled ahead of normal units so cold workers certify them before executing tests.
     pub priority_empty_candidates: Option<BTreeSet<String>>,
+    /// Optional provenance override preserving which non-`.py` files were discovered speculatively
+    /// via directory traversal when unified TIA/CAS runs rewrite `targets` to selected file paths.
+    pub speculative_custom_files: Option<BTreeSet<String>>,
 }
 
 impl RunConfig {
@@ -223,6 +226,7 @@ impl Default for RunConfig {
             explicit_nodeids_by_file: None,
             pure_static_collection_files: None,
             priority_empty_candidates: None,
+            speculative_custom_files: None,
         }
     }
 }
@@ -1384,8 +1388,13 @@ async fn execute_cold_run_inner(
     let priority_files = (cfg.failed_first && !last_failed_store.is_empty())
         .then(|| last_failed_store.failed_files());
 
-    let (files, nodeid_filters_by_file) = resolved_targets
+    let (mut files, nodeid_filters_by_file) = resolved_targets
         .filter_discovered_files(discovered_files, effective_caller_explicit.as_ref());
+    if let Some(ref spec_override) = cfg.speculative_custom_files {
+        for f in &mut files {
+            f.speculative_custom_file = spec_override.contains(&f.rel_path);
+        }
+    }
     let discovery_ms = t_disc.elapsed().as_millis() as u64;
 
     if files.is_empty() {
@@ -2441,6 +2450,7 @@ impl PoolExecState {
                                 estimated_ms: 100.0,
                                 retry_attempt: attempt,
                                 priority: true,
+                                speculative_custom_paths: Vec::new(),
                             };
                             let unit_cov_file =
                                 resolve_worker_unit_cov_file(&w, self.run_cov_shard_dir.as_deref());
@@ -3434,10 +3444,12 @@ async fn run_worker_loop(
             trace,
             trace_granularity: trace_granularity.clone(),
             trace_symbols,
-            cov_data_file: unit_cov,
+            cov_data_file: unit_cov.map(Box::new),
             cov_filters: Box::new(cov_filters.clone()),
             maxfail: unit_maxfail,
             collect_only,
+            speculative_custom_paths: (!unit.speculative_custom_paths.is_empty())
+                .then(|| Box::new(unit.speculative_custom_paths.clone())),
         };
 
         if let Err(send_err) = worker.send_cmd(&cmd).await {
@@ -3790,6 +3802,12 @@ async fn run_worker_loop(
                     }
                     let half_exclude =
                         filter_nodeids_for_paths(unit.exclude_nodeids.as_ref(), &half_paths);
+                    let half_speculative: Vec<String> = unit
+                        .speculative_custom_paths
+                        .iter()
+                        .filter(|p| half_paths.contains(p))
+                        .cloned()
+                        .collect();
                     let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
                     bisected_count += half_paths.len();
                     q.push_front(WorkUnit {
@@ -3803,6 +3821,7 @@ async fn run_worker_loop(
                         estimated_ms: (unit.estimated_ms / 2.0).max(1.0),
                         retry_attempt: unit.retry_attempt + 1,
                         priority: true,
+                        speculative_custom_paths: half_speculative,
                     });
                 }
             } else {
@@ -3840,6 +3859,7 @@ async fn run_worker_loop(
                     estimated_ms: unit.estimated_ms,
                     retry_attempt: unit.retry_attempt + 1,
                     priority: true,
+                    speculative_custom_paths: unit.speculative_custom_paths.clone(),
                 });
             }
 
@@ -3931,6 +3951,7 @@ async fn run_worker_loop(
                             estimated_ms: 100.0,
                             retry_attempt: attempt,
                             priority: true,
+                            speculative_custom_paths: Vec::new(),
                         };
                         let (is_compat, adopted_conftests) = {
                             let q = queue.lock().await;
@@ -4316,10 +4337,12 @@ async fn run_single_unit_for_flake(
         trace,
         trace_granularity: trace_granularity.to_owned(),
         trace_symbols,
-        cov_data_file,
+        cov_data_file: cov_data_file.map(Box::new),
         cov_filters: Box::new(cov_filters.clone()),
         maxfail: None,
         collect_only: false,
+        speculative_custom_paths: (!unit.speculative_custom_paths.is_empty())
+            .then(|| Box::new(unit.speculative_custom_paths.clone())),
     };
     if worker.send_cmd(&cmd).await.is_err() {
         res.worker_faulted = true;
@@ -4819,6 +4842,7 @@ mod tests {
             estimated_tests: 1,
             has_module_fixture: false,
             package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
         };
         let (queue, _, _) = AffinityWorkQueue::build(
             &[discovered],

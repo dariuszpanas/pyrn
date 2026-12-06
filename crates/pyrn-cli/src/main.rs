@@ -1291,6 +1291,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             explicit_nodeids_by_file: None,
             pure_static_collection_files: None,
             priority_empty_candidates: None,
+            speculative_custom_files: None,
         },
         daemon: args.daemon,
         tia: tia_enabled,
@@ -1512,8 +1513,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
                 base,
                 &norm_changed_paths,
                 &eff_cfg,
-            )
-            {
+            ) {
                 Ok(true) => trusted_is_django_project = true,
                 Ok(false) => {}
                 Err(_) if has_django_semantic_change => trusted_is_django_project = true,

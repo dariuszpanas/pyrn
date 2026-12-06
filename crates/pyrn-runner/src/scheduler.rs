@@ -295,6 +295,9 @@ pub struct WorkUnit {
     pub retry_attempt: u32,
     /// When `true`, scheduled strictly ahead of non-priority units (used by `--ff` / `--failed-first`).
     pub priority: bool,
+    /// Subset of `paths` discovered speculatively via directory traversal under a custom
+    /// `pytest_collect_file` hook rather than targeted explicitly as files.
+    pub speculative_custom_paths: Vec<String>,
 }
 
 /// Outcome of popping the next unit for a worker when per-worker subdirectory `conftest.py`
@@ -676,10 +679,14 @@ impl AffinityWorkQueue {
                 });
                 let mut combined_explicit = Vec::new();
                 let mut combined_exclude = Vec::new();
+                let mut group_speculative = Vec::new();
                 for f in &group {
                     lane = strictest_lane(lane, f.lane);
                     est_ms += estimate_file_ms(f, history);
                     paths.push(f.rel_path.clone());
+                    if f.speculative_custom_file {
+                        group_speculative.push(f.rel_path.clone());
+                    }
                     if any_explicit {
                         if let Some(nids) = nodeid_filters_by_file
                             .get(&f.rel_path)
@@ -711,6 +718,7 @@ impl AffinityWorkQueue {
                     estimated_ms: est_ms,
                     retry_attempt: 0,
                     priority: group_priority,
+                    speculative_custom_paths: group_speculative,
                 };
                 next_id += 1;
                 match lane {
@@ -788,6 +796,11 @@ impl AffinityWorkQueue {
                         estimated_ms: est_ms / (shards as f64),
                         retry_attempt: 0,
                         priority: is_priority,
+                        speculative_custom_paths: if f.speculative_custom_file {
+                            vec![f.rel_path.clone()]
+                        } else {
+                            Vec::new()
+                        },
                     };
                     next_id += 1;
                     match f.lane {
@@ -811,6 +824,11 @@ impl AffinityWorkQueue {
                     estimated_ms: est_ms,
                     retry_attempt: 0,
                     priority: true,
+                    speculative_custom_paths: if f.speculative_custom_file {
+                        vec![f.rel_path.clone()]
+                    } else {
+                        Vec::new()
+                    },
                 };
                 next_id += 1;
                 match f.lane {
@@ -849,6 +867,11 @@ impl AffinityWorkQueue {
                     estimated_ms: est_ms / (shards as f64),
                     retry_attempt: 0,
                     priority: is_priority,
+                    speculative_custom_paths: if f.speculative_custom_file {
+                        vec![f.rel_path.clone()]
+                    } else {
+                        Vec::new()
+                    },
                 };
                 next_id += 1;
                 match f.lane {
@@ -1733,6 +1756,7 @@ fn batch_small_units(
     let remainder = n % num_batches;
 
     let flush = |paths: &mut Vec<String>,
+                 speculative: &mut Vec<String>,
                  ms: &mut f64,
                  lane: ResourceLane,
                  out: &mut Vec<WorkUnit>,
@@ -1751,6 +1775,7 @@ fn batch_small_units(
             estimated_ms: *ms,
             retry_attempt: 0,
             priority: false,
+            speculative_custom_paths: std::mem::take(speculative),
         });
         *nid += 1;
         *ms = 0.0;
@@ -1760,6 +1785,7 @@ fn batch_small_units(
     for batch_idx in 0..num_batches {
         let target_len = base_size + usize::from(batch_idx < remainder);
         let mut current_paths: Vec<String> = Vec::with_capacity(target_len);
+        let mut current_speculative: Vec<String> = Vec::new();
         let mut current_ms = 0.0f64;
         let mut current_lane = ResourceLane::Hermetic;
         let mut current_conftests: Option<BTreeSet<PathBuf>> = None;
@@ -1776,6 +1802,7 @@ fn batch_small_units(
             if would_exceed {
                 flush(
                     &mut current_paths,
+                    &mut current_speculative,
                     &mut current_ms,
                     current_lane,
                     &mut kept,
@@ -1785,10 +1812,12 @@ fn batch_small_units(
             current_lane = u.lane;
             current_conftests = u_conftests;
             current_paths.extend(u.paths);
+            current_speculative.extend(u.speculative_custom_paths);
             current_ms += u.estimated_ms;
         }
         flush(
             &mut current_paths,
+            &mut current_speculative,
             &mut current_ms,
             current_lane,
             &mut kept,
@@ -1811,6 +1840,7 @@ fn batch_empty_candidate_units(
     units.sort_by(|a, b| a.paths.cmp(&b.paths));
     let mut out = Vec::new();
     let mut cur_paths = Vec::new();
+    let mut cur_speculative = Vec::new();
     let mut cur_ms = 0.0f64;
     let mut cur_conftests: Option<BTreeSet<PathBuf>> = None;
     let lane = units[0].lane;
@@ -1830,12 +1860,14 @@ fn batch_empty_candidate_units(
                 estimated_ms: cur_ms,
                 retry_attempt: 0,
                 priority: true,
+                speculative_custom_paths: std::mem::take(&mut cur_speculative),
             });
             *next_id += 1;
             cur_ms = 0.0;
         }
         cur_conftests = u_conftests;
         cur_paths.extend(u.paths);
+        cur_speculative.extend(u.speculative_custom_paths);
         cur_ms += u.estimated_ms;
     }
     if !cur_paths.is_empty() {
@@ -1850,6 +1882,7 @@ fn batch_empty_candidate_units(
             estimated_ms: cur_ms,
             retry_attempt: 0,
             priority: true,
+            speculative_custom_paths: cur_speculative,
         });
         *next_id += 1;
     }
@@ -2150,6 +2183,7 @@ mod tests {
                 line_count: 50,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             },
             DiscoveredFile {
                 rel_path: "tests/unit/test_big.py".to_owned(),
@@ -2159,6 +2193,7 @@ mod tests {
                 line_count: 800,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             },
             DiscoveredFile {
                 rel_path: "tests/integration/test_db.py".to_owned(),
@@ -2168,6 +2203,7 @@ mod tests {
                 line_count: 1500,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             },
         ];
 
@@ -2204,6 +2240,7 @@ mod tests {
                 line_count: 100,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             });
         }
         // Medium DB file in a large 4-worker suite should stay unsharded instead of re-collecting.
@@ -2215,6 +2252,7 @@ mod tests {
             line_count: 1800,
             has_module_fixture: false,
             package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
         });
         let history = TimingHistory::default();
         let (_q, h_units, db_units) =
@@ -2240,6 +2278,7 @@ mod tests {
                 line_count: 40,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             },
             DiscoveredFile {
                 rel_path: "tests/test_b.py".to_owned(),
@@ -2249,6 +2288,7 @@ mod tests {
                 line_count: 40,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             },
         ];
         let mut filters = BTreeMap::new();
@@ -2351,6 +2391,7 @@ mod tests {
                 line_count: 1000,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             },
             DiscoveredFile {
                 rel_path: "tests/test_b.py".to_owned(),
@@ -2360,6 +2401,7 @@ mod tests {
                 line_count: 10,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             },
         ];
         let priority = BTreeSet::from(["tests/test_b.py".to_owned()]);
@@ -2391,6 +2433,7 @@ mod tests {
             line_count: 20,
             has_module_fixture: false,
             package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
         }];
         assert_eq!(
             plan_worker_split(&serial_files, &TimingHistory::default(), 4, 0, 0),
@@ -2599,6 +2642,7 @@ mod tests {
                 line_count: 30,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             })
             .collect();
         let mut warm = TimingHistory::default();
@@ -2629,6 +2673,7 @@ mod tests {
                 line_count: 80,
                 has_module_fixture: false,
                 package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
             })
             .collect();
 

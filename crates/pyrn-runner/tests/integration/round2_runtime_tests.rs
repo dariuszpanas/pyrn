@@ -1021,6 +1021,7 @@ async fn find_conftest_seed_dir_never_leaks_sibling_subdir_conftest_when_root_ha
             estimated_tests: 1,
             has_module_fixture: false,
             package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
         },
         DiscoveredFile {
             rel_path: "tests/b_sub/test_b.py".to_owned(),
@@ -1030,6 +1031,7 @@ async fn find_conftest_seed_dir_never_leaks_sibling_subdir_conftest_when_root_ha
             estimated_tests: 1,
             has_module_fixture: false,
             package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
         },
     ];
     assert_eq!(
@@ -1611,6 +1613,7 @@ async fn daemon_forwards_request_env_and_removals_to_coverage_reporting() {
                     cov_report: vec!["xml".to_owned()],
                     cov_fail_under: None,
                     report_outputs: Vec::new(),
+                    speculative_custom_files: None,
                 }),
             })
             .await

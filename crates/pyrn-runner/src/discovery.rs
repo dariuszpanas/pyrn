@@ -28,6 +28,10 @@ pub struct DiscoveredFile {
     /// are active for this test file. Files sharing any package root are scheduled as a
     /// lifecycle-aware group so package fixtures set up and tear down once per package.
     pub package_fixture_roots: Vec<String>,
+    /// `true` strictly when this non-`.py` file was included speculatively by Rust directory
+    /// traversal under an ancestor `pytest_collect_file` hook rather than targeted explicitly as a
+    /// file or `file::nodeid`.
+    pub speculative_custom_file: bool,
 }
 
 const UNAMBIGUOUS_DJANGO_DB_INDICATORS: &[&str] = &[
@@ -2613,6 +2617,7 @@ pub(crate) fn effective_worker_pytest_args_with_env(
         },
         env_addopts,
         None,
+        false,
     );
     let mut out = Vec::new();
     if let Some(raw_env) = env_addopts {
@@ -13888,17 +13893,24 @@ fn matches_doctest_globs(
     })
 }
 
-pub(crate) fn collect_matching_test_paths(
+pub(crate) fn collect_matching_test_paths_with_provenance(
     root_canon: &Path,
     resolved: &ResolvedTargets,
     effective: &EffectiveDiscoveryConfig,
-) -> BTreeMap<String, PathBuf> {
+) -> (BTreeMap<String, PathBuf>, BTreeSet<String>) {
     let cfg = &effective.config;
     let doctest_modules = effective.doctest_modules;
     let doctest_globs = &effective.doctest_globs;
     let gitignore = GitIgnoreMatcher::for_repo(root_canon);
 
     let mut seen = BTreeMap::<String, PathBuf>::new();
+    let mut explicit_file_targets: BTreeSet<String> = resolved
+        .whole_files
+        .iter()
+        .chain(resolved.explicit_nodeids_by_file.keys())
+        .map(|p| normalize_rel_path(p))
+        .collect();
+    let mut custom_dir_candidates = BTreeSet::<String>::new();
     let effective_targets = resolve_effective_discovery_targets(root_canon, resolved, effective);
     let mut conftest_collector_cache = HashMap::<PathBuf, Option<CustomCollectorHook>>::new();
 
@@ -13957,6 +13969,7 @@ pub(crate) fn collect_matching_test_paths(
             continue;
         };
         if deref_canon.is_file() {
+            explicit_file_targets.insert(normalize_rel_path(&target_rel));
             if !cfg.is_ignored(&target_rel) {
                 seen.insert(target_rel, lexical_path);
             }
@@ -14009,8 +14022,7 @@ pub(crate) fn collect_matching_test_paths(
                 vec![(lexical_path, target_rel.clone(), initial_ancestors)];
 
             while let Some((walk_root, rel_prefix, walk_ancestors)) = dir_queue.pop() {
-                let allow_collection_root =
-                    (is_configured_testpath || is_explicit_dir) && walk_root == initial_root_abs;
+                let allow_collection_root = is_configured_testpath && walk_root == initial_root_abs;
                 for entry in WalkDir::new(&walk_root)
                     .follow_links(false)
                     .into_iter()
@@ -14168,6 +14180,9 @@ pub(crate) fn collect_matching_test_paths(
                                 )
                                 && !gi_file_blocked
                             {
+                                if matches_custom {
+                                    custom_dir_candidates.insert(normalize_rel_path(&rel));
+                                }
                                 seen.entry(rel)
                                     .or_insert_with(|| entry.path().to_path_buf());
                             }
@@ -14177,7 +14192,15 @@ pub(crate) fn collect_matching_test_paths(
             }
         }
     }
-    seen
+    let speculative_custom_files: BTreeSet<String> = seen
+        .keys()
+        .filter_map(|rel| {
+            let norm = normalize_rel_path(rel);
+            (custom_dir_candidates.contains(&norm) && !explicit_file_targets.contains(&norm))
+                .then_some(norm)
+        })
+        .collect();
+    (seen, speculative_custom_files)
 }
 
 fn parse_pytest11_entry_points_txt(text: &str) -> Vec<(String, String)> {
@@ -14319,7 +14342,8 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
         addopts_overrides_pythonpath,
     );
     let cfg = &effective.config;
-    let seen = collect_matching_test_paths(&root_canon, &resolved, &effective);
+    let (seen, speculative_custom_files) =
+        collect_matching_test_paths_with_provenance(&root_canon, &resolved, &effective);
 
     let expr_forces_serial =
         exclude_markers.is_some_and(|expr| expr_requires_serial_marker(expr, &cfg.serial_markers));
@@ -14613,6 +14637,8 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
                 line_count,
                 has_module_fixture,
                 package_fixture_roots,
+                speculative_custom_file: speculative_custom_files
+                    .contains(&normalize_rel_path(rel_path)),
             },
             file_hints,
             is_io_heavy,

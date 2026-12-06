@@ -16,7 +16,9 @@ use pyrn_runner::discovery::{
     DiscoveryOptions, discover_test_files, discover_test_files_with_options, has_stateful_class,
     resolve_targets,
 };
-use pyrn_runner::{ResourceLane, RunConfig, execute_cold_run};
+use pyrn_runner::{
+    ResourceLane, RunConfig, UnifiedRunOptions, execute_cold_run, execute_unified_run,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -353,6 +355,11 @@ def pytest_collect_file(file_path, parent):
         .unwrap();
         fs::write(root.join("tests/valid.json"), "{\"is_spec\": true}\n").unwrap();
         fs::write(root.join("tests/fixture.json"), "{\"is_spec\": false}\n").unwrap();
+        fs::write(
+            root.join("tests/fixture_two.json"),
+            "{\"is_spec\": false}\n",
+        )
+        .unwrap();
         fs::write(root.join("tests/README.md"), "# ignored by suffix guard\n").unwrap();
         // Also place a sibling `other/` directory with its own `conftest.py` so `remove_mods` is
         // non-empty in pytest's `PathAwareHookProxy` / `subset_hook_caller`!
@@ -366,7 +373,15 @@ def pytest_collect_file(file_path, parent):
 
         let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
         let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
-        assert_eq!(rels, vec!["tests/fixture.json", "tests/valid.json"]);
+        assert_eq!(
+            rels,
+            vec![
+                "tests/fixture.json",
+                "tests/fixture_two.json",
+                "tests/valid.json"
+            ]
+        );
+        assert!(files.iter().all(|f| f.speculative_custom_file));
 
         for workers in [1usize, 2usize] {
             let rep = execute_cold_run(&RunConfig {
@@ -382,6 +397,104 @@ def pytest_collect_file(file_path, parent):
             assert_eq!(rep.passed, 2);
             assert!(rep.collection_errors.is_empty());
         }
+
+        // Explicitly targeting an uncollected non-`.py` file (`tests/fixture.json`) — alone,
+        // alongside a passing test file, or alongside an enclosing directory — must preserve
+        // pytest's `UsageError` collection failure instead of silently suppressing it.
+        let explicit_discovered = discover_test_files(
+            root,
+            &[
+                "tests/fixture.json".to_owned(),
+                "other/test_other.py".to_owned(),
+            ],
+            None,
+            &cfg,
+        )
+        .unwrap();
+        let explicit_fixture = explicit_discovered
+            .iter()
+            .find(|f| f.rel_path == "tests/fixture.json")
+            .expect("explicit fixture discovered");
+        assert!(
+            !explicit_fixture.speculative_custom_file,
+            "explicitly targeted non-.py file must not be marked speculative"
+        );
+
+        for explicit_targets in [
+            vec!["tests/fixture.json".to_owned()],
+            vec![
+                "tests/fixture.json".to_owned(),
+                "other/test_other.py".to_owned(),
+            ],
+            vec!["tests".to_owned(), "tests/fixture.json".to_owned()],
+        ] {
+            let rep_exp = execute_cold_run(&RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py.clone(),
+                targets: explicit_targets.clone(),
+                workers: Some(1),
+                ..RunConfig::default()
+            })
+            .await
+            .expect("run explicit uncollected custom target");
+            assert_ne!(
+                rep_exp.exit_code, 0,
+                "explicit uncollected target {explicit_targets:?} must fail: {rep_exp:?}"
+            );
+            assert!(
+                !rep_exp.collection_errors.is_empty(),
+                "expected collection error for explicit target {explicit_targets:?}: {rep_exp:?}"
+            );
+        }
+
+        // Unified `--cache` runs preserve speculative target provenance even when Pass 2 rewrites
+        // `exec_cfg.targets` to uncached file paths (`other/test_other.py` hits CAS), while still
+        // failing closed on explicit file targets.
+        let cache_dir = tempfile::tempdir().expect("cache tempdir");
+        for pass in 1..=2 {
+            let rep_cached = execute_unified_run(&UnifiedRunOptions {
+                run: RunConfig {
+                    project_root: root.to_path_buf(),
+                    python_exe: py.clone(),
+                    targets: vec!["tests".to_owned(), "other".to_owned()],
+                    workers: Some(1),
+                    cache_dir: Some(cache_dir.path().to_path_buf()),
+                    ..RunConfig::default()
+                },
+                cache: true,
+                ..UnifiedRunOptions::default()
+            })
+            .await
+            .expect("unified cache run on directory targets");
+            assert_eq!(
+                rep_cached.report.exit_code, 0,
+                "pass={pass} rep_cached: {rep_cached:?}"
+            );
+            assert_eq!(rep_cached.report.passed + rep_cached.report.tests_cached, 2);
+            if pass == 2 {
+                assert_eq!(rep_cached.report.tests_cached, 1);
+            }
+            assert!(rep_cached.report.collection_errors.is_empty());
+        }
+        let rep_cached_explicit = execute_unified_run(&UnifiedRunOptions {
+            run: RunConfig {
+                project_root: root.to_path_buf(),
+                python_exe: py.clone(),
+                targets: vec![
+                    "tests/fixture.json".to_owned(),
+                    "other/test_other.py".to_owned(),
+                ],
+                workers: Some(1),
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        })
+        .await
+        .expect("unified cache run on explicit uncollected target");
+        assert_ne!(rep_cached_explicit.report.exit_code, 0);
+        assert!(!rep_cached_explicit.report.collection_errors.is_empty());
     }
 
     // 2. Built-in `doctest_glob` (`test*.txt` default, `-p no:doctest`, `--doctest-glob=*.rst`,

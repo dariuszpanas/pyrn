@@ -12,7 +12,7 @@ pub use pyrn_core::receipt::{
     TestOutcome,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Behavior of `--lf` / `--last-failed` when no failures were recorded in the previous run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +52,8 @@ pub struct DaemonRunOverrides {
     pub cov_fail_under: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub report_outputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_custom_files: Option<BTreeSet<String>>,
 }
 
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.
@@ -106,13 +108,15 @@ pub enum WorkerCommand {
         #[serde(default)]
         trace_symbols: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        cov_data_file: Option<String>,
+        cov_data_file: Option<Box<String>>,
         #[serde(default, flatten)]
         cov_filters: Box<CoverageFilterOptions>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         maxfail: Option<u32>,
         #[serde(default)]
         collect_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speculative_custom_paths: Option<Box<Vec<String>>>,
     },
     Invalidate {
         changed_paths: Vec<String>,

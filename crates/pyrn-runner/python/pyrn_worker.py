@@ -5047,6 +5047,16 @@ def main() -> int:
             raw_maxfail = msg.get("maxfail")
             unit_maxfail: int | None = int(raw_maxfail) if raw_maxfail is not None and int(raw_maxfail) > 0 else None
             collect_only: bool = bool(msg.get("collect_only", False))
+            def _norm_speculative_rel(raw: Any) -> str:
+                s = str(raw).replace("\\", "/")
+                while s.startswith("./"):
+                    s = s[2:]
+                return s
+
+            speculative_custom_set: set[str] = {
+                _norm_speculative_rel(p)
+                for p in (msg.get("speculative_custom_paths") or ())
+            }
 
             # Always restore working directory to project root before collecting/executing a unit.
             with contextlib.suppress(OSError):
@@ -5198,101 +5208,100 @@ def main() -> int:
             collect_error: str | None = None
             collected: list[Any] = []
             items: list[Any] = []
-            try:
-                with (
-                    contextlib.redirect_stdout(io.StringIO()),
-                    _catch_warnings_context(py_config, py_config.hook, "collect", None),
-                ):
-                    collected = list(session.perform_collect(args=paths, genitems=True))
-                items = collected
-            except pytest.UsageError as exc:
-                # When a custom `pytest_collect_file` hook was evaluated fail-closed by Rust
-                # directory discovery (`BlockOutcome::Unknown`) and returns `None` at runtime for
-                # a candidate non-`.py` file, `perform_collect(args=...)` raises `UsageError`
-                # ("found no collectors for ..." or "not found: ...\n(no match in any of [...])").
-                # Filter out uncollected speculative non-`.py` files (retrying any remaining files
-                # in a multi-file batch) to match pytest directory traversal.
-                def _is_uncollected_custom_candidate(raw_p: str, err_msgs: tuple[Any, ...]) -> bool:
-                    try:
-                        if "::" in raw_p or raw_p.lower().endswith(".py"):
-                            return False
-                        abs_p = Path(raw_p) if os.path.isabs(raw_p) else (project_root / raw_p)
-                        norm_target = os.path.normcase(os.path.normpath(str(abs_p)))
-                        matched_err = False
-                        for msg in err_msgs:
-                            if not isinstance(msg, str):
-                                return False
-                            first_line = msg.splitlines()[0] if msg else ""
-                            if first_line.startswith("found no collectors for "):
-                                cand_str = first_line[len("found no collectors for ") :].strip()
-                            elif first_line.startswith("not found: "):
-                                cand_str = first_line[len("not found: ") :].strip()
-                            else:
-                                return False
-                            cand_abs = (
-                                Path(cand_str)
-                                if os.path.isabs(cand_str)
-                                else (project_root / cand_str)
-                            )
-                            if os.path.normcase(os.path.normpath(str(cand_abs))) == norm_target:
-                                matched_err = True
-                        if not matched_err:
-                            return False
-                        pm = py_config.pluginmanager
-                        active_conftests = set(pm._getconftestmodules(abs_p))
-                        all_conftests = set(getattr(pm, "_conftest_plugins", ()))
-                        remove_mods = all_conftests.difference(active_conftests)
-                        hook_caller = pm.subset_hook_caller(
-                            "pytest_collect_file", remove_plugins=remove_mods
-                        )
-                        return any(
-                            getattr(h, "plugin_name", "") not in ("python", "doctest")
-                            for h in hook_caller.get_hookimpls()
-                        )
-                    except Exception:
-                        return False
 
-                err_tuple = exc.args
-                all_msgs_not_found = bool(err_tuple) and all(
-                    isinstance(m, str)
-                    and (
-                        m.startswith("found no collectors for ")
-                        or m.startswith("not found: ")
-                    )
-                    for m in err_tuple
-                )
-                uncollected = (
-                    [p for p in paths if _is_uncollected_custom_candidate(p, err_tuple)]
-                    if all_msgs_not_found
-                    else []
-                )
-                if uncollected and len(uncollected) >= len(err_tuple):
-                    remaining_paths = [p for p in paths if p not in uncollected]
-                    if not remaining_paths:
-                        collected = []
-                        items = []
-                    else:
-                        try:
-                            with (
-                                contextlib.redirect_stdout(io.StringIO()),
-                                _catch_warnings_context(py_config, py_config.hook, "collect", None),
-                            ):
-                                collected = list(
-                                    session.perform_collect(args=remaining_paths, genitems=True)
-                                )
-                            items = collected
-                        except BaseException as retry_exc:
-                            if isinstance(retry_exc, KeyboardInterrupt):
-                                raise
-                            import traceback
-
-                            collect_error = (
-                                f"{type(retry_exc).__name__}: {retry_exc}\n{traceback.format_exc()}"
-                            )
+            def _extract_not_found_target_norm(err_msg: Any) -> str | None:
+                if not isinstance(err_msg, str):
+                    return None
+                first_line = err_msg.splitlines()[0] if err_msg else ""
+                if first_line.startswith("found no collectors for "):
+                    cand_str = first_line[len("found no collectors for ") :].strip()
+                elif first_line.startswith("not found: "):
+                    cand_str = first_line[len("not found: ") :].strip()
                 else:
-                    import traceback
+                    return None
+                cand_abs = Path(cand_str) if os.path.isabs(cand_str) else (project_root / cand_str)
+                return os.path.normcase(os.path.normpath(str(cand_abs)))
 
-                    collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+            def _is_recoverable_speculative_candidate(raw_p: str, cand_norm: str) -> bool:
+                try:
+                    if not speculative_custom_set:
+                        return False
+                    norm_rel = raw_p.replace("\\", "/")
+                    while norm_rel.startswith("./"):
+                        norm_rel = norm_rel[2:]
+                    if norm_rel not in speculative_custom_set:
+                        return False
+                    if "::" in raw_p or raw_p.lower().endswith(".py"):
+                        return False
+                    abs_p = Path(raw_p) if os.path.isabs(raw_p) else (project_root / raw_p)
+                    if os.path.normcase(os.path.normpath(str(abs_p))) != cand_norm:
+                        return False
+                    pm = py_config.pluginmanager
+                    active_conftests = set(pm._getconftestmodules(abs_p))
+                    all_conftests = set(getattr(pm, "_conftest_plugins", ()))
+                    remove_mods = all_conftests.difference(active_conftests)
+                    hook_caller = pm.subset_hook_caller(
+                        "pytest_collect_file", remove_plugins=remove_mods
+                    )
+                    return any(
+                        getattr(h, "plugin_name", "") not in ("python", "doctest")
+                        for h in hook_caller.get_hookimpls()
+                    )
+                except Exception:
+                    return False
+
+            current_paths: list[str] = list(paths)
+            try:
+                while True:
+                    try:
+                        with (
+                            contextlib.redirect_stdout(io.StringIO()),
+                            _catch_warnings_context(py_config, py_config.hook, "collect", None),
+                        ):
+                            collected = list(
+                                session.perform_collect(args=current_paths, genitems=True)
+                            )
+                        items = collected
+                        break
+                    except pytest.UsageError as exc:
+                        # Only recover when Rust directory discovery marked the failing non-`.py`
+                        # path as a speculative custom-collector candidate (`speculative_custom_paths`)
+                        # and its custom `pytest_collect_file` hook returned `None` at runtime.
+                        # Explicit file targets keep pytest's `UsageError` collection failure.
+                        err_tuple = exc.args
+                        matched_uncollected: set[str] = set()
+                        all_recoverable = bool(err_tuple)
+                        for err_msg in err_tuple:
+                            cand_norm = _extract_not_found_target_norm(err_msg)
+                            if cand_norm is None:
+                                all_recoverable = False
+                                break
+                            matched_any = False
+                            for raw_p in current_paths:
+                                if _is_recoverable_speculative_candidate(raw_p, cand_norm):
+                                    matched_uncollected.add(raw_p)
+                                    matched_any = True
+                            if not matched_any:
+                                all_recoverable = False
+                                break
+                        if all_recoverable and matched_uncollected:
+                            worker_plugin.reset_unit()
+                            current_paths = [
+                                p for p in current_paths if p not in matched_uncollected
+                            ]
+                            worker_plugin.set_collect_targets(current_paths, project_root)
+                            _prepare_fixturemanager_for_unit(
+                                session, py_config, saved_session_fdefs
+                            )
+                            if not current_paths:
+                                collected = []
+                                items = []
+                                break
+                            continue
+                        import traceback
+
+                        collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+                        break
             except BaseException as exc:
                 if isinstance(exc, KeyboardInterrupt):
                     raise

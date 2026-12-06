@@ -697,22 +697,27 @@ fn strip_repo_root_rel(
         .trim_end_matches('/')
         .to_string();
     let root_low = root_str.to_lowercase();
-    let cand_low = cand_str.to_lowercase();
-    if cand_low.len() > root_low.len()
-        && cand_low.starts_with(&root_low)
-        && cand_str.is_char_boundary(root_str.len())
-        && cand_str.as_bytes().get(root_str.len()) == Some(&b'/')
-        && std::fs::symlink_metadata(&root_str).is_ok_and(|_| {
-            std::fs::canonicalize(&root_str)
+    for (slash_idx, _) in cand_str.match_indices('/') {
+        let cand_root = &cand_str[..slash_idx];
+        if cand_root.to_lowercase() != root_low {
+            continue;
+        }
+        let cand_root_probe = if cand_root.ends_with(':') {
+            &cand_str[..=slash_idx]
+        } else {
+            cand_root
+        };
+        if std::fs::symlink_metadata(cand_root_probe).is_ok_and(|_| {
+            std::fs::canonicalize(cand_root_probe)
                 .map(clean_fs_path)
                 .is_ok_and(|c| c == root_canon)
-        })
-    {
-        let tail = normalize_rel_path(&cand_str[root_str.len() + 1..])
-            .trim_end_matches('/')
-            .to_string();
-        if !tail.is_empty() {
-            return Some(tail);
+        }) {
+            let tail = normalize_rel_path(&cand_str[slash_idx + 1..])
+                .trim_end_matches('/')
+                .to_string();
+            if !tail.is_empty() {
+                return Some(tail);
+            }
         }
     }
     None
