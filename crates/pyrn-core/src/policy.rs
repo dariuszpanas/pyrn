@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{PyrnConfig, is_non_test_config_edit};
 use crate::dynamic::DynamicTraceIndex;
 use crate::graph::{ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
+pub use crate::graph::{is_django_synthetic_deleted_path, is_django_synthetic_path_for_tree};
 use crate::key::TestCacheKeyRecord;
 use crate::parser::{diff_python_symbols, parse_python_file};
 use crate::receipt::{CompactReceipt, ConfidenceTier, ExecVerdict, RunMetrics, SlotRole};
@@ -155,7 +156,9 @@ pub fn plan_python_tests(
     let mut base_graph_cfg = GraphConfig::from_project(auth_project.clone());
     base_graph_cfg.platform_tag = opts.platform_tag.clone();
     base_graph_cfg.python_version = opts.python_version.clone();
-    base_graph_cfg.django_settings_module = opts.django_settings_module.clone();
+    if let Some(dsm) = effective_plan_django_settings_module(opts, &auth_project) {
+        base_graph_cfg.django_settings_module = dsm;
+    }
     base_graph_cfg.trusted_is_django_project = opts.trusted_is_django_project;
     if let Some(bt) = base_tree
         && !bt.paths().is_empty()
@@ -263,4 +266,41 @@ pub fn plan_python_tests(
         parse_and_hash_ms: graph.timings.parse_and_hash_ms,
         graph_build_ms: graph.timings.graph_build_ms,
     }
+}
+
+fn effective_plan_django_settings_module(
+    opts: &PlanOptions,
+    auth_project: &PyrnConfig,
+) -> Option<String> {
+    let explicit = opts.django_settings_module.trim();
+    if !explicit.is_empty() && explicit != "default" {
+        return Some(explicit.to_owned());
+    }
+    if let Some(env_dsm) = opts
+        .env_values
+        .get("DJANGO_SETTINGS_MODULE")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "default")
+    {
+        return Some(env_dsm.to_owned());
+    }
+    if opts
+        .platform_tag
+        .to_ascii_lowercase()
+        .starts_with("windows")
+        && let Some(env_dsm) = opts
+            .env_values
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("DJANGO_SETTINGS_MODULE"))
+            .map(|(_, v)| v.trim())
+            .filter(|s| !s.is_empty() && *s != "default")
+    {
+        return Some(env_dsm.to_owned());
+    }
+    auth_project
+        .django_settings_module
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        .map(ToOwned::to_owned)
 }

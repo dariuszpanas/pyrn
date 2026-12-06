@@ -54,6 +54,12 @@ pub struct PyrnConfig {
     /// (`pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pytest_config_source: Option<String>,
+    /// Optional `DJANGO_SETTINGS_MODULE` dotted module path extracted from pytest configuration
+    /// (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`
+    /// `[tool.pytest]` / `[tool.pytest.ini_options]`, `tox.ini` `[pytest]`, `setup.cfg`
+    /// `[tool:pytest]`) or `.pyrn.toml` / `pyrn.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub django_settings_module: Option<String>,
     /// Python package source roots (e.g., `["src"]`, configured via `.pyrn.toml` / `[tool.pyrn]`,
     /// extracted from hatch, or auto-detected).
     pub source_roots: Vec<String>,
@@ -119,6 +125,7 @@ impl Default for PyrnConfig {
             python_functions: vec!["test_*".to_string()],
             norecursedirs: Vec::new(),
             pytest_config_source: None,
+            django_settings_module: None,
             source_roots: Vec::new(),
             package_dir_aliases: BTreeMap::new(),
             config_errors: Vec::new(),
@@ -155,6 +162,8 @@ struct PyrnTomlFile {
     python_functions: Option<Vec<String>>,
     #[serde(default)]
     norecursedirs: Option<Vec<String>>,
+    #[serde(default)]
+    django_settings_module: Option<String>,
     #[serde(default)]
     source_roots: Option<Vec<String>>,
     #[serde(default)]
@@ -239,6 +248,8 @@ struct PyrnTiaSection {
     tainted_fixtures: Option<Vec<String>>,
     #[serde(default)]
     source_roots: Option<Vec<String>>,
+    #[serde(default)]
+    django_settings_module: Option<String>,
     #[serde(default)]
     tia_exclude: Option<Vec<String>>,
     #[serde(default)]
@@ -490,6 +501,23 @@ impl PyrnConfig {
                 self.push_source_root(&p);
             }
         }
+        if let Some(raw) = entries.get("django_settings_module")
+            && let Some(dsm) = clean_ini_scalar(raw)
+        {
+            self.django_settings_module = Some(dsm);
+        }
+        if self.django_settings_module.is_none()
+            && let Some(raw) = entries.get("env")
+            && let Some(dsm) = extract_django_settings_from_env_lines(raw.lines())
+        {
+            self.django_settings_module = Some(dsm);
+        }
+        if let Some(raw) = entries.get("addopts") {
+            let args = split_ini_addopts(raw);
+            if let Some(dsm) = extract_django_settings_from_args(&args) {
+                self.django_settings_module = Some(dsm);
+            }
+        }
         (true, set_testpaths)
     }
 
@@ -514,6 +542,54 @@ impl PyrnConfig {
         if let Some(v) = extract_str_list(tbl.get("pythonpath")) {
             for p in v {
                 self.push_source_root(&p);
+            }
+        }
+        if let Some(map) = tbl.as_table() {
+            let direct = map
+                .get("DJANGO_SETTINGS_MODULE")
+                .and_then(toml::Value::as_str)
+                .and_then(clean_settings_module_value)
+                .or_else(|| {
+                    map.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("django_settings_module"))
+                        .and_then(|(_, v)| v.as_str())
+                        .and_then(clean_settings_module_value)
+                });
+            if let Some(dsm) = direct {
+                self.django_settings_module = Some(dsm);
+            }
+        }
+        if self.django_settings_module.is_none()
+            && let Some(env_val) = tbl.get("env")
+        {
+            let from_env = if let Some(env_tbl) = env_val.as_table() {
+                env_tbl
+                    .get("DJANGO_SETTINGS_MODULE")
+                    .and_then(toml::Value::as_str)
+                    .and_then(clean_settings_module_value)
+                    .or_else(|| {
+                        env_tbl
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("DJANGO_SETTINGS_MODULE"))
+                            .and_then(|(_, v)| v.as_str())
+                            .and_then(clean_settings_module_value)
+                    })
+            } else {
+                extract_str_list(Some(env_val)).and_then(|items| {
+                    extract_django_settings_from_env_lines(items.iter().map(String::as_str))
+                })
+            };
+            if let Some(dsm) = from_env {
+                self.django_settings_module = Some(dsm);
+            }
+        }
+        if let Some(addopts_val) = tbl.get("addopts") {
+            let args = match addopts_val {
+                toml::Value::String(s) => split_ini_list(s),
+                _ => extract_str_list(Some(addopts_val)).unwrap_or_default(),
+            };
+            if let Some(dsm) = extract_django_settings_from_args(&args) {
+                self.django_settings_module = Some(dsm);
             }
         }
         set_testpaths
@@ -665,6 +741,13 @@ impl PyrnConfig {
         if let Some(v) = parsed.norecursedirs {
             self.norecursedirs = v;
         }
+        if let Some(v) = parsed
+            .django_settings_module
+            .as_deref()
+            .and_then(clean_settings_module_value)
+        {
+            self.django_settings_module = Some(v);
+        }
         if let Some(v) = parsed.source_roots {
             self.source_roots = normalize_source_roots(v);
         }
@@ -772,6 +855,13 @@ impl PyrnConfig {
             }
             if let Some(v) = tia.source_roots {
                 self.source_roots = normalize_source_roots(v);
+            }
+            if let Some(v) = tia
+                .django_settings_module
+                .as_deref()
+                .and_then(clean_settings_module_value)
+            {
+                self.django_settings_module = Some(v);
             }
             if let Some(v) = tia.tia_exclude {
                 self.tia_exclude = v;
@@ -1244,6 +1334,146 @@ fn split_ini_list(raw: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+fn strip_unquoted_ini_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut prev_ws = true;
+    for (idx, ch) in line.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                prev_ws = false;
+            }
+            None if (ch == '#' || ch == ';') && prev_ws => {
+                return line[..idx].trim_end();
+            }
+            None => {
+                prev_ws = ch.is_whitespace();
+            }
+        }
+    }
+    line.trim_end()
+}
+
+fn clean_settings_module_value(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.is_empty() || s == "default" {
+        None
+    } else {
+        Some(s.to_owned())
+    }
+}
+
+fn clean_ini_scalar(raw: &str) -> Option<String> {
+    let first_line = raw
+        .lines()
+        .map(strip_unquoted_ini_comment)
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    clean_settings_module_value(first_line)
+}
+
+fn split_ini_addopts(raw: &str) -> Vec<String> {
+    let stripped: Vec<&str> = raw
+        .lines()
+        .map(strip_unquoted_ini_comment)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    split_ini_list(&stripped.join(" "))
+}
+
+fn extract_django_settings_from_env_lines<'a, I>(lines: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut found = None;
+    for raw_line in lines {
+        let line = strip_unquoted_ini_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let mut key = raw_key.trim();
+        for prefix in ["D:", "d:", "R:", "r:"] {
+            if let Some(rest) = key.strip_prefix(prefix) {
+                key = rest.trim();
+                break;
+            }
+        }
+        if key.eq_ignore_ascii_case("DJANGO_SETTINGS_MODULE")
+            && let Some(clean) = clean_settings_module_value(raw_val)
+        {
+            found = Some(clean);
+        }
+    }
+    found
+}
+
+fn parse_dsm_override_spec(spec: &str) -> Option<String> {
+    let (k, v) = spec.split_once('=')?;
+    if k.trim().eq_ignore_ascii_case("DJANGO_SETTINGS_MODULE") {
+        clean_settings_module_value(v)
+    } else {
+        None
+    }
+}
+
+/// Extract a `DJANGO_SETTINGS_MODULE` override from pytest CLI / `addopts` arguments
+/// (`--ds=<mod>`, `--ds <mod>`, `-o DJANGO_SETTINGS_MODULE=<mod>`, or
+/// `--override-ini=DJANGO_SETTINGS_MODULE=<mod>`).
+#[must_use]
+pub fn extract_django_settings_from_args(args: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].trim();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--ds" {
+            if i + 1 < args.len() {
+                if let Some(v) = clean_settings_module_value(&args[i + 1]) {
+                    found = Some(v);
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(raw) = arg.strip_prefix("--ds=") {
+            if let Some(v) = clean_settings_module_value(raw) {
+                found = Some(v);
+            }
+        } else if arg == "-o" || arg == "--override-ini" {
+            if i + 1 < args.len() {
+                if let Some(v) = parse_dsm_override_spec(&args[i + 1]) {
+                    found = Some(v);
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(spec) = arg.strip_prefix("--override-ini=") {
+            if let Some(v) = parse_dsm_override_spec(spec) {
+                found = Some(v);
+            }
+        } else if let Some(spec) = arg
+            .strip_prefix("-o")
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            && let Some(v) = parse_dsm_override_spec(spec)
+        {
+            found = Some(v);
+        }
+        i += 1;
+    }
+    found
 }
 
 fn normalize_source_roots(raw: Vec<String>) -> Vec<String> {

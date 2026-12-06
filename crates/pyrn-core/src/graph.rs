@@ -254,11 +254,19 @@ impl GraphConfig {
     /// Build a `GraphConfig` inheriting defaults from a loaded `PyrnConfig`.
     #[must_use]
     pub fn from_project(project: PyrnConfig) -> Self {
+        let django_settings_module = project
+            .django_settings_module
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "default".to_string());
         Self {
             conftest_policy: project.conftest_policy,
             unknown_path_policy: project.unknown_path_policy,
             symbol_level_tia: project.symbol_level_tia,
             project,
+            django_settings_module,
             project_resolved: true,
             ..Self::default()
         }
@@ -406,7 +414,7 @@ impl DependencyGraph {
         // Merge project configuration from `pyproject.toml` + `.pyrn.toml` only when the caller
         // used `GraphConfig::default()` rather than an explicitly resolved `PyrnConfig` (such as
         // `GraphConfig::from_project(...)` with `-c custom.ini`, `-o`, or authoritative `base_tree`).
-        if !config.project_resolved {
+        let tree_dsm = if !config.project_resolved {
             let detected_proj = PyrnConfig::from_tree(tree);
             if config.project.source_roots.is_empty() {
                 config.project.source_roots = detected_proj.source_roots;
@@ -451,6 +459,25 @@ impl DependencyGraph {
             if config.project.pytest_config_source.is_none() {
                 config.project.pytest_config_source = detected_proj.pytest_config_source;
             }
+            if config.project.django_settings_module.is_none() {
+                config.project.django_settings_module =
+                    detected_proj.django_settings_module.clone();
+            }
+            detected_proj.django_settings_module
+        } else {
+            PyrnConfig::from_tree(tree).django_settings_module
+        };
+        if (config.django_settings_module.trim().is_empty()
+            || config.django_settings_module.trim() == "default")
+            && let Some(dsm) = config
+                .project
+                .django_settings_module
+                .as_deref()
+                .or(tree_dsm.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "default")
+        {
+            config.django_settings_module = dsm.to_owned();
         }
 
         // 1. Parallel raw hashing + Python 3.12 AST parsing + per-symbol AST table
@@ -592,7 +619,9 @@ impl DependencyGraph {
                 if rel.ends_with("/admin.py") || (rel.contains("/admin/") && rel.ends_with(".py")) {
                     django_admin_files.insert(rel.clone());
                 }
-                if rel.contains("/conf/") && rel.ends_with(".py") {
+                if is_django_settings_layout_path(rel)
+                    && py_files.get(rel).is_none_or(|p| p.tests.is_empty())
+                {
                     django_conf_files.insert(rel.clone());
                 }
                 if rel.ends_with("/backends.py") {
@@ -621,6 +650,23 @@ impl DependencyGraph {
                         django_commands.insert(stem.to_string(), rel.clone());
                     }
                 }
+            }
+            for raw_dsm in [
+                Some(config.django_settings_module.as_str()),
+                config.project.django_settings_module.as_deref(),
+                tree_dsm.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                resolve_django_settings_module_files(
+                    raw_dsm,
+                    &module_to_path,
+                    &source_roots,
+                    &config.project.package_dir_aliases,
+                    &py_files,
+                    &mut django_conf_files,
+                );
             }
         }
 
@@ -885,7 +931,7 @@ impl DependencyGraph {
                 }
             }
 
-            // 5d. Django `call_command("cmd")`
+            // 5d. Django `call_command("cmd")` & non-settings `django.conf` / `override_settings`
             for cmd in &parsed.django_call_commands {
                 if let Some(target) = django_commands.get(cmd) {
                     add_edge(
@@ -893,6 +939,19 @@ impl DependencyGraph {
                         rel,
                         target,
                         EdgeKind::DjangoManagementCommand,
+                        SymbolFilter::All,
+                        None,
+                    );
+                }
+            }
+            if is_django_project && parsed.uses_django_settings && !django_conf_files.contains(rel)
+            {
+                for s in &django_conf_files {
+                    add_edge(
+                        &mut forward_deps,
+                        rel,
+                        s,
+                        EdgeKind::DjangoSettings,
                         SymbolFilter::All,
                         None,
                     );
@@ -1164,7 +1223,6 @@ impl DependencyGraph {
             let mut file_uses_db = parsed.uses_migration_executor || parsed.uses_django_db_module;
             let mut file_uses_admin = parsed.uses_django_admin;
             let mut file_uses_urls_templates = parsed.uses_django_client_or_url;
-            let file_uses_settings = parsed.uses_django_settings;
             let mut fixture_queue: VecDeque<String> = VecDeque::new();
             let mut seen_fixtures: BTreeSet<String> = BTreeSet::new();
 
@@ -1280,6 +1338,9 @@ impl DependencyGraph {
                     }
                 }
             }
+
+            let file_uses_settings =
+                parsed.uses_django_settings || seen_fixtures.contains("settings");
 
             if is_django_project {
                 if file_uses_db {
@@ -3217,7 +3278,8 @@ impl DependencyGraph {
         let is_admin = deleted == "admin.py"
             || deleted.ends_with("/admin.py")
             || (deleted.contains("/admin/") && is_py);
-        let is_conf = (deleted.starts_with("conf/") || deleted.contains("/conf/")) && is_py;
+        let is_conf = is_django_settings_layout_path(deleted)
+            || self.deleted_matches_django_settings_module(deleted);
         let is_backend = deleted == "backends.py" || deleted.ends_with("/backends.py");
         let is_url_view = deleted == "urls.py"
             || deleted.ends_with("/urls.py")
@@ -3236,6 +3298,8 @@ impl DependencyGraph {
                 .filter(|stem| !stem.starts_with('_') && !stem.contains('/'))
         });
 
+        let mut conf_notified: BTreeSet<String> = BTreeSet::new();
+
         for tf in self.tests_by_file.keys() {
             let Some(parsed) = self.py_files.get(tf) else {
                 continue;
@@ -3247,7 +3311,11 @@ impl DependencyGraph {
                 parsed.uses_django_admin || parsed.tests.iter().any(|t| t.uses_django_admin);
             let uses_urls = parsed.uses_django_client_or_url
                 || parsed.tests.iter().any(|t| t.uses_django_client_or_url);
-            let uses_settings = parsed.uses_django_settings;
+            let uses_settings = parsed.uses_django_settings
+                || parsed
+                    .tests
+                    .iter()
+                    .any(|t| t.fixture_params.iter().any(|fx| fx == "settings"));
 
             if is_model && uses_db {
                 out.push((tf.clone(), format!("django_models_deleted:{deleted}")));
@@ -3259,6 +3327,7 @@ impl DependencyGraph {
                 out.push((tf.clone(), format!("django_admin_deleted:{deleted}")));
             }
             if is_conf && (uses_db || uses_settings || uses_urls) {
+                conf_notified.insert(tf.clone());
                 out.push((tf.clone(), format!("django_conf_deleted:{deleted}")));
             }
             if is_backend && parsed.uses_django_tasks {
@@ -3269,6 +3338,32 @@ impl DependencyGraph {
             }
             if is_template_or_static && (uses_urls || (deleted.contains("admin") && uses_admin)) {
                 out.push((tf.clone(), format!("django_template_deleted:{deleted}")));
+            }
+        }
+
+        if is_conf {
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut queue: VecDeque<String> = VecDeque::new();
+            for (path, parsed) in &self.py_files {
+                let fx_uses_settings = parsed
+                    .fixtures
+                    .iter()
+                    .any(|f| f.params.iter().any(|p| p == "settings"));
+                if (parsed.uses_django_settings || fx_uses_settings) && seen.insert(path.clone()) {
+                    queue.push_back(path.clone());
+                }
+            }
+            while let Some(curr) = queue.pop_front() {
+                if self.tests_by_file.contains_key(&curr) && conf_notified.insert(curr.clone()) {
+                    out.push((curr.clone(), format!("django_conf_deleted:{deleted}")));
+                }
+                if let Some(deps) = self.reverse_deps.get(&curr) {
+                    for d in deps {
+                        if !self.is_non_transitive_asset_edge(d, &curr) && seen.insert(d.clone()) {
+                            queue.push_back(d.clone());
+                        }
+                    }
+                }
             }
         }
 
@@ -3297,6 +3392,50 @@ impl DependencyGraph {
         }
 
         out
+    }
+
+    fn deleted_matches_django_settings_module(&self, deleted: &str) -> bool {
+        if !deleted.ends_with(".py") {
+            return false;
+        }
+        let candidates = rel_path_to_module_candidates(
+            deleted,
+            &self.source_roots,
+            &self.config.project.package_dir_aliases,
+            &self.py_files,
+        );
+        let is_pkg_init = deleted == "__init__.py" || deleted.ends_with("/__init__.py");
+        for raw_dsm in [
+            Some(self.config.django_settings_module.as_str()),
+            self.config.project.django_settings_module.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let dsm = raw_dsm.trim().split(':').next().unwrap_or("").trim();
+            if dsm.is_empty() || dsm == "default" {
+                continue;
+            }
+            for cand in &candidates {
+                if cand == dsm
+                    || cand.starts_with(&format!("{dsm}."))
+                    || (is_pkg_init && dsm.starts_with(&format!("{cand}.")))
+                    || (dsm.starts_with(&format!("{cand}."))
+                        && !dsm[cand.len() + 1..].contains('.'))
+                {
+                    return true;
+                }
+            }
+            let dsm_slash = dsm.replace('.', "/");
+            if deleted == format!("{dsm_slash}.py")
+                || deleted.ends_with(&format!("/{dsm_slash}.py"))
+                || deleted == format!("{dsm_slash}/__init__.py")
+                || deleted.ends_with(&format!("/{dsm_slash}/__init__.py"))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Scan every remaining file in `candidate_tree`, plus retained dynamic traces and directory
@@ -4283,7 +4422,15 @@ pub(crate) fn is_django_marker_candidate_path(rel: &str) -> bool {
         || rel.ends_with("/manage.py")
         || matches!(
             rel,
-            "pyproject.toml" | "pytest.ini" | ".pytest.ini" | "setup.cfg" | "tox.ini"
+            "pyproject.toml"
+                | "pytest.toml"
+                | ".pytest.toml"
+                | "pytest.ini"
+                | ".pytest.ini"
+                | "setup.cfg"
+                | "tox.ini"
+                | ".pyrn.toml"
+                | "pyrn.toml"
         )
 }
 
@@ -4296,20 +4443,137 @@ pub(crate) fn path_blob_indicates_django_marker(rel: &str, bytes: &[u8]) -> bool
     }
     if matches!(
         rel,
-        "pyproject.toml" | "pytest.ini" | ".pytest.ini" | "setup.cfg" | "tox.ini"
+        "pyproject.toml"
+            | "pytest.toml"
+            | ".pytest.toml"
+            | "pytest.ini"
+            | ".pytest.ini"
+            | "setup.cfg"
+            | "tox.ini"
+            | ".pyrn.toml"
+            | "pyrn.toml"
     ) {
         return text.lines().any(|line| {
             let trimmed = line.trim();
             !trimmed.starts_with('#')
                 && !trimmed.starts_with(';')
-                && trimmed.contains("DJANGO_SETTINGS_MODULE")
+                && (trimmed.contains("DJANGO_SETTINGS_MODULE")
+                    || trimmed.contains("django_settings_module")
+                    || trimmed.contains("--ds=")
+                    || trimmed.contains("--ds "))
         });
     }
     false
 }
 
+/// Return `true` when `rel` matches a standard Django settings layout (`settings.py`,
+/// `*/settings.py`, `*_settings.py`, `settings/*.py`, `*/settings/*.py`, `conf/*.py`, or
+/// `*/conf/*.py`).
+#[must_use]
+pub fn is_django_settings_layout_path(rel: &str) -> bool {
+    if !rel.ends_with(".py") {
+        return false;
+    }
+    rel == "settings.py"
+        || rel.ends_with("/settings.py")
+        || rel.ends_with("_settings.py")
+        || rel.starts_with("settings/")
+        || rel.contains("/settings/")
+        || rel.starts_with("conf/")
+        || rel.contains("/conf/")
+}
+
+fn resolve_django_settings_module_files(
+    raw_dsm: &str,
+    module_to_path: &BTreeMap<String, String>,
+    source_roots: &[String],
+    package_dir_aliases: &BTreeMap<String, String>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+    django_conf_files: &mut BTreeSet<String>,
+) {
+    let trimmed = raw_dsm.trim();
+    let dsm = trimmed.split(':').next().unwrap_or(trimmed).trim();
+    if dsm.is_empty() || dsm == "default" {
+        return;
+    }
+
+    let mut matched_targets: BTreeSet<String> = BTreeSet::new();
+    if let Some(p) = module_to_path.get(dsm) {
+        matched_targets.insert(p.clone());
+    }
+    for rel in py_files.keys() {
+        let cands = rel_path_to_module_candidates(rel, source_roots, package_dir_aliases, py_files);
+        if cands.iter().any(|c| c == dsm) {
+            matched_targets.insert(rel.clone());
+        }
+    }
+    let dsm_slash = dsm.replace('.', "/");
+    if matched_targets.is_empty() {
+        let file_exact = format!("{dsm_slash}.py");
+        let file_suffix = format!("/{dsm_slash}.py");
+        let init_exact = format!("{dsm_slash}/__init__.py");
+        let init_suffix = format!("/{dsm_slash}/__init__.py");
+        for rel in py_files.keys() {
+            if rel == &file_exact
+                || rel.ends_with(&file_suffix)
+                || rel == &init_exact
+                || rel.ends_with(&init_suffix)
+            {
+                matched_targets.insert(rel.clone());
+            }
+        }
+    }
+    let exact_package_match = !matched_targets.is_empty();
+    if matched_targets.is_empty()
+        && let Some((parent, attr)) = dsm.rsplit_once('.')
+        && is_valid_attr_ident(attr)
+        && let Some(p) = module_to_path.get(parent)
+    {
+        matched_targets.insert(p.clone());
+    }
+
+    for target in &matched_targets {
+        django_conf_files.insert(target.clone());
+        for init_path in package_init_ancestors(target, py_files) {
+            django_conf_files.insert(init_path);
+        }
+        if exact_package_match
+            && let Some(pkg_dir) = target.strip_suffix("/__init__.py")
+            && !pkg_dir.is_empty()
+            && !is_broad_code_root(pkg_dir)
+        {
+            let prefix = format!("{pkg_dir}/");
+            for (rel, parsed) in py_files {
+                if rel.starts_with(&prefix) && parsed.tests.is_empty() {
+                    django_conf_files.insert(rel.clone());
+                }
+            }
+        }
+    }
+
+    // Support PEP 420 namespace settings packages (`custom_settings/base.py` without `__init__.py`).
+    for sr in source_roots {
+        let pkg_dir = if sr.is_empty() {
+            dsm_slash.clone()
+        } else {
+            format!("{sr}/{dsm_slash}")
+        };
+        if !pkg_dir.is_empty() && !is_broad_code_root(&pkg_dir) {
+            let prefix = format!("{pkg_dir}/");
+            for (rel, parsed) in py_files {
+                if rel.starts_with(&prefix) && parsed.tests.is_empty() {
+                    django_conf_files.insert(rel.clone());
+                    for init_path in package_init_ancestors(rel, py_files) {
+                        django_conf_files.insert(init_path);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Return `true` when `deleted` matches a Django semantic file category (models, migrations,
-/// admin, conf, backends, urls/views/api, management commands, or `manage.py`).
+/// admin, settings/conf, backends, urls/views/api, management commands, or `manage.py`).
 #[must_use]
 pub fn is_django_synthetic_deleted_path(deleted: &str) -> bool {
     let is_py = deleted.ends_with(".py");
@@ -4324,7 +4588,7 @@ pub fn is_django_synthetic_deleted_path(deleted: &str) -> bool {
         || deleted == "admin.py"
         || deleted.ends_with("/admin.py")
         || (deleted.contains("/admin/") && is_py)
-        || ((deleted.starts_with("conf/") || deleted.contains("/conf/")) && is_py)
+        || is_django_settings_layout_path(deleted)
         || deleted == "backends.py"
         || deleted.ends_with("/backends.py")
         || deleted == "urls.py"
@@ -4402,6 +4666,13 @@ pub(crate) fn tree_is_django_project(
     if !dsm.is_empty() && dsm != "default" {
         return true;
     }
+    if project
+        .django_settings_module
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "default")
+    {
+        return true;
+    }
     if tree_has_django_marker_files(tree) {
         return true;
     }
@@ -4430,6 +4701,14 @@ fn detect_django_project(
     }
     let dsm = config.django_settings_module.trim();
     if !dsm.is_empty() && dsm != "default" {
+        return true;
+    }
+    if config
+        .project
+        .django_settings_module
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "default")
+    {
         return true;
     }
 

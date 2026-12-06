@@ -5,6 +5,7 @@ mod core_tests;
 mod decorator_provenance_tests;
 mod default_discovery_tests;
 mod dependency_visitor_tests;
+mod django_settings_tests;
 mod generic_dependency_tests;
 mod namespace_dependency_tests;
 mod raw_source_tests;
