@@ -10388,7 +10388,110 @@ fn is_provenanced_conftest_fixture_callee(
     false
 }
 
-fn is_pure_conftest_builtin_call(callee: &str, call_args_inner: &str) -> bool {
+fn is_forbidden_conftest_class_hook_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "__init_subclass__"
+            | "__set_name__"
+            | "__metaclass__"
+            | "__class_getitem__"
+            | "__subclasshook__"
+            | "__instancecheck__"
+            | "__subclasscheck__"
+            | "__mro_entries__"
+            | "__prepare__"
+    )
+}
+
+fn is_proven_safe_typecheck_classinfo(
+    expr: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        let Some(inner) = extract_balanced_paren_inner(trimmed, 0) else {
+            return false;
+        };
+        if inner.len() + 2 == trimmed.len() {
+            let elems = split_top_level_args(inner);
+            return !elems.is_empty()
+                && elems.iter().all(|el| {
+                    let item = el.trim();
+                    !item.is_empty()
+                        && !item.starts_with('*')
+                        && find_top_level_assign(item).is_none()
+                        && is_proven_safe_typecheck_classinfo(item, env, extra_shadowed, depth + 1)
+                });
+        }
+    }
+    is_valid_py_ident(trimmed)
+        && !env.is_shadowed(trimmed, extra_shadowed)
+        && matches!(
+            trimmed,
+            "int"
+                | "float"
+                | "str"
+                | "bytes"
+                | "bytearray"
+                | "bool"
+                | "list"
+                | "tuple"
+                | "dict"
+                | "set"
+                | "frozenset"
+                | "complex"
+                | "range"
+                | "slice"
+                | "object"
+                | "Exception"
+                | "BaseException"
+                | "ValueError"
+                | "RuntimeError"
+                | "TypeError"
+                | "KeyError"
+                | "LookupError"
+                | "OSError"
+                | "IOError"
+                | "AssertionError"
+                | "AttributeError"
+        )
+}
+
+fn is_proven_safe_isinstance_subject(
+    expr: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    let unparen = strip_balanced_outer_parens(expr.trim());
+    if unparen.is_empty() {
+        return false;
+    }
+    if matches!(unparen, "None" | "True" | "False") {
+        return true;
+    }
+    if unparen.bytes().any(|b| b.is_ascii_digit())
+        && unparen.chars().all(|c| c.is_ascii_digit() || c == '_')
+    {
+        return true;
+    }
+    is_proven_path_or_str_expr(unparen, env, extra_shadowed)
+        || is_proven_safe_typecheck_classinfo(unparen, env, extra_shadowed, 0)
+}
+
+fn is_pure_conftest_builtin_call(
+    callee: &str,
+    call_args_inner: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
     match callee {
         // Higher-order builtins (`map`, `filter`, `iter(fn, sentinel)`) invoke arbitrary callbacks
         // eagerly when consumed; exclude them completely.
@@ -10416,11 +10519,30 @@ fn is_pure_conftest_builtin_call(callee: &str, call_args_inner: &str) -> bool {
                         }
                 })
         }
+        "isinstance" => {
+            let args = split_top_level_args(call_args_inner);
+            args.len() == 2
+                && !args.iter().any(|raw| {
+                    let arg = raw.trim();
+                    arg.starts_with('*') || find_top_level_assign(arg).is_some()
+                })
+                && is_proven_safe_isinstance_subject(&args[0], env, extra_shadowed)
+                && is_proven_safe_typecheck_classinfo(&args[1], env, extra_shadowed, 0)
+        }
+        "issubclass" => {
+            let args = split_top_level_args(call_args_inner);
+            args.len() == 2
+                && !args.iter().any(|raw| {
+                    let arg = raw.trim();
+                    arg.starts_with('*') || find_top_level_assign(arg).is_some()
+                })
+                && is_proven_safe_typecheck_classinfo(&args[0], env, extra_shadowed, 0)
+                && is_proven_safe_typecheck_classinfo(&args[1], env, extra_shadowed, 0)
+        }
         "int" | "float" | "str" | "bytes" | "bytearray" | "bool" | "list" | "tuple" | "dict"
         | "set" | "frozenset" | "range" | "len" | "sum" | "abs" | "round" | "reversed"
         | "enumerate" | "zip" | "slice" | "complex" | "object" | "chr" | "ord" | "hex" | "oct"
-        | "bin" | "repr" | "ascii" | "hash" | "id" | "isinstance" | "issubclass" | "any"
-        | "all" | "pow" | "divmod" => true,
+        | "bin" | "repr" | "ascii" | "hash" | "id" | "any" | "all" | "pow" | "divmod" => true,
         _ => false,
     }
 }
@@ -11029,7 +11151,7 @@ fn conftest_expr_has_side_effect_call(
             return true;
         } else {
             if (!env.is_shadowed(callee, effective_shadowed)
-                && is_pure_conftest_builtin_call(callee, call_inner))
+                && is_pure_conftest_builtin_call(callee, call_inner, env, effective_shadowed))
                 || (callee != "fixture" && env.pure_callable_symbols.contains(callee))
             {
                 continue;
@@ -11249,10 +11371,7 @@ fn is_pure_conftest_class_simple_stmt(
     if chain.len() == 1 {
         if let Some((names, Some(ann))) = collect_pure_assign_target_and_ann(p)
             && !names.iter().any(|n| {
-                matches!(
-                    n.as_str(),
-                    "__init_subclass__" | "__set_name__" | "__metaclass__" | "__class_getitem__"
-                ) || (is_enum_cls && n.starts_with('_'))
+                is_forbidden_conftest_class_hook_attr(n) || (is_enum_cls && n.starts_with('_'))
             })
             && (env.future_annotations
                 || !conftest_expr_has_side_effect_call(ann, env, Some(class_shadowed)))
@@ -11270,10 +11389,7 @@ fn is_pure_conftest_class_simple_stmt(
             return false;
         }
         if names.iter().any(|n| {
-            matches!(
-                n.as_str(),
-                "__init_subclass__" | "__set_name__" | "__metaclass__" | "__class_getitem__"
-            ) || (is_enum_cls && n.starts_with('_'))
+            is_forbidden_conftest_class_hook_attr(n) || (is_enum_cls && n.starts_with('_'))
         }) {
             return false;
         }
@@ -11695,10 +11811,7 @@ fn is_pure_conftest_or_helper_recursive(
                         else {
                             return false;
                         };
-                        if matches!(
-                            m_name,
-                            "__init_subclass__" | "__set_name__" | "__class_getitem__"
-                        ) {
+                        if is_forbidden_conftest_class_hook_attr(m_name) {
                             return false;
                         }
                         if def_header_exprs_have_call(

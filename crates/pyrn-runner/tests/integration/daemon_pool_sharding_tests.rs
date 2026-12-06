@@ -1529,6 +1529,40 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
         ),
         "packaged subtree local_mod.py must not shadow impure repository-root local_mod.py"
     );
+
+    // 5) Callback-capable ABC hooks (`__subclasshook__`, `__instancecheck__`, `__subclasscheck__`)
+    //    and non-builtin `isinstance` / `issubclass` operands MUST fail closed, while proven
+    //    concrete builtin `isinstance` / `issubclass` checks remain isolated.
+    for impure_abc_src in [
+        "from abc import ABC\nimport os\nclass Guard(ABC):\n    @classmethod\n    def __subclasshook__(cls, C):\n        os.environ['ABC_HOOK'] = '1'\n        return True\nFlag = issubclass(int, Guard)\n",
+        "from abc import ABC\nclass Guard(ABC):\n    @classmethod\n    def __subclasshook__(cls, C):\n        return True\n",
+        "from abc import ABC\nclass PlainAbc(ABC):\n    pass\nFlag = issubclass(int, PlainAbc)\n",
+        "from abc import ABC\nclass PlainAbc(ABC):\n    pass\nFlag = isinstance(1, (int, PlainAbc))\n",
+    ] {
+        fs::write(&fstr_conftest, impure_abc_src).unwrap();
+        assert!(
+            !is_pure_fixture_subdir_conftest(
+                &canon_repo,
+                &clean_canonical_path(fs::canonicalize(&fstr_conftest).unwrap()),
+                &[],
+            ),
+            "ABC hook or non-builtin isinstance/issubclass must fail closed:\n{impure_abc_src}"
+        );
+    }
+
+    fs::write(
+        &fstr_conftest,
+        "import pytest\nCHECK_OK = isinstance(__file__, (str, bytes)) and issubclass(bool, int)\n@pytest.fixture\ndef sample():\n    return CHECK_OK\n",
+    )
+    .unwrap();
+    assert!(
+        is_pure_fixture_subdir_conftest(
+            &canon_repo,
+            &clean_canonical_path(fs::canonicalize(&fstr_conftest).unwrap()),
+            &[],
+        ),
+        "proven concrete builtin isinstance/issubclass checks must stay isolated"
+    );
 }
 
 #[tokio::test]
