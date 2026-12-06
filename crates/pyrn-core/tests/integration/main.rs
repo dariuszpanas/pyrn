@@ -10,4 +10,5 @@ mod generic_dependency_tests;
 mod namespace_dependency_tests;
 mod raw_source_tests;
 mod round2_core_tests;
+mod symbol_import_time_tests;
 mod tia_gap_fixes_tests;
