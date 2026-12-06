@@ -3,9 +3,9 @@
 //! `tox.ini`, `setup.cfg`) across `PyrnConfig`, `DependencyGraph`, and `plan_python_tests` (#195).
 
 use pyrn_core::config::{
-    extract_addopts_ignore_rules, extract_addopts_ignore_rules_for_platform,
-    extract_ignores_from_args, extract_ignores_from_args_for_platform, extract_toml_addopts_args,
-    split_addopts_args,
+    args_enable_pyargs, expand_pyargs_roots_for_platform, extract_addopts_ignore_rules,
+    extract_addopts_ignore_rules_for_platform, extract_ignores_from_args,
+    extract_ignores_from_args_for_platform, extract_toml_addopts_args, split_addopts_args,
 };
 use pyrn_core::{
     ConfidenceTier, DependencyGraph, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig,
@@ -1166,4 +1166,36 @@ fn addopts_positional_collection_targets_exempt_from_pytest_ignores() {
         partial_graph.tests_by_file.keys().collect::<Vec<_>>(),
         vec!["tests/test_ok.py"]
     );
+
+    // `args_enable_pyargs` skips option values and stops at `--`; `expand_pyargs_roots_for_platform`
+    // supports cross-source `--pyargs` expansion while leaving backslash/slash paths alone.
+    assert!(args_enable_pyargs(&split_addopts_args("-q --pyargs tests")));
+    assert!(args_enable_pyargs(&split_addopts_args(
+        "--ignore foo --pyargs"
+    )));
+    assert!(!args_enable_pyargs(&split_addopts_args("-k --pyargs")));
+    assert!(!args_enable_pyargs(&split_addopts_args(
+        "-o addopts=--pyargs"
+    )));
+    assert!(!args_enable_pyargs(&split_addopts_args("-- --pyargs")));
+    let mut posix_roots = vec![
+        "test_top".to_owned(),
+        "pkg.sub".to_owned(),
+        r"pkg\sub.mod".to_owned(),
+    ];
+    expand_pyargs_roots_for_platform(&mut posix_roots, false);
+    assert_eq!(
+        posix_roots,
+        vec![
+            "test_top",
+            "pkg.sub",
+            r"pkg\sub.mod",
+            "test_top.py",
+            "pkg/sub",
+            "pkg/sub.py",
+        ]
+    );
+    let mut win_roots = vec!["pkg/sub.mod".to_owned(), "test_top".to_owned()];
+    expand_pyargs_roots_for_platform(&mut win_roots, true);
+    assert_eq!(win_roots, vec!["pkg/sub.mod", "test_top", "test_top.py"]);
 }
