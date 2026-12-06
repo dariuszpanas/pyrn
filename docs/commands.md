@@ -185,7 +185,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--fail-on-empty` | — | — | `false` | Exit with pytest exit code `5` (or `--no-tests-exit-code`) when a non-TIA run collects 0 tests and serves 0 cache hits. Legitimate 0-impact `--tia` runs continue to exit `0`. |
 | `--no-tests-exit-code <CODE>` | — | — | unset (`5` with `--fail-on-empty`) | Custom exit code returned when a non-TIA run collects 0 tests and serves 0 cache hits (`0` disables). |
 | `--config-file <PATH>` | `-c` | — | auto (`pytest.toml` / `.pytest.toml` / `pytest.ini` / `.pytest.ini` / `pyproject.toml` / `tox.ini` / `setup.cfg`) | Explicit pytest configuration file passed to discovery and workers (takes precedence over `PYTEST_ADDOPTS`). |
-| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base directory for CAS DB, daemon state, timing history, and SQLite templates. |
+| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base directory for CAS DB, daemon state, timing history, and SQLite templates. |
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |
 | `--trace-in <PATH>` | — | — | unset | Load pre-existing `DynamicTraceFile` JSON to enrich TIA edges and cache keys (fails fast if missing). |
 | `--trace-out <PATH>` | — | — | unset | Write merged `DynamicTraceFile` JSON to `PATH` (implies `--trace`; prunes deleted/renamed tests and always writes merged traces including on 100% cache hits and incremental TIA runs). |
@@ -265,7 +265,7 @@ pyrn daemon start [OPTIONS] [-- <EXTRA_PYTEST_ARGS>...]
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
 | `--workers <WORKERS>` | `-w`, `-n` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Total worker count (`auto` or integer `>= 1`). |
 | `--role <ROLE>` | — | — | `agent` | Isolation role (`agent` or `verify`). |
-| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base cache directory holding `daemon.json`. |
+| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory holding `daemon.json`. |
 | `--markers <EXPR>` | `-m` | — | unset | Default pytest marker expression configured at worker boot. |
 | `--config-file <PATH>` | `-c` | — | auto (`pytest.toml` / `.pytest.toml` / `pytest.ini` / `.pytest.ini` / `pyproject.toml` / `tox.ini` / `setup.cfg`) | Explicit pytest config file. |
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite template cloning in daemon workers. |
@@ -284,7 +284,7 @@ pyrn daemon status [OPTIONS]
 | `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
 | `--role <ROLE>` | — | — | `agent` | Isolation role (`agent` or `verify`). |
-| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base cache directory. |
+| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory. |
 | `--json` | — | — | `false` | Print `pyrn.v1` JSON status envelope (`running: true|false`). |
 
 ### `pyrn daemon stop`
@@ -317,7 +317,7 @@ pyrn cache stats [OPTIONS]
 | `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
 | `--role <ROLE>` | — | — | `agent` | Isolation role selecting `<cache_dir>/<role>/<project_fp>/cas_cache.sqlite3`. |
-| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base cache directory. |
+| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory. |
 | `--json` | — | — | `false` | Print `pyrn.v1` JSON cache statistics envelope. |
 
 ### `pyrn cache prune`
@@ -333,7 +333,7 @@ pyrn cache prune [OPTIONS]
 | `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
 | `--role <ROLE>` | — | — | `agent` | Isolation role selecting the cache DB file (and filter target when `--only-role` is set). |
-| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base cache directory. |
+| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory. |
 | `--max-age-days <DAYS>` | — | — | `30` | Maximum age in days (`0` clears all matching rows). |
 | `--only-role` | — | — | `false` | Restrict deletion inside the SQLite table strictly to `--role` instead of all roles. |
 | `--json` | — | — | `false` | Print `pyrn.v1` JSON prune summary envelope. |
@@ -363,7 +363,7 @@ pyrn doctor [OPTIONS]
 | `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable to probe. |
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role (`agent` or `verify`). |
-| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-cache` | Base cache directory. |
+| `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory. |
 | `--top-slow <N>` | — | — | `10` | Number of slowest historical test files to list from `timings.json`. |
 | `--json` | — | — | `false` | Emit structured `pyrn.v1` JSON diagnostics (`DoctorReport` + `slowest_historical_files_ms`). |
 

@@ -22,8 +22,10 @@ CLI clients strictly over local loopback TCP (`127.0.0.1:0`, ephemeral port):
 - Every daemon RPC listener and every worker pool listener generates a fresh, independent **128-bit
   cryptographically secure random hex session token** via `getrandom`.
 - Workers must present the exact worker session token on handshake; daemon RPC requests (`Status`,
-  `Run`, `Stop`) must present the exact daemon `auth_token` stored in the role-scoped
-  `daemon.json` state file. Unauthorized requests are rejected with an error response.
+  `Run`, `Stop`) must present the exact daemon `auth_token` stored in the role-scoped, owner-only
+  (`0600` on POSIX) `daemon.json` state file. Clients reject symlinked, foreign-owned, world-writable,
+  or non-`127.0.0.1` `daemon.json` files before opening any socket, and unauthorized requests are
+  rejected with an error response.
 - No listeners bind to `0.0.0.0` or external network interfaces.
 
 ## Role-segregated caching (`SlotRole::{Agent, Verify}`)
@@ -59,9 +61,14 @@ Before spawning each Python worker, `WorkerSandbox` constructs a clean runtime b
   (`PYTEST_CURRENT_TEST`, `PYTEST_XDIST_*`, `PYTHONDONTWRITEBYTECODE`, `FORCE_COLOR`,
   `CLICOLOR_FORCE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_*`) and sanitizes `PYTEST_ADDOPTS`
   to remove conflicting `xdist`/`pytest-cov` flags.
-- Assigns a dedicated RAII-cleaned ephemeral temp directory (`TMPDIR`, `TEMP`, `TMP`) that is
-  removed when the worker exits, plus a per-repository isolated persistent external
-  `PYTHONPYCACHEPREFIX` outside the repository tree.
+- Assigns a dedicated RAII-cleaned ephemeral temp directory (`TMPDIR`, `TEMP`, `TMP`, created
+  exclusively with 48-bit CSPRNG entropy under `<OS temp>/pr-<uid>` on POSIX or `<OS temp>/pr` on
+  Windows) that is removed when the worker exits, plus a per-repository isolated persistent external
+  `PYTHONPYCACHEPREFIX` (`<OS temp>/pc-<uid>/<12hex>` on POSIX, `<OS temp>/pc/<12hex>` on Windows)
+  outside the repository tree. On POSIX hosts, default cache (`<OS temp>/pyrn-<uid>`), sandbox, and
+  bytecode directories enforce `0700` permissions, `lstat` non-symlink checks, and effective-UID
+  ownership, and the materialized `pyrn_worker_<hash>.py` entrypoint is BLAKE3- and mode-verified on
+  every run.
 - Assigns a process-seeded, loopback-probed disjoint block of 100 loopback ports
   (`PYRN_PORT_START`..`PYRN_PORT_END` and `DJANGO_LIVE_TEST_SERVER_ADDRESS`) to prevent
   cross-worker and cross-invocation socket collisions.

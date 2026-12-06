@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -461,12 +461,57 @@ pub fn clean_canonical_path(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Short OS-temp base directory for ephemeral worker `TMPDIR`/`TEMP` sandboxes.
+/// Default OS-temp cache directory root (`<temp>/pyrn-<uid>` on Unix, `<temp>/pyrn-cache` on
+/// Windows) used when `--cache-dir` / `PYRN_CACHE_DIR` is not specified.
+#[must_use]
+pub fn default_cache_root() -> PathBuf {
+    let temp_base = clean_canonical_path(std::env::temp_dir());
+    #[cfg(unix)]
+    let bucket = match current_unix_uid() {
+        Some(uid) => format!("pyrn-{uid}"),
+        None => "pyrn-cache".to_owned(),
+    };
+    #[cfg(not(unix))]
+    let bucket = "pyrn-cache";
+    temp_base.join(bucket)
+}
+
+/// Short OS-temp base directory for ephemeral worker `TMPDIR`/`TEMP` sandboxes (`<temp>/pr-<uid>`
+/// on Unix, `<temp>/pr` on Windows).
 /// Kept short intentionally to avoid Windows 260-char `MAX_PATH` failures when tests
 /// create content-addressed SHA-256 filenames inside `pytest`'s `tmp_path`.
 #[must_use]
 pub fn short_sandbox_root() -> PathBuf {
-    clean_canonical_path(std::env::temp_dir()).join("pr")
+    let temp_base = clean_canonical_path(std::env::temp_dir());
+    #[cfg(unix)]
+    let bucket = match current_unix_uid() {
+        Some(uid) => format!("pr-{uid}"),
+        None => "pr".to_owned(),
+    };
+    #[cfg(not(unix))]
+    let bucket = "pr";
+    temp_base.join(bucket)
+}
+
+/// Ensure [`short_sandbox_root`] exists on disk with private user-only permissions (`0700` on
+/// Unix, rejecting symlinks and foreign ownership) and return its path.
+pub fn prepare_short_sandbox_root() -> Result<PathBuf> {
+    let root = short_sandbox_root();
+    #[cfg(unix)]
+    {
+        if let Some(parent) = root.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("create worker sandbox base parent {}", parent.display())
+            })?;
+        }
+        ensure_private_user_dir(&root)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&root)
+            .with_context(|| format!("create worker sandbox root {}", root.display()))?;
+    }
+    Ok(root)
 }
 
 /// Extract an uppercase drive/prefix key on Windows (`"C:"`, `"D:"`, UNC root) so repos at
@@ -685,7 +730,7 @@ pub fn short_pycache_prefix(python_exe: &str, project_root: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn current_unix_uid() -> Option<u32> {
+pub(crate) fn current_unix_uid() -> Option<u32> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *UID.get_or_init(|| {
@@ -712,7 +757,7 @@ fn current_unix_uid() -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn ensure_private_user_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_private_user_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let expected_uid = current_unix_uid()
         .ok_or_else(|| anyhow::anyhow!("unable to determine current Unix UID"))?;
@@ -723,23 +768,22 @@ fn ensure_private_user_dir(dir: &Path) -> Result<()> {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("create private pycache directory {}", dir.display())
-                });
+                return Err(e)
+                    .with_context(|| format!("create private directory {}", dir.display()));
             }
         }
     }
     let meta = fs::symlink_metadata(dir)
-        .with_context(|| format!("stat pycache directory {}", dir.display()))?;
+        .with_context(|| format!("stat private directory {}", dir.display()))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         anyhow::bail!(
-            "refusing to use non-directory or symlink pycache path {}",
+            "refusing to use non-directory or symlink path {}",
             dir.display()
         );
     }
     if meta.uid() != expected_uid {
         anyhow::bail!(
-            "refusing to use foreign-owned pycache directory {} (owned by uid {}, expected {})",
+            "refusing to use foreign-owned directory {} (owned by uid {}, expected {})",
             dir.display(),
             meta.uid(),
             expected_uid
@@ -747,21 +791,131 @@ fn ensure_private_user_dir(dir: &Path) -> Result<()> {
     }
     if (meta.mode() & 0o077) != 0 {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod 0700 pycache directory {}", dir.display()))?;
+            .with_context(|| format!("chmod 0700 directory {}", dir.display()))?;
         let recheck = fs::symlink_metadata(dir)
-            .with_context(|| format!("re-stat pycache directory {}", dir.display()))?;
+            .with_context(|| format!("re-stat directory {}", dir.display()))?;
         if recheck.file_type().is_symlink()
             || !recheck.is_dir()
             || recheck.uid() != expected_uid
             || (recheck.mode() & 0o077) != 0
         {
             anyhow::bail!(
-                "pycache directory {} failed private ownership/mode verification",
+                "directory {} failed private ownership/mode verification",
                 dir.display()
             );
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn create_private_dir_recursive(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("refusing to use symlink path {}", dir.display());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(dir)
+        .with_context(|| format!("create private directory {}", dir.display()))?;
+    ensure_private_user_dir(dir)
+}
+
+/// Atomically write `bytes` to `target` via an exclusive (`create_new`) CSPRNG-named sibling file
+/// with owner-only `0600` permissions on Unix.
+pub(crate) fn write_private_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("atomic write target {} has no parent", target.display()))?;
+    let base_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pyrn".to_owned());
+
+    for _ in 0..16 {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd)
+            .map_err(|e| anyhow::anyhow!("CSPRNG failure preparing atomic write: {e}"))?;
+        let rand_hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp_path = parent.join(format!(
+            ".{base_name}.tmp.{}.{rand_hex}",
+            std::process::id()
+        ));
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(mut f) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(err) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(f);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err).with_context(|| {
+                            format!("chmod 0600 temp file {}", tmp_path.display())
+                        });
+                    }
+                }
+                if let Err(err) = f.write_all(bytes).and_then(|()| f.flush()) {
+                    drop(f);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err)
+                        .with_context(|| format!("write temp file {}", tmp_path.display()));
+                }
+                drop(f);
+                if let Err(err) = fs::rename(&tmp_path, target) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err).with_context(|| {
+                        format!("rename {} -> {}", tmp_path.display(), target.display())
+                    });
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("open temp file {}", tmp_path.display()));
+            }
+        }
+    }
+    bail!(
+        "exhausted retries creating exclusive temp file for {}",
+        target.display()
+    )
+}
+
+fn verify_worker_script_file(path: &Path, expected_hash: &blake3::Hash) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() != EMBEDDED_WORKER_PY.len() as u64
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(expected_uid) = current_unix_uid() else {
+            return false;
+        };
+        if meta.uid() != expected_uid || (meta.mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    blake3::hash(&bytes) == *expected_hash
 }
 
 /// Ensure the persistent `PYTHONPYCACHEPREFIX` directory exists on disk with private user-only
@@ -1774,9 +1928,9 @@ impl CacheLayout {
         python_exe: &str,
         migrations_hash: &str,
     ) -> Result<Self> {
-        let base = match cache_base {
-            Some(p) => p.to_path_buf(),
-            None => clean_canonical_path(std::env::temp_dir()).join("pyrn-cache"),
+        let (base, is_default_base) = match cache_base {
+            Some(p) => (p.to_path_buf(), false),
+            None => (default_cache_root(), true),
         };
 
         let project_canon = clean_canonical_path(
@@ -1809,22 +1963,64 @@ impl CacheLayout {
         env_h.update(migrations_hash.as_bytes());
         let env_fingerprint = env_h.finalize().to_hex().to_string();
 
-        let project_dir = base.join(role.as_str()).join(&project_fp);
+        let role_dir = base.join(role.as_str());
+        let project_dir = role_dir.join(&project_fp);
         let runtime_dir = project_dir.join(runtime_short);
-        fs::create_dir_all(&runtime_dir)
-            .with_context(|| format!("create isolated cache dir {}", runtime_dir.display()))?;
+        #[cfg(unix)]
+        {
+            if is_default_base {
+                if let Some(parent) = base.parent() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("create default cache parent {}", parent.display())
+                    })?;
+                }
+                ensure_private_user_dir(&base)?;
+            } else {
+                create_private_dir_recursive(&base)?;
+            }
+            ensure_private_user_dir(&role_dir)?;
+            ensure_private_user_dir(&project_dir)?;
+            ensure_private_user_dir(&runtime_dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = is_default_base;
+            fs::create_dir_all(&runtime_dir)
+                .with_context(|| format!("create isolated cache dir {}", runtime_dir.display()))?;
+        }
 
-        // Materialize versioned embedded worker script outside target repo.
-        let worker_hash_full = blake3::hash(EMBEDDED_WORKER_PY.as_bytes()).to_hex();
+        // Materialize and integrity-verify versioned embedded worker script outside target repo.
+        let worker_digest = blake3::hash(EMBEDDED_WORKER_PY.as_bytes());
+        let worker_hash_full = worker_digest.to_hex();
         let worker_hash = &worker_hash_full.as_str()[..16];
         let worker_script = runtime_dir.join(format!("pyrn_worker_{worker_hash}.py"));
-        if !worker_script.is_file() {
-            let tmp = runtime_dir.join(format!(
-                "pyrn_worker_{worker_hash}.tmp.{}",
-                std::process::id()
-            ));
-            fs::write(&tmp, EMBEDDED_WORKER_PY)?;
-            let _ = fs::rename(&tmp, &worker_script);
+        if !verify_worker_script_file(&worker_script, &worker_digest) {
+            if let Ok(existing) = fs::symlink_metadata(&worker_script) {
+                if existing.is_dir() && !existing.file_type().is_symlink() {
+                    fs::remove_dir_all(&worker_script).with_context(|| {
+                        format!(
+                            "remove unexpected directory at worker script {}",
+                            worker_script.display()
+                        )
+                    })?;
+                } else {
+                    let _ = fs::remove_file(&worker_script);
+                }
+            }
+            if let Err(err) =
+                write_private_file_atomic(&worker_script, EMBEDDED_WORKER_PY.as_bytes())
+                && !verify_worker_script_file(&worker_script, &worker_digest)
+            {
+                return Err(err).with_context(|| {
+                    format!("materialize worker script {}", worker_script.display())
+                });
+            }
+            if !verify_worker_script_file(&worker_script, &worker_digest) {
+                bail!(
+                    "worker script {} failed post-write integrity or permission verification",
+                    worker_script.display()
+                );
+            }
         }
 
         // SQLite template remains strictly keyed by `migrations_hash` so schema edits
@@ -1890,19 +2086,77 @@ impl WorkerSandbox {
         cov_shard_dir: Option<&Path>,
         pycache_prefix: Option<PathBuf>,
     ) -> Result<Self> {
-        let mut rnd = [0u8; 2];
-        let _ = getrandom::fill(&mut rnd);
-        let hex = format!("{:02x}{:02x}", rnd[0], rnd[1]);
-        // Keep path super short (< 48 chars total) for Windows MAX_PATH safety.
-        let tmp_dir = parent.join(format!("w{worker_slot}-{hex}"));
-        fs::create_dir_all(&tmp_dir)
-            .with_context(|| format!("create worker tmp_dir {}", tmp_dir.display()))?;
+        #[cfg(unix)]
+        {
+            if parent == short_sandbox_root() {
+                if let Some(grandparent) = parent.parent() {
+                    fs::create_dir_all(grandparent).with_context(|| {
+                        format!("create worker sandbox parent {}", grandparent.display())
+                    })?;
+                }
+                ensure_private_user_dir(parent)?;
+            } else {
+                create_private_dir_recursive(parent)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create worker sandbox root {}", parent.display()))?;
+        }
+
+        // Keep path super short (< 48 chars total) for Windows MAX_PATH safety while using 48 bits
+        // of CSPRNG entropy and exclusive `create_dir` so concurrent cold/warm runs never collide.
+        let mut created: Option<(PathBuf, String)> = None;
+        for _ in 0..64 {
+            let mut rnd = [0u8; 6];
+            getrandom::fill(&mut rnd)
+                .map_err(|e| anyhow::anyhow!("CSPRNG failure creating worker sandbox: {e}"))?;
+            let hex = format!(
+                "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]
+            );
+            let candidate = parent.join(format!("w{worker_slot}-{hex}"));
+            #[cfg(unix)]
+            let res = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&candidate)
+            };
+            #[cfg(not(unix))]
+            let res = fs::create_dir(&candidate);
+            match res {
+                Ok(()) => {
+                    created = Some((candidate, hex));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("create worker tmp_dir {}", candidate.display()));
+                }
+            }
+        }
+        let Some((tmp_dir, hex)) = created else {
+            bail!(
+                "exhausted retries creating exclusive worker tmp_dir under {}",
+                parent.display()
+            );
+        };
 
         // Process-unique disjoint port block of 100 ports per worker in [20000..49000).
         let (port_start, port_end) = allocate_port_block();
 
         let cov_data_file = if let Some(dir) = cov_shard_dir {
-            fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                create_private_dir_recursive(dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(dir)?;
+            }
             Some(dir.join(format!(".coverage.{worker_id}-{hex}")))
         } else {
             None
@@ -2004,6 +2258,12 @@ impl Drop for WorkerSandbox {
 /// marked with [`SANDBOX_DEFERRED_CLEANUP_MARKER`] (post-exit deferred cleanup) longer than
 /// `max_age` ago, never touching unmarked live cold or idle warm-daemon sandboxes.
 fn sweep_stale_sandbox_dirs(parent: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return 0;
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(parent) else {
         return 0;
     };
@@ -2017,11 +2277,24 @@ fn sweep_stale_sandbox_dirs(parent: &Path, max_age: std::time::Duration) -> usiz
         if !(name_s.starts_with('w') && name_s.contains('-')) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if !meta.is_dir() {
+        if ft.is_symlink() || !ft.is_dir() {
             continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some(expected_uid) = current_unix_uid() else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || meta.uid() != expected_uid {
+                continue;
+            }
         }
         let marker = entry.path().join(SANDBOX_DEFERRED_CLEANUP_MARKER);
         let Ok(marker_meta) = fs::symlink_metadata(&marker) else {

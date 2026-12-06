@@ -24,8 +24,8 @@ use crate::isolation::{
     extract_config_file_from_args, generate_auth_token, has_non_empty_cov_filters,
     invalidate_pycache_for_dirs, invalidate_pycache_for_rel_paths,
     merge_and_report_coverage_shards_with_env, path_is_within, prepare_pycache_prefix,
-    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
-    validate_cov_report_specs,
+    prepare_short_sandbox_root, resolve_cov_config, short_sandbox_root, validate_cov_fail_under,
+    validate_cov_filters, validate_cov_report_specs, write_private_file_atomic,
 };
 use crate::progress::DaemonProgressGuard;
 use crate::protocol::{
@@ -1466,12 +1466,20 @@ async fn execute_daemon_run_locked(
     }
 
     let cov_shard_dir = if effective_cov_sysmon {
-        let d = short_sandbox_root().join(format!(
+        let sandbox_root = prepare_short_sandbox_root()?;
+        let d = sandbox_root.join(format!(
             "dcov-{}-{}",
             std::process::id(),
-            &generate_auth_token()[..8]
+            &generate_auth_token()[..12]
         ));
-        fs::create_dir_all(&d)?;
+        #[cfg(unix)]
+        {
+            crate::isolation::create_private_dir_recursive(&d)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&d)?;
+        }
         Some(d)
     } else {
         None
@@ -1758,6 +1766,32 @@ async fn send_daemon_request_with_timeout(
     connect_timeout: Duration,
     make_req: impl FnOnce(String) -> DaemonRequest,
 ) -> Result<DaemonResponse> {
+    let state_meta = fs::symlink_metadata(state_path).with_context(|| {
+        format!(
+            "no active warm daemon found at {} (start one with `pyrn daemon start`)",
+            state_path.display()
+        )
+    })?;
+    if state_meta.file_type().is_symlink() || !state_meta.is_file() {
+        bail!(
+            "refusing to read symlink or non-file daemon state path {}",
+            state_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::isolation::current_unix_uid()
+            .ok_or_else(|| anyhow!("unable to determine current Unix UID"))?;
+        if state_meta.uid() != expected_uid || (state_meta.mode() & 0o002) != 0 {
+            bail!(
+                "refusing to read untrusted daemon state file {} (uid={}, mode={:#o})",
+                state_path.display(),
+                state_meta.uid(),
+                state_meta.mode() & 0o777
+            );
+        }
+    }
     let raw = fs::read_to_string(state_path).with_context(|| {
         format!(
             "no active warm daemon found at {} (start one with `pyrn daemon start`)",
@@ -1774,6 +1808,13 @@ async fn send_daemon_request_with_timeout(
             );
         }
     };
+    if state.host != "127.0.0.1" {
+        bail!(
+            "refusing non-loopback daemon host '{}' in {}",
+            state.host,
+            state_path.display()
+        );
+    }
     let mut stream = match tokio::time::timeout(
         connect_timeout,
         TcpStream::connect((state.host.as_str(), state.port)),
@@ -1971,12 +2012,17 @@ pub async fn execute_via_daemon_with_exclusions(
 
 fn write_daemon_state(path: &Path, state: &DaemonStateFile) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            crate::isolation::create_private_dir_recursive(parent)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(parent)?;
+        }
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let payload = serde_json::to_vec_pretty(state)?;
+    write_private_file_atomic(path, &payload)
 }
 
 async fn write_daemon_resp(
