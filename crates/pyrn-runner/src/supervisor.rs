@@ -17,10 +17,10 @@ use crate::isolation::{
     clean_canonical_path, extract_config_file_from_addopts, extract_config_file_from_args,
     generate_auth_token, generate_coverage_reports_with_env, has_non_empty_cov_filters,
     invalidate_pycache_for_rel_paths, invalidate_stale_pycache,
-    merge_and_report_coverage_shards_with_env, prepare_pycache_prefix, resolve_cov_config,
-    sanitize_pytest_addopts, short_sandbox_root, should_use_selective_pycache_bootstrap,
-    spawn_stale_sandbox_sweep, validate_cov_fail_under, validate_cov_filters,
-    validate_cov_report_specs,
+    merge_and_report_coverage_shards_with_env, prepare_pycache_prefix, prepare_short_sandbox_root,
+    resolve_cov_config, sanitize_pytest_addopts, short_sandbox_root,
+    should_use_selective_pycache_bootstrap, spawn_stale_sandbox_sweep, validate_cov_fail_under,
+    validate_cov_filters, validate_cov_report_specs,
 };
 use crate::progress::LiveProgress;
 use crate::protocol::{
@@ -1337,12 +1337,20 @@ async fn execute_cold_run_inner(
         .or_else(|| PyrnConfig::detect_pytest_config_in_dir(&cfg.project_root));
 
     let cov_shard_dir = if effective_cov_sysmon {
-        let d = short_sandbox_root().join(format!(
+        let sandbox_root = prepare_short_sandbox_root()?;
+        let d = sandbox_root.join(format!(
             "cov-{}-{}",
             std::process::id(),
-            &generate_auth_token()[..8]
+            &generate_auth_token()[..12]
         ));
-        std::fs::create_dir_all(&d)?;
+        #[cfg(unix)]
+        {
+            crate::isolation::create_private_dir_recursive(&d)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&d)?;
+        }
         Some(d)
     } else {
         None

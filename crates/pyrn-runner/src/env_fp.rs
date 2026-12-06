@@ -3905,9 +3905,37 @@ fn default_env_fp_cache_dir() -> PathBuf {
     {
         return PathBuf::from(custom);
     }
-    clean_canonical_path(std::env::temp_dir())
-        .join("pyrn-cache")
-        .join("env-fp-v1")
+    crate::isolation::default_cache_root().join("env-fp-v1")
+}
+
+fn verify_trusted_cache_file_meta(cache_file: &Path) -> Option<fs::Metadata> {
+    let parent = cache_file.parent()?;
+    let parent_meta = fs::symlink_metadata(parent).ok()?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(cache_file).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::isolation::current_unix_uid()?;
+        if parent_meta.uid() != expected_uid
+            || (parent_meta.mode() & 0o002) != 0
+            || meta.uid() != expected_uid
+            || (meta.mode() & 0o002) != 0
+        {
+            return None;
+        }
+    }
+    Some(meta)
+}
+
+fn read_trusted_cache_string(cache_file: &Path) -> Option<String> {
+    verify_trusted_cache_file_meta(cache_file)?;
+    fs::read_to_string(cache_file).ok()
 }
 
 fn system_time_to_ns(t: SystemTime) -> i128 {
@@ -3954,12 +3982,9 @@ fn file_stat_from_metadata(meta: &fs::Metadata) -> Option<FileStat> {
 }
 
 fn load_stat_cache(cache_file: &Path) -> Arc<HashMap<String, StatCacheEntry>> {
-    let Ok(meta) = fs::metadata(cache_file) else {
+    let Some(meta) = verify_trusted_cache_file_meta(cache_file) else {
         return Arc::new(HashMap::new());
     };
-    if !meta.is_file() {
-        return Arc::new(HashMap::new());
-    }
     let disk_len = meta.len();
     let disk_mtime_ns = meta.modified().map(system_time_to_ns).unwrap_or(0);
 
@@ -4128,26 +4153,30 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> bool {
     let Some(parent) = target.parent() else {
         return false;
     };
-    if fs::create_dir_all(parent).is_err() {
-        return false;
+    #[cfg(unix)]
+    {
+        let default_root = crate::isolation::default_cache_root();
+        if parent.starts_with(&default_root) {
+            if let Some(root_parent) = default_root.parent()
+                && fs::create_dir_all(root_parent).is_err()
+            {
+                return false;
+            }
+            if crate::isolation::ensure_private_user_dir(&default_root).is_err() {
+                return false;
+            }
+        }
+        if crate::isolation::create_private_dir_recursive(parent).is_err() {
+            return false;
+        }
     }
-    let mut rnd = [0u8; 4];
-    let _ = getrandom::fill(&mut rnd);
-    let rand_hex = format!("{:02x}{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2], rnd[3]);
-    let base_name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "cache".to_owned());
-    let tmp_path = parent.join(format!("{base_name}.tmp.{}.{rand_hex}", std::process::id()));
-    if fs::write(&tmp_path, bytes).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return false;
+    #[cfg(not(unix))]
+    {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
     }
-    if fs::rename(&tmp_path, target).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return false;
-    }
-    true
+    crate::isolation::write_private_file_atomic(target, bytes).is_ok()
 }
 
 /// Detect Windows Store App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`) 0-byte reparse stubs
@@ -4447,7 +4476,7 @@ fn probe_interpreter_layout_cached(
 
         if let Some(cache_dir) = stat_cache_dir {
             let cache_file = probe_cache_file_path(cache_dir, identity);
-            if let Ok(raw) = fs::read_to_string(&cache_file)
+            if let Some(raw) = read_trusted_cache_string(&cache_file)
                 && let Ok(record) = serde_json::from_str::<ProbeCacheRecord>(&raw)
                 && record.identity == *identity
                 && record.layout.is_still_valid_on_disk(venv_root)
@@ -4837,7 +4866,7 @@ pub(crate) fn resolve_python_version_fast(
             return ver.clone();
         }
         let disk_file = py_version_cache_file_path(&cache_dir, key);
-        if let Ok(raw) = fs::read_to_string(&disk_file)
+        if let Some(raw) = read_trusted_cache_string(&disk_file)
             && let Ok(rec) = serde_json::from_str::<PyVersionCacheRecord>(&raw)
             && rec.key == *key
             && !rec.version.is_empty()

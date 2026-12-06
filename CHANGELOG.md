@@ -21,6 +21,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Isolate default POSIX cache and worker-sandbox directories per effective UID
+  (`<OS temp>/pyrn-<uid>` and `<OS temp>/pr-<uid>`, mode `0700` non-symlinks), write `daemon.json`
+  and `pyrn_worker_<hash>.py` atomically with owner-only `0600` permissions, BLAKE3-verify
+  materialized worker scripts, reject symlinked or non-loopback `daemon.json` endpoints, and create
+  worker sandboxes exclusively with 48-bit CSPRNG entropy (`#147`).
 - Hash sanitized `PYTEST_ADDOPTS` tokens and config/`pythonpath` overrides into
   `pyrn.runtime-env.v2` (`cas_env_fp` and `collection_env_fp`), guard `--maxfail` partial-family
   seeding and `collection_empty_cache` against `PYTEST_ADDOPTS` / config `addopts`, and honor

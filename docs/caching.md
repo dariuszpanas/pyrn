@@ -132,7 +132,7 @@ Under selector-filtered runs (for example `-m "not slow and not postgresql"`), p
 
 `CasTestCache` stores rows in SQLite with multi-process ACID settings:
 
-- **Default path**: `<cache_dir>/<role>/<project_fp>/cas_cache.sqlite3` (where `<cache_dir>` defaults to `<OS temp>/pyrn-cache`, overridable via `--cache-dir` / `PYRN_CACHE_DIR`, and `<project_fp>` is the 16-hex BLAKE3 of the canonical repository root).
+- **Default path**: `<cache_dir>/<role>/<project_fp>/cas_cache.sqlite3` (where `<cache_dir>` defaults to `<OS temp>/pyrn-<uid>` on POSIX or `<OS temp>/pyrn-cache` on Windows, overridable via `--cache-dir` / `PYRN_CACHE_DIR`, and `<project_fp>` is the 16-hex BLAKE3 of the canonical repository root).
 - **SQLite pragmas, lock-free reads, and corrupt-DB auto-recovery**: `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` (5 seconds). `lookup_passing_hits` executes lock-free read-only chunked `IN (...)` queries without taking synchronous write locks, and `CasTestCache::open` automatically detects `SQLITE_NOTADB` / `SQLITE_CORRUPT`, quarantines the corrupt DB + `-wal`/`-shm` sidecars with a `stderr` warning, and recreates a clean cache database.
 - **Schema**:
 

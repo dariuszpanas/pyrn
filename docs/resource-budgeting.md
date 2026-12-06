@@ -85,7 +85,7 @@ Run `pyrn doctor --repo .` to inspect the resolved budget and every detected pro
   Worker budget: workers=4 (limit=cgroup_cpu_quota | physical=64 logical=128 avail=64 cgroup_cpu=4 cpuset=8 cgroup_mem=4096MiB->cap=10 (@300MiB/w))
   Python env:    /workspace/myservice/.venv/bin/python (Python=3.12.8, pytest=9.0.2, coverage=7.8.0, sys.monitoring=true)
   Discovery:     testpaths=["tests"] python_files=["test_*.py", "*_test.py"] pure_autouse_guards=[]
-  Cache / DB:    role=agent dir=/tmp/pyrn-cache/agent/... cas_db=/tmp/pyrn-cache/agent/.../cas_cache.sqlite3 sqlite_template_ready=true
+  Cache / DB:    role=agent dir=/tmp/pyrn-1000/agent/... cas_db=/tmp/pyrn-1000/agent/.../cas_cache.sqlite3 sqlite_template_ready=true
   Warm daemon:   stopped (start with `pyrn daemon start --repo .`)
 ```
 
