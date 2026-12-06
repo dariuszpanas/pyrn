@@ -24,8 +24,8 @@ Every edge in `forward_deps` carries one or more typed `EdgeKind` tags and a `Sy
 
 | `EdgeKind` | Source | Default `SymbolFilter` |
 | --- | --- | --- |
-| `static_import` | Module-level `import` / `from ... import ...` | `Named(syms)` or `All` |
-| `lazy_import` | Function/method/class-local `import` / `from ... import ...` (tracks `enclosing_symbol`) | `Named(syms)` or `All` |
+| `static_import` | Module-level and eager class-body `import` / `from ... import ...` | `Named(syms)` or `All` |
+| `lazy_import` | Function/method-body `import` / `from ... import ...` (tracks `enclosing_symbol`) | `Named(syms)` or `All` |
 | `package_init` | Ancestor `pkg/__init__.py` executed when importing a submodule | `PreambleOnly` |
 | `string_module_ref` | Strict full-path bare dotted string literals (`module` / `module.symbol` / runtime-bound `module_bound_names`) plus explicit loaders (`import_module`, `pkgutil.resolve_name`, `runpy`, `import_string`, `from_object`, `:attr` syntax, `patch`, `monkeypatch`, `setattr`, config dicts/kwargs, and aliased loaders) | `All` |
 | `conftest_file` | Test file's ancestor `conftest.py` files | `All` |
@@ -50,7 +50,7 @@ Hub modules (shared helpers, settings utilities, re-export barrels) cause massiv
 - **Top-level symbols (`symbols`)**, classified by `SymbolKind`:
   - `Function` (`def`, `async def`)
   - `Class` (`class`)
-  - `Constant` (single-target `Assign` / `AnnAssign` whose value is a pure side-effect-free expression: literals, containers, `frozenset`, `set`, `tuple`, `dict`, `list`, `re.compile`, `PurePosixPath`, unary/binary ops, names, attributes)
+  - `Constant` (single-target `Assign` / `AnnAssign` whose value is a provenance- and order-verified non-raising expression: literals, unshadowed builtin types and `frozenset`/`set`/`tuple`/`dict`/`list` constructors over verified hashable/iterable elements, type-checked bounded unary/binary ops with non-zero divisors, scalar f-strings without format specs, and unique unmutated preceding bindings in scope; attribute lookups such as `Limits.MAX_RETRIES`, `*`/`**` unpacking, `re.compile`, shadowed calls, and forward or duplicate bindings stay in the preamble)
   - `StdlibImport` (top-level `import` / `from` strictly within a curated allowlist of side-effect-free stdlib roots such as `os`, `pathlib`, `re`, `json`, `typing`, `secrets`, `datetime`)
   - `ImportedName` (non-stdlib `from mod import sym`: hashed inside `module_preamble_hash` AND recorded as a symbol so symbol-only edits to `sym` propagate strictly to functions or re-exporters that reference `sym`)
 - **Executable module preamble (`module_preamble_hash` + `preamble_referenced_names`)**:
@@ -69,7 +69,12 @@ that pytest can prepend to its import path; ambiguous locations conservatively i
 
 The preamble digest includes the transitive local symbol dependencies of its executable
 statements. A changed helper invoked during decorator evaluation therefore changes both
-selection and cache identity, even when the importing test uses a different export.
+selection and cache identity, even when the importing test uses a different export. Preceding
+binding order is enforced across top-level and class-body constants as well as eager annotations
+(when `from __future__ import annotations` is absent), class attributes reject opaque bindings
+that could invoke PEP 487 `__set_name__`, and eager class-body statements, class/method
+decorators, and function/method headers record `is_local = false` with `enclosing_symbol = None`
+so only lazy function and method bodies narrow `caller_symbols`.
 
 ### `diff_python_symbols(before, after)` rules
 

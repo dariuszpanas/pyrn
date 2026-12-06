@@ -29,6 +29,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Preserve import-time attribute/operator/unpacking/constructor expressions, PEP 487
+  `__set_name__` class attributes, and top-level/class declaration order in `module_preamble_hash`
+  and `preamble_referenced_names`, and keep `is_local = false` with `enclosing_symbol = None` on
+  eager class bodies, class/method decorators, and function/method headers so symbol TIA and
+  `pyrn.test-key.v2` CAS closures never prune import-time dependencies (`#149`).
 - Restore cross-worker, repeat-cold-run, and per-test `migrate` SQLite template reuse by excluding
   `WorkerSandbox` volatile environment variables and `PYTEST_CURRENT_TEST`, normalizing per-worker
   sandbox/worker-ID database paths and empty `migrate` target filenames, coordinating parallel cold

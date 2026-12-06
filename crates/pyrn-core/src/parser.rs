@@ -521,6 +521,7 @@ pub fn parse_python_file(
         explicit_module_refs: BTreeSet::new(),
         pkgutil_package_refs: BTreeSet::new(),
         current_enclosing_symbol: None,
+        active_class_rebindings: BTreeSet::new(),
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
         env_vars_read: BTreeSet::new(),
@@ -748,6 +749,24 @@ fn extract_symbol_table(
     let mut symbols: BTreeMap<String, SymbolDef> = BTreeMap::new();
     let mut preamble_indices = BTreeSet::new();
     let mut preamble_refs = BTreeSet::new();
+    let mut preceding_bindings: BTreeMap<String, BoundSymbolValue> = BTreeMap::new();
+    let record_preceding = |preceding: &mut BTreeMap<String, BoundSymbolValue>,
+                            name: &str,
+                            val: BoundSymbolValue| {
+        if !nested_rebindings.contains("*")
+            && !nested_rebindings.contains(name)
+            && provenance.binding_counts.get(name) == Some(&1)
+        {
+            // Demote mutable containers (`list`, `set`, `dict`, or tuples containing
+            // mutable/opaque items) to `Opaque` so subsequent `dict(Y)` / `tuple(Y)` / `Y | ...`
+            // snapshots stay in the preamble if `Y` is mutated in place (`Y[k] = v`, `Y.append`).
+            let stored = match val {
+                BoundSymbolValue::Pure(pv) if pv.is_hashable() => BoundSymbolValue::Pure(pv),
+                BoundSymbolValue::Pure(_) | BoundSymbolValue::Opaque => BoundSymbolValue::Opaque,
+            };
+            preceding.insert(name.to_owned(), stored);
+        }
+    };
     let has_future_annotations = suite.iter().any(|s| {
         matches!(
             s,
@@ -774,10 +793,17 @@ fn extract_symbol_table(
                     f.returns.as_deref(),
                     has_future_annotations,
                     provenance,
+                    &preceding_bindings,
                     nested_rebindings,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_indices.insert(idx);
+                } else {
+                    record_preceding(
+                        &mut preceding_bindings,
+                        f.name.as_str(),
+                        BoundSymbolValue::Opaque,
+                    );
                 }
                 insert_or_merge_symbol(
                     &mut symbols,
@@ -797,10 +823,17 @@ fn extract_symbol_table(
                     f.returns.as_deref(),
                     has_future_annotations,
                     provenance,
+                    &preceding_bindings,
                     nested_rebindings,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_indices.insert(idx);
+                } else {
+                    record_preceding(
+                        &mut preceding_bindings,
+                        f.name.as_str(),
+                        BoundSymbolValue::Opaque,
+                    );
                 }
                 insert_or_merge_symbol(
                     &mut symbols,
@@ -820,11 +853,18 @@ fn extract_symbol_table(
                 if has_class_import_side_effects(
                     c,
                     provenance,
+                    &preceding_bindings,
                     nested_rebindings,
                     has_future_annotations,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
                     preamble_indices.insert(idx);
+                } else {
+                    record_preceding(
+                        &mut preceding_bindings,
+                        c.name.as_str(),
+                        BoundSymbolValue::Opaque,
+                    );
                 }
                 insert_or_merge_symbol(
                     &mut symbols,
@@ -835,11 +875,16 @@ fn extract_symbol_table(
                 );
             }
             Stmt::Assign(a)
-                if a.targets.len() == 1
-                    && matches!(a.targets.first(), Some(Expr::Name(_)))
-                    && is_pure_constant_expr(&a.value) =>
+                if a.targets.len() == 1 && matches!(a.targets.first(), Some(Expr::Name(_))) =>
             {
-                if let Some(Expr::Name(n)) = a.targets.first() {
+                if let Some(Expr::Name(n)) = a.targets.first()
+                    && let Some(bound_val) = eval_pure_constant_expr(
+                        &a.value,
+                        provenance,
+                        &preceding_bindings,
+                        nested_rebindings,
+                    )
+                {
                     let mut refs = BTreeSet::new();
                     collect_expr_name_refs(&a.value, &mut refs);
                     refs.remove(n.id.as_str());
@@ -850,16 +895,30 @@ fn extract_symbol_table(
                         compute_stmt_ast_hash(stmt),
                         refs,
                     );
+                    record_preceding(&mut preceding_bindings, n.id.as_str(), bound_val);
+                } else {
+                    let is_dunder_all = matches!(
+                        a.targets.first(),
+                        Some(Expr::Name(n)) if n.id.as_str() == "__all__"
+                    );
+                    if !is_dunder_all {
+                        collect_stmt_name_refs(stmt, &mut preamble_refs);
+                    }
+                    preamble_indices.insert(idx);
                 }
             }
-            Stmt::AnnAssign(a)
-                if matches!(a.target.as_ref(), Expr::Name(_))
-                    && a.value
-                        .as_deref()
-                        .map(is_pure_constant_expr)
-                        .unwrap_or(true) =>
-            {
-                if let Expr::Name(n) = a.target.as_ref() {
+            Stmt::AnnAssign(a) if matches!(a.target.as_ref(), Expr::Name(_)) => {
+                let value_eval = match a.value.as_deref() {
+                    Some(val) => eval_pure_constant_expr(
+                        val,
+                        provenance,
+                        &preceding_bindings,
+                        nested_rebindings,
+                    )
+                    .map(Some),
+                    None => Some(None),
+                };
+                if let (Expr::Name(n), Some(opt_bound_val)) = (a.target.as_ref(), value_eval) {
                     let mut refs = BTreeSet::new();
                     collect_expr_name_refs(&a.annotation, &mut refs);
                     if let Some(val) = &a.value {
@@ -871,10 +930,18 @@ fn extract_symbol_table(
                     // Parenthesized names do not populate __annotations__; retain that
                     // distinction in the preamble even for users of other module exports.
                     if !a.simple
-                        || (!has_future_annotations && !is_pure_eager_annotation(&a.annotation))
+                        || (!has_future_annotations
+                            && !is_pure_eager_annotation(
+                                &a.annotation,
+                                provenance,
+                                &preceding_bindings,
+                                nested_rebindings,
+                            ))
                     {
                         preamble_refs.extend(refs.iter().cloned());
                         preamble_indices.insert(idx);
+                    } else if let Some(bound_val) = opt_bound_val {
+                        record_preceding(&mut preceding_bindings, n.id.as_str(), bound_val);
                     }
                     insert_or_merge_symbol(
                         &mut symbols,
@@ -883,6 +950,9 @@ fn extract_symbol_table(
                         compute_stmt_ast_hash(stmt),
                         refs,
                     );
+                } else {
+                    collect_stmt_name_refs(stmt, &mut preamble_refs);
+                    preamble_indices.insert(idx);
                 }
             }
             Stmt::Import(imp)
@@ -906,6 +976,7 @@ fn extract_symbol_table(
                                 .unwrap_or(alias.name.as_str())
                                 .to_string()
                         });
+                    record_preceding(&mut preceding_bindings, &bound, BoundSymbolValue::Opaque);
                     insert_or_merge_symbol(
                         &mut symbols,
                         bound,
@@ -931,6 +1002,7 @@ fn extract_symbol_table(
                         .as_ref()
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| alias.name.to_string());
+                    record_preceding(&mut preceding_bindings, &bound, BoundSymbolValue::Opaque);
                     insert_or_merge_symbol(
                         &mut symbols,
                         bound,
@@ -951,6 +1023,7 @@ fn extract_symbol_table(
                         .as_ref()
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| alias.name.to_string());
+                    record_preceding(&mut preceding_bindings, &bound, BoundSymbolValue::Opaque);
                     insert_or_merge_symbol(
                         &mut symbols,
                         bound,
@@ -1054,33 +1127,580 @@ fn is_pure_stdlib_module(mod_name: &str) -> bool {
     PURE_STDLIB_ROOTS.contains(&root)
 }
 
-/// Conservative check for pure side-effect-free top-level constant expressions (literals, containers,
-/// `frozenset(...)`, `tuple(...)`, `set(...)`, `re.compile(...)`, simple arithmetic/name refs).
-fn is_pure_constant_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Constant(_) | Expr::Name(_) => true,
-        Expr::UnaryOp(u) => is_pure_constant_expr(&u.operand),
-        Expr::BinOp(b) => is_pure_constant_expr(&b.left) && is_pure_constant_expr(&b.right),
-        Expr::Tuple(t) => t.elts.iter().all(is_pure_constant_expr),
-        Expr::List(l) => l.elts.iter().all(is_pure_constant_expr),
-        Expr::Set(s) => s.elts.iter().all(is_pure_constant_expr),
-        Expr::Dict(d) => {
-            d.keys
-                .iter()
-                .all(|k| k.as_ref().map(is_pure_constant_expr).unwrap_or(true))
-                && d.values.iter().all(is_pure_constant_expr)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PureValue {
+    /// Exact integer value when representable in `i64` (`None` for oversized bigint literals or
+    /// computed integers outside `i64`).
+    Int(Option<i64>),
+    /// Exact finite float when known from a literal/unary sign (`None` for computed floats).
+    Float(Option<f64>),
+    /// Exact complex literal/unary sign (`None` for computed complex values).
+    Complex(Option<(f64, f64)>),
+    Str,
+    Bytes,
+    /// `None`, `Ellipsis` (`...`), or an unshadowed builtin type object.
+    UnitHashable,
+    /// Tuple with flag indicating whether every element is provably hashable.
+    Tuple {
+        hashable: bool,
+    },
+    List,
+    Set,
+    Frozenset,
+    Dict,
+}
+
+impl PureValue {
+    fn is_hashable(self) -> bool {
+        match self {
+            Self::Int(_)
+            | Self::Float(_)
+            | Self::Complex(_)
+            | Self::Str
+            | Self::Bytes
+            | Self::UnitHashable
+            | Self::Frozenset => true,
+            Self::Tuple { hashable } => hashable,
+            Self::List | Self::Set | Self::Dict => false,
         }
-        Expr::Attribute(a) => is_pure_constant_expr(&a.value),
-        Expr::Call(c) => {
-            let name = dotted_expr_name(&c.func).unwrap_or_default();
-            matches!(
-                name.as_str(),
-                "frozenset" | "set" | "tuple" | "dict" | "list" | "re.compile" | "PurePosixPath"
-            ) && c.args.iter().all(is_pure_constant_expr)
-                && c.keywords.iter().all(|k| is_pure_constant_expr(&k.value))
-        }
-        _ => false,
     }
+
+    fn is_scalar_format_safe(self) -> bool {
+        matches!(
+            self,
+            Self::Int(_)
+                | Self::Float(_)
+                | Self::Complex(_)
+                | Self::Str
+                | Self::Bytes
+                | Self::UnitHashable
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BoundSymbolValue {
+    Pure(PureValue),
+    /// Preceding unique, unmutated top-level `def`, `class`, `StdlibImport`, or `ImportedName`
+    /// binding whose direct name lookup (`LOAD_NAME` / `LOAD_GLOBAL`) cannot raise `NameError` or
+    /// execute user code, while its runtime type, hashability, descriptors, and attributes remain
+    /// opaque.
+    Opaque,
+}
+
+fn is_unshadowed_pure_builtin_type(
+    name: &str,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    !rebindings.contains("*")
+        && !rebindings.contains(name)
+        && provenance.is_unshadowed_builtin(name, Some(rebindings))
+        && matches!(
+            name,
+            "int"
+                | "str"
+                | "bool"
+                | "float"
+                | "complex"
+                | "bytes"
+                | "bytearray"
+                | "memoryview"
+                | "object"
+                | "list"
+                | "dict"
+                | "set"
+                | "frozenset"
+                | "tuple"
+                | "type"
+                | "slice"
+                | "range"
+                | "Exception"
+                | "BaseException"
+                | "RuntimeError"
+                | "ValueError"
+                | "TypeError"
+                | "KeyError"
+                | "LookupError"
+                | "OSError"
+                | "AttributeError"
+                | "AssertionError"
+                | "NotImplementedError"
+                | "ImportError"
+                | "IndexError"
+                | "StopIteration"
+                | "Warning"
+                | "UserWarning"
+                | "DeprecationWarning"
+        )
+}
+
+fn eval_pure_constant_literal(c: &Constant) -> Option<PureValue> {
+    match c {
+        Constant::None | Constant::Ellipsis => Some(PureValue::UnitHashable),
+        Constant::Bool(b) => Some(PureValue::Int(Some(i64::from(*b)))),
+        Constant::Int(v) => Some(PureValue::Int(v.to_string().parse::<i64>().ok())),
+        Constant::Float(f) => Some(PureValue::Float(f.is_finite().then_some(*f))),
+        Constant::Complex { real, imag } => Some(PureValue::Complex(
+            (real.is_finite() && imag.is_finite()).then_some((*real, *imag)),
+        )),
+        Constant::Str(_) => Some(PureValue::Str),
+        Constant::Bytes(_) => Some(PureValue::Bytes),
+        Constant::Tuple(elts) => {
+            let mut all_hashable = true;
+            for elt in elts {
+                let pv = eval_pure_constant_literal(elt)?;
+                all_hashable &= pv.is_hashable();
+            }
+            Some(PureValue::Tuple {
+                hashable: all_hashable,
+            })
+        }
+    }
+}
+
+fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<PureValue> {
+    let is_numeric = |v: PureValue| {
+        matches!(
+            v,
+            PureValue::Int(_) | PureValue::Float(_) | PureValue::Complex(_)
+        )
+    };
+    let is_real_numeric = |v: PureValue| matches!(v, PureValue::Int(_) | PureValue::Float(_));
+    let is_nonzero_divisor = |v: PureValue| match v {
+        PureValue::Int(Some(n)) => n != 0,
+        PureValue::Float(Some(f)) => f != 0.0,
+        PureValue::Complex(Some((r, i))) => r != 0.0 || i != 0.0,
+        _ => false,
+    };
+    let is_bounded_dividend = |v: PureValue| match v {
+        // Oversized integers (> ~1e308) raise `OverflowError` under true division `/`.
+        PureValue::Int(opt) => opt.is_some(),
+        PureValue::Float(_) | PureValue::Complex(_) => true,
+        _ => false,
+    };
+
+    match op {
+        Operator::Add => match (left, right) {
+            (PureValue::Int(a), PureValue::Int(b)) => {
+                Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_add(y))))
+            }
+            (l, r) if is_real_numeric(l) && is_real_numeric(r) => Some(PureValue::Float(None)),
+            (l, r) if is_numeric(l) && is_numeric(r) => Some(PureValue::Complex(None)),
+            (PureValue::Str, PureValue::Str) => Some(PureValue::Str),
+            (PureValue::Bytes, PureValue::Bytes) => Some(PureValue::Bytes),
+            (PureValue::Tuple { hashable: h1 }, PureValue::Tuple { hashable: h2 }) => {
+                Some(PureValue::Tuple { hashable: h1 && h2 })
+            }
+            (PureValue::List, PureValue::List) => Some(PureValue::List),
+            _ => None,
+        },
+        Operator::Sub => match (left, right) {
+            (PureValue::Int(a), PureValue::Int(b)) => {
+                Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_sub(y))))
+            }
+            (l, r) if is_real_numeric(l) && is_real_numeric(r) => Some(PureValue::Float(None)),
+            (l, r) if is_numeric(l) && is_numeric(r) => Some(PureValue::Complex(None)),
+            (PureValue::Set, PureValue::Set) => Some(PureValue::Set),
+            (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
+                Some(PureValue::Frozenset)
+            }
+            (PureValue::Set, PureValue::Frozenset) => Some(PureValue::Set),
+            _ => None,
+        },
+        Operator::Mult => match (left, right) {
+            (PureValue::Int(a), PureValue::Int(b)) => {
+                Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_mul(y))))
+            }
+            (l, r) if is_real_numeric(l) && is_real_numeric(r) => Some(PureValue::Float(None)),
+            (l, r) if is_numeric(l) && is_numeric(r) => Some(PureValue::Complex(None)),
+            (PureValue::Str, PureValue::Int(Some(n)))
+            | (PureValue::Int(Some(n)), PureValue::Str)
+                if (-10_000..=10_000).contains(&n) =>
+            {
+                Some(PureValue::Str)
+            }
+            (PureValue::Bytes, PureValue::Int(Some(n)))
+            | (PureValue::Int(Some(n)), PureValue::Bytes)
+                if (-10_000..=10_000).contains(&n) =>
+            {
+                Some(PureValue::Bytes)
+            }
+            (PureValue::Tuple { hashable }, PureValue::Int(Some(n)))
+            | (PureValue::Int(Some(n)), PureValue::Tuple { hashable })
+                if (-10_000..=10_000).contains(&n) =>
+            {
+                Some(PureValue::Tuple { hashable })
+            }
+            (PureValue::List, PureValue::Int(Some(n)))
+            | (PureValue::Int(Some(n)), PureValue::List)
+                if (-10_000..=10_000).contains(&n) =>
+            {
+                Some(PureValue::List)
+            }
+            _ => None,
+        },
+        Operator::Div => {
+            if !is_bounded_dividend(left) || !is_nonzero_divisor(right) {
+                return None;
+            }
+            if matches!(left, PureValue::Complex(_)) || matches!(right, PureValue::Complex(_)) {
+                Some(PureValue::Complex(None))
+            } else {
+                Some(PureValue::Float(None))
+            }
+        }
+        Operator::FloorDiv | Operator::Mod => {
+            if !is_real_numeric(left) || !is_real_numeric(right) || !is_nonzero_divisor(right) {
+                return None;
+            }
+            if matches!(left, PureValue::Int(_)) && matches!(right, PureValue::Int(_)) {
+                Some(PureValue::Int(None))
+            } else {
+                Some(PureValue::Float(None))
+            }
+        }
+        Operator::Pow => match (left, right) {
+            (PureValue::Int(Some(base)), PureValue::Int(Some(exp)))
+                if (0..=62).contains(&exp) && (-1_000_000..=1_000_000).contains(&base) =>
+            {
+                let exact = u32::try_from(exp).ok().and_then(|e| base.checked_pow(e));
+                Some(PureValue::Int(exact))
+            }
+            _ => None,
+        },
+        Operator::BitOr => match (left, right) {
+            (PureValue::Int(a), PureValue::Int(b)) => {
+                Some(PureValue::Int(a.zip(b).map(|(x, y)| x | y)))
+            }
+            (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
+            (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
+                Some(PureValue::Frozenset)
+            }
+            (PureValue::Dict, PureValue::Dict) => Some(PureValue::Dict),
+            _ => None,
+        },
+        Operator::BitAnd => match (left, right) {
+            (PureValue::Int(a), PureValue::Int(b)) => {
+                Some(PureValue::Int(a.zip(b).map(|(x, y)| x & y)))
+            }
+            (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
+            (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
+                Some(PureValue::Frozenset)
+            }
+            _ => None,
+        },
+        Operator::BitXor => match (left, right) {
+            (PureValue::Int(a), PureValue::Int(b)) => {
+                Some(PureValue::Int(a.zip(b).map(|(x, y)| x ^ y)))
+            }
+            (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
+            (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
+                Some(PureValue::Frozenset)
+            }
+            _ => None,
+        },
+        Operator::LShift => match (left, right) {
+            (PureValue::Int(a), PureValue::Int(Some(shift))) if (0..=62).contains(&shift) => {
+                let exact = a
+                    .zip(u32::try_from(shift).ok())
+                    .and_then(|(x, s)| x.checked_shl(s));
+                Some(PureValue::Int(exact))
+            }
+            _ => None,
+        },
+        Operator::RShift => match (left, right) {
+            (PureValue::Int(a), PureValue::Int(Some(shift))) if (0..=62).contains(&shift) => {
+                let exact = a
+                    .zip(u32::try_from(shift).ok())
+                    .and_then(|(x, s)| x.checked_shr(s));
+                Some(PureValue::Int(exact))
+            }
+            _ => None,
+        },
+        Operator::MatMult => None,
+    }
+}
+
+/// Provenance- and order-verified check for pure, non-raising import-time constant expressions.
+/// Rejects arbitrary `Attribute` lookups (`Limits.MAX_RETRIES`), forward/rebound/conditional names
+/// (`X = Y; Y = 1`), `{**d}` / `*xs` unpacking, unverified or shadowed constructor calls,
+/// unhashable `set`/`dict` keys, division by zero, and type-mismatched unary/binary operations.
+fn eval_pure_constant_expr(
+    expr: &Expr,
+    provenance: &TopLevelProvenance,
+    preceding: &BTreeMap<String, BoundSymbolValue>,
+    rebindings: &BTreeSet<String>,
+) -> Option<BoundSymbolValue> {
+    match expr {
+        Expr::Constant(c) => eval_pure_constant_literal(&c.value).map(BoundSymbolValue::Pure),
+        Expr::Name(n) => {
+            if rebindings.contains("*") {
+                return None;
+            }
+            if let Some(&val) = preceding.get(n.id.as_str()) {
+                return Some(val);
+            }
+            if is_unshadowed_pure_builtin_type(n.id.as_str(), provenance, rebindings) {
+                return Some(BoundSymbolValue::Pure(PureValue::UnitHashable));
+            }
+            None
+        }
+        Expr::UnaryOp(u) => {
+            let BoundSymbolValue::Pure(pv) =
+                eval_pure_constant_expr(&u.operand, provenance, preceding, rebindings)?
+            else {
+                return None;
+            };
+            let out = match u.op {
+                ast::UnaryOp::UAdd => match pv {
+                    PureValue::Int(ex) => PureValue::Int(ex),
+                    PureValue::Float(ex) => PureValue::Float(ex),
+                    PureValue::Complex(ex) => PureValue::Complex(ex),
+                    _ => return None,
+                },
+                ast::UnaryOp::USub => match pv {
+                    PureValue::Int(ex) => PureValue::Int(ex.and_then(i64::checked_neg)),
+                    PureValue::Float(ex) => PureValue::Float(ex.map(|x| -x)),
+                    PureValue::Complex(ex) => PureValue::Complex(ex.map(|(r, i)| (-r, -i))),
+                    _ => return None,
+                },
+                ast::UnaryOp::Invert => match pv {
+                    PureValue::Int(ex) => PureValue::Int(ex.map(|x| !x)),
+                    _ => return None,
+                },
+                ast::UnaryOp::Not => PureValue::Int(None),
+            };
+            Some(BoundSymbolValue::Pure(out))
+        }
+        Expr::BinOp(b) => {
+            let BoundSymbolValue::Pure(lpv) =
+                eval_pure_constant_expr(&b.left, provenance, preceding, rebindings)?
+            else {
+                return None;
+            };
+            let BoundSymbolValue::Pure(rpv) =
+                eval_pure_constant_expr(&b.right, provenance, preceding, rebindings)?
+            else {
+                return None;
+            };
+            eval_pure_binop(b.op, lpv, rpv).map(BoundSymbolValue::Pure)
+        }
+        Expr::Tuple(t) => {
+            let mut all_hashable = true;
+            for elt in &t.elts {
+                if matches!(elt, Expr::Starred(_)) {
+                    return None;
+                }
+                match eval_pure_constant_expr(elt, provenance, preceding, rebindings)? {
+                    BoundSymbolValue::Pure(pv) => all_hashable &= pv.is_hashable(),
+                    BoundSymbolValue::Opaque => all_hashable = false,
+                }
+            }
+            Some(BoundSymbolValue::Pure(PureValue::Tuple {
+                hashable: all_hashable,
+            }))
+        }
+        Expr::List(l) => {
+            for elt in &l.elts {
+                if matches!(elt, Expr::Starred(_))
+                    || eval_pure_constant_expr(elt, provenance, preceding, rebindings).is_none()
+                {
+                    return None;
+                }
+            }
+            Some(BoundSymbolValue::Pure(PureValue::List))
+        }
+        Expr::Set(s) => {
+            for elt in &s.elts {
+                if matches!(elt, Expr::Starred(_)) {
+                    return None;
+                }
+                let BoundSymbolValue::Pure(pv) =
+                    eval_pure_constant_expr(elt, provenance, preceding, rebindings)?
+                else {
+                    return None;
+                };
+                if !pv.is_hashable() {
+                    return None;
+                }
+            }
+            Some(BoundSymbolValue::Pure(PureValue::Set))
+        }
+        Expr::Dict(d) => {
+            for (k, v) in d.keys.iter().zip(&d.values) {
+                let ke = k.as_ref()?;
+                let BoundSymbolValue::Pure(kpv) =
+                    eval_pure_constant_expr(ke, provenance, preceding, rebindings)?
+                else {
+                    return None;
+                };
+                if !kpv.is_hashable()
+                    || eval_pure_constant_expr(v, provenance, preceding, rebindings).is_none()
+                {
+                    return None;
+                }
+            }
+            Some(BoundSymbolValue::Pure(PureValue::Dict))
+        }
+        Expr::JoinedStr(j) => {
+            for seg in &j.values {
+                match seg {
+                    Expr::Constant(c) if matches!(c.value, Constant::Str(_)) => {}
+                    Expr::FormattedValue(fv) if fv.format_spec.is_none() => {
+                        let BoundSymbolValue::Pure(pv) =
+                            eval_pure_constant_expr(&fv.value, provenance, preceding, rebindings)?
+                        else {
+                            return None;
+                        };
+                        if !pv.is_scalar_format_safe() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(BoundSymbolValue::Pure(PureValue::Str))
+        }
+        Expr::Call(call) => {
+            if rebindings.contains("*") {
+                return None;
+            }
+            let Expr::Name(n) = call.func.as_ref() else {
+                return None;
+            };
+            let id = n.id.as_str();
+            if rebindings.contains(id) || !provenance.is_unshadowed_builtin(id, Some(rebindings)) {
+                return None;
+            }
+            if call.args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                || call.keywords.iter().any(|k| k.arg.is_none())
+            {
+                return None;
+            }
+            match id {
+                "tuple" | "list" => {
+                    if !call.keywords.is_empty() || call.args.len() > 1 {
+                        return None;
+                    }
+                    let elem_hashable = if let Some(arg) = call.args.first() {
+                        let BoundSymbolValue::Pure(pv) =
+                            eval_pure_constant_expr(arg, provenance, preceding, rebindings)?
+                        else {
+                            return None;
+                        };
+                        match pv {
+                            PureValue::Tuple { hashable } => hashable,
+                            PureValue::Str
+                            | PureValue::Bytes
+                            | PureValue::Set
+                            | PureValue::Frozenset
+                            | PureValue::Dict => true,
+                            PureValue::List => false,
+                            _ => return None,
+                        }
+                    } else {
+                        true
+                    };
+                    if id == "tuple" {
+                        Some(BoundSymbolValue::Pure(PureValue::Tuple {
+                            hashable: elem_hashable,
+                        }))
+                    } else {
+                        Some(BoundSymbolValue::Pure(PureValue::List))
+                    }
+                }
+                "set" | "frozenset" => {
+                    if !call.keywords.is_empty() || call.args.len() > 1 {
+                        return None;
+                    }
+                    if let Some(arg) = call.args.first() {
+                        let iterable_of_hashables = match arg {
+                            Expr::List(l) => l.elts.iter().all(|e| {
+                                !matches!(e, Expr::Starred(_))
+                                    && matches!(
+                                        eval_pure_constant_expr(
+                                            e, provenance, preceding, rebindings
+                                        ),
+                                        Some(BoundSymbolValue::Pure(pv)) if pv.is_hashable()
+                                    )
+                            }),
+                            other => matches!(
+                                eval_pure_constant_expr(other, provenance, preceding, rebindings),
+                                Some(BoundSymbolValue::Pure(
+                                    PureValue::Tuple { hashable: true }
+                                        | PureValue::Set
+                                        | PureValue::Frozenset
+                                        | PureValue::Str
+                                        | PureValue::Bytes
+                                        | PureValue::Dict
+                                ))
+                            ),
+                        };
+                        if !iterable_of_hashables {
+                            return None;
+                        }
+                    }
+                    if id == "frozenset" {
+                        Some(BoundSymbolValue::Pure(PureValue::Frozenset))
+                    } else {
+                        Some(BoundSymbolValue::Pure(PureValue::Set))
+                    }
+                }
+                "dict" => {
+                    for kw in &call.keywords {
+                        eval_pure_constant_expr(&kw.value, provenance, preceding, rebindings)?;
+                    }
+                    if call.args.len() > 1 {
+                        return None;
+                    }
+                    if let Some(arg) = call.args.first() {
+                        let valid_mapping_or_pairs = match arg {
+                            Expr::List(l) => {
+                                is_pure_kv_pair_slice(&l.elts, provenance, preceding, rebindings)
+                            }
+                            Expr::Tuple(t) => {
+                                is_pure_kv_pair_slice(&t.elts, provenance, preceding, rebindings)
+                            }
+                            other => matches!(
+                                eval_pure_constant_expr(other, provenance, preceding, rebindings),
+                                Some(BoundSymbolValue::Pure(PureValue::Dict))
+                            ),
+                        };
+                        if !valid_mapping_or_pairs {
+                            return None;
+                        }
+                    }
+                    Some(BoundSymbolValue::Pure(PureValue::Dict))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_pure_kv_pair_slice(
+    elts: &[Expr],
+    provenance: &TopLevelProvenance,
+    preceding: &BTreeMap<String, BoundSymbolValue>,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    elts.iter().all(|pair| {
+        let items: &[Expr] = match pair {
+            Expr::Tuple(t) => &t.elts,
+            Expr::List(l) => &l.elts,
+            _ => return false,
+        };
+        items.len() == 2
+            && !matches!(items[0], Expr::Starred(_))
+            && !matches!(items[1], Expr::Starred(_))
+            && matches!(
+                eval_pure_constant_expr(&items[0], provenance, preceding, rebindings),
+                Some(BoundSymbolValue::Pure(kpv)) if kpv.is_hashable()
+            )
+            && eval_pure_constant_expr(&items[1], provenance, preceding, rebindings).is_some()
+    })
 }
 
 /// Only decorators with verified bindings and known non-executing application can be
@@ -1202,10 +1822,24 @@ fn is_pure_class_base(
         )
 }
 
-/// True only for annotation expressions that cannot execute user code even when evaluated eagerly
-/// (without `from __future__ import annotations`), i.e. bare constants/literals and plain names.
-fn is_pure_eager_annotation(expr: &Expr) -> bool {
-    matches!(expr, Expr::Constant(_) | Expr::Name(_))
+/// True only for annotation expressions that cannot execute user code or raise `NameError`
+/// even when evaluated eagerly (without `from __future__ import annotations`): constants/literals,
+/// unshadowed builtin types, and preceding unique bindings in scope.
+fn is_pure_eager_annotation(
+    expr: &Expr,
+    provenance: &TopLevelProvenance,
+    preceding: &BTreeMap<String, BoundSymbolValue>,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Constant(_) => true,
+        Expr::Name(n) => {
+            !rebindings.contains("*")
+                && (preceding.contains_key(n.id.as_str())
+                    || is_unshadowed_pure_builtin_type(n.id.as_str(), provenance, rebindings))
+        }
+        _ => false,
+    }
 }
 
 fn has_func_import_side_effects(
@@ -1214,6 +1848,7 @@ fn has_func_import_side_effects(
     returns: Option<&Expr>,
     has_future_annotations: bool,
     provenance: &TopLevelProvenance,
+    preceding: &BTreeMap<String, BoundSymbolValue>,
     rebindings: &BTreeSet<String>,
 ) -> bool {
     // Stacked descriptors/wrappers can change what a later decorator receives.
@@ -1231,13 +1866,13 @@ fn has_func_import_side_effects(
         .chain(args.kwonlyargs.iter())
     {
         if let Some(ref def_expr) = arg.default
-            && !is_pure_constant_expr(def_expr)
+            && eval_pure_constant_expr(def_expr, provenance, preceding, rebindings).is_none()
         {
             return true;
         }
         if !has_future_annotations
             && let Some(ref ann) = arg.def.annotation
-            && !is_pure_eager_annotation(ann)
+            && !is_pure_eager_annotation(ann, provenance, preceding, rebindings)
         {
             return true;
         }
@@ -1245,18 +1880,18 @@ fn has_func_import_side_effects(
     if !has_future_annotations {
         if let Some(ref va) = args.vararg
             && let Some(ref ann) = va.annotation
-            && !is_pure_eager_annotation(ann)
+            && !is_pure_eager_annotation(ann, provenance, preceding, rebindings)
         {
             return true;
         }
         if let Some(ref kw) = args.kwarg
             && let Some(ref ann) = kw.annotation
-            && !is_pure_eager_annotation(ann)
+            && !is_pure_eager_annotation(ann, provenance, preceding, rebindings)
         {
             return true;
         }
         if let Some(ret) = returns
-            && !is_pure_eager_annotation(ret)
+            && !is_pure_eager_annotation(ret, provenance, preceding, rebindings)
         {
             return true;
         }
@@ -1267,15 +1902,14 @@ fn has_func_import_side_effects(
 fn has_class_import_side_effects(
     c: &ast::StmtClassDef,
     provenance: &TopLevelProvenance,
+    preceding: &BTreeMap<String, BoundSymbolValue>,
     nested_rebindings: &BTreeSet<String>,
     has_future_annotations: bool,
 ) -> bool {
-    // Class decorators can inspect descriptors, call metaclass hooks, or mutate registries.
-    // Keep them in the preamble until the complete class application is proven pure.
-    if !c.decorator_list.is_empty() {
-        return true;
-    }
-    if !c.keywords.is_empty() {
+    // Class decorators, PEP 695 generic type parameters (which implicitly import `typing.Generic`
+    // and run `_generic_init_subclass` / MRO checks), and class keywords can execute code or raise
+    // at import time. Keep them in the preamble until proven pure.
+    if !c.decorator_list.is_empty() || !c.type_params.is_empty() || !c.keywords.is_empty() {
         return true;
     }
     if c.bases
@@ -1285,11 +1919,34 @@ fn has_class_import_side_effects(
         return true;
     }
     // Collect names bound directly inside the class body so a class-local `TYPE_CHECKING = True`
-    // cannot be mistaken for a verified `typing.TYPE_CHECKING` guard.
+    // or `dict = custom` cannot be mistaken for a verified stdlib guard or builtin, and track
+    // per-name binding counts to preserve declaration order within the class body.
     let mut class_rebindings = nested_rebindings.clone();
+    collect_class_scope_rebindings(&c.body, &mut class_rebindings);
+    let mut class_binding_counts: BTreeMap<String, usize> = BTreeMap::new();
     for s in &c.body {
-        collect_stmt_bound_names_shallow(s, &mut class_rebindings);
+        collect_stmt_bound_counts_shallow(s, &mut class_binding_counts);
     }
+    let mut class_preceding: BTreeMap<String, BoundSymbolValue> = preceding
+        .iter()
+        .filter(|(k, _)| !class_binding_counts.contains_key(*k) && !class_rebindings.contains(*k))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let record_class_preceding = |cp: &mut BTreeMap<String, BoundSymbolValue>,
+                                  name: &str,
+                                  val: BoundSymbolValue| {
+        if !nested_rebindings.contains("*")
+            && !nested_rebindings.contains(name)
+            && class_binding_counts.get(name) == Some(&1)
+        {
+            let stored = match val {
+                BoundSymbolValue::Pure(pv) if pv.is_hashable() => BoundSymbolValue::Pure(pv),
+                BoundSymbolValue::Pure(_) | BoundSymbolValue::Opaque => BoundSymbolValue::Opaque,
+            };
+            cp.insert(name.to_owned(), stored);
+        }
+    };
+
     for (idx, body_stmt) in c.body.iter().enumerate() {
         let is_pure_stmt = match body_stmt {
             Stmt::Pass(_) => true,
@@ -1299,40 +1956,119 @@ fn has_class_import_side_effects(
             {
                 true
             }
-            Stmt::FunctionDef(f) => !has_func_import_side_effects(
-                &f.decorator_list,
-                &f.args,
-                f.returns.as_deref(),
-                has_future_annotations,
-                provenance,
-                &class_rebindings,
-            ),
-            Stmt::AsyncFunctionDef(f) => !has_func_import_side_effects(
-                &f.decorator_list,
-                &f.args,
-                f.returns.as_deref(),
-                has_future_annotations,
-                provenance,
-                &class_rebindings,
-            ),
+            Stmt::FunctionDef(f) => {
+                let pure = !has_func_import_side_effects(
+                    &f.decorator_list,
+                    &f.args,
+                    f.returns.as_deref(),
+                    has_future_annotations,
+                    provenance,
+                    &class_preceding,
+                    &class_rebindings,
+                );
+                if pure {
+                    record_class_preceding(
+                        &mut class_preceding,
+                        f.name.as_str(),
+                        BoundSymbolValue::Opaque,
+                    );
+                }
+                pure
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                let pure = !has_func_import_side_effects(
+                    &f.decorator_list,
+                    &f.args,
+                    f.returns.as_deref(),
+                    has_future_annotations,
+                    provenance,
+                    &class_preceding,
+                    &class_rebindings,
+                );
+                if pure {
+                    record_class_preceding(
+                        &mut class_preceding,
+                        f.name.as_str(),
+                        BoundSymbolValue::Opaque,
+                    );
+                }
+                pure
+            }
             Stmt::Assign(a) => {
-                a.targets.iter().all(|t| matches!(t, Expr::Name(_)))
-                    && is_pure_constant_expr(&a.value)
+                // Require `BoundSymbolValue::Pure` (never `Opaque`) on class attributes because
+                // `type.__new__` invokes PEP 487 `__set_name__(cls, attr)` on arbitrary objects.
+                if a.targets.iter().all(|t| matches!(t, Expr::Name(_)))
+                    && let Some(BoundSymbolValue::Pure(pv)) = eval_pure_constant_expr(
+                        &a.value,
+                        provenance,
+                        &class_preceding,
+                        &class_rebindings,
+                    )
+                {
+                    for t in &a.targets {
+                        if let Expr::Name(n) = t {
+                            record_class_preceding(
+                                &mut class_preceding,
+                                n.id.as_str(),
+                                BoundSymbolValue::Pure(pv),
+                            );
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
             }
-            Stmt::AnnAssign(a) => {
-                matches!(a.target.as_ref(), Expr::Name(_))
-                    && (has_future_annotations || is_pure_eager_annotation(&a.annotation))
-                    && a.value
-                        .as_deref()
-                        .map(is_pure_constant_expr)
-                        .unwrap_or(true)
+            Stmt::AnnAssign(a) => match a.target.as_ref() {
+                Expr::Name(n)
+                    if has_future_annotations
+                        || is_pure_eager_annotation(
+                            &a.annotation,
+                            provenance,
+                            &class_preceding,
+                            &class_rebindings,
+                        ) =>
+                {
+                    match a.value.as_deref() {
+                        Some(val) => {
+                            if let Some(BoundSymbolValue::Pure(pv)) = eval_pure_constant_expr(
+                                val,
+                                provenance,
+                                &class_preceding,
+                                &class_rebindings,
+                            ) {
+                                record_class_preceding(
+                                    &mut class_preceding,
+                                    n.id.as_str(),
+                                    BoundSymbolValue::Pure(pv),
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        None => true,
+                    }
+                }
+                _ => false,
+            },
+            Stmt::ClassDef(nested) => {
+                let pure = !has_class_import_side_effects(
+                    nested,
+                    provenance,
+                    &class_preceding,
+                    &class_rebindings,
+                    has_future_annotations,
+                );
+                if pure {
+                    record_class_preceding(
+                        &mut class_preceding,
+                        nested.name.as_str(),
+                        BoundSymbolValue::Opaque,
+                    );
+                }
+                pure
             }
-            Stmt::ClassDef(nested) => !has_class_import_side_effects(
-                nested,
-                provenance,
-                &class_rebindings,
-                has_future_annotations,
-            ),
             Stmt::If(_) => is_non_import_time_if_guard(body_stmt, provenance, &class_rebindings),
             _ => false,
         };
@@ -1384,9 +2120,78 @@ fn is_strictly_verified_type_checking(
 }
 
 fn collect_stmt_bound_names_shallow(stmt: &Stmt, out: &mut BTreeSet<String>) {
-    let mut record = |name: &str| {
+    for_each_stmt_bound_name_shallow(stmt, &mut |name| {
         out.insert(name.to_owned());
-    };
+    });
+}
+
+fn collect_stmt_bound_counts_shallow(stmt: &Stmt, out: &mut BTreeMap<String, usize>) {
+    for_each_stmt_bound_name_shallow(stmt, &mut |name| {
+        *out.entry(name.to_owned()).or_insert(0) += 1;
+    });
+}
+
+fn collect_class_scope_rebindings(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        if matches!(stmt, Stmt::ImportFrom(i) if i.names.iter().any(|a| a.name.as_str() == "*")) {
+            out.insert("*".to_owned());
+        }
+        collect_stmt_bound_names_shallow(stmt, out);
+        match stmt {
+            Stmt::If(i) => {
+                collect_class_scope_rebindings(&i.body, out);
+                collect_class_scope_rebindings(&i.orelse, out);
+            }
+            Stmt::For(f) => {
+                collect_class_scope_rebindings(&f.body, out);
+                collect_class_scope_rebindings(&f.orelse, out);
+            }
+            Stmt::AsyncFor(f) => {
+                collect_class_scope_rebindings(&f.body, out);
+                collect_class_scope_rebindings(&f.orelse, out);
+            }
+            Stmt::While(w) => {
+                collect_class_scope_rebindings(&w.body, out);
+                collect_class_scope_rebindings(&w.orelse, out);
+            }
+            Stmt::With(w) => collect_class_scope_rebindings(&w.body, out),
+            Stmt::AsyncWith(w) => collect_class_scope_rebindings(&w.body, out),
+            Stmt::Try(t) => {
+                collect_class_scope_rebindings(&t.body, out);
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ref name) = eh.name {
+                        out.insert(name.to_string());
+                    }
+                    collect_class_scope_rebindings(&eh.body, out);
+                }
+                collect_class_scope_rebindings(&t.orelse, out);
+                collect_class_scope_rebindings(&t.finalbody, out);
+            }
+            Stmt::TryStar(t) => {
+                collect_class_scope_rebindings(&t.body, out);
+                for h in &t.handlers {
+                    let ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ref name) = eh.name {
+                        out.insert(name.to_string());
+                    }
+                    collect_class_scope_rebindings(&eh.body, out);
+                }
+                collect_class_scope_rebindings(&t.orelse, out);
+                collect_class_scope_rebindings(&t.finalbody, out);
+            }
+            Stmt::Match(m) => {
+                for case in &m.cases {
+                    collect_class_scope_rebindings(&case.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn for_each_stmt_bound_name_shallow<F: FnMut(&str)>(stmt: &Stmt, record: &mut F) {
+    collect_stmt_named_expr_targets_shallow(stmt, record);
     match stmt {
         Stmt::Import(imp) => {
             for alias in &imp.names {
@@ -1418,34 +2223,353 @@ fn collect_stmt_bound_names_shallow(stmt: &Stmt, out: &mut BTreeSet<String>) {
         Stmt::ClassDef(c) => record(c.name.as_str()),
         Stmt::Assign(a) => {
             for tgt in &a.targets {
-                collect_target_bound_names(tgt, &mut record);
+                collect_target_bound_names(tgt, record);
             }
         }
-        Stmt::AnnAssign(a) => collect_target_bound_names(&a.target, &mut record),
-        Stmt::AugAssign(a) => collect_target_bound_names(&a.target, &mut record),
+        Stmt::AnnAssign(a) => collect_target_bound_names(&a.target, record),
+        Stmt::AugAssign(a) => collect_target_bound_names(&a.target, record),
         Stmt::Delete(d) => {
             for tgt in &d.targets {
-                collect_target_bound_names(tgt, &mut record);
+                collect_target_bound_names(tgt, record);
             }
         }
-        Stmt::TypeAlias(ta) => collect_target_bound_names(&ta.name, &mut record),
-        Stmt::For(f) => collect_target_bound_names(&f.target, &mut record),
-        Stmt::AsyncFor(f) => collect_target_bound_names(&f.target, &mut record),
+        Stmt::TypeAlias(ta) => collect_target_bound_names(&ta.name, record),
+        Stmt::For(f) => collect_target_bound_names(&f.target, record),
+        Stmt::AsyncFor(f) => collect_target_bound_names(&f.target, record),
         Stmt::With(w) => {
             for item in &w.items {
                 if let Some(ref ov) = item.optional_vars {
-                    collect_target_bound_names(ov, &mut record);
+                    collect_target_bound_names(ov, record);
                 }
             }
         }
         Stmt::AsyncWith(w) => {
             for item in &w.items {
                 if let Some(ref ov) = item.optional_vars {
-                    collect_target_bound_names(ov, &mut record);
+                    collect_target_bound_names(ov, record);
                 }
             }
         }
+        Stmt::Match(m) => {
+            for case in &m.cases {
+                walk_pattern_parts(&case.pattern, &mut |_| {}, record);
+            }
+        }
         _ => {}
+    }
+}
+
+/// Collect PEP 572 `:=` (`Expr::NamedExpr`) target bindings evaluated in the current scope
+/// (including comprehensions, whose `:=` binds in the enclosing non-comprehension scope, while
+/// stopping before inner `def`/`class`/`lambda` bodies).
+fn collect_stmt_named_expr_targets_shallow<F: FnMut(&str)>(stmt: &Stmt, out: &mut F) {
+    match stmt {
+        Stmt::FunctionDef(f) => {
+            for d in &f.decorator_list {
+                collect_expr_named_expr_targets(d, out);
+            }
+            for arg in f
+                .args
+                .posonlyargs
+                .iter()
+                .chain(&f.args.args)
+                .chain(&f.args.kwonlyargs)
+            {
+                if let Some(ref ann) = arg.def.annotation {
+                    collect_expr_named_expr_targets(ann, out);
+                }
+                if let Some(ref def) = arg.default {
+                    collect_expr_named_expr_targets(def, out);
+                }
+            }
+            if let Some(ref va) = f.args.vararg
+                && let Some(ref ann) = va.annotation
+            {
+                collect_expr_named_expr_targets(ann, out);
+            }
+            if let Some(ref kw) = f.args.kwarg
+                && let Some(ref ann) = kw.annotation
+            {
+                collect_expr_named_expr_targets(ann, out);
+            }
+            if let Some(ref ret) = f.returns {
+                collect_expr_named_expr_targets(ret, out);
+            }
+        }
+        Stmt::AsyncFunctionDef(f) => {
+            for d in &f.decorator_list {
+                collect_expr_named_expr_targets(d, out);
+            }
+            for arg in f
+                .args
+                .posonlyargs
+                .iter()
+                .chain(&f.args.args)
+                .chain(&f.args.kwonlyargs)
+            {
+                if let Some(ref ann) = arg.def.annotation {
+                    collect_expr_named_expr_targets(ann, out);
+                }
+                if let Some(ref def) = arg.default {
+                    collect_expr_named_expr_targets(def, out);
+                }
+            }
+            if let Some(ref va) = f.args.vararg
+                && let Some(ref ann) = va.annotation
+            {
+                collect_expr_named_expr_targets(ann, out);
+            }
+            if let Some(ref kw) = f.args.kwarg
+                && let Some(ref ann) = kw.annotation
+            {
+                collect_expr_named_expr_targets(ann, out);
+            }
+            if let Some(ref ret) = f.returns {
+                collect_expr_named_expr_targets(ret, out);
+            }
+        }
+        Stmt::ClassDef(c) => {
+            for d in &c.decorator_list {
+                collect_expr_named_expr_targets(d, out);
+            }
+            for b in &c.bases {
+                collect_expr_named_expr_targets(b, out);
+            }
+            for kw in &c.keywords {
+                collect_expr_named_expr_targets(&kw.value, out);
+            }
+        }
+        Stmt::Assign(a) => {
+            for t in &a.targets {
+                collect_expr_named_expr_targets(t, out);
+            }
+            collect_expr_named_expr_targets(&a.value, out);
+        }
+        Stmt::AnnAssign(a) => {
+            collect_expr_named_expr_targets(&a.target, out);
+            collect_expr_named_expr_targets(&a.annotation, out);
+            if let Some(ref v) = a.value {
+                collect_expr_named_expr_targets(v, out);
+            }
+        }
+        Stmt::AugAssign(a) => {
+            collect_expr_named_expr_targets(&a.target, out);
+            collect_expr_named_expr_targets(&a.value, out);
+        }
+        Stmt::Return(r) => {
+            if let Some(ref v) = r.value {
+                collect_expr_named_expr_targets(v, out);
+            }
+        }
+        Stmt::Delete(d) => {
+            for t in &d.targets {
+                collect_expr_named_expr_targets(t, out);
+            }
+        }
+        Stmt::For(f) => {
+            collect_expr_named_expr_targets(&f.target, out);
+            collect_expr_named_expr_targets(&f.iter, out);
+        }
+        Stmt::AsyncFor(f) => {
+            collect_expr_named_expr_targets(&f.target, out);
+            collect_expr_named_expr_targets(&f.iter, out);
+        }
+        Stmt::While(w) => collect_expr_named_expr_targets(&w.test, out),
+        Stmt::If(i) => collect_expr_named_expr_targets(&i.test, out),
+        Stmt::With(w) => {
+            for it in &w.items {
+                collect_expr_named_expr_targets(&it.context_expr, out);
+                if let Some(ref ov) = it.optional_vars {
+                    collect_expr_named_expr_targets(ov, out);
+                }
+            }
+        }
+        Stmt::AsyncWith(w) => {
+            for it in &w.items {
+                collect_expr_named_expr_targets(&it.context_expr, out);
+                if let Some(ref ov) = it.optional_vars {
+                    collect_expr_named_expr_targets(ov, out);
+                }
+            }
+        }
+        Stmt::Match(m) => {
+            collect_expr_named_expr_targets(&m.subject, out);
+            for case in &m.cases {
+                walk_pattern_parts(
+                    &case.pattern,
+                    &mut |e| collect_expr_named_expr_targets(e, out),
+                    &mut |_| {},
+                );
+                if let Some(ref g) = case.guard {
+                    collect_expr_named_expr_targets(g, out);
+                }
+            }
+        }
+        Stmt::Raise(r) => {
+            if let Some(ref e) = r.exc {
+                collect_expr_named_expr_targets(e, out);
+            }
+            if let Some(ref c) = r.cause {
+                collect_expr_named_expr_targets(c, out);
+            }
+        }
+        Stmt::Assert(a) => {
+            collect_expr_named_expr_targets(&a.test, out);
+            if let Some(ref m) = a.msg {
+                collect_expr_named_expr_targets(m, out);
+            }
+        }
+        Stmt::Expr(e) => collect_expr_named_expr_targets(&e.value, out),
+        _ => {}
+    }
+}
+
+fn collect_expr_named_expr_targets<F: FnMut(&str)>(expr: &Expr, out: &mut F) {
+    match expr {
+        Expr::NamedExpr(n) => {
+            collect_target_bound_names(&n.target, out);
+            collect_expr_named_expr_targets(&n.value, out);
+        }
+        Expr::BoolOp(b) => {
+            for v in &b.values {
+                collect_expr_named_expr_targets(v, out);
+            }
+        }
+        Expr::BinOp(b) => {
+            collect_expr_named_expr_targets(&b.left, out);
+            collect_expr_named_expr_targets(&b.right, out);
+        }
+        Expr::UnaryOp(u) => collect_expr_named_expr_targets(&u.operand, out),
+        Expr::Lambda(l) => {
+            // Default arguments of a lambda execute in the enclosing scope; body does not.
+            for arg in l
+                .args
+                .posonlyargs
+                .iter()
+                .chain(&l.args.args)
+                .chain(&l.args.kwonlyargs)
+            {
+                if let Some(ref def) = arg.default {
+                    collect_expr_named_expr_targets(def, out);
+                }
+            }
+        }
+        Expr::IfExp(i) => {
+            collect_expr_named_expr_targets(&i.test, out);
+            collect_expr_named_expr_targets(&i.body, out);
+            collect_expr_named_expr_targets(&i.orelse, out);
+        }
+        Expr::Dict(d) => {
+            for k in d.keys.iter().flatten() {
+                collect_expr_named_expr_targets(k, out);
+            }
+            for v in &d.values {
+                collect_expr_named_expr_targets(v, out);
+            }
+        }
+        Expr::Set(s) => {
+            for e in &s.elts {
+                collect_expr_named_expr_targets(e, out);
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                collect_expr_named_expr_targets(e, out);
+            }
+        }
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                collect_expr_named_expr_targets(e, out);
+            }
+        }
+        Expr::ListComp(c) => {
+            collect_expr_named_expr_targets(&c.elt, out);
+            for g in &c.generators {
+                collect_expr_named_expr_targets(&g.iter, out);
+                for cond in &g.ifs {
+                    collect_expr_named_expr_targets(cond, out);
+                }
+            }
+        }
+        Expr::SetComp(c) => {
+            collect_expr_named_expr_targets(&c.elt, out);
+            for g in &c.generators {
+                collect_expr_named_expr_targets(&g.iter, out);
+                for cond in &g.ifs {
+                    collect_expr_named_expr_targets(cond, out);
+                }
+            }
+        }
+        Expr::DictComp(c) => {
+            collect_expr_named_expr_targets(&c.key, out);
+            collect_expr_named_expr_targets(&c.value, out);
+            for g in &c.generators {
+                collect_expr_named_expr_targets(&g.iter, out);
+                for cond in &g.ifs {
+                    collect_expr_named_expr_targets(cond, out);
+                }
+            }
+        }
+        Expr::GeneratorExp(c) => {
+            collect_expr_named_expr_targets(&c.elt, out);
+            for g in &c.generators {
+                collect_expr_named_expr_targets(&g.iter, out);
+                for cond in &g.ifs {
+                    collect_expr_named_expr_targets(cond, out);
+                }
+            }
+        }
+        Expr::Await(a) => collect_expr_named_expr_targets(&a.value, out),
+        Expr::Yield(y) => {
+            if let Some(ref v) = y.value {
+                collect_expr_named_expr_targets(v, out);
+            }
+        }
+        Expr::YieldFrom(y) => collect_expr_named_expr_targets(&y.value, out),
+        Expr::Compare(c) => {
+            collect_expr_named_expr_targets(&c.left, out);
+            for comp in &c.comparators {
+                collect_expr_named_expr_targets(comp, out);
+            }
+        }
+        Expr::Call(c) => {
+            collect_expr_named_expr_targets(&c.func, out);
+            for a in &c.args {
+                collect_expr_named_expr_targets(a, out);
+            }
+            for kw in &c.keywords {
+                collect_expr_named_expr_targets(&kw.value, out);
+            }
+        }
+        Expr::FormattedValue(fv) => {
+            collect_expr_named_expr_targets(&fv.value, out);
+            if let Some(ref fs) = fv.format_spec {
+                collect_expr_named_expr_targets(fs, out);
+            }
+        }
+        Expr::JoinedStr(js) => {
+            for v in &js.values {
+                collect_expr_named_expr_targets(v, out);
+            }
+        }
+        Expr::Attribute(a) => collect_expr_named_expr_targets(&a.value, out),
+        Expr::Subscript(s) => {
+            collect_expr_named_expr_targets(&s.value, out);
+            collect_expr_named_expr_targets(&s.slice, out);
+        }
+        Expr::Starred(s) => collect_expr_named_expr_targets(&s.value, out),
+        Expr::Slice(s) => {
+            if let Some(ref l) = s.lower {
+                collect_expr_named_expr_targets(l, out);
+            }
+            if let Some(ref u) = s.upper {
+                collect_expr_named_expr_targets(u, out);
+            }
+            if let Some(ref st) = s.step {
+                collect_expr_named_expr_targets(st, out);
+            }
+        }
+        Expr::Constant(_) | Expr::Name(_) => {}
     }
 }
 
@@ -2815,6 +3939,7 @@ struct ExtractCtx<'a> {
     explicit_module_refs: BTreeSet<(String, Option<String>)>,
     pkgutil_package_refs: BTreeSet<String>,
     current_enclosing_symbol: Option<String>,
+    active_class_rebindings: BTreeSet<String>,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
     env_vars_read: BTreeSet<String>,
@@ -3260,7 +4385,7 @@ impl ExtractCtx<'_> {
                 self.visit_class(c);
             }
             _ => {
-                self.visit_stmt_deep(stmt, false, false, false, None, &mut Vec::new());
+                self.visit_stmt_deep(stmt, false, false, false, None, None, &mut Vec::new());
             }
         }
     }
@@ -3315,7 +4440,13 @@ impl ExtractCtx<'_> {
 
         let is_test_class = self.config.matches_test_class(c.name.as_str()) || is_unittest_subclass;
 
-        let prev_enclosing = self.current_enclosing_symbol.replace(c.name.to_string());
+        // Class-level statements, method decorators, and method headers execute eagerly when the
+        // module is imported (`is_local = false`, `current_enclosing_symbol = None`). Only method
+        // bodies execute lazily under `Some(c.name)`.
+        let prev_class_rebindings = self.active_class_rebindings.clone();
+        collect_class_scope_rebindings(&c.body, &mut self.active_class_rebindings);
+        let prev_mod_aliases = self.loader_module_aliases.clone();
+        let prev_fn_aliases = self.loader_fn_aliases.clone();
         for body_stmt in &c.body {
             match body_stmt {
                 Stmt::FunctionDef(m) if is_test_class => {
@@ -3349,16 +4480,19 @@ impl ExtractCtx<'_> {
                 _ => {
                     self.visit_stmt_deep(
                         body_stmt,
-                        true,
                         false,
                         false,
+                        false,
+                        None,
                         Some(c.name.as_str()),
                         &mut Vec::new(),
                     );
                 }
             }
         }
-        self.current_enclosing_symbol = prev_enclosing;
+        self.loader_module_aliases = prev_mod_aliases;
+        self.loader_fn_aliases = prev_fn_aliases;
+        self.active_class_rebindings = prev_class_rebindings;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3416,10 +4550,9 @@ impl ExtractCtx<'_> {
                 .map(|(_, autouse, _)| !autouse || is_db_conditional || is_cache_reset_only)
                 .unwrap_or(false);
 
-        let enclosing_sym = class_name.unwrap_or(name.as_str());
-        let prev_enclosing = self
-            .current_enclosing_symbol
-            .replace(enclosing_sym.to_owned());
+        // Function/method headers (default arguments, annotations, type_params) execute eagerly
+        // at definition/import time with `current_enclosing_symbol = None`; only the body runs
+        // lazily under `Some(enclosing_sym)`.
         let mut fn_taints = dec_taints;
         match full_stmt {
             Stmt::FunctionDef(f) => self.visit_function_header(
@@ -3436,6 +4569,10 @@ impl ExtractCtx<'_> {
             ),
             _ => {}
         }
+        let enclosing_sym = class_name.unwrap_or(name.as_str());
+        let prev_enclosing = self
+            .current_enclosing_symbol
+            .replace(enclosing_sym.to_owned());
         let prev_import_len = self.imports.len();
         let prev_explicit_refs: BTreeSet<String> = self
             .explicit_module_refs
@@ -3450,6 +4587,7 @@ impl ExtractCtx<'_> {
                 true,
                 is_cache_reset_only,
                 filter_conftest_local_imports,
+                Some(enclosing_sym),
                 Some(enclosing_sym),
                 &mut fn_taints,
             );
@@ -3540,6 +4678,7 @@ impl ExtractCtx<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn visit_stmt_deep(
         &mut self,
         stmt: &Stmt,
@@ -3547,6 +4686,7 @@ impl ExtractCtx<'_> {
         is_cache_reset_only: bool,
         in_fixture_scope_filtered: bool,
         enclosing_symbol: Option<&str>,
+        body_target_symbol: Option<&str>,
         taints: &mut Vec<String>,
     ) {
         let mut bound_names = BTreeSet::new();
@@ -3615,10 +4755,17 @@ impl ExtractCtx<'_> {
                 });
             }
             Stmt::FunctionDef(f) => {
-                self.visit_function_header(&f.args, f.returns.as_deref(), &f.type_params, taints);
                 for d in &f.decorator_list {
                     self.visit_expr(d, taints);
                 }
+                self.visit_function_header(&f.args, f.returns.as_deref(), &f.type_params, taints);
+                let body_enclosing = if is_local {
+                    enclosing_symbol
+                } else {
+                    body_target_symbol
+                };
+                let prev_enclosing = self.current_enclosing_symbol.clone();
+                self.current_enclosing_symbol = body_enclosing.map(ToOwned::to_owned);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
                 for s in &f.body {
@@ -3627,18 +4774,27 @@ impl ExtractCtx<'_> {
                         true,
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
-                        enclosing_symbol,
+                        body_enclosing,
+                        body_enclosing,
                         taints,
                     );
                 }
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
+                self.current_enclosing_symbol = prev_enclosing;
             }
             Stmt::AsyncFunctionDef(f) => {
-                self.visit_function_header(&f.args, f.returns.as_deref(), &f.type_params, taints);
                 for d in &f.decorator_list {
                     self.visit_expr(d, taints);
                 }
+                self.visit_function_header(&f.args, f.returns.as_deref(), &f.type_params, taints);
+                let body_enclosing = if is_local {
+                    enclosing_symbol
+                } else {
+                    body_target_symbol
+                };
+                let prev_enclosing = self.current_enclosing_symbol.clone();
+                self.current_enclosing_symbol = body_enclosing.map(ToOwned::to_owned);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
                 for s in &f.body {
@@ -3647,12 +4803,14 @@ impl ExtractCtx<'_> {
                         true,
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
-                        enclosing_symbol,
+                        body_enclosing,
+                        body_enclosing,
                         taints,
                     );
                 }
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
+                self.current_enclosing_symbol = prev_enclosing;
             }
             Stmt::ClassDef(c) => {
                 self.visit_type_params(&c.type_params, taints);
@@ -3665,20 +4823,24 @@ impl ExtractCtx<'_> {
                 for b in &c.bases {
                     self.visit_expr(b, taints);
                 }
+                let prev_class_rebindings = self.active_class_rebindings.clone();
+                collect_class_scope_rebindings(&c.body, &mut self.active_class_rebindings);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
                 for s in &c.body {
                     self.visit_stmt_deep(
                         s,
-                        true,
+                        is_local,
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
+                self.active_class_rebindings = prev_class_rebindings;
             }
             Stmt::Return(r) => {
                 if let Some(v) = &r.value {
@@ -3737,6 +4899,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3747,6 +4910,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3761,6 +4925,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3771,6 +4936,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3784,6 +4950,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3794,6 +4961,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3802,8 +4970,17 @@ impl ExtractCtx<'_> {
                 self.visit_expr(&i.test, taints);
                 // Only treat `if TYPE_CHECKING:` / `if <typing_alias>.TYPE_CHECKING:` as
                 // non-executing when provenance proves it comes from unmodified `typing` or
-                // `typing_extensions` at module scope (never locally rebound or custom attribute).
+                // `typing_extensions` at module/class scope (never locally rebound or custom attribute).
+                let class_shadows_tc = match i.test.as_ref() {
+                    Expr::Name(n) => self.active_class_rebindings.contains(n.id.as_str()),
+                    Expr::Attribute(a) => match a.value.as_ref() {
+                        Expr::Name(n) => self.active_class_rebindings.contains(n.id.as_str()),
+                        _ => true,
+                    },
+                    _ => true,
+                };
                 let is_type_checking = !is_local
+                    && !class_shadows_tc
                     && is_strictly_verified_type_checking(
                         &i.test,
                         self.provenance,
@@ -3819,6 +4996,7 @@ impl ExtractCtx<'_> {
                             is_cache_reset_only,
                             in_fixture_scope_filtered,
                             enclosing_symbol,
+                            body_target_symbol,
                             taints,
                         );
                     }
@@ -3830,6 +5008,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3848,6 +5027,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3866,6 +5046,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3878,6 +5059,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3900,6 +5082,7 @@ impl ExtractCtx<'_> {
                             is_cache_reset_only,
                             in_fixture_scope_filtered,
                             enclosing_symbol,
+                            body_target_symbol,
                             taints,
                         );
                     }
@@ -3911,6 +5094,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3921,6 +5105,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3933,6 +5118,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3955,6 +5141,7 @@ impl ExtractCtx<'_> {
                             is_cache_reset_only,
                             in_fixture_scope_filtered,
                             enclosing_symbol,
+                            body_target_symbol,
                             taints,
                         );
                     }
@@ -3966,6 +5153,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -3976,6 +5164,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
+                        body_target_symbol,
                         taints,
                     );
                 }
@@ -4000,6 +5189,7 @@ impl ExtractCtx<'_> {
                             is_cache_reset_only,
                             in_fixture_scope_filtered,
                             enclosing_symbol,
+                            body_target_symbol,
                             taints,
                         );
                     }
@@ -5968,6 +7158,7 @@ impl TopLevelProvenance {
         };
 
         for stmt in suite {
+            collect_stmt_named_expr_targets_shallow(stmt, &mut bump);
             match stmt {
                 Stmt::Import(imp) => {
                     for alias in &imp.names {
@@ -6057,6 +7248,11 @@ impl TopLevelProvenance {
                         if let Some(ref ov) = item.optional_vars {
                             collect_target_bound_names(ov, &mut bump);
                         }
+                    }
+                }
+                Stmt::Match(m) => {
+                    for case in &m.cases {
+                        walk_pattern_parts(&case.pattern, &mut |_| {}, &mut bump);
                     }
                 }
                 _ => {}

@@ -39,10 +39,16 @@ Under `StrictImpacted` with `symbol_level_tia = true`, the transitive closure di
 - `SymbolFilter::PreambleOnly` -> hashes `init:<ast_hash>` for `__init__.py` or `pre:<module_preamble_hash>` for other modules.
 
 The module preamble includes import-time statements and their transitive local symbol dependencies
-in source statement order. Moving a required import or helper definition below its eager use changes
-the digest, even when each individual statement is unchanged. Decorator purity additionally requires
-its verified import binding to occur before the decorated definition. Comments, whitespace, and
-unrelated pure definitions do not enter this ordering proof or change its digest.
+in source statement order. Moving a required import, constant, or type definition below its eager
+use (such as `X = Y; Y = 1` or an eager annotation without `from __future__ import annotations`)
+changes the digest, even when each individual statement is unchanged, and import-time attribute,
+operator, unpacking, unhashable-key, shadowed-constructor, and PEP 487 `__set_name__` expressions
+remain coupled through `module_preamble_hash` and `preamble_referenced_names`. Eager class-body
+statements, class/method decorators, and function/method headers record `is_local = false` and
+`enclosing_symbol = None` so `walk_dependency_closure` never prunes import-time dependencies as
+function-local. Decorator purity additionally requires its verified import binding to occur before
+the decorated definition. Comments, whitespace, and unrelated pure definitions do not enter this
+ordering proof or change its digest.
 
 The closure automatically upgrades to **raw file hashing** (`raw_hash`, mode `raw`) whenever:
 
