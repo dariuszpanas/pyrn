@@ -974,10 +974,9 @@ pub(crate) fn split_shell_tokens(input: &str) -> Vec<String> {
 }
 
 fn split_ini_values(raw: &str) -> Vec<String> {
-    raw.split(|c: char| c.is_whitespace() || c == ',')
-        .map(str::trim)
+    split_shell_tokens(raw)
+        .into_iter()
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
         .collect()
 }
 
