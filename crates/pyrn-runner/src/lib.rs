@@ -611,12 +611,20 @@ pub async fn execute_unified_run_with_env(
         .as_ref()
         .map_or(project_root.as_path(), EphemeralConfigDir::path);
 
+    let addopts_overrides_pythonpath =
+        discovery::detect_pytest_supports_addopts_pythonpath_override(
+            &project_root,
+            Some(run_cfg.python_exe.as_str()),
+            env_fp::env_get(&env_map, "PYTHONPATH"),
+            Some(&effective_interp_env),
+        );
     let effective_discovery = discovery::resolve_effective_discovery_for_root(
         discovery_cfg_root,
         &pyrn_cfg,
         run_cfg.config_file.as_deref(),
         &run_cfg.extra_pytest_args,
         env_addopts,
+        addopts_overrides_pythonpath,
     );
     pyrn_cfg = effective_discovery.config.clone();
 
@@ -2144,11 +2152,7 @@ fn rebase_override_ini_pythonpath_spec(spec: &str, project_root: &Path) -> Optio
                 project_root.join(candidate)
             };
             let s = full.to_string_lossy().replace('\\', "/");
-            if s.chars().any(char::is_whitespace) {
-                format!("\"{s}\"")
-            } else {
-                s
-            }
+            discovery::shlex_quote_ini_token(&s)
         })
         .collect();
     Some(format!("pythonpath={}", rebased_entries.join(" ")))

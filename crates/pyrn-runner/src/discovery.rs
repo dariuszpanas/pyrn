@@ -973,6 +973,17 @@ pub(crate) fn split_shell_tokens(input: &str) -> Vec<String> {
     out
 }
 
+pub(crate) fn shlex_quote_ini_token(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| !c.is_whitespace() && !matches!(c, '\'' | '"' | '\\'))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
 fn split_ini_values(raw: &str) -> Vec<String> {
     split_shell_tokens(raw)
         .into_iter()
@@ -1773,6 +1784,7 @@ fn resolve_effective_discovery_config_with_env(
     options: &DiscoveryOptions<'_>,
     env_addopts: Option<&str>,
     env_plugins: Option<&str>,
+    addopts_overrides_pythonpath: bool,
 ) -> EffectiveDiscoveryConfig {
     let mut cfg = base.clone();
     let mut explicit_testpaths = base.testpaths != PyrnConfig::default().testpaths;
@@ -1855,7 +1867,7 @@ fn resolve_effective_discovery_config_with_env(
             );
             for (key, val) in addopts_overrides {
                 match key.as_str() {
-                    "pythonpath" => {
+                    "pythonpath" if addopts_overrides_pythonpath => {
                         let next_pp = split_ini_values(&val);
                         replace_pytest_pythonpath_in_source_roots(
                             source_roots,
@@ -1994,14 +2006,15 @@ fn resolve_effective_discovery_config_with_env(
 }
 
 pub(crate) fn resolve_effective_discovery_for_root(
-    project_root: &Path,
+    config_root: &Path,
     base: &PyrnConfig,
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
     env_addopts: Option<&str>,
+    addopts_overrides_pythonpath: bool,
 ) -> EffectiveDiscoveryConfig {
     let root_canon = clean_canonical_path(
-        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+        fs::canonicalize(config_root).unwrap_or_else(|_| config_root.to_path_buf()),
     );
     resolve_effective_discovery_config_with_env(
         &root_canon,
@@ -2013,6 +2026,7 @@ pub(crate) fn resolve_effective_discovery_for_root(
         },
         env_addopts,
         None,
+        addopts_overrides_pythonpath,
     )
 }
 
@@ -2111,6 +2125,7 @@ pub fn apply_pytest_cli_overrides_with_env_addopts(
         },
         env_addopts,
         None,
+        false,
     );
     (eff.config, eff.doctest_modules)
 }
@@ -10803,6 +10818,83 @@ fn detect_pytest_version_in_search_dirs(search_dirs: &[PathBuf]) -> Option<(u32,
 /// Return `true` when the active Python environment has `pytest >= 9.2` (where
 /// `_prepare_fixturemanager_for_unit` isolates pure-fixture subdirectory `conftest.py` files
 /// across sibling directories without leaking fixtures).
+pub(crate) fn detect_pytest_supports_addopts_pythonpath_override(
+    project_root: &Path,
+    python_exe: Option<&str>,
+    pythonpath: Option<&str>,
+    env_map: Option<&BTreeMap<String, String>>,
+) -> bool {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let search_dirs = crate::env_fp::collect_python_plugin_search_dirs(
+        &root_canon,
+        python_exe,
+        &[],
+        pythonpath,
+        env_map,
+    );
+    for dir in &search_dirs {
+        let cfg_init = dir.join("_pytest").join("config").join("__init__.py");
+        if cfg_init.is_file()
+            && let Some(text) = read_text_lossy(&cfg_init)
+        {
+            return text.contains("parse_override_ini(self.known_args_namespace.override_ini)");
+        }
+    }
+    if let Some((major, minor)) = detect_pytest_version_in_search_dirs(&search_dirs) {
+        return major > 9 || (major == 9 && minor >= 1);
+    }
+    let Some(py_exe) = python_exe.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    static ADDOPTS_PROBE_CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    let cache = ADDOPTS_PROBE_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    let cache_key = format!(
+        "{}|{}|{}",
+        py_exe,
+        pythonpath.unwrap_or(""),
+        env_map
+            .and_then(|m| crate::env_fp::env_get(m, "PATH"))
+            .unwrap_or("")
+    );
+    if let Ok(guard) = cache.read()
+        && let Some(&cached) = guard.get(&cache_key)
+    {
+        return cached;
+    }
+    let mut cmd = std::process::Command::new(py_exe);
+    cmd.current_dir(&root_canon)
+        .args([
+            "-c",
+            "import inspect, _pytest.config; print('1' if 'parse_override_ini(self.known_args_namespace.override_ini)' in inspect.getsource(_pytest.config.Config.parse) else '0')",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(map) = env_map {
+        for (k, v) in map {
+            cmd.env(k, v);
+        }
+    }
+    if let Some(pp) = pythonpath {
+        cmd.env("PYTHONPATH", pp);
+    }
+    let supported = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.trim() == "1");
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(cache_key, supported);
+    }
+    supported
+}
+
 pub fn detect_pytest_supports_isolated_subdir_conftests(
     project_root: &Path,
     python_exe: &str,
@@ -13740,12 +13832,19 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
         None => root_canon.clone(),
     };
     let resolved = resolve_targets(&root_canon, targets)?;
+    let addopts_overrides_pythonpath = detect_pytest_supports_addopts_pythonpath_override(
+        &root_canon,
+        env.python_exe,
+        env.pythonpath,
+        env.env_map,
+    );
     let effective = resolve_effective_discovery_config_with_env(
         &cfg_root_canon,
         config,
         options,
         env.addopts,
         env.plugins,
+        addopts_overrides_pythonpath,
     );
     let cfg = &effective.config;
     let seen = collect_matching_test_paths(&root_canon, &resolved, &effective);
@@ -15277,6 +15376,7 @@ pub(crate) fn collect_configured_report_output_paths_with_env(
         },
         env_addopts,
         None,
+        false,
     );
     let mut out = eff.configured_report_outputs;
     if let Some(cov_file) = env_coverage_file.and_then(parse_optional_config_output_path) {
