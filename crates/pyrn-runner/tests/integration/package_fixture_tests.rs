@@ -1135,9 +1135,45 @@ fn decorated_and_default_none_pytest_configure_stay_parallel_while_risky_constru
             "known_ext_frameworks",
             "from django.conf import settings\nfrom dj_database_url import parse\nfrom rest_framework.test import APIClient\nfrom pydantic import BaseModel\nfrom fastapi import FastAPI\nfrom starlette.testclient import TestClient\nfrom sqlalchemy import create_engine\n\ndef pytest_configure(config):\n    settings.configure(DEBUG=True)\n",
         ),
+        (
+            "global_ident_string_comment_not_stmt",
+            "def pytest_addoption(parser):\n    parser.addoption('--demo', action='store_true')\n\ndef pytest_configure(config):\n    global_flag = True\n    msg = 'global resource; global other'\n    # global commented_out\n    assert global_flag and msg\n",
+        ),
     ];
 
     let fail_closed_cases: &[(&str, &str)] = &[
+        (
+            "configure_global_import",
+            "def pytest_configure(config):\n    global resource\n    from shared_fixtures import resource\n",
+        ),
+        (
+            "configure_inline_global_import",
+            "def pytest_configure(config): global resource; from shared_fixtures import resource\n",
+        ),
+        (
+            "configure_if_inline_global",
+            "def pytest_configure(config):\n    if True: global a, b\n",
+        ),
+        (
+            "configure_nested_def_inline_global",
+            "def pytest_configure(config):\n    def inner(): global resource; resource = 1\n    inner()\n",
+        ),
+        (
+            "addoption_global_import",
+            "def pytest_addoption(parser):\n    global resource\n    from shared_fixtures import resource\n",
+        ),
+        (
+            "sessionstart_global_import",
+            "def pytest_sessionstart(session):\n    global resource\n    from shared_fixtures import resource\n",
+        ),
+        (
+            "cmdline_parse_global_import",
+            "def pytest_cmdline_parse(pluginmanager, args):\n    global resource\n    from shared_fixtures import resource\n",
+        ),
+        (
+            "plugin_registered_global_import",
+            "def pytest_plugin_registered(plugin, manager):\n    global resource\n    from shared_fixtures import resource\n",
+        ),
         (
             "unresolved_named_import_with_configure",
             "from shared_fixtures import package_resource\n\ndef pytest_configure(config):\n    x = 1\n",
@@ -1415,8 +1451,9 @@ def pytest_configure(config):
         "plugs/transitive_reg.py",
         "pytest_plugins = ('plugs.reg_conftest',)\n",
     );
-    // Plugin with its own session-scoped `scope="package"` fixture, local opaque factory, and
-    // non-conftest named registration must NOT collapse package directories.
+    // Plugin with its own session-scoped `scope="package"` fixture, local opaque factory,
+    // ordinary `global` state in `pytest_configure`, and non-conftest named registration must NOT
+    // collapse package directories.
     write_repo_file(
         repo,
         "plugs/safe_session.py",
@@ -1426,16 +1463,28 @@ def _make_local():
     return object()
 
 LOCAL_OBJ = _make_local()
+_LAST_REPORT = None
 
 class _Helper:
     pass
 
 def pytest_configure(config):
+    global _LAST_REPORT
+    _LAST_REPORT = None
     config.pluginmanager.register(_Helper(), name="safe_session_helper")
 
 @pytest.fixture(scope="package", autouse=True)
 def session_pkg():
     yield 1
+"#,
+    );
+    // Plugin whose `pytest_configure` declares `global pytest_plugins` MUST fail closed.
+    write_repo_file(
+        repo,
+        "plugs/global_pytest_plugins.py",
+        r#"def pytest_configure(config):
+    global pytest_plugins
+    pytest_plugins = ("other",)
 "#,
     );
     // Mixed in-repo helper: imports an unresolved external symbol alongside a clean plain `def`.
@@ -1467,6 +1516,10 @@ def clean_helper() -> int:
         (
             "reexported_unresolved",
             "from plugs.mixed_helper import package_resource\n",
+        ),
+        (
+            "plug_global_pytest_plugins",
+            "pytest_plugins = ('plugs.global_pytest_plugins',)\n",
         ),
         ("safe_session", "pytest_plugins = ('plugs.safe_session',)\n"),
         (
@@ -1510,6 +1563,7 @@ def clean_helper() -> int:
         "helper_import_reg",
         "helper_attr_reg",
         "reexported_unresolved",
+        "plug_global_pytest_plugins",
     ] {
         let expected = vec![format!("tests/{name}")];
         assert_eq!(
@@ -1623,4 +1677,99 @@ def api_client():
             "in-repo rest_framework shadow fixture must still fail closed: {f:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn pytest_configure_global_imported_package_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let ext_dir = tempfile::tempdir().expect("external fixtures dir");
+    let log_dir = repo.join("events");
+    fs::create_dir_all(&log_dir).expect("create events dir");
+
+    write_repo_file(
+        ext_dir.path(),
+        "shared_fixtures.py",
+        &format!(
+            r#"import os
+import pathlib
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+@pytest.fixture(scope="package", autouse=True)
+def resource():
+    global count
+    count += 1
+    pid = os.getpid()
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"setup:{{pid}}:{{count}}\n")
+    yield count
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"teardown:{{pid}}:{{count}}\n")
+"#,
+            log_dir.display()
+        ),
+    );
+    write_repo_file(&repo, "tests/pkg/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/pkg/conftest.py",
+        r#"def pytest_configure(config):
+    global resource
+    from shared_fixtures import resource
+"#,
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let pp = match std::env::var("PYTHONPATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            format!("{}{sep}{existing}", ext_dir.path().display())
+        }
+        _ => ext_dir.path().display().to_string(),
+    };
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert("PYTHONPATH".to_owned(), pp);
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        env_overrides,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 2);
+
+    let events = read_events_dir(&log_dir);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("setup:")).count(),
+        1,
+        "global-imported autouse package fixture must set up once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("teardown:")).count(),
+        1,
+        "global-imported autouse package fixture must tear down once: {events:?}"
+    );
 }
