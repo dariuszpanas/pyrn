@@ -4674,6 +4674,122 @@ def _compute_sanitized_addopts_override(
     return shlex.join(kept)
 
 
+_XDIST_GROUP_MARKER_LINE = (
+    "xdist_group(name): group tests to run on the same worker "
+    "(registered by pyrn when xdist is disabled)"
+)
+
+
+def _extract_p_plugin_args(tokens: list[str] | tuple[str, ...]) -> list[str]:
+    """Extract plugin specs passed via `-p <name>` / `-p<name>` (including short-flag clusters)."""
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = str(tokens[i])
+        if tok == "--":
+            break
+        if tok == "-p":
+            if i + 1 < n:
+                out.append(str(tokens[i + 1]).strip())
+                i += 2
+                continue
+            break
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            body = tok[1:]
+            for idx, ch in enumerate(body):
+                if ch == "p":
+                    rest = body[idx + 1 :]
+                    if rest:
+                        out.append(rest.strip())
+                    elif i + 1 < n:
+                        out.append(str(tokens[i + 1]).strip())
+                        i += 1
+                    break
+                if ch in ("c", "k", "m", "o", "r", "W", "n"):
+                    if idx + 1 == len(body) and i + 1 < n:
+                        i += 1
+                    break
+        elif tok in _KEPT_VALUE_FLAGS and i + 1 < n:
+            i += 2
+            continue
+        i += 1
+    return out
+
+
+def _xdist_plugin_installed() -> bool:
+    """Return True when pytest-xdist's `xdist` plugin is discoverable without importing it."""
+    import importlib.metadata
+    import importlib.util
+
+    try:
+        spec = importlib.util.find_spec("xdist")
+    except (ImportError, ValueError, AttributeError):
+        return False
+    if spec is None:
+        return False
+    try:
+        dist = importlib.metadata.distribution("pytest-xdist")
+    except importlib.metadata.PackageNotFoundError:
+        try:
+            return any(
+                ep.name == "xdist"
+                for ep in importlib.metadata.entry_points(group="pytest11")
+            )
+        except Exception:
+            return False
+    except Exception:
+        return False
+    return any(ep.group == "pytest11" and ep.name == "xdist" for ep in dist.entry_points)
+
+
+def _register_disabled_xdist_group_marker(
+    py_config: Any,
+    extra_pytest_args: list[str],
+    orig_env_addopts: str | None,
+) -> None:
+    """Preserve `xdist_group` marker registration when pyrn suppresses an installed `pytest-xdist`."""
+    pm = py_config.pluginmanager
+    if pm.hasplugin("xdist") or pm.hasplugin("xdist.plugin") or not pm.is_blocked("xdist"):
+        return
+
+    existing_markers = py_config.getini("markers") or ()
+    if any(
+        isinstance(line, str)
+        and line.split(":", 1)[0].split("(", 1)[0].strip() == "xdist_group"
+        for line in existing_markers
+    ):
+        return
+
+    user_plugin_args = _extract_p_plugin_args(extra_pytest_args)
+    ini_addopts = py_config.getini("addopts")
+    if isinstance(ini_addopts, (list, tuple)):
+        user_plugin_args.extend(_extract_p_plugin_args(ini_addopts))
+    if orig_env_addopts:
+        import shlex
+
+        with contextlib.suppress(ValueError):
+            user_plugin_args.extend(_extract_p_plugin_args(shlex.split(orig_env_addopts)))
+    user_plugin_args.extend(
+        part.strip()
+        for part in os.environ.get("PYTEST_PLUGINS", "").split(",")
+        if part.strip()
+    )
+
+    if any(arg in ("no:xdist", "no:xdist.plugin") for arg in user_plugin_args):
+        return
+
+    autoload_disabled = bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")) or bool(
+        getattr(py_config.option, "disable_plugin_autoload", False)
+    )
+    explicit_xdist = any(arg in ("xdist", "xdist.plugin") for arg in user_plugin_args)
+    if autoload_disabled and not explicit_xdist:
+        return
+
+    if _xdist_plugin_installed():
+        py_config.addinivalue_line("markers", _XDIST_GROUP_MARKER_LINE)
+
+
 def main() -> int:
     t_boot0 = time.perf_counter()
     if len(sys.argv) < 2:
@@ -4897,6 +5013,9 @@ def main() -> int:
     try:
         with contextlib.redirect_stdout(devnull_out):
             py_config = _prepareconfig(pytest_args, plugins=[worker_plugin])
+            _register_disabled_xdist_group_marker(
+                py_config, extra_pytest_args, orig_env_addopts
+            )
             py_config._do_configure()
             session = Session.from_config(py_config)
             py_config.hook.pytest_sessionstart(session=session)
