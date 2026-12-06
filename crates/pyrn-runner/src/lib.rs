@@ -824,28 +824,59 @@ pub async fn execute_unified_run_with_env(
             }
             None => unreachable!("precomputed_tia_diff is always Some when opts.tia"),
         };
-        let (discovered_paths, spec_custom) = discover_test_paths_without_reread(
-            &project_root,
-            &resolved_targets,
-            &effective_discovery,
-        );
-        let mut files: BTreeSet<String> = imp
+        let (discovered_paths, spec_custom, unindexed_alias_targets) =
+            discover_test_paths_without_reread(
+                &project_root,
+                &resolved_targets,
+                &effective_discovery,
+                &tree,
+            );
+        let impacted_set: BTreeSet<String> = imp
             .impacted
             .iter()
             .map(|i| normalize_rel_path(&i.test_file))
-            .filter(|rel| discovered_paths.contains(rel))
             .collect();
+        let mut files: BTreeSet<String> = impacted_set
+            .iter()
+            .filter(|rel| discovered_paths.contains(*rel))
+            .cloned()
+            .collect();
+        for (alias_rel, canon_opt) in &unindexed_alias_targets {
+            match canon_opt {
+                Some(canon_rel) => {
+                    if impacted_set.contains(canon_rel) || impacted_set.contains(alias_rel) {
+                        files.insert(alias_rel.clone());
+                    }
+                }
+                None => {
+                    // External symlink or unindexed target absent from `InMemoryTree`: include
+                    // conservatively so cold/strict TIA never drops an unanalyzed test alias.
+                    files.insert(alias_rel.clone());
+                }
+            }
+        }
         // Safety net for test files with 0 static `def test_*` functions, doctest modules,
-        // gitignored generated tests, or explicit targets outside `testpaths` that may not have
-        // entries in `graph.tests_by_file`: include them whenever `FullVerified` triggers or they
-        // are reachable in `graph.reverse_deps`!
+        // gitignored generated tests, explicit targets outside `testpaths`, or preserved symlink
+        // aliases whose zero-static canonical target or lexical directory context is reachable:
         let zero_static: Vec<String> = discovered_paths
             .into_iter()
-            .filter(|rel| !graph.tests_by_file.contains_key(rel))
+            .filter(|rel| {
+                !unindexed_alias_targets.contains_key(rel) && !graph.tests_by_file.contains_key(rel)
+            })
             .collect();
-        if !zero_static.is_empty() {
+        let unresolved_aliases: Vec<(&String, &String)> = unindexed_alias_targets
+            .iter()
+            .filter_map(|(alias_rel, canon_opt)| {
+                let canon_rel = canon_opt.as_ref()?;
+                (!files.contains(alias_rel)).then_some((alias_rel, canon_rel))
+            })
+            .collect();
+        if !zero_static.is_empty() || !unresolved_aliases.is_empty() {
             if imp.effective_tier == ConfidenceTier::FullVerified {
                 files.extend(zero_static);
+                for (alias_rel, _) in unresolved_aliases {
+                    files.insert(alias_rel.clone());
+                }
             } else {
                 let excluded_set: BTreeSet<&str> = imp
                     .excluded_changed_files
@@ -863,6 +894,15 @@ pub async fn execute_unified_run_with_env(
                         files.insert(rel);
                     }
                 }
+                for (alias_rel, canon_rel) in unresolved_aliases {
+                    let zero_static_canon_hit = !graph.tests_by_file.contains_key(canon_rel)
+                        && reachable.contains(canon_rel);
+                    if zero_static_canon_hit
+                        || lexical_alias_context_impacted(alias_rel, canon_rel, &reachable)
+                    {
+                        files.insert(alias_rel.clone());
+                    }
+                }
             }
         }
         if !resolved_targets.is_empty() {
@@ -873,10 +913,11 @@ pub async fn execute_unified_run_with_env(
         }
         (Some(imp), files, spec_custom)
     } else {
-        let (mut files, spec_custom) = discover_test_paths_without_reread(
+        let (mut files, spec_custom, _) = discover_test_paths_without_reread(
             &project_root,
             &resolved_targets,
             &effective_discovery,
+            &tree,
         );
         if !resolved_targets.is_empty() {
             files.retain(|f| resolved_targets.matches_file(f));
@@ -3041,8 +3082,61 @@ fn compute_cas_env_fingerprint(
     h.finalize().to_hex().to_string()
 }
 
-/// Discover matching test file paths (and the subset discovered speculatively via custom
-/// directory collectors) from the filesystem without reading file contents.
+type DiscoveredPathsWithProvenance = (
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeMap<String, Option<String>>,
+);
+
+fn lexical_alias_context_impacted(
+    alias_rel: &str,
+    canon_rel: &str,
+    reachable: &BTreeSet<String>,
+) -> bool {
+    if reachable.contains(alias_rel) {
+        return true;
+    }
+    let alias_parent = alias_rel.rsplit_once('/').map_or("", |(d, _)| d);
+    let canon_parent = canon_rel.rsplit_once('/').map_or("", |(d, _)| d);
+    if alias_parent == canon_parent {
+        return false;
+    }
+    let mut cur_opt = Some(alias_parent);
+    while let Some(dir) = cur_opt {
+        let cf = if dir.is_empty() {
+            "conftest.py".to_owned()
+        } else {
+            format!("{dir}/conftest.py")
+        };
+        let init = if dir.is_empty() {
+            "__init__.py".to_owned()
+        } else {
+            format!("{dir}/__init__.py")
+        };
+        if reachable.contains(&cf) || reachable.contains(&init) {
+            return true;
+        }
+        cur_opt = if dir.is_empty() {
+            None
+        } else {
+            Some(dir.rsplit_once('/').map_or("", |(p, _)| p))
+        };
+    }
+    if alias_parent.is_empty() {
+        reachable
+            .iter()
+            .any(|p| !p.contains('/') && p.ends_with(".py"))
+    } else {
+        let prefix = format!("{alias_parent}/");
+        reachable
+            .range(prefix.clone()..)
+            .take_while(|p| p.starts_with(&prefix))
+            .any(|p| p.ends_with(".py"))
+    }
+}
+
+/// Discover matching test file paths (plus speculative custom-collector provenance and canonical
+/// in-tree targets for symlink aliases) from the filesystem without reading file contents.
 ///
 /// Delegates to [`discovery::collect_matching_test_paths_with_provenance`] so directory discovery
 /// (including `.gitignore` filtering) and explicit file-target handling stay strictly identical to
@@ -3051,7 +3145,8 @@ fn discover_test_paths_without_reread(
     project_root: &Path,
     resolved_targets: &ResolvedTargets,
     effective: &discovery::EffectiveDiscoveryConfig,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+    tree: &InMemoryTree,
+) -> DiscoveredPathsWithProvenance {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
@@ -3060,11 +3155,29 @@ fn discover_test_paths_without_reread(
         resolved_targets,
         effective,
     );
-    let paths = seen
-        .into_keys()
-        .map(|rel| normalize_rel_path(&rel))
-        .collect();
-    (paths, spec_custom)
+    let mut paths = BTreeSet::new();
+    let mut unindexed_alias_targets = BTreeMap::new();
+    for (rel, abs_path) in seen {
+        let norm_rel = normalize_rel_path(&rel);
+        if tree.raw_blob_hash(&norm_rel).is_none() {
+            let canon_in_tree = fs::canonicalize(&abs_path)
+                .ok()
+                .map(clean_canonical_path)
+                .and_then(|canon| {
+                    canon
+                        .strip_prefix(&root_canon)
+                        .ok()
+                        .map(|r| normalize_rel_path(&r.to_string_lossy()))
+                })
+                .filter(|canon_rel| {
+                    tree.raw_blob_hash(canon_rel).is_some()
+                        && effective.config.matches_test_filename(canon_rel)
+                });
+            unindexed_alias_targets.insert(norm_rel.clone(), canon_in_tree);
+        }
+        paths.insert(norm_rel);
+    }
+    (paths, spec_custom, unindexed_alias_targets)
 }
 
 fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, incoming: &[DynamicTestTrace]) -> bool {

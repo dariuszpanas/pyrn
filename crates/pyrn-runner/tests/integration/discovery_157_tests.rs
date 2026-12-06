@@ -17,7 +17,8 @@ use pyrn_runner::discovery::{
     resolve_targets,
 };
 use pyrn_runner::{
-    ResourceLane, RunConfig, UnifiedRunOptions, execute_cold_run, execute_unified_run,
+    ConfidenceTier, ResourceLane, RunConfig, UnifiedRunOptions, execute_cold_run,
+    execute_unified_run,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -776,7 +777,7 @@ async fn cycle_safe_symlinks_and_explicit_gitignored_dir_targets() {
 
             let rep = execute_cold_run(&RunConfig {
                 project_root: root.to_path_buf(),
-                python_exe: py,
+                python_exe: py.clone(),
                 targets: vec![
                     "tests/sub/test_inrepo_link.py::test_shared".to_owned(),
                     "tests/test_ext_link.py::test_ext_single".to_owned(),
@@ -788,6 +789,108 @@ async fn cycle_safe_symlinks_and_explicit_gitignored_dir_targets() {
             .expect("run symlinked file targets");
             assert_eq!(rep.exit_code, 0, "rep: {rep:?}");
             assert_eq!(rep.passed, 2);
+
+            // Cold strict-TIA run targeting a symlink alias (`tests/test_link.py -> test_real.py`)
+            // while declaring `tests/test_real.py` (or an imported source module) changed must
+            // select the alias via canonical mapping and execute with lexical nodeids, while
+            // skipping unrelated changes cleanly.
+            fs::create_dir_all(root.join("pkg")).unwrap();
+            fs::write(root.join("pkg/__init__.py"), "").unwrap();
+            fs::write(root.join("pkg/calc.py"), "def add(a, b): return a + b\n").unwrap();
+            fs::write(root.join("pkg/unrelated.py"), "UNUSED = 1\n").unwrap();
+            fs::write(
+                root.join("tests/test_real.py"),
+                "from pkg.calc import add\ndef test_via_alias(): assert add(2, 3) == 5\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("tests/test_unrelated.py"),
+                "from pkg.unrelated import UNUSED\ndef test_u(): assert UNUSED == 1\n",
+            )
+            .unwrap();
+            if try_symlink_file(
+                &root.join("tests/test_real.py"),
+                &root.join("tests/test_link.py"),
+            ) {
+                for changed_path in ["tests/test_real.py", "pkg/calc.py"] {
+                    let tia_hit = execute_unified_run(&UnifiedRunOptions {
+                        run: RunConfig {
+                            project_root: root.to_path_buf(),
+                            python_exe: py.clone(),
+                            targets: vec!["tests/test_link.py".to_owned()],
+                            workers: Some(1),
+                            tier: ConfidenceTier::StrictImpacted,
+                            ..RunConfig::default()
+                        },
+                        tia: true,
+                        changed_files: vec![changed_path.to_owned()],
+                        ..UnifiedRunOptions::default()
+                    })
+                    .await
+                    .expect("strict-tia run on symlink alias with impacted target");
+                    assert_eq!(tia_hit.report.exit_code, 0, "tia_hit: {tia_hit:?}");
+                    assert_eq!(
+                        tia_hit.report.tier,
+                        ConfidenceTier::StrictImpacted,
+                        "expected StrictImpacted (not FullVerified fallback): {tia_hit:?}"
+                    );
+                    assert_eq!(
+                        tia_hit.report.passed, 1,
+                        "expected symlink alias to run when {changed_path} changed: {tia_hit:?}"
+                    );
+                    assert_eq!(
+                        tia_hit.report.results[0].nodeid,
+                        "tests/test_link.py::test_via_alias"
+                    );
+                }
+
+                let tia_skip = execute_unified_run(&UnifiedRunOptions {
+                    run: RunConfig {
+                        project_root: root.to_path_buf(),
+                        python_exe: py.clone(),
+                        targets: vec!["tests/test_link.py".to_owned()],
+                        workers: Some(1),
+                        tier: ConfidenceTier::StrictImpacted,
+                        ..RunConfig::default()
+                    },
+                    tia: true,
+                    changed_files: vec!["pkg/unrelated.py".to_owned()],
+                    ..UnifiedRunOptions::default()
+                })
+                .await
+                .expect("strict-tia run on symlink alias with unrelated change");
+                assert_eq!(tia_skip.report.exit_code, 0);
+                assert_eq!(tia_skip.report.tier, ConfidenceTier::StrictImpacted);
+                assert_eq!(
+                    tia_skip.report.passed, 0,
+                    "unrelated change should skip alias: {tia_skip:?}"
+                );
+                assert_eq!(tia_skip.report.total_collected, 0);
+
+                // External symlink (`tests/test_ext_link.py`) absent from `InMemoryTree` is
+                // conservatively selected under cold strict TIA.
+                let tia_ext = execute_unified_run(&UnifiedRunOptions {
+                    run: RunConfig {
+                        project_root: root.to_path_buf(),
+                        python_exe: py.clone(),
+                        targets: vec!["tests/test_ext_link.py".to_owned()],
+                        workers: Some(1),
+                        tier: ConfidenceTier::StrictImpacted,
+                        ..RunConfig::default()
+                    },
+                    tia: true,
+                    changed_files: vec!["pkg/unrelated.py".to_owned()],
+                    ..UnifiedRunOptions::default()
+                })
+                .await
+                .expect("tia run on external symlink alias");
+                assert_eq!(tia_ext.report.exit_code, 0);
+                assert_eq!(tia_ext.report.passed, 1);
+                assert_eq!(
+                    tia_ext.report.results[0].nodeid,
+                    "tests/test_ext_link.py::test_ext_single"
+                );
+            }
         }
     }
 }
