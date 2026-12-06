@@ -94,6 +94,7 @@ pub(crate) struct DependencyClosure {
     pub raw_sources: BTreeSet<String>,
     pub source_introspection: bool,
     pub unresolved_namespaces: BTreeSet<String>,
+    pub parse_fallbacks: BTreeSet<String>,
 }
 
 /// Metadata attached to a directed dependency edge `from -> to`.
@@ -1710,22 +1711,45 @@ impl DependencyGraph {
             helm_chart_roots,
             unresolved_namespace_test_files: BTreeMap::new(),
         };
-        if graph.py_files.values().any(|p| p.uses_unresolved_namespace) {
+        let has_unresolved_namespaces =
+            graph.py_files.values().any(|p| p.uses_unresolved_namespace);
+        let has_parse_fallbacks = graph.timings.py_parse_fallbacks > 0;
+        if has_unresolved_namespaces || has_parse_fallbacks {
             let test_files: Vec<_> = graph.tests_by_file.keys().cloned().collect();
-            graph.unresolved_namespace_test_files = test_files
+            let closure_taints: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = test_files
                 .par_iter()
                 .filter_map(|tf| {
                     let closure = graph.dependency_closure(tf, graph.config.symbol_level_tia);
-                    (!closure.unresolved_namespaces.is_empty())
-                        .then(|| (tf.clone(), closure.unresolved_namespaces))
+                    (!closure.unresolved_namespaces.is_empty()
+                        || !closure.parse_fallbacks.is_empty())
+                    .then(|| {
+                        (
+                            tf.clone(),
+                            (closure.unresolved_namespaces, closure.parse_fallbacks),
+                        )
+                    })
                 })
                 .collect();
+            for (tf, (ns_files, _)) in &closure_taints {
+                if !ns_files.is_empty() {
+                    graph
+                        .unresolved_namespace_test_files
+                        .insert(tf.clone(), ns_files.clone());
+                }
+            }
             for (idx, test) in graph.tests.iter().enumerate() {
-                if let Some(files) = graph.unresolved_namespace_test_files.get(&test.file_path) {
-                    let mut reasons: BTreeSet<String> = files
+                if let Some((ns_files, fb_files)) = closure_taints.get(&test.file_path) {
+                    let mut reasons: BTreeSet<String> = ns_files
                         .iter()
                         .map(|file| format!("unresolved_namespace:{file}"))
                         .collect();
+                    for file in fb_files {
+                        if file == &test.file_path {
+                            reasons.insert("parse_fallback".to_owned());
+                        } else {
+                            reasons.insert(format!("parse_fallback:{file}"));
+                        }
+                    }
                     if let CacheSafety::TaintedAlwaysRun { reasons: previous } =
                         &graph.test_safety[idx]
                     {
@@ -1787,6 +1811,7 @@ impl DependencyGraph {
         let mut raw_sources = BTreeSet::new();
         let mut source_introspection = false;
         let mut unresolved_namespaces = BTreeSet::new();
+        let mut parse_fallbacks = BTreeSet::new();
         let mut queue = VecDeque::new();
         visited.insert(start_file.to_string(), (false, true, SymbolFilter::All));
         queue.push_back((start_file.to_string(), false, SymbolFilter::All));
@@ -1798,6 +1823,9 @@ impl DependencyGraph {
             source_introspection |= curr_parsed.is_some_and(|p| p.uses_source_introspection);
             if curr_parsed.is_some_and(|p| p.uses_unresolved_namespace) {
                 unresolved_namespaces.insert(curr.clone());
+            }
+            if curr_parsed.is_some_and(|p| p.parse_fallback) {
+                parse_fallbacks.insert(curr.clone());
             }
             let Some(neighbors) = self.forward_deps.get(&curr) else {
                 continue;
@@ -1967,6 +1995,7 @@ impl DependencyGraph {
             raw_sources,
             source_introspection,
             unresolved_namespaces,
+            parse_fallbacks,
         }
     }
 
@@ -2055,7 +2084,9 @@ impl DependencyGraph {
 
         let mut impacted_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut cached_dyn_analysis: Option<DynamicImporterAnalysis> = None;
+        let mut cached_asset_exec_analysis: Option<DynamicImporterAnalysis> = None;
         let mut dynamic_fanout_triggered = false;
+        let mut asset_exec_fanout_triggered = false;
         let mut effective_helm_roots = self.helm_chart_roots.clone();
         if self.config.trusted_helm_chart_roots.is_none() {
             for (changed, changed_syms) in &semantic_specs {
@@ -2213,8 +2244,9 @@ impl DependencyGraph {
                 if is_deleted_py && !self.config.project.is_ignored(changed) {
                     // Always union test-reachable unresolved dynamic/parse-fallback importers on
                     // Python deletions (excluding modules explicitly exempted via
-                    // `exempt_dynamic_imports`), without marking `del_matched_any` so unmapped
-                    // deletions still fail closed under `unknown_path_policy=full`.
+                    // `exempt_dynamic_imports`, though `parse_fallback` is never exemptible),
+                    // without marking `del_matched_any` so unmapped deletions still fail closed
+                    // under `unknown_path_policy=full`.
                     let dyn_info = cached_dyn_analysis
                         .get_or_insert_with(|| self.unresolved_dynamic_importer_analysis());
                     if !dyn_info.test_to_importers.is_empty() {
@@ -2223,6 +2255,25 @@ impl DependencyGraph {
                             impacted_map.entry(tf.clone()).or_default().insert(
                                 format_dynamic_import_reason(
                                     "deleted_dynamic_import_suspect",
+                                    changed,
+                                    importers,
+                                ),
+                            );
+                        }
+                    }
+                } else if !is_deleted_py && !self.config.project.is_ignored(changed) {
+                    // Non-Python asset deletions must also select test-reachable subprocess /
+                    // dynamic-file-exec callers and `parse_fallback` modules (which cannot extract
+                    // static `asset_path_refs`), even when another static reader or safe-doc rule
+                    // prevents `FullVerified`.
+                    let exec_info = cached_asset_exec_analysis
+                        .get_or_insert_with(|| self.unresolved_dynamic_asset_exec_analysis());
+                    if !exec_info.test_to_importers.is_empty() {
+                        asset_exec_fanout_triggered = true;
+                        for (tf, importers) in &exec_info.test_to_importers {
+                            impacted_map.entry(tf.clone()).or_default().insert(
+                                format_dynamic_import_reason(
+                                    "deleted_dynamic_asset_exec_suspect",
                                     changed,
                                     importers,
                                 ),
@@ -2655,6 +2706,24 @@ impl DependencyGraph {
                         );
                     }
                 }
+            } else if !self.py_files.contains_key(changed)
+                && !self.config.project.is_ignored(changed)
+                && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
+            {
+                let exec_info = cached_asset_exec_analysis
+                    .get_or_insert_with(|| self.unresolved_dynamic_asset_exec_analysis());
+                if !exec_info.test_to_importers.is_empty() {
+                    asset_exec_fanout_triggered = true;
+                    for (tf, importers) in &exec_info.test_to_importers {
+                        impacted_map.entry(tf.clone()).or_default().insert(
+                            format_dynamic_import_reason(
+                                "dynamic_asset_exec_suspect",
+                                changed,
+                                importers,
+                            ),
+                        );
+                    }
+                }
             }
 
             // Fail closed on unmapped files (unless a known non-impacting/Helm file, an
@@ -2784,10 +2853,25 @@ impl DependencyGraph {
             0.0
         };
 
-        let dynamic_import_sources = if dynamic_fanout_triggered {
-            cached_dyn_analysis.map(|a| a.sources).unwrap_or_default()
-        } else {
-            Vec::new()
+        let dynamic_import_sources = {
+            let mut merged_by_module: BTreeMap<String, DynamicImportSource> = BTreeMap::new();
+            if dynamic_fanout_triggered && let Some(a) = cached_dyn_analysis {
+                for s in a.sources {
+                    merged_by_module.insert(s.module.clone(), s);
+                }
+            }
+            if asset_exec_fanout_triggered && let Some(a) = cached_asset_exec_analysis {
+                for s in a.sources {
+                    merged_by_module.entry(s.module.clone()).or_insert(s);
+                }
+            }
+            let mut list: Vec<DynamicImportSource> = merged_by_module.into_values().collect();
+            list.sort_by(|a, b| {
+                b.affected_test_count
+                    .cmp(&a.affected_test_count)
+                    .then_with(|| a.module.cmp(&b.module))
+            });
+            list
         };
 
         ImpactResult {
@@ -2997,21 +3081,37 @@ impl DependencyGraph {
     /// execution (`subprocess`, `runpy`, `exec`, `eval`, etc.), or parse fallbacks, returning both
     /// per-test triggering importers and a sorted summary of sources.
     fn unresolved_dynamic_importer_analysis(&self) -> DynamicImporterAnalysis {
+        self.unresolved_dynamic_importer_analysis_inner(true)
+    }
+
+    /// Analyze Python files performing unexempted dynamic file execution (`subprocess`, `runpy`,
+    /// `exec`, etc.) or `parse_fallback` (never exemptible), used to select affected tests when
+    /// non-Python repository assets are modified or deleted.
+    fn unresolved_dynamic_asset_exec_analysis(&self) -> DynamicImporterAnalysis {
+        self.unresolved_dynamic_importer_analysis_inner(false)
+    }
+
+    fn unresolved_dynamic_importer_analysis_inner(
+        &self,
+        include_dynamic_imports: bool,
+    ) -> DynamicImporterAnalysis {
         let mut test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut sources: Vec<DynamicImportSource> = Vec::new();
 
         for (importer, parsed) in &self.py_files {
-            if !(parsed.uses_unresolvable_dynamic_import
+            let matches_kind = (include_dynamic_imports && parsed.uses_unresolvable_dynamic_import)
                 || parsed.uses_dynamic_file_exec
-                || parsed.parse_fallback)
-            {
+                || parsed.parse_fallback;
+            if !matches_kind {
                 continue;
             }
             let mod_name = self.path_to_module.get(importer).map(String::as_str);
-            if self
-                .config
-                .project
-                .is_dynamic_import_exempt(importer, mod_name)
+            // Never allow `exempt_dynamic_imports` to suppress `parse_fallback` safety!
+            if !parsed.parse_fallback
+                && self
+                    .config
+                    .project
+                    .is_dynamic_import_exempt(importer, mod_name)
             {
                 continue;
             }

@@ -2137,7 +2137,199 @@ fn walk_pattern_parts(
     }
 }
 
-/// Fallback extractor when a file fails to parse: fail-closed with raw hash and line-based scraping.
+fn fallback_starts_statement_keyword(trimmed: &str) -> bool {
+    trimmed.starts_with("import ")
+        || trimmed.starts_with("from ")
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("async def ")
+        || trimmed.starts_with("class ")
+}
+
+fn fallback_split_from_import(rest: &str) -> Option<(&str, &str)> {
+    if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
+        return Some((mod_part, imp_part));
+    }
+    if let Some(idx) = rest.find(" import(") {
+        return Some((&rest[..idx], &rest[idx + " import".len()..]));
+    }
+    None
+}
+
+fn fallback_split_top_level_semicolons(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut paren_depth: usize = 0;
+
+    while i < bytes.len() {
+        if let Some(q) = in_quote {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' | b'\'' => in_quote = Some(bytes[i]),
+            b'(' | b'[' | b'{' => paren_depth += 1,
+            b')' | b']' | b'}' => paren_depth = paren_depth.saturating_sub(1),
+            b';' if paren_depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Group physical lines into `(indent_cols, logical_statement)` pairs for `fallback_parsed`,
+/// stripping `#` comments, skipping triple-quoted docstrings, joining multi-line parenthesized or
+/// backslash-continued statements, and recovering cleanly if an earlier syntax error left an
+/// unclosed delimiter before a subsequent `import` / `from` / `class` / `def` statement.
+fn fallback_logical_statements(source: &str) -> Vec<(usize, String)> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_indent: Option<usize> = None;
+    let mut paren_depth: usize = 0;
+    let mut in_triple: Option<&'static str> = None;
+
+    let flush =
+        |out: &mut Vec<(usize, String)>, cur: &mut String, cur_indent: &mut Option<usize>| {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                let indent = cur_indent.unwrap_or(0);
+                for part in fallback_split_top_level_semicolons(trimmed) {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        out.push((indent, p.to_owned()));
+                    }
+                }
+            }
+            cur.clear();
+            *cur_indent = None;
+        };
+
+    for raw_line in source.lines() {
+        let trimmed_start = raw_line.trim_start_matches([' ', '\t']);
+        let line_indent: usize = raw_line[..raw_line.len() - trimmed_start.len()]
+            .chars()
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum();
+
+        if in_triple.is_none()
+            && paren_depth > 0
+            && !cur.trim().is_empty()
+            && fallback_starts_statement_keyword(trimmed_start)
+        {
+            flush(&mut out, &mut cur, &mut cur_indent);
+            paren_depth = 0;
+        }
+
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        let mut in_quote: Option<u8> = None;
+        let mut line_buf = String::new();
+
+        while i < bytes.len() {
+            if let Some(delim) = in_triple {
+                if raw_line[i..].starts_with(delim) {
+                    in_triple = None;
+                    i += 3;
+                } else {
+                    let ch = raw_line[i..].chars().next().unwrap_or(' ');
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+
+            if let Some(q) = in_quote {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == q {
+                    in_quote = None;
+                }
+                let ch = raw_line[i..].chars().next().unwrap_or(' ');
+                line_buf.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+
+            if raw_line[i..].starts_with("\"\"\"") {
+                in_triple = Some("\"\"\"");
+                i += 3;
+                continue;
+            }
+            if raw_line[i..].starts_with("'''") {
+                in_triple = Some("'''");
+                i += 3;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                break;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                in_quote = Some(bytes[i]);
+                line_buf.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            match bytes[i] {
+                b'(' | b'[' | b'{' => paren_depth += 1,
+                b')' | b']' | b'}' => paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
+            let ch = raw_line[i..].chars().next().unwrap_or(' ');
+            line_buf.push(ch);
+            i += ch.len_utf8();
+        }
+
+        let code_trimmed_end = line_buf.trim_end();
+        if code_trimmed_end.trim().is_empty() {
+            if in_triple.is_none() && paren_depth == 0 && !cur.trim().is_empty() {
+                flush(&mut out, &mut cur, &mut cur_indent);
+            }
+            continue;
+        }
+
+        if cur_indent.is_none() {
+            cur_indent = Some(line_indent);
+        }
+
+        let continued = code_trimmed_end.ends_with('\\');
+        let piece = if continued {
+            code_trimmed_end[..code_trimmed_end.len() - 1].trim()
+        } else {
+            code_trimmed_end.trim()
+        };
+        if !piece.is_empty() {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(piece);
+        }
+
+        if !continued && paren_depth == 0 && in_triple.is_none() {
+            flush(&mut out, &mut cur, &mut cur_indent);
+        }
+    }
+
+    flush(&mut out, &mut cur, &mut cur_indent);
+    out
+}
+
+/// Fallback extractor when a file fails to parse: fail-closed with raw hash and logical-line scraping.
 fn fallback_parsed(
     rel_path: &str,
     raw_hash: &str,
@@ -2146,78 +2338,180 @@ fn fallback_parsed(
 ) -> ParsedPyFile {
     let mut imports = Vec::new();
     let mut tests = Vec::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
+    let mut class_stack: Vec<(usize, String, bool)> = Vec::new();
+    let mut func_stack: Vec<usize> = Vec::new();
+
+    for (indent, trimmed) in fallback_logical_statements(source) {
+        while func_stack.last().is_some_and(|&d| d >= indent) {
+            func_stack.pop();
+        }
+        while class_stack.last().is_some_and(|(d, _, _)| *d >= indent) {
+            class_stack.pop();
+        }
+
         if let Some(rest) = trimmed.strip_prefix("import ") {
-            let names: Vec<String> = rest
-                .split(',')
-                .filter_map(|p| p.split_whitespace().next())
-                .map(ToOwned::to_owned)
-                .collect();
-            imports.push(ImportRef {
-                module: None,
-                names,
-                level: 0,
-                is_local: line.starts_with(' ') || line.starts_with('\t'),
-                is_whole_module: true,
-                is_wildcard: false,
-                is_cache_reset_only: false,
-                in_fixture_scope_filtered: false,
-                enclosing_symbol: None,
-                aliases: BTreeMap::new(),
-            });
-        } else if let Some(rest) = trimmed.strip_prefix("from ") {
-            if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
-                let m = mod_part.trim();
-                let level = m.chars().take_while(|&c| c == '.').count();
-                let mod_name = m[level..].trim();
-                let names: Vec<String> = imp_part
-                    .split(',')
-                    .filter_map(|p| {
-                        p.trim()
-                            .trim_matches(|c| c == '(' || c == ')')
-                            .split_whitespace()
-                            .next()
-                    })
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect();
-                let is_wildcard = names.iter().any(|n| n == "*");
+            let mut names = Vec::new();
+            let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for part in rest.trim().trim_matches(['(', ')']).split(',') {
+                let mut toks = part.trim().trim_matches(['(', ')']).split_whitespace();
+                let Some(mod_path) = toks.next() else {
+                    continue;
+                };
+                if !mod_path
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                {
+                    continue;
+                }
+                if toks.next() == Some("as")
+                    && let Some(alias) = toks.next()
+                    && alias.chars().all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    aliases
+                        .entry(mod_path.to_string())
+                        .or_default()
+                        .push(alias.to_string());
+                }
+                names.push(mod_path.to_string());
+            }
+            if !names.is_empty() {
                 imports.push(ImportRef {
-                    module: if mod_name.is_empty() {
-                        None
-                    } else {
-                        Some(mod_name.to_string())
-                    },
+                    module: None,
                     names,
-                    level,
-                    is_local: line.starts_with(' ') || line.starts_with('\t'),
-                    is_whole_module: false,
-                    is_wildcard,
+                    level: 0,
+                    is_local: indent > 0,
+                    is_whole_module: true,
+                    is_wildcard: false,
                     is_cache_reset_only: false,
                     in_fixture_scope_filtered: false,
                     enclosing_symbol: None,
-                    aliases: BTreeMap::new(),
+                    aliases,
                 });
             }
-        } else if let Some(rest) = trimmed.strip_prefix("def ")
-            && let Some(fn_name) = rest.split('(').next().map(str::trim)
-            && config.matches_test_function(fn_name)
+        } else if let Some(rest) = trimmed.strip_prefix("from ") {
+            if let Some((mod_part, imp_part)) = fallback_split_from_import(rest) {
+                let m = mod_part.trim();
+                let level = m.chars().take_while(|&c| c == '.').count();
+                let mod_name = m[level..].trim();
+                if (level > 0 || !mod_name.is_empty())
+                    && mod_name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                {
+                    let mut names = Vec::new();
+                    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for part in imp_part.trim().trim_matches(['(', ')']).split(',') {
+                        let mut toks = part.trim().trim_matches(['(', ')']).split_whitespace();
+                        let Some(orig) = toks.next() else {
+                            continue;
+                        };
+                        if orig != "*" && !orig.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                            continue;
+                        }
+                        if toks.next() == Some("as")
+                            && let Some(alias) = toks.next()
+                            && alias.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        {
+                            aliases
+                                .entry(orig.to_string())
+                                .or_default()
+                                .push(alias.to_string());
+                        }
+                        names.push(orig.to_string());
+                    }
+                    if !names.is_empty() {
+                        let is_wildcard = names.iter().any(|n| n == "*");
+                        imports.push(ImportRef {
+                            module: if mod_name.is_empty() {
+                                None
+                            } else {
+                                Some(mod_name.to_string())
+                            },
+                            names,
+                            level,
+                            is_local: indent > 0,
+                            is_whole_module: false,
+                            is_wildcard,
+                            is_cache_reset_only: false,
+                            in_fixture_scope_filtered: false,
+                            enclosing_symbol: None,
+                            aliases,
+                        });
+                    }
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("class ") {
+            let cls_name = rest
+                .split(['(', '[', ':', ' ', '\t'])
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            let header = rest.split(':').next().unwrap_or(rest);
+            let is_unittest_cls = header.contains("TestCase")
+                || header.contains("SimpleTestCase")
+                || header.contains("TransactionTestCase")
+                || header.contains("LiveServerTestCase");
+            if !cls_name.is_empty()
+                && cls_name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && func_stack.is_empty()
+            {
+                class_stack.push((indent, cls_name.to_string(), is_unittest_cls));
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("async def ")
+            .or_else(|| trimmed.strip_prefix("def "))
         {
-            tests.push(TestNode {
-                nodeid: format!("{rel_path}::{fn_name}"),
-                file_path: rel_path.to_string(),
-                symbol_name: fn_name.to_string(),
-                class_name: None,
-                markers: Vec::new(),
-                fixture_params: Vec::new(),
-                is_unittest_subclass: false,
-                uses_django_db: false,
-                uses_django_client_or_url: false,
-                uses_django_admin: false,
-                ast_hash: raw_hash.to_string(),
-                taint_reasons: vec!["parse_fallback".to_string()],
-            });
+            let fn_name = rest
+                .split('(')
+                .next()
+                .and_then(|head| head.split('[').next())
+                .map(str::trim)
+                .unwrap_or("");
+            if !fn_name.is_empty()
+                && fn_name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && func_stack.is_empty()
+            {
+                if class_stack.is_empty() {
+                    if config.matches_test_function(fn_name) {
+                        tests.push(TestNode {
+                            nodeid: format!("{rel_path}::{fn_name}"),
+                            file_path: rel_path.to_string(),
+                            symbol_name: fn_name.to_string(),
+                            class_name: None,
+                            markers: Vec::new(),
+                            fixture_params: Vec::new(),
+                            is_unittest_subclass: false,
+                            uses_django_db: false,
+                            uses_django_client_or_url: false,
+                            uses_django_admin: false,
+                            ast_hash: raw_hash.to_string(),
+                            taint_reasons: vec!["parse_fallback".to_string()],
+                        });
+                    }
+                } else if class_stack.len() == 1 {
+                    let (_, ref cls_name, is_unittest_cls) = class_stack[0];
+                    let cls_ok = config.matches_test_class(cls_name) || is_unittest_cls;
+                    let fn_ok = config.matches_test_function(fn_name)
+                        || (is_unittest_cls && fn_name.starts_with("test"));
+                    if cls_ok && fn_ok {
+                        tests.push(TestNode {
+                            nodeid: format!("{rel_path}::{cls_name}::{fn_name}"),
+                            file_path: rel_path.to_string(),
+                            symbol_name: fn_name.to_string(),
+                            class_name: Some(cls_name.clone()),
+                            markers: Vec::new(),
+                            fixture_params: Vec::new(),
+                            is_unittest_subclass: is_unittest_cls,
+                            uses_django_db: false,
+                            uses_django_client_or_url: false,
+                            uses_django_admin: false,
+                            ast_hash: raw_hash.to_string(),
+                            taint_reasons: vec!["parse_fallback".to_string()],
+                        });
+                    }
+                }
+            }
+            func_stack.push(indent);
         }
     }
 

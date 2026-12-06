@@ -20,6 +20,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Fail closed on modified and deleted non-Python repository assets for tests reaching
+  `uses_dynamic_file_exec` (`subprocess`, `runpy`, `exec`, etc.) or `parse_fallback` modules,
+  prevent `exempt_dynamic_imports` from suppressing `parse_fallback` safety, propagate transitive
+  `parse_fallback` taints to CAS `CacheSafety`, and harden `fallback_parsed` for multi-line
+  imports, `async def`, class-qualified nodeids, and PEP 695/696 type parameters (`#148`).
 - Isolate default POSIX cache and worker-sandbox directories per effective UID
   (`<OS temp>/pyrn-<uid>` and `<OS temp>/pr-<uid>`, mode `0700` non-symlinks), write `daemon.json`
   and `pyrn_worker_<hash>.py` atomically with owner-only `0600` permissions, BLAKE3-verify
