@@ -473,13 +473,14 @@ pub(crate) fn project_is_auto_mode_for_files(files: &[DiscoveredFile]) -> bool {
 }
 
 fn lookup_file_hints(path: &Path) -> FileHints {
+    let canon_opt = fs::canonicalize(path).ok().map(clean_canonical_path);
     if let Ok(guard) = file_hints_cache().read() {
         if let Some(&hints) = guard.get(path) {
             return hints;
         }
-        let canon =
-            clean_canonical_path(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
-        if let Some(&hints) = guard.get(&canon) {
+        if let Some(ref canon) = canon_opt
+            && let Some(&hints) = guard.get(canon)
+        {
             return hints;
         }
     }
@@ -488,12 +489,51 @@ fn lookup_file_hints(path: &Path) -> FileHints {
     };
     let content = String::from_utf8_lossy(&bytes);
     let mut hints = detect_file_hints(&content);
+    let effective_path = canon_opt.as_deref().unwrap_or(path);
     if !hints.has_stateful_class
-        && path.extension().and_then(|e| e.to_str()) == Some("py")
-        && let Some(parent) = path.parent()
-        && file_has_inherited_stateful_class(parent, path, &content, &[], &[], &[])
+        && effective_path.extension().and_then(|e| e.to_str()) == Some("py")
+        && let Some(parent) = effective_path.parent()
     {
-        hints.has_stateful_class = true;
+        if file_has_inherited_stateful_class(parent, effective_path, &content, &[], &[], &[]) {
+            hints.has_stateful_class = true;
+        } else {
+            let requested = extract_test_requested_fixtures(&content, &[], &[]);
+            let mut cur = Some(parent);
+            let mut hops = 0usize;
+            while let Some(dir) = cur {
+                if hops > 16 {
+                    break;
+                }
+                let cf = dir.join("conftest.py");
+                if cf.is_file()
+                    && let Some(cf_text) = read_text_lossy(&cf)
+                {
+                    let summary = parse_conftest_module_fixtures(&cf_text);
+                    if summary.dynamic_class_scope
+                        || summary.defs.iter().any(|d| {
+                            d.is_class_scope
+                                && (d.autouse
+                                    || requested.has_dynamic_request
+                                    || requested.names.contains(&d.name)
+                                    || identifier_in_source(&content, &d.name))
+                        })
+                    {
+                        hints.has_stateful_class = true;
+                        break;
+                    }
+                }
+                if dir.join("pyproject.toml").exists()
+                    || dir.join("pytest.ini").exists()
+                    || dir.join(".pytest.ini").exists()
+                    || dir.join("pytest.toml").exists()
+                    || dir.join(".git").exists()
+                {
+                    break;
+                }
+                hops += 1;
+                cur = dir.parent();
+            }
+        }
     }
     hints
 }

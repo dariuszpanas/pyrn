@@ -539,7 +539,7 @@ pub fn should_index_file(rel: &str) -> bool {
     // tree diffs.
     if matches!(
         file_name,
-        ".git" | ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".coverage"
+        ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".coverage"
     ) || file_name.starts_with(".coverage.")
     {
         return false;

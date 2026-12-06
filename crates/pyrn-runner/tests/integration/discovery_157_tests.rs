@@ -169,6 +169,18 @@ async fn multiline_triple_quotes_and_pep695_preserve_stateful_class_and_fixture_
     )
     .unwrap();
 
+    // Even before `discover_test_files` populates `file_hints_cache` (or across macOS `/var` ->
+    // `/private/var` symlinks and Windows 8.3 `RUNNER~1` short paths), `has_stateful_class` must
+    // detect both PEP 695 inherited `setup_class` and PEP 695 `conftest.py` `scope="class"`!
+    assert!(
+        has_stateful_class(&pep695_file),
+        "cold has_stateful_class must detect PEP 695 inherited setup_class"
+    );
+    assert!(
+        has_stateful_class(&fix_user),
+        "cold has_stateful_class must detect PEP 695 conftest scope='class' fixture"
+    );
+
     let cfg = PyrnConfig::default();
     let discovered = discover_test_files(root, &[], None, &cfg).expect("discover");
     assert_eq!(discovered.len(), 2);
