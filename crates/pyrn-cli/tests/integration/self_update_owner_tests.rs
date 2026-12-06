@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! End-to-end installation-owner and self-update dispatch tests covering real
 //! `pip` virtual environments, project-local `uv` environments (`uv-venv` and
 //! lockfile-managed `uv-project`), `uv tool` (including custom `UV_TOOL_DIR` /

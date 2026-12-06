@@ -130,6 +130,20 @@ jobs:
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Exclude build and temp directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath @(
+              $env:GITHUB_WORKSPACE,
+              (Join-Path $env:USERPROFILE ".cargo"),
+              $env:RUNNER_TEMP
+            )
+          } catch {
+            Write-Host "Defender exclusion skipped: $($_.Exception.Message)"
+          }
+
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -147,8 +161,9 @@ jobs:
             echo "PYRN_TEST_PYTHON=$(pwd)/.ci-venv/bin/python" >> "$GITHUB_ENV"
           fi
 
-      - name: Run workspace release test suite
-        run: cargo test --workspace --release --locked
+      - name: Run workspace test suite
+        shell: bash
+        run: cargo test --workspace --locked
 
       - name: Run Django SQLite template regressions
         shell: bash
@@ -161,9 +176,10 @@ jobs:
             PYRN_TEST_PYTHON="$(pwd)/.django-venv/bin/python"
           fi
           export PYRN_TEST_PYTHON
-          PYRN_REQUIRE_DJANGO_TESTS=1 cargo test -p pyrn-runner --test sqlite_template_tests --release --locked
+          PYRN_REQUIRE_DJANGO_TESTS=1 cargo test -p pyrn-runner --test sqlite_template_tests --locked
 
       - name: Build release binary
+        shell: bash
         run: cargo build --release --locked -p pyrn-cli
 
       - name: Build and smoke-test zero-dependency Python wheel

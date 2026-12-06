@@ -1,6 +1,3 @@
-#![cfg(unix)]
-#![forbid(unsafe_code)]
-
 //! Linux/macOS integration tests for Unix standalone `pyrn self update` error propagation,
 //! installer completeness validation, private temporary directory cleanup, and control flow
 //! (issue #121).

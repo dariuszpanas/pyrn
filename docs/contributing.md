@@ -38,16 +38,16 @@ cargo test -p pyrn-core --no-default-features --locked
 # 3. Workspace Clippy (zero warnings allowed)
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-# 4. Full release test suite
+# 4. Full workspace test suite
 # Point PYRN_TEST_PYTHON at a Python 3.12+ interpreter with pytest and coverage installed
-PYRN_TEST_PYTHON=/path/to/.venv/bin/python cargo test --workspace --release --locked
+PYRN_TEST_PYTHON=/path/to/.venv/bin/python cargo test --workspace --locked
 ```
 
 On Windows PowerShell:
 
 ```powershell
 $env:PYRN_TEST_PYTHON = ".\.ci-venv\Scripts\python.exe"
-cargo test --workspace --release --locked
+cargo test --workspace --locked
 ```
 
 ## Building and smoke-testing the Python wheel

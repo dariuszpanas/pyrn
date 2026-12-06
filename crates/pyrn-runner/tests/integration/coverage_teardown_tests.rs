@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Regression tests for issue #118: cold-run coverage must stay active through final session
 //! fixture teardown, `pytest_sessionfinish`, and `pytest_unconfigure` (including failing
 //! teardowns), preserve per-unit/module teardown checkpoints across worker crashes, and maintain

@@ -1,0 +1,12 @@
+#![forbid(unsafe_code)]
+
+mod canonical_ast_tests;
+mod core_tests;
+mod decorator_provenance_tests;
+mod default_discovery_tests;
+mod dependency_visitor_tests;
+mod generic_dependency_tests;
+mod namespace_dependency_tests;
+mod raw_source_tests;
+mod round2_core_tests;
+mod tia_gap_fixes_tests;

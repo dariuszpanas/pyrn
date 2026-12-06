@@ -195,7 +195,7 @@ fn pre_commit_unaffected_change_selects_no_tests_and_manifest_always_runs() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["receipt"]["tests_selected"], 0);
-    let manifest = include_str!("../../../.pre-commit-hooks.yaml");
+    let manifest = include_str!("../../../../.pre-commit-hooks.yaml");
     let hook = manifest.split("- id: pyrn-tia").nth(1).unwrap();
     assert!(hook.contains("entry: pyrn pre-push"));
     assert!(hook.contains("always_run: true"));
