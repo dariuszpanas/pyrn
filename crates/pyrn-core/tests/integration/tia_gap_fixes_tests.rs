@@ -4837,9 +4837,14 @@ fn fallback_parsed_extracts_multiline_imports_async_defs_classes_and_type_params
     use pyrn_core::config::PyrnConfig;
     use pyrn_core::parser::parse_python_file;
 
-    let src = br#"# Trigger parse_fallback via Python 3.13 PEP 696 type parameter default:
+    let src = r#"# Trigger parse_fallback via Python 3.13 PEP 696 type parameter default:
 def helper_generic[T = str](val: T) -> T:
     return val
+
+ESCAPED_UTF8 = r"\é" + "\é; import fake_utf8"; import real_after_escaped_utf8
+EMBEDDED_TRIPLE = """embedded \"\"\" marker"""
+EMBEDDED_TRIPLE_SINGLE = '''embedded \''' marker'''
+TRAILING_ESCAPED_BACKSLASH_TRIPLE = """escaped backslash before close \\"""
 
 """
 import fake_docstring_mod
@@ -4879,7 +4884,8 @@ class TestModernSuite[T = str]:
 class BillingChecks(unittest.TestCase):
     def test_case_method(self):
         self.assertTrue(True)
-"#;
+"#
+    .as_bytes();
 
     let parsed = parse_python_file(
         "pkg/sub/test_fb.py",
@@ -4936,18 +4942,28 @@ class BillingChecks(unittest.TestCase):
         parsed
             .imports
             .iter()
+            .any(|i| i.module.is_none() && i.names.iter().any(|n| n == "real_after_escaped_utf8")),
+        "missing import after escaped UTF-8 literal: {:?}",
+        parsed.imports
+    );
+    assert!(
+        parsed
+            .imports
+            .iter()
             .any(|i| i.module.is_none() && i.names.iter().any(|n| n == "real_after_semicolon")),
         "missing semicolon-separated import: {:?}",
         parsed.imports
     );
     assert!(
         !parsed.imports.iter().any(|i| {
-            i.names
-                .iter()
-                .any(|n| n.contains("fake_docstring") || n.contains("fake_in_quotes"))
-                || i.module
-                    .as_deref()
-                    .is_some_and(|m| m.contains("fake_docstring"))
+            i.names.iter().any(|n| {
+                n.contains("fake_docstring")
+                    || n.contains("fake_in_quotes")
+                    || n.contains("fake_utf8")
+            }) || i
+                .module
+                .as_deref()
+                .is_some_and(|m| m.contains("fake_docstring"))
         }),
         "docstring or quoted text must not leak into fallback imports: {:?}",
         parsed.imports
