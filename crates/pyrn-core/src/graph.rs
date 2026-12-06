@@ -2496,6 +2496,12 @@ impl DependencyGraph {
         for p in [
             "pyproject.toml",
             "uv.lock",
+            "poetry.lock",
+            "pdm.lock",
+            "Pipfile.lock",
+            "Pipfile",
+            "pylock.toml",
+            "requirements.txt",
             "pytest.toml",
             ".pytest.toml",
             "pytest.ini",
@@ -2510,6 +2516,11 @@ impl DependencyGraph {
             "tests/conftest.py",
         ] {
             global_trigger_files.insert(p.to_string());
+        }
+        for path in raw_hashes.keys() {
+            if is_root_dependency_manifest_trigger(path) {
+                global_trigger_files.insert(path.clone());
+            }
         }
         for extra in &config.project.extra_full_triggers {
             global_trigger_files.insert(normalize_rel_path(extra));
@@ -3349,7 +3360,7 @@ impl DependencyGraph {
         for spec in changed_specs {
             let norm = normalize_rel_path(&spec.path);
             let is_global = !matches!(spec.symbols, ChangedSymbols::NonGlobalAssetOnly)
-                && self.global_trigger_files.contains(&norm);
+                && self.is_global_trigger(&norm);
             if !is_global && self.config.project.is_tia_excluded(&norm) {
                 excluded_changed_files.push(norm);
                 continue;
@@ -3428,7 +3439,7 @@ impl DependencyGraph {
 
         for (changed, changed_syms) in &semantic_specs {
             if !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
-                && self.global_trigger_files.contains(changed)
+                && self.is_global_trigger(changed)
             {
                 effective_tier = ConfidenceTier::FullVerified;
                 full_fallback_reasons.push(format!("global trigger modified: {changed}"));
@@ -4455,6 +4466,13 @@ impl DependencyGraph {
         false
     }
 
+    /// True when `norm` is a global fail-closed TIA trigger (either registered in
+    /// `global_trigger_files` or matching a root-level Python dependency manifest/lockfile
+    /// pattern, including newly added or deleted files absent from `raw_hashes`).
+    fn is_global_trigger(&self, norm: &str) -> bool {
+        self.global_trigger_files.contains(norm) || is_root_dependency_manifest_trigger(norm)
+    }
+
     /// True ONLY when `changed` is a non-Python unreferenced safe documentation/metadata/Helm file,
     /// an unreferenced ignored file, or an unreferenced `ChangedSymbols::NonGlobalAssetOnly`
     /// linter-only config edit that cannot alter any Python module namespace at runtime.
@@ -4481,7 +4499,7 @@ impl DependencyGraph {
         if matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly) {
             return true;
         }
-        if self.global_trigger_files.contains(changed) {
+        if self.is_global_trigger(changed) {
             return false;
         }
         if self.is_django_project
@@ -6586,6 +6604,56 @@ fn is_helm_chart_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
         && (fname.ends_with(".yaml") || fname.ends_with(".yml")))
 }
 
+fn is_requirements_filename_lower(fname: &str) -> bool {
+    fname.starts_with("requirements") && (fname.ends_with(".txt") || fname.ends_with(".in"))
+}
+
+fn is_root_dependency_manifest_trigger_lower(lower: &str) -> bool {
+    if matches!(
+        lower,
+        "uv.lock"
+            | "poetry.lock"
+            | "pdm.lock"
+            | "pipfile"
+            | "pipfile.lock"
+            | "pylock.toml"
+            | "requirements.txt"
+    ) {
+        return true;
+    }
+    if !lower.contains('/') {
+        if is_requirements_filename_lower(lower) {
+            return true;
+        }
+        if let Some(stem) = lower
+            .strip_prefix("pylock.")
+            .and_then(|rest| rest.strip_suffix(".toml"))
+            && !stem.is_empty()
+            && !stem.starts_with('.')
+            && !stem.ends_with('.')
+        {
+            return true;
+        }
+        return false;
+    }
+    lower.starts_with("requirements/") && (lower.ends_with(".txt") || lower.ends_with(".in"))
+}
+
+fn is_root_dependency_manifest_trigger(rel: &str) -> bool {
+    is_root_dependency_manifest_trigger_lower(&rel.to_ascii_lowercase())
+}
+
+fn is_dependency_manifest_path_lower(lower: &str) -> bool {
+    if is_root_dependency_manifest_trigger_lower(lower) {
+        return true;
+    }
+    let fname = lower.rsplit('/').next().unwrap_or(lower);
+    if is_requirements_filename_lower(fname) {
+        return true;
+    }
+    lower.contains("/requirements/") && (lower.ends_with(".txt") || lower.ends_with(".in"))
+}
+
 fn is_known_unreferenced_safe_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
     let lower = rel.to_ascii_lowercase();
     // Never classify Python source/stub/extension files as safe non-code metadata.
@@ -6594,6 +6662,11 @@ fn is_known_unreferenced_safe_file(rel: &str, helm_chart_roots: &BTreeSet<String
         || lower.ends_with(".pyx")
         || lower.ends_with(".pxd")
     {
+        return false;
+    }
+    // Never classify Python dependency manifests or lockfiles (such as `requirements*.txt` or
+    // `requirements/*.txt`) as safe documentation despite sharing the `.txt` extension.
+    if is_dependency_manifest_path_lower(&lower) {
         return false;
     }
     // Never treat files inside test/fixture directories as unconditionally safe doc/image noise.
@@ -6897,7 +6970,7 @@ fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, S
     hasher.update(b"\0");
     hasher.update(config.django_settings_module.as_bytes());
     hasher.update(b"\0");
-    for key_file in [
+    const FIXED_ENV_FILES: &[&str] = &[
         "uv.lock",
         "pyproject.toml",
         ".python-version",
@@ -6910,9 +6983,18 @@ fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, S
         ".pyrn.toml",
         "pyrn.toml",
         "tests/conftest.py",
-    ] {
-        if let Some(h) = raw_hashes.get(key_file) {
+    ];
+    for key_file in FIXED_ENV_FILES {
+        if let Some(h) = raw_hashes.get(*key_file) {
             hasher.update(key_file.as_bytes());
+            hasher.update(b"=");
+            hasher.update(h.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+    for (path, h) in raw_hashes {
+        if is_root_dependency_manifest_trigger(path) && !FIXED_ENV_FILES.contains(&path.as_str()) {
+            hasher.update(path.as_bytes());
             hasher.update(b"=");
             hasher.update(h.as_bytes());
             hasher.update(b"\n");
