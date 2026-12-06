@@ -653,27 +653,21 @@ fn lexically_clean_fs_path(path: &std::path::Path) -> std::path::PathBuf {
 
 #[cfg(feature = "fs")]
 fn resolve_via_existing_fs_ancestor(path: &std::path::Path) -> std::path::PathBuf {
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path;
-    while std::fs::symlink_metadata(cur).is_err() {
-        let Some(name) = cur.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
+    use std::path::Component;
+    let comps: Vec<Component<'_>> = path.components().collect();
+    let mut split_idx = comps.len();
+    while split_idx > 0 {
+        let prefix: std::path::PathBuf = comps[..split_idx].iter().collect();
+        if let Ok(canon_prefix) = std::fs::canonicalize(&prefix) {
+            let mut base = clean_fs_path(canon_prefix);
+            for comp in &comps[split_idx..] {
+                base.push(comp.as_os_str());
+            }
+            return lexically_clean_fs_path(&base);
+        }
+        split_idx -= 1;
     }
-    let mut base = if cur.exists() {
-        clean_fs_path(std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf()))
-    } else {
-        clean_fs_path(cur.to_path_buf())
-    };
-    for seg in tail.into_iter().rev() {
-        base.push(seg);
-    }
-    lexically_clean_fs_path(&base)
+    lexically_clean_fs_path(&clean_fs_path(path.to_path_buf()))
 }
 
 #[cfg(feature = "fs")]
@@ -788,39 +782,57 @@ pub fn normalize_changed_path_for_repo(
     let mut norm = if raw_path.is_absolute() {
         let cleaned = clean_fs_path(raw_path.to_path_buf());
         let lexical = lexically_clean_fs_path(&cleaned);
-        strip_repo_root_rel(&root_canon, &lexical)
-            .or_else(|| {
-                let via_ancestor = resolve_via_existing_fs_ancestor(&cleaned);
-                strip_repo_root_rel(&root_canon, &via_ancestor)
-            })
-            .unwrap_or_else(|| {
-                normalize_rel_path(trimmed)
-                    .trim_end_matches('/')
-                    .to_string()
-            })
+        let uncollapsed_target = resolve_via_existing_fs_ancestor(&cleaned);
+        let lexical_same_target = resolve_via_existing_fs_ancestor(&lexical) == uncollapsed_target;
+        if uncollapsed_target == root_canon && (!lexical_same_target || lexical == root_canon) {
+            String::new()
+        } else {
+            lexical_same_target
+                .then(|| strip_repo_root_rel(&root_canon, &lexical))
+                .flatten()
+                .or_else(|| strip_repo_root_rel(&root_canon, &uncollapsed_target))
+                .unwrap_or_else(|| {
+                    normalize_rel_path(trimmed)
+                        .trim_end_matches('/')
+                        .to_string()
+                })
+        }
     } else {
-        let direct_lex =
-            lexically_clean_fs_path(std::path::Path::new(&normalize_rel_path(trimmed)));
+        let raw_rel = normalize_rel_path(trimmed);
+        let direct_lex = lexically_clean_fs_path(std::path::Path::new(&raw_rel));
         let direct = normalize_rel_path(&direct_lex.to_string_lossy())
             .trim_end_matches('/')
             .to_string();
         let starts_parent = direct == ".." || direct.starts_with("../");
-        if !starts_parent
+        let root_raw = root_canon.join(&raw_rel);
+        let root_uncollapsed = resolve_via_existing_fs_ancestor(&root_raw);
+        let root_cand = if !starts_parent
             && !direct.is_empty()
-            && (tree.raw_blob_hash(&direct).is_some()
-                || std::fs::symlink_metadata(root_canon.join(&direct)).is_ok())
+            && resolve_via_existing_fs_ancestor(&root_canon.join(&direct)) == root_uncollapsed
         {
-            direct
+            Some(direct.clone())
+        } else {
+            strip_repo_root_rel(&root_canon, &root_uncollapsed)
+        };
+        if let Some(ref cand) = root_cand
+            && (tree.raw_blob_hash(cand).is_some()
+                || std::fs::symlink_metadata(root_canon.join(cand)).is_ok())
+        {
+            cand.clone()
         } else if let Some(cwd_dir) = cwd {
             let cwd_clean = clean_fs_path(
                 std::fs::canonicalize(cwd_dir).unwrap_or_else(|_| cwd_dir.to_path_buf()),
             );
             if cwd_clean != root_canon {
-                let joined = lexically_clean_fs_path(&cwd_clean.join(trimmed));
-                if let Some(from_cwd) = strip_repo_root_rel(&root_canon, &joined).or_else(|| {
-                    let via_ancestor = resolve_via_existing_fs_ancestor(&cwd_clean.join(trimmed));
-                    strip_repo_root_rel(&root_canon, &via_ancestor)
-                }) {
+                let cwd_raw = cwd_clean.join(&raw_rel);
+                let joined = lexically_clean_fs_path(&cwd_raw);
+                let cwd_uncollapsed = resolve_via_existing_fs_ancestor(&cwd_raw);
+                let cwd_lex_same = resolve_via_existing_fs_ancestor(&joined) == cwd_uncollapsed;
+                if let Some(from_cwd) = cwd_lex_same
+                    .then(|| strip_repo_root_rel(&root_canon, &joined))
+                    .flatten()
+                    .or_else(|| strip_repo_root_rel(&root_canon, &cwd_uncollapsed))
+                {
                     if starts_parent
                         || root_canon.starts_with(&cwd_clean)
                         || tree.raw_blob_hash(&from_cwd).is_some()
@@ -828,16 +840,16 @@ pub fn normalize_changed_path_for_repo(
                     {
                         from_cwd
                     } else {
-                        direct
+                        root_cand.unwrap_or(direct)
                     }
                 } else {
-                    direct
+                    root_cand.unwrap_or(direct)
                 }
             } else {
-                direct
+                root_cand.unwrap_or(direct)
             }
         } else {
-            direct
+            root_cand.unwrap_or(direct)
         }
     };
 
