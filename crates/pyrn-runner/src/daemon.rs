@@ -254,7 +254,6 @@ fn is_volatile_daemon_env_key(key: &str) -> bool {
         "PYTHONPYCACHEPREFIX",
         "PYTHONDONTWRITEBYTECODE",
         "COVERAGE_FILE",
-        "COVERAGE_CORE",
         "COV_CORE_SOURCE",
         "COV_CORE_CONFIG",
         "COV_CORE_DATAFILE",
@@ -519,11 +518,10 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         initial_env_addopts,
     );
 
-    let python_has_sysmon =
-        crate::isolation::python_supports_sys_monitoring(&cfg.project_root, &resolved_python);
-
     // Keep `spawn_spec.markers = None` so `pyrn_worker.py` preserves `pyproject.toml` `addopts -m`
     // as `default_markexpr`; `cfg.markers` is applied per run as the fallback when requests omit `-m`.
+    // Keep `cov_sysmon: true` so `apply_env_with_cov_branch` preserves explicit `COVERAGE_CORE`
+    // overrides on all Python versions while injecting default `sysmon` only on Python >= 3.12.
     let spawn_spec = WorkerSpawnSpec {
         project_root: cfg.project_root.clone(),
         python_exe: resolved_python,
@@ -534,7 +532,7 @@ pub async fn serve_daemon(cfg: DaemonServeConfig) -> Result<()> {
         sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
         cov_shard_dir: None,
-        cov_sysmon: python_has_sysmon, // Expose COVERAGE_CORE=sysmon on Python >= 3.12 so per-run cov works!
+        cov_sysmon: true,
         cov_branch: false,
         cov_source: Vec::new(),
         cov_include: Vec::new(),
@@ -1378,6 +1376,7 @@ async fn execute_daemon_run_locked(
             effective_env_addopts,
         );
         rt.spawn_spec.env_addopts_forwarded = true;
+        rt.spawn_spec.cov_branch = cov_branch;
         rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
         rt.spawn_spec.env_overrides = req_env_overrides.clone();
 

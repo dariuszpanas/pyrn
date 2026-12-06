@@ -280,6 +280,9 @@ pub(crate) fn merge_daemon_and_client_extra_args(
         merged.push(tok.clone());
         i += 1;
     }
+    if merged.is_empty() || client_args.starts_with(&merged) {
+        return client_args.to_vec();
+    }
     merged.extend_from_slice(client_args);
     merged
 }
@@ -313,13 +316,13 @@ pub async fn execute_unified_run_with_env(
             run_cfg.role,
             run_cfg.cache_dir.as_deref(),
         )
-        .await?
+        .await
         {
-            DaemonResponse::Status {
+            Ok(DaemonResponse::Status {
                 startup_contract: Some(defaults),
                 daemon_runtime_env_fp,
                 ..
-            } => {
+            }) => {
                 let defaults = *defaults;
                 let client_has_cfg = orig_client_config_file.is_some();
                 run_cfg.markers = run_cfg.markers.or(defaults.markers);
@@ -348,9 +351,9 @@ pub async fn execute_unified_run_with_env(
                     daemon_runtime_env_fp,
                 )
             }
-            DaemonResponse::Status {
+            Ok(DaemonResponse::Status {
                 marker_selection, ..
-            } => {
+            }) => {
                 if let Some(defaults) = marker_selection {
                     run_cfg.markers = run_cfg.markers.or(defaults.markers);
                 }
@@ -361,7 +364,9 @@ pub async fn execute_unified_run_with_env(
                 }
                 (None, None, None)
             }
-            other => bail!("unable to resolve daemon cache selection: {other:?}"),
+            Ok(other) => bail!("unable to resolve daemon cache selection: {other:?}"),
+            Err(err) if opts.cache => return Err(err),
+            Err(_) => (None, None, None),
         }
     } else {
         (None, None, None)
@@ -4075,6 +4080,12 @@ mod cas_config_tests {
                 "-vv".to_owned()
             ]
         );
+        let dedup_same = merge_daemon_and_client_extra_args(
+            &["--log-file=reports/run.log".to_owned()],
+            &["--log-file=reports/run.log".to_owned()],
+            false,
+        );
+        assert_eq!(dedup_same, vec!["--log-file=reports/run.log".to_owned()]);
 
         let mut report = empty_report(
             "warm-daemon",

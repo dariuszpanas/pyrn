@@ -1271,4 +1271,69 @@ async fn python_311_guards_default_coverage_core_and_fails_closed_without_sys_mo
         out2.report.tests_cached, 0,
         "Run 2 without sys.monitoring must have 0 CAS hits: {out2:?}"
     );
+
+    // 3. Warm daemon preserves explicit per-run `COVERAGE_CORE=pytrace` override even when
+    //    `sys.monitoring` is absent (`PRRT_kwDOV9gUg87AR0WB`)!
+    if python_has_coverage(&python) {
+        let cov_core_repo = temp.path().join("repo_daemon_cov_core");
+        let cov_core_cache = temp.path().join("cache_daemon_cov_core");
+        fs::create_dir_all(cov_core_repo.join("tests")).unwrap();
+        fs::write(
+            cov_core_repo.join("pytest.ini"),
+            "[pytest]\ntestpaths = tests\n",
+        )
+        .unwrap();
+        fs::write(
+            cov_core_repo.join("tests/test_cov_core.py"),
+            "import os\n\ndef test_explicit_cov_core_forwarded():\n    assert os.environ.get('COVERAGE_CORE') == 'pytrace'\n",
+        )
+        .unwrap();
+
+        let (d_handle, _) = start_daemon_with_cfg(DaemonServeConfig {
+            project_root: cov_core_repo.clone(),
+            python_exe: python.clone(),
+            config_file: None,
+            markers: None,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cov_core_cache.clone()),
+            sqlite_template: false,
+            extra_pytest_args: Vec::new(),
+        })
+        .await;
+
+        let mut cov_env = env_overrides.clone();
+        cov_env.insert("COVERAGE_CORE".to_owned(), "pytrace".to_owned());
+        let daemon_cov_out = execute_unified_run_with_env(
+            &UnifiedRunOptions {
+                run: RunConfig {
+                    project_root: cov_core_repo.clone(),
+                    python_exe: python.clone(),
+                    workers: Some(1),
+                    role: SlotRole::Verify,
+                    cache_dir: Some(cov_core_cache.clone()),
+                    cov_sysmon: true,
+                    test_timeout_secs: 20,
+                    env_overrides: cov_env.clone(),
+                    ..RunConfig::default()
+                },
+                daemon: true,
+                cache: false,
+                ..UnifiedRunOptions::default()
+            },
+            Some(&cov_env),
+        )
+        .await
+        .unwrap();
+        assert_eq!(daemon_cov_out.report.exit_code, 0, "{daemon_cov_out:?}");
+        assert_eq!(daemon_cov_out.report.passed, 1);
+        stop_daemon(
+            &cov_core_repo,
+            &cov_core_cache,
+            &python,
+            SlotRole::Verify,
+            d_handle,
+        )
+        .await;
+    }
 }
