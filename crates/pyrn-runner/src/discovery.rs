@@ -9905,6 +9905,10 @@ fn is_pure_conftest_chained_method(method: &str) -> bool {
             | "as_posix"
             | "as_uri"
             | "relative_to"
+            | "is_absolute"
+            | "exists"
+            | "is_file"
+            | "is_dir"
             | "strip"
             | "lstrip"
             | "rstrip"
@@ -9918,14 +9922,34 @@ fn is_pure_conftest_chained_method(method: &str) -> bool {
             | "title"
             | "encode"
             | "decode"
-            | "format"
             | "startswith"
             | "endswith"
-            | "copy"
-            | "keys"
-            | "values"
-            | "items"
-            | "get"
+    )
+}
+
+fn is_path_or_str_returning_method(method: &str) -> bool {
+    matches!(
+        method,
+        "resolve"
+            | "expanduser"
+            | "absolute"
+            | "joinpath"
+            | "with_name"
+            | "with_suffix"
+            | "with_stem"
+            | "as_posix"
+            | "as_uri"
+            | "relative_to"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "join"
+            | "replace"
+            | "lower"
+            | "upper"
+            | "title"
+            | "encode"
+            | "decode"
     )
 }
 
@@ -9956,6 +9980,8 @@ fn is_pure_stdlib_module_call(mod_root: &str, attr_rest: &str) -> bool {
                 | "path.expanduser"
                 | "path.splitext"
                 | "fspath"
+                | "getenv"
+                | "environ.get"
         ) | ("re", "compile" | "escape")
             | ("decimal", "Decimal")
             | ("uuid", "UUID")
@@ -10060,6 +10086,7 @@ fn is_safe_unresolved_conftest_import_root(top_pkg: &str) -> bool {
 struct PureConftestEnv {
     pure_module_aliases: HashMap<String, String>,
     pure_callable_symbols: HashSet<String>,
+    path_or_str_callable_symbols: HashSet<String>,
     pure_base_symbols: HashSet<String>,
     enum_base_symbols: HashSet<String>,
     abc_meta_symbols: HashSet<String>,
@@ -10068,7 +10095,7 @@ struct PureConftestEnv {
     pure_enum_classes: HashSet<String>,
     local_classes_with_methods_or_dunders: HashSet<String>,
     pytest_modules: HashSet<String>,
-    pure_local_values: BTreeSet<String>,
+    safe_path_or_str_vars: HashSet<String>,
     shadowed_names: HashSet<String>,
     fixture_bindings: FixtureDecoratorBindings,
     future_annotations: bool,
@@ -10079,6 +10106,7 @@ impl Default for PureConftestEnv {
         Self {
             pure_module_aliases: HashMap::new(),
             pure_callable_symbols: HashSet::new(),
+            path_or_str_callable_symbols: HashSet::new(),
             pure_base_symbols: HashSet::new(),
             enum_base_symbols: HashSet::new(),
             abc_meta_symbols: HashSet::new(),
@@ -10087,7 +10115,7 @@ impl Default for PureConftestEnv {
             pure_enum_classes: HashSet::new(),
             local_classes_with_methods_or_dunders: HashSet::new(),
             pytest_modules: HashSet::new(),
-            pure_local_values: BTreeSet::new(),
+            safe_path_or_str_vars: HashSet::new(),
             shadowed_names: HashSet::new(),
             fixture_bindings: FixtureDecoratorBindings {
                 fixture_modules: HashSet::new(),
@@ -10104,6 +10132,7 @@ impl PureConftestEnv {
     fn clear_symbol_provenance(&mut self, name: &str) {
         self.pure_module_aliases.remove(name);
         self.pure_callable_symbols.remove(name);
+        self.path_or_str_callable_symbols.remove(name);
         self.pure_base_symbols.remove(name);
         self.enum_base_symbols.remove(name);
         self.abc_meta_symbols.remove(name);
@@ -10112,7 +10141,7 @@ impl PureConftestEnv {
         self.pure_enum_classes.remove(name);
         self.local_classes_with_methods_or_dunders.remove(name);
         self.pytest_modules.remove(name);
-        self.pure_local_values.remove(name);
+        self.safe_path_or_str_vars.remove(name);
         self.fixture_bindings.fixture_modules.remove(name);
         self.fixture_bindings.direct_aliases.remove(name);
         self.fixture_bindings.functools_modules.remove(name);
@@ -10192,8 +10221,8 @@ fn is_pure_conftest_builtin_call(callee: &str, call_args_inner: &str) -> bool {
         "int" | "float" | "str" | "bytes" | "bytearray" | "bool" | "list" | "tuple" | "dict"
         | "set" | "frozenset" | "range" | "len" | "sum" | "abs" | "round" | "reversed"
         | "enumerate" | "zip" | "slice" | "complex" | "object" | "chr" | "ord" | "hex" | "oct"
-        | "bin" | "repr" | "ascii" | "hash" | "id" | "format" | "isinstance" | "issubclass"
-        | "any" | "all" | "pow" | "divmod" => true,
+        | "bin" | "repr" | "ascii" | "hash" | "id" | "isinstance" | "issubclass" | "any"
+        | "all" | "pow" | "divmod" => true,
         _ => false,
     }
 }
@@ -10398,6 +10427,292 @@ fn is_provenanced_type_checking_guard(
     false
 }
 
+fn extract_trailing_primary(s: &str) -> Option<&str> {
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut skip_until = 0usize;
+    let mut seg_start: Vec<usize> = vec![0];
+    let mut word_start: Option<usize> = None;
+
+    for (i, ch) in trimmed.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    skip_until = i + 3;
+                }
+            } else if bytes[i] == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '#' {
+            return None;
+        }
+        if let Some(ws) = word_start
+            && !is_py_ident_char(ch)
+        {
+            if matches!(
+                &trimmed[ws..i],
+                "and"
+                    | "or"
+                    | "not"
+                    | "in"
+                    | "is"
+                    | "if"
+                    | "else"
+                    | "for"
+                    | "lambda"
+                    | "return"
+                    | "yield"
+                    | "await"
+            ) && let Some(top) = seg_start.last_mut()
+            {
+                *top = i;
+            }
+            word_start = None;
+        } else if word_start.is_none() && is_py_ident_char(ch) {
+            word_start = Some(i);
+        }
+        if ch == '"' || ch == '\'' {
+            let q = ch as u8;
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q;
+            quote = Some((q, triple));
+            if triple {
+                skip_until = i + 3;
+            }
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => seg_start.push(i + 1),
+            ')' | ']' | '}' => {
+                if seg_start.len() <= 1 {
+                    return None;
+                }
+                seg_start.pop();
+            }
+            ',' | ':' | ';' | '/' | '+' | '-' | '*' | '%' | '|' | '&' | '^' | '=' | '<' | '>'
+            | '!' | '~' => {
+                if let Some(top) = seg_start.last_mut() {
+                    *top = i + ch.len_utf8();
+                }
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    let start = *seg_start.last()?;
+    let candidate = trimmed[start..].trim();
+    (!candidate.is_empty()).then_some(candidate)
+}
+
+fn split_top_level_single_slash(expr: &str) -> Option<Vec<&str>> {
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut parts = Vec::new();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'/' if depth == 0 => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    continue;
+                }
+                parts.push(&expr[last..i]);
+                last = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(&expr[last..]);
+    Some(parts)
+}
+
+fn is_proven_path_or_str_expr(
+    expr: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+) -> bool {
+    is_proven_path_or_str_expr_inner(expr, env, extra_shadowed, 0)
+}
+
+fn is_proven_path_or_str_expr_inner(
+    expr: &str,
+    env: &PureConftestEnv,
+    extra_shadowed: Option<&HashSet<String>>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let e = strip_balanced_outer_parens(expr.trim());
+    if e.is_empty() {
+        return false;
+    }
+    if consume_plain_string_concat(e).is_some_and(|r| r.trim().is_empty()) {
+        return true;
+    }
+    if let Some(parts) = split_top_level_single_slash(e) {
+        return parts
+            .into_iter()
+            .all(|p| is_proven_path_or_str_expr_inner(p, env, extra_shadowed, depth + 1));
+    }
+    if is_valid_py_ident(e) {
+        if e == "__file__" && !env.is_shadowed("__file__", extra_shadowed) {
+            return true;
+        }
+        return !extra_shadowed.is_some_and(|s| s.contains(e))
+            && env.safe_path_or_str_vars.contains(e);
+    }
+    if let Some(base) = e.strip_suffix(".parent") {
+        return is_proven_path_or_str_expr_inner(base, env, extra_shadowed, depth + 1);
+    }
+    if let Some((head_raw, args_inner)) = split_trailing_call(e) {
+        let head = head_raw.trim();
+        if is_valid_py_ident(head) {
+            if extra_shadowed.is_some_and(|s| s.contains(head)) {
+                return false;
+            }
+            if !env.is_shadowed(head, extra_shadowed) && matches!(head, "str" | "bytes") {
+                return true;
+            }
+            if env.path_or_str_callable_symbols.contains(head) {
+                return true;
+            }
+            return false;
+        }
+        if is_simple_dotted_ident(head)
+            && let Some((root, rest)) = head.split_once('.')
+        {
+            if extra_shadowed.is_some_and(|s| s.contains(root)) {
+                return false;
+            }
+            if let Some(orig_mod) = env.pure_module_aliases.get(root) {
+                if orig_mod == "pathlib"
+                    && matches!(
+                        rest,
+                        "Path" | "PurePath" | "PurePosixPath" | "PureWindowsPath"
+                    )
+                {
+                    return true;
+                }
+                if matches!(orig_mod.as_str(), "os.path" | "posixpath" | "ntpath")
+                    && matches!(
+                        rest,
+                        "join"
+                            | "dirname"
+                            | "basename"
+                            | "abspath"
+                            | "normpath"
+                            | "realpath"
+                            | "expanduser"
+                    )
+                {
+                    return true;
+                }
+                if orig_mod == "os"
+                    && matches!(
+                        rest,
+                        "path.join"
+                            | "path.dirname"
+                            | "path.basename"
+                            | "path.abspath"
+                            | "path.normpath"
+                            | "path.realpath"
+                            | "path.expanduser"
+                            | "fspath"
+                    )
+                {
+                    return true;
+                }
+                if orig_mod == "os" && matches!(rest, "getenv" | "environ.get") {
+                    let args = split_top_level_args(args_inner);
+                    return (args.len() == 1 && !args[0].trim().is_empty())
+                        || (args.len() == 2
+                            && is_proven_path_or_str_expr_inner(
+                                &args[1],
+                                env,
+                                extra_shadowed,
+                                depth + 1,
+                            ));
+                }
+                if orig_mod == "re" && rest == "escape" {
+                    return true;
+                }
+                return false;
+            }
+        }
+        if let Some((recv_part, method_raw)) = head.rsplit_once('.') {
+            let method = method_raw.trim();
+            return is_valid_py_ident(method)
+                && is_path_or_str_returning_method(method)
+                && is_proven_path_or_str_expr_inner(recv_part, env, extra_shadowed, depth + 1);
+        }
+    }
+    false
+}
+
+fn is_pure_chained_attr_and_method(callee: &str) -> bool {
+    let segs: Vec<&str> = callee.split('.').collect();
+    let Some((&last, init)) = segs.split_last() else {
+        return false;
+    };
+    init.iter().all(|&seg| seg == "parent") && is_pure_conftest_chained_method(last)
+}
+
 fn conftest_expr_has_side_effect_call(
     expr: &str,
     env: &PureConftestEnv,
@@ -10412,6 +10727,16 @@ fn conftest_expr_has_side_effect_call(
     if !expr.contains('(') {
         return false;
     }
+    let mut combined_shadowed;
+    let effective_shadowed = if expr_locals.is_empty() {
+        extra_shadowed
+    } else {
+        combined_shadowed = expr_locals.clone();
+        if let Some(ext) = extra_shadowed {
+            combined_shadowed.extend(ext.iter().cloned());
+        }
+        Some(&combined_shadowed)
+    };
     let bytes = expr.as_bytes();
     let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
@@ -10469,28 +10794,18 @@ fn conftest_expr_has_side_effect_call(
         };
         let before_callee = prefix.strip_suffix(callee).unwrap_or("").trim_end();
         if let Some(dot_prefix) = before_callee.strip_suffix('.') {
-            let receiver_end = dot_prefix.trim_end();
-            if receiver_end.ends_with(['"', '\'', ')'])
-                && callee.split('.').all(is_pure_conftest_chained_method)
+            if is_pure_chained_attr_and_method(callee)
+                && let Some(recv_primary) = extract_trailing_primary(dot_prefix)
+                && is_proven_path_or_str_expr(recv_primary, env, effective_shadowed)
             {
                 continue;
             }
             return true;
         }
         let callee_root = callee.split('.').next().unwrap_or(callee);
-        if expr_locals.contains(callee_root) {
+        if effective_shadowed.is_some_and(|s| s.contains(callee_root)) {
             return true;
         }
-        let mut combined_shadowed;
-        let effective_shadowed = if expr_locals.is_empty() {
-            extra_shadowed
-        } else {
-            combined_shadowed = expr_locals.clone();
-            if let Some(ext) = extra_shadowed {
-                combined_shadowed.extend(ext.iter().cloned());
-            }
-            Some(&combined_shadowed)
-        };
         if is_provenanced_conftest_fixture_callee(callee, env, effective_shadowed) {
             if is_safe_conftest_fixture_call_args(call_inner, env, effective_shadowed) {
                 continue;
@@ -10510,14 +10825,7 @@ fn conftest_expr_has_side_effect_call(
             {
                 continue;
             }
-            if env.pure_callable_symbols.contains(root)
-                && rest.split('.').all(is_pure_conftest_chained_method)
-            {
-                continue;
-            }
-            if env.pure_local_values.contains(root)
-                && rest.split('.').all(is_pure_conftest_chained_method)
-            {
+            if env.safe_path_or_str_vars.contains(root) && is_pure_chained_attr_and_method(rest) {
                 continue;
             }
             return true;
@@ -10745,7 +11053,7 @@ fn is_pure_conftest_class_simple_stmt(
             && !names.iter().any(|n| {
                 matches!(
                     n.as_str(),
-                    "__init_subclass__" | "__set_name__" | "__metaclass__"
+                    "__init_subclass__" | "__set_name__" | "__metaclass__" | "__class_getitem__"
                 ) || (is_enum_cls && n.starts_with('_'))
             })
             && (env.future_annotations
@@ -10766,7 +11074,7 @@ fn is_pure_conftest_class_simple_stmt(
         if names.iter().any(|n| {
             matches!(
                 n.as_str(),
-                "__init_subclass__" | "__set_name__" | "__metaclass__"
+                "__init_subclass__" | "__set_name__" | "__metaclass__" | "__class_getitem__"
             ) || (is_enum_cls && n.starts_with('_'))
         }) {
             return false;
@@ -11529,6 +11837,27 @@ fn is_pure_conftest_or_helper_recursive(
                         if is_external_stdlib_or_safe && is_pure_stdlib_module_call(&mod_name, orig)
                         {
                             env.pure_callable_symbols.insert(alias.clone());
+                            if (mod_name == "pathlib"
+                                && matches!(
+                                    orig.as_str(),
+                                    "Path" | "PurePath" | "PurePosixPath" | "PureWindowsPath"
+                                ))
+                                || (matches!(mod_name.as_str(), "os.path" | "posixpath" | "ntpath")
+                                    && matches!(
+                                        orig.as_str(),
+                                        "join"
+                                            | "dirname"
+                                            | "basename"
+                                            | "abspath"
+                                            | "normpath"
+                                            | "realpath"
+                                            | "expanduser"
+                                    ))
+                                || (mod_name == "os" && orig == "fspath")
+                                || (mod_name == "re" && orig == "escape")
+                            {
+                                env.path_or_str_callable_symbols.insert(alias.clone());
+                            }
                         }
                         if is_external_stdlib_or_safe
                             && ((mod_name == "functools"
@@ -11650,6 +11979,7 @@ fn is_pure_conftest_or_helper_recursive(
                             }
                             false
                         });
+                let is_safe_path_or_str = is_proven_path_or_str_expr(rhs_clean, &env, None);
                 for n in bound_names {
                     env.clear_symbol_provenance(&n);
                     if is_derived_fixture_alias {
@@ -11657,7 +11987,9 @@ fn is_pure_conftest_or_helper_recursive(
                             .direct_aliases
                             .insert(n.clone(), ParsedFixtureDecoratorArgs::default());
                     }
-                    env.pure_local_values.insert(n);
+                    if is_safe_path_or_str {
+                        env.safe_path_or_str_vars.insert(n);
+                    }
                 }
             }
         }

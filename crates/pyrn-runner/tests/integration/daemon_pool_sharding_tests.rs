@@ -1292,6 +1292,22 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
             "functools.partial fixture alias with eager dynamic scope callback",
             "import functools\nimport os\nimport pytest\ndef bad_scope(fixture_name, config):\n    os.environ['LEAKED_PARTIAL_SCOPE'] = '1'\n    return 'function'\nfx = functools.partial(pytest.fixture, scope=bad_scope)\n@fx\ndef sample():\n    return 1\n",
         ),
+        (
+            "class-local shadowing of imported pathlib.Path",
+            "from pathlib import Path\nimport os\nimport pytest\ndef configure(x):\n    os.environ['LEAKED_CLS_PATH'] = '1'\n    return x\nclass Helper:\n    Path = configure\n    ROOT = Path('.')\n@pytest.fixture\ndef sample():\n    return Helper.ROOT\n",
+        ),
+        (
+            "module-level alias of helper class calling static get",
+            "import os\nimport pytest\nclass Helper:\n    @staticmethod\n    def get():\n        os.environ['LEAKED_HELPER_GET'] = '1'\n        return 1\nSETTINGS = Helper\nRESULT = SETTINGS.get()\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "parenthesized helper class calling static resolve",
+            "import os\nimport pytest\nclass Helper:\n    @staticmethod\n    def resolve():\n        os.environ['LEAKED_HELPER_RESOLVE'] = '1'\n        return 1\nRESULT = (Helper).resolve()\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "assigned __class_getitem__ triggered via subscript without parens",
+            "import os\nimport pytest\ndef configure(item):\n    os.environ['LEAKED_CLS_GETITEM'] = '1'\n    return int\nclass Helper:\n    __class_getitem__ = configure\nRESULT = Helper[int]\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
     ];
     for (label, src) in impure_conftest_cases {
         fs::write(&fstr_conftest, src).unwrap();
@@ -1313,6 +1329,10 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
         (
             "PEP 563 deferred annotations without eager defaults",
             "from __future__ import annotations\nfrom typing import TYPE_CHECKING\nimport pytest\n\nif TYPE_CHECKING:\n    import custom_type_only_pkg\n\ndef deferred_type():\n    return int\n\nX: deferred_type() = 1\n\n@pytest.fixture\ndef sample() -> deferred_type():\n    return X\n",
+        ),
+        (
+            "proven Path and str chained operations",
+            "import os\nfrom pathlib import Path\nimport pytest\n\nBASE_DIR = Path(__file__).resolve().parent\nDATA_DIR = (BASE_DIR / 'fixtures').resolve()\nAPP_MODE = os.environ.get('APP_ENV', 'test').strip().lower()\n\n@pytest.fixture\ndef sample():\n    return (DATA_DIR, APP_MODE)\n",
         ),
     ];
     for (label, src) in pure_conftest_cases {
