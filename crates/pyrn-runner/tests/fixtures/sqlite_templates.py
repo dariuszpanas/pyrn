@@ -110,6 +110,25 @@ elif scenario == "reset":
         cursor.execute("INSERT INTO schema_marker VALUES ('test mutation')")
     worker._reset_sqlite_from_template_if_active(str(base))
     assert marker_values() == [("initial_initial",)]
+    # Even if >=8 newer `_v3_migrate_*` snapshots run cleanup (or another worker unlinks the disk
+    # `.sqlite3` file), local `_pyrn_sqlite_snapshot` protection + in-memory reset source must
+    # preserve seeded rows across between-unit resets (regression for PR #167 review).
+    active_tpl = conn._pyrn_sqlite_snapshot[0]
+    assert active_tpl.is_file()
+    for idx in range(10):
+        mig_snap = root / f"template_v3_migrate_{idx:064x}.sqlite3"
+        mig_snap.write_bytes(b"migrate-snapshot")
+    worker._cleanup_stale_sqlite_templates(str(base), max_keep=3)
+    assert active_tpl.is_file(), "active create snapshot must survive migrate churn and local protection"
+    assert len(list(root.glob("template_v3_migrate_*.sqlite3"))) == 3
+    # Simulate cross-worker eviction unlinking the `.sqlite3` file from disk completely:
+    active_tpl.unlink()
+    assert not active_tpl.is_file()
+    with conn.cursor() as cursor:
+        cursor.execute("DELETE FROM schema_marker")
+    assert marker_values() == []
+    worker._reset_sqlite_from_template_if_active(str(base))
+    assert marker_values() == [("initial_initial",)]
     with conn.cursor() as cursor:
         cursor.execute("INSERT INTO schema_marker VALUES ('must survive')")
     settings.SCHEMA_LABEL = "changed"
