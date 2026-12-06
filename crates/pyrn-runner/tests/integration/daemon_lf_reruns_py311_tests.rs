@@ -406,7 +406,254 @@ async fn lf_persists_collection_errors_clears_on_cas_hit_and_ignores_synthetic_t
         "{warm_lf_fixed:?}"
     );
     assert!(LastFailedStore::load(&layout.last_failed_path).is_empty());
+
+    // 2b. Regression for PRRT_kwDOV9gUg87AR54E: when a broken file is fixed to collect ZERO tests,
+    // `--lf --lfnf=none` (both warm daemon and cold) must clear its whole-file failure marker so
+    // subsequent `--lf --lfnf=none` calls do not re-select the file indefinitely; meanwhile `-k`
+    // deselection of real tests must NOT prematurely clear a whole-file failure marker.
+    fs::write(repo.join("tests/test_broken.py"), "def broken(:\n").unwrap();
+    let warm_broken_again = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: true,
+        cache: false,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(warm_broken_again.report.exit_code, 2);
+    assert!(
+        LastFailedStore::load(&layout.last_failed_path)
+            .failed_files()
+            .contains("tests/test_broken.py")
+    );
+
+    // Fix syntax with a test that is deselected by `-k` -> marker must remain until tests run or
+    // the file genuinely collects zero tests.
+    fs::write(
+        repo.join("tests/test_broken.py"),
+        "def test_unselected():\n    assert False\n",
+    )
+    .unwrap();
+    let warm_deselected = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cache.clone()),
+            last_failed: true,
+            last_failed_no_failures: LastFailedNoFailures::None,
+            keyword: Some("definitely_unmatched_keyword".to_owned()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: true,
+        cache: false,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(warm_deselected.report.deselected, 1, "{warm_deselected:?}");
+    assert!(
+        LastFailedStore::load(&layout.last_failed_path)
+            .failed_files()
+            .contains("tests/test_broken.py"),
+        "deselected tests must not clear whole-file collection-error marker"
+    );
+
+    // Fix `tests/test_broken.py` to a valid helper module with zero tests -> warm `--lf --lfnf=none`
+    // must clear `"tests/test_broken.py"` and the next `--lf --lfnf=none` must select nothing!
+    fs::write(repo.join("tests/test_broken.py"), "HELPER_CONSTANT = 42\n").unwrap();
+    let warm_lf_zero = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cache.clone()),
+            last_failed: true,
+            last_failed_no_failures: LastFailedNoFailures::None,
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: true,
+        cache: false,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            warm_lf_zero.report.exit_code,
+            warm_lf_zero.report.total_collected
+        ),
+        (0, 0),
+        "{warm_lf_zero:?}"
+    );
+    assert!(
+        LastFailedStore::load(&layout.last_failed_path).is_empty(),
+        "warm --lf on zero-test fixed file must clear whole-file collection-error marker"
+    );
+    let warm_lf_after_zero = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cache.clone()),
+            last_failed: true,
+            last_failed_no_failures: LastFailedNoFailures::None,
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: true,
+        cache: false,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            warm_lf_after_zero.report.exit_code,
+            warm_lf_after_zero.report.total_collected,
+            warm_lf_after_zero.report.worker_stats.len(),
+        ),
+        (0, 0, 0),
+        "subsequent warm --lf --lfnf=none must short-circuit without dispatching workers: {warm_lf_after_zero:?}"
+    );
     stop_daemon(&repo, &cache, &python, SlotRole::Verify, handle).await;
+
+    // Verify unified `--cache --lf --lfnf=none` also clears a zero-test fixed file and short-circuits!
+    let cas_zero_cache = temp.path().join("cas_zero_cache");
+    let cas_zero_layout =
+        CacheLayout::prepare(Some(&cas_zero_cache), SlotRole::Verify, &repo, &python, "").unwrap();
+    fs::write(repo.join("tests/test_broken.py"), "def broken_cas(:\n").unwrap();
+    let cas_broken_zero = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cas_zero_cache.clone()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: false,
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(cas_broken_zero.report.exit_code, 2);
+    assert!(
+        LastFailedStore::load(&cas_zero_layout.last_failed_path)
+            .failed_files()
+            .contains("tests/test_broken.py")
+    );
+    fs::write(repo.join("tests/test_broken.py"), "HELPER_CONSTANT = 42\n").unwrap();
+    let cas_lf_zero = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cas_zero_cache.clone()),
+            last_failed: true,
+            last_failed_no_failures: LastFailedNoFailures::None,
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: false,
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            cas_lf_zero.report.exit_code,
+            cas_lf_zero.report.total_collected
+        ),
+        (0, 0)
+    );
+    assert!(LastFailedStore::load(&cas_zero_layout.last_failed_path).is_empty());
+    let cas_lf_after_zero = execute_unified_run(&UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            cache_dir: Some(cas_zero_cache.clone()),
+            last_failed: true,
+            last_failed_no_failures: LastFailedNoFailures::None,
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: false,
+        cache: true,
+        ..UnifiedRunOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        cas_lf_after_zero.report.worker_limit_reason,
+        "last_failed_none"
+    );
+
+    // Verify cold `execute_cold_run` `--lf --lfnf=none` also clears a zero-test fixed file!
+    fs::write(repo.join("tests/test_broken.py"), "def broken_cold(:\n").unwrap();
+    let cold_broken_zero = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(cold_broken_zero.exit_code, 1);
+    assert!(
+        LastFailedStore::load(&layout.last_failed_path)
+            .failed_files()
+            .contains("tests/test_broken.py")
+    );
+    fs::write(repo.join("tests/test_broken.py"), "HELPER_CONSTANT = 42\n").unwrap();
+    let cold_lf_zero = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache.clone()),
+        last_failed: true,
+        last_failed_no_failures: LastFailedNoFailures::None,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (cold_lf_zero.exit_code, cold_lf_zero.total_collected),
+        (0, 0)
+    );
+    assert!(
+        LastFailedStore::load(&layout.last_failed_path).is_empty(),
+        "cold --lf on zero-test fixed file must clear whole-file collection-error marker"
+    );
+    fs::write(
+        repo.join("tests/test_broken.py"),
+        "def test_recovered():\n    assert True\n",
+    )
+    .unwrap();
 
     // 3. 100% CAS hit (`cold+cas`) must clear stale `last_failed.json` entries!
     let cas_opts = UnifiedRunOptions {

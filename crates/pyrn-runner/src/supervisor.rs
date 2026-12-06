@@ -1604,13 +1604,9 @@ async fn execute_cold_run_inner(
             &report.collection_errors,
             ran_partial_subset,
         );
-        if ran_partial_subset && !report.empty_collected_files.is_empty() {
-            let empty_paths: Vec<String> = report
-                .empty_collected_files
-                .iter()
-                .map(|e| e.file_path.clone())
-                .collect();
-            last_failed_store.clear_clean_empty_files(&empty_paths, &report.collection_errors);
+        if ran_partial_subset && !report.zero_test_files.is_empty() {
+            last_failed_store
+                .clear_clean_empty_files(&report.zero_test_files, &report.collection_errors);
         }
         last_failed_store.save(&cache.last_failed_path);
     }
@@ -1700,6 +1696,7 @@ struct PoolExecState {
     shared_traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     shared_collect_errors: Arc<Mutex<Vec<String>>>,
     shared_empty_files: Arc<Mutex<Vec<EmptyCollectedFile>>>,
+    shared_zero_test_files: Arc<Mutex<BTreeSet<String>>>,
     shared_dynamic_plugin: Arc<AtomicBool>,
     shared_session_finalization: Arc<AtomicBool>,
     shared_deselected: Arc<AtomicUsize>,
@@ -1792,6 +1789,7 @@ impl PoolExecState {
             shared_traces: Arc::new(Mutex::new(Vec::new())),
             shared_collect_errors: Arc::new(Mutex::new(Vec::new())),
             shared_empty_files: Arc::new(Mutex::new(Vec::new())),
+            shared_zero_test_files: Arc::new(Mutex::new(BTreeSet::new())),
             shared_dynamic_plugin: Arc::new(AtomicBool::new(false)),
             shared_session_finalization: Arc::new(AtomicBool::new(false)),
             shared_deselected: Arc::new(AtomicUsize::new(0)),
@@ -1832,6 +1830,7 @@ impl PoolExecState {
         let trace_store = Arc::clone(&self.shared_traces);
         let col_errs = Arc::clone(&self.shared_collect_errors);
         let empty_files_store = Arc::clone(&self.shared_empty_files);
+        let zero_test_files_store = Arc::clone(&self.shared_zero_test_files);
         let dyn_plugin_flag = Arc::clone(&self.shared_dynamic_plugin);
         let session_finalization_flag = Arc::clone(&self.shared_session_finalization);
         let desel = Arc::clone(&self.shared_deselected);
@@ -1869,6 +1868,7 @@ impl PoolExecState {
                 trace_store,
                 col_errs,
                 empty_files_store,
+                zero_test_files_store,
                 dyn_plugin_flag,
                 session_finalization_flag,
                 desel,
@@ -2412,6 +2412,10 @@ impl PoolExecState {
                 .or_insert(ecf);
         }
         let empty_collected_files: Vec<EmptyCollectedFile> = empty_by_path.into_values().collect();
+        let zero_test_files: Vec<String> = {
+            let mut g = self.shared_zero_test_files.lock().await;
+            std::mem::take(&mut *g).into_iter().collect()
+        };
         let dynamic_plugin_registered = self.shared_dynamic_plugin.load(Ordering::Acquire);
 
         let report = RunReport {
@@ -2465,6 +2469,7 @@ impl PoolExecState {
             daemon_startup_contract: None,
             daemon_startup_env: None,
             empty_collected_files,
+            zero_test_files,
             empty_collection_cached: 0,
             dynamic_plugin_registered,
             session_finalization_required: Some(
@@ -2957,6 +2962,7 @@ async fn run_worker_loop(
     traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     collect_errors: Arc<Mutex<Vec<String>>>,
     empty_files_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
+    zero_test_files_store: Arc<Mutex<BTreeSet<String>>>,
     dynamic_plugin_flag: Arc<AtomicBool>,
     session_finalization_flag: Arc<AtomicBool>,
     deselected_counter: Arc<AtomicUsize>,
@@ -3169,6 +3175,7 @@ async fn run_worker_loop(
                         deselected,
                         collect_ms,
                         empty_files,
+                        zero_test_files,
                         dynamic_plugin_registered,
                         ..
                     } => {
@@ -3179,6 +3186,9 @@ async fn run_worker_loop(
                         }
                         if !empty_files.is_empty() {
                             empty_files_store.lock().await.extend(empty_files);
+                        }
+                        if !zero_test_files.is_empty() {
+                            zero_test_files_store.lock().await.extend(zero_test_files);
                         }
                         progress.on_unit_collected(nodeids.len());
                         if collect_only && !nodeids.is_empty() {
@@ -4100,6 +4110,7 @@ pub fn empty_report(
         daemon_startup_contract: None,
         daemon_startup_env: None,
         empty_collected_files: Vec::new(),
+        zero_test_files: Vec::new(),
         empty_collection_cached: 0,
         dynamic_plugin_registered: false,
         session_finalization_required: Some(false),
