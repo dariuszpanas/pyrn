@@ -64,6 +64,7 @@ fn cli_plan_and_run_tia_normalize_changed_paths_and_catch_failing_test_edits() {
     .unwrap();
 
     let abs_billing = root.join("tests").join("test_billing.py");
+    #[allow(unused_mut)]
     let mut raw_variants = vec![
         "tests/./test_billing.py".to_owned(),
         "tests//test_billing.py".to_owned(),
