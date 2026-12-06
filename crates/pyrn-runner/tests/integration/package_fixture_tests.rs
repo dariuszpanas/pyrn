@@ -1773,3 +1773,716 @@ def resource():
         "global-imported autouse package fixture must tear down once: {events:?}"
     );
 }
+
+#[test]
+fn startup_hook_helper_mutations_fail_closed_and_unrelated_helpers_stay_parallel() {
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path();
+
+    write_repo_file(repo, "plugs/__init__.py", "");
+    write_repo_file(
+        repo,
+        "plugs/mut_helper.py",
+        r#"import sys
+
+def install(mod_name: str, obj: object) -> None:
+    setattr(sys.modules[mod_name], "resource", obj)
+
+def clean_fn() -> int:
+    return 42
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/reexport_helper.py",
+        "from plugs.mut_helper import install\n",
+    );
+    write_repo_file(
+        repo,
+        "plugs/reexport_mod.py",
+        r#"from plugs import mut_helper
+import plugs.mut_helper as mh
+
+def clean_fn() -> int:
+    return 1
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/reexport_mod2.py",
+        "from plugs.reexport_mod import mut_helper\n",
+    );
+    write_repo_file(
+        repo,
+        "plugs/hook_rebind.py",
+        r#"def rebind() -> None:
+    global pytest_plugins
+    pytest_plugins = ("other",)
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/dyn_addoption.py",
+        r#"def pytest_addoption(parser) -> None:
+    global resource
+    resource = 1
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/clean_addoption.py",
+        r#"def pytest_addoption(parser) -> None:
+    parser.addoption("--flag", action="store_true")
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/cyc_cf_helper.py",
+        r#"from tests.cycle_conftest_named.conftest import _mut
+
+def run() -> None:
+    _mut()
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/cyc_cf_local_helper.py",
+        r#"def run() -> None:
+    from tests.cycle_conftest_local_named.conftest import _mut
+    _mut()
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/cyc_a.py",
+        r#"import sys
+from plugs.cyc_b import helper
+
+def run() -> None:
+    helper()
+
+def mutate(mod_name: str) -> None:
+    setattr(sys.modules[mod_name], "resource", object())
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/cyc_b.py",
+        r#"from plugs.cyc_a import mutate
+
+def helper() -> None:
+    mutate("tests.cycle_mutual_a.conftest")
+
+def clean() -> int:
+    return 1
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/conftest_writer.py",
+        r#"def touch() -> None:
+    import tests.imported_conftest_write.conftest as cf
+    cf.resource = object()
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/session_helper_global.py",
+        r#"_LAST = None
+
+def _reset() -> None:
+    global _LAST
+    _LAST = None
+
+def pytest_configure(config) -> None:
+    _reset()
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/session_helper_setattr.py",
+        r#"import sys
+
+def _mut(mod_name: str) -> None:
+    setattr(sys.modules[mod_name], "resource", object())
+
+def pytest_configure(config) -> None:
+    _mut("tests.plug_helper_setattr.conftest")
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/session_helper_plugins_global.py",
+        r#"def _rebind() -> None:
+    global pytest_plugins
+    pytest_plugins = ("other",)
+
+def pytest_configure(config) -> None:
+    _rebind()
+"#,
+    );
+
+    let parallel_cases: &[(&str, &str)] = &[
+        (
+            "unrelated_autouse_fixture_global",
+            r#"import pytest
+_flag = False
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "unit: unit")
+
+@pytest.fixture(autouse=True)
+def _fx():
+    global _flag
+    _flag = True
+"#,
+        ),
+        (
+            "sessionfinish_only_helper_global",
+            r#"_flag = False
+
+def _cleanup():
+    global _flag
+    _flag = False
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "unit: unit")
+
+def pytest_sessionfinish(session, exitstatus):
+    _cleanup()
+"#,
+        ),
+        (
+            "fstring_literal_text_only",
+            r#"def _h():
+    global resource
+    resource = 1
+
+def pytest_configure(config):
+    _ = f"literal text mentioning _h without interpolation"
+    _ = f"{{_h()}}"
+"#,
+        ),
+        (
+            "drf_optional_dep_local_import",
+            r#"def pytest_configure(config):
+    try:
+        import nonexistent_optional_dep
+    except ImportError:
+        pass
+"#,
+        ),
+        (
+            "clean_symbol_from_mut_helper",
+            "from plugs.mut_helper import clean_fn\n\ndef pytest_configure(config):\n    assert clean_fn() == 42\n",
+        ),
+        (
+            "unused_mut_module_import",
+            "import plugs.mut_helper\n\ndef pytest_configure(config):\n    x = 1\n",
+        ),
+        (
+            "plug_helper_ordinary_global",
+            "pytest_plugins = ('plugs.session_helper_global',)\n",
+        ),
+        (
+            "sys_modules_get_unrelated_read",
+            "import sys\n\ndef pytest_configure(config):\n    if sys.modules.get('django'):\n        pass\n",
+        ),
+        (
+            "clean_from_reexport_mod",
+            "from plugs.reexport_mod import clean_fn\n\ndef pytest_configure(config):\n    assert clean_fn() == 1\n",
+        ),
+        (
+            "imported_clean_addoption",
+            "from plugs.clean_addoption import pytest_addoption\n",
+        ),
+        (
+            "cycle_mutual_clean_symbol",
+            "from plugs.cyc_b import clean\n\ndef pytest_configure(config):\n    assert clean() == 1\n",
+        ),
+    ];
+
+    let fail_closed_cases: &[(&str, &str)] = &[
+        (
+            "helper_before_configure",
+            "def _install():\n    global resource\n    from shared_fixtures import resource\n\ndef pytest_configure(config):\n    _install()\n",
+        ),
+        (
+            "helper_after_configure",
+            "def pytest_configure(config):\n    _install()\n\ndef _install():\n    global resource\n    from shared_fixtures import resource\n",
+        ),
+        (
+            "addoption_helper_after",
+            "def pytest_addoption(parser):\n    _install()\n\ndef _install():\n    global resource\n    from shared_fixtures import resource\n",
+        ),
+        (
+            "chained_helpers",
+            "def pytest_configure(config):\n    _h1()\n\ndef _h1():\n    _h2()\n\ndef _h2():\n    global resource\n    from shared_fixtures import resource\n",
+        ),
+        (
+            "module_alias_helper",
+            "def _h():\n    global resource\n    from shared_fixtures import resource\n\nrun = _h\n\ndef pytest_configure(config):\n    run()\n",
+        ),
+        (
+            "module_tuple_helper",
+            "def _h():\n    global resource\n    from shared_fixtures import resource\n\nHOOKS = (_h,)\n\ndef pytest_configure(config):\n    for fn in HOOKS:\n        fn()\n",
+        ),
+        (
+            "fstring_interpolated_call",
+            "def _h():\n    global resource\n    resource = 1\n\ndef pytest_configure(config):\n    _ = f\"{_h()}\"\n",
+        ),
+        (
+            "code_after_fstring_close",
+            "def _h():\n    global resource\n    resource = 1\n\ndef pytest_configure(config):\n    _ = f\"ok\"; _h()\n",
+        ),
+        (
+            "code_after_fstring_quote_fill_spec",
+            "def _h():\n    global resource\n    resource = 1\n\ndef pytest_configure(config):\n    _ = f\"{1:'>4}\"; _h()\n",
+        ),
+        (
+            "fstring_dict_literal_call",
+            "def _h():\n    global resource\n    resource = 1\n\ndef pytest_configure(config):\n    _ = f\"{ {'a': _h()} }\"\n",
+        ),
+        (
+            "multiline_comment_before_call",
+            "def _h():\n    global resource\n    resource = 1\n\ndef pytest_configure(config):\n    _ = (\n        # comment should not hide following line\n        _h()\n    )\n",
+        ),
+        (
+            "local_class_method_global",
+            "class _Installer:\n    def run(self):\n        global resource\n        from shared_fixtures import resource\n\ndef pytest_configure(config):\n    _Installer().run()\n",
+        ),
+        (
+            "local_subclass_inherited_global",
+            "class _Base:\n    def run(self):\n        global resource\n        from shared_fixtures import resource\n\nclass _Sub(_Base):\n    pass\n\ndef pytest_configure(config):\n    _Sub().run()\n",
+        ),
+        (
+            "helper_globals_dict",
+            "def _h():\n    globals()['resource'] = object()\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "helper_local_builtins_setattr",
+            "def _h(mod):\n    from builtins import setattr as sa\n    sa(mod, 'resource', object())\n\ndef pytest_configure(config):\n    _h(object())\n",
+        ),
+        (
+            "top_level_builtins_alias",
+            "import builtins as b\n\ndef _h(mod):\n    b.setattr(mod, 'resource', object())\n\ndef pytest_configure(config):\n    _h(object())\n",
+        ),
+        (
+            "helper_getframe_f_globals",
+            "import sys\n\ndef _h():\n    sys._getframe(1).f_globals['resource'] = object()\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "pass_self_module_object",
+            "import sys\n\ndef _h(mod):\n    mod.resource = object()\n\ndef pytest_configure(config):\n    _h(sys.modules[__name__])\n",
+        ),
+        (
+            "reassigned_addoption_hook",
+            "def _h(parser):\n    global resource\n    resource = 1\n\npytest_addoption = _h\n",
+        ),
+        (
+            "aliased_import_addoption_hook",
+            "from plugs.mut_helper import clean_fn as pytest_addoption\n",
+        ),
+        (
+            "imported_mut_helper_from",
+            "from plugs.mut_helper import install\n\ndef pytest_configure(config):\n    install(__name__, object())\n",
+        ),
+        (
+            "reexported_mut_helper_from",
+            "from plugs.reexport_helper import install\n\ndef pytest_configure(config):\n    install(__name__, object())\n",
+        ),
+        (
+            "imported_mut_helper_dotted",
+            "import plugs.mut_helper\n\ndef pytest_configure(config):\n    plugs.mut_helper.install(__name__, object())\n",
+        ),
+        (
+            "imported_mut_helper_alias",
+            "import plugs.mut_helper as mh\n\ndef pytest_configure(config):\n    mh.install(__name__, object())\n",
+        ),
+        (
+            "local_from_import_mut_helper",
+            "def pytest_configure(config):\n    from plugs.mut_helper import install\n    install(__name__, object())\n",
+        ),
+        (
+            "local_dotted_import_mut_helper",
+            "def pytest_configure(config):\n    import plugs.mut_helper\n    plugs.mut_helper.install(__name__, object())\n",
+        ),
+        (
+            "imported_conftest_write",
+            "from plugs.conftest_writer import touch\n\ndef pytest_configure(config):\n    touch()\n",
+        ),
+        (
+            "plug_helper_setattr",
+            "pytest_plugins = ('plugs.session_helper_setattr',)\n",
+        ),
+        (
+            "plug_helper_plugins_global",
+            "pytest_plugins = ('plugs.session_helper_plugins_global',)\n",
+        ),
+        (
+            "imported_non_conftest_hook_rebind",
+            "from plugs.hook_rebind import rebind\n\ndef pytest_configure(config):\n    rebind()\n",
+        ),
+        (
+            "post_def_builtins_setattr",
+            "def _h(mod):\n    sa(mod, 'resource', object())\n\nfrom builtins import setattr as sa\n\ndef pytest_configure(config):\n    _h(object())\n",
+        ),
+        (
+            "indirect_builtins_setattr_alias",
+            "from builtins import setattr as sa\nf = sa\n\ndef pytest_configure(config):\n    f(object(), 'resource', object())\n",
+        ),
+        (
+            "post_def_importlib_import_module",
+            "def _h():\n    im('shared_fixtures')\n\nfrom importlib import import_module as im\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "indirect_importlib_alias",
+            "from importlib import import_module as im\nloader = im\n\ndef pytest_configure(config):\n    loader('shared_fixtures')\n",
+        ),
+        (
+            "module_bare_builtin_alias",
+            "g = globals\n\ndef _h():\n    g()['resource'] = object()\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "local_bare_builtin_alias",
+            "def _h(mod):\n    s = setattr\n    s(mod, 'resource', object())\n\ndef pytest_configure(config):\n    _h(object())\n",
+        ),
+        (
+            "wildcard_import_builtins",
+            "from builtins import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "wildcard_import_importlib",
+            "from importlib import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "wildcard_import_sys",
+            "from sys import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "wildcard_import_inspect",
+            "from inspect import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "sys_modules_get_dunder_name_no_eq",
+            "import sys\n\ndef _h(mod):\n    mod.resource = object()\n\ndef pytest_configure(config):\n    _h(sys.modules.get(__name__))\n",
+        ),
+        (
+            "sys_modules_bracket_spaces",
+            "import sys\n\ndef _h(mod):\n    mod.resource = object()\n\ndef pytest_configure(config):\n    _h(sys.modules[ __name__ ])\n",
+        ),
+        (
+            "sys_modules_conftest_lit",
+            "import sys\n\ndef _h(mod):\n    mod.resource = object()\n\ndef pytest_configure(config):\n    _h(sys.modules['tests.sys_modules_conftest_lit.conftest'])\n",
+        ),
+        (
+            "fstring_eq_format_spec_quote",
+            "def _h():\n    global resource\n    resource = 1\n\ndef pytest_configure(config):\n    dt = 1\n    _ = f\"{dt:=%Y's}\"; _h()\n",
+        ),
+        (
+            "fstring_parenthesized_walrus",
+            "def _h():\n    global resource\n    resource = 1\n\ndef pytest_configure(config):\n    _ = f\"{(x := _h())}\"\n",
+        ),
+        (
+            "reexported_module_object",
+            "from plugs.reexport_mod import mut_helper\n\ndef pytest_configure(config):\n    mut_helper.install(__name__, object())\n",
+        ),
+        (
+            "reexported_module_alias",
+            "from plugs.reexport_mod import mh\n\ndef pytest_configure(config):\n    mh.install(__name__, object())\n",
+        ),
+        (
+            "reexported_module_two_hop",
+            "from plugs.reexport_mod2 import mut_helper\n\ndef pytest_configure(config):\n    mut_helper.install(__name__, object())\n",
+        ),
+        (
+            "imported_dyn_addoption",
+            "from plugs.dyn_addoption import pytest_addoption\n",
+        ),
+        (
+            "cycle_conftest_named",
+            "from plugs.cyc_cf_helper import run\n\ndef _mut():\n    global resource\n    from shared_fixtures import resource\n\ndef pytest_configure(config):\n    run()\n",
+        ),
+        (
+            "cycle_conftest_local_named",
+            "from plugs.cyc_cf_local_helper import run\n\ndef _mut():\n    global resource\n    from shared_fixtures import resource\n\ndef pytest_configure(config):\n    run()\n",
+        ),
+        (
+            "cycle_mutual_a",
+            "from plugs.cyc_a import run\n\ndef pytest_configure(config):\n    run()\n",
+        ),
+        (
+            "cycle_mutual_b_after_a",
+            "from plugs.cyc_b import helper\n\ndef pytest_configure(config):\n    helper()\n",
+        ),
+    ];
+
+    for (name, conftest_src) in parallel_cases.iter().chain(fail_closed_cases.iter()) {
+        write_repo_file(repo, &format!("tests/{name}/__init__.py"), "");
+        write_repo_file(repo, &format!("tests/{name}/conftest.py"), conftest_src);
+        write_repo_file(
+            repo,
+            &format!("tests/{name}/test_a.py"),
+            "def test_a():\n    assert True\n",
+        );
+        write_repo_file(
+            repo,
+            &format!("tests/{name}/test_b.py"),
+            "def test_b():\n    assert True\n",
+        );
+    }
+
+    let (discovered, _) = discover_test_files_with_options(
+        repo,
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover");
+    let find = |rel: &str| {
+        discovered
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    };
+
+    for (name, _) in parallel_cases {
+        for leaf in ["test_a.py", "test_b.py"] {
+            let rel = format!("tests/{name}/{leaf}");
+            assert!(
+                find(&rel).package_fixture_roots.is_empty(),
+                "parallel case `{rel}` unexpectedly got package_fixture_roots={:?}",
+                find(&rel).package_fixture_roots
+            );
+        }
+    }
+
+    for (name, _) in fail_closed_cases {
+        let expected = vec![format!("tests/{name}")];
+        for leaf in ["test_a.py", "test_b.py"] {
+            let rel = format!("tests/{name}/{leaf}");
+            assert_eq!(
+                find(&rel).package_fixture_roots,
+                expected,
+                "fail-closed case `{rel}` must retain package_fixture_roots={expected:?}"
+            );
+        }
+    }
+    assert!(
+        find("tests/addoption_helper_after/test_a.py").has_module_fixture,
+        "extra pre-collection hook calling global helper must also pin intra-file sharding"
+    );
+    assert!(
+        find("tests/imported_dyn_addoption/test_a.py").has_module_fixture,
+        "imported dynamic pytest_addoption must propagate intra-file sharding pin"
+    );
+    assert!(
+        !find("tests/imported_clean_addoption/test_a.py").has_module_fixture,
+        "imported benign pytest_addoption must not pin intra-file sharding"
+    );
+
+    // Child package `conftest.py` importing mutating helpers (both `setattr` and `global`) from a
+    // parent `conftest.py` already memoized at `depth == 0` must upgrade the memo entry and still
+    // fail closed, while parent tests without a startup hook call remain parallel.
+    let tmp_parent = tempfile::tempdir().expect("temp parent conftest repo");
+    let prepo = tmp_parent.path();
+    write_repo_file(prepo, "tests/__init__.py", "");
+    write_repo_file(
+        prepo,
+        "tests/conftest.py",
+        r#"import sys
+
+def inject(mod_name: str) -> None:
+    setattr(sys.modules[mod_name], "resource", object())
+
+def install_global() -> None:
+    global resource
+    from shared_fixtures import resource
+"#,
+    );
+    write_repo_file(
+        prepo,
+        "tests/test_parent_a.py",
+        "def test_parent_a():\n    assert True\n",
+    );
+    write_repo_file(
+        prepo,
+        "tests/test_parent_b.py",
+        "def test_parent_b():\n    assert True\n",
+    );
+    write_repo_file(prepo, "tests/child/__init__.py", "");
+    write_repo_file(
+        prepo,
+        "tests/child/conftest.py",
+        r#"from tests.conftest import inject
+
+def pytest_configure(config):
+    inject(__name__)
+"#,
+    );
+    write_repo_file(
+        prepo,
+        "tests/child/test_child_a.py",
+        "def test_child_a():\n    assert True\n",
+    );
+    write_repo_file(
+        prepo,
+        "tests/child/test_child_b.py",
+        "def test_child_b():\n    assert True\n",
+    );
+    write_repo_file(prepo, "tests/child_global/__init__.py", "");
+    write_repo_file(
+        prepo,
+        "tests/child_global/conftest.py",
+        r#"from tests.conftest import install_global
+
+def pytest_configure(config):
+    install_global()
+"#,
+    );
+    write_repo_file(
+        prepo,
+        "tests/child_global/test_cg_a.py",
+        "def test_cg_a():\n    assert True\n",
+    );
+    write_repo_file(
+        prepo,
+        "tests/child_global/test_cg_b.py",
+        "def test_cg_b():\n    assert True\n",
+    );
+    let (pdisc, _) = discover_test_files_with_options(
+        prepo,
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover parent/child repo");
+    let pfind = |rel: &str| {
+        pdisc
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    };
+    assert!(
+        pfind("tests/test_parent_a.py")
+            .package_fixture_roots
+            .is_empty(),
+        "parent tests without startup hook call must stay parallel"
+    );
+    for leaf in ["test_child_a.py", "test_child_b.py"] {
+        assert!(
+            pfind(&format!("tests/child/{leaf}"))
+                .package_fixture_roots
+                .contains(&"tests/child".to_owned()),
+            "child conftest importing mutating helper from memoized parent conftest must fail closed"
+        );
+    }
+    for leaf in ["test_cg_a.py", "test_cg_b.py"] {
+        assert!(
+            pfind(&format!("tests/child_global/{leaf}"))
+                .package_fixture_roots
+                .contains(&"tests/child_global".to_owned()),
+            "child conftest importing global-binding helper from parent conftest must fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pytest_configure_helper_global_imported_package_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let ext_dir = tempfile::tempdir().expect("external fixtures dir");
+    let log_dir = repo.join("events");
+    fs::create_dir_all(&log_dir).expect("create events dir");
+
+    write_repo_file(
+        ext_dir.path(),
+        "shared_fixtures.py",
+        &format!(
+            r#"import os
+import pathlib
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+@pytest.fixture(scope="package", autouse=True)
+def resource():
+    global count
+    count += 1
+    pid = os.getpid()
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"setup:{{pid}}:{{count}}\n")
+    yield count
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"teardown:{{pid}}:{{count}}\n")
+"#,
+            log_dir.display()
+        ),
+    );
+    write_repo_file(&repo, "tests/pkg/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/pkg/conftest.py",
+        r#"def pytest_configure(config):
+    _install()
+
+def _install():
+    global resource
+    from shared_fixtures import resource
+"#,
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let pp = match std::env::var("PYTHONPATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            format!("{}{sep}{existing}", ext_dir.path().display())
+        }
+        _ => ext_dir.path().display().to_string(),
+    };
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert("PYTHONPATH".to_owned(), pp);
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        env_overrides,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 2);
+
+    let events = read_events_dir(&log_dir);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("setup:")).count(),
+        1,
+        "helper global-imported autouse package fixture must set up once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("teardown:")).count(),
+        1,
+        "helper global-imported autouse package fixture must tear down once: {events:?}"
+    );
+}
