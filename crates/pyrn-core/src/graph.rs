@@ -8315,11 +8315,6 @@ fn is_helm_chart_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
         && (fname.ends_with(".yaml") || fname.ends_with(".yml")))
 }
 
-/// Return `true` ONLY for static `call:*` / `network:*` taint tags whose runtime execution is
-/// audited by `pyrn`'s PEP 578 `sys.addaudithook` (`subprocess.Popen` and `socket.connect`) on
-/// both Windows and POSIX. Unaudited process-spawning calls (`os.system`, `os.exec*`, `os.spawn*`,
-/// `pty.spawn`), explicit config taints (`marker:*`, `fixture:*`), `parse_fallback*`,
-/// `unindexed_*`, and all runtime `dynamic:*` tags return `false` and ALWAYS stay tainted.
 /// True iff `reason` is a static process-spawning taint unconditionally observed by the active
 /// PEP 578 `subprocess.Popen` audit hook before any external side effect can occur.
 ///
