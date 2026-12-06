@@ -131,7 +131,6 @@ fn root_level_and_fixture_assets_link_precisely_without_bare_word_false_positive
     let expected_links: &[(&str, &[&str])] = &[
         ("README.md", &["tests/test_readme.py"]),
         ("CHANGELOG.md", &["tests/test_changelog.py"]),
-        ("requirements.txt", &["tests/test_requirements.py"]),
         (
             "VERSION",
             &["tests/test_version.py", "tests/test_webapp.py"],
@@ -168,6 +167,32 @@ fn root_level_and_fixture_assets_link_precisely_without_bare_word_false_positive
             "bare dict key 'VERSION' must not couple test_header_dict_no_fp.py to {asset}"
         );
     }
+
+    // `requirements.txt` still keeps its explicit asset dependency edge, AND fails closed to
+    // `FullVerified` as a global dependency manifest trigger (e.g. bumping a pinned library).
+    assert!(
+        g.forward_deps
+            .get("tests/test_requirements.py")
+            .is_some_and(|deps| deps.contains_key("requirements.txt")),
+        "expected tests/test_requirements.py -> requirements.txt asset edge to remain linked"
+    );
+    let imp_req = g.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("requirements.txt")],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(
+        imp_req.effective_tier,
+        ConfidenceTier::FullVerified,
+        "editing requirements.txt must fail closed to FullVerified"
+    );
+    assert!(
+        imp_req
+            .full_fallback_reasons
+            .iter()
+            .any(|r| r.contains("global trigger modified: requirements.txt")),
+        "expected global trigger fallback reason for requirements.txt, got {:?}",
+        imp_req.full_fallback_reasons
+    );
 
     // Deleting read `README.md` MUST still select `tests/test_readme.py` (never skipped as safe doc!).
     let mut cand_del_readme = base.clone();
@@ -5000,4 +5025,231 @@ class BillingChecks(unittest.TestCase):
             "pkg/sub/test_fb.py::BillingChecks::test_case_method",
         ]
     );
+}
+
+#[test]
+fn dependency_manifests_and_lockfiles_trigger_full_verified_while_plain_txt_docs_stay_safe() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pyproject.toml",
+        b"[project]\nname = \"dep-triggers\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+            .to_vec(),
+    );
+    base.insert("requirements.txt", b"trio==0.30.0\n".to_vec());
+    base.insert("requirements-dev.txt", b"pytest==8.3.0\n".to_vec());
+    base.insert("requirements/base.txt", b"anyio==4.8.0\n".to_vec());
+    base.insert("requirements/ci/py312.txt", b"mypy==1.15.0\n".to_vec());
+    base.insert("requirements/README.md", b"# Requirements notes\n".to_vec());
+    base.insert("poetry.lock", b"package = []\n".to_vec());
+    base.insert("pdm.lock", b"package = []\n".to_vec());
+    base.insert("Pipfile", b"[packages]\ntrio = \"*\"\n".to_vec());
+    base.insert("Pipfile.lock", b"{\"_meta\": {}}\n".to_vec());
+    base.insert("pylock.toml", b"lock-version = \"1.0\"\n".to_vec());
+    base.insert("pylock.dev.toml", b"lock-version = \"1.0\"\n".to_vec());
+    base.insert("packages/api/requirements.txt", b"httpx==0.28.0\n".to_vec());
+    base.insert(
+        "packages/api/requirements/test.txt",
+        b"respx==0.22.0\n".to_vec(),
+    );
+    base.insert("docs/notes.txt", b"architecture notes\n".to_vec());
+    base.insert(
+        "docs/design_requirements.txt",
+        b"prose specification document\n".to_vec(),
+    );
+    base.insert("LICENSE.txt", b"MIT License\n".to_vec());
+    base.insert("notes.txt", b"scratch doc\n".to_vec());
+    base.insert(
+        "tests/fixtures/requirements.txt",
+        b"fixture==1.0\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_alpha.py",
+        b"def test_alpha():\n    assert True\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_beta.py",
+        b"def test_beta():\n    assert True\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_fixture_reader.py",
+        b"from pathlib import Path\ndef test_read():\n    assert 'fixture' in Path('tests/fixtures/requirements.txt').read_text()\n"
+            .to_vec(),
+    );
+
+    let g = DependencyGraph::build(&base, None, GraphConfig::default());
+    for indexed_trigger in [
+        "requirements.txt",
+        "requirements-dev.txt",
+        "requirements/base.txt",
+        "requirements/ci/py312.txt",
+        "poetry.lock",
+        "pdm.lock",
+        "Pipfile",
+        "Pipfile.lock",
+        "pylock.toml",
+        "pylock.dev.toml",
+    ] {
+        assert!(
+            g.global_trigger_files.contains(indexed_trigger),
+            "expected {indexed_trigger} in global_trigger_files"
+        );
+    }
+
+    // Modifying any root dependency manifest or lockfile triggers `FullVerified` fail-closed
+    // under both default `UnknownPathPolicy::Full` and `UnknownPathPolicy::MappedOnly`, and
+    // cannot be suppressed by `tia_exclude`.
+    let mut mapped_only_cfg = PyrnConfig {
+        unknown_path_policy: UnknownPathPolicy::MappedOnly,
+        tia_exclude: vec![
+            "requirements*.txt".to_owned(),
+            "requirements/*.txt".to_owned(),
+            "poetry.lock".to_owned(),
+        ],
+        ..PyrnConfig::default()
+    };
+    mapped_only_cfg.testpaths = vec!["tests".to_owned()];
+    let g_mapped = DependencyGraph::build(
+        &base,
+        None,
+        GraphConfig {
+            project: mapped_only_cfg.clone(),
+            unknown_path_policy: UnknownPathPolicy::MappedOnly,
+            ..GraphConfig::default()
+        },
+    );
+
+    for manifest in [
+        "requirements.txt",
+        "requirements-dev.txt",
+        "requirements_test.txt",
+        "requirements.in",
+        "requirements/base.txt",
+        "requirements/ci/py312.txt",
+        "requirements/new_extra.txt",
+        "requirements/dev.in",
+        "poetry.lock",
+        "pdm.lock",
+        "Pipfile",
+        "Pipfile.lock",
+        "pylock.toml",
+        "pylock.dev.toml",
+        "Requirements.TXT",
+    ] {
+        for (label, graph) in [("full", &g), ("mapped_only", &g_mapped)] {
+            let imp = graph.compute_impact_with_symbols(
+                &[ChangedFileSpec::all(manifest)],
+                ConfidenceTier::StrictImpacted,
+            );
+            assert_eq!(
+                imp.effective_tier,
+                ConfidenceTier::FullVerified,
+                "[{label}] editing {manifest} must fail closed to FullVerified"
+            );
+            assert!(
+                imp.full_fallback_reasons
+                    .iter()
+                    .any(|r| r.contains("global trigger modified:") && r.contains(manifest)),
+                "[{label}] missing global trigger reason for {manifest}: {:?}",
+                imp.full_fallback_reasons
+            );
+        }
+    }
+
+    // End-to-end `plan_python_tests`: bumping `trio==0.30.0 -> 0.31.0` selects ALL tests and
+    // changes `env_fingerprint` so CAS does not serve stale entries.
+    let mut cand_bump = base.clone();
+    cand_bump.insert("requirements.txt", b"trio==0.31.0\n".to_vec());
+    let plan_base = plan_python_tests(Some(&base), &base, None, &PlanOptions::default());
+    let plan_bump = plan_python_tests(Some(&base), &cand_bump, None, &PlanOptions::default());
+    assert_eq!(
+        plan_bump.impact.effective_tier,
+        ConfidenceTier::FullVerified
+    );
+    assert_eq!(plan_bump.selected_files.len(), 3);
+    assert_ne!(
+        plan_base.env_fingerprint, plan_bump.env_fingerprint,
+        "bumping requirements.txt must invalidate env_fingerprint"
+    );
+
+    // Deleting a root pattern-matched manifest still fails closed under `MappedOnly`.
+    let mut cand_del = base.clone();
+    cand_del.remove("requirements-dev.txt");
+    let mapped_opts = PlanOptions {
+        authoritative_config: Some(mapped_only_cfg),
+        ..PlanOptions::default()
+    };
+    let plan_del = plan_python_tests(Some(&base), &cand_del, None, &mapped_opts);
+    assert_eq!(plan_del.impact.effective_tier, ConfidenceTier::FullVerified);
+    assert_ne!(
+        plan_base.env_fingerprint, plan_del.env_fingerprint,
+        "deleting requirements-dev.txt must invalidate env_fingerprint"
+    );
+
+    // Adding a brand-new `requirements/testing.txt` also fails closed under `MappedOnly`.
+    let mut cand_add = base.clone();
+    cand_add.insert("requirements/testing.txt", b"coverage==7.8.0\n".to_vec());
+    let plan_add = plan_python_tests(Some(&base), &cand_add, None, &mapped_opts);
+    assert_eq!(plan_add.impact.effective_tier, ConfidenceTier::FullVerified);
+    assert_ne!(plan_base.env_fingerprint, plan_add.env_fingerprint);
+
+    // Nested monorepo requirements files are NOT treated as safe doc `.txt` files under default
+    // fail-closed `UnknownPathPolicy::Full`.
+    for nested in [
+        "packages/api/requirements.txt",
+        "packages/api/requirements/test.txt",
+    ] {
+        let imp = g.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(nested)],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert_eq!(
+            imp.effective_tier,
+            ConfidenceTier::FullVerified,
+            "unreferenced nested manifest {nested} must fail closed under UnknownPathPolicy::Full"
+        );
+    }
+
+    // Referenced test fixture named `requirements.txt` inside `tests/` maps precisely to its reader.
+    let imp_fixture = g.compute_impact_with_symbols(
+        &[ChangedFileSpec::all("tests/fixtures/requirements.txt")],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(imp_fixture.effective_tier, ConfidenceTier::StrictImpacted);
+    let fixture_selected: Vec<&str> = imp_fixture
+        .impacted
+        .iter()
+        .map(|i| i.test_file.as_str())
+        .collect();
+    assert_eq!(fixture_selected, vec!["tests/test_fixture_reader.py"]);
+
+    // Plain unreferenced documentation `.txt` files (and `requirements/README.md`) stay safe!
+    for safe_doc in [
+        "docs/notes.txt",
+        "docs/design_requirements.txt",
+        "LICENSE.txt",
+        "notes.txt",
+        "requirements/README.md",
+    ] {
+        let imp = g.compute_impact_with_symbols(
+            &[ChangedFileSpec::all(safe_doc)],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert_eq!(
+            imp.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "plain doc {safe_doc} must stay StrictImpacted: {:?}",
+            imp.full_fallback_reasons
+        );
+        assert!(
+            imp.impacted.is_empty(),
+            "plain doc {safe_doc} must select 0 tests, got {:?}",
+            imp.impacted
+        );
+    }
+
+    // Editing a plain `.txt` doc must not perturb `env_fingerprint`.
+    let mut cand_doc = base.clone();
+    cand_doc.insert("docs/notes.txt", b"updated notes\n".to_vec());
+    let plan_doc = plan_python_tests(Some(&base), &cand_doc, None, &PlanOptions::default());
+    assert_eq!(plan_base.env_fingerprint, plan_doc.env_fingerprint);
 }
