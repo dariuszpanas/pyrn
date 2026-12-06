@@ -1252,6 +1252,22 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
             "Enum subclass inheriting __init__ from local mixin class",
             "from enum import Enum\nimport os\nimport pytest\nclass Mixin:\n    def __init__(self, v):\n        os.environ['LEAKED_MIXIN_ENUM'] = v\nclass Mode(Mixin, Enum):\n    FAST = 'fast'\n@pytest.fixture\ndef sample():\n    return Mode.FAST\n",
         ),
+        (
+            "Enum class with custom __str__ invoked by builtin str(Mode.FAST)",
+            "from enum import Enum\nimport os\nimport pytest\nclass Mode(Enum):\n    FAST = 'fast'\n    def __str__(self):\n        os.environ['LEAKED_ENUM_STR'] = '1'\n        return self.value\nRESULT = str(Mode.FAST)\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "shadowed @property decorator on class method",
+            "import os\nimport pytest\ndef property(fn):\n    os.environ['LEAKED_PROP_DEC'] = '1'\n    return fn\nclass Helper:\n    @property\n    def val(self):\n        return 1\n@pytest.fixture\ndef sample():\n    return Helper\n",
+        ),
+        (
+            "comprehension subscript target mutating os.environ without calls",
+            "import os\nimport pytest\nRESULT = [1 for os.environ['LEAKED_COMP'] in ['1']]\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
+        (
+            "walrus operator shadowing builtin inside comprehension",
+            "import os\nimport pytest\ndef bad(x):\n    os.environ['LEAKED_WALRUS'] = '1'\n    return 0\n_ = [len := bad]\nRESULT = len([1])\n@pytest.fixture\ndef sample():\n    return RESULT\n",
+        ),
     ];
     for (label, src) in impure_conftest_cases {
         fs::write(&fstr_conftest, src).unwrap();

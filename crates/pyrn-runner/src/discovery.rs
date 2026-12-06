@@ -10066,7 +10066,7 @@ struct PureConftestEnv {
     abc_meta_symbols: HashSet<String>,
     pure_local_classes: HashSet<String>,
     pure_enum_classes: HashSet<String>,
-    local_classes_with_init_or_new: HashSet<String>,
+    local_classes_with_methods_or_dunders: HashSet<String>,
     pytest_modules: HashSet<String>,
     pure_local_values: BTreeSet<String>,
     shadowed_names: HashSet<String>,
@@ -10083,7 +10083,7 @@ impl PureConftestEnv {
         self.abc_meta_symbols.remove(name);
         self.pure_local_classes.remove(name);
         self.pure_enum_classes.remove(name);
-        self.local_classes_with_init_or_new.remove(name);
+        self.local_classes_with_methods_or_dunders.remove(name);
         self.pytest_modules.remove(name);
         self.pure_local_values.remove(name);
         self.shadowed_names.insert(name.to_owned());
@@ -10175,12 +10175,107 @@ fn is_safe_conftest_fixture_call_args(
     true
 }
 
+fn expr_has_impure_comprehension_or_walrus(expr: &str) -> bool {
+    if contains_token_outside_strings(expr, ":=") {
+        return true;
+    }
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        if bytes[i..].starts_with(b"for") {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_for = i + 3;
+            let after_ok = after_for < bytes.len() && bytes[after_for].is_ascii_whitespace();
+            if before_ok && after_ok {
+                // Scan forward to matching standalone `in` and ensure the loop target consists
+                // solely of plain identifiers, whitespace, commas, and grouping parens (rejecting
+                // attribute/subscript targets such as `[1 for os.environ['K'] in ['1']]`).
+                let mut j = after_for;
+                let mut found_in = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' || bytes[j] == b'\'' || bytes[j] == b'#' {
+                        return true;
+                    }
+                    if bytes[j..].starts_with(b"in") {
+                        let in_before_ok =
+                            !bytes[j - 1].is_ascii_alphanumeric() && bytes[j - 1] != b'_';
+                        let after_in = j + 2;
+                        let in_after_ok = after_in < bytes.len()
+                            && (!bytes[after_in].is_ascii_alphanumeric()
+                                && bytes[after_in] != b'_');
+                        if in_before_ok && in_after_ok {
+                            found_in = Some(j);
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                let Some(in_idx) = found_in else {
+                    return true;
+                };
+                let target_slice = expr[after_for..in_idx].trim();
+                if target_slice.is_empty()
+                    || !target_slice.chars().all(|c| {
+                        is_py_ident_char(c)
+                            || c.is_ascii_whitespace()
+                            || matches!(c, ',' | '(' | ')')
+                    })
+                {
+                    return true;
+                }
+                i = in_idx + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn conftest_expr_has_side_effect_call(
     expr: &str,
     env: &PureConftestEnv,
     extra_shadowed: Option<&HashSet<String>>,
 ) -> bool {
-    if expr_has_formatted_string_outside_quotes(expr) {
+    if expr_has_formatted_string_outside_quotes(expr)
+        || expr_has_impure_comprehension_or_walrus(expr)
+    {
         return true;
     }
     if !expr.contains('(') {
@@ -10377,13 +10472,6 @@ fn is_pure_stdlib_conftest_base(mod_name: &str, sym_name: &str) -> bool {
     )
 }
 
-fn is_enum_conftest_member_hook(name: &str) -> bool {
-    matches!(
-        name,
-        "__init__" | "__new__" | "_generate_next_value_" | "_missing_"
-    )
-}
-
 fn validate_pure_conftest_class_header(
     code: &str,
     env: &PureConftestEnv,
@@ -10420,7 +10508,7 @@ fn validate_pure_conftest_class_header(
         return None;
     }
     let mut inherits_enum = false;
-    let mut inherits_init_or_new = false;
+    let mut inherits_methods_or_dunders = false;
     for raw_arg in split_top_level_args(bases_raw) {
         let arg = raw_arg.trim();
         if arg.is_empty() {
@@ -10475,8 +10563,11 @@ fn validate_pure_conftest_class_header(
         if is_enum_base {
             inherits_enum = true;
         }
-        if env.local_classes_with_init_or_new.contains(base_name) {
-            inherits_init_or_new = true;
+        if env
+            .local_classes_with_methods_or_dunders
+            .contains(base_name)
+        {
+            inherits_methods_or_dunders = true;
         }
         let base_ok = (!env.is_shadowed(base_name, None)
             && is_pure_builtin_conftest_base(base_name))
@@ -10491,17 +10582,21 @@ fn validate_pure_conftest_class_header(
             return None;
         }
     }
-    if inherits_enum && inherits_init_or_new {
+    if inherits_enum && inherits_methods_or_dunders {
         return None;
     }
-    Some((cls_name.to_owned(), inherits_enum, inherits_init_or_new))
+    Some((
+        cls_name.to_owned(),
+        inherits_enum,
+        inherits_methods_or_dunders,
+    ))
 }
 
 fn is_pure_conftest_class_simple_stmt(
     part: &str,
     env: &PureConftestEnv,
     is_enum_cls: bool,
-    defines_init_or_new: &mut bool,
+    defines_methods_or_dunders: &mut bool,
     class_shadowed: &mut HashSet<String>,
 ) -> bool {
     let p = part.trim();
@@ -10517,7 +10612,7 @@ fn is_pure_conftest_class_simple_stmt(
                 matches!(
                     n.as_str(),
                     "__init_subclass__" | "__set_name__" | "__metaclass__"
-                ) || (is_enum_cls && is_enum_conftest_member_hook(n))
+                ) || (is_enum_cls && n.starts_with('_'))
             })
             && (env.future_annotations
                 || !conftest_expr_has_side_effect_call(ann, env, Some(class_shadowed)))
@@ -10538,12 +10633,12 @@ fn is_pure_conftest_class_simple_stmt(
             matches!(
                 n.as_str(),
                 "__init_subclass__" | "__set_name__" | "__metaclass__"
-            ) || (is_enum_cls && is_enum_conftest_member_hook(n))
+            ) || (is_enum_cls && n.starts_with('_'))
         }) {
             return false;
         }
-        if names.iter().any(|n| is_enum_conftest_member_hook(n)) {
-            *defines_init_or_new = true;
+        if names.iter().any(|n| n.starts_with('_')) {
+            *defines_methods_or_dunders = true;
         }
         if !env.future_annotations
             && let Some(ann) = opt_ann
@@ -10857,7 +10952,7 @@ fn is_pure_conftest_or_helper_recursive(
         let mut env = PureConftestEnv::default();
         let mut pending_decorator_indent: Option<usize> = None;
         let mut pending_decorators: Vec<String> = Vec::new();
-        let mut in_class_indent: Option<(usize, String, bool, bool, HashSet<String>)> = None;
+        let mut in_class_indent: Option<(usize, String, bool, bool, bool, HashSet<String>)> = None;
         let mut in_class_method_indent: Option<usize> = None;
 
         for (indent, stmt) in logical_lines {
@@ -10870,17 +10965,22 @@ fn is_pure_conftest_or_helper_recursive(
                 cls_indent,
                 ref active_cls_name,
                 is_enum_cls,
-                ref mut defines_init_or_new,
+                ref mut defines_methods_or_dunders,
+                ref mut has_pending_method_dec,
                 ref mut class_shadowed,
             )) = in_class_indent
             {
                 if indent <= cls_indent {
+                    if *has_pending_method_dec {
+                        return false;
+                    }
                     let cls_done = active_cls_name.clone();
                     if is_enum_cls {
                         env.pure_enum_classes.insert(cls_done.clone());
                     }
-                    if *defines_init_or_new {
-                        env.local_classes_with_init_or_new.insert(cls_done.clone());
+                    if *defines_methods_or_dunders {
+                        env.local_classes_with_methods_or_dunders
+                            .insert(cls_done.clone());
                     }
                     env.pure_local_classes.insert(cls_done);
                     in_class_indent = None;
@@ -10893,13 +10993,25 @@ fn is_pure_conftest_or_helper_recursive(
                         in_class_method_indent = None;
                     }
                     if code.starts_with('@') {
-                        let dec_clean = code.trim_start_matches('@').trim();
-                        if !matches!(dec_clean, "staticmethod" | "classmethod" | "property") {
+                        if is_enum_cls {
                             return false;
                         }
+                        let dec_clean = code.trim_start_matches('@').trim();
+                        if !matches!(dec_clean, "staticmethod" | "classmethod" | "property")
+                            || env.is_shadowed(dec_clean, Some(class_shadowed))
+                        {
+                            return false;
+                        }
+                        *has_pending_method_dec = true;
+                        *defines_methods_or_dunders = true;
                         continue;
                     }
                     if code.starts_with("def ") || code.starts_with("async def ") {
+                        if is_enum_cls {
+                            return false;
+                        }
+                        *has_pending_method_dec = false;
+                        *defines_methods_or_dunders = true;
                         let Some((m_name, type_params, params_clean, ret_ann)) =
                             split_def_header_parts(code)
                         else {
@@ -10908,12 +11020,8 @@ fn is_pure_conftest_or_helper_recursive(
                         if matches!(
                             m_name,
                             "__init_subclass__" | "__set_name__" | "__class_getitem__"
-                        ) || (is_enum_cls && is_enum_conftest_member_hook(m_name))
-                        {
+                        ) {
                             return false;
-                        }
-                        if is_enum_conftest_member_hook(m_name) {
-                            *defines_init_or_new = true;
                         }
                         if def_header_exprs_have_call(
                             type_params,
@@ -10931,6 +11039,9 @@ fn is_pure_conftest_or_helper_recursive(
                             in_class_method_indent = Some(indent);
                         }
                         continue;
+                    }
+                    if *has_pending_method_dec {
+                        return false;
                     }
                     if code.starts_with("class ")
                         || code.starts_with("if ")
@@ -10950,7 +11061,7 @@ fn is_pure_conftest_or_helper_recursive(
                             part,
                             &env,
                             is_enum_cls,
-                            defines_init_or_new,
+                            defines_methods_or_dunders,
                             class_shadowed,
                         ) {
                             return false;
@@ -11041,7 +11152,7 @@ fn is_pure_conftest_or_helper_recursive(
                 {
                     return false;
                 }
-                let Some((cls_name, is_enum_cls, mut defines_init_or_new)) =
+                let Some((cls_name, is_enum_cls, mut defines_methods_or_dunders)) =
                     validate_pure_conftest_class_header(code, &env)
                 else {
                     return false;
@@ -11054,7 +11165,7 @@ fn is_pure_conftest_or_helper_recursive(
                             part,
                             &env,
                             is_enum_cls,
-                            &mut defines_init_or_new,
+                            &mut defines_methods_or_dunders,
                             &mut class_shadowed,
                         ) {
                             return false;
@@ -11063,8 +11174,9 @@ fn is_pure_conftest_or_helper_recursive(
                     if is_enum_cls {
                         env.pure_enum_classes.insert(cls_name.clone());
                     }
-                    if defines_init_or_new {
-                        env.local_classes_with_init_or_new.insert(cls_name.clone());
+                    if defines_methods_or_dunders {
+                        env.local_classes_with_methods_or_dunders
+                            .insert(cls_name.clone());
                     }
                     env.pure_local_classes.insert(cls_name);
                 } else {
@@ -11072,7 +11184,8 @@ fn is_pure_conftest_or_helper_recursive(
                         indent,
                         cls_name,
                         is_enum_cls,
-                        defines_init_or_new,
+                        defines_methods_or_dunders,
+                        false,
                         HashSet::new(),
                     ));
                 }
@@ -11286,6 +11399,9 @@ fn is_pure_conftest_or_helper_recursive(
             }
         }
         pending_decorators.is_empty()
+            && in_class_indent
+                .as_ref()
+                .is_none_or(|(_, _, _, _, has_pending_dec, _)| !*has_pending_dec)
     })();
 
     active_stack.remove(&canon);
