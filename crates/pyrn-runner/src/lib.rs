@@ -1451,8 +1451,13 @@ pub async fn execute_unified_run_with_env(
                 )
                 .collect();
         }
+        let effective_explicit_init_paths = run_cfg
+            .explicit_init_paths
+            .clone()
+            .unwrap_or_else(|| supervisor::explicit_init_paths_from_resolved(&resolved_targets));
         exec_cfg.tier = effective_tier;
         exec_cfg.speculative_custom_files = Some(effective_speculative_custom.clone());
+        exec_cfg.explicit_init_paths = Some(effective_explicit_init_paths.clone());
         exec_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.as_ref().map(|map| {
             let run_set: BTreeSet<&str> = files_to_run.iter().map(String::as_str).collect();
             map.iter()
@@ -1526,6 +1531,7 @@ pub async fn execute_unified_run_with_env(
                 .collect();
             fallback_cfg.explicit_nodeids_by_file = run_cfg.explicit_nodeids_by_file.clone();
             fallback_cfg.speculative_custom_files = Some(effective_speculative_custom);
+            fallback_cfg.explicit_init_paths = Some(effective_explicit_init_paths);
 
             let pass2 = if use_daemon {
                 let r = execute_via_daemon_with_exclusions(&fallback_cfg, None).await?;

@@ -1293,6 +1293,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             pure_static_collection_files: None,
             priority_empty_candidates: None,
             speculative_custom_files: None,
+            explicit_init_paths: None,
         },
         daemon: args.daemon,
         tia: tia_enabled,

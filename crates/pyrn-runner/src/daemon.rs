@@ -1321,6 +1321,7 @@ async fn handle_daemon_connection(
                 cov_fail_under,
                 report_outputs,
                 speculative_custom_files,
+                explicit_init_paths,
             } = *run_overrides;
 
             let mut rt = runtime.lock().await;
@@ -1375,6 +1376,7 @@ async fn handle_daemon_connection(
                 cov_fail_under,
                 report_outputs,
                 speculative_custom_files,
+                explicit_init_paths,
             };
 
             match Box::pin(execute_daemon_run_locked(&mut rt, run_params)).await {
@@ -1468,6 +1470,7 @@ struct DaemonRunParams {
     cov_fail_under: Option<f64>,
     report_outputs: Vec<String>,
     speculative_custom_files: Option<BTreeSet<String>>,
+    explicit_init_paths: Option<BTreeSet<String>>,
 }
 
 fn record_generated_coverage_outputs(
@@ -2080,6 +2083,9 @@ async fn execute_daemon_run_locked(
         pure_static_collection_files: None,
         priority_empty_candidates: None,
         speculative_custom_files: params.speculative_custom_files,
+        explicit_init_paths: Some(params.explicit_init_paths.unwrap_or_else(|| {
+            crate::supervisor::explicit_init_paths_from_resolved(&resolved_targets)
+        })),
     };
 
     for w in &mut rt.pool {
@@ -2586,6 +2592,7 @@ async fn execute_via_daemon_inner(
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
             speculative_custom_files: cfg.speculative_custom_files.clone(),
+            explicit_init_paths: cfg.explicit_init_paths.clone(),
         }),
     })
     .await?;

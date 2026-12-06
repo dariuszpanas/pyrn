@@ -12550,6 +12550,9 @@ fn is_pure_conftest_class_simple_stmt(
         return true;
     }
     let chain = split_top_level_assign_chain(p);
+    if chain.is_empty() {
+        return false;
+    }
     if chain.len() == 1 {
         if let Some((names, Some(ann))) = collect_pure_assign_target_and_ann(p)
             && !names.iter().any(|n| {
@@ -13416,6 +13419,9 @@ fn is_pure_conftest_or_helper_recursive(
                 }
 
                 let chain = split_top_level_assign_chain(p);
+                if chain.is_empty() {
+                    return false;
+                }
                 if chain.len() == 1 {
                     // Bare type annotation `NAME: Ann` (no `=`).
                     if let Some((names, Some(ann))) = collect_pure_assign_target_and_ann(p)

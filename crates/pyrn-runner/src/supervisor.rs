@@ -162,6 +162,10 @@ pub struct RunConfig {
     /// Optional provenance override preserving which non-`.py` files were discovered speculatively
     /// via directory traversal when unified TIA/CAS runs rewrite `targets` to selected file paths.
     pub speculative_custom_files: Option<BTreeSet<String>>,
+    /// Optional provenance override preserving user-specified CLI target paths (files and dirs)
+    /// when unified TIA/CAS runs rewrite `targets` to selected file paths, so workers only exempt
+    /// true user CLI targets (pytest `isinitpath`) from `pytest_ignore_collect`.
+    pub explicit_init_paths: Option<BTreeSet<String>>,
 }
 
 impl RunConfig {
@@ -227,7 +231,66 @@ impl Default for RunConfig {
             pure_static_collection_files: None,
             priority_empty_candidates: None,
             speculative_custom_files: None,
+            explicit_init_paths: None,
         }
+    }
+}
+
+/// Extract normalized user-explicit CLI target paths (files, nodeid owners, and directories)
+/// corresponding to pytest's `Session._initialpaths`.
+pub(crate) fn explicit_init_paths_from_resolved(
+    resolved: &crate::discovery::ResolvedTargets,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for f in &resolved.whole_files {
+        out.insert(f.clone());
+    }
+    for f in resolved.explicit_nodeids_by_file.keys() {
+        out.insert(f.clone());
+    }
+    for d in &resolved.whole_dirs {
+        out.insert(d.clone());
+    }
+    out
+}
+
+fn unit_explicit_init_paths(
+    all_init: Option<&[String]>,
+    unit_paths: &[String],
+) -> Option<Vec<String>> {
+    let init = all_init?;
+    if init.is_empty() || init.len() <= 32 {
+        return Some(init.to_vec());
+    }
+    let norm = |raw: &str| -> String {
+        let base = raw.split("::").next().unwrap_or(raw).replace('\\', "/");
+        let trimmed = base.trim_start_matches("./").trim_end_matches('/');
+        #[cfg(windows)]
+        {
+            trimmed.to_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            trimmed.to_owned()
+        }
+    };
+    let norm_unit: Vec<String> = unit_paths.iter().map(|p| norm(p)).collect();
+    let filtered: Vec<String> = init
+        .iter()
+        .filter(|entry| {
+            let e = norm(entry);
+            if e.is_empty() || e == "." {
+                return true;
+            }
+            let prefix = format!("{e}/");
+            norm_unit.iter().any(|u| u == &e || u.starts_with(&prefix))
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        Some(init.to_vec())
+    } else {
+        Some(filtered)
     }
 }
 
@@ -1694,12 +1757,20 @@ async fn execute_cold_run_inner(
 
     spawn_stale_sandbox_sweep(short_sandbox_root());
 
+    let pool_cfg: std::borrow::Cow<'_, RunConfig> = if cfg.explicit_init_paths.is_some() {
+        std::borrow::Cow::Borrowed(cfg)
+    } else {
+        let mut owned = cfg.clone();
+        owned.explicit_init_paths = Some(explicit_init_paths_from_resolved(&resolved_targets));
+        std::borrow::Cow::Owned(owned)
+    };
+
     let t_pool = Instant::now();
     let (mut report, surviving_workers) = Box::pin(spawn_and_execute_cold_streaming(
         &spawn_spec,
         &lanes,
         queue,
-        cfg,
+        &pool_cfg,
         files.len(),
         &budget.limiting_factor,
         discovery_ms,
@@ -2075,6 +2146,10 @@ impl PoolExecState {
         let ndjson_emitted = Arc::clone(&self.ndjson_emitted);
         let effective_maxfail = self.effective_maxfail;
         let collect_only = self.collect_only;
+        let explicit_init_paths: Option<Arc<Vec<String>>> = cfg
+            .explicit_init_paths
+            .as_ref()
+            .map(|s| Arc::new(s.iter().cloned().collect()));
 
         tokio::spawn(async move {
             run_worker_loop(
@@ -2114,6 +2189,7 @@ impl PoolExecState {
                 ndjson_emitted,
                 changed,
                 prog,
+                explicit_init_paths,
             )
             .await
         })
@@ -2476,6 +2552,10 @@ impl PoolExecState {
                             };
                             let unit_cov_file =
                                 resolve_worker_unit_cov_file(&w, self.run_cov_shard_dir.as_deref());
+                            let rerun_init_paths: Option<Vec<String>> = cfg
+                                .explicit_init_paths
+                                .as_ref()
+                                .map(|s| s.iter().cloned().collect());
                             let rerun = if let Some(ref mut watcher) = interrupt {
                                 tokio::select! {
                                     res = run_single_unit_for_flake(
@@ -2490,6 +2570,7 @@ impl PoolExecState {
                                         cfg.trace_symbols,
                                         unit_cov_file,
                                         &self.cov_filters,
+                                        rerun_init_paths.as_deref(),
                                     ) => res,
                                     () = watcher.recv() => {
                                         w.hard_kill().await;
@@ -2516,6 +2597,7 @@ impl PoolExecState {
                                     cfg.trace_symbols,
                                     unit_cov_file,
                                     &self.cov_filters,
+                                    rerun_init_paths.as_deref(),
                                 )
                                 .await
                             };
@@ -3343,6 +3425,7 @@ async fn run_worker_loop(
     ndjson_emitted: Arc<Mutex<HashSet<String>>>,
     mut pending_changed_paths: Vec<String>,
     progress: Arc<LiveProgress>,
+    explicit_init_paths: Option<Arc<Vec<String>>>,
 ) -> (Option<LiveWorker>, WorkerStats) {
     let mut stats = WorkerStats {
         worker_id: worker.worker_id.clone(),
@@ -3494,6 +3577,11 @@ async fn run_worker_loop(
             collect_only,
             speculative_custom_paths: (!unit.speculative_custom_paths.is_empty())
                 .then(|| Box::new(unit.speculative_custom_paths.clone())),
+            explicit_init_paths: unit_explicit_init_paths(
+                explicit_init_paths.as_deref().map(Vec::as_slice),
+                &unit.paths,
+            )
+            .map(Box::new),
         };
 
         if let Err(send_err) = worker.send_cmd(&cmd).await {
@@ -4057,6 +4145,7 @@ async fn run_worker_loop(
                             trace_symbols,
                             rerun_cov_file,
                             &cov_filters,
+                            explicit_init_paths.as_deref().map(Vec::as_slice),
                         )
                         .await;
                         if rerun.dynamic_plugin_registered {
@@ -4356,6 +4445,7 @@ async fn run_single_unit_for_flake(
     trace_symbols: bool,
     cov_data_file: Option<String>,
     cov_filters: &CoverageFilterOptions,
+    explicit_init_paths: Option<&[String]>,
 ) -> FlakeRerunResult {
     let mut res = FlakeRerunResult {
         outcomes: Vec::new(),
@@ -4387,6 +4477,8 @@ async fn run_single_unit_for_flake(
         collect_only: false,
         speculative_custom_paths: (!unit.speculative_custom_paths.is_empty())
             .then(|| Box::new(unit.speculative_custom_paths.clone())),
+        explicit_init_paths: unit_explicit_init_paths(explicit_init_paths, &unit.paths)
+            .map(Box::new),
     };
     if worker.send_cmd(&cmd).await.is_err() {
         res.worker_faulted = true;
@@ -5014,6 +5106,45 @@ mod tests {
         assert_eq!(
             crate::env_fp::env_get(&merged, "PYTEST_DISABLE_PLUGIN_AUTOLOAD"),
             None
+        );
+    }
+
+    #[test]
+    fn unit_explicit_init_paths_preserves_empty_small_and_filters_large_lists() {
+        assert_eq!(
+            unit_explicit_init_paths(None, &["tests/a.py".to_owned()]),
+            None
+        );
+        assert_eq!(
+            unit_explicit_init_paths(Some(&[]), &["tests/a.py".to_owned()]),
+            Some(Vec::new())
+        );
+
+        let small = vec!["tests/a.py".to_owned(), "tests/b.py".to_owned()];
+        assert_eq!(
+            unit_explicit_init_paths(Some(&small), &["tests/a.py".to_owned()]),
+            Some(small)
+        );
+
+        let mut large: Vec<String> = (0..40).map(|i| format!("tests/other_{i}.py")).collect();
+        large.push("tests/sub".to_owned());
+        large.push("tests/target.py".to_owned());
+        assert_eq!(
+            unit_explicit_init_paths(
+                Some(&large),
+                &[
+                    "tests/sub/test_nested.py".to_owned(),
+                    "tests/target.py::test_fn".to_owned()
+                ]
+            ),
+            Some(vec!["tests/sub".to_owned(), "tests/target.py".to_owned()])
+        );
+
+        // If no entry matches lexically (e.g. symlink alias), fall back to full list rather than
+        // returning an empty list that the worker would interpret as "no CLI targets".
+        assert_eq!(
+            unit_explicit_init_paths(Some(&large), &["alias_dir/test_x.py".to_owned()]),
+            Some(large)
         );
     }
 }

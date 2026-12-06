@@ -2,6 +2,7 @@
 
 mod background_exception_tests;
 mod bottleneck_diagnostics_tests;
+mod collect_ignore_tests;
 mod coverage_teardown_tests;
 mod daemon_initial_conftest_tests;
 mod daemon_lf_reruns_py311_tests;

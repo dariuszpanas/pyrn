@@ -3034,6 +3034,151 @@ class _WorkerPlugin:
                 self.collected_modules.add(rel)
 
 
+def _filter_ignored_collect_paths(
+    paths: list[str],
+    raw_init_paths: list[Any],
+    session: Any,
+    py_config: Any,
+    project_root: Path,
+) -> list[str]:
+    """Filter non-explicit unit paths via pytest's own `pytest_ignore_collect` hook chain.
+
+    Because `pyrn` passes discovered file paths explicitly to `session.perform_collect`, pytest
+    marks them as `isinitpath(...) == True` and skips `Dir.collect`'s `pytest_ignore_collect`
+    check (bypassing dynamic `conftest.py` `collect_ignore` / `collect_ignore_glob`, custom
+    `pytest_ignore_collect` hooks, and `--ignore` / `--ignore-glob` options). Evaluating the
+    same hook chain from `project_root` down to each non-initpath target preserves pytest's
+    exact semantics while keeping explicit user CLI targets exempt.
+    """
+    root_abs = Path(os.path.abspath(str(project_root)))
+    root_norm = os.path.normcase(os.path.normpath(str(root_abs)))
+
+    init_exact: set[str] = set()
+    init_with_parents: set[str] = set()
+
+    def _record_init(p: Path) -> None:
+        norm = os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
+        init_exact.add(norm)
+        cur = norm
+        while cur and cur not in init_with_parents:
+            init_with_parents.add(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+
+    if raw_init_paths:
+        for raw_entry in raw_init_paths:
+            entry = str(raw_entry).split("::", 1)[0]
+            if not entry:
+                continue
+            ep = Path(entry)
+            _record_init(ep if ep.is_absolute() else (root_abs / ep))
+    else:
+        testpaths = py_config.getini("testpaths") or ()
+        matched_any = False
+        for raw_pat in testpaths:
+            pat = str(raw_pat)
+            if not pat:
+                continue
+            pp = Path(pat)
+            if pp.is_absolute():
+                if pp.exists():
+                    _record_init(pp)
+                    matched_any = True
+                continue
+            try:
+                for matched in root_abs.glob(pat):
+                    _record_init(matched)
+                    matched_any = True
+            except (OSError, ValueError, NotImplementedError):
+                cand_tp = root_abs / pp
+                if cand_tp.exists():
+                    _record_init(cand_tp)
+                    matched_any = True
+        if not matched_any:
+            _record_init(root_abs)
+
+    pm = py_config.pluginmanager
+    load_conftests = getattr(pm, "_loadconftestmodules", None)
+    importmode = py_config.getoption("importmode")
+    conf_rootpath = py_config.rootpath
+    try:
+        consider_ns_pkgs = bool(py_config.getini("consider_namespace_packages"))
+    except ValueError:
+        consider_ns_pkgs = False
+
+    def _hookproxy_for_parent(parent_dir: Path) -> Any:
+        if load_conftests is not None:
+            try:
+                load_conftests(
+                    parent_dir,
+                    importmode,
+                    conf_rootpath,
+                    consider_namespace_packages=consider_ns_pkgs,
+                )
+            except TypeError:
+                load_conftests(parent_dir, importmode, conf_rootpath)
+        return session.gethookproxy(parent_dir)
+
+    dir_ignored_cache: dict[str, bool] = {}
+    kept: list[str] = []
+
+    for raw_p in paths:
+        file_part = str(raw_p).split("::", 1)[0]
+        if not file_part:
+            kept.append(raw_p)
+            continue
+        p_obj = Path(file_part)
+        abs_p = Path(
+            os.path.abspath(str(p_obj if p_obj.is_absolute() else (root_abs / p_obj)))
+        )
+        if not abs_p.exists():
+            kept.append(raw_p)
+            continue
+
+        chain: list[Path] = [abs_p]
+        if os.path.normcase(os.path.normpath(str(abs_p))) != root_norm:
+            for parent in abs_p.parents:
+                p_norm = os.path.normcase(os.path.normpath(str(parent)))
+                if p_norm == root_norm:
+                    chain.insert(0, parent)
+                    break
+                if not pm._is_in_confcutdir(parent):
+                    break
+                chain.insert(0, parent)
+
+        ignored = False
+        last_is_file = abs_p.is_file()
+        for idx in range(1, len(chain)):
+            cand = chain[idx]
+            cand_norm = os.path.normcase(os.path.normpath(str(cand)))
+            if idx == len(chain) - 1 and last_is_file:
+                if cand_norm in init_exact:
+                    break
+                ihook = _hookproxy_for_parent(cand.parent)
+                if ihook.pytest_ignore_collect(collection_path=cand, config=py_config):
+                    ignored = True
+                    break
+            else:
+                if cand_norm in init_with_parents:
+                    continue
+                cached = dir_ignored_cache.get(cand_norm)
+                if cached is None:
+                    ihook = _hookproxy_for_parent(cand.parent)
+                    cached = bool(
+                        ihook.pytest_ignore_collect(collection_path=cand, config=py_config)
+                    )
+                    dir_ignored_cache[cand_norm] = cached
+                if cached:
+                    ignored = True
+                    break
+        if not ignored:
+            kept.append(raw_p)
+
+    return kept
+
+
 def _requires_session_finalization(py_config: Any) -> bool:
     """Project/plugin completion hooks must finish before a run can be accepted."""
     # TerminalReporter dispatches terminal_summary from its built-in sessionfinish
@@ -5191,6 +5336,12 @@ def main() -> int:
                 _norm_speculative_rel(p)
                 for p in (msg.get("speculative_custom_paths") or ())
             }
+            raw_explicit_init_paths = msg.get("explicit_init_paths")
+            explicit_init_paths_list: list[Any] | None = (
+                list(raw_explicit_init_paths)
+                if isinstance(raw_explicit_init_paths, list)
+                else None
+            )
 
             # Always restore working directory to project root before collecting/executing a unit.
             with contextlib.suppress(OSError):
@@ -5326,7 +5477,6 @@ def main() -> int:
                     continue
 
             worker_plugin.reset_unit()
-            worker_plugin.set_collect_targets(paths, project_root)
             _prepare_fixturemanager_for_unit(session, py_config, saved_session_fdefs)
             db_before_ms = float(db_stats["db_setup_ms"])
             hits_before = int(db_stats["db_template_hits"])
@@ -5386,7 +5536,20 @@ def main() -> int:
 
             current_paths: list[str] = list(paths)
             try:
-                while True:
+                if explicit_init_paths_list is not None and current_paths:
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        _catch_warnings_context(py_config, py_config.hook, "collect", None),
+                    ):
+                        current_paths = _filter_ignored_collect_paths(
+                            current_paths,
+                            explicit_init_paths_list,
+                            session,
+                            py_config,
+                            project_root,
+                        )
+                worker_plugin.set_collect_targets(current_paths, project_root)
+                while current_paths:
                     try:
                         with (
                             contextlib.redirect_stdout(io.StringIO()),
