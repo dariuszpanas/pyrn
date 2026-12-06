@@ -68,6 +68,10 @@ pub struct SymbolDef {
     /// Static impurity / taint reasons observed inside this symbol's lazy body (`call:...`, `network:...`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taint_reasons: Vec<String>,
+    /// True when this symbol's body references checkout-location-dependent state (`__file__`,
+    /// `os.getcwd()`, `Path.resolve()`, `sys.path`, frame/traceback filenames, etc.).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_checkout_location: bool,
 }
 
 /// Result of comparing two versions of a Python module at the symbol level.
@@ -103,6 +107,8 @@ pub struct FixtureDef {
     pub markers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taint_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_checkout_location: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub referenced_names: BTreeSet<String>,
     pub is_db_conditional: bool,
@@ -154,6 +160,8 @@ pub struct TestNode {
     pub uses_django_admin: bool,
     pub ast_hash: String,
     pub taint_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_checkout_location: bool,
 }
 
 /// Complete extracted AST metadata for one Python file.
@@ -225,6 +233,15 @@ pub struct ParsedPyFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_import_reasons: Vec<String>,
     pub module_taint_reasons: Vec<String>,
+    /// True when module-level code, module-scoped hooks (`pytest_*`, `setup_module`, etc.), or
+    /// source introspection may observe the checkout's filesystem path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_uses_checkout_location: bool,
+    /// Unqualified `Expr::Name` identifiers evaluated in non-attribute/non-callee value position
+    /// (e.g. `repr(submod)` or `str(submod)`), used to detect module-object `__repr__` path leaks
+    /// across `from pkg import submod` imports.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub bare_value_names: BTreeSet<String>,
     /// True when this module's top-level collection surface (as a pytest test module) is provably
     /// static and side-effect-free (fail-closed for empty-collection caching).
     #[serde(default)]
@@ -640,6 +657,8 @@ pub fn parse_python_file(
         dynamic_import_reasons: BTreeSet::new(),
         loader_module_aliases: BTreeMap::new(),
         loader_fn_aliases: BTreeMap::new(),
+        imported_module_bindings: BTreeSet::new(),
+        bare_value_names: BTreeSet::new(),
     };
 
     for stmt in &suite {
@@ -652,7 +671,9 @@ pub fn parse_python_file(
     for (sym_name, tset) in &ctx.symbol_taint_reasons {
         if let Some(sym_def) = symbols.get_mut(sym_name) {
             for r in tset {
-                if !sym_def.taint_reasons.contains(r) {
+                if r == INTERNAL_CHECKOUT_LOC_TAG {
+                    sym_def.uses_checkout_location = true;
+                } else if !sym_def.taint_reasons.contains(r) {
                     sym_def.taint_reasons.push(r.clone());
                 }
             }
@@ -661,8 +682,23 @@ pub fn parse_python_file(
     }
 
     let mod_uses_db = ctx.module_markers.contains("django_db") || ctx.uses_migration_executor;
-    let mod_taints: Vec<String> = ctx.module_taint_reasons.iter().cloned().collect();
+    let mut mod_uses_checkout_location = ctx.uses_source_introspection
+        || ctx.module_taint_reasons.contains(INTERNAL_CHECKOUT_LOC_TAG);
+    for hook in &ctx.hook_symbols {
+        if symbols.get(hook).is_some_and(|s| s.uses_checkout_location) {
+            mod_uses_checkout_location = true;
+        }
+    }
+    let mod_taints: Vec<String> = ctx
+        .module_taint_reasons
+        .iter()
+        .filter(|r| r.as_str() != INTERNAL_CHECKOUT_LOC_TAG)
+        .cloned()
+        .collect();
     let finalize_test_node = |t: &mut TestNode| {
+        if strip_checkout_loc_tag(&mut t.taint_reasons) || mod_uses_checkout_location {
+            t.uses_checkout_location = true;
+        }
         for m in &ctx.module_markers {
             if !t.markers.contains(m) {
                 t.markers.push(m.clone());
@@ -688,6 +724,9 @@ pub fn parse_python_file(
             }
         }
         for fx in &t.fixture_params {
+            if is_checkout_location_fixture(fx) {
+                t.uses_checkout_location = true;
+            }
             if config.tainted_fixtures.iter().any(|tf| tf == fx) {
                 let tag = format!("fixture:{fx}");
                 if !t.taint_reasons.contains(&tag) {
@@ -706,6 +745,9 @@ pub fn parse_python_file(
         let mut sym_queue = VecDeque::from([root_sym.to_owned()]);
         while let Some(curr) = sym_queue.pop_front() {
             if let Some(sdef) = symbols.get(&curr) {
+                if sdef.uses_checkout_location {
+                    t.uses_checkout_location = true;
+                }
                 for r in &sdef.taint_reasons {
                     if !t.taint_reasons.contains(r) {
                         t.taint_reasons.push(r.clone());
@@ -730,6 +772,12 @@ pub fn parse_python_file(
         }
     }
     for fx in &mut ctx.fixtures {
+        if strip_checkout_loc_tag(&mut fx.taint_reasons)
+            || mod_uses_checkout_location
+            || fx.params.iter().any(|p| is_checkout_location_fixture(p))
+        {
+            fx.uses_checkout_location = true;
+        }
         let mut seen_syms = BTreeSet::new();
         let mut sym_queue = VecDeque::new();
         if fx.class_name.is_none() {
@@ -745,6 +793,9 @@ pub fn parse_python_file(
         }
         while let Some(curr) = sym_queue.pop_front() {
             if let Some(sdef) = symbols.get(&curr) {
+                if sdef.uses_checkout_location {
+                    fx.uses_checkout_location = true;
+                }
                 for r in &sdef.taint_reasons {
                     if !fx.taint_reasons.contains(r) {
                         fx.taint_reasons.push(r.clone());
@@ -795,6 +846,8 @@ pub fn parse_python_file(
         uses_unresolvable_dynamic_import: ctx.uses_unresolvable_dynamic_import,
         dynamic_import_reasons: ctx.dynamic_import_reasons.into_iter().collect(),
         module_taint_reasons: mod_taints,
+        module_uses_checkout_location: mod_uses_checkout_location,
+        bare_value_names: ctx.bare_value_names,
         has_pure_static_collection_surface: pure_surface.has_pure_static_collection_surface,
         has_pure_static_import_surface: pure_surface.has_pure_static_import_surface,
         defines_module_getattr: pure_surface.defines_module_getattr,
@@ -1599,6 +1652,7 @@ fn insert_or_merge_symbol_with_taint_refs(
                 referenced_names: refs,
                 taint_referenced_names: taint_refs,
                 taint_reasons: Vec::new(),
+                uses_checkout_location: false,
             },
         );
     }
@@ -4398,6 +4452,7 @@ fn fallback_parsed(
                             uses_django_admin: false,
                             ast_hash: raw_hash.to_string(),
                             taint_reasons: vec!["parse_fallback".to_string()],
+                            uses_checkout_location: true,
                         });
                     }
                 } else if class_stack.len() == 1 {
@@ -4419,6 +4474,7 @@ fn fallback_parsed(
                             uses_django_admin: false,
                             ast_hash: raw_hash.to_string(),
                             taint_reasons: vec!["parse_fallback".to_string()],
+                            uses_checkout_location: true,
                         });
                     }
                 }
@@ -4467,6 +4523,8 @@ fn fallback_parsed(
         uses_unresolvable_dynamic_import: true,
         dynamic_import_reasons: vec!["parse_fallback".to_string()],
         module_taint_reasons: vec!["parse_fallback".to_string()],
+        module_uses_checkout_location: true,
+        bare_value_names: BTreeSet::new(),
         has_pure_static_collection_surface: false,
         has_pure_static_import_surface: false,
         defines_module_getattr: true,
@@ -4523,6 +4581,101 @@ struct ExtractCtx<'a> {
     loader_module_aliases: BTreeMap<String, String>,
     /// Local alias -> canonical dynamic loader callable (e.g. `"load" -> "importlib.import_module"`).
     loader_fn_aliases: BTreeMap<String, String>,
+    /// Local names bound directly to module objects via `import pkg` / `import pkg.sub as s`.
+    imported_module_bindings: BTreeSet<String>,
+    /// Unqualified `Expr::Name` identifiers read in value position (excluding `call.func` and `attr.value`).
+    bare_value_names: BTreeSet<String>,
+}
+
+const INTERNAL_CHECKOUT_LOC_TAG: &str = "\0checkout_loc";
+
+fn push_checkout_loc_tag(taints: &mut Vec<String>) {
+    if !taints.iter().any(|t| t == INTERNAL_CHECKOUT_LOC_TAG) {
+        taints.push(INTERNAL_CHECKOUT_LOC_TAG.to_owned());
+    }
+}
+
+fn strip_checkout_loc_tag(taints: &mut Vec<String>) -> bool {
+    let before = taints.len();
+    taints.retain(|t| t != INTERNAL_CHECKOUT_LOC_TAG);
+    taints.len() != before
+}
+
+/// Builtin pytest fixtures whose values expose checkout-specific filesystem paths (`rootpath`,
+/// `fspath`, `path`, warning/log record `filename`/`pathname`, etc.).
+#[must_use]
+pub fn is_checkout_location_fixture(name: &str) -> bool {
+    matches!(
+        name,
+        "request" | "pytestconfig" | "recwarn" | "caplog" | "doctest_namespace"
+    )
+}
+
+fn is_checkout_location_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__file__"
+            | "__path__"
+            | "__cached__"
+            | "__spec__"
+            | "__loader__"
+            | "getcwd"
+            | "getcwdb"
+            | "abspath"
+            | "realpath"
+            | "readlink"
+            | "_getframe"
+            | "_current_frames"
+            | "exc_info"
+            | "catch_warnings"
+            | "getfile"
+            | "getsourcefile"
+            | "getabsfile"
+            | "currentframe"
+            | "stack"
+            | "trace"
+            | "getframeinfo"
+            | "getouterframes"
+            | "getinnerframes"
+            | "format_exc"
+            | "extract_tb"
+            | "format_tb"
+            | "extract_stack"
+            | "format_stack"
+    )
+}
+
+fn is_checkout_location_attr(attr: &str) -> bool {
+    is_checkout_location_name(attr)
+        || matches!(
+            attr,
+            "origin"
+                | "submodule_search_locations"
+                | "__code__"
+                | "co_filename"
+                | "f_code"
+                | "f_back"
+                | "__traceback__"
+                | "tb_frame"
+                | "pathname"
+                | "filename"
+                | "path"
+                | "fspath"
+                | "rootpath"
+                | "rootdir"
+                | "inipath"
+                | "invocation_params"
+                | "cwd"
+                | "resolve"
+                | "absolute"
+        )
+}
+
+fn is_checkout_location_module(mod_name: &str) -> bool {
+    matches!(mod_name, "traceback" | "inspect" | "linecache")
+        || mod_name.starts_with("traceback.")
+        || mod_name.starts_with("inspect.")
+        || mod_name.starts_with("linecache.")
 }
 
 fn is_source_reader_name(name: &str) -> bool {
@@ -5252,6 +5405,7 @@ impl ExtractCtx<'_> {
                 params,
                 markers,
                 taint_reasons: fn_taints,
+                uses_checkout_location: false,
                 referenced_names: fx_refs,
                 is_db_conditional,
                 is_cache_reset_only,
@@ -5296,6 +5450,14 @@ impl ExtractCtx<'_> {
                 self.uses_django_db_module = true;
             }
 
+            if let Some(cls) = class_name
+                && fn_taints.iter().any(|t| t == INTERNAL_CHECKOUT_LOC_TAG)
+            {
+                self.symbol_taint_reasons
+                    .entry(cls.to_owned())
+                    .or_default()
+                    .insert(INTERNAL_CHECKOUT_LOC_TAG.to_owned());
+            }
             let sym_hash = compute_stmt_ast_hash(full_stmt, self.source);
             let test_node = TestNode {
                 nodeid,
@@ -5310,6 +5472,7 @@ impl ExtractCtx<'_> {
                 uses_django_admin,
                 ast_hash: sym_hash,
                 taint_reasons: fn_taints,
+                uses_checkout_location: false,
             };
             if let Some(cands) = candidate_out {
                 cands.push(test_node);
@@ -5343,6 +5506,20 @@ impl ExtractCtx<'_> {
         match stmt {
             Stmt::Import(imp) => {
                 self.record_loader_import(imp);
+                for alias in &imp.names {
+                    let full = alias.name.as_str();
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.as_str())
+                        .unwrap_or_else(|| full.split('.').next().unwrap_or(full));
+                    if !bound.is_empty() {
+                        self.imported_module_bindings.insert(bound.to_owned());
+                    }
+                    if is_checkout_location_module(full) {
+                        push_checkout_loc_tag(taints);
+                    }
+                }
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 self.check_import_signals(None, &names);
                 self.imports.push(ImportRef {
@@ -5360,8 +5537,22 @@ impl ExtractCtx<'_> {
             }
             Stmt::ImportFrom(imp) => {
                 self.record_loader_import_from(imp);
+                if let Some(mod_name) = imp.module.as_ref().map(|m| m.as_str())
+                    && is_checkout_location_module(mod_name)
+                {
+                    push_checkout_loc_tag(taints);
+                }
                 for alias in &imp.names {
                     let orig = alias.name.as_str();
+                    if is_checkout_location_name(orig)
+                        || (imp.module.as_deref() == Some("sys") && (orig == "path" || orig == "*"))
+                        || (matches!(
+                            imp.module.as_deref(),
+                            Some("os" | "posix" | "nt" | "os.path" | "posixpath" | "ntpath")
+                        ) && orig == "*")
+                    {
+                        push_checkout_loc_tag(taints);
+                    }
                     if orig == "reverse" || orig == "reverse_lazy" {
                         let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
                         if !bound.is_empty() {
@@ -6083,7 +6274,7 @@ impl ExtractCtx<'_> {
                     || callee == "assertNoLogs"
                     || callee.ends_with(".assertNoLogs");
                 if canonical_loader_callee.is_none() {
-                    self.visit_expr(&call.func, taints);
+                    self.visit_callee_or_attr_base(&call.func, taints);
                 }
                 for (idx, arg) in call_args.iter().enumerate() {
                     if ((is_logger_name_call && idx == 0)
@@ -6167,6 +6358,9 @@ impl ExtractCtx<'_> {
                 }
                 // Attribute reads include aliased modules and readers passed as values,
                 // such as `reader = i.getsource`; a call-name check cannot see those.
+                if is_checkout_location_attr(a.attr.as_str()) {
+                    push_checkout_loc_tag(taints);
+                }
                 if a.attr.as_str() == "__doc__" || is_source_reader_name(a.attr.as_str()) {
                     self.uses_source_introspection = true;
                 }
@@ -6177,7 +6371,7 @@ impl ExtractCtx<'_> {
                     self.dynamic_import_reasons
                         .insert(format!("loader_ref:{canon}"));
                 }
-                self.visit_expr(&a.value, taints);
+                self.visit_callee_or_attr_base(&a.value, taints);
             }
             Expr::BoolOp(b) => {
                 for v in &b.values {
@@ -6310,18 +6504,39 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Name(n) => {
-                if is_reflection_builtin(n.id.as_str())
-                    || is_namespace_inspector(n.id.as_str())
-                    || n.id.as_str() == "__builtins__"
-                {
-                    self.uses_unresolved_namespace = true;
-                }
-                if let Some(canon) = self.resolve_dynamic_import_callee(n.id.as_str()) {
-                    self.uses_unresolvable_dynamic_import = true;
-                    self.dynamic_import_reasons
-                        .insert(format!("loader_ref:{canon}"));
+                self.inspect_name_common(n, taints);
+                if matches!(n.ctx, ast::ExprContext::Load) {
+                    if self.imported_module_bindings.contains(n.id.as_str()) {
+                        push_checkout_loc_tag(taints);
+                    }
+                    self.bare_value_names.insert(n.id.to_string());
                 }
             }
+        }
+    }
+
+    fn visit_callee_or_attr_base(&mut self, expr: &Expr, taints: &mut Vec<String>) {
+        if let Expr::Name(n) = expr {
+            self.inspect_name_common(n, taints);
+        } else {
+            self.visit_expr(expr, taints);
+        }
+    }
+
+    fn inspect_name_common(&mut self, n: &ast::ExprName, taints: &mut Vec<String>) {
+        if is_checkout_location_name(n.id.as_str()) {
+            push_checkout_loc_tag(taints);
+        }
+        if is_reflection_builtin(n.id.as_str())
+            || is_namespace_inspector(n.id.as_str())
+            || n.id.as_str() == "__builtins__"
+        {
+            self.uses_unresolved_namespace = true;
+        }
+        if let Some(canon) = self.resolve_dynamic_import_callee(n.id.as_str()) {
+            self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert(format!("loader_ref:{canon}"));
         }
     }
 
