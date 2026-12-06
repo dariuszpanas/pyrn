@@ -8190,6 +8190,98 @@ fn contains_dynamic_module_mutation(
         )
 }
 
+fn is_conftest_pre_collection_hook_name(name: &str) -> bool {
+    matches!(
+        name,
+        "pytest_addoption"
+            | "pytest_cmdline_parse"
+            | "pytest_sessionstart"
+            | "pytest_plugin_registered"
+    )
+}
+
+/// Extract identifier targets declared by any `global <name>[, ...]` statement in `code`
+/// (including semicolon-separated statements and single-line `if`/`def`/control-flow inline
+/// suites), ignoring comments, string literals, and identifiers merely starting with `global`.
+fn extract_global_stmt_names(code: &str) -> Vec<&str> {
+    let body = if is_control_flow_header(code)
+        || code.starts_with("def ")
+        || code.starts_with("async def ")
+        || code.starts_with("class ")
+    {
+        match extract_header_inline_suite(code) {
+            Some(suite) => suite,
+            None => return Vec::new(),
+        }
+    } else {
+        code
+    };
+    let mut names = Vec::new();
+    for raw in split_top_level_semicolons(body) {
+        let trimmed = raw.trim();
+        let Some(after_kw) = trimmed.strip_prefix("global") else {
+            continue;
+        };
+        if !after_kw.starts_with([' ', '\t']) {
+            continue;
+        }
+        let targets = after_kw.split('#').next().unwrap_or(after_kw).trim();
+        for part in targets.split(',') {
+            let ident = part.trim();
+            if !ident.is_empty()
+                && !ident.starts_with(|c: char| c.is_ascii_digit())
+                && ident.chars().all(is_py_ident_char)
+            {
+                names.push(ident);
+            }
+        }
+    }
+    names
+}
+
+fn record_conftest_startup_hook_stmt_mutation(
+    code: &str,
+    dynamic_import_aliases: &HashSet<String>,
+    importlib_aliases: &HashSet<String>,
+    dynamic_exec_aliases: &HashSet<String>,
+    is_extra_pre_collection_hook: bool,
+    summary: &mut ConftestFixtureSummary,
+) {
+    if contains_dynamic_namespace_mutation(
+        code,
+        dynamic_import_aliases,
+        importlib_aliases,
+        dynamic_exec_aliases,
+    ) {
+        summary.has_unresolved_package_fixture = true;
+        summary.has_conftest_plugin_registration = true;
+        if is_extra_pre_collection_hook {
+            summary.dynamic_module_scope = true;
+            summary.has_unresolved_wildcard_or_plugin = true;
+        }
+    }
+    let global_names = extract_global_stmt_names(code);
+    if !global_names.is_empty() {
+        // `global <name>` binds into the defining module's own `__dict__`: inside a package
+        // `conftest.py` this can install a `scope="package", autouse=True` fixture (e.g.
+        // `global resource; from shared_fixtures import resource`), so fail closed via
+        // `has_unresolved_package_fixture`. Inside a `pytest_plugins` module ordinary globals stay
+        // `Session`-scoped unless they rebind `pytest_plugins` or a startup/pre-collection hook.
+        summary.has_unresolved_package_fixture = true;
+        if is_extra_pre_collection_hook {
+            summary.dynamic_module_scope = true;
+            summary.has_unresolved_wildcard_or_plugin = true;
+        }
+        if global_names.iter().any(|&name| {
+            name == "pytest_plugins"
+                || is_conftest_startup_hook_name(name)
+                || is_conftest_pre_collection_hook_name(name)
+        }) {
+            summary.has_conftest_plugin_registration = true;
+        }
+    }
+}
+
 /// Extract `(obj_expr, attr_expr)` from a top-level `getattr(obj, attr[, default])` call.
 fn extract_getattr_call_args(expr: &str) -> Option<(String, String)> {
     let clean = strip_balanced_outer_parens(expr);
@@ -9628,7 +9720,7 @@ fn scan_module_level_fixture_bindings(
     let mut importlib_aliases: HashSet<String> = HashSet::new();
     let mut dynamic_exec_aliases: HashSet<String> = HashSet::new();
     let mut in_pytest_configure: Option<(usize, String)> = None;
-    let mut in_conftest_startup_hook: Option<usize> = None;
+    let mut in_conftest_startup_hook: Option<(usize, bool)> = None;
     let mut in_site_startup_hook: Option<ActiveSiteStartupHook> = None;
     let mut main_guard_skip_stack: Vec<usize> = Vec::new();
     let mut name_shadowed = false;
@@ -9684,17 +9776,18 @@ fn scan_module_level_fixture_bindings(
             }
         }
 
-        if let Some(hook_indent) = in_conftest_startup_hook {
+        if let Some((hook_indent, is_extra_pre_collection)) = in_conftest_startup_hook {
             if indent <= hook_indent {
                 in_conftest_startup_hook = None;
-            } else if contains_dynamic_namespace_mutation(
-                code,
-                &dynamic_import_aliases,
-                &importlib_aliases,
-                &dynamic_exec_aliases,
-            ) {
-                summary.has_unresolved_package_fixture = true;
-                summary.has_conftest_plugin_registration = true;
+            } else {
+                record_conftest_startup_hook_stmt_mutation(
+                    code,
+                    &dynamic_import_aliases,
+                    &importlib_aliases,
+                    &dynamic_exec_aliases,
+                    is_extra_pre_collection,
+                    summary,
+                );
             }
         }
 
@@ -9886,17 +9979,33 @@ fn scan_module_level_fixture_bindings(
                         summary.has_dynamic_startup_hook = true;
                     }
                     if let Some(suite) = inline_suite {
-                        if contains_dynamic_namespace_mutation(
+                        record_conftest_startup_hook_stmt_mutation(
                             suite,
                             &dynamic_import_aliases,
                             &importlib_aliases,
                             &dynamic_exec_aliases,
-                        ) {
-                            summary.has_unresolved_package_fixture = true;
-                            summary.has_conftest_plugin_registration = true;
-                        }
+                            false,
+                            summary,
+                        );
                     } else {
-                        in_conftest_startup_hook = Some(indent);
+                        in_conftest_startup_hook = Some((indent, false));
+                    }
+                    summary.known_non_fixture_symbols.insert(fn_name.to_owned());
+                } else if strict_conftest_mode
+                    && !site_plugin_mode
+                    && is_conftest_pre_collection_hook_name(fn_name)
+                {
+                    if let Some(suite) = extract_def_inline_suite(code) {
+                        record_conftest_startup_hook_stmt_mutation(
+                            suite,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            true,
+                            summary,
+                        );
+                    } else {
+                        in_conftest_startup_hook = Some((indent, true));
                     }
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode && fn_name == "__getattr__" {
