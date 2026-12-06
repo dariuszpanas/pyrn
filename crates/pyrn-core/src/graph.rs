@@ -66,7 +66,7 @@ pub enum EdgeKind {
 }
 
 /// Symbol specificity on a dependency edge `caller -> target`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SymbolFilter {
     /// Whole module depended upon (`import M`, `from M import *`, `StringModuleRef`, etc.).
     All,
@@ -1679,7 +1679,7 @@ impl DependencyGraph {
         let mut tests = Vec::new();
         let mut per_test_active_fixtures: Vec<BTreeSet<String>> = Vec::new();
         let mut per_test_provider_files: Vec<BTreeSet<String>> = Vec::new();
-        let mut per_test_fixture_targets: Vec<Vec<(String, bool)>> = Vec::new();
+        let mut per_test_fixture_targets: Vec<Vec<(String, SymbolFilter)>> = Vec::new();
         let mut tests_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut django_db_test_files: BTreeSet<String> = BTreeSet::new();
         let mut django_admin_test_files: BTreeSet<String> = BTreeSet::new();
@@ -1870,12 +1870,13 @@ impl DependencyGraph {
                                     &module_to_all_paths,
                                     &py_files,
                                 ) {
+                                    let filt = fixture_local_target_filter(m, &target, &py_files);
                                     add_edge(
                                         &mut forward_deps,
                                         rel,
                                         &target,
                                         EdgeKind::FixtureDep,
-                                        SymbolFilter::All,
+                                        filt,
                                         None,
                                     );
                                     for init_path in package_init_ancestors(&target, &py_files) {
@@ -1927,12 +1928,13 @@ impl DependencyGraph {
                                     &module_to_all_paths,
                                     &py_files,
                                 ) {
+                                    let filt = fixture_local_target_filter(m, &target, &py_files);
                                     add_edge(
                                         &mut forward_deps,
                                         rel,
                                         &target,
                                         EdgeKind::FixtureDep,
-                                        SymbolFilter::All,
+                                        filt,
                                         None,
                                     );
                                     for init_path in package_init_ancestors(&target, &py_files) {
@@ -2001,7 +2003,7 @@ impl DependencyGraph {
                 let mut t_node = t.clone();
                 let mut t_seen_fx: BTreeSet<String> = BTreeSet::new();
                 let mut t_prov_files: BTreeSet<String> = BTreeSet::new();
-                let mut t_fx_targets: Vec<(String, bool)> = Vec::new();
+                let mut t_fx_targets: Vec<(String, SymbolFilter)> = Vec::new();
                 let mut t_fx_queue: VecDeque<String> = VecDeque::new();
                 let mut t_uses_db = t_node.uses_django_db;
 
@@ -2147,11 +2149,14 @@ impl DependencyGraph {
                                             &module_to_all_paths,
                                             &py_files,
                                         ) {
-                                            t_fx_targets.push((target.clone(), false));
+                                            let filt =
+                                                fixture_local_target_filter(m, &target, &py_files);
+                                            t_fx_targets.push((target.clone(), filt));
                                             for init_path in
                                                 package_init_ancestors(&target, &py_files)
                                             {
-                                                t_fx_targets.push((init_path, true));
+                                                t_fx_targets
+                                                    .push((init_path, SymbolFilter::PreambleOnly));
                                             }
                                         }
                                     }
@@ -2207,11 +2212,14 @@ impl DependencyGraph {
                                             &module_to_all_paths,
                                             &py_files,
                                         ) {
-                                            t_fx_targets.push((target.clone(), false));
+                                            let filt =
+                                                fixture_local_target_filter(m, &target, &py_files);
+                                            t_fx_targets.push((target.clone(), filt));
                                             for init_path in
                                                 package_init_ancestors(&target, &py_files)
                                             {
-                                                t_fx_targets.push((init_path, true));
+                                                t_fx_targets
+                                                    .push((init_path, SymbolFilter::PreambleOnly));
                                             }
                                         }
                                     }
@@ -3924,7 +3932,7 @@ impl DependencyGraph {
         node_py: &[Option<&ParsedPyFile>],
         per_test_active_fixtures: &[BTreeSet<String>],
         per_test_provider_files: &[BTreeSet<String>],
-        per_test_fixture_targets: &[Vec<(String, bool)>],
+        per_test_fixture_targets: &[Vec<(String, SymbolFilter)>],
     ) -> (Vec<Option<DenseBitSet>>, Vec<String>) {
         let num_nodes = self.node_names.len();
 
@@ -4289,7 +4297,7 @@ impl DependencyGraph {
             root_sym: &'a str,
             active_fx: &'a BTreeSet<String>,
             prov_files: &'a BTreeSet<String>,
-            fx_targets: &'a [(String, bool)],
+            fx_targets: &'a [(String, SymbolFilter)],
         }
 
         let mut unique_reps: Vec<usize> = Vec::new();
@@ -4596,7 +4604,7 @@ impl DependencyGraph {
         test: &TestNode,
         active_fx: &BTreeSet<String>,
         prov_files: &BTreeSet<String>,
-        fx_targets: &[(String, bool)],
+        fx_targets: &[(String, SymbolFilter)],
         memo: &StaticTaintMemo<'_>,
         scratch: &mut FilterVisitScratch,
         eval_scratch: &mut FilterVisitScratch,
@@ -4684,14 +4692,9 @@ impl DependencyGraph {
             }
         }
 
-        for (target_path, is_pkg_init_ancestor) in fx_targets {
+        for (target_path, filt) in fx_targets {
             if let Some(&tid) = self.node_index.get(target_path) {
-                let filt = if *is_pkg_init_ancestor {
-                    SymbolFilter::PreambleOnly
-                } else {
-                    SymbolFilter::All
-                };
-                enqueue(scratch, &mut out, tid, false, true, filt);
+                enqueue(scratch, &mut out, tid, false, true, filt.clone());
             }
         }
 
@@ -5621,10 +5624,12 @@ impl DependencyGraph {
             }
 
             // Reflective in-closure namespace consumers (`getattr` with dynamic names, `__dict__`,
-            // `globals()`, `sys.modules`, `get_type_hints`, etc.) cannot import new modules off
-            // disk (`importlib`/`eval`/`exec` are handled separately above), so scope selection to
-            // tests whose *unpruned* file-level executable closure contains `changed` (disabling
-            // symbol pruning without globally fanning out onto unrelated `.py` or doc edits).
+            // `globals()`, literal `sys.modules["pkg.mod"]`, etc.) cannot reach unrelated
+            // off-closure modules (`importlib`, `eval`/`exec`, annotation evaluators, and
+            // computed/escaped `sys.modules` are classified as `uses_unresolvable_dynamic_import`
+            // above), so scope selection to tests whose *unpruned* file-level executable closure
+            // contains `changed` (disabling symbol pruning without globally fanning out onto
+            // unrelated `.py` or doc edits).
             if use_symbol_tia
                 && !self.unresolved_namespace_test_files.is_empty()
                 && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
@@ -7765,6 +7770,27 @@ fn resolve_pkgutil_package_name(
 /// Resolve a local import or explicit module reference recorded inside a `conftest.py` fixture
 /// body (`from . import helper`, `from app import submod`, `import sibling_mod`, or
 /// `importlib.import_module("app.ext")` / `"app.views:index"`).
+fn fixture_local_target_filter(
+    raw: &str,
+    target_path: &str,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> SymbolFilter {
+    if let Some((_, attr_part)) = raw.trim().split_once(':') {
+        let top_attr = attr_part.trim().split('.').next().unwrap_or("");
+        if !top_attr.is_empty()
+            && py_files.get(target_path).is_some_and(|p| {
+                !p.parse_fallback
+                    && !p.defines_module_getattr
+                    && !p.uses_unresolved_namespace
+                    && p.symbols.contains_key(top_attr)
+            })
+        {
+            return SymbolFilter::Named(BTreeSet::from([top_attr.to_string()]));
+        }
+    }
+    SymbolFilter::All
+}
+
 fn resolve_fixture_local_target(
     raw: &str,
     cf_path: &str,
