@@ -3,6 +3,8 @@
 //!   it strictly ON for `--trace`/`--cache` cold runs and warm `--daemon` workers, failing closed
 //!   with `dynamic:daemon_untraced_imports` if an untraced-boot worker ever receives `trace=true`,
 //!   plus `_audit_hook` `.pyc` skip, path-first filtering, and `_caller_filename_cache`.
+//! - P3: In-repo `.venv` bytecode paths are revalidated on every `cache_from_source()` call so
+//!   mutating + `importlib.reload()`ing a `.venv` module never overwrites `.venv/**/__pycache__`.
 //! - P4: Parallel `prune_racy_external_pycs` via `rayon` (`>= 16` candidates) preserving
 //!   `.pyrn-worker-pyc/` and parallel `cmd.spawn()` for pools of `>= 4` workers.
 
@@ -487,4 +489,142 @@ async fn warm_daemon_keeps_boot_capture_active_for_traced_runs() {
         "warm daemon must capture boot trace: {:?}",
         trace.taint_reasons
     );
+}
+
+#[tokio::test]
+async fn in_repo_venv_reload_never_overwrites_classic_pyc() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let venv_dir = repo.join(".venv");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    let status = std::process::Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv_dir)
+        .status()
+        .expect("create lightweight in-repo venv");
+    assert!(status.success(), "python -m venv --without-pip failed");
+
+    let venv_py = if cfg!(windows) {
+        venv_dir.join("Scripts").join("python.exe")
+    } else {
+        venv_dir.join("bin").join("python")
+    };
+
+    let host_sites_out = std::process::Command::new(&python)
+        .args([
+            "-c",
+            concat!(
+                "import sysconfig; ",
+                "seen = []; ",
+                "[seen.append(p) for p in (sysconfig.get_path('purelib'), sysconfig.get_path('platlib')) if p and p not in seen]; ",
+                "print('\\n'.join(seen))",
+            ),
+        ])
+        .output()
+        .expect("query host site-packages");
+    assert!(host_sites_out.status.success(), "host site query failed");
+    let host_sites = String::from_utf8_lossy(&host_sites_out.stdout)
+        .trim()
+        .to_owned();
+
+    let venv_site_out = std::process::Command::new(&venv_py)
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ])
+        .output()
+        .expect("query venv purelib");
+    assert!(venv_site_out.status.success(), "venv purelib query failed");
+    let venv_site = Path::new(String::from_utf8_lossy(&venv_site_out.stdout).trim()).to_path_buf();
+    fs::write(
+        venv_site.join("_pyrn_test_host.pth"),
+        format!("{host_sites}\n"),
+    )
+    .unwrap();
+
+    let ts_mod = venv_site.join("pyrn_e2e_reload_ts.py");
+    let hash_mod = venv_site.join("pyrn_e2e_reload_hash.py");
+    fs::write(&ts_mod, "VAL = 'v1'\n").unwrap();
+    fs::write(&hash_mod, "VAL = 'h1'\n").unwrap();
+
+    let precompile = std::process::Command::new(&venv_py)
+        .env_remove("PYTHONPYCACHEPREFIX")
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .args([
+            "-c",
+            concat!(
+                "import os, py_compile, sys; ",
+                "ts_p, h_p = sys.argv[1], sys.argv[2]; ",
+                "ts_pyc = py_compile.compile(ts_p, doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP); ",
+                "st = os.stat(ts_p); os.utime(ts_pyc, (st.st_mtime + 10, st.st_mtime + 10)); ",
+                "py_compile.compile(h_p, doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)",
+            ),
+        ])
+        .arg(&ts_mod)
+        .arg(&hash_mod)
+        .output()
+        .expect("precompile in-repo venv modules");
+    assert!(
+        precompile.status.success(),
+        "precompile failed: {}",
+        String::from_utf8_lossy(&precompile.stderr)
+    );
+
+    fs::write(
+        repo.join("tests/test_venv_reload.py"),
+        concat!(
+            "import importlib, importlib.util, os, pathlib, sys\n",
+            "def test_reload_in_repo_venv_preserves_classic_pyc():\n",
+            "    prefix = os.path.normcase(os.path.abspath(sys.pycache_prefix))\n",
+            "    import pyrn_e2e_reload_ts as m_ts\n",
+            "    import pyrn_e2e_reload_hash as m_hash\n",
+            "    assert m_ts.VAL == 'v1'\n",
+            "    assert m_hash.VAL == 'h1'\n",
+            "    ts_pyc = pathlib.Path(importlib.util.cache_from_source(m_ts.__file__))\n",
+            "    hash_pyc = pathlib.Path(importlib.util.cache_from_source(m_hash.__file__))\n",
+            "    assert ts_pyc.parent.name == '__pycache__' and ts_pyc.is_file()\n",
+            "    assert hash_pyc.parent.name == '__pycache__' and hash_pyc.is_file()\n",
+            "    ts_before = (ts_pyc.read_bytes(), os.stat(ts_pyc).st_mtime_ns)\n",
+            "    hash_before = (hash_pyc.read_bytes(), os.stat(hash_pyc).st_mtime_ns)\n",
+            "    ts_src = pathlib.Path(m_ts.__file__)\n",
+            "    ts_st = os.stat(ts_src)\n",
+            "    ts_src.write_text(\"VAL = 'v2_changed'\\n\", encoding='utf-8')\n",
+            "    os.utime(ts_src, (ts_st.st_mtime + 20, ts_st.st_mtime + 20))\n",
+            "    hash_src = pathlib.Path(m_hash.__file__)\n",
+            "    h_st = os.stat(hash_src)\n",
+            "    hash_src.write_text(\"VAL = 'h2'\\n\", encoding='utf-8')\n",
+            "    os.utime(hash_src, ns=(h_st.st_atime_ns, h_st.st_mtime_ns))\n",
+            "    importlib.invalidate_caches()\n",
+            "    m_ts = importlib.reload(m_ts)\n",
+            "    m_hash = importlib.reload(m_hash)\n",
+            "    assert m_ts.VAL == 'v2_changed'\n",
+            "    assert m_hash.VAL == 'h2'\n",
+            "    assert (ts_pyc.read_bytes(), os.stat(ts_pyc).st_mtime_ns) == ts_before\n",
+            "    assert (hash_pyc.read_bytes(), os.stat(hash_pyc).st_mtime_ns) == hash_before\n",
+            "    ts_redir = pathlib.Path(importlib.util.cache_from_source(m_ts.__file__))\n",
+            "    hash_redir = pathlib.Path(importlib.util.cache_from_source(m_hash.__file__))\n",
+            "    assert os.path.normcase(os.path.abspath(str(ts_redir))).startswith(prefix)\n",
+            "    assert os.path.normcase(os.path.abspath(str(hash_redir))).startswith(prefix)\n",
+            "    assert ts_redir.is_file() and hash_redir.is_file()\n",
+        ),
+    )
+    .unwrap();
+
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: venv_py.to_string_lossy().into_owned(),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache),
+        workers: Some(1),
+        ..RunConfig::default()
+    };
+    let rep = execute_cold_run(&cfg)
+        .await
+        .expect("cold run with in-repo venv");
+    assert_eq!(rep.exit_code, 0, "{:?}", rep.results);
 }

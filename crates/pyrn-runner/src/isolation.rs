@@ -427,14 +427,7 @@ def _pyrn_boot():
         ap = os.path.normcase(os.path.abspath(path))
         if _in_repo_bases_t and ap.startswith(_in_repo_bases_t) and not (_src_t and ap.startswith(_src_t)):
             classic = _classic_path(path, args, kwargs)
-            res = classic if _in_repo_pyc_fresh_readonly(path, classic) else _orig(path, *args, **kwargs)
-            if _cacheable:
-                if _kw_key is None:
-                    if len(_cfs_cache) < 16384:
-                        _cfs_cache[path] = res
-                elif len(_cfs_kw_cache) < 16384:
-                    _cfs_kw_cache[_kw_key] = res
-            return res
+            return classic if _in_repo_pyc_fresh_readonly(path, classic) else _orig(path, *args, **kwargs)
         for _rn, _rs in _roots_t:
             if ap == _rn or ap.startswith(_rs):
                 return _orig(path, *args, **kwargs)
@@ -547,11 +540,15 @@ def _pyrn_boot():
                         os.replace(_tmp, _pyc_path)
                     except BaseException:
                         if _wfd >= 0:
-                            os.close(_wfd)
+                            try:
+                                os.close(_wfd)
+                            except OSError:
+                                pass
                         try:
                             os.unlink(_tmp)
                         except OSError:
                             pass
+                        raise
             except Exception:
                 pass
     return _script, _code
@@ -4189,9 +4186,11 @@ finally:
 
         let harness_src = r#"
 import builtins
+import importlib
 import importlib._bootstrap_external as ibe
 import os
 import pathlib
+import py_compile
 import stat
 import sys
 
@@ -4344,7 +4343,30 @@ try:
     assert not list(no_bc_dir.glob("*.pyc"))
     sys.dont_write_bytecode = False
 
-    # 9. P3: _cfs dict memoization caches read-only venv/stdlib only and respects dynamic overrides.
+    # 8b. BaseException (e.g. KeyboardInterrupt) during atomic write cleans temp file and propagates.
+    ki_dir = root / "ki_dir"
+    ki_dir.mkdir()
+    if hasattr(os, "chmod"):
+        os.chmod(ki_dir, 0o700)
+    ki_script = ki_dir / "pyrn_worker_ki.py"
+    ki_script.write_text("KI = 1\n", encoding="utf-8")
+    orig_replace = os.replace
+    def raise_ki(src, dst):
+        raise KeyboardInterrupt("simulated interrupt")
+    os.replace = raise_ki
+    try:
+        ibe.cache_from_source = orig_cfs
+        try:
+            run_boot(ki_script)
+            raise AssertionError("expected KeyboardInterrupt to propagate")
+        except KeyboardInterrupt:
+            pass
+    finally:
+        os.replace = orig_replace
+    assert not list(ki_dir.glob("*.tmp.*")), "leaked temp pyc after KeyboardInterrupt"
+    assert not list(ki_dir.glob("*.pyc")), "partial pyc should not exist after KeyboardInterrupt"
+
+    # 9. P3: _cfs dict memoization caches read-only external venv/stdlib only (never in-repo .venv).
     repo_mod = repo / "mod.py"
     fresh_mod = venv / "lib" / "site-packages" / "fresh.py"
     editable_mod = venv_src / "edit.py"
@@ -4389,10 +4411,19 @@ try:
     assert cfs(str(cached_mod)) == str(cached_pyc)
     assert len(orig_calls) == 1, f"expected cached_mod memoized, got {orig_calls}"
 
+    # In-repo .venv paths are NOT memoized so source edits immediately redirect to pycache_prefix.
     orig_calls.clear()
     assert cfs(str(fresh_mod)) == str(fresh_pyc)
     assert cfs(str(fresh_mod)) == str(fresh_pyc)
-    assert len(orig_calls) == 1, f"expected fresh_mod memoized, got {orig_calls}"
+    assert len(orig_calls) == 2, f"expected in-repo fresh_mod revalidated each call, got {orig_calls}"
+    orig_calls.clear()
+    assert cfs(str(fresh_mod), optimization=0) == str(fresh_pyc)
+    assert cfs(str(fresh_mod), optimization=0) == str(fresh_pyc)
+    assert len(orig_calls) == 2, f"expected in-repo fresh_mod kw call revalidated, got {orig_calls}"
+    fresh_mod.write_text("X = 2222\n", encoding="utf-8")
+    stale_after_edit = cfs(str(fresh_mod))
+    assert stale_after_edit != str(fresh_pyc), "edited in-repo venv module must not reuse classic pyc"
+    assert os.path.normcase(stale_after_edit).startswith(os.path.normcase(str(prefix)))
 
     # optimization int vs bool keys stay distinct (False != 0).
     orig_calls.clear()
@@ -4416,6 +4447,105 @@ try:
         cfs(str(uncached_target))
         cfs(str(uncached_target))
         assert len(orig_calls) == 2, f"{uncached_target} should not be cached: {orig_calls}"
+
+    # 10. Real importlib.reload() on mutated in-repo .venv modules preserves classic .pyc read-only.
+    venv_sp = venv / "lib" / "site-packages"
+    ts_mod_path = venv_sp / "pyrn_unit_reload_ts.py"
+    hash_mod_path = venv_sp / "pyrn_unit_reload_hash.py"
+    del_mod_path = venv_sp / "pyrn_unit_reload_del.py"
+    ts_mod_path.write_text("VAL = 'ts_v1'\n", encoding="utf-8")
+    hash_mod_path.write_text("VAL = 'h1'\n", encoding="utf-8")
+    del_mod_path.write_text("VAL = 'd1'\n", encoding="utf-8")
+
+    ibe.cache_from_source = orig_cfs
+    sys.pycache_prefix = None
+    ts_pyc = pathlib.Path(
+        py_compile.compile(
+            str(ts_mod_path),
+            cfile=orig_cfs(str(ts_mod_path)),
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        )
+    )
+    ts_src_st = os.stat(ts_mod_path)
+    os.utime(ts_pyc, (ts_src_st.st_mtime + 10, ts_src_st.st_mtime + 10))
+    hash_pyc = pathlib.Path(
+        py_compile.compile(
+            str(hash_mod_path),
+            cfile=orig_cfs(str(hash_mod_path)),
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+        )
+    )
+    del_pyc = pathlib.Path(
+        py_compile.compile(
+            str(del_mod_path),
+            cfile=orig_cfs(str(del_mod_path)),
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        )
+    )
+    del_src_st = os.stat(del_mod_path)
+    os.utime(del_pyc, (del_src_st.st_mtime + 10, del_src_st.st_mtime + 10))
+
+    ts_pyc_before = ts_pyc.read_bytes()
+    ts_pyc_mtime_before = os.stat(ts_pyc).st_mtime_ns
+    hash_pyc_before = hash_pyc.read_bytes()
+    hash_pyc_mtime_before = os.stat(hash_pyc).st_mtime_ns
+
+    sys.prefix = str(venv)
+    sys.base_prefix = str(ext)
+    run_boot(script)
+    sys.path.insert(0, str(venv_sp))
+    for _mname in ("pyrn_unit_reload_ts", "pyrn_unit_reload_hash", "pyrn_unit_reload_del"):
+        sys.modules.pop(_mname, None)
+    try:
+        m_ts = importlib.import_module("pyrn_unit_reload_ts")
+        assert m_ts.VAL == "ts_v1"
+        assert ibe.cache_from_source(str(ts_mod_path)) == str(ts_pyc)
+        ts_mod_path.write_text("VAL = 'ts_v2_reloaded'\n", encoding="utf-8")
+        os.utime(ts_mod_path, (ts_src_st.st_mtime + 20, ts_src_st.st_mtime + 20))
+        importlib.invalidate_caches()
+        m_ts = importlib.reload(m_ts)
+        assert m_ts.VAL == "ts_v2_reloaded"
+        assert ts_pyc.read_bytes() == ts_pyc_before, "classic timestamp .pyc was overwritten"
+        assert os.stat(ts_pyc).st_mtime_ns == ts_pyc_mtime_before
+        ts_redir = pathlib.Path(ibe.cache_from_source(str(ts_mod_path)))
+        assert os.path.normcase(str(ts_redir)).startswith(os.path.normcase(str(prefix)))
+        assert ts_redir.is_file(), f"expected redirected timestamp pyc at {ts_redir}"
+
+        # Checked hash-based .pyc with same-size edit and pinned exact mtime_ns.
+        m_hash = importlib.import_module("pyrn_unit_reload_hash")
+        assert m_hash.VAL == "h1"
+        assert ibe.cache_from_source(str(hash_mod_path)) == str(hash_pyc)
+        h_st = os.stat(hash_mod_path)
+        hash_mod_path.write_text("VAL = 'h2'\n", encoding="utf-8")
+        os.utime(hash_mod_path, ns=(h_st.st_atime_ns, h_st.st_mtime_ns))
+        assert os.stat(hash_mod_path).st_size == h_st.st_size
+        assert os.stat(hash_mod_path).st_mtime_ns == h_st.st_mtime_ns
+        importlib.invalidate_caches()
+        m_hash = importlib.reload(m_hash)
+        assert m_hash.VAL == "h2"
+        assert hash_pyc.read_bytes() == hash_pyc_before, "classic hash .pyc was overwritten"
+        assert os.stat(hash_pyc).st_mtime_ns == hash_pyc_mtime_before
+        hash_redir = pathlib.Path(ibe.cache_from_source(str(hash_mod_path)))
+        assert os.path.normcase(str(hash_redir)).startswith(os.path.normcase(str(prefix)))
+        assert hash_redir.is_file(), f"expected redirected hash pyc at {hash_redir}"
+
+        # Deleting classic .pyc before reload must not recreate it inside .venv.
+        m_del = importlib.import_module("pyrn_unit_reload_del")
+        assert m_del.VAL == "d1"
+        del_pyc.unlink()
+        importlib.invalidate_caches()
+        m_del = importlib.reload(m_del)
+        assert m_del.VAL == "d1"
+        assert not del_pyc.exists(), "deleted classic .pyc was recreated inside .venv"
+        del_redir = pathlib.Path(ibe.cache_from_source(str(del_mod_path)))
+        assert os.path.normcase(str(del_redir)).startswith(os.path.normcase(str(prefix)))
+        assert del_redir.is_file(), f"expected redirected pyc after delete at {del_redir}"
+    finally:
+        for _mname in ("pyrn_unit_reload_ts", "pyrn_unit_reload_hash", "pyrn_unit_reload_del"):
+            sys.modules.pop(_mname, None)
 finally:
     builtins.compile = orig_compile
     ibe.cache_from_source = orig_cfs
