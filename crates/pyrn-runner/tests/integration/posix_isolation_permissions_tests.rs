@@ -176,6 +176,35 @@ fn cache_layout_verifies_worker_script_digest_permissions_and_rejects_symlinks()
         EMBEDDED_WORKER_PY
     );
 
+    // 2b. Concurrent initial/tampered `CacheLayout::prepare` never creates an ENOENT unlink gap!
+    let race_cache = tmp.path().join("race_cache");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let b = std::sync::Arc::clone(&barrier);
+        let rc = race_cache.clone();
+        let rp = repo.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..8 {
+                let l = CacheLayout::prepare(
+                    Some(&rc),
+                    SlotRole::Verify,
+                    &rp,
+                    "python",
+                    "0123456789abcdef",
+                )
+                .expect("concurrent CacheLayout::prepare");
+                let content = fs::read_to_string(&l.worker_script)
+                    .expect("worker_script must never disappear mid-race");
+                assert_eq!(content, EMBEDDED_WORKER_PY);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("race thread succeeded");
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
