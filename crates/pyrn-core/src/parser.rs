@@ -855,6 +855,7 @@ fn extract_symbol_table(
                     provenance,
                     &preceding_bindings,
                     nested_rebindings,
+                    nested_rebindings,
                     has_future_annotations,
                 ) {
                     preamble_refs.extend(refs.iter().cloned());
@@ -1168,7 +1169,10 @@ impl PureValue {
     fn is_scalar_format_safe(self) -> bool {
         matches!(
             self,
-            Self::Int(_)
+            // Require bounded `Int(Some(_))` (`i64`, <= 19 decimal digits) because Python's
+            // int-to-str conversion limit (`sys.set_int_max_str_digits`, default 4300) raises
+            // `ValueError` at import time when formatting huge `Int(None)` literals in f-strings.
+            Self::Int(Some(_))
                 | Self::Float(_)
                 | Self::Complex(_)
                 | Self::Str
@@ -1260,23 +1264,21 @@ fn eval_pure_constant_literal(c: &Constant) -> Option<PureValue> {
 }
 
 fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<PureValue> {
-    let is_numeric = |v: PureValue| {
+    // Mixing `int` with `float` or `complex` converts the integer via `PyLong_AsDouble`, raising
+    // `OverflowError` when `Int(None)` exceeds `f64::MAX` (~1.8e308). Require `Int(Some(_))`
+    // whenever coercing to `float` or `complex`, while keeping `int`-only arithmetic allowed.
+    let is_float_coercible_numeric = |v: PureValue| {
         matches!(
             v,
-            PureValue::Int(_) | PureValue::Float(_) | PureValue::Complex(_)
+            PureValue::Int(Some(_)) | PureValue::Float(_) | PureValue::Complex(_)
         )
     };
-    let is_real_numeric = |v: PureValue| matches!(v, PureValue::Int(_) | PureValue::Float(_));
+    let is_float_coercible_real =
+        |v: PureValue| matches!(v, PureValue::Int(Some(_)) | PureValue::Float(_));
     let is_nonzero_divisor = |v: PureValue| match v {
         PureValue::Int(Some(n)) => n != 0,
         PureValue::Float(Some(f)) => f != 0.0,
         PureValue::Complex(Some((r, i))) => r != 0.0 || i != 0.0,
-        _ => false,
-    };
-    let is_bounded_dividend = |v: PureValue| match v {
-        // Oversized integers (> ~1e308) raise `OverflowError` under true division `/`.
-        PureValue::Int(opt) => opt.is_some(),
-        PureValue::Float(_) | PureValue::Complex(_) => true,
         _ => false,
     };
 
@@ -1285,8 +1287,12 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             (PureValue::Int(a), PureValue::Int(b)) => {
                 Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_add(y))))
             }
-            (l, r) if is_real_numeric(l) && is_real_numeric(r) => Some(PureValue::Float(None)),
-            (l, r) if is_numeric(l) && is_numeric(r) => Some(PureValue::Complex(None)),
+            (l, r) if is_float_coercible_real(l) && is_float_coercible_real(r) => {
+                Some(PureValue::Float(None))
+            }
+            (l, r) if is_float_coercible_numeric(l) && is_float_coercible_numeric(r) => {
+                Some(PureValue::Complex(None))
+            }
             (PureValue::Str, PureValue::Str) => Some(PureValue::Str),
             (PureValue::Bytes, PureValue::Bytes) => Some(PureValue::Bytes),
             (PureValue::Tuple { hashable: h1 }, PureValue::Tuple { hashable: h2 }) => {
@@ -1299,8 +1305,12 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             (PureValue::Int(a), PureValue::Int(b)) => {
                 Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_sub(y))))
             }
-            (l, r) if is_real_numeric(l) && is_real_numeric(r) => Some(PureValue::Float(None)),
-            (l, r) if is_numeric(l) && is_numeric(r) => Some(PureValue::Complex(None)),
+            (l, r) if is_float_coercible_real(l) && is_float_coercible_real(r) => {
+                Some(PureValue::Float(None))
+            }
+            (l, r) if is_float_coercible_numeric(l) && is_float_coercible_numeric(r) => {
+                Some(PureValue::Complex(None))
+            }
             (PureValue::Set, PureValue::Set) => Some(PureValue::Set),
             (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
                 Some(PureValue::Frozenset)
@@ -1312,8 +1322,12 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             (PureValue::Int(a), PureValue::Int(b)) => {
                 Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_mul(y))))
             }
-            (l, r) if is_real_numeric(l) && is_real_numeric(r) => Some(PureValue::Float(None)),
-            (l, r) if is_numeric(l) && is_numeric(r) => Some(PureValue::Complex(None)),
+            (l, r) if is_float_coercible_real(l) && is_float_coercible_real(r) => {
+                Some(PureValue::Float(None))
+            }
+            (l, r) if is_float_coercible_numeric(l) && is_float_coercible_numeric(r) => {
+                Some(PureValue::Complex(None))
+            }
             (PureValue::Str, PureValue::Int(Some(n)))
             | (PureValue::Int(Some(n)), PureValue::Str)
                 if (-10_000..=10_000).contains(&n) =>
@@ -1341,7 +1355,7 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             _ => None,
         },
         Operator::Div => {
-            if !is_bounded_dividend(left) || !is_nonzero_divisor(right) {
+            if !is_float_coercible_numeric(left) || !is_nonzero_divisor(right) {
                 return None;
             }
             if matches!(left, PureValue::Complex(_)) || matches!(right, PureValue::Complex(_)) {
@@ -1351,13 +1365,15 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             }
         }
         Operator::FloorDiv | Operator::Mod => {
-            if !is_real_numeric(left) || !is_real_numeric(right) || !is_nonzero_divisor(right) {
+            if !is_nonzero_divisor(right) {
                 return None;
             }
-            if matches!(left, PureValue::Int(_)) && matches!(right, PureValue::Int(_)) {
-                Some(PureValue::Int(None))
-            } else {
-                Some(PureValue::Float(None))
+            match (left, right) {
+                (PureValue::Int(_), PureValue::Int(_)) => Some(PureValue::Int(None)),
+                (l, r) if is_float_coercible_real(l) && is_float_coercible_real(r) => {
+                    Some(PureValue::Float(None))
+                }
+                _ => None,
             }
         }
         Operator::Pow => match (left, right) {
@@ -1902,8 +1918,9 @@ fn has_func_import_side_effects(
 fn has_class_import_side_effects(
     c: &ast::StmtClassDef,
     provenance: &TopLevelProvenance,
-    preceding: &BTreeMap<String, BoundSymbolValue>,
-    nested_rebindings: &BTreeSet<String>,
+    module_preceding: &BTreeMap<String, BoundSymbolValue>,
+    module_rebindings: &BTreeSet<String>,
+    header_rebindings: &BTreeSet<String>,
     has_future_annotations: bool,
 ) -> bool {
     // Class decorators, PEP 695 generic type parameters (which implicitly import `typing.Generic`
@@ -1914,20 +1931,21 @@ fn has_class_import_side_effects(
     }
     if c.bases
         .iter()
-        .any(|b| !is_pure_class_base(b, provenance, nested_rebindings))
+        .any(|b| !is_pure_class_base(b, provenance, header_rebindings))
     {
         return true;
     }
-    // Collect names bound directly inside the class body so a class-local `TYPE_CHECKING = True`
-    // or `dict = custom` cannot be mistaken for a verified stdlib guard or builtin, and track
-    // per-name binding counts to preserve declaration order within the class body.
-    let mut class_rebindings = nested_rebindings.clone();
+    // Python class scopes do NOT lexically enclose nested class bodies (`Outer.A` is invisible
+    // inside `class Inner:`), so every class body seeds its `class_rebindings` and
+    // `class_preceding` strictly from module scope while checking `c.bases` against the enclosing
+    // scope (`header_rebindings`).
+    let mut class_rebindings = module_rebindings.clone();
     collect_class_scope_rebindings(&c.body, &mut class_rebindings);
     let mut class_binding_counts: BTreeMap<String, usize> = BTreeMap::new();
     for s in &c.body {
         collect_stmt_bound_counts_shallow(s, &mut class_binding_counts);
     }
-    let mut class_preceding: BTreeMap<String, BoundSymbolValue> = preceding
+    let mut class_preceding: BTreeMap<String, BoundSymbolValue> = module_preceding
         .iter()
         .filter(|(k, _)| !class_binding_counts.contains_key(*k) && !class_rebindings.contains(*k))
         .map(|(k, v)| (k.clone(), *v))
@@ -1935,8 +1953,8 @@ fn has_class_import_side_effects(
     let record_class_preceding = |cp: &mut BTreeMap<String, BoundSymbolValue>,
                                   name: &str,
                                   val: BoundSymbolValue| {
-        if !nested_rebindings.contains("*")
-            && !nested_rebindings.contains(name)
+        if !module_rebindings.contains("*")
+            && !module_rebindings.contains(name)
             && class_binding_counts.get(name) == Some(&1)
         {
             let stored = match val {
@@ -2056,7 +2074,8 @@ fn has_class_import_side_effects(
                 let pure = !has_class_import_side_effects(
                     nested,
                     provenance,
-                    &class_preceding,
+                    module_preceding,
+                    module_rebindings,
                     &class_rebindings,
                     has_future_annotations,
                 );
@@ -4443,7 +4462,7 @@ impl ExtractCtx<'_> {
         // Class-level statements, method decorators, and method headers execute eagerly when the
         // module is imported (`is_local = false`, `current_enclosing_symbol = None`). Only method
         // bodies execute lazily under `Some(c.name)`.
-        let prev_class_rebindings = self.active_class_rebindings.clone();
+        let prev_class_rebindings = std::mem::take(&mut self.active_class_rebindings);
         collect_class_scope_rebindings(&c.body, &mut self.active_class_rebindings);
         let prev_mod_aliases = self.loader_module_aliases.clone();
         let prev_fn_aliases = self.loader_fn_aliases.clone();
