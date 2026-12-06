@@ -1212,4 +1212,77 @@ fn pytest_version_gate_requires_92_plus_for_pure_fixture_subdir_conftest_coexist
             "{label} must remain pure-fixture isolated"
         );
     }
+
+    // Verify parent package `__init__.py` initializers are inspected for both dotted `import` and
+    // `from ... import ...` helper imports (and enclosing `conftest.py` packages).
+    fs::create_dir_all(repo.join("helpers/nested")).unwrap();
+    fs::write(repo.join("helpers/nested/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("helpers/nested/constants.py"),
+        "SHARED_PORT = 8080\n",
+    )
+    .unwrap();
+
+    // 1) Impure `helpers/__init__.py` + pure `helpers/nested/constants.py` MUST fail closed!
+    fs::write(
+        repo.join("helpers/__init__.py"),
+        "import builtins\nbuiltins.LEAKED_HELPER_INIT = True\n",
+    )
+    .unwrap();
+    for import_stmt in [
+        "import helpers.nested.constants\n",
+        "from helpers.nested.constants import SHARED_PORT\n",
+    ] {
+        fs::write(
+            &fstr_conftest,
+            format!("{import_stmt}import pytest\n@pytest.fixture\ndef sample():\n    return 1\n"),
+        )
+        .unwrap();
+        assert!(
+            !is_pure_fixture_subdir_conftest(
+                &canon_repo,
+                &clean_canonical_path(fs::canonicalize(&fstr_conftest).unwrap()),
+                &[],
+            ),
+            "impure parent package helpers/__init__.py must fail closed on `{}`",
+            import_stmt.trim()
+        );
+    }
+
+    // 2) Pure `helpers/__init__.py` + pure `helpers/nested/constants.py` stays isolated!
+    fs::write(repo.join("helpers/__init__.py"), "PKG_VERSION = 1\n").unwrap();
+    for import_stmt in [
+        "import helpers.nested.constants\n",
+        "from helpers.nested.constants import SHARED_PORT\n",
+    ] {
+        fs::write(
+            &fstr_conftest,
+            format!("{import_stmt}import pytest\n@pytest.fixture\ndef sample():\n    return 1\n"),
+        )
+        .unwrap();
+        assert!(
+            is_pure_fixture_subdir_conftest(
+                &canon_repo,
+                &clean_canonical_path(fs::canonicalize(&fstr_conftest).unwrap()),
+                &[],
+            ),
+            "pure parent package helpers/__init__.py + constants.py must stay isolated on `{}`",
+            import_stmt.trim()
+        );
+    }
+
+    // 3) Impure enclosing `tests/sub_a/__init__.py` next to `conftest.py` also fails closed!
+    fs::write(
+        repo.join("tests/sub_a/__init__.py"),
+        "import os\nos.environ['SUB_A_PKG_INIT'] = '1'\n",
+    )
+    .unwrap();
+    assert!(
+        !is_pure_fixture_subdir_conftest(
+            &canon_repo,
+            &clean_canonical_path(fs::canonicalize(&fstr_conftest).unwrap()),
+            &[],
+        ),
+        "impure enclosing package __init__.py must fail closed"
+    );
 }

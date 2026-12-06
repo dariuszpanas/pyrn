@@ -10532,6 +10532,101 @@ fn is_pure_conftest_class_decorator(
     true
 }
 
+fn resolve_module_and_package_inits_in_repo(
+    root_canon: &Path,
+    current_file: &Path,
+    dots: usize,
+    module_name: &str,
+    pythonpath: &[String],
+) -> Option<Vec<PathBuf>> {
+    let probe_with_inits =
+        |base: &Path, mod_path: &str, mut prefix_inits: Vec<PathBuf>| -> Option<Vec<PathBuf>> {
+            let mut cur = base.to_path_buf();
+            if !mod_path.is_empty() {
+                let segs: Vec<&str> = mod_path.split('.').collect();
+                if segs
+                    .iter()
+                    .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+                {
+                    return None;
+                }
+                for seg in &segs[..segs.len() - 1] {
+                    cur.push(seg);
+                    let pkg_init = cur.join("__init__.py");
+                    if pkg_init.is_file() && !prefix_inits.contains(&pkg_init) {
+                        prefix_inits.push(pkg_init);
+                    }
+                }
+                cur.push(segs[segs.len() - 1]);
+                let as_py = cur.with_extension("py");
+                if as_py.is_file() {
+                    prefix_inits.push(as_py);
+                    return Some(prefix_inits);
+                }
+            }
+            let as_init = cur.join("__init__.py");
+            if as_init.is_file() {
+                if !prefix_inits.contains(&as_init) {
+                    prefix_inits.push(as_init);
+                }
+                return Some(prefix_inits);
+            }
+            None
+        };
+
+    if dots > 0 {
+        let mut base = current_file.parent()?;
+        let mut ancestor_inits = Vec::new();
+        let start_init = base.join("__init__.py");
+        if start_init.is_file() {
+            ancestor_inits.push(start_init);
+        }
+        for _ in 1..dots {
+            base = base.parent()?;
+            let init_p = base.join("__init__.py");
+            if init_p.is_file() && !ancestor_inits.contains(&init_p) {
+                ancestor_inits.push(init_p);
+            }
+        }
+        ancestor_inits.reverse();
+        return probe_with_inits(base, module_name, ancestor_inits);
+    }
+
+    if module_name.is_empty() {
+        return None;
+    }
+
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    let mut ancestor_dir = current_file.parent();
+    while let Some(dir) = ancestor_dir {
+        search_roots.push(dir.to_path_buf());
+        if dir == root_canon || !crate::isolation::path_is_within(dir, root_canon) {
+            break;
+        }
+        ancestor_dir = dir.parent();
+    }
+    if !search_roots.iter().any(|p| p == root_canon) {
+        search_roots.push(root_canon.to_path_buf());
+    }
+    for entry in pythonpath {
+        let p = Path::new(entry);
+        search_roots.push(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root_canon.join(p)
+        });
+    }
+    search_roots.push(root_canon.join("src"));
+    search_roots.push(root_canon.join("tests"));
+
+    for base in search_roots {
+        if let Some(found) = probe_with_inits(&base, module_name, Vec::new()) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn is_monkeypatching_module_root(top_pkg: &str) -> bool {
     matches!(
         top_pkg,
@@ -10867,22 +10962,24 @@ fn is_pure_conftest_or_helper_recursive(
                             pytest_modules.insert(alias.clone());
                         }
                         pure_module_aliases.insert(alias, mod_name.clone());
-                        if let Some(target) = resolve_module_file_in_repo(
+                        if let Some(targets) = resolve_module_and_package_inits_in_repo(
                             root_canon,
                             file_path,
                             0,
                             &mod_name,
                             search_pythonpath,
                         ) {
-                            if !is_pure_conftest_or_helper_recursive(
-                                root_canon,
-                                &target,
-                                search_pythonpath,
-                                active_stack,
-                                memo,
-                                depth + 1,
-                            ) {
-                                return false;
+                            for target in targets {
+                                if !is_pure_conftest_or_helper_recursive(
+                                    root_canon,
+                                    &target,
+                                    search_pythonpath,
+                                    active_stack,
+                                    memo,
+                                    depth + 1,
+                                ) {
+                                    return false;
+                                }
                             }
                         } else if !is_safe_unresolved_conftest_import_root(top_pkg) {
                             return false;
@@ -10945,22 +11042,24 @@ fn is_pure_conftest_or_helper_recursive(
                             pure_module_aliases.insert(alias.clone(), "os.path".to_owned());
                         }
                     }
-                    if let Some(target) = resolve_module_file_in_repo(
+                    if let Some(targets) = resolve_module_and_package_inits_in_repo(
                         root_canon,
                         file_path,
                         dots,
                         &mod_name,
                         search_pythonpath,
                     ) {
-                        if !is_pure_conftest_or_helper_recursive(
-                            root_canon,
-                            &target,
-                            search_pythonpath,
-                            active_stack,
-                            memo,
-                            depth + 1,
-                        ) {
-                            return false;
+                        for target in targets {
+                            if !is_pure_conftest_or_helper_recursive(
+                                root_canon,
+                                &target,
+                                search_pythonpath,
+                                active_stack,
+                                memo,
+                                depth + 1,
+                            ) {
+                                return false;
+                            }
                         }
                         for (orig, _) in &pairs {
                             let child_mod = if mod_name.is_empty() {
@@ -10968,21 +11067,25 @@ fn is_pure_conftest_or_helper_recursive(
                             } else {
                                 format!("{mod_name}.{orig}")
                             };
-                            if let Some(sub_target) = resolve_module_file_in_repo(
+                            if let Some(sub_targets) = resolve_module_and_package_inits_in_repo(
                                 root_canon,
                                 file_path,
                                 dots,
                                 &child_mod,
                                 search_pythonpath,
-                            ) && !is_pure_conftest_or_helper_recursive(
-                                root_canon,
-                                &sub_target,
-                                search_pythonpath,
-                                active_stack,
-                                memo,
-                                depth + 1,
                             ) {
-                                return false;
+                                for sub_target in sub_targets {
+                                    if !is_pure_conftest_or_helper_recursive(
+                                        root_canon,
+                                        &sub_target,
+                                        search_pythonpath,
+                                        active_stack,
+                                        memo,
+                                        depth + 1,
+                                    ) {
+                                        return false;
+                                    }
+                                }
                             }
                         }
                     } else if dots > 0 || !is_safe_unresolved_conftest_import_root(top_pkg) {
@@ -11062,6 +11165,49 @@ fn is_pure_conftest_or_helper_recursive(
     result
 }
 
+fn is_pure_subdir_conftest_with_memo(
+    root_canon: &Path,
+    conftest_path: &Path,
+    search_pythonpath: &[String],
+    memo: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    if !is_pure_conftest_or_helper_recursive(
+        root_canon,
+        conftest_path,
+        search_pythonpath,
+        &mut active_stack,
+        memo,
+        0,
+    ) {
+        return false;
+    }
+    // When `conftest.py` resides inside a Python package (`__init__.py` chain), importing the
+    // conftest module also executes its enclosing package initializers.
+    let mut pkg_dir = conftest_path.parent();
+    while let Some(dir) = pkg_dir {
+        if dir == root_canon || !crate::isolation::path_is_within(dir, root_canon) {
+            break;
+        }
+        let init_py = dir.join("__init__.py");
+        if !init_py.is_file() {
+            break;
+        }
+        if !is_pure_conftest_or_helper_recursive(
+            root_canon,
+            &init_py,
+            search_pythonpath,
+            &mut active_stack,
+            memo,
+            1,
+        ) {
+            return false;
+        }
+        pkg_dir = dir.parent();
+    }
+    true
+}
+
 /// Return `true` when `<subdir>/conftest.py` defines only isolated fixtures, pure constants, and
 /// helper functions/classes (zero `pytest_*` hooks, zero `pytest_plugins`, and zero module-level
 /// imperative side effects).
@@ -11070,16 +11216,8 @@ pub fn is_pure_fixture_subdir_conftest(
     conftest_path: &Path,
     search_pythonpath: &[String],
 ) -> bool {
-    let mut active_stack = HashSet::new();
     let mut memo = HashMap::new();
-    is_pure_conftest_or_helper_recursive(
-        root_canon,
-        conftest_path,
-        search_pythonpath,
-        &mut active_stack,
-        &mut memo,
-        0,
-    )
+    is_pure_subdir_conftest_with_memo(root_canon, conftest_path, search_pythonpath, &mut memo)
 }
 
 /// Build per-file ancestor subdirectory `conftest.py` isolation scopes for all scheduled `files`.
@@ -11119,14 +11257,11 @@ pub fn collect_file_conftest_scopes(
                     } else if !pytest_supports_isolated_conftests {
                         Some(true)
                     } else {
-                        let mut active_stack = HashSet::new();
-                        let is_pure = is_pure_conftest_or_helper_recursive(
+                        let is_pure = is_pure_subdir_conftest_with_memo(
                             &canon_root,
                             &cf,
                             search_pythonpath,
-                            &mut active_stack,
                             &mut helper_memo,
-                            0,
                         );
                         Some(!is_pure)
                     }
