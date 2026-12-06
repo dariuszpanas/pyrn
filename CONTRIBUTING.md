@@ -10,7 +10,7 @@ Thank you for contributing to `pyrn`. The full contributor guide is published in
 | --- | --- |
 | `crates/pyrn-core` | Pure-Rust in-memory TIA, symbol-level AST diff, BLAKE3 cache keys, config loader, receipts, optional `fs`/`cache`/`process` features |
 | `crates/pyrn-runner` | Cold and persistent warm-pool worker supervisor, container-aware resource budgeter, SQLite template cloning, tracing, `--cov-sysmon`, `pyrn doctor` |
-| `crates/pyrn-cli` | Standalone `pyrn` CLI (`run`, `plan`, `daemon`, `cache`, `doctor`, `replay-git`) |
+| `crates/pyrn-cli` | Standalone `pyrn` CLI (`run`, `plan`, `pre-push`, `daemon`, `cache`, `config`, `doctor`, `replay-git`, `self`, `completion`) |
 | `src/pyrn/` & `scripts/native_wheel.py` | Zero-dependency `py3-none-<platform>` Python launcher wheel |
 | `docs/` & `zensical.toml` | Zensical documentation site and `scripts/check_docs.py` link verifier |
 
@@ -46,5 +46,5 @@ directories when finished with local checks.
   SQLite/C FFI, or subprocess dependencies).
 - Never hardcode project-specific fixture or repository names inside `pyrn-core` or `pyrn-runner`.
 - Update the relevant reference page under `docs/` and record user-visible changes under
-  `## [Unreleased]` in [docs/changelog.md](docs/changelog.md) when changing CLI, config, receipt,
-  or library behavior.
+  `## [Unreleased]` in both [CHANGELOG.md](CHANGELOG.md) and [docs/changelog.md](docs/changelog.md)
+  when changing CLI, config, receipt, or library behavior.

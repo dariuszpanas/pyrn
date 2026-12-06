@@ -108,11 +108,11 @@ inputs:
     required: false
     default: ""
   allow-partial-cov:
-    description: Explicitly allow combining cache with coverage capture even though cached tests skip Python execution (--allow-partial-cov)
+    description: Explicitly allow combining cache or tia with coverage capture even though cached or unimpacted tests skip Python execution (--allow-partial-cov)
     required: false
     default: "false"
   no-cov:
-    description: Disable coverage capture even when cov-* inputs are also specified (--no-cov; true/false)
+    description: Override and disable coverage capture enabled by cov-* inputs (--no-cov; pytest-cov flags in addopts are stripped automatically; true/false)
     required: false
     default: "false"
   tia:
@@ -290,7 +290,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: Process exit code (0 pass/flaky, 1 test failure/timeout, 2 config/operational error, 5 no tests collected)
+    description: Process exit code (0 pass/flaky, 1 test/coverage failure or timeout, 2 collection/config/operational error, 4 pytest usage error, 5 no tests collected)
     value: ${{ steps.execute.outputs.exit-code }}
   verdict:
     description: Execution verdict from CompactReceipt (pass, flaky, failed, timed_out, config_error)

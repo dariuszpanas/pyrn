@@ -11,7 +11,7 @@ root for the quick-reference checklist.
 | --- | --- | --- |
 | `crates/pyrn-core` | Rust library | Pure-Rust in-memory TIA, symbol-level AST diff, BLAKE3 cache keys, `.pyrn.toml` / `pyproject.toml` config, `CompactReceipt` (`<= 2 KiB`), `CrashCapsule` (`<= 128 B`), `RunMetrics`; optional `fs`, `cache`, `process` features |
 | `crates/pyrn-runner` | Rust library | Isolated cold/warm worker supervisor, container-aware `ResourceBudget`, unified TIA + CAS run pipeline, SQLite template cloning, PEP 669 + PEP 578 + `os.environ` tracer, `--cov-sysmon`, `pyrn doctor` |
-| `crates/pyrn-cli` | Rust binary (`pyrn`) | Standalone CLI (`run`, `plan`, `daemon`, `cache`, `config`, `doctor`, `replay-git`, `self`, `completion`) with deterministic `0`/`1`/`2`/`4`/`5` exit codes |
+| `crates/pyrn-cli` | Rust binary (`pyrn`) | Standalone CLI (`run`, `plan`, `pre-push`, `daemon`, `cache`, `config`, `doctor`, `replay-git`, `self`, `completion`) with deterministic `0`/`1`/`2`/`4`/`5` exit codes |
 | `src/pyrn/` & `scripts/native_wheel.py` | Python wheel | Zero-dependency `py3-none-<platform>` binary launcher wheel (`hatch_build.py`) |
 | `docs/`, `overrides/`, `zensical.toml` | Documentation | Zensical documentation site and `scripts/check_docs.py` link/anchor verifier |
 
@@ -89,4 +89,4 @@ Every push to `main` builds and publishes the clean site to GitHub Pages via
   (`.pyrn.toml` / `pyproject.toml`), never hardcoded repository or fixture names.
 - **Keep docs synchronized with code:** update the owning reference page under `docs/` whenever
   CLI flags, config keys, receipt schemas, or public Rust APIs change, and summarize user-visible
-  changes under `## [Unreleased]` in [Changelog](changelog.md).
+  changes under `## [Unreleased]` in both `CHANGELOG.md` and [Changelog](changelog.md).

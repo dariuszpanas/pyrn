@@ -38,7 +38,7 @@
 | `tests_errors` | `usize` | Executed tests with outcome `error` (`#[serde(default)]`). |
 | `tests_flaky` | `usize` | Tests that initially failed and passed on `--reruns`. |
 | `worker_restarts` | `u32` | Total worker respawns caused by crashes or watchdog timeouts. |
-| `fast_path_tests` | `usize` | Executed tests served by the hybrid direct fast-path. |
+| `fast_path_tests` | `usize` | Executed tests served by the hybrid direct fast-path (`0` on standard pytest 8+ runs unless `-p no:threadexception -p no:unraisableexception` is passed). |
 | `crash_capsule` | `CrashCapsule` (omitted when `null`) | Bounded first-failure witness when a test failure or collection error occurred. |
 | `summary` | `string` | One-line human summary (`verdict mode=... tier=... workers=... wall=...ms`). |
 
@@ -80,12 +80,12 @@
 
 ## `CrashCapsule` (`<= 128 B` summary)
 
-When a run encounters at least one failing test (`TestOutcome::is_failure()`) or collection error, `build_compact_receipt` populates `crash_capsule` from the first failing test (or the first collection error if no individual test failed):
+When a run encounters at least one failing test (`TestOutcome::is_failure()`), collection error, or coverage threshold failure (`--cov-fail-under` / config `fail_under`), `build_compact_receipt` populates `crash_capsule` from the first failing test (or the first collection or coverage threshold error):
 
 | Field | Type | Semantics |
 | --- | --- | --- |
 | `witness_digest` | `string` | 64-hex BLAKE3 hash of the full raw failure detail (or `nodeid` if detail is empty). |
-| `gate_name` | `string` | `"pyrn"` for a test failure, `"pyrn-collect"` for a collection error. |
+| `gate_name` | `string` | `"pyrn"` for a test failure, `"pyrn-collect"` for a collection error, or `"pyrn-cov"` for a coverage threshold failure. |
 | `summary` | `string` | `"<nodeid> :: <first_useful_line>"`, UTF-8-safely truncated to `<= 128` bytes (`MAX_CRASH_CAPSULE_BYTES`). |
 
 `first_useful_line` scans the raw traceback/output in order and selects:
@@ -103,7 +103,7 @@ When a run encounters at least one failing test (`TestOutcome::is_failure()`) or
 | Precedence | `ExecVerdict` | Condition | CLI exit code |
 | --- | --- | --- | --- |
 | 1 | `timed_out` | `timed_out > 0` | `1` |
-| 2 | `failed` | `failed > 0 \|\| errors > 0 \|\| crashed > 0` | `1` |
+| 2 | `failed` | `failed > 0 \|\| errors > 0 \|\| crashed > 0` (or coverage `fail_under` threshold failure, or `--fail-on-empty` with 0 tests) | `1` (or `5` / `--no-tests-exit-code` on `--fail-on-empty`) |
 | 3 | `flaky` | `flaky > 0` (all failures recovered on `--reruns`) | `0` |
 | 4 | `pass` | No failures, timeouts, collection errors, or flakes | `0` |
 | — | `config_error` | Collection error (`2`), invalid CLI / config / operational error (`2`), or pytest usage error (`-m`/`-k` syntax error or missing explicit `file::nodeid`, `4`) | `2` or `4` |

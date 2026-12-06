@@ -24,8 +24,8 @@ Settings merge from lowest to highest precedence:
 !!! note "Policy authority in embedded zero-checkout planning"
     When `pyrn-core`'s [`plan_python_tests`](embedding.md#authoritative-base-vs-candidate-trees) receives a non-empty `base_tree`, it loads `PyrnConfig` from `base_tree` rather than `candidate_tree`. A candidate pull request cannot weaken `unknown_path_policy`, `conftest_policy`, or `extra_full_triggers` to suppress its own test selection.
 
-!!! warning "Strict TOML validation and parse diagnostics"
-    `PyrnConfig` rejects unknown keys (`#[serde(deny_unknown_fields)]`) in `.pyrn.toml`, `pyrn.toml`, and `pyproject.toml` `[tool.pyrn]`. When syntax errors, wrong value types, or unknown keys are encountered, `PyrnConfig::from_tree` and `PyrnConfig::load_from_dir` emit a `pyrn warning:` diagnostic on `stderr`, record the error in `PyrnConfig.config_errors`, and retain prior or default values (library embedders requiring hard errors can call `PyrnConfig::try_from_tree` or `PyrnConfig::try_load_from_dir`). Run `pyrn config show --repo .` or `pyrn doctor --repo .` to verify the effective configuration.
+!!! warning "Strict TOML validation, `pytest-cov` `addopts` stripping, and `Unreleased` keys"
+    `PyrnConfig` rejects unknown keys (`#[serde(deny_unknown_fields)]`) in `.pyrn.toml`, `pyrn.toml`, and `pyproject.toml` `[tool.pyrn]`. When syntax errors, wrong value types, or unknown keys are encountered, `PyrnConfig::from_tree` and `PyrnConfig::load_from_dir` emit a `pyrn warning:` diagnostic on `stderr`, record the error in `PyrnConfig.config_errors`, and retain prior or default values (library embedders requiring hard errors can call `PyrnConfig::try_from_tree` or `PyrnConfig::try_load_from_dir`). Note that `tia_exclude`, `exempt_dynamic_imports`, and the `testpaths = ["."]` root default were added after `v0.4.0` (`Unreleased`)—passing `tia_exclude` or `exempt_dynamic_imports` to an older `v0.4.0` binary triggers unknown-key rejection. In addition, `pyrn` strips `pytest-cov` (`--cov*`) flags from project `addopts` and `PYTEST_ADDOPTS` (booting workers with `-p no:cov`), so coverage must be enabled via `pyrn run --cov` / `--cov-sysmon`. Run `pyrn config show --repo .` or `pyrn doctor --repo .` to verify the effective configuration.
 
 ## Configuration file reference
 
@@ -70,7 +70,7 @@ source_roots = ["src"]
 symbol_level_tia = true
 conftest_policy = "smart_fixture_scoped"
 unknown_path_policy = "full"
-env_allowlist_prefixes = ["DJANGO_", "RAY_", "APP_FEATURE_"]
+env_allowlist_prefixes = ["DJANGO_", "APP_FEATURE_"]
 extra_full_triggers = ["config/runtime_defaults.yaml"]
 tia_exclude = ["charts/**", "scripts/release_notes.py"]
 exempt_dynamic_imports = ["src/myapp/plugins.py"]
@@ -85,8 +85,8 @@ pure_collection_hooks = ["tests/conftest.py"]
 serial_markers = ["live_cluster", "postgresql"]
 ```
 
-!!! note "Migrating stack-specific markers and fixtures from earlier `0.2.x` releases"
-    Projects that previously relied on built-in `real_ray`, `live_cluster`, `postgresql`, `compiled_graph_opt_in`, `ray_cluster`, or `live_ray_cluster` lane/taint rules can now declare them explicitly via `serial_markers`, `tainted_markers`, and `tainted_fixtures` in `.pyrn.toml` or `[tool.pyrn]`. Dynamic PEP 578 audit hooks (`subprocess.Popen` and `socket.connect`) continue to taint impure tests automatically without configuration.
+!!! note "Configuring custom serial and tainted markers/fixtures"
+    Declare project-specific external, cluster, or database markers and fixtures (for example, `live_cluster`, `postgresql`, or `external_service`) explicitly via `serial_markers`, `tainted_markers`, and `tainted_fixtures` in `.pyrn.toml` or `[tool.pyrn]`. Dynamic PEP 578 audit hooks (`subprocess.Popen` and `socket.connect`) continue to taint impure tests automatically without configuration.
 
 ### Embedded `pyproject.toml` example
 
@@ -127,13 +127,45 @@ worker_mem_mb = 300
 | `VIRTUAL_ENV` | `pyrn-cli` interpreter resolution | unset | Checked after project `.venv`/`venv` when `--python` / `PYRN_PYTHON` is omitted. |
 | `PYTEST_ADDOPTS` | `pyrn-runner` discovery, CAS & workers | unset | Sanitized and forwarded once (preserving `-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, quoted empty arguments, and Windows backslashes while stripping conflicting `xdist` 2.x/3.x, `pytest-cov`, worker-owned `--basetemp`, and disabled-plugin `-p` flags); hashed into `pyrn.runtime-env.v2` (`cas_env_fp` and `collection_env_fp`), suppressed during worker pytest config boot so options never double-apply, restored for tests, and overridden by explicit CLI flags. |
 | `COVERAGE_FILE` | `pyrn run` (only when coverage is enabled via CLI flags) | `<cache>/.../coverage/.coverage` | Default destination for `--cov-out` when coverage is enabled via CLI flags and `--cov-out` is omitted. Ignored when no coverage flag is active. |
-| `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` (line mode) or `coverage.py` default (branch mode) | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |
+| `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` on Python 3.12+ (line mode) or `coverage.py` default (Python 3.11 / branch mode) | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |
 
-### Launcher and wheel build variables
+### Pre-push hook and terminal/CI variables
 
 | Variable | Read by | Default | Effect |
 | --- | --- | --- | --- |
+| `PRE_COMMIT_FROM_REF` | `pyrn pre-push` | unset | Outgoing base commit SHA supplied by `pre-commit` during `pre-push` hook execution. |
+| `PRE_COMMIT_TO_REF` | `pyrn pre-push` | unset | Outgoing candidate commit SHA supplied by `pre-commit` (verified against checked-out `HEAD`). |
+| `PRE_COMMIT_LOCAL_BRANCH` | `pyrn pre-push` | unset | Local branch ref supplied by `pre-commit` when formatting pre-push diagnostics. |
+| `NO_COLOR` | `pyrn-cli` (`presentation.rs`), `pyrn-runner` (`progress.rs`) | unset | Disables ANSI color styling when set (per [no-color.org](https://no-color.org/)). |
+| `FORCE_COLOR` / `CLICOLOR_FORCE` | `pyrn-cli` (`presentation.rs`) | unset | Forces ANSI color output on `stdout` even when piped (stripped inside worker sandboxes so test assertions stay deterministic). |
+| `CI` / `GITHUB_ACTIONS` | `pyrn-runner` (`progress.rs`) | unset | Suppresses interactive single-line `stderr` TTY progress updates in CI logs. |
+| `TERM` | `pyrn-runner` (`progress.rs`) | unset | `TERM=dumb` disables interactive `stderr` TTY progress rendering. |
+| `TERMINAL_WIDTH` / `COLUMNS` | `pyrn-cli` (`presentation.rs`) | Auto-detected TTY width (`100` fallback) | Explicit terminal column width used when rendering Rich summary tables and panels. |
+
+### Python, pytest, and coverage runtime variables hashed into `cas_env_fp`
+
+When `--cache` is enabled, `pyrn-runner` folds the following Python, pytest, and coverage runtime variables into `pyrn.runtime-env.v2` (`cas_env_fp`) so interpreter or plugin changes invalidate cached passes automatically:
+
+| Variable(s) | Behavior in `--cache` (`env_fp.rs`) |
+| --- | --- |
+| `PYTHONHOME` | Fails closed (`compute_runtime_env_fingerprint -> None`), printing a `stderr` warning and disabling CAS reads and seeding when set. |
+| `PYTHONPATH`, `PYTHONUSERBASE` | Resolved search-path directories and user-site trees are content-fingerprinted directly into `pyrn.runtime-env.v2` (and `PYTHONNOUSERSITE` disables user-site scanning). |
+| `PYTHONOPTIMIZE`, `PYTHONDEVMODE`, `PYTHONWARNINGS`, `PYTHONHASHSEED`, `PYTHONSAFEPATH`, `PYTHONNOUSERSITE`, `PYTHON_GIL`, `PYTHON_FROZEN_MODULES`, `PYTHONINTMAXSTRDIGITS`, `PYTHONLEGACYWINDOWSFSENCODING`, `PYTHONCOERCECLOCALE` | Hashed verbatim into `pyrn.runtime-env.v2` (note non-numeric `PYTHONHASHSEED` also disables `collection_empty_cache` seeding). |
+| `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, `PYTEST_PLUGINS` | Hashed into `pyrn.runtime-env.v2` (and `PYTEST_DISABLE_PLUGIN_AUTOLOAD` controls `[pytest11]` entry-point scanning). |
+| `COVERAGE_PROCESS_START`, `COVERAGE_PROCESS_CONFIG`, `SETUPTOOLS_USE_DISTUTILS` | Hashed into `pyrn.runtime-env.v2` alongside `COVERAGE_CORE`. |
+
+### Standalone installer, `pyrn self`, launcher, and wheel build variables
+
+| Variable | Read by | Default | Effect |
+| --- | --- | --- | --- |
+| `PYRN_VERSION` | `install.sh`, `install.ps1` | Latest verified GitHub Release | Target `pyrn` release version installed when piping the standalone installer. |
+| `PYRN_INSTALL_DIR` | `install.sh`, `install.ps1`, `pyrn self status\|update` | `~/.local/bin` | Destination directory for standalone binary installs and `.pyrn-native-receipt` verification. |
+| `PYRN_INSTALL_METHOD` | `install.sh`, `install.ps1` | `standalone` | Set to `python` to delegate installation to `uv tool install`. |
+| `PYRN_NO_MODIFY_PATH` | `install.sh`, `install.ps1` | unset (`false`) | Set to `1` to skip shell profile / Windows `HKCU\Environment` `Path` updates. |
+| `PYRN_RELEASE_BASE_URL` | `install.sh`, `install.ps1`, `pyrn self update` | GitHub Releases URL | Trusted HTTPS release mirror base URL used for binary and SHA-256 manifest downloads. |
+| `UV_PROJECT_ENVIRONMENT` | `pyrn self status\|update` | `.venv` | Custom `uv` project environment path used to classify `uv-project` vs `uv-venv` / `pip` ownership. |
 | `PYRN_BIN` | `src/pyrn/entrypoint.py` | Bundled `pyrn/_bin/pyrn(.exe)` | Overrides the path to the native `pyrn` executable invoked by the Python wheel console script (`pyrn` / `python -m pyrn`). |
+| `PYRN_LAUNCHER_BINARY`, `PYRN_LAUNCHER_PYTHON`, `PYRN_LAUNCHER_PREFIX`, `PYRN_LAUNCHER_INSTALLER` | `src/pyrn/entrypoint.py` -> `pyrn self status\|update` | Populated automatically by wheel launcher | Internal launcher metadata passed from the Python wheel entrypoint so `pyrn self` accurately identifies `uv-tool`, `uv-venv`, `uv-project`, `uvx`, or `pip` ownership. |
 | `PYRN_PREBUILT_BINARY` | `scripts/native_wheel.py` | unset (compiles via `cargo build --release`) | Packages an already-compiled `pyrn` / `pyrn.exe` binary into the `py3-none-<platform>` wheel without running Cargo. |
 | `PYRN_WHEEL_PLATFORM` | `scripts/native_wheel.py` | Derived from `rustc --print host-tuple` and `sysconfig.get_platform()` | Explicit wheel platform tag (for example, `manylinux_2_17_x86_64`, `macosx_11_0_arm64`, `win_amd64`). Required if using `PYRN_PREBUILT_BINARY` without `rustc` on `PATH`. |
 | `PYRN_CARGO_TARGET` | `scripts/native_wheel.py` | Host target triple from `rustc` | Cross-compilation `--target` triple passed to `cargo build --release --package pyrn-cli`. |
@@ -142,9 +174,10 @@ worker_mem_mb = 300
 
 | Variable | Read by | Default | Effect |
 | --- | --- | --- | --- |
-| `PYRN_TEST_PYTHON` | `crates/pyrn-runner/tests/integration_runner.rs` | Active `VIRTUAL_ENV`, then `python` / `python3` with `pytest` | Selects the Python interpreter used by `pyrn-runner`'s Rust E2E integration tests. |
-| `PYRN_BENCH_REPO` | `crates/pyrn-core/tests/core_tests.rs` | unset (benchmark test skipped) | Points optional ignored benchmark tests at an external Python repository. |
-| `PYRN_BENCH_TIMINGS_CSV` | `crates/pyrn-core/tests/core_tests.rs` | unset | Optional per-file durations CSV for duration-weighted TIA benchmark tests. |
+| `PYRN_TEST_PYTHON` | `crates/pyrn-runner/tests/` | Active `VIRTUAL_ENV`, then `python` / `python3` with `pytest` | Selects the Python interpreter used by `pyrn-runner` and `pyrn-cli` Rust integration tests. |
+| `PYRN_REQUIRE_DJANGO_TESTS` | `crates/pyrn-runner/tests/sqlite_template_tests.rs` | unset (`false`) | Fails rather than skipping Django SQLite template integration tests if `django` / `pytest-django` are missing from `PYRN_TEST_PYTHON`. |
+| `PYRN_BENCH_REPO` | `crates/pyrn-core/tests/integration/core_tests.rs` | unset (benchmark test skipped) | Points optional ignored benchmark tests at an external Python repository. |
+| `PYRN_BENCH_TIMINGS_CSV` | `crates/pyrn-core/tests/integration/core_tests.rs` | unset | Optional per-file durations CSV for duration-weighted TIA benchmark tests. |
 
 ### Worker-injected and sanitized variables
 

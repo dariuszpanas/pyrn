@@ -78,18 +78,23 @@ Increase `worker_mem_mb` (for example, `512` or `768`) for test suites with larg
 
 ## Inspecting budgets with `pyrn doctor`
 
-Run `pyrn doctor --repo .` to inspect the resolved budget and every detected probe before running tests:
+Run `pyrn doctor --repo .` (or `--plain` without Unicode borders) to inspect the resolved budget and every detected probe before running tests:
 
 ```text
-=== pyrn doctor (/workspace/myservice) ===
-  Worker budget: workers=4 (limit=cgroup_cpu_quota | physical=64 logical=128 avail=64 cgroup_cpu=4 cpuset=8 cgroup_mem=4096MiB->cap=10 (@300MiB/w))
-  Python env:    /workspace/myservice/.venv/bin/python (Python=3.12.8, pytest=9.0.2, coverage=7.8.0, sys.monitoring=true)
-  Discovery:     testpaths=["tests"] python_files=["test_*.py", "*_test.py"] pure_autouse_guards=[]
-  Cache / DB:    role=agent dir=/tmp/pyrn-1000/agent/... cas_db=/tmp/pyrn-1000/agent/.../cas_cache.sqlite3 sqlite_template_ready=true
-  Warm daemon:   stopped (start with `pyrn daemon start --repo .`)
+╭─ pyrn doctor ──────────────────────────────────────────────────────────────────────────────────────╮
+│ Repository     /workspace/myservice                                                                │
+│ Worker budget  workers=4 (limit=cgroup_cpu_quota | physical=64 logical=128 avail=64 cgroup_cpu=4   │
+│                cpuset=8 cgroup_mem=4096MiB->cap=10 (@300MiB/w))                                    │
+│ Python env     /workspace/myservice/.venv/bin/python (Python=3.12.8, pytest=9.0.2, coverage=7.8.0, │
+│                sys.monitoring=true)                                                                │
+│ Discovery      pytest_config=pyproject.toml · testpaths=["tests"] ·                                │
+│                python_files=["test_*.py", "*_test.py"] · pure_autouse_guards=[]                    │
+│ Cache / DB     role=agent · dir=/tmp/pyrn-1000/agent/... · sqlite_template_ready=true              │
+│ Warm daemon    stopped (start with `pyrn daemon start --repo .`)                                   │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-Pass `--json` to inspect the full structured `ResourceBudget` object (`selected_workers`, `limiting_factor`, `physical_cpus`, `logical_cpus`, `available_parallelism`, `cgroup_cpu_limit`, `cpuset_limit`, `cgroup_mem_limit_mb`, `worker_mem_mb`, `mem_worker_cap`, `env_cap`, `config_cap`, `scheduled_units`). During `pyrn run`, the selected worker count is also emitted in `--metrics-kv` as `workers_selected=<N>` and in the run summary header as `workers=<N> [limit=<limiting_factor>]`.
+Pass `--json` to inspect `cas_db_path` alongside the full structured `ResourceBudget` object (`selected_workers`, `limiting_factor`, `physical_cpus`, `logical_cpus`, `available_parallelism`, `cgroup_cpu_limit`, `cpuset_limit`, `cgroup_mem_limit_mb`, `worker_mem_mb`, `mem_worker_cap`, `env_cap`, `config_cap`, `scheduled_units`). During `pyrn run`, the selected worker count is also emitted in `--metrics-kv` as `workers_selected=<N>` and in the run summary header as `workers=<N> [limit=<limiting_factor>]`.
 
 ## Related guides
 

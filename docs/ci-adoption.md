@@ -41,7 +41,7 @@ Review `cochange_recall_pct` and `full_fallback_commits` before enabling selecti
 | Django / SQLite DB setup | Repeats migrations per worker or per fixture | BLAKE3-keyed `:memory:` (`sqlite3.backup()`) and file-backed SQLite migration template cloning |
 | Worker crashes & hangs | A single segfault (`os._exit(139)`) or hang can abort sibling tests or stall the job | Per-test watchdogs (`--test-timeout`), instant worker respawn, and automatic re-queue of remaining tests |
 | Temp dirs & ports | Shared temp prefixes and colliding server ports; Windows `MAX_PATH` failures | Short RAII per-worker sandboxes (`<TEMP>/pr/w<slot>-<hex>`), stripped ambient pytest/xdist env, disjoint 100-port blocks |
-| Coverage overhead | `COVERAGE_CORE=ctrace` adds heavy Python interpreter overhead | Built-in `--cov-sysmon` (`COVERAGE_CORE=sysmon` on Python 3.12+) with isolated per-worker shards merged cleanly |
+| Coverage overhead | `COVERAGE_CORE=ctrace` and `pytest-cov` in `addopts` add heavy interpreter overhead | Strips `pytest-cov` (`--cov*`) from `addopts`/`PYTEST_ADDOPTS` (`-p no:cov`); pass `--cov` / `--cov-sysmon` (`COVERAGE_CORE=sysmon` on Python 3.12+) to merge isolated per-worker shards cleanly |
 | Incremental runs | Re-runs full suite on small edits | Symbol-level Rust TIA (`--tia`) + role-segregated BLAKE3 SQLite WAL cache (`--cache`) |
 
 ## 3. Container and Kubernetes / ARC runner pod safety
@@ -143,8 +143,10 @@ If you want faster pre-merge verification on large monorepos while keeping conse
 closure, use `--tia --base origin/main --tier transitive --role verify` on PRs and `--tier full
 --role verify` on the merge queue or `main`.
 
-Preserve the three-way exit contract in every CI script: `0` passes (`pass` or `flaky`), `1`
-blocks on test failures/timeouts/crashes, and `2` alerts on configuration or operational errors.
+Preserve the deterministic exit-code contract in every CI script: `0` passes (`pass` or `flaky`), `1`
+blocks on test failures, timeouts, crashes, or `--cov-fail-under` threshold failures, `2` alerts on
+collection, configuration, or operational errors, `4` flags pytest filter/target usage errors, and
+`5` (or custom `--no-tests-exit-code`) flags empty non-TIA runs when `--fail-on-empty` is enabled.
 
 ## Related references
 

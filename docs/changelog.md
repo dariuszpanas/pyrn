@@ -7,8 +7,24 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Added
+
+- Add repeatable `--tia-exclude` and `--exempt-dynamic-import` flags on `pyrn run` and `pyrn plan`,
+  `.pyrn.toml` / `[tool.pyrn.tia]` `tia_exclude` and `exempt_dynamic_imports` settings, matching
+  `PlanOptions` fields (`extra_ignore`, `extra_ignore_globs`, `trusted_is_django_project`,
+  `extra_tia_exclude`, `extra_exempt_dynamic_imports`, `include_cache_keys`), `RunFinishedDetailed`
+  re-exported at the `pyrn_core` crate root, and `Dynamic imports` / `Excluded` plan reporting
+  (`#103`, `#160`).
+
 ### Changed
 
+- Upgrade dynamic traces to `DynamicTraceFile` schema v2 (`TRACE_SCHEMA_VERSION_V2`), factoring
+  shared per-file trace entries into `file_shared` and storing only sorted `os.environ` variable
+  names (`env_vars_read`) so raw secret values are never written to `--trace-out` or
+  `dynamic_traces.json` (`#104`).
+- Remove legacy repository-specific `django-ray` heuristics (`postgres_settings.py`, `ray.init`,
+  `init_local_ray`, and `"RAY_"` starter prefixes) and gate Django semantic edges on detected
+  Django project usage (`#101`, `#160`).
 - Eliminate Cartesian `O(T * M)` Django semantic edges via `O(T + M)` virtual category hub nodes
   (`__pyrn_django_hub__:*`), precompute multi-source reverse BFS reachability, transitive
   `env_vars_read`, `unresolved_namespace` / `parse_fallback` taint candidates, and dynamic importer
@@ -28,6 +44,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Synchronize `docs/`, `examples/`, `CHANGELOG.md`, and `docs/changelog.md`, add `fetch-depth: 0`
+  to GitHub Action TIA + CAS workflows, convert raw `[!NOTE]` markers to Zensical admonitions,
+  expand `scripts/check_docs.py` to audit `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md` parity,
+  and unrendered HTML alert markers, and add CI Python 3.11/3.13 worker verification (`#160`).
 - Bind warm-daemon startup `config_file`, `extra_pytest_args`, and `daemon_runtime_env_fp` in
   `DaemonResponse::Status` and `DaemonStartupContract` to `cas_env_fp` while merging daemon and
   client `--` extra pytest arguments instead of overwriting startup flags; wire
@@ -106,14 +126,20 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   `pyrn.runtime-env.v2` (`cas_env_fp` and `collection_env_fp`), guard `--maxfail` partial-family
   seeding and `collection_empty_cache` against `PYTEST_ADDOPTS` / config `addopts`, and honor
   `ENV_REMOVE_SENTINEL` across cold and warm-daemon runs (`#146`).
+- Group connected `scope="package"` fixture test files into contiguous unsharded `WorkUnit`s,
+  capture session fixture teardown and completion hooks in `--cov` shards, stage GitHub Action
+  reports per invocation with `--json-out` `coverage_file` destination rewriting, distinguish `pip`,
+  `uv-venv`, `uv-project`, `uvx`, and `python-env` owners in `pyrn self status|update` while
+  propagating Unix installer download failures (`#120`), and require a trusted base for `--changed`
+  and base gitlink submodule inspection.
 - Update the repository's YAGA review actions to recognize authenticated clean Codex security
   receipts without treating them as code approval or clearing outstanding findings. Preserve
   the existing review policies, admission checks, and default-branch trust boundary.
-- **Canonical AST and cache soundness (#107):** Encode f-string conversions, generic
-  parameters/bounds, annotation-target semantics and fully framed nested AST fields so
+- **Canonical AST and cache soundness (`#107`):** Encode f-string conversions, generic
+  parameters/bounds, annotation-target semantics, and fully framed nested AST fields so
   distinct Python programs cannot share an encoding. Restore parenthesized annotation
   targets normalized by the parser. Exhaustive field/variant handling requires an audit
-  when the parser schema changes. Version AST, symbol-slice, result and empty-collection
+  when the parser schema changes. Version AST, symbol-slice, result, and empty-collection
   key domains to v2; existing v1 entries are invalidated at all confidence tiers.
 - Resolve constant namespace lookups into symbol dependencies and fail closed for computed or
   escaped reflective dispatch: affected consumers always run and cannot reuse passing cache entries.
@@ -128,20 +154,20 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   closure. Ordinary semantic dependencies retain strict-tier comment pruning (`#108`).
 - Recognize aliased `inspect.getsource`, `getsourcelines`, `findsource`, and `getcomments` imports
   and source-reader attributes passed as values, including literal `getattr`, so comment edits
-  still invalidate dependent
-  tests through imported helpers. Python files read only as data remain terminal dependencies.
+  still invalidate dependent tests through imported helpers. Python files read only as data remain
+  terminal dependencies.
 - Verify decorator binding provenance and supported argument forms before pruning import-time
   effects. Shadowed/rebound decorators, class decorators, and uncertain class bases stay in
   the module preamble. Include the preamble's transitive local helper symbols in its cache
   digest, preserving statement order so moving required imports or helpers below eager use cannot
-  reuse a passing result. Require decorator imports to precede their definition (#110).
+  reuse a passing result. Require decorator imports to precede their definition (`#110`).
 - Bind warm-daemon CAS lookup and writes to the effective marker selection, including
   inherited startup defaults, explicit overrides, and `-m ""` clearing. Reject changed
   response contracts and disable CAS for older daemons without selection evidence.
-  Bump the CAS environment identity to v3 to invalidate partial-family entries (#111).
+  Bump the CAS environment identity to v3 to invalidate partial-family entries (`#111`).
 - Match pytest default discovery from the repository root even when `tests/` exists,
   retaining root-level and nested test suites in execution, TIA, and cache selection.
-  Explicit `testpaths` and command targets continue to limit collection (#112).
+  Explicit `testpaths` and command targets continue to limit collection (`#112`).
 - Preserve pytest's thread and unraisable exception handling by using the full test protocol
   while those built-in plugins are active. Background failures now honor warning filters,
   including `-W error`, and remain attributed to the test that produced them (`#113`).
@@ -157,11 +183,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   run; dirty checkouts and nonchecked-out candidates are rejected. Added `pyrn pre-push --git-hook`
   for complete native push input, including conservative validation of multiple ref updates
   before any tests execute. Rollback and divergent force pushes execute the full suite.
-  The pre-commit integration's single-pair scope is documented (#115).
+  The pre-commit integration's single-pair scope is documented (`#115`).
 - Preserve Django SQLite schema and seed data for multiple database aliases and database
   routers by bypassing template cloning and reset. Qualify supported single-alias snapshots
   with effective settings, environment, and migration options, invalidate old templates,
-  and reject reset after the connection or its schema identity changes (#116).
+  and reject reset after the connection or its schema identity changes (`#116`).
 
 ## [0.4.0] - 2026-12-04
 

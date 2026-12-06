@@ -51,7 +51,7 @@ python_files = ["test_*.py", "*_test.py"]
 symbol_level_tia = true
 conftest_policy = "smart_fixture_scoped"
 unknown_path_policy = "full"
-env_allowlist_prefixes = ["DJANGO_", "RAY_", "APP_FEATURE_"]
+env_allowlist_prefixes = ["DJANGO_", "APP_FEATURE_"]
 extra_full_triggers = ["config/routes.yaml"]
 
 [runner]

@@ -48,8 +48,8 @@ pub use parser::{
 pub use policy::{PlanOptions, TestPlan, diff_trees_with_symbols, plan_python_tests};
 pub use receipt::{
     CompactReceipt, ConfidenceTier, CrashCapsule, DEFAULT_METRICS_PREFIX, ExecVerdict,
-    MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, SlotRole, StreamEvent,
-    TestOutcome, first_useful_line, truncate_utf8_bytes,
+    MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunFinishedDetailed, RunMetrics,
+    SlotRole, StreamEvent, TestOutcome, first_useful_line, truncate_utf8_bytes,
 };
 pub use tree::{
     DOMAIN_AST_BLOB, DOMAIN_AST_PREAMBLE, DOMAIN_AST_SYMBOL, DOMAIN_COLLECTION_KEY, DOMAIN_ENV_FP,

@@ -30,6 +30,12 @@ readable; old entries can be pruned normally and are never reused as v2 evidence
 | 7. Allowlisted env vars | `ALLOW:<KEY>=<VALUE>\n` for every env var matching `env_allowlist_prefixes` (default `DJANGO_*`, matched and uppercased case-insensitively on Windows targets) | Adding, removing, or changing any allowlisted environment variable. |
 | 8. Test-read env vars | `READ:<KEY>=SET:<VALUE>\n` or `READ:<KEY>=UNSET\n` for every key in `CacheSafety::EnvDependentCacheable` (including POSIX `os.environb` / `os.getenvb` UTF-8 keys, canonicalized to uppercase on Windows targets) | Changing or unsetting an environment variable statically or dynamically read by the test. |
 
+### What is and isn't in the cache key (`pyrn-core` vs `pyrn-runner`)
+
+- **Embedded `pyrn-core` (`TestPlan.env_fingerprint` -> `pyrn.env-fp.v1`)**: pure in-memory digest embedded inside component 2 of `cache_key` (`pyrn.test-key.v2`), covering `platform_tag`, `python_version`, `django_settings_module`, and raw repository config/lockfile blobs (`uv.lock`, `pyproject.toml`, `.python-version`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, `.pyrn.toml`, `pyrn.toml`, `tests/conftest.py`). Because `pyrn-core` is filesystem- and subprocess-free by default, `pyrn.env-fp.v1` does not walk installed `site-packages` or CLI `-m`/`-k` filters.
+- **CLI / runner storage partition (`test_cache.env_fingerprint` -> `pyrn.cas-env.v3`)**: computed by `pyrn-runner` when querying or seeding `CasTestCache`, combining `pyrn.env-fp.v1` with `pyrn.runtime-env.v2` (resolved Python binary, stdlib, `site-packages` modules/extensions/metadata/package data, `[pytest11]` entry points, `.pth`/editable targets, `PYTHONPATH`, runtime Python/pytest/coverage env vars, explicit pytest config files, sanitized `PYTEST_ADDOPTS`, and `--` extra pytest args) plus `-m <markers>` and `-k <keyword>`.
+- **Outside the cache key (rely on taint rules or explicit configuration)**: live external databases or network services (unless caught by static `network:*` calls, PEP 578 `socket.connect` / `subprocess.Popen` taints, or `[tia].tainted_markers` / `tainted_fixtures`), wall-clock time and unseeded randomness, OS shared libraries outside Python `site-packages` (unless tracked via `uv.lock`/container image), and native C-extension `getenv()` calls that bypass Python's `os.environ` mapping (declare custom prefixes in `[tia].env_allowlist_prefixes`).
+
 ### Mathematical duality with symbol-level TIA
 
 Under `StrictImpacted` with `symbol_level_tia = true`, the transitive closure digest uses `SymbolFilter` identically to `compute_impact_with_symbols`:
@@ -249,7 +255,7 @@ To see why a `--tia --cache` run escalated to `full_verified` and bypassed CAS r
 ## Managing the cache
 
 ```sh
-# Inspect entry counts (including Empty-collect), hit counters, and DB size (`stats` alias works too)
+# Inspect entry counts (including Empty-collect), distinct projects, and DB size (`stats` alias works too)
 pyrn cache status --repo . --role agent
 pyrn cache stats --repo . --role agent
 
