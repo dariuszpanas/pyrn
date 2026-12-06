@@ -7,6 +7,7 @@ mod default_discovery_tests;
 mod env_fp_cache_tests;
 mod integration_runner;
 mod package_fixture_tests;
+mod posix_isolation_permissions_tests;
 mod pytest_addopts_cache_tests;
 mod round2_runtime_tests;
 mod round2_scheduler_tests;

@@ -1995,17 +1995,16 @@ impl CacheLayout {
         let worker_hash = &worker_hash_full.as_str()[..16];
         let worker_script = runtime_dir.join(format!("pyrn_worker_{worker_hash}.py"));
         if !verify_worker_script_file(&worker_script, &worker_digest) {
-            if let Ok(existing) = fs::symlink_metadata(&worker_script) {
-                if existing.is_dir() && !existing.file_type().is_symlink() {
-                    fs::remove_dir_all(&worker_script).with_context(|| {
-                        format!(
-                            "remove unexpected directory at worker script {}",
-                            worker_script.display()
-                        )
-                    })?;
-                } else {
-                    let _ = fs::remove_file(&worker_script);
-                }
+            if let Ok(existing) = fs::symlink_metadata(&worker_script)
+                && existing.is_dir()
+                && !existing.file_type().is_symlink()
+            {
+                fs::remove_dir_all(&worker_script).with_context(|| {
+                    format!(
+                        "remove unexpected directory at worker script {}",
+                        worker_script.display()
+                    )
+                })?;
             }
             if let Err(err) =
                 write_private_file_atomic(&worker_script, EMBEDDED_WORKER_PY.as_bytes())
