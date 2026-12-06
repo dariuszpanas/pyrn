@@ -1332,3 +1332,172 @@ fn static_taint_memo_preserves_cross_branch_asset_wideners_and_restricted_merges
         safety_of(&g_dj, "tests/test_cross_same_bit.py::test_merged_same")
     );
 }
+
+#[test]
+fn ns_fb_closure_preserves_restricted_settings_latent_asset_merge_without_executing_asset_only() {
+    let safety_of = |g: &DependencyGraph, nodeid: &str| -> CacheSafety {
+        let idx = g
+            .tests
+            .iter()
+            .position(|t| t.nodeid == nodeid)
+            .unwrap_or_else(|| panic!("missing test node {nodeid}"));
+        g.test_safety[idx].clone()
+    };
+
+    // `myproj/settings.py` has lazy imports to an unresolved-namespace helper AND a parse-fallback
+    // module (so under `restricted = true` alone, neither is executed and `unpruned_bits` from
+    // the exec-only SCC graph would be empty!). When `test_merged_asset.py` ALSO imports
+    // `pkg/settings_reader.py` which reads `myproj/settings.py` as a Python asset (unrestricted,
+    // `want_expand = false`), merging `(false, false, All)` into `(true, true, All)` unlocks both
+    // lazy imports, matching `walk_dependency_closure_indexed`. Meanwhile `test_settings_only.py`
+    // and `test_asset_only.py` (no expanded visit to `pkg/unimported_target.py`) stay cacheable!
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pytest.ini",
+        b"[pytest]\nDJANGO_SETTINGS_MODULE = myproj.settings\ntestpaths = tests\n".to_vec(),
+    );
+    tree.insert("manage.py", b"import django\n".to_vec());
+    tree.insert("myproj/__init__.py", Vec::new());
+    tree.insert("pkg/__init__.py", Vec::new());
+    tree.insert(
+        "pkg/reflect_lazy.py",
+        b"def dyn(obj, k):\n    return getattr(obj, k)\n".to_vec(),
+    );
+    tree.insert("pkg/broken_lazy.py", b"def bad(:\n    pass\n".to_vec());
+    tree.insert(
+        "pkg/unimported_target.py",
+        b"from pkg.reflect_lazy import dyn\nVAL = dyn\n".to_vec(),
+    );
+    tree.insert(
+        "myproj/settings.py",
+        b"SECRET = 'ok'\n\ndef lazy_load():\n    import pkg.reflect_lazy\n    import pkg.broken_lazy\n    return (pkg.reflect_lazy, pkg.broken_lazy)\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "pkg/settings_reader.py",
+        b"def read_settings():\n    return open('myproj/settings.py').read()\n".to_vec(),
+    );
+    tree.insert(
+        "pkg/target_reader.py",
+        b"def read_target():\n    return open('pkg/unimported_target.py').read()\n".to_vec(),
+    );
+    tree.insert("pkg/other.py", b"X = 1\n".to_vec());
+    tree.insert(
+        "tests/test_settings_only.py",
+        b"import pytest\n\n@pytest.mark.django_db\ndef test_only_settings():\n    assert True\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_asset_only.py",
+        b"import pkg.target_reader\n\ndef test_only_asset():\n    assert bool(pkg.target_reader.read_target())\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_merged_asset.py",
+        b"import pytest\nimport pkg.settings_reader\n\n@pytest.mark.django_db\ndef test_merged_ns_fb():\n    assert bool(pkg.settings_reader.read_settings())\n"
+            .to_vec(),
+    );
+
+    let base_cfg = GraphConfig::from_project(PyrnConfig::from_tree(&tree));
+    for tier in [
+        ConfidenceTier::StrictImpacted,
+        ConfidenceTier::TransitiveImpacted,
+    ] {
+        let (cfg, _) = base_cfg.clone().effective_for_tier(tier);
+        let g = DependencyGraph::build(&tree, None, cfg);
+        assert!(g.is_django_project);
+        assert_eq!(
+            safety_of(&g, "tests/test_settings_only.py::test_only_settings"),
+            CacheSafety::DeterministicCacheable,
+            "tier {tier:?}: restricted-only settings must keep lazy ns/fb blocked"
+        );
+        assert_eq!(
+            safety_of(&g, "tests/test_asset_only.py::test_only_asset"),
+            CacheSafety::DeterministicCacheable,
+            "tier {tier:?}: asset-only .py read must not execute target module"
+        );
+        let merged = safety_of(&g, "tests/test_merged_asset.py::test_merged_ns_fb");
+        assert!(
+            matches!(
+                &merged,
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == "unresolved_namespace:pkg/reflect_lazy.py")
+                        && reasons.iter().any(|r| r == "parse_fallback:pkg/broken_lazy.py")
+            ),
+            "tier {tier:?}: restricted settings + unrestricted asset read must unlock lazy ns/fb, got {merged:?}"
+        );
+        if tier == ConfidenceTier::StrictImpacted {
+            let imp = g.compute_impact_with_symbols(
+                &[ChangedFileSpec::with_symbols(
+                    "pkg/other.py",
+                    ChangedSymbols::None,
+                )],
+                ConfidenceTier::StrictImpacted,
+            );
+            assert!(
+                imp.impacted
+                    .iter()
+                    .any(|i| i.test_file == "tests/test_merged_asset.py"),
+                "unlocked unresolved_namespace must register tests/test_merged_asset.py in unresolved_namespace_test_files"
+            );
+        }
+    }
+}
+
+#[test]
+fn deep_acyclic_taint_chain_evaluates_iteratively_without_stack_or_scratch_blowup() {
+    // 600-deep acyclic module chain + sibling diamond hops ending at a statically tainted leaf,
+    // queried from multiple entry points across the chain. A recursive evaluator retaining a
+    // full-graph scratch buffer per depth would allocate O(D * V) live state and risk overflowing
+    // small worker stacks; the iterative stack evaluator uses a single O(V) scratch per worker.
+    const DEPTH: usize = 600;
+    let mut tree = InMemoryTree::default();
+    tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    tree.insert("chain/__init__.py", Vec::new());
+    for i in 0..DEPTH {
+        let src = if i + 1 == DEPTH {
+            "import subprocess\n\ndef run():\n    return subprocess.run(['true'])\n".to_owned()
+        } else if i + 2 < DEPTH && i % 25 == 0 {
+            format!(
+                "import chain.m{:04}\nimport chain.m{:04}\n\ndef run():\n    return chain.m{:04}.run()\n",
+                i + 1,
+                i + 2,
+                i + 1
+            )
+        } else {
+            format!(
+                "import chain.m{:04}\n\ndef run():\n    return chain.m{:04}.run()\n",
+                i + 1,
+                i + 1
+            )
+        };
+        tree.insert(format!("chain/m{i:04}.py"), src.into_bytes());
+    }
+    for entry in [0usize, 1, 150, 300, 450, 599] {
+        tree.insert(
+            format!("tests/test_entry_{entry:04}.py"),
+            format!(
+                "import chain.m{entry:04}\n\ndef test_go():\n    assert chain.m{entry:04}.run() is not None\n"
+            )
+            .into_bytes(),
+        );
+    }
+
+    let start = Instant::now();
+    let cfg = GraphConfig::from_project(PyrnConfig::from_tree(&tree));
+    let g = DependencyGraph::build(&tree, None, cfg);
+    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(g.tests.len(), 6);
+    assert!(
+        g.test_safety.iter().all(|s| matches!(
+            s,
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:subprocess.run")
+        )),
+        "every chain entry test must observe terminal call:subprocess.run"
+    );
+    assert!(
+        wall_ms < 5_000.0,
+        "600-deep acyclic chain build took {wall_ms:.1}ms"
+    );
+}

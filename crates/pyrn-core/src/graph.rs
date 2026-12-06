@@ -3411,6 +3411,107 @@ impl DependencyGraph {
             scc_bits.push(bits);
         }
 
+        // Detect Django `restricted` nodes in `seen_ns_fb` that also receive a non-executing `.py`
+        // asset edge (`want_expand = false`). In `walk_dependency_closure_indexed`, when a test
+        // executes BOTH a restricted path to such a node `m` AND an unrestricted path to an asset
+        // reader of `m`, merging `(false, false, All)` into `(true, true, All)` drops `restricted`
+        // and unlocks `m`'s lazy imports without executing asset-only targets.
+        let needs_exact_unpruned: Vec<bool> = {
+            let mut restricted_ns = vec![false; num_nodes];
+            let mut q_res: VecDeque<u32> = VecDeque::new();
+            for &nid_u32 in &active_nodes {
+                let cid = nid_u32 as usize;
+                let meta = &self.node_meta[cid];
+                if meta.is_hub {
+                    continue;
+                }
+                for edge in &self.fwd_adj[cid] {
+                    let next_id = edge.next_id as usize;
+                    if edge.only_settings
+                        && seen_ns_fb[next_id]
+                        && !(edge.only_repo_asset
+                            && !meta.can_exec_assets
+                            && self.node_meta[next_id].is_py)
+                        && !restricted_ns[next_id]
+                    {
+                        restricted_ns[next_id] = true;
+                        q_res.push_back(edge.next_id);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_res.pop_front() {
+                let cid = curr_id as usize;
+                let meta = &self.node_meta[cid];
+                for edge in &self.fwd_adj[cid] {
+                    if !meta.is_hub && !edge.allows_restricted {
+                        continue;
+                    }
+                    let next_id = edge.next_id as usize;
+                    if !seen_ns_fb[next_id] || restricted_ns[next_id] {
+                        continue;
+                    }
+                    if edge.only_repo_asset
+                        && !meta.can_exec_assets
+                        && self.node_meta[next_id].is_py
+                    {
+                        continue;
+                    }
+                    restricted_ns[next_id] = true;
+                    q_res.push_back(edge.next_id);
+                }
+            }
+
+            let mut q_target: VecDeque<u32> = VecDeque::new();
+            let mut q_reader: VecDeque<u32> = VecDeque::new();
+            let mut reaches_target = vec![false; num_nodes];
+            let mut reaches_reader = vec![false; num_nodes];
+            for &nid_u32 in &active_nodes {
+                let nid = nid_u32 as usize;
+                if !restricted_ns[nid] {
+                    continue;
+                }
+                let mut has_asset_reader = false;
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[nid] {
+                    if non_trans_asset {
+                        has_asset_reader = true;
+                        if !reaches_reader[caller_id as usize] {
+                            reaches_reader[caller_id as usize] = true;
+                            q_reader.push_back(caller_id);
+                        }
+                    }
+                }
+                if has_asset_reader && !reaches_target[nid] {
+                    reaches_target[nid] = true;
+                    q_target.push_back(nid_u32);
+                }
+            }
+            if q_target.is_empty() {
+                Vec::new()
+            } else {
+                while let Some(curr_id) = q_target.pop_front() {
+                    for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                        if !non_trans_asset && !reaches_target[caller_id as usize] {
+                            reaches_target[caller_id as usize] = true;
+                            q_target.push_back(caller_id);
+                        }
+                    }
+                }
+                while let Some(curr_id) = q_reader.pop_front() {
+                    for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                        if !non_trans_asset && !reaches_reader[caller_id as usize] {
+                            reaches_reader[caller_id as usize] = true;
+                            q_reader.push_back(caller_id);
+                        }
+                    }
+                }
+                reaches_target
+                    .into_iter()
+                    .zip(reaches_reader)
+                    .map(|(t, r)| t && r)
+                    .collect()
+            }
+        };
+
         // For symbol-aware walks, also keep any node that can contribute a non-executing
         // `SymbolFilter::All` asset edge onto a node in `seen_ns_fb | seen_si`.
         let can_affect_ns_fb_si: Vec<bool> = if self.config.symbol_level_tia {
@@ -3455,6 +3556,38 @@ impl DependencyGraph {
                     }
                 },
                 |scratch_opt, &tf_id| {
+                    if !needs_exact_unpruned.is_empty() && needs_exact_unpruned[tf_id as usize] {
+                        let closure = self.dependency_closure_indexed(
+                            &self.node_names[tf_id as usize],
+                            symbol_aware,
+                        )?;
+                        let mut reasons: Vec<String> = Vec::new();
+                        let mut ns_files: BTreeSet<String> = BTreeSet::new();
+                        for (nid, slot) in closure.visited.iter().enumerate() {
+                            if !matches!(slot, Some((_, true, _))) || self.node_meta[nid].is_hub {
+                                continue;
+                            }
+                            let nb = ns_bit_of_node[nid];
+                            if nb != u32::MAX {
+                                reasons.push(ns_reason_strings[nb as usize].clone());
+                                ns_files.insert(self.node_names[nid].clone());
+                            }
+                            let fb = fb_bit_of_node[nid];
+                            if fb != u32::MAX {
+                                if nid as u32 == tf_id {
+                                    reasons.push("parse_fallback".to_owned());
+                                } else {
+                                    reasons.push(fb_reason_strings[fb as usize - num_ns].clone());
+                                }
+                            }
+                        }
+                        if reasons.is_empty() {
+                            return None;
+                        }
+                        reasons.sort();
+                        reasons.dedup();
+                        return Some((tf_id, reasons, ns_files));
+                    }
                     let compact = compact_of_node[tf_id as usize];
                     if compact == u32::MAX {
                         return None;
@@ -4075,11 +4208,23 @@ impl DependencyGraph {
             test_to_rep[idx] = rep_slot;
         }
 
+        struct WorkerTaintScratch {
+            caller: FilterVisitScratch,
+            eval: FilterVisitScratch,
+            stack: Vec<(u32, bool, bool)>,
+            missing: Vec<(u32, bool, bool)>,
+        }
+
         let rep_results: Vec<Option<DenseBitSet>> = unique_reps
             .par_iter()
             .map_init(
-                || FilterVisitScratch::new(num_nodes),
-                |scratch, &rep_idx| {
+                || WorkerTaintScratch {
+                    caller: FilterVisitScratch::new(num_nodes),
+                    eval: FilterVisitScratch::new(num_nodes),
+                    stack: Vec::new(),
+                    missing: Vec::new(),
+                },
+                |ws, &rep_idx| {
                     let test = &self.tests[rep_idx];
                     let bits = self.compute_test_dep_taints_memoized(
                         test,
@@ -4087,7 +4232,10 @@ impl DependencyGraph {
                         &per_test_provider_files[rep_idx],
                         &per_test_fixture_targets[rep_idx],
                         &memo,
-                        scratch,
+                        &mut ws.caller,
+                        &mut ws.eval,
+                        &mut ws.stack,
+                        &mut ws.missing,
                     );
                     (!bits.is_empty()).then_some(bits)
                 },
@@ -4161,7 +4309,8 @@ impl DependencyGraph {
 
     /// Try to resolve an expanded node `(nid, restricted, merged_filter)` in O(1) via its sound
     /// `upper_bits` bound or lazy deadlock-free `OnceLock` SCC memo. Returns `true` when resolved
-    /// without queueing `nid`.
+    /// (or deferred onto `missing` during iterative bottom-up memo evaluation) without queueing `nid`.
+    #[allow(clippy::too_many_arguments)]
     fn try_shortcut_node(
         &self,
         nid: u32,
@@ -4169,6 +4318,9 @@ impl DependencyGraph {
         merged_filter: &SymbolFilter,
         caller_scc: Option<u32>,
         memo: &StaticTaintMemo<'_>,
+        eval_scratch: Option<&mut FilterVisitScratch>,
+        stack: Option<&mut Vec<(u32, bool, bool)>>,
+        missing: &mut Vec<(u32, bool, bool)>,
         out: &mut DenseBitSet,
     ) -> bool {
         let i = nid as usize;
@@ -4182,38 +4334,49 @@ impl DependencyGraph {
         }
         let state = ((pidx as usize) << 1) | usize::from(restricted);
         let target_scc = memo.state_to_scc[state];
-        let can_init = caller_scc.is_none_or(|cs| target_scc < cs);
 
         let resolve_slot = |slot: &std::sync::OnceLock<DenseBitSet>,
-                            filter: SymbolFilter,
+                            is_preamble: bool,
                             out: &mut DenseBitSet|
          -> bool {
             if let Some(bits) = slot.get() {
                 out.or_assign(bits);
                 return true;
             }
-            if can_init {
-                let bits = slot.get_or_init(|| {
-                    self.eval_pure_state_taints(nid, restricted, filter, target_scc, memo)
-                });
-                out.or_assign(bits);
-                return true;
+            match caller_scc {
+                None => {
+                    let es = eval_scratch.expect("top-level shortcut provides eval_scratch");
+                    let st = stack.expect("top-level shortcut provides explicit stack");
+                    let bits = self.eval_pure_state_taints_iterative(
+                        nid,
+                        restricted,
+                        is_preamble,
+                        memo,
+                        es,
+                        st,
+                        missing,
+                    );
+                    out.or_assign(bits);
+                    true
+                }
+                Some(cs) if target_scc < cs => {
+                    missing.push((nid, restricted, is_preamble));
+                    true
+                }
+                Some(_) => false,
             }
-            false
         };
 
         match merged_filter {
-            SymbolFilter::All => resolve_slot(&memo.exact_all[state], SymbolFilter::All, out),
-            SymbolFilter::PreambleOnly => {
-                resolve_slot(&memo.exact_preamble[state], SymbolFilter::PreambleOnly, out)
-            }
+            SymbolFilter::All => resolve_slot(&memo.exact_all[state], false, out),
+            SymbolFilter::PreambleOnly => resolve_slot(&memo.exact_preamble[state], true, out),
             SymbolFilter::Named(names) => {
                 if let Some(p) = memo.node_py[i]
                     && (p.parse_fallback
                         || p.defines_module_getattr
                         || !names.iter().all(|nm| p.symbols.contains_key(nm)))
                 {
-                    return resolve_slot(&memo.exact_all[state], SymbolFilter::All, out);
+                    return resolve_slot(&memo.exact_all[state], false, out);
                 }
                 if let Some(all_bits) = memo.exact_all[state].get() {
                     if all_bits.is_subset_of(out) {
@@ -4231,37 +4394,85 @@ impl DependencyGraph {
         }
     }
 
-    fn eval_pure_state_taints(
+    /// Evaluate and cache a pure SCC state (and only the strictly-lower-SCC pure states it
+    /// demands) iteratively using an explicit stack and a single reusable `O(V)` scratch buffer
+    /// (zero recursion, zero nested `OnceLock` initialization, and zero per-depth scratch cloning).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pure_state_taints_iterative<'m>(
         &self,
-        start_id: u32,
-        start_restricted: bool,
-        start_filter: SymbolFilter,
-        own_scc: u32,
-        memo: &StaticTaintMemo<'_>,
-    ) -> DenseBitSet {
-        let mut scratch = FilterVisitScratch::new(self.node_names.len());
-        let mut out = DenseBitSet::new(memo.num_bits);
-        let upper = &memo.upper_bits[((start_id as usize) << 1) | usize::from(start_restricted)];
-        if upper.is_empty() {
-            return out;
+        root_id: u32,
+        root_restricted: bool,
+        root_is_preamble: bool,
+        memo: &'m StaticTaintMemo<'_>,
+        eval_scratch: &mut FilterVisitScratch,
+        stack: &mut Vec<(u32, bool, bool)>,
+        missing: &mut Vec<(u32, bool, bool)>,
+    ) -> &'m DenseBitSet {
+        stack.clear();
+        stack.push((root_id, root_restricted, root_is_preamble));
+        while let Some(&(nid, restricted, is_preamble)) = stack.last() {
+            let pidx = memo.pure_index[nid as usize];
+            let state = ((pidx as usize) << 1) | usize::from(restricted);
+            let slot = if is_preamble {
+                &memo.exact_preamble[state]
+            } else {
+                &memo.exact_all[state]
+            };
+            if slot.get().is_some() {
+                stack.pop();
+                continue;
+            }
+            let upper = &memo.upper_bits[((nid as usize) << 1) | usize::from(restricted)];
+            if upper.is_empty() {
+                let _ = slot.set(DenseBitSet::new(memo.num_bits));
+                stack.pop();
+                continue;
+            }
+            let own_scc = memo.state_to_scc[state];
+            let start_filter = if is_preamble {
+                SymbolFilter::PreambleOnly
+            } else {
+                SymbolFilter::All
+            };
+            eval_scratch.reset();
+            eval_scratch.merge_slot(nid, restricted, true, start_filter.clone());
+            eval_scratch
+                .queue
+                .push_back((nid, restricted, start_filter));
+            let mut out = DenseBitSet::new(memo.num_bits);
+            missing.clear();
+            self.drain_taint_queue(
+                None,
+                None,
+                Some(own_scc),
+                Some(upper),
+                memo,
+                eval_scratch,
+                None,
+                None,
+                missing,
+                &mut out,
+            );
+            if missing.is_empty() || upper.is_subset_of(&out) {
+                let _ = slot.set(out);
+                stack.pop();
+            } else {
+                missing.sort_unstable();
+                missing.dedup();
+                stack.extend(missing.iter().copied());
+            }
         }
-        scratch.reset();
-        scratch.merge_slot(start_id, start_restricted, true, start_filter.clone());
-        scratch
-            .queue
-            .push_back((start_id, start_restricted, start_filter));
-        self.drain_taint_queue(
-            None,
-            None,
-            Some(own_scc),
-            Some(upper),
-            memo,
-            &mut scratch,
-            &mut out,
-        );
-        out
+        let root_pidx = memo.pure_index[root_id as usize];
+        let root_state = ((root_pidx as usize) << 1) | usize::from(root_restricted);
+        let root_slot = if root_is_preamble {
+            &memo.exact_preamble[root_state]
+        } else {
+            &memo.exact_all[root_state]
+        };
+        root_slot.get().expect("root pure state initialized")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_test_dep_taints_memoized(
         &self,
         test: &TestNode,
@@ -4270,6 +4481,9 @@ impl DependencyGraph {
         fx_targets: &[(String, bool)],
         memo: &StaticTaintMemo<'_>,
         scratch: &mut FilterVisitScratch,
+        eval_scratch: &mut FilterVisitScratch,
+        stack: &mut Vec<(u32, bool, bool)>,
+        missing: &mut Vec<(u32, bool, bool)>,
     ) -> DenseBitSet {
         let mut out = DenseBitSet::new(memo.num_bits);
         let Some(&start_id) = self.node_index.get(&test.file_path) else {
@@ -4292,12 +4506,12 @@ impl DependencyGraph {
             return out;
         }
 
-        let enqueue = |scratch: &mut FilterVisitScratch,
-                       out: &mut DenseBitSet,
-                       nid: u32,
-                       next_restricted: bool,
-                       want_expand: bool,
-                       next_filter: SymbolFilter| {
+        let mut enqueue = |scratch: &mut FilterVisitScratch,
+                           out: &mut DenseBitSet,
+                           nid: u32,
+                           next_restricted: bool,
+                           want_expand: bool,
+                           next_filter: SymbolFilter| {
             let i = nid as usize;
             if !memo.can_affect_taint[i]
                 || memo.upper_bits[(i << 1) | usize::from(next_restricted)].is_subset_of(out)
@@ -4306,7 +4520,17 @@ impl DependencyGraph {
             }
             if scratch.merge_slot(nid, next_restricted, want_expand, next_filter) {
                 let (r, _exp, ref f) = scratch.slots[i];
-                if !self.try_shortcut_node(nid, r, f, None, memo, out) {
+                if !self.try_shortcut_node(
+                    nid,
+                    r,
+                    f,
+                    None,
+                    memo,
+                    Some(&mut *eval_scratch),
+                    Some(&mut *stack),
+                    missing,
+                    out,
+                ) {
                     scratch.queue.push_back((nid, r, f.clone()));
                 }
             }
@@ -4353,6 +4577,7 @@ impl DependencyGraph {
             }
         }
 
+        drop(enqueue);
         if !seed_upper.is_subset_of(&out) {
             self.drain_taint_queue(
                 Some(test),
@@ -4361,6 +4586,9 @@ impl DependencyGraph {
                 Some(&seed_upper),
                 memo,
                 scratch,
+                Some(eval_scratch),
+                Some(stack),
+                missing,
                 &mut out,
             );
         }
@@ -4376,6 +4604,9 @@ impl DependencyGraph {
         goal_upper: Option<&DenseBitSet>,
         memo: &StaticTaintMemo<'_>,
         scratch: &mut FilterVisitScratch,
+        mut eval_scratch: Option<&mut FilterVisitScratch>,
+        mut stack: Option<&mut Vec<(u32, bool, bool)>>,
+        missing: &mut Vec<(u32, bool, bool)>,
         out: &mut DenseBitSet,
     ) {
         while let Some((curr_id, restricted, curr_filter)) = scratch.queue.pop_front() {
@@ -4471,7 +4702,17 @@ impl DependencyGraph {
                     };
                     if scratch.merge_slot(edge.next_id, false, true, cf_filter) {
                         let (r, _exp, ref f) = scratch.slots[nid];
-                        if !self.try_shortcut_node(edge.next_id, r, f, caller_scc, memo, out) {
+                        if !self.try_shortcut_node(
+                            edge.next_id,
+                            r,
+                            f,
+                            caller_scc,
+                            memo,
+                            eval_scratch.as_deref_mut(),
+                            stack.as_deref_mut(),
+                            missing,
+                            out,
+                        ) {
                             scratch.queue.push_back((edge.next_id, r, f.clone()));
                         } else if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
                             return;
@@ -4530,7 +4771,17 @@ impl DependencyGraph {
                     };
                     if scratch.merge_slot(edge.next_id, next_restricted, want_expand, next_filter) {
                         let (r, _exp, ref f) = scratch.slots[nid];
-                        if !self.try_shortcut_node(edge.next_id, r, f, caller_scc, memo, out) {
+                        if !self.try_shortcut_node(
+                            edge.next_id,
+                            r,
+                            f,
+                            caller_scc,
+                            memo,
+                            eval_scratch.as_deref_mut(),
+                            stack.as_deref_mut(),
+                            missing,
+                            out,
+                        ) {
                             scratch.queue.push_back((edge.next_id, r, f.clone()));
                         } else if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
                             return;
