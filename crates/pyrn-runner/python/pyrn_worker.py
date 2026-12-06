@@ -5348,6 +5348,24 @@ def main() -> int:
                             }
                         )
 
+            zero_test_files: list[str] = []
+            if (
+                shard_index == 0
+                and not worker_plugin.any_non_module_collect_skipped
+                and all_unit_paths_valid
+                and all_items_in_unit
+            ):
+                seen_zero: set[str] = set()
+                for norm_p in norm_unit_paths:
+                    if (
+                        norm_p not in seen_zero
+                        and norm_p not in raw_item_files
+                        and norm_p in worker_plugin.collected_modules
+                        and int(worker_plugin.deselected_by_file.get(norm_p, 0)) == 0
+                    ):
+                        seen_zero.add(norm_p)
+                        zero_test_files.append(norm_p)
+
             if not all_unit_pure_static:
                 worker_prior_non_static_files = True
 
@@ -5398,6 +5416,8 @@ def main() -> int:
             }
             if empty_files:
                 unit_collected_payload["empty_files"] = empty_files
+            if zero_test_files:
+                unit_collected_payload["zero_test_files"] = zero_test_files
             if dynamic_plugin_registered:
                 unit_collected_payload["dynamic_plugin_registered"] = True
             chan.send(unit_collected_payload)

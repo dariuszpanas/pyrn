@@ -1357,12 +1357,13 @@ pub async fn execute_unified_run_with_env(
             ran_partial_subset,
         );
         if ran_partial_subset {
-            let mut clean_empty: Vec<String> = report
-                .empty_collected_files
-                .iter()
-                .map(|e| e.file_path.clone())
-                .collect();
-            clean_empty.extend(empty_cached_by_file.keys().cloned());
+            let mut clean_empty: Vec<String> = report.zero_test_files.clone();
+            clean_empty.extend(
+                empty_cached_by_file
+                    .iter()
+                    .filter(|(_, desel)| **desel == 0)
+                    .map(|(f, _)| f.clone()),
+            );
             if !clean_empty.is_empty() {
                 lf_store.clear_clean_empty_files(&clean_empty, &report.collection_errors);
             }
@@ -3956,6 +3957,7 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         daemon_startup_contract: pass2.daemon_startup_contract,
         daemon_startup_env: pass2.daemon_startup_env,
         empty_collected_files: Vec::new(),
+        zero_test_files: pass2.zero_test_files,
         empty_collection_cached: 0,
         dynamic_plugin_registered: true,
         session_finalization_required: match (

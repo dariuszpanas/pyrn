@@ -158,6 +158,8 @@ pub enum WorkerEvent {
         collect_ms: f64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         empty_files: Vec<EmptyCollectedFile>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        zero_test_files: Vec<String>,
         #[serde(default)]
         dynamic_plugin_registered: bool,
     },
@@ -320,6 +322,10 @@ pub struct RunReport {
     /// Test files verified by workers to collect zero items cleanly during this run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub empty_collected_files: Vec<EmptyCollectedFile>,
+    /// Test files observed to collect zero items cleanly (with zero deselected items) during this
+    /// run, including under explicit/last-failed selectors or warm daemons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zero_test_files: Vec<String>,
     /// Number of test files skipped via verified `collection_empty_cache` hits.
     #[serde(default)]
     pub empty_collection_cached: usize,

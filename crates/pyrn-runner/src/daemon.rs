@@ -1713,13 +1713,9 @@ async fn execute_daemon_run_locked(
             &report.collection_errors,
             ran_partial_subset,
         );
-        if ran_partial_subset && !report.empty_collected_files.is_empty() {
-            let empty_paths: Vec<String> = report
-                .empty_collected_files
-                .iter()
-                .map(|e| e.file_path.clone())
-                .collect();
-            last_failed_store.clear_clean_empty_files(&empty_paths, &report.collection_errors);
+        if ran_partial_subset && !report.zero_test_files.is_empty() {
+            last_failed_store
+                .clear_clean_empty_files(&report.zero_test_files, &report.collection_errors);
         }
         last_failed_store.save(&rt.cache.last_failed_path);
     }

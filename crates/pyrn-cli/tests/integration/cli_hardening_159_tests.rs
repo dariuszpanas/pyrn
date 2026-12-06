@@ -1710,6 +1710,7 @@ fn install_sh_blocks_silent_downgrade_when_version_is_implicit() {
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut req_bytes = Vec::with_capacity(512);
                     let mut chunk = [0u8; 256];
