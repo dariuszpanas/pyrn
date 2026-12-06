@@ -6666,18 +6666,18 @@ async fn pr95_stateful_class_with_module_fixture_stays_unsharded_under_opt_in_e2
         let output = std::process::Command::new(exe)
             .args([
                 "--exact",
-                "pr95_stateful_class_with_module_fixture_stays_unsharded_under_opt_in_e2e",
+                "round2_scheduler_tests::pr95_stateful_class_with_module_fixture_stays_unsharded_under_opt_in_e2e",
                 "--nocapture",
             ])
             .env("PYRN_TEST_OPT_IN_MOD_FIXTURE_CHILD", "1")
             .env("PYRN_SHARD_MODULE_FIXTURES", "1")
             .output()
             .expect("spawn isolated opt-in child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            output.status.success(),
-            "isolated PYRN_SHARD_MODULE_FIXTURES=1 child failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated PYRN_SHARD_MODULE_FIXTURES=1 child failed or matched 0 tests:\nstdout:\n{stdout}\nstderr:\n{stderr}",
         );
         return;
     }
