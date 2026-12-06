@@ -1,0 +1,315 @@
+//! Integration tests verifying `pyrn-runner` file discovery honors `--ignore` and `--ignore-glob`
+//! from pytest config `addopts` (including native pytest 9 `[tool.pytest]`, `-c` explicit config,
+//! `-o addopts=...` overrides, and `.pyrn.toml` `ignore = []` preservation) (#195).
+
+use std::fs;
+
+use pyrn_core::config::PyrnConfig;
+use pyrn_runner::discovery::{
+    DiscoveryOptions, discover_test_files, discover_test_files_with_options,
+};
+
+fn rels(files: &[pyrn_runner::discovery::DiscoveredFile]) -> Vec<String> {
+    let mut out: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn runner_discovery_honors_native_tool_pytest_addopts_ignore_and_overrides() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+
+    fs::create_dir_all(root.join("docs_src/app_testing/tutorial001")).unwrap();
+    fs::create_dir_all(root.join("docs_src/sub")).unwrap();
+    fs::create_dir_all(root.join("my docs/examples")).unwrap();
+    fs::create_dir_all(root.join("tests/alt")).unwrap();
+
+    fs::write(
+        root.join("pyproject.toml"),
+        br#"[tool.pytest]
+addopts = ['--strict-config', '--strict-markers', '--ignore=docs_src', '--ignore=docs_src/sub', '--ignore', 'my docs/examples', '--ignore-glob=*_manual.py']
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs_src/test_top.py"),
+        "def test_top(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs_src/test_doc_manual.py"),
+        "def test_doc_man(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs_src/sub/test_sub.py"),
+        "def test_sub(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs_src/app_testing/tutorial001/test_main.py"),
+        "def test_doc(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("my docs/examples/test_space.py"),
+        "def test_space(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_api_manual.py"),
+        "def test_manual(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_ok.py"),
+        "def test_ok(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/alt/test_alt.py"),
+        "def test_alt(): assert True\n",
+    )
+    .unwrap();
+
+    // 1. Loaded `PyrnConfig` excludes `docs_src`, `my docs/examples`, and `*_manual.py`.
+    let loaded = PyrnConfig::load_from_dir(root);
+    let found_loaded = discover_test_files(root, &[], None, &loaded).expect("discover loaded");
+    assert_eq!(
+        rels(&found_loaded),
+        vec!["tests/alt/test_alt.py", "tests/test_ok.py"]
+    );
+
+    // 2. Default `PyrnConfig::default()` (`apply_missing = true`) produces identical discovery.
+    let found_default =
+        discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover default");
+    assert_eq!(
+        rels(&found_default),
+        vec!["tests/alt/test_alt.py", "tests/test_ok.py"]
+    );
+
+    // 3. Explicit CLI file and directory targets match pytest 9.2 semantics:
+    //    - `pytest .` still ignores `docs_src`, `my docs/examples`, and `*_manual.py`.
+    //    - explicit file targets are never dropped by `addopts` `--ignore` / `--ignore-glob`.
+    //    - explicit dir `docs_src` collects direct/non-ignored children while still enforcing
+    //      stricter descendant `--ignore=docs_src/sub` and `--ignore-glob=*_manual.py`.
+    //    - explicit dir `docs_src/sub` collects `docs_src/sub/test_sub.py`.
+    let found_dot =
+        discover_test_files(root, &[".".to_owned()], None, &loaded).expect("discover dot");
+    assert_eq!(
+        rels(&found_dot),
+        vec!["tests/alt/test_alt.py", "tests/test_ok.py"]
+    );
+
+    let found_explicit_file = discover_test_files(
+        root,
+        &["docs_src/sub/test_sub.py".to_owned()],
+        None,
+        &loaded,
+    )
+    .expect("discover explicit file");
+    assert_eq!(rels(&found_explicit_file), vec!["docs_src/sub/test_sub.py"]);
+
+    let found_explicit_glob_file = discover_test_files(
+        root,
+        &["docs_src/test_doc_manual.py".to_owned()],
+        None,
+        &loaded,
+    )
+    .expect("discover explicit glob-matched file");
+    assert_eq!(
+        rels(&found_explicit_glob_file),
+        vec!["docs_src/test_doc_manual.py"]
+    );
+
+    let found_explicit_dir = discover_test_files(root, &["docs_src".to_owned()], None, &loaded)
+        .expect("discover explicit dir");
+    assert_eq!(
+        rels(&found_explicit_dir),
+        vec![
+            "docs_src/app_testing/tutorial001/test_main.py",
+            "docs_src/test_top.py",
+        ]
+    );
+
+    let found_explicit_subdir =
+        discover_test_files(root, &["docs_src/sub".to_owned()], None, &loaded)
+            .expect("discover explicit subdir");
+    assert_eq!(
+        rels(&found_explicit_subdir),
+        vec!["docs_src/sub/test_sub.py"]
+    );
+
+    // 4. `-o addopts=` clears pytest config `addopts` ignores, and `-o addopts=--ignore=tests/alt`
+    //    replaces them with the overridden ignore set.
+    let clear_args = vec!["-o".to_owned(), "addopts=".to_owned()];
+    let (found_cleared, _) = discover_test_files_with_options(
+        root,
+        &[],
+        None,
+        &loaded,
+        &DiscoveryOptions {
+            config_file: None,
+            extra_pytest_args: &clear_args,
+            doctest_modules: false,
+        },
+    )
+    .expect("discover cleared");
+    assert_eq!(
+        rels(&found_cleared),
+        vec![
+            "docs_src/app_testing/tutorial001/test_main.py",
+            "docs_src/sub/test_sub.py",
+            "docs_src/test_doc_manual.py",
+            "docs_src/test_top.py",
+            "my docs/examples/test_space.py",
+            "tests/alt/test_alt.py",
+            "tests/test_api_manual.py",
+            "tests/test_ok.py",
+        ]
+    );
+
+    let replace_args = vec!["-o".to_owned(), "addopts=--ignore=tests/alt".to_owned()];
+    let (found_replaced, _) = discover_test_files_with_options(
+        root,
+        &[],
+        None,
+        &loaded,
+        &DiscoveryOptions {
+            config_file: None,
+            extra_pytest_args: &replace_args,
+            doctest_modules: false,
+        },
+    )
+    .expect("discover replaced");
+    assert_eq!(
+        rels(&found_replaced),
+        vec![
+            "docs_src/app_testing/tutorial001/test_main.py",
+            "docs_src/sub/test_sub.py",
+            "docs_src/test_doc_manual.py",
+            "docs_src/test_top.py",
+            "my docs/examples/test_space.py",
+            "tests/test_api_manual.py",
+            "tests/test_ok.py",
+        ]
+    );
+
+    // 5. Explicit `-c custom.toml` resets root `pyproject.toml` addopts ignores and applies its own.
+    let custom_cfg = root.join("custom_pytest.toml");
+    fs::write(
+        &custom_cfg,
+        "[pytest]\naddopts = ['--ignore=tests/alt', '--ignore=my docs/examples']\n",
+    )
+    .unwrap();
+    let (found_custom, _) = discover_test_files_with_options(
+        root,
+        &[],
+        None,
+        &loaded,
+        &DiscoveryOptions {
+            config_file: Some(&custom_cfg),
+            extra_pytest_args: &[],
+            doctest_modules: false,
+        },
+    )
+    .expect("discover custom -c");
+    assert_eq!(
+        rels(&found_custom),
+        vec![
+            "docs_src/app_testing/tutorial001/test_main.py",
+            "docs_src/sub/test_sub.py",
+            "docs_src/test_doc_manual.py",
+            "docs_src/test_top.py",
+            "tests/test_api_manual.py",
+            "tests/test_ok.py",
+        ]
+    );
+
+    // 6. When BOTH `[tool.pytest]` and `[tool.pytest.ini_options]` exist in `pyproject.toml`,
+    //    runner discovery (`-c` and `apply_missing` auto-discovery) lets native `[tool.pytest]`
+    //    override `[tool.pytest.ini_options]`, matching `PyrnConfig`.
+    let both_dir = tempfile::tempdir().expect("tempdir both");
+    let both_root = both_dir.path();
+    fs::create_dir_all(both_root.join("old_ign")).unwrap();
+    fs::create_dir_all(both_root.join("new_ign")).unwrap();
+    fs::create_dir_all(both_root.join("tests")).unwrap();
+    let both_pyproject = both_root.join("pyproject.toml");
+    fs::write(
+        &both_pyproject,
+        br#"[tool.pytest]
+addopts = ['--ignore=new_ign']
+
+[tool.pytest.ini_options]
+addopts = '--ignore=old_ign'
+"#,
+    )
+    .unwrap();
+    fs::write(
+        both_root.join("old_ign/test_old.py"),
+        "def test_old(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        both_root.join("new_ign/test_new.py"),
+        "def test_new(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        both_root.join("tests/test_keep.py"),
+        "def test_keep(): assert True\n",
+    )
+    .unwrap();
+
+    let found_both_auto = discover_test_files(both_root, &[], None, &PyrnConfig::default())
+        .expect("discover both auto");
+    assert_eq!(
+        rels(&found_both_auto),
+        vec!["old_ign/test_old.py", "tests/test_keep.py"]
+    );
+    let (found_both_explicit, _) = discover_test_files_with_options(
+        both_root,
+        &[],
+        None,
+        &PyrnConfig::default(),
+        &DiscoveryOptions {
+            config_file: Some(&both_pyproject),
+            extra_pytest_args: &[],
+            doctest_modules: false,
+        },
+    )
+    .expect("discover both -c");
+    assert_eq!(
+        rels(&found_both_explicit),
+        vec!["old_ign/test_old.py", "tests/test_keep.py"]
+    );
+
+    // 7. `.pyrn.toml` with `ignore = []` (as created by `pyrn config init`) preserves `addopts` ignores,
+    //    while explicit `.pyrn.toml` `ignore` entries still suppress explicit CLI targets.
+    fs::write(root.join(".pyrn.toml"), "ignore = []\nignore_globs = []\n").unwrap();
+    let loaded_empty_pyrn = PyrnConfig::load_from_dir(root);
+    let found_empty_pyrn = discover_test_files(root, &[], None, &loaded_empty_pyrn)
+        .expect("discover with empty .pyrn.toml");
+    assert_eq!(
+        rels(&found_empty_pyrn),
+        vec!["tests/alt/test_alt.py", "tests/test_ok.py"]
+    );
+    fs::write(
+        root.join(".pyrn.toml"),
+        "ignore = [\"tests/alt\"]\nignore_globs = []\n",
+    )
+    .unwrap();
+    let loaded_with_pyrn = PyrnConfig::load_from_dir(root);
+    let found_with_pyrn =
+        discover_test_files(root, &[], None, &loaded_with_pyrn).expect("discover with .pyrn.toml");
+    assert_eq!(rels(&found_with_pyrn), vec!["tests/test_ok.py"]);
+    let found_pyrn_ignored_target = discover_test_files(
+        root,
+        &["tests/alt/test_alt.py".to_owned()],
+        None,
+        &loaded_with_pyrn,
+    )
+    .expect("discover pyrn-ignored target");
+    assert!(found_pyrn_ignored_target.is_empty());
+}

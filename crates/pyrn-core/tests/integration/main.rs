@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod addopts_ignore_tests;
 mod canonical_ast_tests;
 mod config_fail_closed_ini_tests;
 mod core_tests;

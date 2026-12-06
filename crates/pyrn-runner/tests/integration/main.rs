@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod addopts_ignore_discovery_tests;
 mod background_exception_tests;
 mod bottleneck_diagnostics_tests;
 mod collect_ignore_tests;

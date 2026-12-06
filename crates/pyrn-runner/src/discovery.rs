@@ -1380,6 +1380,12 @@ fn apply_toml_pytest_table(
     if let Some(v) = extract_toml_str_list(table.get("pythonpath")) {
         extend_unique_strings(extra_pythonpath, v);
     }
+    if let Some(addopts_val) = table.get("addopts") {
+        let raw_args = pyrn_core::config::extract_toml_addopts_args(addopts_val);
+        let (ign, ign_globs) = pyrn_core::config::extract_ignores_from_args(&raw_args);
+        cfg.pytest_ignore = ign;
+        cfg.pytest_ignore_globs = ign_globs;
+    }
     let tokens = extract_toml_addopts_tokens(table.get("addopts"));
     if !tokens.is_empty() {
         *config_addopts_tokens = tokens;
@@ -1429,6 +1435,10 @@ fn apply_ini_pytest_entries(
         extend_unique_strings(extra_pythonpath, split_ini_values(raw));
     }
     if let Some(raw) = entries.get("addopts") {
+        let raw_args = pyrn_core::config::split_addopts_args(raw);
+        let (ign, ign_globs) = pyrn_core::config::extract_ignores_from_args(&raw_args);
+        cfg.pytest_ignore = ign;
+        cfg.pytest_ignore_globs = ign_globs;
         *config_addopts_tokens = split_shell_tokens(raw);
     }
     extra_opts.apply_from_ini_entries(entries);
@@ -1458,6 +1468,8 @@ fn load_explicit_pytest_config_file(
     cfg.python_classes = defaults.python_classes;
     cfg.python_functions = defaults.python_functions;
     cfg.norecursedirs = defaults.norecursedirs;
+    cfg.pytest_ignore.clear();
+    cfg.pytest_ignore_globs.clear();
     *explicit_testpaths = false;
     config_addopts_tokens.clear();
     extra_pythonpath.clear();
@@ -1476,35 +1488,42 @@ fn load_explicit_pytest_config_file(
                     extra_opts,
                     no_overrides,
                 );
-            } else if let Some(tbl) = val
-                .get("tool")
-                .and_then(|t| t.get("pytest"))
-                .and_then(|p| p.get("ini_options"))
-                .filter(|v| v.is_table())
-            {
-                apply_toml_pytest_table(
-                    cfg,
-                    tbl,
-                    explicit_testpaths,
-                    config_addopts_tokens,
-                    extra_pythonpath,
-                    extra_opts,
-                    no_overrides,
-                );
-            } else if let Some(tbl) = val
+            } else if let Some(pytest_tbl) = val
                 .get("tool")
                 .and_then(|t| t.get("pytest"))
                 .filter(|v| v.is_table())
             {
-                apply_toml_pytest_table(
-                    cfg,
-                    tbl,
-                    explicit_testpaths,
-                    config_addopts_tokens,
-                    extra_pythonpath,
-                    extra_opts,
-                    no_overrides,
-                );
+                let native_has_keys = pytest_tbl
+                    .as_table()
+                    .is_some_and(|t| t.keys().any(|k| k != "ini_options"));
+                let native_has_addopts = pytest_tbl.get("addopts").is_some();
+                if let Some(ini) = pytest_tbl.get("ini_options").filter(|v| v.is_table()) {
+                    apply_toml_pytest_table(
+                        cfg,
+                        ini,
+                        explicit_testpaths,
+                        config_addopts_tokens,
+                        extra_pythonpath,
+                        extra_opts,
+                        no_overrides,
+                    );
+                    if native_has_addopts {
+                        config_addopts_tokens.clear();
+                        cfg.pytest_ignore.clear();
+                        cfg.pytest_ignore_globs.clear();
+                    }
+                }
+                if native_has_keys {
+                    apply_toml_pytest_table(
+                        cfg,
+                        pytest_tbl,
+                        explicit_testpaths,
+                        config_addopts_tokens,
+                        extra_pythonpath,
+                        extra_opts,
+                        no_overrides,
+                    );
+                }
             }
         }
     } else if let Some(entries) = parse_ini_section_entries(&text, "pytest")
@@ -1636,67 +1655,75 @@ fn inspect_project_pytest_configs(
     if matches_active("pyproject.toml")
         && let Some(text) = read_text_lossy(&root_canon.join("pyproject.toml"))
         && let Ok(val) = toml::from_str::<toml::Value>(&text)
+        && let Some(pytest_tbl) = val
+            .get("tool")
+            .and_then(|t| t.get("pytest"))
+            .filter(|v| v.is_table())
     {
-        if let Some(tbl) = val
-            .get("tool")
-            .and_then(|t| t.get("pytest"))
-            .and_then(|p| p.get("ini_options"))
-            .filter(|v| v.is_table())
-        {
-            if apply_missing {
-                apply_toml_pytest_table(
-                    cfg,
-                    tbl,
-                    explicit_testpaths,
-                    config_addopts_tokens,
-                    extra_pythonpath,
-                    extra_opts,
-                    pyrn_overrides,
-                );
-                cfg.pytest_config_source = Some("pyproject.toml".to_owned());
-            } else {
-                if extract_toml_str_list(tbl.get("testpaths")).is_some() {
-                    *explicit_testpaths = true;
+        let ini_tbl = pytest_tbl.get("ini_options").filter(|v| v.is_table());
+        let native_has_keys = pytest_tbl
+            .as_table()
+            .is_some_and(|t| t.keys().any(|k| k != "ini_options"));
+        if ini_tbl.is_some() || native_has_keys {
+            let native_has_addopts = pytest_tbl.get("addopts").is_some();
+            if let Some(tbl) = ini_tbl {
+                if apply_missing {
+                    apply_toml_pytest_table(
+                        cfg,
+                        tbl,
+                        explicit_testpaths,
+                        config_addopts_tokens,
+                        extra_pythonpath,
+                        extra_opts,
+                        pyrn_overrides,
+                    );
+                    cfg.pytest_config_source = Some("pyproject.toml".to_owned());
+                    if native_has_addopts {
+                        config_addopts_tokens.clear();
+                        cfg.pytest_ignore.clear();
+                        cfg.pytest_ignore_globs.clear();
+                    }
+                } else {
+                    if extract_toml_str_list(tbl.get("testpaths")).is_some() {
+                        *explicit_testpaths = true;
+                    }
+                    if let Some(v) = extract_toml_str_list(tbl.get("pythonpath")) {
+                        extend_unique_strings(extra_pythonpath, v);
+                    }
+                    if !native_has_addopts {
+                        let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
+                        if !toks.is_empty() {
+                            *config_addopts_tokens = toks;
+                        }
+                    }
+                    extra_opts.apply_from_toml_table(tbl);
                 }
-                if let Some(v) = extract_toml_str_list(tbl.get("pythonpath")) {
-                    extend_unique_strings(extra_pythonpath, v);
-                }
-                let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
-                if !toks.is_empty() {
-                    *config_addopts_tokens = toks;
-                }
-                extra_opts.apply_from_toml_table(tbl);
             }
-            return;
-        }
-        if let Some(tbl) = val
-            .get("tool")
-            .and_then(|t| t.get("pytest"))
-            .filter(|v| v.is_table())
-        {
-            if apply_missing {
-                apply_toml_pytest_table(
-                    cfg,
-                    tbl,
-                    explicit_testpaths,
-                    config_addopts_tokens,
-                    extra_pythonpath,
-                    extra_opts,
-                    pyrn_overrides,
-                );
-                cfg.pytest_config_source = Some("pyproject.toml".to_owned());
-            } else {
-                if extract_toml_str_list(tbl.get("testpaths")).is_some() {
-                    *explicit_testpaths = true;
+            if native_has_keys {
+                if apply_missing {
+                    apply_toml_pytest_table(
+                        cfg,
+                        pytest_tbl,
+                        explicit_testpaths,
+                        config_addopts_tokens,
+                        extra_pythonpath,
+                        extra_opts,
+                        pyrn_overrides,
+                    );
+                    cfg.pytest_config_source = Some("pyproject.toml".to_owned());
+                } else {
+                    if extract_toml_str_list(pytest_tbl.get("testpaths")).is_some() {
+                        *explicit_testpaths = true;
+                    }
+                    if let Some(v) = extract_toml_str_list(pytest_tbl.get("pythonpath")) {
+                        extend_unique_strings(extra_pythonpath, v);
+                    }
+                    if native_has_addopts {
+                        *config_addopts_tokens =
+                            extract_toml_addopts_tokens(pytest_tbl.get("addopts"));
+                    }
+                    extra_opts.apply_from_toml_table(pytest_tbl);
                 }
-                if let Some(v) = extract_toml_str_list(tbl.get("pythonpath")) {
-                    extend_unique_strings(extra_pythonpath, v);
-                }
-                let toks = extract_toml_addopts_tokens(tbl.get("addopts"));
-                if !toks.is_empty() {
-                    *config_addopts_tokens = toks;
-                }
-                extra_opts.apply_from_toml_table(tbl);
             }
             return;
         }
@@ -2045,6 +2072,10 @@ fn resolve_effective_discovery_config_with_env(
     // remaining explicit `-o` overrides (which pytest appends later, so they win).
     if let Some((_, last_addopts)) = cli_overrides.iter().rev().find(|(k, _)| k == "addopts") {
         config_addopts_tokens = split_shell_tokens(last_addopts);
+        let raw_args = pyrn_core::config::split_addopts_args(last_addopts);
+        let (ign, ign_globs) = pyrn_core::config::extract_ignores_from_args(&raw_args);
+        cfg.pytest_ignore = ign;
+        cfg.pytest_ignore_globs = ign_globs;
     }
     let mut addopts_doctest_globs = Vec::new();
     apply_addopts_ini_overrides(
@@ -13988,12 +14019,14 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
             if !target_rel.is_empty()
                 && (cfg.is_ignored(&target_rel)
                     || (!is_explicit_dir
-                        && gitignore
-                            .as_ref()
-                            .is_some_and(|gi| gi.is_ignored(&lexical_path, true))))
+                        && (cfg.is_pytest_ignored_below(&target_rel, None)
+                            || gitignore
+                                .as_ref()
+                                .is_some_and(|gi| gi.is_ignored(&lexical_path, true)))))
             {
                 continue;
             }
+            let explicit_dir_root = is_explicit_dir.then_some(target_rel.as_str());
             let is_configured_testpath = effective.explicit_testpaths
                 && !target_rel.is_empty()
                 && cfg.testpaths.iter().any(|tp| {
@@ -14066,6 +14099,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 (None, _) => false,
                             };
                             if cfg.is_ignored(&rel)
+                                || cfg.is_pytest_ignored_below(&rel, explicit_dir_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
                                 || gi_blocked
                             {
@@ -14106,6 +14140,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 name,
                                 sym_depth.max(1),
                             ) || cfg.is_ignored(&rel)
+                                || cfg.is_pytest_ignored_below(&rel, explicit_dir_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
                             {
                                 continue;
@@ -14180,6 +14215,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 (None, _) => false,
                             };
                             if !cfg.is_ignored(&rel)
+                                && !cfg.is_pytest_ignored_below(&rel, explicit_dir_root)
                                 && !cfg.has_norecursedir_ancestor_below(
                                     &rel,
                                     std::slice::from_ref(&target_rel),

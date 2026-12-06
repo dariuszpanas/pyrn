@@ -872,6 +872,18 @@ impl DependencyGraph {
             if config.project.env_allowlist_prefixes == default_proj.env_allowlist_prefixes {
                 config.project.env_allowlist_prefixes = detected_proj.env_allowlist_prefixes;
             }
+            if config.project.ignore.is_empty() {
+                config.project.ignore = detected_proj.ignore;
+            }
+            if config.project.ignore_globs.is_empty() {
+                config.project.ignore_globs = detected_proj.ignore_globs;
+            }
+            if config.project.pytest_ignore.is_empty() {
+                config.project.pytest_ignore = detected_proj.pytest_ignore;
+            }
+            if config.project.pytest_ignore_globs.is_empty() {
+                config.project.pytest_ignore_globs = detected_proj.pytest_ignore_globs;
+            }
             if config.project.exempt_dynamic_imports.is_empty() {
                 config.project.exempt_dynamic_imports = detected_proj.exempt_dynamic_imports;
             }
@@ -1667,7 +1679,7 @@ impl DependencyGraph {
                     p.is_empty() || p == "." || rel == p || rel.starts_with(&format!("{p}/"))
                 });
             let is_test_file = in_testpaths
-                && !config.project.is_ignored(rel)
+                && !config.project.is_collection_ignored(rel)
                 && !config
                     .project
                     .has_norecursedir_ancestor_below(rel, &config.project.testpaths)
@@ -5013,7 +5025,7 @@ impl DependencyGraph {
                     && !catchall_python_files
                     && !is_conftest_path(changed)
                     && fname != "__init__.py"
-                    && !self.config.project.is_ignored(changed)
+                    && !self.config.project.is_collection_ignored(changed)
                     && !self
                         .config
                         .project

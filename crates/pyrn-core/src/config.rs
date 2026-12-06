@@ -91,6 +91,15 @@ pub struct PyrnConfig {
     pub ignore: Vec<String>,
     /// Glob patterns excluded from test discovery and TIA (e.g. `*_slow.py`, `tests/e2e/*`).
     pub ignore_globs: Vec<String>,
+    /// Repository-relative paths (files or directories) extracted from pytest config `addopts`
+    /// `--ignore` flags. Excluded from test collection/discovery only (edits and deletions still
+    /// participate in TIA dynamic-import, fail-closed unknown-path, and Django detection checks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_ignore: Vec<String>,
+    /// Glob patterns extracted from pytest config `addopts` `--ignore-glob` flags.
+    /// Excluded from test collection/discovery only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_ignore_globs: Vec<String>,
     /// Repository-relative paths or glob patterns excluded from TIA impact triggering
     /// (edits or deletions matching these patterns never trigger tests or fail-closed fallbacks).
     #[serde(default)]
@@ -152,6 +161,8 @@ impl Default for PyrnConfig {
             tainted_fixtures: vec!["live_server".to_string()],
             ignore: Vec::new(),
             ignore_globs: Vec::new(),
+            pytest_ignore: Vec::new(),
+            pytest_ignore_globs: Vec::new(),
             tia_exclude: Vec::new(),
             exempt_dynamic_imports: Vec::new(),
             max_workers: None,
@@ -517,15 +528,22 @@ impl PyrnConfig {
             self.django_settings_module = Some(dsm);
         }
         if let Some(raw) = entries.get("addopts") {
-            let args = split_ini_addopts(raw);
-            if let Some(dsm) = extract_django_settings_from_args(&args) {
-                self.django_settings_module = Some(dsm);
-            }
+            let args = split_addopts_args(raw);
+            self.apply_addopts_args(&args);
         }
         (true, set_testpaths)
     }
 
-    fn apply_pytest_toml_table(&mut self, tbl: &toml::Value) -> bool {
+    fn apply_addopts_args(&mut self, args: &[String]) {
+        if let Some(dsm) = extract_django_settings_from_args(args) {
+            self.django_settings_module = Some(dsm);
+        }
+        let (ignores, ignore_globs) = extract_ignores_from_args(args);
+        self.pytest_ignore = ignores;
+        self.pytest_ignore_globs = ignore_globs;
+    }
+
+    fn apply_pytest_toml_table(&mut self, tbl: &toml::Value, apply_addopts: bool) -> bool {
         let mut set_testpaths = false;
         if let Some(v) = extract_str_list(tbl.get("testpaths")) {
             self.testpaths = v;
@@ -587,14 +605,9 @@ impl PyrnConfig {
                 self.django_settings_module = Some(dsm);
             }
         }
-        if let Some(addopts_val) = tbl.get("addopts") {
-            let args = match addopts_val {
-                toml::Value::String(s) => split_ini_list(s),
-                _ => extract_str_list(Some(addopts_val)).unwrap_or_default(),
-            };
-            if let Some(dsm) = extract_django_settings_from_args(&args) {
-                self.django_settings_module = Some(dsm);
-            }
+        if apply_addopts && let Some(addopts_val) = tbl.get("addopts") {
+            let args = extract_toml_addopts_args(addopts_val);
+            self.apply_addopts_args(&args);
         }
         set_testpaths
     }
@@ -604,7 +617,7 @@ impl PyrnConfig {
             return false;
         };
         if let Some(tbl) = val.get("pytest") {
-            return self.apply_pytest_toml_table(tbl);
+            return self.apply_pytest_toml_table(tbl, true);
         }
         false
     }
@@ -615,14 +628,15 @@ impl PyrnConfig {
         };
         let mut set_testpaths = false;
         if let Some(pytest_tbl) = val.get("tool").and_then(|t| t.get("pytest")) {
-            if let Some(ini) = pytest_tbl.get("ini_options") {
-                set_testpaths |= self.apply_pytest_toml_table(ini);
-            }
-            if pytest_tbl
+            let native_has_keys = pytest_tbl
                 .as_table()
-                .is_some_and(|t| t.keys().any(|k| k != "ini_options"))
-            {
-                set_testpaths |= self.apply_pytest_toml_table(pytest_tbl);
+                .is_some_and(|t| t.keys().any(|k| k != "ini_options"));
+            let native_has_addopts = pytest_tbl.get("addopts").is_some();
+            if let Some(ini) = pytest_tbl.get("ini_options") {
+                set_testpaths |= self.apply_pytest_toml_table(ini, !native_has_addopts);
+            }
+            if native_has_keys {
+                set_testpaths |= self.apply_pytest_toml_table(pytest_tbl, true);
             }
         }
         set_testpaths
@@ -999,44 +1013,58 @@ impl PyrnConfig {
     /// Return `true` if `rel_path` matches any configured `ignore` path/directory or `ignore_globs` pattern.
     #[must_use]
     pub fn is_ignored(&self, rel_path: &str) -> bool {
-        if self.ignore.is_empty() && self.ignore_globs.is_empty() {
+        matches_ignore_lists(rel_path, &self.ignore, &self.ignore_globs)
+    }
+
+    /// Return `true` if `rel_path` is excluded from test discovery/collection by either explicit
+    /// `pyrn` ignore rules (`ignore` / `ignore_globs`) or pytest config `addopts`
+    /// (`pytest_ignore` / `pytest_ignore_globs`).
+    ///
+    /// Unlike [`Self::is_ignored`], pytest `addopts` `--ignore` / `--ignore-glob` entries only
+    /// exclude files/directories from test collection and do not exempt modified or deleted
+    /// modules from TIA dynamic-import fan-out, fail-closed `unknown_path_policy = "full"` checks,
+    /// or Django project detection.
+    #[must_use]
+    pub fn is_collection_ignored(&self, rel_path: &str) -> bool {
+        self.is_ignored(rel_path)
+            || matches_ignore_lists(rel_path, &self.pytest_ignore, &self.pytest_ignore_globs)
+    }
+
+    /// Return `true` if `rel_path` matches pytest config `addopts` (`pytest_ignore` /
+    /// `pytest_ignore_globs`) while traversing strictly below an optional explicit CLI directory
+    /// root `explicit_root`.
+    ///
+    /// Matches pytest 9 semantics: when descending beneath an explicit CLI directory target
+    /// `explicit_root`, any `--ignore` entry equal to or an ancestor of `explicit_root` is
+    /// skipped while stricter descendant `--ignore` entries and `--ignore-glob` patterns still
+    /// exclude matching children.
+    #[must_use]
+    pub fn is_pytest_ignored_below(&self, rel_path: &str, explicit_root: Option<&str>) -> bool {
+        if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
             return false;
         }
         let norm = normalize_ignore_path(rel_path);
         if norm.is_empty() {
             return false;
         }
-        for raw in &self.ignore {
+        let root_norm = explicit_root
+            .map(normalize_ignore_path)
+            .filter(|r| !r.is_empty());
+        for raw in &self.pytest_ignore {
             let ign = normalize_ignore_path(raw);
             if ign.is_empty() {
+                continue;
+            }
+            if let Some(ref root) = root_norm
+                && (root == &ign || root.starts_with(&format!("{ign}/")))
+            {
                 continue;
             }
             if norm == ign || norm.starts_with(&format!("{ign}/")) {
                 return true;
             }
         }
-        let fname = norm.rsplit('/').next().unwrap_or(&norm);
-        for raw in &self.ignore_globs {
-            let glob = normalize_ignore_path(raw);
-            if glob.is_empty() {
-                continue;
-            }
-            if simple_glob_match(&glob, &norm) {
-                return true;
-            }
-            if let Some(rest) = glob.strip_prefix("**/")
-                && simple_glob_match(rest, &norm)
-            {
-                return true;
-            }
-            if !glob.contains('/')
-                && (simple_glob_match(&glob, fname)
-                    || norm.split('/').any(|seg| simple_glob_match(&glob, seg)))
-            {
-                return true;
-            }
-        }
-        false
+        matches_ignore_lists(&norm, &[], &self.pytest_ignore_globs)
     }
 
     /// Return `true` if a directory name or relative directory path matches configured `norecursedirs`.
@@ -1460,13 +1488,189 @@ fn clean_ini_scalar(raw: &str) -> Option<String> {
     clean_settings_module_value(first_line)
 }
 
-fn split_ini_addopts(raw: &str) -> Vec<String> {
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    split_ini_list(&lines.join(" "))
+/// Split a pytest `addopts` string (from INI, `pyproject.toml`, or `-o addopts=...`) into tokens,
+/// honoring single and double quotes, preserving empty quoted tokens (`""` / `''`), and keeping
+/// backslashes intact for Windows relative paths.
+#[must_use]
+pub fn split_addopts_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => {
+                cur.push(ch);
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                has_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
+/// Parse a TOML `addopts` value (`String` or `Array` of `String`) into argument tokens.
+///
+/// String values are split respecting single and double quotes (matching pytest `ini_options`
+/// `shlex`-style splitting while preserving Windows backslashes). Array values preserve each
+/// string element verbatim (matching pytest 9 native TOML `type="args"` semantics, including
+/// paths containing spaces).
+#[must_use]
+pub fn extract_toml_addopts_args(val: &toml::Value) -> Vec<String> {
+    match val {
+        toml::Value::String(s) => split_addopts_args(s),
+        toml::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn addopts_option_takes_separate_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-k" | "-m"
+            | "-c"
+            | "--config-file"
+            | "-o"
+            | "--override-ini"
+            | "-p"
+            | "-W"
+            | "--pythonwarnings"
+            | "--ds"
+            | "--doctest-glob"
+            | "--deselect"
+            | "--junitxml"
+            | "--junit-xml"
+            | "--rootdir"
+            | "--confcutdir"
+            | "--basetemp"
+            | "--log-file"
+            | "--maxfail"
+            | "--import-mode"
+            | "--tb"
+            | "--capture"
+            | "--color"
+            | "--durations"
+            | "--durations-min"
+            | "-r"
+    )
+}
+
+fn push_normalized_ignore(dst: &mut Vec<String>, raw: &str) {
+    let norm = normalize_ignore_path(raw);
+    if !norm.is_empty() && !dst.iter().any(|existing| existing == &norm) {
+        dst.push(norm);
+    }
+}
+
+/// Extract normalized, deduplicated `(--ignore, --ignore-glob)` values from pytest CLI / `addopts`
+/// arguments (`--ignore=<path>`, `--ignore <path>`, `--ignore-glob=<glob>`, `--ignore-glob <glob>`).
+///
+/// Stops scanning at `--` (end of options) and skips argument values belonging to known pytest
+/// options that require a separate parameter.
+#[must_use]
+pub fn extract_ignores_from_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut ignores = Vec::new();
+    let mut ignore_globs = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].trim();
+        if arg == "--" {
+            break;
+        }
+        if (arg == "--ignore" || arg == "--ignore-glob")
+            && let Some(raw) = args.get(i + 1)
+        {
+            let next = raw.trim();
+            if next == "--" {
+                break;
+            }
+            if !next.starts_with('-') {
+                if arg == "--ignore" {
+                    push_normalized_ignore(&mut ignores, raw);
+                } else {
+                    push_normalized_ignore(&mut ignore_globs, raw);
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(raw) = arg.strip_prefix("--ignore=") {
+            push_normalized_ignore(&mut ignores, raw);
+        } else if let Some(raw) = arg.strip_prefix("--ignore-glob=") {
+            push_normalized_ignore(&mut ignore_globs, raw);
+        } else if addopts_option_takes_separate_value(arg)
+            && let Some(next) = args.get(i + 1)
+        {
+            if next.trim() == "--" {
+                break;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    (ignores, ignore_globs)
+}
+
+fn matches_ignore_lists(rel_path: &str, ignore: &[String], ignore_globs: &[String]) -> bool {
+    if ignore.is_empty() && ignore_globs.is_empty() {
+        return false;
+    }
+    let norm = normalize_ignore_path(rel_path);
+    if norm.is_empty() {
+        return false;
+    }
+    for raw in ignore {
+        let ign = normalize_ignore_path(raw);
+        if ign.is_empty() {
+            continue;
+        }
+        if norm == ign || norm.starts_with(&format!("{ign}/")) {
+            return true;
+        }
+    }
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    for raw in ignore_globs {
+        let glob = normalize_ignore_path(raw);
+        if glob.is_empty() {
+            continue;
+        }
+        if simple_glob_match(&glob, &norm) {
+            return true;
+        }
+        if let Some(rest) = glob.strip_prefix("**/")
+            && simple_glob_match(rest, &norm)
+        {
+            return true;
+        }
+        if !glob.contains('/')
+            && (simple_glob_match(&glob, fname)
+                || norm.split('/').any(|seg| simple_glob_match(&glob, seg)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_django_settings_from_env_lines<'a, I>(lines: I) -> Option<String>
