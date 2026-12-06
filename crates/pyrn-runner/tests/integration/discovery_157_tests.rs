@@ -342,6 +342,15 @@ def pytest_collect_file(file_path, parent):
         fs::write(root.join("tests/valid.json"), "{\"is_spec\": true}\n").unwrap();
         fs::write(root.join("tests/fixture.json"), "{\"is_spec\": false}\n").unwrap();
         fs::write(root.join("tests/README.md"), "# ignored by suffix guard\n").unwrap();
+        // Also place a sibling `other/` directory with its own `conftest.py` so `remove_mods` is
+        // non-empty in pytest's `PathAwareHookProxy` / `subset_hook_caller`!
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("other/conftest.py"), "import pytest\n").unwrap();
+        fs::write(
+            root.join("other/test_other.py"),
+            "def test_sibling(): assert True\n",
+        )
+        .unwrap();
 
         let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
         let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
@@ -351,14 +360,14 @@ def pytest_collect_file(file_path, parent):
             let rep = execute_cold_run(&RunConfig {
                 project_root: root.to_path_buf(),
                 python_exe: py.clone(),
-                targets: vec!["tests".to_owned()],
+                targets: vec!["tests".to_owned(), "other".to_owned()],
                 workers: Some(workers),
                 ..RunConfig::default()
             })
             .await
             .expect("run custom collector");
             assert_eq!(rep.exit_code, 0, "workers={workers} rep: {rep:?}");
-            assert_eq!(rep.passed, 1);
+            assert_eq!(rep.passed, 2);
             assert!(rep.collection_errors.is_empty());
         }
     }
@@ -427,7 +436,7 @@ def pytest_collect_file(file_path, parent):
 
         let rep_rst = execute_cold_run(&RunConfig {
             project_root: root.to_path_buf(),
-            python_exe: py,
+            python_exe: py.clone(),
             workers: Some(1),
             extra_pytest_args: rst_args,
             ..RunConfig::default()
@@ -436,6 +445,37 @@ def pytest_collect_file(file_path, parent):
         .expect("run *.rst doctest");
         assert_eq!(rep_rst.exit_code, 0, "rep_rst: {rep_rst:?}");
         assert_eq!(rep_rst.passed, 2);
+
+        // Path-containing `--doctest-glob=docs/*/guide.rst` matches `suite/docs/a/b/guide.rst`
+        // (pytest `fnmatch_ex` whole-path `*/docs/*/guide.rst` semantics).
+        fs::create_dir_all(root.join("suite/docs/a/b")).unwrap();
+        fs::write(root.join("suite/docs/a/b/guide.rst"), ">>> 6 * 7\n42\n").unwrap();
+        let nested_glob_args = vec!["--doctest-glob=docs/*/guide.rst".to_owned()];
+        let (nested_files, _) = discover_test_files_with_options(
+            root,
+            &[],
+            None,
+            &cfg,
+            &DiscoveryOptions {
+                extra_pytest_args: &nested_glob_args,
+                ..DiscoveryOptions::default()
+            },
+        )
+        .unwrap();
+        let nested_rels: Vec<&str> = nested_files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(nested_rels, vec!["suite/docs/a/b/guide.rst"]);
+
+        let rep_nested = execute_cold_run(&RunConfig {
+            project_root: root.to_path_buf(),
+            python_exe: py,
+            workers: Some(1),
+            extra_pytest_args: nested_glob_args,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("run path-containing doctest-glob");
+        assert_eq!(rep_nested.exit_code, 0, "rep_nested: {rep_nested:?}");
+        assert_eq!(rep_nested.passed, 1);
     }
 }
 

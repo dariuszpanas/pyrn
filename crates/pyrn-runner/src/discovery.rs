@@ -13797,13 +13797,46 @@ fn resolve_effective_conftest_module_scope<'a>(
         .expect("effective conftest cache populated")
 }
 
-fn matches_doctest_globs(rel_posix: &str, file_name: &str, globs: &[String]) -> bool {
+fn matches_doctest_globs(
+    abs_path: &Path,
+    rel_posix: &str,
+    file_name: &str,
+    globs: &[String],
+) -> bool {
     if globs.is_empty() || file_name.is_empty() {
         return false;
     }
-    globs.iter().any(|pat| {
-        py_path_match(rel_posix, file_name, pat)
-            || (pat.contains('/') && py_fnmatch(rel_posix, pat))
+    let abs_posix = abs_path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let (abs_cmp, rel_cmp, name_cmp) = (
+        abs_posix.to_lowercase(),
+        rel_posix.to_lowercase(),
+        file_name.to_lowercase(),
+    );
+    #[cfg(not(windows))]
+    let (abs_cmp, rel_cmp, name_cmp) = (abs_posix, rel_posix.to_owned(), file_name.to_owned());
+
+    globs.iter().any(|raw_pat| {
+        let pat_trimmed = raw_pat.trim();
+        if pat_trimmed.is_empty() {
+            return false;
+        }
+        let norm_pat = pat_trimmed.replace('\\', "/");
+        #[cfg(windows)]
+        let pat_cmp = norm_pat.to_lowercase();
+        #[cfg(not(windows))]
+        let pat_cmp = norm_pat;
+
+        if !pat_cmp.contains('/') {
+            py_fnmatch(&name_cmp, &pat_cmp)
+        } else if Path::new(pat_trimmed).is_absolute() || pat_cmp.starts_with('/') {
+            py_fnmatch(&abs_cmp, &pat_cmp)
+        } else {
+            let suffix_pat = format!("*/{pat_cmp}");
+            py_fnmatch(&abs_cmp, &suffix_pat)
+                || py_fnmatch(&rel_cmp, &pat_cmp)
+                || py_fnmatch(&rel_cmp, &suffix_pat)
+        }
     })
 }
 
@@ -14060,7 +14093,7 @@ pub(crate) fn collect_matching_test_paths(
                             || (doctest_modules && rel.ends_with(".py"));
                         let matches_doctest = !matches_py
                             && !rel.ends_with(".py")
-                            && matches_doctest_globs(&rel, file_name, doctest_globs);
+                            && matches_doctest_globs(entry.path(), &rel, file_name, doctest_globs);
                         let matches_custom = !matches_py
                             && !matches_doctest
                             && !rel.ends_with(".py")

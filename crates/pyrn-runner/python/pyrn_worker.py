@@ -5213,33 +5213,44 @@ def main() -> int:
                 # Filter out uncollected speculative non-`.py` files (retrying any remaining files
                 # in a multi-file batch) to match pytest directory traversal.
                 def _is_uncollected_custom_candidate(raw_p: str, err_msgs: tuple[Any, ...]) -> bool:
-                    if "::" in raw_p or raw_p.lower().endswith(".py"):
-                        return False
-                    abs_p = Path(raw_p) if os.path.isabs(raw_p) else (project_root / raw_p)
-                    norm_target = os.path.normcase(os.path.normpath(str(abs_p)))
-                    matched_err = False
-                    for msg in err_msgs:
-                        if not isinstance(msg, str):
+                    try:
+                        if "::" in raw_p or raw_p.lower().endswith(".py"):
                             return False
-                        first_line = msg.splitlines()[0] if msg else ""
-                        if first_line.startswith("found no collectors for "):
-                            cand_str = first_line[len("found no collectors for ") :].strip()
-                        elif first_line.startswith("not found: "):
-                            cand_str = first_line[len("not found: ") :].strip()
-                        else:
+                        abs_p = Path(raw_p) if os.path.isabs(raw_p) else (project_root / raw_p)
+                        norm_target = os.path.normcase(os.path.normpath(str(abs_p)))
+                        matched_err = False
+                        for msg in err_msgs:
+                            if not isinstance(msg, str):
+                                return False
+                            first_line = msg.splitlines()[0] if msg else ""
+                            if first_line.startswith("found no collectors for "):
+                                cand_str = first_line[len("found no collectors for ") :].strip()
+                            elif first_line.startswith("not found: "):
+                                cand_str = first_line[len("not found: ") :].strip()
+                            else:
+                                return False
+                            cand_abs = (
+                                Path(cand_str)
+                                if os.path.isabs(cand_str)
+                                else (project_root / cand_str)
+                            )
+                            if os.path.normcase(os.path.normpath(str(cand_abs))) == norm_target:
+                                matched_err = True
+                        if not matched_err:
                             return False
-                        cand_abs = (
-                            Path(cand_str) if os.path.isabs(cand_str) else (project_root / cand_str)
+                        pm = py_config.pluginmanager
+                        active_conftests = set(pm._getconftestmodules(abs_p))
+                        all_conftests = set(getattr(pm, "_conftest_plugins", ()))
+                        remove_mods = all_conftests.difference(active_conftests)
+                        hook_caller = pm.subset_hook_caller(
+                            "pytest_collect_file", remove_plugins=remove_mods
                         )
-                        if os.path.normcase(os.path.normpath(str(cand_abs))) == norm_target:
-                            matched_err = True
-                    if not matched_err:
+                        return any(
+                            getattr(h, "plugin_name", "") not in ("python", "doctest")
+                            for h in hook_caller.get_hookimpls()
+                        )
+                    except Exception:
                         return False
-                    ihook = session.gethookproxy(abs_p)
-                    return any(
-                        getattr(h, "plugin_name", "") not in ("python", "doctest")
-                        for h in ihook.pytest_collect_file.get_hookimpls()
-                    )
 
                 err_tuple = exc.args
                 all_msgs_not_found = bool(err_tuple) and all(

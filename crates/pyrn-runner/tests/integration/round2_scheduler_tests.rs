@@ -1669,8 +1669,8 @@ fn pr89_repeated_imports_preserve_fixture_summaries_and_reassigned_collector_con
         let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(
             rels,
-            vec!["tests/test_py.py"],
-            "reassigned collector constant must fail closed instead of retaining stale '.json'"
+            vec!["tests/actual.txt", "tests/fixture.json", "tests/test_py.py"],
+            "reassigned collector constant must invalidate stale '.json' and fail closed to include actual.txt"
         );
     }
 }

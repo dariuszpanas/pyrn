@@ -129,6 +129,11 @@ fn resolve_changed_file_spec_normalizes_paths_casing_and_disk_existence() {
     ];
 
     for (cwd_opt, raw) in &variants {
+        assert_eq!(
+            normalize_changed_path_for_repo(&root, *cwd_opt, raw, &tree),
+            "tests/test_billing.py",
+            "failed to normalize path {raw:?}"
+        );
         let spec = resolve_changed_file_spec_for_repo(&root, *cwd_opt, raw, &tree);
         assert_eq!(
             spec.path, "tests/test_billing.py",
