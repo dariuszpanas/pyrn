@@ -415,12 +415,18 @@ def _is_internal_environ_snapshot_frame() -> bool:
             norm_f = os.path.normcase(os.path.normpath(fname))
             if norm_f == _PLUGIN_SELF_FILE:
                 return True
-        if (
-            frame.f_code.co_name in ("_patch_dict", "_unpatch_dict")
-            and isinstance(frame.f_globals, dict)
-            and frame.f_globals.get("__name__") == "unittest.mock"
+        mod_name = (
+            frame.f_globals.get("__name__", "")
+            if isinstance(frame.f_globals, dict)
+            else ""
+        )
+        if mod_name == "unittest.mock" and frame.f_code.co_name in (
+            "_patch_dict",
+            "_unpatch_dict",
         ):
             return True
+        if mod_name not in ("os", "_collections_abc", "collections.abc", "unittest.mock"):
+            return False
         frame = frame.f_back
         depth += 1
     return False

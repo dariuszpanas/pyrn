@@ -200,7 +200,7 @@ async fn environ_iter_copy_and_environb_block_stale_cas_while_mock_patch_dict_st
     );
     write_text(
         &repo.join("tests/test_patch_dict.py"),
-        "import os\nfrom unittest import mock\ndef test_hermetic_patch_dict():\n    with mock.patch.dict(os.environ, {'PYRN_HERMETIC_KEY': 'ok'}):\n        assert os.environ['PYRN_HERMETIC_KEY'] == 'ok'\n",
+        "import os\nfrom unittest import mock\ndef test_hermetic_patch_dict():\n    with mock.patch.dict(os.environ, {'PYRN_HERMETIC_KEY': 'ok'}, clear=True):\n        assert os.environ['PYRN_HERMETIC_KEY'] == 'ok'\n",
     );
     #[cfg(unix)]
     write_text(
@@ -217,6 +217,13 @@ async fn environ_iter_copy_and_environb_block_stale_cas_while_mock_patch_dict_st
             tier: ConfidenceTier::StrictImpacted,
             cache_dir: Some(cache.clone()),
             test_timeout_secs: 20,
+            fast_path: true,
+            extra_pytest_args: vec![
+                "-p".to_owned(),
+                "no:threadexception".to_owned(),
+                "-p".to_owned(),
+                "no:unraisableexception".to_owned(),
+            ],
             ..RunConfig::default()
         },
         cache: true,
@@ -268,6 +275,16 @@ async fn environ_iter_copy_and_environb_block_stale_cas_while_mock_patch_dict_st
         copy_tr.taint_reasons
     );
 
+    let patch_res1 = out1
+        .report
+        .results
+        .iter()
+        .find(|r| r.nodeid == "tests/test_patch_dict.py::test_hermetic_patch_dict")
+        .expect("patch_dict run 1 result");
+    assert!(
+        patch_res1.fast_path,
+        "test_hermetic_patch_dict must exercise direct fast_path"
+    );
     let patch_tr = out1
         .report
         .traces
@@ -276,8 +293,16 @@ async fn environ_iter_copy_and_environb_block_stale_cas_while_mock_patch_dict_st
         .expect("patch_dict trace");
     assert!(
         patch_tr.taint_reasons.is_empty(),
-        "mock.patch.dict(os.environ, ...) must NOT self-taint: {:?}",
+        "mock.patch.dict(os.environ, ..., clear=True) must NOT self-taint: {:?}",
         patch_tr.taint_reasons
+    );
+    assert!(
+        patch_tr
+            .env_vars_read
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case("PYRN_HERMETIC_KEY")),
+        "fast_path os.environ lookup must still record PYRN_HERMETIC_KEY: {:?}",
+        patch_tr.env_vars_read
     );
 
     // Run 2: introduce `PYRN_ITER_GUARD_1=1` and `PYRN_COPY_GUARD_X=1` (and on Unix change `PYRN_BYTES_ENV_TEST=v2`).
