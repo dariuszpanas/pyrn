@@ -2681,12 +2681,48 @@ def _reset_sqlite_from_template_if_active(template_path: str) -> None:
         pass
 
 
+class _MonkeyPatchLeakGuard:
+    """In-object PEP 442 finalizer attached directly to a dirty `MonkeyPatch`.
+
+    Storing the guard inside `mp.__dict__` (instead of passing `ops` through
+    `weakref.finalize`'s global registry) avoids rooting reference cycles when a
+    patch targets the object that owns the `MonkeyPatch` (for example,
+    `self.mp.setattr(self, "flag", value)`).
+    """
+
+    __slots__ = ("tracker", "ops", "_is_finalizing")
+
+    def __init__(
+        self,
+        tracker: "_MonkeyPatchLeakTracker",
+        ops: list[tuple[int, str, Any]],
+    ) -> None:
+        self.tracker: "_MonkeyPatchLeakTracker | None" = tracker
+        self.ops: list[tuple[int, str, Any]] | None = ops
+        self._is_finalizing = sys.is_finalizing
+
+    def disarm(self) -> None:
+        self.tracker = None
+        self.ops = None
+
+    def __del__(self) -> None:
+        tracker = self.tracker
+        ops = self.ops
+        self.tracker = None
+        self.ops = None
+        if tracker is None or self._is_finalizing():
+            return
+        tracker._unundone_count = max(0, tracker._unundone_count - 1)
+        if ops:
+            tracker.orphaned_ops.extend(ops)
+
+
 class _MonkeyPatchLeakTracker:
     """Track mutated `_pytest.monkeypatch.MonkeyPatch` instances orphaned without `.undo()`.
 
     Live instances (e.g. active `scope="session"` fixtures suspended at `yield`) remain strongly
     referenced and are NEVER touched. Normal `monkeypatch` fixtures call `.undo()` during test
-    teardown and detach their finalizer immediately with zero retained references. Only instances
+    teardown and disarm their guard immediately with zero retained references. Only instances
     garbage-collected with pending mutations are queued and unwound deterministically in reverse
     mutation order during between-run `invalidate`.
     """
@@ -2702,13 +2738,22 @@ class _MonkeyPatchLeakTracker:
         if self._installed:
             return
         try:
-            import weakref
-            from _pytest.monkeypatch import NOTSET, MonkeyPatch
+            import _pytest.monkeypatch as _mp_mod
+            from _pytest.monkeypatch import MonkeyPatch
         except Exception:
             return
         if getattr(MonkeyPatch, "_pyrn_leak_tracked", False):
             return
-        self._notset = NOTSET
+        notset_sentinel = getattr(_mp_mod, "NOTSET", None)
+        if notset_sentinel is None:
+            notset_sentinel = getattr(_mp_mod, "notset", None)
+        if notset_sentinel is None:
+            try:
+                from _pytest.compat import NOTSET as _compat_notset
+            except Exception:
+                return
+            notset_sentinel = _compat_notset
+        self._notset = notset_sentinel
         tracker = self
 
         def _ensure_ops(mp: Any) -> list[tuple[int, str, Any]]:
@@ -2719,17 +2764,7 @@ class _MonkeyPatchLeakTracker:
             if not mp.__dict__.get("_pyrn_mp_dirty"):
                 mp.__dict__["_pyrn_mp_dirty"] = True
                 tracker._unundone_count += 1
-
-                def _on_finalize(ops_ref: list[tuple[int, str, Any]]) -> None:
-                    if sys.is_finalizing():
-                        return
-                    tracker._unundone_count = max(0, tracker._unundone_count - 1)
-                    if ops_ref:
-                        tracker.orphaned_ops.extend(ops_ref)
-
-                fin = weakref.finalize(mp, _on_finalize, ops)
-                fin.atexit = False
-                mp.__dict__["_pyrn_mp_fin"] = fin
+                mp.__dict__["_pyrn_mp_guard"] = _MonkeyPatchLeakGuard(tracker, ops)
             return ops
 
         def _record_op(mp: Any, kind: str, payload: Any) -> None:
@@ -2786,10 +2821,10 @@ class _MonkeyPatchLeakTracker:
             try:
                 orig_undo(self)
             finally:
-                fin = self.__dict__.pop("_pyrn_mp_fin", None)
-                if fin is not None:
-                    fin.detach()
-                ops = self.__dict__.get("_pyrn_mp_ops")
+                guard = self.__dict__.pop("_pyrn_mp_guard", None)
+                if guard is not None:
+                    guard.disarm()
+                ops = self.__dict__.pop("_pyrn_mp_ops", None)
                 if isinstance(ops, list):
                     ops.clear()
                 if self.__dict__.pop("_pyrn_mp_dirty", False):
@@ -2803,37 +2838,49 @@ class _MonkeyPatchLeakTracker:
     def undo_orphaned(self) -> None:
         if not self._installed:
             return
-        if self._unundone_count > 0:
-            import gc
+        import gc
 
-            gc.collect()
-        if not self.orphaned_ops:
-            return
-        pending = sorted(self.orphaned_ops, key=lambda entry: entry[0], reverse=True)
-        self.orphaned_ops.clear()
         notset = self._notset
-        for _seq, kind, payload in pending:
-            if kind == "sa":
-                obj, name, value = payload
-                with contextlib.suppress(Exception):
-                    if value is not notset:
-                        setattr(obj, name, value)
-                    else:
-                        delattr(obj, name)
-            elif kind == "si":
-                dictionary, key, value = payload
-                with contextlib.suppress(Exception):
-                    if value is notset:
-                        del dictionary[key]
-                    else:
-                        dictionary[key] = value
-            elif kind == "sp":
-                with contextlib.suppress(Exception):
-                    sys.path[:] = payload
-            elif kind == "cd":
-                with contextlib.suppress(OSError):
-                    if os.path.isdir(payload):
-                        os.chdir(payload)
+        for _ in range(4):
+            if self._unundone_count > 0:
+                gc.collect()
+            if not self.orphaned_ops:
+                break
+            pending = sorted(self.orphaned_ops, key=lambda entry: entry[0], reverse=True)
+            self.orphaned_ops.clear()
+            for _seq, kind, payload in pending:
+                if kind == "sa":
+                    obj, name, value = payload
+                    with contextlib.suppress(Exception):
+                        if value is not notset:
+                            setattr(obj, name, value)
+                        else:
+                            delattr(obj, name)
+                elif kind == "si":
+                    dictionary, key, value = payload
+                    with contextlib.suppress(Exception):
+                        if value is notset:
+                            del dictionary[key]
+                        else:
+                            dictionary[key] = value
+                elif kind == "sp":
+                    with contextlib.suppress(Exception):
+                        sys.path[:] = payload
+                elif kind == "cd":
+                    with contextlib.suppress(OSError):
+                        if os.path.isdir(payload):
+                            os.chdir(payload)
+            # Release local refs to restored payloads (including self-referential targets
+            # temporarily resurrected by `_MonkeyPatchLeakGuard.__del__`) and reclaim now-finalized
+            # cycles immediately.
+            pending = []
+            payload = None
+            obj = None
+            value = None
+            dictionary = None
+            gc.collect()
+            if not self.orphaned_ops:
+                break
 
 
 def _prune_evicted_django_signal_receivers(
@@ -3005,6 +3052,24 @@ def _prune_evicted_fixturemanager_refs(
                     arg2defs[argname] = kept
                 else:
                     arg2defs.pop(argname, None)
+
+    holder_seen = getattr(fm, "_holderobjseen", None)
+    if isinstance(holder_seen, set) and holder_seen:
+        import types
+
+        for holder in list(holder_seen):
+            evict_holder = False
+            if isinstance(holder, types.ModuleType):
+                evict_holder = getattr(holder, "__name__", None) in evict_mods
+            else:
+                hmod = _safe_getattr(holder, "__module__")
+                htmod = getattr(type(holder), "__module__", None)
+                evict_holder = (isinstance(hmod, str) and hmod in evict_mods) or (
+                    isinstance(htmod, str) and htmod in evict_mods
+                )
+            if evict_holder:
+                with contextlib.suppress(Exception):
+                    holder_seen.discard(holder)
 
 
 def _django_is_configured() -> bool:
