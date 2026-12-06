@@ -1867,6 +1867,16 @@ def mutate(mod_name: str) -> None:
     );
     write_repo_file(
         repo,
+        "plugs/pkg_autouse_fx.py",
+        r#"import pytest
+
+@pytest.fixture(scope="package", autouse=True)
+def resource():
+    yield "pkg"
+"#,
+    );
+    write_repo_file(
+        repo,
         "plugs/cyc_b.py",
         r#"from plugs.cyc_a import mutate
 
@@ -1999,6 +2009,30 @@ def pytest_configure(config):
         (
             "cycle_mutual_clean_symbol",
             "from plugs.cyc_b import clean\n\ndef pytest_configure(config):\n    assert clean() == 1\n",
+        ),
+        (
+            "fstring_harmless_value_format",
+            "def pytest_configure(config):\n    x = 'ok'\n    _ = f'value={x}'\n",
+        ),
+        (
+            "fstring_literal_globals_no_interp",
+            "def pytest_configure(config):\n    _ = f'globals().update(resource=1)'\n    _ = f'{{globals()}}'\n",
+        ),
+        (
+            "fstring_plain_string_key_globals",
+            "def pytest_configure(config):\n    d = {'globals()': 1}\n    _ = f\"{d['globals()']}\"\n",
+        ),
+        (
+            "plain_string_containing_fstring_globals",
+            "def pytest_configure(config):\n    _ = 'f\"{globals().update(resource=1)}\"'\n    # f\"{setattr(x, y, z)}\"\n",
+        ),
+        (
+            "pm_register_plain_session_plugin",
+            "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='my_session_plugin')\n",
+        ),
+        (
+            "pm_register_plain_concat_session_plugin",
+            "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='my_' 'session_plugin')\n",
         ),
     ];
 
@@ -2215,6 +2249,90 @@ def pytest_configure(config):
             "cycle_mutual_b_after_a",
             "from plugs.cyc_b import helper\n\ndef pytest_configure(config):\n    helper()\n",
         ),
+        (
+            "fstring_direct_globals_update",
+            "import plugs.pkg_autouse_fx as shared_fixtures\n\ndef pytest_configure(config):\n    _ = f\"{globals().update(resource=shared_fixtures.resource)}\"\n",
+        ),
+        (
+            "fstring_direct_setattr",
+            "import sys\n\ndef pytest_configure(config):\n    _ = f\"{setattr(sys.modules[__name__], 'resource', object())}\"\n",
+        ),
+        (
+            "fstring_direct_exec",
+            "def pytest_configure(config):\n    _ = f\"{exec('resource = 1')}\"\n",
+        ),
+        (
+            "fstring_nested_globals",
+            "def pytest_configure(config):\n    _ = f\"{f'{globals().update(resource=1)}'}\"\n",
+        ),
+        (
+            "fstring_format_spec_globals",
+            "def pytest_configure(config):\n    _ = f\"{1:{globals().update(resource=1) or 2}}\"\n",
+        ),
+        (
+            "fstring_backslash_before_brace_globals",
+            "def pytest_configure(config):\n    _ = f\"\\{globals().update(resource=1)}\"\n",
+        ),
+        (
+            "raw_fstring_backslash_before_brace_helper",
+            "def _h():\n    global resource\n    resource = 1\n\ndef pytest_configure(config):\n    _ = rf\"\\{_h()}\"\n",
+        ),
+        (
+            "fstring_quote_parity_trailing_globals",
+            "def pytest_configure(config):\n    _ = f\"{'\"'}\"; globals()['resource'] = 1\n",
+        ),
+        (
+            "fstring_quote_parity_trailing_global_stmt",
+            "def pytest_configure(config):\n    _ = f\"{'\"'}\"; global resource; resource = 1\n",
+        ),
+        (
+            "fstring_walrus_builtin_alias",
+            "def pytest_configure(config):\n    _ = f\"{(s := setattr)(object(), 'resource', 1)}\"\n",
+        ),
+        (
+            "fstring_sys_modules_split_dunder_name",
+            "import sys\n\ndef _h(mod):\n    mod.resource = object()\n\ndef pytest_configure(config):\n    _h(sys.modules.get(f\"{__name__}\"))\n",
+        ),
+        (
+            "fstring_helper_globals_update",
+            "def _install():\n    _ = f\"{globals().update(resource=1)}\"\n\ndef pytest_configure(config):\n    _install()\n",
+        ),
+        (
+            "fstring_pluginmanager_register_conftest",
+            "def pytest_configure(config):\n    _ = f\"{config.pluginmanager.register(object(), name='tests/fstring_pluginmanager_register_conftest/conftest.py')}\"\n",
+        ),
+        (
+            "fstring_module_level_globals_update",
+            "_ = f\"{globals().update(resource=1)}\"\n",
+        ),
+        (
+            "fstring_addoption_default_globals",
+            "def pytest_addoption(parser, _=f\"{globals().update(resource=1)}\"):\n    pass\n",
+        ),
+        (
+            "tstring_direct_globals_update",
+            "def pytest_configure(config):\n    _ = t\"{globals().update(resource=1)}\"\n",
+        ),
+        (
+            "pm_register_implicit_concat_fstring_conftest",
+            "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='tests/pkg/' f'conftest.py')\n",
+        ),
+        (
+            "pm_register_implicit_concat_fstring_suffix",
+            "def pytest_configure(config):\n    suffix = 'conftest.py'\n    config.pluginmanager.register(object(), name='tests/pkg/' f'{suffix}')\n",
+        ),
+        (
+            "fstring_walrus_pluginmanager",
+            "def pytest_configure(config):\n    _ = f\"{(pm := config.pluginmanager)}\"\n",
+        ),
+        (
+            "sessionstart_fstring_walrus_pluginmanager",
+            "def pytest_sessionstart(session):\n    _ = f\"{(pm := session.config.pluginmanager)}\"\n",
+        ),
+        (
+            "sessionstart_multiline_comment_pluginmanager",
+            "def pytest_sessionstart(session):\n    _ = (\n        # comment must not hide pluginmanager access\n        session.config.pluginmanager\n    )\n",
+        ),
     ];
 
     for (name, conftest_src) in parallel_cases.iter().chain(fail_closed_cases.iter()) {
@@ -2280,6 +2398,14 @@ def pytest_configure(config):
     assert!(
         !find("tests/imported_clean_addoption/test_a.py").has_module_fixture,
         "imported benign pytest_addoption must not pin intra-file sharding"
+    );
+    assert!(
+        find("tests/sessionstart_fstring_walrus_pluginmanager/test_a.py").has_module_fixture,
+        "f-string walrus pluginmanager capture must also pin intra-file sharding"
+    );
+    assert!(
+        find("tests/sessionstart_multiline_comment_pluginmanager/test_a.py").has_module_fixture,
+        "pluginmanager access after multi-line comment must also pin intra-file sharding"
     );
 
     // Child package `conftest.py` importing mutating helpers (both `setattr` and `global`) from a
@@ -2484,5 +2610,89 @@ def _install():
         events.iter().filter(|e| e.starts_with("teardown:")).count(),
         1,
         "helper global-imported autouse package fixture must tear down once: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn pytest_configure_fstring_globals_update_package_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let log_dir = repo.join("events");
+    fs::create_dir_all(&log_dir).expect("create events dir");
+
+    write_repo_file(
+        &repo,
+        "shared_fixtures.py",
+        &format!(
+            r#"import os
+import pathlib
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+@pytest.fixture(scope="package", autouse=True)
+def resource():
+    global count
+    count += 1
+    pid = os.getpid()
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"setup:{{pid}}:{{count}}\n")
+    yield count
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"teardown:{{pid}}:{{count}}\n")
+"#,
+            log_dir.display()
+        ),
+    );
+    write_repo_file(&repo, "tests/pkg/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/pkg/conftest.py",
+        r#"import shared_fixtures
+
+def pytest_configure(config):
+    _ = f"{globals().update(resource=shared_fixtures.resource)}"
+"#,
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 2);
+
+    let events = read_events_dir(&log_dir);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("setup:")).count(),
+        1,
+        "f-string globals().update autouse package fixture must set up once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("teardown:")).count(),
+        1,
+        "f-string globals().update autouse package fixture must tear down once: {events:?}"
     );
 }

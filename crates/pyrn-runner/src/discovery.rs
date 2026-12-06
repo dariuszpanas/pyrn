@@ -7642,13 +7642,25 @@ fn contains_token_outside_strings(code: &str, token: &str) -> bool {
     false
 }
 
-fn contains_pluginmanager_register(code: &str) -> bool {
+fn contains_pluginmanager_register_plain(code: &str) -> bool {
     contains_py_call_outside_strings(code, "pluginmanager.register")
         || contains_py_call_outside_strings(code, "pluginmanager.import_plugin")
         || contains_py_call_outside_strings(code, "pluginmanager.consider_conftest")
         || contains_py_call_outside_strings(code, "pluginmanager.consider_module")
         || contains_py_call_outside_strings(code, "pluginmanager.consider_setuptools_entrypoints")
         || contains_py_call_outside_strings(code, "pluginmanager.load_setuptools_entrypoints")
+}
+
+fn contains_pluginmanager_register(code: &str) -> bool {
+    if !code.contains("pluginmanager") {
+        return false;
+    }
+    if let Some(segs) = split_executable_code_with_fstrings(code) {
+        return segs
+            .iter()
+            .any(|seg| contains_pluginmanager_register_plain(seg));
+    }
+    contains_pluginmanager_register_plain(code)
 }
 
 fn extract_def_inline_suite(code: &str) -> Option<&str> {
@@ -7919,30 +7931,64 @@ fn pytest_configure_stmt_is_dynamic(code: &str, cfg_param: &str) -> bool {
 }
 
 fn contains_non_readonly_pluginmanager_access(code: &str) -> bool {
+    if !code.contains("pluginmanager") {
+        return false;
+    }
+    if let Some(segs) = split_executable_code_with_fstrings(code) {
+        return segs
+            .iter()
+            .any(|seg| contains_non_readonly_pluginmanager_access_plain(seg));
+    }
+    contains_non_readonly_pluginmanager_access_plain(code)
+}
+
+fn contains_non_readonly_pluginmanager_access_plain(code: &str) -> bool {
+    if !code.contains("pluginmanager") {
+        return false;
+    }
     let bytes = code.as_bytes();
     let needle = b"pluginmanager";
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if let Some(q) = quote {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
             if escape {
                 escape = false;
-            } else if ch == '\\' {
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
                 escape = true;
-            } else if ch == q {
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
                 quote = None;
             }
             i += 1;
             continue;
         }
-        if ch == '#' {
-            break;
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            i += 1;
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
             continue;
         }
         if bytes[i..].starts_with(needle) {
@@ -8054,6 +8100,21 @@ fn contains_conftest_pluginmanager_access(code: &str) -> bool {
     {
         return false;
     }
+    if let Some(segs) = split_executable_code_with_fstrings(code) {
+        return segs
+            .iter()
+            .any(|seg| contains_conftest_pluginmanager_access_plain(seg));
+    }
+    contains_conftest_pluginmanager_access_plain(code)
+}
+
+fn contains_conftest_pluginmanager_access_plain(code: &str) -> bool {
+    if !code.contains("pluginmanager")
+        && !code.contains("_fixturemanager")
+        && !code.contains("parsefactories")
+    {
+        return false;
+    }
     let bytes = code.as_bytes();
     let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
@@ -8084,7 +8145,13 @@ fn contains_conftest_pluginmanager_access(code: &str) -> bool {
             continue;
         }
         if b == b'#' {
-            break;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
         }
         if b == b'"' || b == b'\'' {
             let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
@@ -8152,7 +8219,7 @@ fn contains_conftest_pluginmanager_access(code: &str) -> bool {
     false
 }
 
-fn contains_dynamic_namespace_mutation(
+fn contains_dynamic_namespace_mutation_plain(
     code: &str,
     dynamic_import_aliases: &HashSet<String>,
     importlib_aliases: &HashSet<String>,
@@ -8194,6 +8261,30 @@ fn contains_dynamic_namespace_mutation(
         }
     }
     false
+}
+
+fn contains_dynamic_namespace_mutation(
+    code: &str,
+    dynamic_import_aliases: &HashSet<String>,
+    importlib_aliases: &HashSet<String>,
+    dynamic_exec_aliases: &HashSet<String>,
+) -> bool {
+    if let Some(segs) = split_executable_code_with_fstrings(code) {
+        return segs.iter().any(|seg| {
+            contains_dynamic_namespace_mutation_plain(
+                seg,
+                dynamic_import_aliases,
+                importlib_aliases,
+                dynamic_exec_aliases,
+            )
+        });
+    }
+    contains_dynamic_namespace_mutation_plain(
+        code,
+        dynamic_import_aliases,
+        importlib_aliases,
+        dynamic_exec_aliases,
+    )
 }
 
 fn contains_dynamic_module_mutation(
@@ -8311,11 +8402,40 @@ fn is_python_keyword_or_bool(ident: &str) -> bool {
     )
 }
 
-/// Collect Python identifiers from `code` outside plain string literals and `#` comments.
-/// Tracks f-string / t-string frames (including nested Python 3.12+ interpolations and format
-/// specs) so identifiers inside `{...}` expressions and code following a closing quote remain
-/// visible to helper reachability analysis while plain literal text and comments are ignored.
-fn extract_idents_outside_strings_and_comments(code: &str, out: &mut HashSet<String>) {
+fn has_interpolated_string_prefix(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'"' && b != b'\'' {
+            continue;
+        }
+        let mut p = i;
+        while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+            p -= 1;
+        }
+        let len = i - p;
+        if (1..=2).contains(&len)
+            && (p == 0 || (!bytes[p - 1].is_ascii_alphanumeric() && bytes[p - 1] != b'_'))
+            && bytes[p..i]
+                .iter()
+                .any(|&ch| matches!(ch, b'f' | b'F' | b't' | b'T'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// When `code` contains an f-string or t-string prefix (`f`/`F`/`t`/`T`), split executable code
+/// into segments with index `0` holding the top-level code (every f/t-string replaced with `(0)`
+/// so plain quote scanners retain parity on Python 3.12+ quote reuse without collapsing implicit
+/// string concatenation such as `"tests/pkg/" f"conftest.py"` into a plain string literal)
+/// followed by each executable `{...}` interpolation expression (including nested f/t-strings and
+/// `:format_spec` interpolations, with `#` comments stripped). Returns `None` without allocating
+/// when no interpolated string prefix is present.
+fn split_executable_code_with_fstrings(code: &str) -> Option<Vec<String>> {
+    if !has_interpolated_string_prefix(code) {
+        return None;
+    }
     struct InterpFrame {
         quote: u8,
         triple: bool,
@@ -8327,6 +8447,221 @@ fn extract_idents_outside_strings_and_comments(code: &str, out: &mut HashSet<Str
     let bytes = code.as_bytes();
     let mut quote: Option<(u8, bool)> = None;
     let mut interp_stack: Vec<InterpFrame> = Vec::new();
+    let mut buf_stack: Vec<String> = vec![String::with_capacity(code.len())];
+    let mut completed: Vec<String> = Vec::new();
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            let cur = buf_stack.last_mut().unwrap();
+            if escape {
+                escape = false;
+                let ch = code[i..].chars().next().unwrap();
+                cur.push_str(&code[i..i + ch.len_utf8()]);
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                cur.push('\\');
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    cur.push_str(&code[i..i + 3]);
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            let ch = code[i..].chars().next().unwrap();
+            cur.push_str(&code[i..i + ch.len_utf8()]);
+            i += ch.len_utf8();
+            continue;
+        }
+        if let Some(frame) = interp_stack.last_mut()
+            && (frame.brace_specs.is_empty() || frame.brace_specs.last() == Some(&true))
+        {
+            let at_string_body = frame.brace_specs.is_empty();
+            // In Python f/t-strings (PEP 498 / PEP 701), `\` escapes quotes and `\\` in literal
+            // chunks, never `{` or `}` (so `f"\{globals()}"` still executes `globals()`).
+            if b == b'\\' {
+                if matches!(bytes.get(i + 1), Some(b'\\' | b'"' | b'\'')) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if at_string_body {
+                if frame.triple {
+                    if i + 2 < bytes.len()
+                        && bytes[i] == frame.quote
+                        && bytes[i + 1] == frame.quote
+                        && bytes[i + 2] == frame.quote
+                    {
+                        interp_stack.pop();
+                        i += 3;
+                        continue;
+                    }
+                } else if b == frame.quote {
+                    interp_stack.pop();
+                    i += 1;
+                    continue;
+                }
+            }
+            if b == b'{' {
+                if at_string_body && bytes.get(i + 1) == Some(&b'{') {
+                    i += 2;
+                } else {
+                    frame.brace_specs.push(false);
+                    buf_stack.push(String::new());
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'}' {
+                if at_string_body && bytes.get(i + 1) == Some(&b'}') {
+                    i += 2;
+                } else {
+                    frame.brace_specs.pop();
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                buf_stack.last_mut().unwrap().push('\n');
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(frame) = interp_stack.last_mut() {
+            match b {
+                b'(' | b'[' => {
+                    frame.delim_depth += 1;
+                    buf_stack.last_mut().unwrap().push(b as char);
+                    i += 1;
+                    continue;
+                }
+                b')' | b']' => {
+                    frame.delim_depth = frame.delim_depth.saturating_sub(1);
+                    buf_stack.last_mut().unwrap().push(b as char);
+                    i += 1;
+                    continue;
+                }
+                b'{' => {
+                    frame.brace_specs.push(false);
+                    buf_stack.last_mut().unwrap().push('{');
+                    i += 1;
+                    continue;
+                }
+                b'}' => {
+                    frame.brace_specs.pop();
+                    if frame.brace_specs.is_empty() || frame.brace_specs.last() == Some(&true) {
+                        if buf_stack.len() > 1 {
+                            completed.push(buf_stack.pop().unwrap());
+                        }
+                    } else {
+                        buf_stack.last_mut().unwrap().push('}');
+                    }
+                    i += 1;
+                    continue;
+                }
+                // Per PEP 572, unparenthesized `:=` inside an f/t-string `{...}` is always a
+                // format spec starting with `=` (walrus expressions require parens where
+                // `delim_depth > 0`).
+                b':' if frame.delim_depth == 0
+                    && (frame.brace_specs.len() == 1
+                        || frame
+                            .brace_specs
+                            .get(frame.brace_specs.len().saturating_sub(2))
+                            == Some(&true)) =>
+                {
+                    if let Some(last) = frame.brace_specs.last_mut() {
+                        *last = true;
+                    }
+                    if buf_stack.len() > 1 {
+                        completed.push(buf_stack.pop().unwrap());
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            let mut p = i;
+            while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+                p -= 1;
+            }
+            let prefix_boundary =
+                p == 0 || (!bytes[p - 1].is_ascii_alphanumeric() && bytes[p - 1] != b'_');
+            let is_interpolated = prefix_boundary
+                && (i - p) <= 2
+                && bytes[p..i]
+                    .iter()
+                    .any(|&ch| matches!(ch, b'f' | b'F' | b't' | b'T'));
+            let cur = buf_stack.last_mut().unwrap();
+            if is_interpolated {
+                let prefix = &code[p..i];
+                if cur.ends_with(prefix) {
+                    cur.truncate(cur.len() - prefix.len());
+                }
+                cur.push_str("(0)");
+                interp_stack.push(InterpFrame {
+                    quote: b,
+                    triple,
+                    delim_depth: 0,
+                    brace_specs: Vec::new(),
+                });
+            } else {
+                quote = Some((b, triple));
+                cur.push_str(&code[i..i + if triple { 3 } else { 1 }]);
+            }
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        let ch = code[i..].chars().next().unwrap();
+        buf_stack
+            .last_mut()
+            .unwrap()
+            .push_str(&code[i..i + ch.len_utf8()]);
+        i += ch.len_utf8();
+    }
+    let mut out = Vec::with_capacity(buf_stack.len() + completed.len());
+    out.extend(buf_stack);
+    out.extend(completed);
+    Some(out)
+}
+
+fn is_mutating_builtin_name(ident: &str) -> bool {
+    matches!(
+        ident,
+        "globals" | "locals" | "vars" | "setattr" | "exec" | "eval" | "__import__"
+    )
+}
+
+fn walrus_assigns_mutating_builtin(code: &str) -> bool {
+    if !code.contains(":=") {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -8354,10 +8689,58 @@ fn extract_idents_outside_strings_and_comments(code: &str, out: &mut HashSet<Str
             i += 1;
             continue;
         }
-        if let Some(frame) = interp_stack.last_mut()
-            && (frame.brace_specs.is_empty() || frame.brace_specs.last() == Some(&true))
-        {
-            let at_string_body = frame.brace_specs.is_empty();
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        if b == b':' && bytes.get(i + 1) == Some(&b'=') {
+            let mut j = i + 2;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n' | b'(') {
+                j += 1;
+            }
+            if j < bytes.len() {
+                let start = j;
+                while j < bytes.len() {
+                    let ch = code[j..].chars().next().unwrap();
+                    if is_py_ident_char(ch) {
+                        j += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if is_mutating_builtin_name(&code[start..j]) {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Collect Python identifiers from plain (non-f/t-string) `code` outside string literals and `#`
+/// comments.
+fn extract_idents_from_plain_code(code: &str, out: &mut HashSet<String>) {
+    let bytes = code.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
             if escape {
                 escape = false;
                 i += 1;
@@ -8368,40 +8751,14 @@ fn extract_idents_outside_strings_and_comments(code: &str, out: &mut HashSet<Str
                 i += 1;
                 continue;
             }
-            if at_string_body {
-                if frame.triple {
-                    if i + 2 < bytes.len()
-                        && bytes[i] == frame.quote
-                        && bytes[i + 1] == frame.quote
-                        && bytes[i + 2] == frame.quote
-                    {
-                        interp_stack.pop();
-                        i += 3;
-                        continue;
-                    }
-                } else if b == frame.quote {
-                    interp_stack.pop();
-                    i += 1;
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
                     continue;
                 }
-            }
-            if b == b'{' {
-                if at_string_body && bytes.get(i + 1) == Some(&b'{') {
-                    i += 2;
-                } else {
-                    frame.brace_specs.push(false);
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b'}' {
-                if at_string_body && bytes.get(i + 1) == Some(&b'}') {
-                    i += 2;
-                } else {
-                    frame.brace_specs.pop();
-                    i += 1;
-                }
-                continue;
+            } else if b == q {
+                quote = None;
             }
             i += 1;
             continue;
@@ -8415,70 +8772,9 @@ fn extract_idents_outside_strings_and_comments(code: &str, out: &mut HashSet<Str
             }
             continue;
         }
-        if let Some(frame) = interp_stack.last_mut() {
-            match b {
-                b'(' | b'[' => {
-                    frame.delim_depth += 1;
-                    i += 1;
-                    continue;
-                }
-                b')' | b']' => {
-                    frame.delim_depth = frame.delim_depth.saturating_sub(1);
-                    i += 1;
-                    continue;
-                }
-                b'{' => {
-                    frame.brace_specs.push(false);
-                    i += 1;
-                    continue;
-                }
-                b'}' => {
-                    frame.brace_specs.pop();
-                    i += 1;
-                    continue;
-                }
-                // Per PEP 572, unparenthesized `:=` inside an f/t-string `{...}` is always a
-                // format spec starting with `=` (walrus expressions require parens where
-                // `delim_depth > 0`).
-                b':' if frame.delim_depth == 0
-                    && (frame.brace_specs.len() == 1
-                        || frame
-                            .brace_specs
-                            .get(frame.brace_specs.len().saturating_sub(2))
-                            == Some(&true)) =>
-                {
-                    if let Some(last) = frame.brace_specs.last_mut() {
-                        *last = true;
-                    }
-                    i += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
         if b == b'"' || b == b'\'' {
             let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
-            let mut p = i;
-            while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
-                p -= 1;
-            }
-            let prefix_boundary =
-                p == 0 || (!bytes[p - 1].is_ascii_alphanumeric() && bytes[p - 1] != b'_');
-            let is_interpolated = prefix_boundary
-                && (i - p) <= 2
-                && bytes[p..i]
-                    .iter()
-                    .any(|&ch| matches!(ch, b'f' | b'F' | b't' | b'T'));
-            if is_interpolated {
-                interp_stack.push(InterpFrame {
-                    quote: b,
-                    triple,
-                    delim_depth: 0,
-                    brace_specs: Vec::new(),
-                });
-            } else {
-                quote = Some((b, triple));
-            }
+            quote = Some((b, triple));
             i += if triple { 3 } else { 1 };
             continue;
         }
@@ -8518,6 +8814,91 @@ fn should_skip_helper_module_probe(dots: usize, mod_name: &str) -> bool {
     false
 }
 
+fn record_local_symbol_expr_facts_from_segments(
+    raw_code: &str,
+    segments: &[&str],
+    dynamic_import_aliases: &HashSet<String>,
+    importlib_aliases: &HashSet<String>,
+    dynamic_exec_aliases: &HashSet<String>,
+    facts: &mut LocalSymbolBodyFacts,
+) {
+    let mut has_modules_lookup = false;
+    let mut has_dunder_name = false;
+    let mut has_getattr = false;
+    let mut has_dot_modules = false;
+    for &seg in segments {
+        extract_idents_from_plain_code(seg, &mut facts.referenced_idents);
+        if facts.has_namespace_mutation {
+            continue;
+        }
+        if contains_dynamic_namespace_mutation_plain(
+            seg,
+            dynamic_import_aliases,
+            importlib_aliases,
+            dynamic_exec_aliases,
+        ) || contains_token_outside_strings(seg, ".import_module")
+            || contains_py_call_outside_strings(seg, "import_module")
+            || contains_py_call_outside_strings(seg, "_getframe")
+            || contains_token_outside_strings(seg, ".f_globals")
+            || contains_token_outside_strings(seg, ".f_locals")
+            || walrus_assigns_mutating_builtin(seg)
+        {
+            facts.has_namespace_mutation = true;
+            continue;
+        }
+        if contains_token_outside_strings(seg, ".modules[")
+            || contains_token_outside_strings(seg, ".modules.get(")
+        {
+            has_modules_lookup = true;
+        }
+        if contains_token_outside_strings(seg, "__name__") {
+            has_dunder_name = true;
+        }
+        if contains_py_call_outside_strings(seg, "getattr") {
+            has_getattr = true;
+        }
+        if contains_token_outside_strings(seg, ".modules") {
+            has_dot_modules = true;
+        }
+    }
+    if !facts.has_namespace_mutation
+        && ((has_modules_lookup
+            && (has_dunder_name || raw_code.to_ascii_lowercase().contains("conftest")))
+            || (has_getattr && has_dot_modules))
+    {
+        facts.has_namespace_mutation = true;
+    }
+}
+
+fn record_local_symbol_expr_facts(
+    code: &str,
+    dynamic_import_aliases: &HashSet<String>,
+    importlib_aliases: &HashSet<String>,
+    dynamic_exec_aliases: &HashSet<String>,
+    facts: &mut LocalSymbolBodyFacts,
+) {
+    if let Some(segs) = split_executable_code_with_fstrings(code) {
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        record_local_symbol_expr_facts_from_segments(
+            code,
+            &refs,
+            dynamic_import_aliases,
+            importlib_aliases,
+            dynamic_exec_aliases,
+            facts,
+        );
+    } else {
+        record_local_symbol_expr_facts_from_segments(
+            code,
+            &[code],
+            dynamic_import_aliases,
+            importlib_aliases,
+            dynamic_exec_aliases,
+            facts,
+        );
+    }
+}
+
 fn record_local_symbol_stmt_facts(
     code: &str,
     dynamic_import_aliases: &HashSet<String>,
@@ -8525,27 +8906,33 @@ fn record_local_symbol_stmt_facts(
     dynamic_exec_aliases: &HashSet<String>,
     facts: &mut LocalSymbolBodyFacts,
 ) {
-    extract_idents_outside_strings_and_comments(code, &mut facts.referenced_idents);
-    if contains_dynamic_namespace_mutation(
-        code,
-        dynamic_import_aliases,
-        importlib_aliases,
-        dynamic_exec_aliases,
-    ) || contains_token_outside_strings(code, ".import_module")
-        || contains_py_call_outside_strings(code, "import_module")
-        || contains_py_call_outside_strings(code, "_getframe")
-        || contains_token_outside_strings(code, ".f_globals")
-        || contains_token_outside_strings(code, ".f_locals")
-        || ((contains_token_outside_strings(code, ".modules[")
-            || contains_token_outside_strings(code, ".modules.get("))
-            && (contains_token_outside_strings(code, "__name__")
-                || code.to_ascii_lowercase().contains("conftest")))
-        || (contains_py_call_outside_strings(code, "getattr")
-            && contains_token_outside_strings(code, ".modules"))
-    {
-        facts.has_namespace_mutation = true;
-    }
-    let global_names = extract_global_stmt_names(code);
+    let owned_segs = split_executable_code_with_fstrings(code);
+    let top_level = match owned_segs.as_ref() {
+        Some(segs) => {
+            let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            record_local_symbol_expr_facts_from_segments(
+                code,
+                &refs,
+                dynamic_import_aliases,
+                importlib_aliases,
+                dynamic_exec_aliases,
+                facts,
+            );
+            segs[0].as_str()
+        }
+        None => {
+            record_local_symbol_expr_facts_from_segments(
+                code,
+                &[code],
+                dynamic_import_aliases,
+                importlib_aliases,
+                dynamic_exec_aliases,
+                facts,
+            );
+            code
+        }
+    };
+    let global_names = extract_global_stmt_names(top_level);
     if !global_names.is_empty() {
         facts.has_global_stmt = true;
         if global_names.iter().any(|&name| {
@@ -8556,17 +8943,17 @@ fn record_local_symbol_stmt_facts(
             facts.has_hook_or_plugins_global = true;
         }
     }
-    let body = if is_control_flow_header(code)
-        || code.starts_with("def ")
-        || code.starts_with("async def ")
-        || code.starts_with("class ")
+    let body = if is_control_flow_header(top_level)
+        || top_level.starts_with("def ")
+        || top_level.starts_with("async def ")
+        || top_level.starts_with("class ")
     {
-        match extract_header_inline_suite(code) {
+        match extract_header_inline_suite(top_level) {
             Some(suite) => suite,
             None => return,
         }
     } else {
-        code
+        top_level
     };
     for raw in split_top_level_semicolons(body) {
         let part = raw.trim();
@@ -8664,12 +9051,7 @@ fn record_local_symbol_stmt_facts(
             }
         } else if extract_top_level_assignment_pairs(part)
             .iter()
-            .any(|(_, rhs)| {
-                matches!(
-                    strip_balanced_outer_parens(rhs),
-                    "globals" | "locals" | "vars" | "setattr" | "exec" | "eval" | "__import__"
-                )
-            })
+            .any(|(_, rhs)| is_mutating_builtin_name(strip_balanced_outer_parens(rhs)))
         {
             facts.has_namespace_mutation = true;
         }
@@ -10526,24 +10908,36 @@ fn scan_module_level_fixture_bindings(
                 if track_local_helpers {
                     let facts = local_symbols.entry(fn_name.to_owned()).or_default();
                     for dec in &active_decorators {
-                        extract_idents_outside_strings_and_comments(
+                        record_local_symbol_expr_facts(
                             dec,
-                            &mut facts.referenced_idents,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            facts,
                         );
                     }
                     if let Some((_, tp, params, ret)) = split_def_header_parts(code) {
-                        extract_idents_outside_strings_and_comments(
+                        record_local_symbol_expr_facts(
                             tp,
-                            &mut facts.referenced_idents,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            facts,
                         );
-                        extract_idents_outside_strings_and_comments(
+                        record_local_symbol_expr_facts(
                             params,
-                            &mut facts.referenced_idents,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            facts,
                         );
                         if let Some(r) = ret {
-                            extract_idents_outside_strings_and_comments(
+                            record_local_symbol_expr_facts(
                                 r,
-                                &mut facts.referenced_idents,
+                                &dynamic_import_aliases,
+                                &importlib_aliases,
+                                &dynamic_exec_aliases,
+                                facts,
                             );
                         }
                     }
@@ -10570,13 +10964,22 @@ fn scan_module_level_fixture_bindings(
                 if track_local_helpers {
                     let facts = local_symbols.entry(cls_name.clone()).or_default();
                     for dec in &active_decorators {
-                        extract_idents_outside_strings_and_comments(
+                        record_local_symbol_expr_facts(
                             dec,
-                            &mut facts.referenced_idents,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            facts,
                         );
                     }
                     let hdr = find_top_level_colon(code).map_or(code, |c| &code[..c]);
-                    extract_idents_outside_strings_and_comments(hdr, &mut facts.referenced_idents);
+                    record_local_symbol_expr_facts(
+                        hdr,
+                        &dynamic_import_aliases,
+                        &importlib_aliases,
+                        &dynamic_exec_aliases,
+                        facts,
+                    );
                     if let Some(suite) = extract_header_inline_suite(code) {
                         record_local_symbol_stmt_facts(
                             suite,
@@ -11165,21 +11568,14 @@ fn scan_module_level_fixture_bindings(
                     }
                     if track_local_helpers {
                         let facts = local_symbols.entry(lhs.clone()).or_default();
-                        extract_idents_outside_strings_and_comments(
+                        record_local_symbol_expr_facts(
                             &rhs,
-                            &mut facts.referenced_idents,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            facts,
                         );
-                        if matches!(
-                            strip_balanced_outer_parens(&rhs),
-                            "globals"
-                                | "locals"
-                                | "vars"
-                                | "setattr"
-                                | "exec"
-                                | "eval"
-                                | "__import__"
-                        ) || contains_token_outside_strings(&rhs, ".import_module")
-                        {
+                        if is_mutating_builtin_name(strip_balanced_outer_parens(&rhs)) {
                             facts.has_namespace_mutation = true;
                         }
                     }
