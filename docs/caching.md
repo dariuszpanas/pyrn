@@ -114,11 +114,15 @@ Non-Python repository files read by tests or imported modules—including root-l
 
 ### Runtime environment, marker, and keyword isolation (`cas_env_fp`)
 
-For `--daemon --cache`, the client resolves the daemon's startup marker default before
-lookup and hashes that effective selection. An omitted `-m` inherits the startup default;
-`-m ""` clears it; a nonempty `-m` overrides it. The daemon reports the actual selection
-on every response, and a changed or missing contract aborts a cached request before
-combining results or writing entries. Daemons from older versions still execute tests,
+For `--daemon --cache`, the client resolves the daemon's attested startup contract (`-m`, `-c`,
+`-- <extra_pytest_args>`, and `daemon_runtime_env_fp` from `DaemonResponse::Status`) before
+lookup and hashes that effective configuration into `cas_env_fp`. An omitted `-m` or `-c`
+inherits the daemon's startup default (`-m ""` clears `-m`, and nonempty `-m` or `-c` overrides
+it), while client `--` passthrough arguments append after daemon startup `--` arguments instead
+of overwriting them. Pre-daemon zero-RPC CAS short-circuits require `daemon_runtime_env_fp`
+parity, and the daemon attests its executed contract and `daemon_runtime_env_fp` on every
+`RunReport` (falling back to a full uncached pass on runtime-fingerprint mismatch and aborting
+if the startup contract changed mid-flight). Daemons from older versions still execute tests,
 but CAS is disabled until they are restarted. The `pyrn.cas-env.v3` version invalidates
 historical entries that could contain only a passing filtered subset of a test family.
 
@@ -196,7 +200,7 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 - **Bulk or non-UTF-8 `os.environ` access (`dynamic:environ_iter`, `dynamic:environ_bytes`)**: iterating or snapshotting `os.environ` / `os.environb` (`for k in os.environ`, `os.environ.keys()`, `os.environ.items()`, `dict(os.environ)`, `os.environ.copy()`, while exempting `unittest.mock.patch.dict` save/restore bookkeeping) or looking up non-UTF-8 byte keys on `os.environb`.
 - **Repo-interior and out-of-repo symlinks (`dynamic:symlink_code`, `dynamic:symlink_read`)**: executing code or reading files through any repo-interior or out-of-repo symlink (including `__editable__.*` symlinks) preserves lexical paths and taints the test fail-closed so symlink retargeting never serves stale CAS hits; only pure repo-root aliases (`raw_lex_rel == real_rel`) stay untainted.
 - **Unindexed closure or executed files (`unindexed_closure_dep:<path>`, `unindexed_executed_py_file:<path>`)**: a test's closure or runtime execution touches a path absent from both `py_files` and `raw_hashes` (such as gitignored generated Python code).
-- **Untraced daemon history (`dynamic:daemon_untraced_imports`)**: a warm `--daemon` worker previously executed an untraced (`trace=False`) unit before a `--cache` run, blocking CAS seeding until workers are recycled.
+- **Untraced daemon history or missing `sys.monitoring` (`dynamic:daemon_untraced_imports`, `dynamic:sys_monitoring_unavailable`)**: a warm `--daemon` worker previously executed an untraced (`trace=False`) unit before a `--cache` run, or PEP 669 `sys.monitoring` was unavailable in the Python runtime (Python `< 3.12` or no free monitoring tool ID), blocking CAS seeding fail-closed with a warning.
 
 ## Sound seeding rules
 
@@ -232,7 +236,7 @@ If a file contains inherited mixins or dynamic test generators, `pyrn` still col
 
 1. **Fail-closed `full_verified` TIA fallback (`bypass_cas_reads`)**: Whenever `pyrn run --tia --cache` escalates `effective_tier` to `full_verified` with one or more `full_fallback_reasons`—for example, an edit to an unmapped non-Python file under `unknown_path_policy = "full"`, a global trigger (`pyproject.toml`, `uv.lock`, `tests/conftest.py`, or `extra_full_triggers`), or a `git diff` failure on a shallow clone—`pyrn` sets `bypass_cas_reads = true`. Every selected test runs fresh so stale hits from before an untracked external change cannot mask regressions; verified passing results from the fresh run are still seeded back into CAS afterward.
 2. **First run on changed files under `--tia --cache`**: By design, `--tia` narrows execution to only the tests whose dependency closure was touched by the current diff. Because those impacted tests now have new AST or closure digests, the **first** run on that revision is expected to show `0` (or very low) cache hits—even when the cache database is warm from `main`. Cache hits appear on repeat runs of unchanged impacted tests, subsequent commits touching disjoint modules, or worktree/branch switches whose closure digests already exist in CAS.
-3. **Unfingerprinted runtime environment (fail-closed)**: If `compute_runtime_env_fingerprint` returns `None` (for example, `PYTHONHOME` is set, an executable `.pth` file is present, or the interpreter's stdlib/`site-packages` cannot be resolved), `pyrn` prints a warning to `stderr` and disables both CAS reads and seeding for that run.
+3. **Unfingerprinted or pre-3.12 runtime environment (fail-closed)**: If `compute_runtime_env_fingerprint` returns `None` (for example, `PYTHONHOME` is set, an executable `.pth` file is present, or the interpreter's stdlib/`site-packages` cannot be resolved) or the target interpreter is Python `< 3.12` (lacking PEP 669 `sys.monitoring`), `pyrn` prints a warning to `stderr` and disables both CAS reads and seeding for that run.
 4. **Tainted tests or mismatched `SlotRole` / `--tier`**: Tests marked `tainted_always_run` never query or write CAS; `agent` entries never satisfy `--role verify` lookups; and weaker-tier entries (`strict`) never satisfy stronger-tier lookups (`transitive` or `full`).
 
 ### Inspecting why a fallback skipped cache reads

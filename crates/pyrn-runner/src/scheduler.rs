@@ -29,6 +29,9 @@ impl TimingHistory {
     pub fn update_and_save(&mut self, path: &Path, results: &[TestRecord]) {
         let mut per_file_sum: BTreeMap<String, f64> = BTreeMap::new();
         for r in results {
+            if is_synthetic_teardown_nodeid(&r.nodeid) {
+                continue;
+            }
             let file_part = r
                 .nodeid
                 .split("::")
@@ -132,6 +135,9 @@ impl LastFailedStore {
         }
 
         for r in results {
+            if is_synthetic_teardown_nodeid(&r.nodeid) {
+                continue;
+            }
             let file = r
                 .nodeid
                 .split("::")
@@ -180,6 +186,34 @@ impl LastFailedStore {
         self.failed_by_file.retain(|_, nids| !nids.is_empty());
     }
 
+    /// Clear whole-file collection-error markers for files that subsequently collected zero
+    /// items cleanly without emitting collection errors.
+    pub fn clear_clean_empty_files(
+        &mut self,
+        empty_files: &[String],
+        collection_errors: &[String],
+    ) {
+        if empty_files.is_empty() || self.failed_by_file.is_empty() {
+            return;
+        }
+        let errored: BTreeSet<String> = collection_errors
+            .iter()
+            .flat_map(|err| extract_collection_error_paths(err))
+            .collect();
+        for raw in empty_files {
+            let file = raw.replace('\\', "/");
+            if errored.contains(&file) {
+                continue;
+            }
+            if let Some(entry) = self.failed_by_file.get_mut(&file) {
+                entry.retain(|nid| nid != &file);
+                if entry.is_empty() {
+                    self.failed_by_file.remove(&file);
+                }
+            }
+        }
+    }
+
     pub fn save(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -193,6 +227,10 @@ impl LastFailedStore {
     }
 }
 
+pub(crate) fn is_synthetic_teardown_nodeid(nodeid: &str) -> bool {
+    nodeid.starts_with('<')
+}
+
 fn extract_collection_error_paths(err: &str) -> Vec<String> {
     let first_line = err.lines().next().unwrap_or(err).trim();
     let Some((prefix, _rest)) = first_line.split_once(": ") else {
@@ -204,7 +242,7 @@ fn extract_collection_error_paths(err: &str) -> Vec<String> {
         while let Some(stripped) = norm.strip_prefix("./") {
             norm = stripped.to_owned();
         }
-        if norm.is_empty() || norm.starts_with('<') {
+        if norm.is_empty() || norm.starts_with('<') || norm.contains('`') {
             continue;
         }
         // Skip generic non-path diagnostic prefixes (e.g. "worker protocol error").

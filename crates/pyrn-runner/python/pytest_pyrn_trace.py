@@ -835,6 +835,8 @@ class _PyrnTracer:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
+        if self.tool_id is None:
+            cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
         for src_rel, env_keys in self._import_env_by_file.items():
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
                 cap.env_vars_read.update(env_keys)
@@ -899,6 +901,11 @@ class _PyrnTracer:
                 self.backend = f"sys.monitoring.PY_START+DISABLE({self.granularity}){audit_suffix}"
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
                 mon.set_events(self.tool_id, mon.events.PY_START)
+            else:
+                self.backend = f"no-sys-monitoring{audit_suffix}"
+        else:
+            audit_suffix = "+audit+environ" if self.enable_audit else "+environ"
+            self.backend = f"no-sys-monitoring{audit_suffix}"
 
         if self.enable_audit and not _AUDIT_HOOK_INSTALLED:
             sys.addaudithook(_audit_hook)
