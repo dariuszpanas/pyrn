@@ -92,17 +92,28 @@ async fn stop_test_daemon(
         .expect("daemon task panicked");
 }
 
-fn parse_pid_log(path: &Path) -> Vec<(String, u32)> {
-    let Ok(raw) = fs::read_to_string(path) else {
+fn drain_pid_dir(dir: &Path) -> Vec<(String, u32)> {
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    raw.lines()
-        .filter_map(|line| {
-            let (tag, pid_str) = line.trim().split_once(':')?;
-            let pid = pid_str.trim().parse::<u32>().ok()?;
-            Some((tag.to_owned(), pid))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&p) {
+            for line in raw.lines() {
+                if let Some((tag, pid_str)) = line.trim().split_once(':')
+                    && let Ok(pid) = pid_str.trim().parse::<u32>()
+                {
+                    out.push((tag.to_owned(), pid));
+                }
+            }
+        }
+        let _ = fs::remove_file(&p);
+    }
+    out
 }
 
 fn drain_lane_units(q: &mut AffinityWorkQueue, lane: ResourceLane) -> Vec<WorkUnit> {
@@ -124,10 +135,12 @@ async fn warm_daemon_preserves_worker_pids_across_repeated_multi_conftest_runs()
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
-    let pid_log = tmp.path().join("pids.log");
-    let sess_log = tmp.path().join("session_setup.log");
-    let pid_log_json = serde_json::to_string(&pid_log.to_string_lossy().into_owned()).unwrap();
-    let sess_log_json = serde_json::to_string(&sess_log.to_string_lossy().into_owned()).unwrap();
+    let pid_dir = tmp.path().join("pids_dir");
+    let sess_dir = tmp.path().join("session_setup_dir");
+    fs::create_dir_all(&pid_dir).unwrap();
+    fs::create_dir_all(&sess_dir).unwrap();
+    let pid_dir_json = serde_json::to_string(&pid_dir.to_string_lossy().into_owned()).unwrap();
+    let sess_dir_json = serde_json::to_string(&sess_dir.to_string_lossy().into_owned()).unwrap();
 
     for sub in ["unit", "integration", "api"] {
         fs::create_dir_all(repo.join("tests").join(sub)).unwrap();
@@ -136,15 +149,17 @@ async fn warm_daemon_preserves_worker_pids_across_repeated_multi_conftest_runs()
             format!(
                 r#"from pathlib import Path
 import os
+import uuid
 import pytest
 
 SUBTREE_DIR = Path(__file__).parent
-SESS_LOG = Path({sess_log_json})
+SESS_DIR = Path({sess_dir_json})
 
 @pytest.fixture(scope="session")
 def subtree_session():
-    with SESS_LOG.open("a", encoding="utf-8") as fh:
-        fh.write(f"{sub}:{{os.getpid()}}\n")
+    (SESS_DIR / f"{{uuid.uuid4().hex}}.pid").write_text(
+        f"{sub}:{{os.getpid()}}\n", encoding="utf-8"
+    )
     return "{sub}"
 
 @pytest.fixture(autouse=True)
@@ -162,14 +177,16 @@ def _subtree_env(monkeypatch):
                 format!(
                     r#"from pathlib import Path
 import os
+import uuid
 
-PID_LOG = Path({pid_log_json})
+PID_DIR = Path({pid_dir_json})
 
 def test_isolated_{sub}_{idx}(subtree_session):
     assert subtree_session == "{sub}"
     assert os.environ.get("ACTIVE_SUBTREE") == "{sub}"
-    with PID_LOG.open("a", encoding="utf-8") as fh:
-        fh.write(f"{sub}:{{os.getpid()}}\n")
+    (PID_DIR / f"{{uuid.uuid4().hex}}.pid").write_text(
+        f"{sub}:{{os.getpid()}}\n", encoding="utf-8"
+    )
 "#
                 ),
             )
@@ -215,14 +232,13 @@ def test_isolated_{sub}_{idx}(subtree_session):
 
     let r1 = run_daemon(Vec::new()).await;
     assert_eq!((r1.exit_code, r1.passed), (0, 6), "{r1:?}");
-    let run1_pids: BTreeSet<u32> = parse_pid_log(&pid_log)
+    let run1_pids: BTreeSet<u32> = drain_pid_dir(&pid_dir)
         .into_iter()
         .map(|(_, p)| p)
         .collect();
     assert!(!run1_pids.is_empty());
 
     for round in 2..=3 {
-        let _ = fs::remove_file(&pid_log);
         let rep = run_daemon(Vec::new()).await;
         assert_eq!(
             (rep.exit_code, rep.passed, rep.pool_ready_ms),
@@ -234,38 +250,36 @@ def test_isolated_{sub}_{idx}(subtree_session):
             "round {round} must have zero worker restarts: {:?}",
             rep.worker_stats
         );
-        let pids: BTreeSet<u32> = parse_pid_log(&pid_log)
+        let pids: BTreeSet<u32> = drain_pid_dir(&pid_dir)
             .into_iter()
             .map(|(_, p)| p)
             .collect();
         assert!(
-            pids.is_subset(&run1_pids),
+            !pids.is_empty() && pids.is_subset(&run1_pids),
             "round {round} spawned new worker PIDs: run1={run1_pids:?}, round={pids:?}"
         );
     }
 
     // Targeted single-subtree runs followed by another full run also reuse the exact warm PIDs.
     for target in ["tests/unit", "tests/integration", "tests/api"] {
-        let _ = fs::remove_file(&pid_log);
         let rep = run_daemon(vec![target.to_owned()]).await;
         assert_eq!((rep.exit_code, rep.passed, rep.pool_ready_ms), (0, 2, 0));
-        let pids: BTreeSet<u32> = parse_pid_log(&pid_log)
+        let pids: BTreeSet<u32> = drain_pid_dir(&pid_dir)
             .into_iter()
             .map(|(_, p)| p)
             .collect();
         assert!(
-            pids.is_subset(&run1_pids),
+            !pids.is_empty() && pids.is_subset(&run1_pids),
             "targeted {target} spawned new worker PID: run1={run1_pids:?}, got={pids:?}"
         );
     }
 
-    let _ = fs::remove_file(&pid_log);
     let r_final = run_daemon(Vec::new()).await;
     assert_eq!(
         (r_final.exit_code, r_final.passed, r_final.pool_ready_ms),
         (0, 6, 0)
     );
-    let final_pids: BTreeSet<u32> = parse_pid_log(&pid_log)
+    let final_pids: BTreeSet<u32> = drain_pid_dir(&pid_dir)
         .into_iter()
         .map(|(_, p)| p)
         .collect();
@@ -282,8 +296,9 @@ async fn warm_daemon_tracks_hook_bearing_conftests_per_worker_without_cross_tree
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("hook_repo");
     let cache = tmp.path().join("cache");
-    let pid_log = tmp.path().join("hook_pids.log");
-    let pid_log_json = serde_json::to_string(&pid_log.to_string_lossy().into_owned()).unwrap();
+    let pid_dir = tmp.path().join("hook_pids_dir");
+    fs::create_dir_all(&pid_dir).unwrap();
+    let pid_dir_json = serde_json::to_string(&pid_dir.to_string_lossy().into_owned()).unwrap();
 
     fs::create_dir_all(repo.join("tests/api")).unwrap();
     fs::create_dir_all(repo.join("tests/cli")).unwrap();
@@ -344,13 +359,15 @@ def pytest_runtest_setup(item):
                 format!(
                     r#"from pathlib import Path
 import os
+import uuid
 
-PID_LOG = Path({pid_log_json})
+PID_DIR = Path({pid_dir_json})
 
 def test_hook_{sub}_{idx}():
     assert os.environ.get("HOOK_ACTIVE_TREE") == "{sub}"
-    with PID_LOG.open("a", encoding="utf-8") as fh:
-        fh.write(f"{sub}:{{os.getpid()}}\n")
+    (PID_DIR / f"{{uuid.uuid4().hex}}.pid").write_text(
+        f"{sub}:{{os.getpid()}}\n", encoding="utf-8"
+    )
 "#
                 ),
             )
@@ -374,7 +391,7 @@ def test_hook_{sub}_{idx}():
     .await
     .expect("hook run 1");
     assert_eq!((r1.exit_code, r1.passed), (0, 4), "{r1:?}");
-    let entries_1 = parse_pid_log(&pid_log);
+    let entries_1 = drain_pid_dir(&pid_dir);
     let api_pids_1: BTreeSet<u32> = entries_1
         .iter()
         .filter(|(t, _)| t == "api")
@@ -393,7 +410,6 @@ def test_hook_{sub}_{idx}():
     );
 
     // Run 2 (full suite) and targeted runs must reuse the EXACT same worker PID per tree (`pool_ready_ms == 0`)!
-    let _ = fs::remove_file(&pid_log);
     let r2 = execute_via_daemon(&RunConfig {
         project_root: repo.clone(),
         python_exe: python.clone(),
@@ -410,7 +426,7 @@ def test_hook_{sub}_{idx}():
         (0, 4, 0),
         "{r2:?}"
     );
-    let entries_2 = parse_pid_log(&pid_log);
+    let entries_2 = drain_pid_dir(&pid_dir);
     let api_pids_2: BTreeSet<u32> = entries_2
         .iter()
         .filter(|(t, _)| t == "api")
@@ -431,7 +447,6 @@ def test_hook_{sub}_{idx}():
     );
 
     for (sub, expected) in [("tests/api", &api_pids_1), ("tests/cli", &cli_pids_1)] {
-        let _ = fs::remove_file(&pid_log);
         let rtarg = execute_via_daemon(&RunConfig {
             project_root: repo.clone(),
             python_exe: python.clone(),
@@ -448,7 +463,7 @@ def test_hook_{sub}_{idx}():
             (rtarg.exit_code, rtarg.passed, rtarg.pool_ready_ms),
             (0, 2, 0)
         );
-        let pids: BTreeSet<u32> = parse_pid_log(&pid_log)
+        let pids: BTreeSet<u32> = drain_pid_dir(&pid_dir)
             .into_iter()
             .map(|(_, p)| p)
             .collect();
@@ -539,8 +554,6 @@ async fn heavy_file_sharding_active_with_pytest_django_hypothesis_faker_and_star
     let repo = tmp.path().join("django_repo");
     let cache = tmp.path().join("cache");
     let site_packages = tmp.path().join("Lib").join("site-packages");
-    let pid_log = tmp.path().join("django_shards.log");
-    let pid_log_json = serde_json::to_string(&pid_log.to_string_lossy().into_owned()).unwrap();
 
     fs::create_dir_all(&site_packages).unwrap();
 
@@ -723,12 +736,10 @@ def pytest_configure(config):
     //   `db`, `client`, and `faker` (MUST shard across >= 2 workers!).
     // - `tests/test_txn_stateful.py`: `TransactionTestCase` subclass (MUST stay unsharded on 1 worker!).
     fs::create_dir_all(repo.join("tests")).unwrap();
-    let mut heavy_src = format!(
-        "from pathlib import Path\nimport os\nimport pytest\n\nPID_LOG = Path({pid_log_json})\n\n"
-    );
+    let mut heavy_src = String::from("import pytest\n\n");
     for i in 0..48 {
         heavy_src.push_str(&format!(
-            "@pytest.mark.django_db\ndef test_django_fn_{i:02}(db, client, faker):\n    assert db['connected'] and client['client'] == 'ok' and faker['name'] == 'Ada'\n    with PID_LOG.open('a', encoding='utf-8') as fh:\n        fh.write(f'heavy:{{os.getpid()}}\\n')\n\n"
+            "@pytest.mark.django_db\ndef test_django_fn_{i:02}(db, client, faker):\n    assert db['connected'] and client['client'] == 'ok' and faker['name'] == 'Ada'\n\n"
         ));
     }
     fs::write(repo.join("tests/test_django_heavy.py"), heavy_src).unwrap();
